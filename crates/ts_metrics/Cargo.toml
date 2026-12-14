@@ -1,0 +1,23 @@
+[package]
+name = "keelscale_metrics"
+version.workspace = true
+description = "in-process client metrics registry (clientmetric parity) with Prometheus text export"
+categories = ["network-programming"]
+keywords = ["tailscale", "metrics", "clientmetric", "prometheus"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_metrics"
+[dependencies]
+# 32-bit targets (e.g. mipsel routers) lack a native `AtomicU64`; portable-atomic provides it.
+portable-atomic.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,52 @@
+[package]
+name = "keelscale_packetfilter"
+version.workspace = true
+description = "tailscale packet filters"
+categories = ["no-std", "network-programming"]
+keywords = ["tailscale", "packet", "filter", "network"]
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_packetfilter"
+[dependencies]
+# Unconditionally required dependencies.
+hashbrown.workspace = true
+ipnet.workspace = true
+static_assertions.workspace = true
+tracing.workspace = true
+
+# Optional dependencies for "serde" and "bart" modules.
+nom = { version = "8.0", optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
+smallvec = { workspace = true, optional = true }
+ts_bart = { workspace = true, optional = true }
+ts_bitset = { workspace = true, optional = true, features = ["dynbitset", "array256-smallvec"] }
+ts_capability = { workspace = true, optional = true, features = ["node", "peer", "serde"] }
+
+[dev-dependencies]
+divan.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+ts_capability = { workspace = true, features = ["node", "peer", "serde"] }
+
+[features]
+bart = ["dep:smallvec", "dep:ts_bart", "dep:ts_bitset"]
+checking-filter = []
+serde = ["dep:nom", "dep:serde", "dep:serde_json", "dep:ts_capability", "ipnet/serde"]
+serde-state = ["serde"]
+std = []
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "access"
+harness = false
+required-features = ["bart", "serde-state", "std"]

@@ -1,0 +1,34 @@
+# cargo-fuzz crate for Tailscale packet-filter wire parsers and BartFilter/BTreeFilter matching.
+[package]
+name = "ts_packetfilter-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keelscale_packetfilter = { path = "..", features = ["bart", "checking-filter", "serde-state", "std"] }
+ipnet = "2.12"
+nom = "8.0"
+serde_json = { version = "1", features = ["raw_value"] }
+
+[workspace]
+
+[patch.crates-io]
+idna_adapter = { path = "../../../vendor/idna_adapter" }
+
+[[bin]]
+name = "parse_filter_rules"
+path = "fuzz_targets/parse_filter_rules.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "diff_filter_match"
+path = "fuzz_targets/diff_filter_match.rs"
+test = false
+doc = false

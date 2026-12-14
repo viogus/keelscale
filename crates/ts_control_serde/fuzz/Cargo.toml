@@ -1,0 +1,36 @@
+# cargo-fuzz crate for Tailscale control-plane JSON and zstd netmap frame decoding.
+#
+# Standalone `[workspace]` by cargo-fuzz convention so `libfuzzer-sys` stays isolated from normal
+# workspace builds. Includes `[patch.crates-io] idna_adapter` matching the root workspace.
+[package]
+name = "ts_control_serde-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keelscale_control_serde = { path = ".." }
+keelscale_control = { path = "../../ts_control" }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[workspace]
+
+[patch.crates-io]
+idna_adapter = { path = "../../../vendor/idna_adapter" }
+
+[[bin]]
+name = "parse_map_response"
+path = "fuzz_targets/parse_map_response.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_node"
+path = "fuzz_targets/parse_node.rs"
+test = false
+doc = false

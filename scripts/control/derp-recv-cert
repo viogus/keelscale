@@ -1,0 +1,229 @@
+#!/bin/sh
+# Atomically validate and install a DERP TLS certificate + private key archive
+# from stdin (`fullchain.pem`, `privkey.pem`, `SHA256SUMS`) and reload/restart the DERP daemon.
+# Usage: derp-recv-cert <dst_crt_path> <dst_key_path> <systemd|openrc|none> <service_name>
+set -eu
+umask 077
+CDPATH=''
+unset CDPATH
+
+if [ "$#" -ne 4 ]; then
+    echo "Usage: $0 <dst_crt_path> <dst_key_path> <systemd|openrc|none> <service_name>" >&2
+    exit 2
+fi
+
+DST_CRT="$1"
+DST_KEY="$2"
+INIT_SYS="$3"
+SERVICE="$4"
+
+validate_abs_path() {
+    _vap_label="$1"
+    _vap_path="$2"
+    case "$_vap_path" in
+        /*) ;;
+        *) echo "Invalid ${_vap_label} (must be absolute): $_vap_path" >&2; exit 2 ;;
+    esac
+    case "${_vap_path}/" in
+        */../*|*/./*|*//*) echo "Invalid ${_vap_label} (unsafe traversal): $_vap_path" >&2; exit 2 ;;
+    esac
+    case "$_vap_path" in
+        */|""|*[!A-Za-z0-9./_-]*) echo "Invalid ${_vap_label} characters: $_vap_path" >&2; exit 2 ;;
+    esac
+}
+
+validate_abs_path "dst_crt_path" "$DST_CRT"
+validate_abs_path "dst_key_path" "$DST_KEY"
+if [ "$DST_CRT" = "$DST_KEY" ]; then
+    echo "Invalid paths: dst_crt_path and dst_key_path must be distinct" >&2
+    exit 2
+fi
+
+case "$INIT_SYS" in
+    systemd|openrc|none) ;;
+    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|none)" >&2; exit 2 ;;
+esac
+
+case "$SERVICE" in
+    ""|-*|*[!A-Za-z0-9._@-]*) echo "Invalid service name '$SERVICE'" >&2; exit 2 ;;
+esac
+
+CRT_DIR=$(dirname "$DST_CRT")
+KEY_DIR=$(dirname "$DST_KEY")
+[ -d "$CRT_DIR" ] && [ ! -L "$CRT_DIR" ] || { echo "Missing or symlinked cert directory: $CRT_DIR" >&2; exit 1; }
+[ -d "$KEY_DIR" ] && [ ! -L "$KEY_DIR" ] || { echo "Missing or symlinked key directory: $KEY_DIR" >&2; exit 1; }
+[ ! -L "$DST_CRT" ] && [ ! -d "$DST_CRT" ] || { echo "Refusing symlink/directory destination: $DST_CRT" >&2; exit 1; }
+[ ! -L "$DST_KEY" ] && [ ! -d "$DST_KEY" ] || { echo "Refusing symlink/directory destination: $DST_KEY" >&2; exit 1; }
+
+command -v openssl >/dev/null 2>&1 || { echo "Missing required command: openssl" >&2; exit 1; }
+command -v gzip >/dev/null 2>&1 || { echo "Missing required command: gzip" >&2; exit 1; }
+command -v tar >/dev/null 2>&1 || { echo "Missing required command: tar" >&2; exit 1; }
+command -v sha256sum >/dev/null 2>&1 || { echo "Missing required command: sha256sum" >&2; exit 1; }
+
+SAFE_SVC=$(printf '%s' "$SERVICE" | tr -c 'A-Za-z0-9._-' '_')
+HAS_LOCK=0
+if command -v flock >/dev/null 2>&1; then
+    exec 8>"/run/derp-cert-${SAFE_SVC}.lock"
+    _w=0
+    while ! flock -n 8; do
+        _w=$((_w + 1))
+        if [ "$_w" -ge 120 ]; then
+            echo "Timed out waiting for lock /run/derp-cert-${SAFE_SVC}.lock" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+    HAS_LOCK=1
+fi
+
+STAGE_DIR=""
+TMP_CRT=""
+TMP_KEY=""
+cleanup() {
+    [ -z "$TMP_CRT" ] || rm -f "$TMP_CRT"
+    [ -z "$TMP_KEY" ] || rm -f "$TMP_KEY"
+    [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' HUP TERM
+
+STAGE_DIR=$(mktemp -d /run/derp-cert-stage.XXXXXX 2>/dev/null || mktemp -d /tmp/derp-cert-stage.XXXXXX)
+chmod 0700 "$STAGE_DIR"
+
+TAR_GZ="$STAGE_DIR/cert.tgz"
+head -c 131073 > "$TAR_GZ"
+RAW_BYTES=$(wc -c < "$TAR_GZ" | tr -d ' ')
+if [ "$RAW_BYTES" -eq 0 ] || [ "$RAW_BYTES" -gt 131072 ]; then
+    echo "Certificate archive payload empty or exceeds 131072 byte limit (${RAW_BYTES}B)" >&2
+    exit 1
+fi
+
+gzip -t "$TAR_GZ" >/dev/null 2>&1 || {
+    echo "Malformed gzip stream in certificate payload" >&2
+    exit 1
+}
+
+TAR_FILE="$STAGE_DIR/cert.tar"
+gzip -dc "$TAR_GZ" | head -c 524289 > "$TAR_FILE"
+rm -f "$TAR_GZ"
+TAR_BYTES=$(wc -c < "$TAR_FILE" | tr -d ' ')
+if [ "$TAR_BYTES" -eq 0 ] || [ "$TAR_BYTES" -gt 524288 ]; then
+    echo "Decompressed certificate archive empty or exceeds 524288 byte limit (${TAR_BYTES}B)" >&2
+    exit 1
+fi
+
+tar -tf "$TAR_FILE" > "$STAGE_DIR/list"
+tar -tvf "$TAR_FILE" > "$STAGE_DIR/vlist"
+[ -s "$STAGE_DIR/list" ] && [ -s "$STAGE_DIR/vlist" ] || { echo "Empty certificate archive" >&2; exit 1; }
+
+_rc=0
+grep -Eqv '^(SHA256SUMS|fullchain\.pem|privkey\.pem)$' "$STAGE_DIR/list" || _rc=$?
+[ "$_rc" -eq 1 ] || { echo "Unexpected archive entry in certificate payload" >&2; exit 1; }
+
+_rc=0
+grep -Eqv '^-' "$STAGE_DIR/vlist" || _rc=$?
+[ "$_rc" -eq 1 ] || { echo "Non-regular archive entry in certificate payload" >&2; exit 1; }
+
+_rc=0
+grep -Eq ' (->|link to) ' "$STAGE_DIR/vlist" || _rc=$?
+[ "$_rc" -eq 1 ] || { echo "Symlink/hardlink entry forbidden in certificate payload" >&2; exit 1; }
+
+LC_ALL=C sort "$STAGE_DIR/list" > "$STAGE_DIR/list.sorted"
+printf 'SHA256SUMS\nfullchain.pem\nprivkey.pem\n' > "$STAGE_DIR/list.expected"
+cmp -s "$STAGE_DIR/list.sorted" "$STAGE_DIR/list.expected" || {
+    echo "Certificate archive must contain strictly fullchain.pem, privkey.pem, SHA256SUMS" >&2
+    exit 1
+}
+
+mkdir -m 0700 "$STAGE_DIR/unpack"
+tar -o -C "$STAGE_DIR/unpack" -xf "$TAR_FILE" fullchain.pem privkey.pem SHA256SUMS
+
+for _f in fullchain.pem privkey.pem SHA256SUMS; do
+    [ -f "$STAGE_DIR/unpack/$_f" ] && [ ! -L "$STAGE_DIR/unpack/$_f" ] && [ -s "$STAGE_DIR/unpack/$_f" ] || {
+        echo "Missing or invalid unpacked file: $_f" >&2
+        exit 1
+    }
+done
+[ -z "$(find "$STAGE_DIR/unpack" -mindepth 1 -links +1)" ] || {
+    echo "Hardlinked file detected in unpacked certificate stage" >&2
+    exit 1
+}
+
+_rc=0
+LC_ALL=C grep -Eqv '^[0-9a-f]{64}  (fullchain\.pem|privkey\.pem)$' "$STAGE_DIR/unpack/SHA256SUMS" || _rc=$?
+[ "$_rc" -eq 1 ] || { echo "Malformed SHA256SUMS entry in certificate archive" >&2; exit 1; }
+[ "$(wc -l < "$STAGE_DIR/unpack/SHA256SUMS" | tr -d ' ')" -eq 2 ] || {
+    echo "Unexpected SHA256SUMS line count" >&2
+    exit 1
+}
+(cd "$STAGE_DIR/unpack" && sha256sum -c SHA256SUMS >/dev/null) || {
+    echo "Certificate SHA256SUMS verification failed" >&2
+    exit 1
+}
+
+openssl x509 -checkend 0 -noout -in "$STAGE_DIR/unpack/fullchain.pem" >/dev/null 2>&1 || {
+    echo "Certificate failed X.509 validation or is already expired" >&2
+    exit 1
+}
+CERT_PUB=$(openssl x509 -noout -pubkey -in "$STAGE_DIR/unpack/fullchain.pem" 2>/dev/null || true)
+KEY_PUB=$(openssl pkey -pubout -in "$STAGE_DIR/unpack/privkey.pem" 2>/dev/null || true)
+[ -n "$CERT_PUB" ] && [ -n "$KEY_PUB" ] && [ "$CERT_PUB" = "$KEY_PUB" ] || {
+    echo "Certificate public key does not match private key" >&2
+    exit 1
+}
+
+NEW_CRT_SHA=$(sha256sum "$STAGE_DIR/unpack/fullchain.pem" | awk '{print $1}')
+NEW_KEY_SHA=$(sha256sum "$STAGE_DIR/unpack/privkey.pem" | awk '{print $1}')
+
+SVC_ACTIVE=0
+case "$INIT_SYS" in
+    systemd) systemctl is-active --quiet "$SERVICE" 2>/dev/null && SVC_ACTIVE=1 ;;
+    openrc)  rc-service "$SERVICE" status >/dev/null 2>&1 && SVC_ACTIVE=1 ;;
+    none)    SVC_ACTIVE=1 ;;
+esac
+
+if [ "$SVC_ACTIVE" -eq 1 ] && [ -f "$DST_CRT" ] && [ -f "$DST_KEY" ]; then
+    OLD_CRT_SHA=$(sha256sum "$DST_CRT" | awk '{print $1}')
+    OLD_KEY_SHA=$(sha256sum "$DST_KEY" | awk '{print $1}')
+    CRT_MODE=$(ls -ld "$DST_CRT" 2>/dev/null || true)
+    KEY_MODE=$(ls -ld "$DST_KEY" 2>/dev/null || true)
+    case "${OLD_CRT_SHA}:${OLD_KEY_SHA}:${CRT_MODE}:${KEY_MODE}" in
+        "${NEW_CRT_SHA}:${NEW_KEY_SHA}:-rw-r--r--"*":-rw-------"*)
+            printf 'UNCHANGED\n'
+            exit 0
+            ;;
+    esac
+fi
+
+TMP_CRT=$(mktemp "${CRT_DIR}/.$(basename "$DST_CRT").tmp.XXXXXX")
+TMP_KEY=$(mktemp "${KEY_DIR}/.$(basename "$DST_KEY").tmp.XXXXXX")
+cp "$STAGE_DIR/unpack/fullchain.pem" "$TMP_CRT"
+cp "$STAGE_DIR/unpack/privkey.pem" "$TMP_KEY"
+chown 0:0 "$TMP_CRT" "$TMP_KEY" 2>/dev/null || true
+chmod 0644 "$TMP_CRT"
+chmod 0600 "$TMP_KEY"
+mv -f "$TMP_KEY" "$DST_KEY"
+TMP_KEY=""
+mv -f "$TMP_CRT" "$DST_CRT"
+TMP_CRT=""
+
+rm -rf "$STAGE_DIR"
+STAGE_DIR=""
+
+if [ "$HAS_LOCK" -eq 1 ]; then
+    case "$INIT_SYS" in
+        systemd) systemctl reload "$SERVICE" 8>&- || systemctl reload-or-restart "$SERVICE" 8>&- ;;
+        openrc)  rc-service "$SERVICE" reload 8>&- || rc-service "$SERVICE" restart 8>&- ;;
+        none)    exec 8>&- ;;
+    esac
+else
+    case "$INIT_SYS" in
+        systemd) systemctl reload "$SERVICE" || systemctl reload-or-restart "$SERVICE" ;;
+        openrc)  rc-service "$SERVICE" reload || rc-service "$SERVICE" restart ;;
+        none)    ;;
+    esac
+fi
+
+printf 'UPDATED\n'

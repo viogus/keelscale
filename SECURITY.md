@@ -1,0 +1,23 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please report security vulnerabilities privately rather than opening a public GitHub issue:
+
+- Open a GitHub Private Vulnerability Report at:
+  `https://github.com/viogus/keelscale/security/advisories/new`
+
+Please include:
+1. Affected version / commit SHA and build target (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, or host OS).
+2. Component or feature flags involved (daemon, CLI, `keel-derper`, RTNETLINK routing, DNS/DoH, ACL `PacketFilter`).
+3. Minimal reproduction steps or proof of concept.
+
+## Supported Versions
+
+Only the latest tagged `0.8.x` release and `main` branch receive security updates.
+
+## Security Model Notes
+
+- **Control & TLS verification**: Release builds verify control-plane, DERP, and DoH TLS certificates strictly against `webpki-roots` (plus optional user-configured `KEEL_EXTRA_CA_PEM` roots, capped at 1 MiB). The `e2e-insecure` Cargo feature relaxes control `/key` fetching solely for the local Docker E2E harness (`scripts/e2e/run.sh`) and is rejected by `build.rs` unless `KEELSCALE_ALLOW_INSECURE_BUILD=1` is explicitly set.
+- **DERP relay admission (`keel-derper`)**: Production relays should always configure `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`; running with neither triggers a startup warning because any client can connect. TLS certificate/key paths reject symlinks and reload safely via regular-file checks.
+- **Routing kill-switch & ACLs**: When an exit node is active on Linux, `table 5280` and RPDB `5267` enforce fail-closed IPv6 blackhole/unreachable rules while allowing LAN exceptions only when explicitly permitted via `--exit-node-allow-lan-access`. Peer traffic passes through `ts_packetfilter` (`LockdownFilter` / BART rules) before delivery.

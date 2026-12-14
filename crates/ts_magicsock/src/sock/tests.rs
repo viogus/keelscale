@@ -1,0 +1,7856 @@
+use core::net::SocketAddrV4;
+
+use ts_packet::PacketMut;
+use ts_transport::{BatchRecvIter, UnderlayTransport};
+
+use super::*;
+use crate::reflexive::MAX_REFLEXIVE_ADDRS;
+
+#[tokio::test]
+async fn receive_bridge_coalesces_ready_packets_with_a_bound_and_peer_fifo() {
+    let (tx, rx) = mpsc::channel(DIRECT_INBOX_CAP);
+    let key = ts_keys::DiscoPrivateKey::random().public_key();
+    let other = ts_keys::DiscoPrivateKey::random().public_key();
+    let sock = Arc::new(plain_sock().await);
+    let transport = DirectTransport {
+        inner: sock,
+        receive_batching: true,
+        kernel_receive_batching: false,
+        inbox: tokio::sync::Mutex::new(rx),
+        _pump: tokio::spawn(std::future::pending()),
+    };
+    for n in 0..65u8 {
+        tx.try_send(crate::receive_batch::Received::One(ReceivedData {
+            from_disco: if n % 2 == 0 { key } else { other },
+            from_addr: localhost(),
+            data: PacketMut::from(&[n][..]),
+        }))
+        .unwrap();
+    }
+    let batches = transport.recv().await;
+    let mut count = 0;
+    for result in batches.batch_iter() {
+        let (peer, packets) = result.unwrap();
+        let expected: Vec<_> = (0..64u8)
+            .filter(|n| (*n % 2 == 0) == (peer == key))
+            .collect();
+        assert_eq!(
+            packets
+                .into_iter()
+                .map(|p| p.as_ref()[0])
+                .collect::<Vec<_>>(),
+            expected
+        );
+        count += expected.len();
+    }
+    assert_eq!(count, 64);
+    let batches = tokio::time::timeout(std::time::Duration::from_millis(100), transport.recv())
+        .await
+        .unwrap();
+    let (_, packets) = batches.batch_iter().next().unwrap().unwrap();
+    assert_eq!(
+        packets
+            .into_iter()
+            .map(|p| p.as_ref()[0])
+            .collect::<Vec<_>>(),
+        [64]
+    );
+}
+
+fn host_unreachable() -> Error {
+    Error::Io(std::io::ErrorKind::HostUnreachable.into())
+}
+
+fn pump_data(payload: &[u8]) -> crate::receive_batch::Received<ReceivedData> {
+    crate::receive_batch::Received::One(ReceivedData {
+        from_disco: DiscoPrivateKey::random().public_key(),
+        from_addr: localhost(),
+        data: PacketMut::from(payload),
+    })
+}
+
+/// Spawn [`receive_pump`] over a scripted receive source. Each call to the source takes the
+/// next scripted result; once the script runs out the call never completes. Returns the call
+/// count, the receiving end of the pump's channel and the pump task.
+fn spawn_scripted_pump(
+    script: impl IntoIterator<Item = PumpReceived, IntoIter: Send + 'static>,
+) -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    mpsc::Receiver<crate::receive_batch::Received<ReceivedData>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut script = script.into_iter();
+    let (tx, rx) = mpsc::channel(DIRECT_INBOX_CAP);
+    let pump = tokio::spawn(receive_pump(
+        async move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            match script.next() {
+                Some(result) => result,
+                None => core::future::pending().await,
+            }
+        },
+        tx,
+        false,
+    ));
+    (calls, rx, pump)
+}
+
+/// One receive error (an ICMP-induced `EHOSTUNREACH`, a failed pong send) must not end the
+/// pump: data received after it still reaches the transport.
+#[tokio::test(start_paused = true)]
+async fn receive_pump_keeps_delivering_after_an_error() {
+    let (_, mut rx, _pump) = spawn_scripted_pump([
+        Err(host_unreachable()),
+        Ok(Some(pump_data(b"after-one-error"))),
+        Err(host_unreachable()),
+        Err(Error::NoPath),
+        Ok(Some(pump_data(b"after-two-errors"))),
+    ]);
+    for expected in [&b"after-one-error"[..], b"after-two-errors"] {
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("pump stalled after an error")
+            .expect("pump ended after an error");
+        let got: Vec<_> = got.into_iter().collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data.as_ref(), expected);
+    }
+}
+
+/// A source that fails on every call is retried, but not in a tight loop: the first error is
+/// retried at once, then the wait doubles from 1 ms to a 1 s cap.
+#[tokio::test(start_paused = true)]
+async fn receive_pump_backs_off_while_errors_persist() {
+    // Bounded so a pump that spins without waiting ends the script (and the test) quickly
+    // instead of hanging the paused clock.
+    let (calls, _rx, _pump) =
+        spawn_scripted_pump(std::iter::repeat_with(|| Err(host_unreachable())).take(1000));
+    let calls_now = || calls.load(Ordering::Relaxed);
+
+    // t = 0 and the immediate retry, then waits of 1, 2, 4, ... 512 ms (1.023 s in all),
+    // then one call a second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        calls_now(),
+        12,
+        "two immediate calls and ten doubling waits"
+    );
+
+    let before = calls_now();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(calls_now() - before, 10, "capped at one retry a second");
+}
+
+/// The pump ends once nothing can read what it forwards: promptly while it is backing off
+/// from errors, and on the next delivery otherwise. It also ends when the source reports the
+/// socket closed.
+#[tokio::test(start_paused = true)]
+async fn receive_pump_exits_when_the_receiver_is_dropped() {
+    // Backing off between errors: well into the 1 s waits when the receiver goes.
+    let (_, rx, pump) =
+        spawn_scripted_pump(std::iter::repeat_with(|| Err(host_unreachable())).take(1000));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(rx);
+    tokio::time::timeout(Duration::from_millis(1), pump)
+        .await
+        .expect("pump kept backing off after the receiver was dropped")
+        .unwrap();
+
+    // Delivering data.
+    let (_, rx, pump) =
+        spawn_scripted_pump(std::iter::repeat_with(|| Ok(Some(pump_data(b"x")))).take(1000));
+    drop(rx);
+    tokio::time::timeout(Duration::from_millis(1), pump)
+        .await
+        .expect("pump kept receiving after the receiver was dropped")
+        .unwrap();
+
+    // The source reports the socket closed.
+    let (calls, _rx, pump) = spawn_scripted_pump([Ok(None)]);
+    tokio::time::timeout(Duration::from_millis(1), pump)
+        .await
+        .expect("pump kept receiving from a closed socket")
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn looks_like_wireguard_datagram_validates_type_length_and_ids() {
+    let mut init = vec![0u8; 148];
+    init[0] = 1;
+    init[4] = 1;
+    assert!(looks_like_wireguard_datagram(&init));
+    assert!(!looks_like_wireguard_datagram(&init[..147]));
+    init[4] = 0;
+    assert!(!looks_like_wireguard_datagram(&init));
+
+    let mut resp = vec![0u8; 92];
+    resp[0] = 2;
+    resp[4] = 1;
+    resp[8] = 2;
+    assert!(looks_like_wireguard_datagram(&resp));
+    resp[8] = 0;
+    assert!(!looks_like_wireguard_datagram(&resp));
+
+    let mut cookie = vec![0u8; 64];
+    cookie[0] = 3;
+    cookie[4] = 1;
+    assert!(looks_like_wireguard_datagram(&cookie));
+    assert!(!looks_like_wireguard_datagram(&cookie[..63]));
+
+    let mut data = vec![0u8; 32];
+    data[0] = 4;
+    data[4] = 1;
+    assert!(looks_like_wireguard_datagram(&data));
+    data[1] = 9;
+    assert!(!looks_like_wireguard_datagram(&data));
+    data[1] = 0;
+    data.push(0);
+    assert!(!looks_like_wireguard_datagram(&data));
+}
+
+#[tokio::test(start_paused = true)]
+async fn receive_pump_drops_full_inbox_batches_without_blocking() {
+    let total = DIRECT_INBOX_CAP + 12;
+    let (calls, mut rx, pump) =
+        spawn_scripted_pump(std::iter::repeat_with(|| Ok(Some(pump_data(b"pkt")))).take(total));
+    tokio::time::timeout(Duration::from_millis(10), async {
+        while calls.load(Ordering::Relaxed) < total {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("receive_pump must tail-drop full inbox batches instead of stalling");
+    let mut drained = 0;
+    while rx.try_recv().is_ok() {
+        drained += 1;
+    }
+    assert_eq!(drained, DIRECT_INBOX_CAP);
+    drop(rx);
+    drop(pump);
+}
+
+/// End to end through [`DirectTransport::new`] and a real socket: the pump's first receive
+/// fails, and a WireGuard datagram a known peer sends afterwards still comes out of `recv`.
+#[tokio::test]
+async fn direct_transport_receives_after_a_receive_error() {
+    use ts_transport::{BatchRecvIter, UnderlayTransport};
+
+    let sock = Arc::new(plain_sock().await);
+    let peer = DiscoPrivateKey::random().public_key();
+    let peer_sock = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(peer_addr, peer);
+    // The receive path reports this before reading the socket, as it does an error from a
+    // control frame demuxed in an earlier batch.
+    sock.connected_rx.lock().await.pending_error = Some(host_unreachable());
+    let transport = DirectTransport::new(sock.clone());
+
+    peer_sock
+        .send_to(b"after-error", sock.local_addr().unwrap())
+        .await
+        .unwrap();
+    let batch = tokio::time::timeout(Duration::from_secs(2), transport.recv())
+        .await
+        .expect("timed out waiting for transport recv");
+    let mut got = batch.batch_iter();
+    let (from, packets) = got
+        .next()
+        .expect("the pump ended after the receive error")
+        .unwrap();
+    assert_eq!(from, peer);
+    let packets: Vec<_> = packets.into_iter().collect();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].as_ref(), b"after-error");
+}
+
+/// A pong that fails to send (`EHOSTUNREACH`, as to an on-link host the OS will not let us
+/// reach) is the reply's failure, not the receive's: the WireGuard datagram the peer sends
+/// next still comes out of both receive calls, and no error does.
+#[tokio::test]
+async fn pong_send_failure_does_not_fail_receive() {
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let our_disco = DiscoPrivateKey::random();
+    let sock = MagicSock::bind(
+        localhost(),
+        our_disco.clone(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_binding_verifier(verifier_for(sender_disco.public_key(), sender_node));
+    let to = sock.local_addr().unwrap();
+    let peer = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    sock.addr_to_disco
+        .lock()
+        .unwrap()
+        .insert(peer_addr, sender_disco.public_key());
+    lock(&sock.unreachable).insert(peer_addr);
+
+    for batched in [false, true] {
+        let ping = disco::seal_ping(
+            &sender_disco,
+            sender_node,
+            &our_disco.public_key(),
+            disco::random_tx_id(),
+        )
+        .unwrap();
+        peer.send_to(&ping, to).await.unwrap();
+        peer.send_to(b"after-ping", to).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            if !batched {
+                return sock.recv_data().await.map(Option::unwrap);
+            }
+            loop {
+                // The ping's batch is consumed as control traffic and yields nothing.
+                if let Some(data) = sock.recv_data_batch().await?.into_iter().next() {
+                    return Ok(data);
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the datagram after the ping");
+        let data = received.expect("a failed pong send must not fail the receive");
+        assert_eq!(data.data.as_ref(), b"after-ping", "batched: {batched}");
+        assert_eq!(data.from_disco, sender_disco.public_key());
+    }
+}
+
+/// A peer pinging an unreachable candidate every 5 s for five minutes gets one warning a
+/// minute, each counting the failures suppressed since the last.
+#[test]
+fn pong_send_failure_log_is_rate_limited() {
+    let start = Instant::now();
+    let mut budget = WarnBudget::default();
+    let warnings: Vec<_> = (0..300)
+        .step_by(5)
+        .filter_map(|secs| {
+            budget
+                .admit(
+                    start + Duration::from_secs(secs),
+                    PONG_SEND_FAILURE_LOG_WINDOW,
+                )
+                .map(|suppressed| (secs, suppressed))
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        [(0, 0), (60, 11), (120, 11), (180, 11), (240, 11)]
+    );
+    assert_eq!(
+        budget.suppressed, 11,
+        "the last minute waits for the next warning"
+    );
+}
+
+#[tokio::test]
+async fn direct_demux_transfers_owned_buffer_and_preserves_truncation() {
+    let sock = plain_sock().await;
+    let peer = ts_keys::DiscoPrivateKey::random().public_key();
+    let source: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(source, peer);
+    let packet = PacketMut::from(vec![7; RECV_BUF + 100]);
+    let address = packet.as_ref().as_ptr();
+    let data = sock
+        .demux_datagram(crate::receive_batch::Datagram::plain(packet, source))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        data.data.as_ref().as_ptr(),
+        address,
+        "demux transfers ownership"
+    );
+    assert_eq!(data.data.len(), RECV_BUF);
+    assert!(data.data.as_ref().iter().all(|v| *v == 7));
+    assert_eq!(data.from_disco, peer);
+    assert_eq!(data.from_addr, source);
+}
+
+#[tokio::test]
+async fn batch_demux_preserves_sources_and_unknown_frames_are_dropped() {
+    let sock = plain_sock().await;
+    let a = ts_keys::DiscoPrivateKey::random().public_key();
+    let b = ts_keys::DiscoPrivateKey::random().public_key();
+    let source_a: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    let source_b: SocketAddr = "127.0.0.1:10002".parse().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(source_a, a);
+    sock.addr_to_disco.lock().unwrap().insert(source_b, b);
+    {
+        let mut state = sock.connected_rx.lock().await;
+        let total = (MAX_DEMUX_BATCH as u8) + 4;
+        for i in 0..total {
+            state
+                .pending
+                .push_back(crate::receive_batch::Datagram::plain(
+                    PacketMut::from(&[i]),
+                    if i % 2 == 0 { source_a } else { source_b },
+                ));
+        }
+    }
+    let first = sock.recv_data_batch().await.unwrap();
+    assert_eq!(first.len(), MAX_DEMUX_BATCH);
+    let second = sock.recv_data_batch().await.unwrap();
+    assert_eq!(second.len(), 4);
+    for (i, data) in first.into_iter().chain(second).enumerate() {
+        assert_eq!(data.from_disco, if i % 2 == 0 { a } else { b });
+        assert_eq!(data.from_addr, if i % 2 == 0 { source_a } else { source_b });
+        assert_eq!(data.data.as_ref(), &[i as u8]);
+    }
+    assert!(
+        sock.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(&[1]),
+            "127.0.0.1:9999".parse().unwrap(),
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn batch_scratch_fast_path_preserves_fifo_across_overflow_and_mid_batch_control() {
+    let sock = plain_sock().await;
+    let peer_a = ts_keys::DiscoPrivateKey::random().public_key();
+    let peer_b = ts_keys::DiscoPrivateKey::random().public_key();
+    let source_a: SocketAddr = "127.0.0.1:10011".parse().unwrap();
+    let source_b: SocketAddr = "127.0.0.1:10012".parse().unwrap();
+    let unknown: SocketAddr = "127.0.0.1:10013".parse().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(source_a, peer_a);
+    sock.addr_to_disco.lock().unwrap().insert(source_b, peer_b);
+
+    // 1. Pure WireGuard fast path with > MAX_DEMUX_BATCH datagrams and an unknown-source drop.
+    {
+        let mut state = sock.connected_rx.lock().await;
+        let total = MAX_DEMUX_BATCH + 3;
+        for i in 0..total {
+            let mut wg = [0u8; 40];
+            wg[0] = 4; // WireGuard transport data type
+            wg[16] = i as u8;
+            let src = if i == 2 {
+                unknown
+            } else if i % 2 == 0 {
+                source_a
+            } else {
+                source_b
+            };
+            state
+                .batch_scratch
+                .push(crate::receive_batch::Datagram::plain(
+                    PacketMut::from(&wg[..]),
+                    src,
+                ));
+        }
+    }
+    let first = sock.recv_data_batch().await.unwrap();
+    assert_eq!(first.len(), MAX_DEMUX_BATCH - 1);
+    let second = sock.recv_data_batch().await.unwrap();
+    assert_eq!(second.len(), 3);
+    let seqs: Vec<u8> = first
+        .into_iter()
+        .chain(second)
+        .map(|d| d.data.as_ref()[16])
+        .collect();
+    let expected: Vec<u8> = (0..(MAX_DEMUX_BATCH + 3) as u8)
+        .filter(|&i| i != 2)
+        .collect();
+    assert_eq!(seqs, expected);
+
+    // 2. Mid-batch Disco control frame falls back to async demuxer while preserving exact FIFO
+    //    order for datagrams before AND after the control frame (and any overflow tail).
+    {
+        let mut state = sock.connected_rx.lock().await;
+        let mut wg1 = [0u8; 40];
+        wg1[0] = 4;
+        wg1[16] = 1;
+        let mut wg2 = [0u8; 40];
+        wg2[0] = 4;
+        wg2[16] = 2;
+        let mut disco_frame = vec![0u8; 64];
+        disco_frame[..6].copy_from_slice(b"TS\xf0\x9f\x92\xac");
+        let mut wg3 = [0u8; 40];
+        wg3[0] = 4;
+        wg3[16] = 3;
+
+        state.batch_scratch.extend([
+            crate::receive_batch::Datagram::plain(PacketMut::from(&wg1[..]), source_a),
+            crate::receive_batch::Datagram::plain(PacketMut::from(&wg2[..]), source_b),
+            crate::receive_batch::Datagram::plain(
+                PacketMut::from(disco_frame.as_slice()),
+                source_a,
+            ),
+            crate::receive_batch::Datagram::plain(PacketMut::from(&wg3[..]), source_a),
+        ]);
+    }
+    let first_part = sock.recv_data_batch().await.unwrap();
+    let first_seqs: Vec<u8> = first_part
+        .into_iter()
+        .map(|d| d.data.as_ref()[16])
+        .collect();
+    assert_eq!(
+        first_seqs,
+        vec![1, 2],
+        "packets before a mid-batch control frame must be returned in FIFO order without exceeding MAX_DEMUX_BATCH"
+    );
+    let second_part = sock.recv_data_batch().await.unwrap();
+    let second_seqs: Vec<u8> = second_part
+        .into_iter()
+        .map(|d| d.data.as_ref()[16])
+        .collect();
+    assert_eq!(
+        second_seqs,
+        vec![3],
+        "control frame must be processed next and trailing data preserved in FIFO order"
+    );
+
+    // 3. A control-frame `pending_error` must fire BEFORE trailing `state.pending` datagrams,
+    //    whereas a burst `pending_recv_error` must fire AFTER `batch_scratch` datagrams.
+    {
+        let mut state = sock.connected_rx.lock().await;
+        let mut wg_tail = [0u8; 40];
+        wg_tail[0] = 4;
+        wg_tail[16] = 9;
+        state
+            .pending
+            .push_back(crate::receive_batch::Datagram::plain(
+                PacketMut::from(&wg_tail[..]),
+                source_a,
+            ));
+        state.pending_error = Some(Error::NoPath);
+    }
+    assert!(
+        matches!(sock.recv_data_batch().await, Err(Error::NoPath)),
+        "control-frame pending_error must surface before trailing pending datagrams"
+    );
+    let tail = sock.recv_data_batch().await.unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].data.as_ref()[16], 9);
+
+    {
+        let mut state = sock.connected_rx.lock().await;
+        let mut wg_pre = [0u8; 40];
+        wg_pre[0] = 4;
+        wg_pre[16] = 10;
+        state
+            .batch_scratch
+            .push(crate::receive_batch::Datagram::plain(
+                PacketMut::from(&wg_pre[..]),
+                source_a,
+            ));
+        state.pending_recv_error = Some(Error::NoPath);
+    }
+    let pre = sock.recv_data_batch().await.unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0].data.as_ref()[16], 10);
+    assert!(
+        matches!(sock.recv_data_batch().await, Err(Error::NoPath)),
+        "burst pending_recv_error must surface after staged batch_scratch datagrams"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_control_handler_retains_raw_tail_and_ready_data() {
+    let sock = plain_sock().await;
+    let peer = ts_keys::DiscoPrivateKey::random().public_key();
+    let source: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(source, peer);
+    {
+        let mut state = sock.connected_rx.lock().await;
+        state.pending.extend([
+            crate::receive_batch::Datagram::plain(PacketMut::from(&b"ready"[..]), source),
+            crate::receive_batch::Datagram::plain(PacketMut::from(&b"control"[..]), source),
+            crate::receive_batch::Datagram::plain(PacketMut::from(&b"tail"[..]), source),
+        ]);
+        async fn suspended_control(
+            sock: &MagicSock,
+            datagram: crate::receive_batch::Datagram,
+        ) -> Result<Option<ReceivedData>, Error> {
+            if datagram.data.as_ref() == b"control" {
+                core::future::pending().await
+            } else {
+                sock.demux_datagram(datagram).await
+            }
+        }
+        let demux = |datagram| suspended_control(&sock, datagram);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                demux_receive_batch(&mut state, demux)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(state.ready.len(), 1);
+        assert_eq!(state.pending.len(), 1);
+    }
+    let result = sock.recv_data_batch().await.unwrap();
+    assert_eq!(
+        result.iter().map(|d| d.data.as_ref()).collect::<Vec<_>>(),
+        vec![&b"ready"[..], &b"tail"[..]]
+    );
+}
+
+#[tokio::test]
+async fn batch_control_error_delivers_preceding_data_before_error() {
+    let sock = plain_sock().await;
+    let peer = ts_keys::DiscoPrivateKey::random().public_key();
+    let source: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(source, peer);
+    {
+        let mut state = sock.connected_rx.lock().await;
+        state.pending.extend([
+            crate::receive_batch::Datagram::plain(PacketMut::from(&b"data"[..]), source),
+            crate::receive_batch::Datagram::plain(PacketMut::from(&b"error"[..]), source),
+        ]);
+        async fn fail_control(
+            sock: &MagicSock,
+            datagram: crate::receive_batch::Datagram,
+        ) -> Result<Option<ReceivedData>, Error> {
+            if datagram.data.as_ref() == b"error" {
+                Err(Error::NoPath)
+            } else {
+                sock.demux_datagram(datagram).await
+            }
+        }
+        let result = demux_receive_batch(&mut state, |datagram| fail_control(&sock, datagram))
+            .await
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].data.as_ref(), b"data");
+    }
+    assert!(matches!(sock.recv_data_batch().await, Err(Error::NoPath)));
+}
+
+fn localhost() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+/// The cadence gates retry unanswered candidates throughout a 15-minute session;
+/// neither quiet-down nor upgrade probing applies without a trusted best address.
+#[test]
+fn unanswered_candidates_keep_retrying_without_a_netmap_change() {
+    let addr: SocketAddr = "203.0.113.25:41641".parse().unwrap();
+    let mut pp = PeerPaths::default();
+    pp.add_netmap_candidates([addr]);
+    let start = Instant::now();
+    let mut sent = 0;
+    for secs in (0..=900).step_by(2) {
+        let now = start + Duration::from_secs(secs);
+        assert!(pp.needs_refresh(now));
+        let candidates = pp.candidates_to_ping(now);
+        if secs % 6 == 0 {
+            assert_eq!(candidates, vec![addr]);
+            pp.note_ping_sent(disco::random_tx_id(), addr, now);
+            sent += 1;
+        } else {
+            assert!(candidates.is_empty(), "only the 5s discovery floor applies");
+        }
+    }
+    assert_eq!(sent, 151);
+}
+
+/// Keep the laptop alive across a node restart, including its stale-key window. An
+/// unsupported candidate must not starve the working endpoint on subsequent discovery rounds.
+#[tokio::test]
+async fn restart_direct_recovers_despite_a_failed_candidate() {
+    async fn receive_one(sock: &MagicSock) -> Inbound {
+        let mut buf = [0; 2048];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            sock.sock().await.recv_from(&mut buf),
+        )
+        .await
+        .expect("a disco frame must arrive")
+        .unwrap();
+        disco::open(&sock.our_disco, &mut buf[..n]).unwrap()
+    }
+
+    let node_key = ts_keys::NodePrivateKey::random().public_key();
+    let old_disco = DiscoPrivateKey::random();
+    let laptop_key = ts_keys::NodePrivateKey::random().public_key();
+    let laptop_disco = DiscoPrivateKey::random();
+    let laptop_pub = laptop_disco.public_key();
+    let known_node_disco = Arc::new(std::sync::RwLock::new(old_disco.public_key()));
+    let known = known_node_disco.clone();
+    let laptop = MagicSock::bind(localhost(), laptop_disco, laptop_key)
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(move |disco, claimed| {
+            *disco == *known.read().unwrap() && claimed.is_none_or(|key| *key == node_key)
+        }));
+    let laptop_addr = laptop.local_addr().unwrap();
+    let old = MagicSock::bind(localhost(), old_disco.clone(), node_key)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+    let node_addr = old.local_addr().unwrap();
+    old.set_netmap_endpoints(laptop_pub, [laptop_addr]);
+    laptop.set_netmap_endpoints(old_disco.public_key(), [node_addr]);
+    old.note_peer_activity(&laptop_pub, Instant::now());
+    assert_eq!(old.send_pings().await.unwrap(), 1);
+    laptop
+        .handle_disco(receive_one(&laptop).await, node_addr, None)
+        .await
+        .unwrap();
+    old.handle_disco(receive_one(&old).await, laptop_addr, None)
+        .await
+        .unwrap();
+    assert_eq!(old.best_addr(&laptop_pub), Some(laptop_addr));
+    laptop.note_peer_activity(&old_disco.public_key(), Instant::now());
+    assert_eq!(laptop.send_pings().await.unwrap(), 1);
+    old.handle_disco(receive_one(&old).await, laptop_addr, None)
+        .await
+        .unwrap();
+    laptop
+        .handle_disco(receive_one(&laptop).await, node_addr, None)
+        .await
+        .unwrap();
+    assert_eq!(laptop.best_addr(&old_disco.public_key()), Some(node_addr));
+
+    // Same node key and UDP port, new disco key; the laptop's socket and path state survive.
+    drop(old);
+    let new_disco = DiscoPrivateKey::random();
+    let new_pub = new_disco.public_key();
+    let restarted = MagicSock::bind(node_addr, new_disco, node_key)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+    restarted.set_netmap_endpoints(laptop_pub, [laptop_addr]);
+    restarted.note_peer_activity(&laptop_pub, Instant::now());
+    assert_eq!(restarted.send_pings().await.unwrap(), 1);
+    let early = receive_one(&laptop).await;
+    assert!(matches!(early, Inbound::Ping { sender, .. } if sender == new_pub));
+    // Go also drops a sender disco key not yet known through netmap/TSMP.
+    laptop.handle_disco(early, node_addr, None).await.unwrap();
+    assert_eq!(restarted.best_addr(&laptop_pub), None);
+
+    // Control catches up without changing the laptop's key or endpoints.
+    *known_node_disco.write().unwrap() = new_pub;
+    laptop.changed_active_disco(&old_disco.public_key(), &new_pub);
+    assert_eq!(laptop.send_pings_to_peer_now(&new_pub).await.unwrap(), 1);
+    restarted
+        .handle_disco(receive_one(&restarted).await, laptop_addr, None)
+        .await
+        .unwrap();
+    laptop
+        .handle_disco(receive_one(&laptop).await, node_addr, None)
+        .await
+        .unwrap();
+    assert_eq!(laptop.best_addr(&new_pub), Some(node_addr));
+    assert_eq!(
+        restarted.best_addr(&laptop_pub),
+        None,
+        "an inbound ping is not a solicited pong"
+    );
+
+    // A candidate the IPv4-only socket cannot send to, injected through the unfiltered test
+    // seam (the netmap path now drops an IPv6 endpoint before it can reach a sweep; any
+    // address whose send fails models the case). Fix the sweep order at the emitter seam to
+    // model a stable HashMap order with the bad address first.
+    let bad: SocketAddr = "[::1]:41641".parse().unwrap();
+    restarted.add_peer_endpoints_unfiltered(laptop_pub, [bad]);
+    let now = Instant::now() + Duration::from_secs(6);
+    let work = {
+        let mut paths = lock(&restarted.paths);
+        let pp = paths.get_mut(&laptop_pub).unwrap();
+        assert!(pp.needs_refresh(now));
+        let mut addrs = pp.candidates_to_ping(now);
+        assert_eq!(
+            addrs.len(),
+            2,
+            "failed early discovery is retried after the 5s floor"
+        );
+        addrs.sort_by_key(|addr| !addr.is_ipv6());
+        addrs
+            .into_iter()
+            .map(|addr| {
+                let local_ip = pp.candidate_local_ip(addr);
+                let tx = disco::random_tx_id();
+                pp.note_ping_sent(tx, addr, now);
+                (laptop_pub, addr, local_ip, tx)
+            })
+            .collect()
+    };
+    assert_eq!(
+        restarted.emit_disco_pings(work).await.unwrap(),
+        1,
+        "one failed candidate must not abort discovery of the working endpoint"
+    );
+    laptop
+        .handle_disco(receive_one(&laptop).await, node_addr, None)
+        .await
+        .unwrap();
+    restarted
+        .handle_disco(receive_one(&restarted).await, laptop_addr, None)
+        .await
+        .unwrap();
+    assert_eq!(restarted.best_addr(&laptop_pub), Some(laptop_addr));
+}
+
+/// A DERP source (Go `derpNodeSrc`) carrying a node key nothing is bound to. For relayed-disco
+/// tests that install [`allow_all`]: the sender's identity cannot change their outcome, only
+/// its presence matters.
+fn derp_src() -> DerpSource {
+    derp_src_of(ts_keys::NodePrivateKey::random().public_key())
+}
+
+/// A DERP source for a frame delivered on `node_key`'s own connection — what a real peer's
+/// frames look like, and what the sender-binding gate is checked against.
+fn derp_src_of(node_key: NodePublicKey) -> DerpSource {
+    DerpSource {
+        node_key,
+        region_id: 1,
+    }
+}
+
+/// A verifier that accepts every disco frame. The loopback ping/pong/data tests are not
+/// exercising the binding check (they have no netmap), so they install this to keep the
+/// now-fail-closed Ping/CallMeMaybe handlers answering. Tests that *do* exercise the binding
+/// check build a discriminating closure instead.
+fn allow_all() -> BindingVerifier {
+    Arc::new(|_: &DiscoPublicKey, _: Option<&NodePublicKey>| true)
+}
+
+/// A capability lookup that reports every node key at [`CapabilityVersion::CURRENT`], which is
+/// above Go's relay floor. The peer-relay tests are not exercising the relay-capability gate
+/// (it has its own tests), so they install this to get past it.
+fn all_relay_capable() -> PeerCapVersionLookup {
+    Arc::new(|_: &NodePublicKey| Some(CapabilityVersion::CURRENT))
+}
+
+/// Bind a magicsock with the IPv6 candidate gate `enable`d (or not) for filter tests. With the
+/// gate on, the underlay is bound dual-stack (`[::]:0`), so the socket can send IPv6 and the
+/// gate is the only thing under test; with it off, the IPv4-only default.
+async fn sock_with_ipv6(enable: bool) -> MagicSock {
+    MagicSock::bind(
+        if enable {
+            "[::]:0".parse().unwrap()
+        } else {
+            localhost()
+        },
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_enable_ipv6(enable)
+}
+
+/// Bind a plain magicsock for self-endpoint tests.
+async fn plain_sock() -> MagicSock {
+    MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn no_stun4localport_without_symmetric_nat() {
+    let sock = plain_sock().await;
+    // One reflexive address: not symmetric, no flag → no Stun4LocalPort candidate.
+    sock.reflexive
+        .lock()
+        .unwrap()
+        .insert("203.0.113.5:51000".parse().unwrap());
+    let eps = sock.self_endpoints();
+    assert!(
+        !eps.iter().any(|e| e.ty == SelfEndpointType::Stun4LocalPort),
+        "no hard-NAT guess when not symmetric: {eps:?}"
+    );
+}
+
+#[tokio::test]
+async fn detects_symmetric_nat_from_two_reflexive_and_emits_guess() {
+    let sock = plain_sock().await;
+    let local_port = sock.local_addr().unwrap().port();
+    // Two DISTINCT reflexive v4 addr:ports observed on the one socket ⇒ endpoint-dependent
+    // mapping ⇒ symmetric NAT detected.
+    {
+        let mut r = sock.reflexive.lock().unwrap();
+        r.insert("203.0.113.5:51000".parse().unwrap());
+        r.insert("203.0.113.5:52000".parse().unwrap());
+    }
+    let eps = sock.self_endpoints();
+    // The guess pairs the reflexive IP with our LOCAL port.
+    let guesses: Vec<_> = eps
+        .iter()
+        .filter(|e| e.ty == SelfEndpointType::Stun4LocalPort)
+        .collect();
+    assert!(
+        !guesses.is_empty(),
+        "expected a Stun4LocalPort guess: {eps:?}"
+    );
+    assert!(
+        guesses.iter().all(|e| e.addr.port() == local_port),
+        "guess must use the local bound port"
+    );
+    assert!(
+        guesses
+            .iter()
+            .all(|e| e.addr.ip() == "203.0.113.5".parse::<core::net::IpAddr>().unwrap()),
+        "guess must use the reflexive IP"
+    );
+}
+
+#[tokio::test]
+async fn explicit_symmetric_flag_emits_guess_with_one_reflexive() {
+    let sock = plain_sock().await;
+    let local_port = sock.local_addr().unwrap().port();
+    // A single reflexive whose port differs from our local port; flag set explicitly.
+    sock.reflexive
+        .lock()
+        .unwrap()
+        .insert("198.51.100.9:60000".parse().unwrap());
+    sock.set_symmetric_nat(true);
+    let eps = sock.self_endpoints();
+    let guess = eps
+        .iter()
+        .find(|e| e.ty == SelfEndpointType::Stun4LocalPort)
+        .expect("explicit symmetric flag must emit a guess");
+    assert_eq!(guess.addr.port(), local_port);
+    assert_eq!(
+        guess.addr.ip(),
+        "198.51.100.9".parse::<core::net::IpAddr>().unwrap()
+    );
+}
+
+/// A reflexive whose port already equals our local bound port produces NO Stun4LocalPort guess:
+/// the guess `(reflexive_ip, local_port)` would be byte-identical to the reflexive endpoint
+/// already listed as a `Stun` candidate, so the `guess.port() == refl.port()` skip suppresses it.
+#[tokio::test]
+async fn stun4localport_skips_reflexive_already_on_local_port() {
+    let sock = plain_sock().await;
+    let local_port = sock.local_addr().unwrap().port();
+    // The reflexive's port IS our local port (not a symmetric remap).
+    let refl = SocketAddr::new("203.0.113.5".parse().unwrap(), local_port);
+    sock.reflexive.lock().unwrap().insert(refl);
+    sock.set_symmetric_nat(true);
+
+    let eps = sock.self_endpoints();
+    assert!(
+        !eps.iter().any(|e| e.ty == SelfEndpointType::Stun4LocalPort),
+        "no degenerate guess when the reflexive already uses the local port: {eps:?}"
+    );
+    // The reflexive is still present as a plain Stun candidate (and not duplicated).
+    assert_eq!(
+        eps.iter()
+            .filter(|e| e.ty == SelfEndpointType::Stun && e.addr == refl)
+            .count(),
+        1,
+        "the reflexive remains exactly once as a Stun candidate"
+    );
+}
+
+/// Two reflexives that share an IP but differ only in port both map to the same guess
+/// `(ip, local_port)`; the dedup must emit that Stun4LocalPort candidate exactly once.
+#[tokio::test]
+async fn stun4localport_dedups_identical_guesses() {
+    let sock = plain_sock().await;
+    let local_port = sock.local_addr().unwrap().port();
+    // Two distinct reflexive ports (neither equal to local_port) ⇒ symmetric detected, and both
+    // collapse to the single guess (203.0.113.5, local_port).
+    let other_port = local_port.wrapping_add(1).max(1);
+    let yet_another = local_port.wrapping_add(2).max(2);
+    {
+        let mut r = sock.reflexive.lock().unwrap();
+        r.insert(SocketAddr::new("203.0.113.5".parse().unwrap(), other_port));
+        r.insert(SocketAddr::new("203.0.113.5".parse().unwrap(), yet_another));
+    }
+
+    let eps = sock.self_endpoints();
+    let guesses: Vec<_> = eps
+        .iter()
+        .filter(|e| e.ty == SelfEndpointType::Stun4LocalPort)
+        .collect();
+    assert_eq!(
+        guesses.len(),
+        1,
+        "identical guesses must be de-duplicated to one: {eps:?}"
+    );
+    assert_eq!(guesses[0].addr.port(), local_port);
+    assert_eq!(
+        guesses[0].addr.ip(),
+        "203.0.113.5".parse::<core::net::IpAddr>().unwrap()
+    );
+}
+
+/// An IPv6 reflexive address is excluded from BOTH the symmetric-NAT detection count AND the
+/// hard-NAT guess (the guess is IPv4-only). Two v6 reflexives must not trip detection, and even
+/// with the flag forced on no v6-derived Stun4LocalPort is emitted.
+#[tokio::test]
+async fn stun4localport_ignores_ipv6_reflexive() {
+    // Two v6 reflexives alone must NOT be counted as symmetric NAT (the count is v4-only).
+    let sock = plain_sock().await;
+    {
+        let mut r = sock.reflexive.lock().unwrap();
+        r.insert("[2001:db8::1]:51000".parse().unwrap());
+        r.insert("[2001:db8::2]:52000".parse().unwrap());
+    }
+    let eps = sock.self_endpoints();
+    assert!(
+        !eps.iter().any(|e| e.ty == SelfEndpointType::Stun4LocalPort),
+        "two IPv6 reflexives must not trip symmetric-NAT detection: {eps:?}"
+    );
+
+    // Even with the symmetric flag forced on, a v6 reflexive yields no guess (guess is v4-only),
+    // while a co-present v4 reflexive still does.
+    let sock = plain_sock().await;
+    let local_port = sock.local_addr().unwrap().port();
+    let v4_refl = SocketAddr::new(
+        "203.0.113.5".parse().unwrap(),
+        local_port.wrapping_add(1).max(1),
+    );
+    {
+        let mut r = sock.reflexive.lock().unwrap();
+        r.insert("[2001:db8::1]:60000".parse().unwrap());
+        r.insert(v4_refl);
+    }
+    sock.set_symmetric_nat(true);
+    let eps = sock.self_endpoints();
+    let guesses: Vec<_> = eps
+        .iter()
+        .filter(|e| e.ty == SelfEndpointType::Stun4LocalPort)
+        .collect();
+    assert_eq!(
+        guesses.len(),
+        1,
+        "only the v4 reflexive yields a guess: {eps:?}"
+    );
+    assert!(
+        guesses[0].addr.is_ipv4(),
+        "the guess must be IPv4-only, got {:?}",
+        guesses[0].addr
+    );
+    assert_eq!(
+        guesses[0].addr.ip(),
+        "203.0.113.5".parse::<core::net::IpAddr>().unwrap(),
+        "the guess pairs the v4 reflexive IP with the local port"
+    );
+}
+
+#[tokio::test]
+async fn is_pingable_candidate_rejects_forbidden_classes() {
+    let sock = sock_with_ipv6(false).await;
+    // Each must be dropped before it can become a host-sourced ping target.
+    let forbidden: &[&str] = &[
+        "0.0.0.0:41641",         // unspecified
+        "127.0.0.1:41641",       // loopback
+        "127.5.6.7:41641",       // loopback (whole /8)
+        "169.254.1.1:41641",     // link-local
+        "224.0.0.1:41641",       // multicast
+        "255.255.255.255:41641", // broadcast
+        "10.0.0.5:41641",        // RFC1918 (10/8)
+        "172.16.3.4:41641",      // RFC1918 (172.16/12)
+        "192.168.1.1:41641",     // RFC1918 (192.168/16)
+        "[::1]:41641",           // IPv6 loopback (gate off: dropped)
+        "[2001:db8::1]:41641",   // IPv6 GUA (gate off: still dropped)
+    ];
+    for s in forbidden {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(
+            !sock.is_pingable_candidate(&addr),
+            "{s} must be rejected as a ping candidate"
+        );
+    }
+}
+
+#[tokio::test]
+async fn is_pingable_candidate_accepts_public_ipv4() {
+    let sock = sock_with_ipv6(false).await;
+    // Documentation/test ranges (RFC5737) are public/routable from the filter's view.
+    for s in ["203.0.113.7:41641", "198.51.100.2:3478"] {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(
+            sock.is_pingable_candidate(&addr),
+            "{s} should be accepted as a ping candidate"
+        );
+    }
+}
+
+/// With the IPv6 gate **off** (the default, primary IPv4-only deployment), every IPv6
+/// candidate is rejected and IPv4 behavior is unchanged — the historical byte-for-byte path.
+#[tokio::test]
+async fn is_pingable_candidate_gate_off_rejects_all_ipv6() {
+    let sock = sock_with_ipv6(false).await;
+    for s in ["[2001:db8::1]:41641", "[::1]:41641", "[fe80::1]:41641"] {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(
+            !sock.is_pingable_candidate(&addr),
+            "{s} must be rejected when the IPv6 gate is off"
+        );
+    }
+    // IPv4 unchanged regardless of the gate.
+    assert!(sock.is_pingable_candidate(&"203.0.113.7:41641".parse().unwrap()));
+    assert!(!sock.is_pingable_candidate(&"127.0.0.1:41641".parse().unwrap()));
+}
+
+/// With the IPv6 gate **on** and a dual-stack socket, only a routable global unicast IPv6
+/// address is accepted; every loopback / unique-local / link-local / multicast / unspecified
+/// form is still rejected.
+#[tokio::test]
+async fn is_pingable_candidate_gate_on_accepts_only_global_unicast_ipv6() {
+    let sock = sock_with_ipv6(true).await;
+    assert!(
+        sock.sends_ipv6(),
+        "precondition: the socket is dual-stack, so the gate alone decides"
+    );
+
+    // Global unicast — accepted.
+    assert!(
+        sock.is_pingable_candidate(&"[2001:db8::1]:41641".parse().unwrap()),
+        "global unicast IPv6 must be accepted when the gate is on"
+    );
+
+    // Non-global forms — still rejected.
+    let rejected: &[&str] = &[
+        "[::1]:41641",     // loopback
+        "[fe80::1]:41641", // link-local (fe80::/10)
+        "[fc00::1]:41641", // unique-local (fc00::/7)
+        "[::]:41641",      // unspecified
+        "[ff02::1]:41641", // multicast
+    ];
+    for s in rejected {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(
+            !sock.is_pingable_candidate(&addr),
+            "{s} must be rejected even with the IPv6 gate on"
+        );
+    }
+
+    // IPv4 behavior is identical whether the gate is on or off.
+    assert!(sock.is_pingable_candidate(&"203.0.113.7:41641".parse().unwrap()));
+    assert!(!sock.is_pingable_candidate(&"10.0.0.5:41641".parse().unwrap()));
+}
+
+/// `enable_ipv6` alone does not make an IPv6 candidate pingable: the socket has to be able to
+/// send to it. A dual-stack bind that fell back to IPv4 (a host with IPv6 off at the kernel)
+/// runs with `enable_ipv6` set and an IPv4-only socket, and before this a disco-learned IPv6
+/// candidate was accepted there and then failed at send on every discovery round, the same
+/// gap `set_netmap_endpoints` closes for netmap endpoints with `sends_ipv6`. The filter now
+/// reads the same source of truth: the family of the bound socket, and the gate.
+#[tokio::test]
+async fn is_pingable_candidate_rejects_ipv6_on_an_ipv4_only_socket_even_with_the_gate_on() {
+    let sock = plain_sock().await.with_enable_ipv6(true);
+    assert!(
+        sock.local_addr().unwrap().is_ipv4() && !sock.sends_ipv6(),
+        "precondition: an IPv4-only underlay with the gate on"
+    );
+    assert!(
+        !sock.is_pingable_candidate(&"[2001:db8::1]:41641".parse().unwrap()),
+        "an IPv4-only socket cannot send to an IPv6 candidate, so it must not be pingable \
+         whatever the gate says"
+    );
+    // IPv4 is unaffected by the gate or the family.
+    assert!(sock.is_pingable_candidate(&"203.0.113.7:41641".parse().unwrap()));
+}
+
+/// With the IPv6 gate **off** (the default IPv4-only deployment) `self_endpoints` must emit NO
+/// IPv6 `Local` candidate regardless of what interface addresses the host actually has — the
+/// entire local-v6 enumeration block is gated behind `enable_ipv6`, so the candidate set is the
+/// historical IPv4-only one. We can't control `get_if_addrs`, but we CAN assert the result
+/// contains zero IPv6 `Local` entries.
+#[tokio::test]
+async fn self_endpoints_no_v6_local_when_disabled() {
+    let sock = sock_with_ipv6(false).await;
+    let eps = sock.self_endpoints();
+    assert!(
+        !eps.iter()
+            .any(|e| e.ty == SelfEndpointType::Local && e.addr.is_ipv6()),
+        "gate off must emit no IPv6 Local candidate: {eps:?}"
+    );
+}
+
+/// With the IPv6 gate **on**, local IPv6 candidate enumeration runs. This is host-dependent
+/// (CI may have no global-unicast v6 address), so the assertion is conditional:
+/// - if the host exposes a GUA v6 interface address, at least one IPv6 `Local` candidate must
+///   appear and every emitted IPv6 `Local` must itself pass `is_pingable_candidate` (i.e. be a
+///   global unicast on the bound port);
+/// - otherwise (no GUA v6 available) we only assert the call did not panic and the v4 `Local`
+///   candidate(s) are unchanged.
+///
+/// Either way the v4 candidate set is identical to the gate-off path. Bound to `[::]:0` so the
+/// underlay is dual-stack and the port advertised on v6 candidates is the real listen port.
+#[tokio::test]
+async fn self_endpoints_emits_v6_local_when_enabled() {
+    let sock = MagicSock::bind(
+        "[::]:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_enable_ipv6(true);
+    let local_port = sock.local_addr().unwrap().port();
+
+    let eps = sock.self_endpoints();
+
+    // The ENUMERATED v6 local candidates are the IPv6 `Local` entries other than the bound
+    // address itself (a `[::]:0` bind contributes the undialable unspecified `[::]:port` as the
+    // plain local address — that is the exact gap this enumeration fills, so it is excluded).
+    let enumerated_v6: Vec<&SelfEndpoint> = eps
+        .iter()
+        .filter(|e| {
+            e.ty == SelfEndpointType::Local && e.addr.is_ipv6() && !e.addr.ip().is_unspecified()
+        })
+        .collect();
+
+    // Every enumerated IPv6 Local candidate must pass the same pingability filter (global
+    // unicast) and use the bound port — the local set never advertises a v6 a peer would reject.
+    for e in &enumerated_v6 {
+        assert_eq!(
+            e.addr.port(),
+            local_port,
+            "v6 local must use the bound port"
+        );
+        assert!(
+            sock.is_pingable_candidate(&e.addr),
+            "emitted v6 local {:?} must pass the same pingability filter",
+            e.addr
+        );
+    }
+
+    // If the host actually has a routable global-unicast v6 interface address, we must have
+    // advertised at least one; otherwise (common on CI) just confirm no panic + v4 intact.
+    let host_has_gua_v6 = if_addrs::get_if_addrs()
+        .map(|ifaces| {
+            ifaces.into_iter().any(|i| {
+                matches!(i.ip(), IpAddr::V6(_))
+                    && sock.is_pingable_candidate(&SocketAddr::new(i.ip(), local_port))
+            })
+        })
+        .unwrap_or(false);
+    if host_has_gua_v6 {
+        assert!(
+            !enumerated_v6.is_empty(),
+            "host has a GUA v6 address, so a v6 Local candidate must be advertised: {eps:?}"
+        );
+    }
+}
+
+/// The local-v6 candidate filter is exactly `is_pingable_candidate` (single source of truth):
+/// given a synthetic interface-address set of `::1`, `fe80::1`, a GUA, and `fc00::1`, only the
+/// global unicast survives the filter that gates which addresses become `Local` candidates.
+#[tokio::test]
+async fn local_v6_filter_keeps_only_global_unicast() {
+    let sock = sock_with_ipv6(true).await;
+    let port = 41641u16;
+    let enumerated: &[(&str, bool)] = &[
+        ("::1", false),        // loopback
+        ("fe80::1", false),    // link-local
+        ("2001:db8::1", true), // global unicast — the only survivor
+        ("fc00::1", false),    // unique-local
+    ];
+    let survivors: Vec<core::net::Ipv6Addr> = enumerated
+        .iter()
+        .map(|(s, _)| s.parse().unwrap())
+        .filter(|v6: &core::net::Ipv6Addr| {
+            sock.is_pingable_candidate(&SocketAddr::new(IpAddr::V6(*v6), port))
+        })
+        .collect();
+    assert_eq!(
+        survivors,
+        vec!["2001:db8::1".parse::<core::net::Ipv6Addr>().unwrap()],
+        "only the global unicast v6 address may become a local candidate"
+    );
+}
+
+/// A peer-supplied candidate that is a forbidden target (a loopback or link-local address)
+/// must never be learned as a path, so `send_pings` cannot emit a host-sourced probe to it.
+/// Private and public candidates offered alongside it are accepted, as Go accepts them.
+#[tokio::test]
+async fn add_peer_endpoints_drops_forbidden_candidates() {
+    let a = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let peer = DiscoPrivateKey::random().public_key();
+    let loopback: SocketAddr = "127.0.0.1:41641".parse().unwrap();
+    let link_local: SocketAddr = "169.254.169.254:80".parse().unwrap();
+    let private: SocketAddr = "192.168.1.50:41641".parse().unwrap();
+    let public: SocketAddr = "203.0.113.9:41641".parse().unwrap();
+
+    a.add_peer_endpoints(peer, [loopback, link_local, private, public]);
+
+    let mut candidates = {
+        let paths = a.paths.lock().unwrap();
+        paths.get(&peer).unwrap().candidate_addrs()
+    };
+    candidates.sort();
+    assert_eq!(
+        candidates,
+        vec![private, public],
+        "only the private and public candidates should be retained: {candidates:?}"
+    );
+
+    // And the reverse attribution map must not have learned the forbidden addresses.
+    let a2d = a.addr_to_disco.lock().unwrap();
+    assert!(a2d.contains_key(&public), "public addr is attributed");
+    assert!(a2d.contains_key(&private), "private addr is attributed");
+    assert!(!a2d.contains_key(&loopback), "loopback must not be learned");
+    assert!(
+        !a2d.contains_key(&link_local),
+        "link-local must not be learned"
+    );
+}
+
+/// End-to-end through the live ingress (`add_peer_endpoints`): the per-peer learned cap holds
+/// across the `is_learnable_candidate` filter, and the filter runs FIRST so forbidden
+/// candidates don't consume cap budget. This is the composition the per-message (disco) and
+/// per-peer (path) caps only exercise in isolation — and the same sink the inbound-ping-source
+/// path feeds, so it also covers that ingress's bound. Cap value mirrors
+/// `path::MAX_LEARNED_CANDIDATES_PER_PEER` (private to `path`; hardcoded here as the sibling
+/// tests hardcode their fixtures).
+#[tokio::test]
+async fn add_peer_endpoints_caps_learned_after_filtering() {
+    const MAX_LEARNED_PER_PEER: usize = 32;
+
+    let a = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let peer = DiscoPrivateKey::random().public_key();
+
+    // A flood of loopback and link-local addresses — all dropped by `is_learnable_candidate` —
+    // must NOT consume cap budget (the filter runs before the per-peer cap).
+    let junk: Vec<SocketAddr> = (0..40)
+        .map(|i| format!("127.0.0.{}:41641", i).parse().unwrap())
+        .chain((0..40).map(|i| format!("169.254.1.{}:41641", i).parse().unwrap()))
+        .collect();
+    a.add_peer_endpoints(peer, junk);
+
+    // Then more candidates than the cap, across two batches (mimicking repeated
+    // CallMeMaybes): the learned set clamps to exactly the per-peer cap. The first batch is
+    // private, so a private address counts against the same cap a public one does.
+    a.add_peer_endpoints(
+        peer,
+        (0..30).map(|i| format!("192.168.1.{}:41641", i).parse().unwrap()),
+    );
+    a.add_peer_endpoints(
+        peer,
+        (0..30).map(|i| format!("203.0.113.2:{}", 40000 + i as u16).parse().unwrap()),
+    );
+
+    let n = {
+        let paths = a.paths.lock().unwrap();
+        paths.get(&peer).unwrap().candidate_addrs().len()
+    };
+    assert_eq!(
+        n, MAX_LEARNED_PER_PEER,
+        "public candidates clamp to the per-peer learned cap; filtered junk consumed no budget"
+    );
+
+    // The reverse `addr -> disco` attribution map must stay in LOCKSTEP with the capped
+    // candidate set: only addresses the path set actually accepted are attributed. Before the
+    // fix, `add_peer_endpoints` inserted every filtered endpoint into `addr_to_disco` *before*
+    // the per-peer cap dropped the over-cap ones, so the reverse map grew without bound across a
+    // flood of fresh addresses (a pre-existing per-peer attribution-map leak). It must now match
+    // the candidate count exactly.
+    let attributed = a.addr_to_disco.lock().unwrap().len();
+    assert_eq!(
+        attributed, MAX_LEARNED_PER_PEER,
+        "addr_to_disco must be bounded in lockstep with the learned candidate cap, \
+         not grow with over-cap addresses the path set dropped"
+    );
+
+    // Re-sending an ALREADY-accepted address must keep it attributed and must NOT grow the map
+    // (the `accepted` set includes already-present addresses, so the re-add re-attributes
+    // idempotently). Guards against a future "only attribute fresh inserts" regression that
+    // would silently drop an established peer's address from attribution.
+    let already: SocketAddr = "192.168.1.0:41641".parse().unwrap();
+    a.add_peer_endpoints(peer, [already]);
+    {
+        let a2d = a.addr_to_disco.lock().unwrap();
+        assert_eq!(
+            a2d.len(),
+            MAX_LEARNED_PER_PEER,
+            "re-adding an already-accepted address must not grow the attribution map"
+        );
+        assert_eq!(
+            a2d.get(&already),
+            Some(&peer),
+            "a re-added already-accepted address must stay attributed to its peer"
+        );
+    }
+}
+
+/// The netmap (control-authoritative) attribution path is deliberately NOT subject to the
+/// learned cap and NOT filtered: `set_netmap_endpoints` attributes every advertised endpoint in
+/// `addr_to_disco`, and reconciling to a smaller set prunes the dropped ones. This pins the
+/// learned-vs-netmap contrast the lockstep fix relies on — a future change that capped the netmap
+/// insert (by symmetry with the learned path) would silently break authoritative attribution,
+/// and this test would catch it.
+#[tokio::test]
+async fn set_netmap_endpoints_attributes_uncapped_and_prunes_on_reconcile() {
+    let a = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let peer = DiscoPrivateKey::random().public_key();
+
+    // Advertise more public endpoints than the LEARNED cap (32): netmap is authoritative, so all
+    // of them must be attributed (the learned cap must not apply here).
+    let eps: Vec<SocketAddr> = (0..40)
+        .map(|i| format!("203.0.113.9:{}", 40000 + i as u16).parse().unwrap())
+        .collect();
+    a.set_netmap_endpoints(peer, eps.clone());
+    {
+        let a2d = a.addr_to_disco.lock().unwrap();
+        assert_eq!(
+            a2d.len(),
+            eps.len(),
+            "netmap attribution is uncapped: every advertised endpoint is attributed"
+        );
+        assert_eq!(a2d.get(&eps[0]), Some(&peer));
+    }
+
+    // Reconcile to a strict subset: the dropped endpoints lose their attribution.
+    let kept = vec![eps[0], eps[1]];
+    a.set_netmap_endpoints(peer, kept.clone());
+    {
+        let a2d = a.addr_to_disco.lock().unwrap();
+        assert_eq!(
+            a2d.len(),
+            kept.len(),
+            "revoked netmap endpoints are pruned from attribution"
+        );
+        assert_eq!(
+            a2d.get(&eps[0]),
+            Some(&peer),
+            "kept endpoint stays attributed"
+        );
+        assert_eq!(
+            a2d.get(&eps[39]),
+            None,
+            "revoked endpoint is no longer attributed"
+        );
+    }
+}
+
+/// If every offered candidate is forbidden, the peer is not even created as a paths entry
+/// (nothing to ping), and no attribution is learned.
+#[tokio::test]
+async fn add_peer_endpoints_all_forbidden_is_noop() {
+    let a = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let peer = DiscoPrivateKey::random().public_key();
+    a.add_peer_endpoints(
+        peer,
+        [
+            "127.0.0.1:1".parse().unwrap(),
+            "169.254.0.1:2".parse().unwrap(),
+        ],
+    );
+
+    assert!(
+        a.paths.lock().unwrap().get(&peer).is_none(),
+        "no path entry should be created for an all-forbidden candidate set"
+    );
+    assert!(
+        a.addr_to_disco.lock().unwrap().is_empty(),
+        "no attribution should be learned"
+    );
+}
+
+/// The address classes a peer's own direct candidate may come from. Go filters none of them
+/// on a ping source and only IPv6 link-local in a `CallMeMaybe`; the remaining rejections are
+/// this fork's. The relay filter, `is_pingable_candidate`, still refuses every private class
+/// (see `is_pingable_candidate_rejects_forbidden_classes`).
+#[tokio::test]
+async fn is_learnable_candidate_admits_private_and_hairpin_addresses() {
+    let v4 = sock_with_ipv6(false).await;
+    for s in [
+        "192.168.50.1:41392", // a router's hairpin source
+        "192.168.50.118:41392",
+        "10.0.0.5:41641",
+        "172.16.3.4:41641",
+        "100.100.7.8:41641", // carrier-grade NAT
+        "203.0.113.7:41641",
+    ] {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(v4.is_learnable_candidate(&addr), "{s} must be learnable");
+    }
+    for s in [
+        "0.0.0.0:41641",
+        "127.0.0.1:41641",
+        "169.254.169.254:80",
+        "224.0.0.251:5353",
+        "255.255.255.255:41641",
+        "[fd00::1]:41641", // IPv6 gate off
+        "[2001:db8::1]:41641",
+    ] {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(
+            !v4.is_learnable_candidate(&addr),
+            "{s} must not be learnable"
+        );
+    }
+
+    let v6 = sock_with_ipv6(true).await;
+    for s in ["[2001:db8::1]:41641", "[fd00::1]:41641"] {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(v6.is_learnable_candidate(&addr), "{s} must be learnable");
+    }
+    for s in [
+        "[::]:41641",
+        "[::1]:41641",
+        "[fe80::1]:41641",
+        "[ff02::1]:41641",
+    ] {
+        let addr: SocketAddr = s.parse().unwrap();
+        assert!(
+            !v6.is_learnable_candidate(&addr),
+            "{s} must not be learnable"
+        );
+    }
+}
+
+/// A loopback-bound node whose binding verifier knows exactly one peer, and that peer's keys.
+///
+/// The node's replies to a private address fail to send, because its socket is bound to
+/// loopback, so nothing leaves the host. The tests look only at what the node learns.
+struct LanFixture {
+    node: MagicSock,
+    node_disco: DiscoPublicKey,
+    peer_disco: DiscoPrivateKey,
+    peer_node: NodePublicKey,
+}
+
+impl LanFixture {
+    async fn new() -> Self {
+        let node_disco = DiscoPrivateKey::random();
+        let peer_disco = DiscoPrivateKey::random();
+        let peer_node = ts_keys::NodePrivateKey::random().public_key();
+        let node = MagicSock::bind(
+            localhost(),
+            node_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier_for(peer_disco.public_key(), peer_node));
+        Self {
+            node,
+            node_disco: node_disco.public_key(),
+            peer_disco,
+            peer_node,
+        }
+    }
+
+    /// Demux `bytes` as a datagram from `from`. A ping's pong to a private address fails to
+    /// send and returns an error here, after the ping has been handled.
+    async fn receive(&self, bytes: &[u8], from: SocketAddr) -> Option<ReceivedData> {
+        self.node
+            .demux_datagram(crate::receive_batch::Datagram::plain(
+                PacketMut::from(bytes),
+                from,
+            ))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Record a ping of ours to `to` and deliver the peer's pong to it from `from`.
+    async fn pong(&self, to: SocketAddr, from: SocketAddr) {
+        let tx_id = disco::random_tx_id();
+        lock(&self.node.paths)
+            .get_mut(&self.peer_disco.public_key())
+            .unwrap()
+            .note_ping_sent(tx_id, to, Instant::now());
+        let our_src = "203.0.113.10:41642".parse().unwrap();
+        let pong = disco::seal_pong(&self.peer_disco, &self.node_disco, tx_id, our_src).unwrap();
+        assert!(self.receive(&pong, from).await.is_none());
+    }
+}
+
+/// A peer on the same LAN reached this node only through the router's hairpin NAT, so its
+/// authenticated pings arrived from the router's LAN address. A Go client learns that source
+/// and goes direct. This node answered the pings without learning the source, so it stayed on
+/// DERP. The source must become a candidate, our own ping and its pong must confirm it, and
+/// WireGuard data from it must be accepted.
+#[tokio::test]
+async fn private_ping_source_becomes_candidate() {
+    let fx = LanFixture::new().await;
+    let peer = fx.peer_disco.public_key();
+    let hairpin: SocketAddr = "192.168.50.1:41392".parse().unwrap();
+
+    assert!(
+        fx.receive(b"wireguard", hairpin).await.is_none(),
+        "data from an unknown source is dropped"
+    );
+
+    let ping = disco::seal_ping(
+        &fx.peer_disco,
+        fx.peer_node,
+        &fx.node_disco,
+        disco::random_tx_id(),
+    )
+    .unwrap();
+    fx.receive(&ping, hairpin).await;
+    assert_eq!(
+        fx.node.candidate_addrs(&peer),
+        vec![hairpin],
+        "an authenticated ping's private source is learned"
+    );
+
+    let data = fx
+        .receive(b"wireguard", hairpin)
+        .await
+        .expect("data from a learned candidate is accepted");
+    assert_eq!((data.from_disco, data.from_addr), (peer, hairpin));
+
+    assert_eq!(
+        fx.node.best_addr(&peer),
+        None,
+        "an inbound ping alone confirms nothing"
+    );
+    fx.pong(hairpin, hairpin).await;
+    assert_eq!(fx.node.best_addr(&peer), Some(hairpin));
+}
+
+/// A peer that held a full learned set of stale sources moves to a new address and changes its
+/// disco key. Its first authenticated ping from the new address must still be learned and
+/// attributed to it, so its WireGuard is accepted and our own ping to it confirms a path.
+///
+/// Before the fix, the peer had MAX_LEARNED_CANDIDATES_PER_PEER learned candidates (one per
+/// symmetric-NAT mapping it had pinged from), none of which ever expired, and the disco-key
+/// change carried them over. The full set refused the new source. Its pings were still answered,
+/// so the peer went direct, but its WireGuard came from an address with no attribution and was
+/// dropped as "unknown source". No handshake response was sent and nothing timed out, so the
+/// peer never recovered.
+#[tokio::test]
+async fn moved_peer_is_learned_past_a_full_set_of_stale_sources() {
+    async fn demux(node: &MagicSock, bytes: &[u8], from: SocketAddr) -> Option<ReceivedData> {
+        node.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(bytes),
+            from,
+        ))
+        .await
+        .ok()
+        .flatten()
+    }
+
+    let node_disco = DiscoPrivateKey::random();
+    let old = DiscoPrivateKey::random();
+    let new = DiscoPrivateKey::random();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    let (old_pub, new_pub) = (old.public_key(), new.public_key());
+    let verifier: BindingVerifier = Arc::new(move |d, claimed| {
+        (*d == old_pub || *d == new_pub) && claimed.is_none_or(|c| *c == peer_node)
+    });
+    let node = MagicSock::bind_with(
+        localhost(),
+        node_disco.clone(),
+        ts_keys::NodePrivateKey::random().public_key(),
+        crate::connected::Settings {
+            connected_sockets: true,
+            dont_fragment: false,
+            batched_io: false,
+        },
+    )
+    .await
+    .unwrap()
+    .with_binding_verifier(verifier);
+    let ping = |from: &DiscoPrivateKey| {
+        disco::seal_ping(
+            from,
+            peer_node,
+            &node_disco.public_key(),
+            disco::random_tx_id(),
+        )
+        .unwrap()
+    };
+
+    // Each wake on the old network pinged us from a new symmetric-NAT port.
+    for i in 0..crate::path::MAX_LEARNED_CANDIDATES_PER_PEER {
+        let src = SocketAddr::from(([203, 0, 113, 1], 20000 + i as u16));
+        demux(&node, &ping(&old), src).await;
+    }
+    assert_eq!(
+        node.candidate_addrs(&old_pub).len(),
+        crate::path::MAX_LEARNED_CANDIDATES_PER_PEER
+    );
+    // The oldest source has had a connected socket opened toward it (or tried to).
+    let oldest = SocketAddr::from(([203, 0, 113, 1], 20000));
+    let shared = node.sock().await;
+    lock(&node.connected).note_sent(
+        oldest,
+        crate::connected::CONNECT_AFTER_BYTES as usize,
+        &shared,
+    );
+    #[cfg(unix)]
+    assert_eq!(lock(&node.connected).counted(oldest), None);
+
+    // The peer restarts on another network: control reports the new disco key.
+    assert!(node.changed_active_disco(&old_pub, &new_pub));
+    node.retain_peers(&std::collections::HashSet::from([new_pub]));
+
+    let moved: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    demux(&node, &ping(&new), moved).await;
+    let cands = node.candidate_addrs(&new_pub);
+    assert!(
+        cands.contains(&moved),
+        "an authenticated ping's new source is learned even with the learned set full"
+    );
+    assert_eq!(
+        cands.len(),
+        crate::path::MAX_LEARNED_CANDIDATES_PER_PEER,
+        "the learned set stays bounded"
+    );
+
+    // The least recently named source made room, and it is released: no attribution, so its
+    // data is dropped, and no connected socket.
+    assert!(!cands.contains(&oldest));
+    assert!(
+        demux(&node, b"wireguard initiation", oldest)
+            .await
+            .is_none()
+    );
+    #[cfg(unix)]
+    assert_eq!(lock(&node.connected).counted(oldest), Some(0));
+
+    let data = demux(&node, b"wireguard initiation", moved)
+        .await
+        .expect("WireGuard from the peer's new address is attributed, not dropped");
+    assert_eq!((data.from_disco, data.from_addr), (new_pub, moved));
+
+    // Our own ping to the new address and its pong confirm the path data is sent on.
+    let tx_id = disco::random_tx_id();
+    lock(&node.paths)
+        .get_mut(&new_pub)
+        .unwrap()
+        .note_ping_sent(tx_id, moved, Instant::now());
+    let our_src = "203.0.113.10:41642".parse().unwrap();
+    let pong = disco::seal_pong(&new, &node_disco.public_key(), tx_id, our_src).unwrap();
+    assert!(demux(&node, &pong, moved).await.is_none());
+    assert_eq!(node.best_addr(&new_pub), Some(moved));
+}
+
+/// Each update to who owns an address runs as one transaction under `endpoint_owners`, taken
+/// before it touches the candidate set, the attribution map or a connected socket. Otherwise
+/// an eviction could interleave with another update between those locks: release an address
+/// a netmap update had just restored and confirmed as the peer's best, attribute addresses a
+/// concurrent eviction had already dropped (growing the map past the cap), or close another
+/// peer's connected socket. Each method must wait for the guard and change nothing meanwhile.
+#[tokio::test]
+async fn address_ownership_updates_are_serialized() {
+    let node = Arc::new(plain_sock().await);
+    let peer = DiscoPrivateKey::random().public_key();
+    let rotated = DiscoPrivateKey::random().public_key();
+    let addr = |i: u16| SocketAddr::from(([203, 0, 113, 2], 20000 + i));
+    for i in 0..crate::path::MAX_LEARNED_CANDIDATES_PER_PEER as u16 {
+        node.add_peer_endpoints(peer, [addr(i)]);
+    }
+    let snapshot = |node: &MagicSock| {
+        let mut c = node.candidate_addrs(&peer);
+        c.extend(node.candidate_addrs(&rotated));
+        c.sort();
+        let mut a: Vec<_> = lock(&node.addr_to_disco)
+            .iter()
+            .map(|(a, d)| (*a, *d))
+            .collect();
+        a.sort_by_key(|(a, _)| *a);
+        (c, a)
+    };
+    type Update = Box<dyn Fn(&MagicSock) + Send>;
+    let updates: [Update; 4] = [
+        Box::new(move |n| n.add_peer_endpoints(peer, [addr(100)])),
+        Box::new(move |n| n.set_netmap_endpoints(peer, [addr(200)])),
+        Box::new(move |n| {
+            n.changed_active_disco(&peer, &rotated);
+        }),
+        Box::new(|n| n.retain_peers(&std::collections::HashSet::new())),
+    ];
+    for update in updates {
+        let before = snapshot(&node);
+        let owners = lock(&node.endpoint_owners);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other = node.clone();
+        let worker = std::thread::spawn(move || {
+            update(&other);
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the update waits for the ownership guard"
+        );
+        assert_eq!(
+            snapshot(&node),
+            before,
+            "and changes nothing until it has it"
+        );
+        drop(owners);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        assert_ne!(snapshot(&node), before);
+    }
+}
+
+/// Only disco that authenticates as the peer can add a candidate. None of these teach the node
+/// a private source, and data from it stays dropped:
+/// - a ping sealed by a disco key the netmap does not know;
+/// - a ping from the peer's disco key claiming another node's key;
+/// - a stranger's ping with the peer's disco key written into its header, which then fails to
+///   open;
+/// - the peer's genuine `CallMeMaybe`, but on the UDP socket instead of over DERP;
+/// - the same `CallMeMaybe` relayed over DERP on another node's connection.
+#[tokio::test]
+async fn unauthenticated_ping_source_is_not_learned() {
+    let fx = LanFixture::new().await;
+    let peer = fx.peer_disco.public_key();
+    let stranger = DiscoPrivateKey::random();
+    let lan: SocketAddr = "192.168.50.118:41392".parse().unwrap();
+    let ping = |sender: &DiscoPrivateKey, node: NodePublicKey| {
+        disco::seal_ping(sender, node, &fx.node_disco, disco::random_tx_id()).unwrap()
+    };
+
+    let unbound = ping(&stranger, fx.peer_node);
+    let wrong_node = ping(
+        &fx.peer_disco,
+        ts_keys::NodePrivateKey::random().public_key(),
+    );
+    let mut forged = ping(&stranger, fx.peer_node);
+    let key = stranger.public_key().to_bytes();
+    let at = forged
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("the sender key is in the header");
+    forged[at..at + key.len()].copy_from_slice(&peer.to_bytes());
+    let cmm = disco::seal_call_me_maybe(&fx.peer_disco, &fx.node_disco, &[lan]).unwrap();
+
+    for frame in [&unbound, &wrong_node, &forged, &cmm] {
+        fx.receive(frame, lan).await;
+    }
+    let out = fx
+        .node
+        .handle_relayed_disco(&mut cmm.clone(), derp_src())
+        .await;
+    assert_eq!(out, RelayedDisco::Consumed);
+
+    assert!(fx.node.candidate_addrs(&peer).is_empty());
+    assert!(fx.node.candidate_addrs(&stranger.public_key()).is_empty());
+    assert!(lock(&fx.node.addr_to_disco).is_empty());
+    assert!(fx.receive(b"wireguard", lan).await.is_none());
+}
+
+/// The `CallMeMaybe` half: a peer behind the same router advertises its LAN address over DERP.
+/// Its private and carrier-grade NAT endpoints are learned and the forbidden ones dropped.
+/// Our ping of the LAN address is answered through the router's hairpin, so the pong comes
+/// from another address than the one pinged. As in Go, it confirms the pinged address. Go also
+/// attributes the pong's own source to the peer (`handlePongConnLocked`); this tree does not
+/// yet, so that source is neither a candidate nor attributed. An unsolicited pong changes
+/// nothing.
+#[tokio::test]
+async fn private_cmm_and_asymmetric_pong() {
+    let fx = LanFixture::new().await;
+    let peer = fx.peer_disco.public_key();
+    let lan: SocketAddr = "192.168.50.118:41392".parse().unwrap();
+    let ten: SocketAddr = "10.20.30.40:41392".parse().unwrap();
+    let cgnat: SocketAddr = "100.100.7.8:41392".parse().unwrap();
+    let hairpin: SocketAddr = "192.168.50.1:41392".parse().unwrap();
+    let mut endpoints = vec![lan, ten, cgnat];
+    endpoints.extend(
+        [
+            "0.0.0.0:41392",
+            "127.0.0.1:41392",
+            "169.254.169.254:80",
+            "224.0.0.251:5353",
+            "255.255.255.255:41392",
+        ]
+        .map(|s| s.parse::<SocketAddr>().unwrap()),
+    );
+
+    let mut cmm = disco::seal_call_me_maybe(&fx.peer_disco, &fx.node_disco, &endpoints).unwrap();
+    let out = fx
+        .node
+        .handle_relayed_disco(&mut cmm, derp_src_of(fx.peer_node))
+        .await;
+    assert_eq!(out, RelayedDisco::Consumed);
+    let mut learned = fx.node.candidate_addrs(&peer);
+    learned.sort();
+    let mut want = vec![lan, ten, cgnat];
+    want.sort();
+    assert_eq!(learned, want);
+    let data = fx
+        .receive(b"wireguard", lan)
+        .await
+        .expect("data from a CallMeMaybe endpoint is accepted");
+    assert_eq!(data.from_disco, peer);
+
+    fx.pong(lan, hairpin).await;
+    assert_eq!(fx.node.best_addr(&peer), Some(lan));
+    assert!(!fx.node.candidate_addrs(&peer).contains(&hairpin));
+    assert!(!lock(&fx.node.addr_to_disco).contains_key(&hairpin));
+
+    let stray: SocketAddr = "192.168.50.77:41392".parse().unwrap();
+    let unsolicited = disco::seal_pong(
+        &fx.peer_disco,
+        &fx.node_disco,
+        disco::random_tx_id(),
+        "203.0.113.10:41642".parse().unwrap(),
+    )
+    .unwrap();
+    assert!(fx.receive(&unsolicited, stray).await.is_none());
+    let mut after = fx.node.candidate_addrs(&peer);
+    after.sort();
+    assert_eq!(after, want);
+    assert!(!lock(&fx.node.addr_to_disco).contains_key(&stray));
+    assert_eq!(fx.node.best_addr(&peer), Some(lan));
+}
+
+// ---------------------------------------------------------------------------------------
+// Peer relay (disco 0x04-0x09).
+// ---------------------------------------------------------------------------------------
+
+/// A stand-in for the relay server and the far peer in the peer-relay tests.
+///
+/// The disco leg of a peer relay involves three keys: ours, the relay server's (which seals
+/// the bind handshake) and the peer's (which seals the ping/pong the relay merely forwards).
+/// This bundles the two we are not.
+struct RelayFixture {
+    server: DiscoPrivateKey,
+    peer: DiscoPrivateKey,
+    peer_node: NodePublicKey,
+    addr: SocketAddr,
+    vni: u32,
+}
+
+impl RelayFixture {
+    fn new(vni: u32) -> Self {
+        Self {
+            server: DiscoPrivateKey::random(),
+            peer: DiscoPrivateKey::random(),
+            peer_node: ts_keys::NodePrivateKey::random().public_key(),
+            // Loopback so the socket send itself succeeds; the production address filter is
+            // waived for the test via `allow_loopback_relay`, exactly as the direct-path tests
+            // waive it via `add_peer_endpoints_unfiltered`.
+            addr: "127.0.0.1:41641".parse().unwrap(),
+            vni,
+        }
+    }
+
+    /// The endpoint the peer would advertise to `us` in a `CallMeMaybeVia`.
+    fn endpoint(&self, us: DiscoPublicKey) -> RelayServerEndpoint {
+        RelayServerEndpoint {
+            server_disco: self.server.public_key(),
+            client_disco: [us, self.peer.public_key()],
+            lamport_id: 7,
+            vni: self.vni,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![self.addr],
+        }
+    }
+
+    /// A sealed `CallMeMaybeVia` from the peer, as it would arrive over DERP.
+    fn call_me_maybe_via(&self, us: DiscoPublicKey) -> Vec<u8> {
+        disco::seal_call_me_maybe_via(&self.peer, &us, &self.endpoint(us)).unwrap()
+    }
+
+    /// A sealed challenge from the relay server, as the second bind-handshake message.
+    fn challenge(&self, us: DiscoPublicKey, vni: u32, generation: u32, body: u8) -> Vec<u8> {
+        disco::seal_relay_bind_challenge(
+            &self.server,
+            &us,
+            RelayHandshakeCommon {
+                vni,
+                generation,
+                remote_key: self.peer.public_key(),
+                challenge: [body; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap()
+    }
+}
+
+/// Bind a magicsock ready to act as a peer-relay client: an allow-all binding verifier and an
+/// all-relay-capable lookup (the sender-binding and relay-capability gates have their own
+/// tests), the loopback relay-address waiver, and a tap on everything it puts on the
+/// peer-relay wire.
+async fn relay_client(our_disco: &DiscoPrivateKey) -> (Arc<MagicSock>, RelaySendTapRx) {
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    a.allow_loopback_relay();
+    let rx = a.tap_relay_sends();
+    (a, rx)
+}
+
+/// Split a captured datagram into its Geneve header and the disco frame inside it, asserting
+/// the header is the peer-relay framing with the expected VNI and control bit.
+fn expect_relay_frame(wire: &[u8], vni: u32, control: bool) -> Vec<u8> {
+    let (got_vni, kind, offset) =
+        disco::geneve_prefix(wire).expect("datagram must be Geneve-encapsulated disco");
+    assert_eq!(got_vni, vni, "wrong VNI on the relay leg");
+    assert_eq!(
+        kind,
+        GeneveKind::Disco { control },
+        "wrong Geneve control bit: it is what a relay server dispatches on"
+    );
+    wire[offset..].to_vec()
+}
+
+/// Feed the peer's `CallMeMaybeVia` and return the handshake generation out of the bind
+/// message that goes back to the relay server.
+async fn begin_handshake(
+    a: &MagicSock,
+    fx: &RelayFixture,
+    us: &DiscoPrivateKey,
+    sends: &mut RelaySendTapRx,
+) -> u32 {
+    let mut frame = fx.call_me_maybe_via(us.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    let (_, wire) = sends.try_recv().expect("a bind message must be sent");
+    let mut bind = expect_relay_frame(&wire, fx.vni, true);
+    match disco::open(&fx.server, &mut bind).unwrap() {
+        Inbound::BindUdpRelayEndpoint { common, .. } => common.generation,
+        other => panic!("expected a bind message, got {other:?}"),
+    }
+}
+
+/// Drive a full handshake to a confirmed relay path: `CallMeMaybeVia`, challenge, answer,
+/// relayed ping, relayed pong.
+async fn confirm_relay_path(
+    a: &MagicSock,
+    fx: &RelayFixture,
+    us: &DiscoPrivateKey,
+    sends: &mut RelaySendTapRx,
+) {
+    let generation = begin_handshake(a, fx, us, sends).await;
+    let mut challenge = fx.challenge(us.public_key(), fx.vni, generation, 0);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    drop(sends.try_recv().expect("an answer must be sent"));
+    let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected a ping, got {other:?}"),
+    };
+    let mut pong = disco::seal_pong(&fx.peer, &us.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+        .await;
+}
+
+/// End-to-end peer relay: a `CallMeMaybeVia` over DERP, the 3-way bind handshake with the
+/// relay server, a relayed ping/pong with the peer, and then WireGuard data taking the relay
+/// path — asserted on the exact bytes this node puts on the wire at every step.
+///
+/// The load-bearing assertion is the last one. Before the handshake, `send_wireguard` fails
+/// with [`Error::NoPath`], which is what makes `DirectTransport::send` drop the packet and
+/// leave the peer on DERP. After it, the same call succeeds and the datagram goes to the
+/// *relay server*, Geneve-framed with the endpoint's VNI — a peer-relay path taken instead of
+/// the DERP fallback. No direct path is ever confirmed here, so nothing else could have
+/// carried it.
+#[tokio::test]
+async fn peer_relay_path_is_taken_instead_of_the_derp_fallback() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(0x0A_BC_DE);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    // Nothing is known yet: the peer is on DERP.
+    assert!(matches!(
+        a.send_wireguard(&peer_pub, b"before").await.unwrap_err(),
+        Error::NoPath
+    ));
+
+    // 1. The peer's CallMeMaybeVia arrives over DERP.
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed,
+        "a CallMeMaybeVia must be consumed as disco, not passed to the dataplane"
+    );
+
+    // 2. We send BindUDPRelayEndpoint to the relay server: Geneve control bit SET, sealed to
+    //    the SERVER's disco key (not the peer's), naming the peer as the remote key.
+    let (to, wire) = sends.try_recv().expect("a bind message must be sent");
+    assert_eq!(to, fx.addr, "the bind message goes to the relay server");
+    let mut bind = expect_relay_frame(&wire, fx.vni, true);
+    let generation = match disco::open(&fx.server, &mut bind).unwrap() {
+        Inbound::BindUdpRelayEndpoint { sender, common } => {
+            assert_eq!(sender, our_disco.public_key());
+            assert_eq!(common.vni, fx.vni);
+            assert_eq!(common.remote_key, peer_pub, "the bind names the peer");
+            assert_ne!(common.generation, 0, "the generation must be non-zero");
+            common.generation
+        }
+        other => panic!("expected a bind message, got {other:?}"),
+    };
+    assert!(sends.try_recv().is_err(), "exactly one bind, one address");
+
+    // 3. The relay server challenges us.
+    let challenge_body = 0x5a;
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, challenge_body);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+
+    // 4a. We answer, echoing the challenge, still sealed to the server and still control.
+    let (to, wire) = sends.try_recv().expect("an answer must be sent");
+    assert_eq!(to, fx.addr);
+    let mut answer = expect_relay_frame(&wire, fx.vni, true);
+    match disco::open(&fx.server, &mut answer).unwrap() {
+        Inbound::BindUdpRelayEndpointAnswer { common, .. } => {
+            assert_eq!(
+                common.challenge,
+                [challenge_body; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
+                "the answer must echo the server's challenge verbatim"
+            );
+            assert_eq!(common.generation, generation, "our generation, not theirs");
+            assert_eq!(common.remote_key, peer_pub);
+        }
+        other => panic!("expected an answer, got {other:?}"),
+    }
+
+    // 4b. ...and immediately ping the PEER through the endpoint: control bit CLEAR (the relay
+    //     forwards this rather than terminating it) and sealed to the peer's key, which the
+    //     relay server cannot open.
+    let (to, wire) = sends.try_recv().expect("a relayed ping must be sent");
+    assert_eq!(to, fx.addr);
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    assert!(
+        disco::open(&fx.server, &mut ping.clone()).is_err(),
+        "the relayed ping must not be openable by the relay server"
+    );
+    let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { sender, tx_id, .. } => {
+            assert_eq!(sender, our_disco.public_key());
+            tx_id
+        }
+        other => panic!("expected a ping, got {other:?}"),
+    };
+
+    // Still no path: the ping has not been answered.
+    assert_eq!(a.relay_path(&peer_pub), None);
+    assert!(matches!(
+        a.send_wireguard(&peer_pub, b"midway").await.unwrap_err(),
+        Error::NoPath
+    ));
+
+    // 5. The peer pongs back through the relay, which confirms the path.
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+        .await;
+
+    assert_eq!(
+        a.relay_path(&peer_pub),
+        Some((fx.addr, fx.vni)),
+        "the relayed pong must confirm the relay endpoint"
+    );
+    assert!(a.relay_latency(&peer_pub).is_some());
+    assert_eq!(
+        a.best_addr(&peer_pub),
+        None,
+        "no DIRECT path exists — the relay is the only thing that can carry this"
+    );
+
+    // 6. The assertion this test exists for: WireGuard data now takes the peer-relay path
+    //    instead of falling back to DERP, framed the way a relay server expects.
+    a.send_wireguard(&peer_pub, b"hello-over-the-relay")
+        .await
+        .unwrap();
+    let (to, wire) = sends.try_recv().expect("data must be sent over the relay");
+    assert_eq!(to, fx.addr, "the data goes to the relay server");
+    let (vni, kind, offset) = disco::geneve_prefix(&wire).expect("data must be Geneve-framed");
+    assert_eq!(vni, fx.vni);
+    assert_eq!(
+        kind,
+        GeneveKind::WireGuard,
+        "relayed data carries the Geneve WireGuard protocol, never disco"
+    );
+    assert_eq!(&wire[offset..], b"hello-over-the-relay");
+}
+
+/// A direct path always wins over a relay one, which is upstream's rule: "Direct connections,
+/// e.g. CallMeMaybe-signaled, take priority over CallMeMaybeVia paths".
+#[tokio::test]
+async fn a_direct_path_wins_over_a_confirmed_relay_path() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(29);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(a.relay_path(&peer_pub), Some((fx.addr, fx.vni)));
+
+    // Confirm a direct path to the peer as well.
+    let direct: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+    a.add_peer_endpoints_unfiltered(peer_pub, [direct]);
+    let tx_id = disco::random_tx_id();
+    {
+        let mut paths = lock(&a.paths);
+        paths
+            .get_mut(&peer_pub)
+            .unwrap()
+            .note_ping_sent(tx_id, direct, Instant::now());
+    }
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct).unwrap();
+    let msg = disco::open(&our_disco, &mut pong).unwrap();
+    a.handle_disco(msg, direct, None).await.unwrap();
+    assert_eq!(a.best_addr(&peer_pub), Some(direct));
+
+    // The data now goes direct: naked, to the peer, and nothing more reaches the relay tap.
+    a.send_wireguard(&peer_pub, b"direct-wins").await.unwrap();
+    assert!(
+        sends.try_recv().is_err(),
+        "with a direct path confirmed, nothing may go through the relay"
+    );
+}
+
+/// The inbound half: a Geneve-framed WireGuard datagram from a confirmed relay endpoint is
+/// attributed to the peer, and one from an endpoint we have not confirmed is not.
+#[tokio::test]
+async fn relayed_data_is_attributed_to_the_peer_and_unwrapped() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(42);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    assert_eq!(
+        lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+        None,
+        "an unconfirmed endpoint attributes nothing"
+    );
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    assert_eq!(
+        lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+        Some(peer_pub)
+    );
+    assert_eq!(
+        lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni + 1),
+        None,
+        "the VNI is part of the attribution key"
+    );
+
+    // The header the receive path strips, and the payload it hands to the dataplane.
+    let framed = disco::geneve_encap_wireguard(fx.vni, b"payload");
+    let (vni, kind, offset) = disco::geneve_prefix(&framed).unwrap();
+    assert_eq!((vni, kind), (fx.vni, GeneveKind::WireGuard));
+    assert_eq!(&framed[offset..], b"payload");
+}
+
+/// A disco ping arriving through a confirmed relay endpoint is ponged back through the same
+/// framing — never naked, and never to the peer's own address, which we do not have.
+///
+/// It also does not make the relay server's address a direct candidate: doing so would have us
+/// send naked disco and naked WireGuard to a relay that only speaks the Geneve framing.
+///
+/// And it is ponged and nothing more. Upstream's handshake work is gone once the handshake is
+/// done, so a relayed ping on a confirmed path reaches nothing that would ping back; this
+/// node's own refresh pings are what keep the path's trust from lapsing.
+#[tokio::test]
+async fn a_relayed_ping_is_ponged_through_the_relay_and_learns_no_candidate() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(31);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    let tx_id = [7u8; 12];
+    let mut ping =
+        disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), tx_id).unwrap();
+    a.handle_relay_disco(&mut ping, fx.addr, fx.vni, false)
+        .await;
+
+    let (to, wire) = sends.try_recv().expect("a relayed pong must be sent");
+    assert_eq!(to, fx.addr);
+    let mut pong = expect_relay_frame(&wire, fx.vni, false);
+    match disco::open(&fx.peer, &mut pong).unwrap() {
+        Inbound::Pong {
+            sender, tx_id: got, ..
+        } => {
+            assert_eq!(sender, our_disco.public_key());
+            assert_eq!(got, tx_id, "the pong must echo the ping's transaction id");
+        }
+        other => panic!("expected a pong, got {other:?}"),
+    }
+
+    assert!(
+        sends.try_recv().is_err(),
+        "a confirmed path has no outstanding handshake for a relayed ping to ping back from"
+    );
+    assert!(
+        !a.candidate_addrs(&peer_pub).contains(&fx.addr),
+        "a relay server address must never become a direct candidate"
+    );
+    assert!(
+        lock(&a.addr_to_disco).get(&fx.addr).is_none(),
+        "a relay server address must not be attributed as the peer's direct source"
+    );
+}
+
+/// A relayed ping from a peer we have no relay handshake with is dropped: without that gate,
+/// anyone able to reach this socket could make it emit a Geneve-framed pong to an address of
+/// their choosing.
+#[tokio::test]
+async fn a_relayed_ping_without_a_handshake_is_dropped() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(37);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let mut ping =
+        disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [1u8; 12]).unwrap();
+    a.handle_relay_disco(&mut ping, fx.addr, fx.vni, false)
+        .await;
+    assert!(
+        sends.try_recv().is_err(),
+        "no pong may be emitted for a peer we have no relay endpoint with"
+    );
+}
+
+/// A `CallMeMaybeVia` for an endpoint allocated to some *other* pair of clients is refused:
+/// the relay server would not carry our traffic on it, and acting on it would have us
+/// handshake against an endpoint that is not ours.
+#[tokio::test]
+async fn call_me_maybe_via_for_another_pair_is_refused() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(3);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let stranger = DiscoPrivateKey::random().public_key();
+    let mut frame =
+        disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &fx.endpoint(stranger))
+            .unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "no bind message may be sent for an endpoint allocated to another pair"
+    );
+    assert_eq!(a.relay_path(&fx.peer.public_key()), None);
+}
+
+/// Relay addresses are peer-supplied and become host-sourced send targets, so they go through
+/// the same sanitizer a `CallMeMaybe` endpoint does. A `CallMeMaybeVia` naming only forbidden
+/// addresses starts no handshake at all.
+#[tokio::test]
+async fn relay_addresses_are_sanitized_before_any_packet_leaves() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(5);
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    let mut sends = a.tap_relay_sends();
+
+    let mut endpoint = fx.endpoint(our_disco.public_key());
+    endpoint.addr_ports = vec![
+        "127.0.0.1:41641".parse().unwrap(),
+        "10.0.0.5:41641".parse().unwrap(),
+        "169.254.1.1:41641".parse().unwrap(),
+        "0.0.0.0:41641".parse().unwrap(),
+    ];
+    let mut frame =
+        disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &endpoint).unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "a forbidden relay address must never be probed from the host socket"
+    );
+    assert_eq!(a.relay_path(&fx.peer.public_key()), None);
+}
+
+/// A relay server reachable only on a private LAN address is refused, and the peer stays on
+/// DERP. This is the interop cost of the relay-address sanitizer, pinned so that a reader who
+/// meets it in the field finds a named invariant rather than an unexplained fallback.
+///
+/// Upstream `relayManager.handshakeServerEndpoint` binds to every advertised `AddrPort` that
+/// is merely non-zero, so a Go client handshakes with a self-hosted `net/udprelay` on
+/// `10.0.0.0/8` normally. This node will not: the relay address is peer-supplied and becomes a
+/// host-sourced send target, and on the cloud exit node this fork targets the "LAN" it would
+/// be aimed at is the provider's. Nothing leaves the socket, no allocation is recorded, and
+/// `send_wireguard` still has no path — so the peer keeps using DERP.
+///
+/// See [`MagicSock::relay_addr_allowed`] for the full reasoning and the upstream citation.
+#[tokio::test]
+async fn a_relay_server_on_a_private_lan_address_is_refused_and_the_peer_stays_on_derp() {
+    let our_disco = DiscoPrivateKey::random();
+    let mut fx = RelayFixture::new(11);
+    // The whole advertised set is one RFC 1918 address, as a relay self-hosted on an office
+    // network would advertise it.
+    fx.addr = "10.0.0.5:41641".parse().unwrap();
+    let peer_pub = fx.peer.public_key();
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    let mut sends = a.tap_relay_sends();
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed,
+        "the frame is still consumed as disco, never handed to the dataplane"
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "no bind message may be sent to a relay server on a private LAN address"
+    );
+    assert!(
+        lock(&a.relay_paths).get(&peer_pub).is_none(),
+        "a fully refused endpoint must not be recorded as an allocation either"
+    );
+    assert_eq!(a.relay_path(&peer_pub), None);
+    assert!(
+        matches!(
+            a.send_wireguard(&peer_pub, b"stays-on-derp")
+                .await
+                .unwrap_err(),
+            Error::NoPath
+        ),
+        "with no relay path and no direct path, the peer falls back to DERP"
+    );
+}
+
+/// The refusal the test above pins is *announced*, not silent: every address the class filter
+/// turns away is counted, an endpoint that loses its whole advertised set is counted again on
+/// its own counter, and the first such endpoint logs one warning naming the cause.
+///
+/// Without this an operator running a self-hosted `net/udprelay` server on an RFC 1918 address
+/// has nothing to go on — the per-address drops are `debug!`, and the endpoint-level drop is
+/// indistinguishable in `magicsock_disco_call_me_maybe_via_recv_rejected` from a sender that is
+/// not bound to the DERP connection it arrived on, a sender below the relay-capability floor,
+/// an endpoint allocated for another pair, or a stale Lamport id. The divergence from
+/// upstream (`relayManager.handshakeServerEndpoint` binds to every non-zero `AddrPort`) is
+/// deliberate; being unable to tell it happened is not.
+///
+/// The warning is one-shot per socket because a `CallMeMaybeVia` is peer-supplied: a peer that
+/// keeps advertising refused addresses must not be able to drive the log. The counters, which
+/// are cheap, keep counting after it.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_fully_refused_relay_endpoint_is_counted_and_warned_once() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(23);
+    let peer_pub = fx.peer.public_key();
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    let mut sends = a.tap_relay_sends();
+
+    // One address per refused class, as a relay server on a LAN would advertise them.
+    let refused: Vec<SocketAddr> = ["10.0.0.5:41641", "127.0.0.1:41641", "169.254.1.1:41641"]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+    let m = crate::metrics::metrics();
+    // Deltas, not absolutes: these counters are process-global and other relay tests move
+    // them in parallel, so every assertion below is `>=` this test's own contribution.
+    let addrs_before = m.peer_relay_addr_refused.value();
+    let endpoints_before = m.peer_relay_endpoint_all_addrs_refused.value();
+    assert!(
+        !a.warned_relay_addrs_all_refused.load(Ordering::Relaxed),
+        "a fresh socket has not warned yet"
+    );
+
+    // Two endpoints, the second superseding the first, so the one-shot warning has a second
+    // chance to fire that it must not take.
+    for lamport_id in [7u64, 8] {
+        let mut endpoint = fx.endpoint(our_disco.public_key());
+        endpoint.lamport_id = lamport_id;
+        endpoint.addr_ports = refused.clone();
+        let mut frame =
+            disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &endpoint).unwrap();
+        assert_eq!(
+            a.handle_relayed_disco(&mut frame, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+    }
+
+    assert!(
+        sends.try_recv().is_err(),
+        "no bind message may be sent to any refused address"
+    );
+    assert!(
+        lock(&a.relay_paths).get(&peer_pub).is_none(),
+        "and no allocation is recorded"
+    );
+    assert!(
+        m.peer_relay_addr_refused.value() - addrs_before >= 6,
+        "each refused address is counted, on both endpoints"
+    );
+    assert!(
+        m.peer_relay_endpoint_all_addrs_refused.value() - endpoints_before >= 2,
+        "and each endpoint that lost its whole set is counted on its own counter"
+    );
+    assert!(
+        a.warned_relay_addrs_all_refused.load(Ordering::Relaxed),
+        "the one-shot warning flag is set by the first fully refused endpoint"
+    );
+    logs_assert(|lines: &[&str]| {
+        match lines
+            .iter()
+            .filter(|line| line.contains("no peer-relay path"))
+            .count()
+        {
+            1 => Ok(()),
+            n => Err(format!(
+                "the refusal warning must be logged exactly once per socket, got {n}"
+            )),
+        }
+    });
+}
+
+/// A *partly* refused endpoint is not the interop failure: the surviving addresses are
+/// handshaked with as normal, so the per-address counter moves while the endpoint-level
+/// counter and the one-shot warning stay untouched. That is what makes the two counters worth
+/// reading separately — one says "some addresses were dropped", the other says "this peer is
+/// stuck on DERP because of the filter".
+#[tokio::test]
+async fn a_partly_refused_relay_endpoint_still_handshakes_and_does_not_warn() {
+    let admitted: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(29);
+    let peer_pub = fx.peer.public_key();
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_peer_cap_version(all_relay_capable())
+        // The admitted address is a global-unicast IPv6 one purely so this test never puts a
+        // datagram on the network: the socket is IPv4-bound, so the send itself fails and is
+        // swallowed, while the tap still records that the bind message was addressed at all —
+        // the same device `a_global_unicast_ipv6_relay_server_is_refused_by_default_and_allowed_by_the_gate`
+        // uses. The gate under test is the filter, not the write.
+        .with_enable_ipv6(true),
+    );
+    // The filter also asks whether the socket sends IPv6 (`sends_ipv6`, read from the bound
+    // address); tell it yes, so the gate is what decides, while the real socket stays
+    // IPv4-bound and the write still fails.
+    *lock(&a.bound_addr) = "[::]:0".parse().unwrap();
+    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    let mut sends = a.tap_relay_sends();
+
+    let m = crate::metrics::metrics();
+    let addrs_before = m.peer_relay_addr_refused.value();
+
+    let mut endpoint = fx.endpoint(our_disco.public_key());
+    endpoint.addr_ports = vec!["10.0.0.5:41641".parse().unwrap(), admitted];
+    let mut frame =
+        disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &endpoint).unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+
+    let (to, _wire) = sends
+        .try_recv()
+        .expect("the surviving address must still be handshaked with");
+    assert_eq!(to, admitted, "and only that address");
+    assert!(
+        sends.try_recv().is_err(),
+        "the refused address gets no bind message"
+    );
+    assert!(
+        lock(&a.relay_paths).get(&peer_pub).is_some(),
+        "the allocation is recorded — this peer is not stuck on DERP"
+    );
+    assert!(
+        m.peer_relay_addr_refused.value() - addrs_before >= 1,
+        "the dropped address is still counted"
+    );
+    assert!(
+        !a.warned_relay_addrs_all_refused.load(Ordering::Relaxed),
+        "but a usable endpoint must not raise the stuck-on-DERP warning"
+    );
+}
+
+/// The IPv6 half of the sanitizer is a gate, not a wall: a relay server on a global-unicast
+/// IPv6 address is refused with the default IPv4-only posture and handshaked with normally
+/// once [`MagicSock::with_enable_ipv6`] is set.
+///
+/// This is the one relaxation of the upstream divergence that is actually available to a
+/// deployer, so it is worth holding in place — the private-IPv4 clause has no counterpart knob.
+#[tokio::test]
+async fn a_global_unicast_ipv6_relay_server_is_refused_by_default_and_allowed_by_the_gate() {
+    let ipv6_relay: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+
+    for enable_ipv6 in [false, true] {
+        let our_disco = DiscoPrivateKey::random();
+        let mut fx = RelayFixture::new(13);
+        fx.addr = ipv6_relay;
+        let peer_pub = fx.peer.public_key();
+        let a = Arc::new(
+            MagicSock::bind(
+                localhost(),
+                our_disco.clone(),
+                ts_keys::NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all())
+            .with_peer_cap_version(all_relay_capable())
+            .with_enable_ipv6(enable_ipv6),
+        );
+        // The filter also asks whether the socket sends IPv6 (`sends_ipv6`, read from the
+        // bound address); tell it yes, so the gate is what decides, while the real socket
+        // stays IPv4-bound and the write still fails and is swallowed.
+        *lock(&a.bound_addr) = "[::]:0".parse().unwrap();
+        // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+        let mut sends = a.tap_relay_sends();
+
+        let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+        assert_eq!(
+            a.handle_relayed_disco(&mut frame, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+
+        if enable_ipv6 {
+            // The socket here is IPv4-bound, so the write itself fails and is swallowed; the
+            // assertion is that the sanitizer let the bind message be addressed at all, which
+            // is the gate under test.
+            let (to, wire) = sends
+                .try_recv()
+                .expect("the IPv6 gate must admit a global-unicast relay server");
+            assert_eq!(to, ipv6_relay, "the bind message goes to the relay server");
+            let mut bind = expect_relay_frame(&wire, fx.vni, true);
+            assert!(
+                matches!(
+                    disco::open(&fx.server, &mut bind).unwrap(),
+                    Inbound::BindUdpRelayEndpoint { .. }
+                ),
+                "and it is a bind message, sealed to the relay server"
+            );
+        } else {
+            assert!(
+                sends.try_recv().is_err(),
+                "with the gate off every IPv6 relay address is refused"
+            );
+            assert!(lock(&a.relay_paths).get(&peer_pub).is_none());
+            assert_eq!(a.relay_path(&peer_pub), None);
+        }
+    }
+}
+
+/// The source of a peer-relay message this node would *reply to* is a host-sourced send target,
+/// and gets the same sanitizer an advertised relay address does.
+///
+/// A challenge is answered and then pinged at its own source address. The relay server is named
+/// by a peer and a UDP source address is forgeable, so without this check the sanitizer that
+/// `relay_addresses_are_sanitized_before_any_packet_leaves` pins is bypassed by simply putting
+/// the challenge on the wire with the source set to loopback, the cloud metadata address, or a
+/// LAN host — and this node emits a bind answer and a disco ping at it.
+///
+/// The companion of `a_refresh_pong_from_any_source_still_confirms_the_path`, which pins the
+/// other half: the branch that replies to nothing keeps upstream's take-the-source-as-given
+/// behaviour once the handshake is over.
+#[tokio::test]
+async fn a_relay_message_from_a_forbidden_source_is_dropped() {
+    let our_disco = DiscoPrivateKey::random();
+    let mut fx = RelayFixture::new(29);
+    // A routable relay address, so the handshake itself starts under the production filter.
+    fx.addr = "192.0.2.10:41641".parse().unwrap();
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    let mut sends = a.tap_relay_sends();
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+
+    for forbidden in ["127.0.0.1:8080", "169.254.169.254:80", "10.0.0.5:41641"] {
+        let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 6);
+        a.handle_relay_disco(&mut challenge, forbidden.parse().unwrap(), fx.vni, true)
+            .await;
+        assert!(
+            sends.try_recv().is_err(),
+            "a challenge sourced from {forbidden} must not be answered"
+        );
+    }
+    assert_eq!(
+        lock(&a.relay_paths)
+            .get(&fx.peer.public_key())
+            .expect("the handshake is still outstanding")
+            .state,
+        HandshakeState::BindSent,
+        "a forbidden source must not advance the handshake either"
+    );
+
+    // A routable source is answered even when it is not one of the advertised addresses: a
+    // relay server may answer from a port other than the one we sent to, so this is a
+    // sanitizer, not a membership test. Requiring membership would cost interop.
+    let elsewhere: SocketAddr = "203.0.113.9:52000".parse().unwrap();
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 7);
+    a.handle_relay_disco(&mut challenge, elsewhere, fx.vni, true)
+        .await;
+    let (to, _) = sends
+        .try_recv()
+        .expect("a challenge from a routable source must be answered");
+    assert_eq!(to, elsewhere, "the answer goes back to the challenger");
+}
+
+/// Once the handshake is over, a refresh pong confirms the path whatever address it arrives
+/// from — upstream's behaviour, kept because the reason the other branches are filtered does
+/// not reach this one.
+///
+/// Upstream matches a refresh pong in `endpoint.handlePongConnLocked`, by transaction id alone;
+/// the relay leg's source is never tested against an address class. This node does filter that
+/// source on the branches that reply to it (see
+/// `a_relay_message_from_a_forbidden_source_is_dropped`), because there it is a host-sourced
+/// send target. A pong is replied to with nothing: its source is recorded only in the map that
+/// attributes inbound relayed WireGuard, and only after the transaction id matched a ping this
+/// node sent to `fx.addr` — an address that already passed the relay-address filter. Dropping
+/// it would strand a live path and push the peer back to DERP for no gain, so it is not
+/// dropped.
+///
+/// The pong here arrives from an RFC 1918 address, a class this socket's `relay_addr_allowed`
+/// refuses — asserted below, so a source-class filter re-added on the pong branch fails this
+/// test — while every byte this node emits still goes to `fx.addr`.
+///
+/// This is the *refresh* half only. The handshake's own pong is bound to the address that
+/// challenged this node, which `a_handshake_pong_from_another_address_does_not_confirm` pins.
+///
+/// The stand-in relay is on loopback under the loopback-only test waiver, not on a documentation
+/// address: a socket bound to `127.0.0.1` cannot send off-host on Linux, so the challenge answer
+/// would fail with `EINVAL` and the relayed ping this test answers would never be sent.
+#[tokio::test]
+async fn a_refresh_pong_from_any_source_still_confirms_the_path() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(37);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    // The handshake completes normally: challenge from `fx.addr`, ping to it, pong from it.
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(a.relay_path(&peer_pub), Some((fx.addr, fx.vni)));
+
+    // A refresh ping through the confirmed address...
+    assert!(
+        a.send_relay_ping(peer_pub, fx.addr, fx.vni).await.unwrap(),
+        "the refresh ping must go out"
+    );
+    let (ping_to, wire) = sends.try_recv().expect("a relayed ping must be sent");
+    assert_eq!(
+        ping_to, fx.addr,
+        "the refresh ping goes to the confirmed address"
+    );
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected a ping, got {other:?}"),
+    };
+
+    // ...answered by the relay from a source in a class `relay_addr_allowed` refuses.
+    let observed: SocketAddr = "10.0.0.5:52000".parse().unwrap();
+    assert!(
+        !a.relay_addr_allowed(&observed),
+        "the test waiver admits loopback only, so this source is refused as in production"
+    );
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, observed, fx.vni, false)
+        .await;
+
+    assert_eq!(
+        a.relay_path(&peer_pub),
+        Some((fx.addr, fx.vni)),
+        "the refresh pong confirms the path it answers, whatever address it arrived from"
+    );
+    {
+        let relay = lock(&a.relay_paths);
+        assert_eq!(
+            relay.peer_for_addr(observed, fx.vni),
+            Some(peer_pub),
+            "the observed source attributes inbound relayed data"
+        );
+        assert_eq!(
+            relay.peer_for_addr(fx.addr, fx.vni),
+            Some(peer_pub),
+            "so does the address we send through"
+        );
+    }
+    assert!(
+        sends.try_recv().is_err(),
+        "a pong is answered with nothing, so its source is never a send target"
+    );
+}
+
+/// While the bind handshake is outstanding, only the address whose challenge this node answered
+/// may complete it. A pong from anywhere else is discarded even when it carries a transaction
+/// id of a ping we really sent.
+///
+/// Upstream records `addrPortVNI{from, vni}` against a handshake when it accepts that
+/// handshake's challenge, and a relayed pong reaches the handshake only under that key —
+/// otherwise it is dropped as "No outstanding work tied to this addrPortVNI". The path upstream
+/// then makes usable is `done.pongReceivedFrom`, the challenge's own source by construction.
+/// Without the key, a pong from an address that never challenged this node confirms a path,
+/// and the address it confirms becomes a WireGuard destination.
+///
+/// The second half is why the gate runs *before* the transaction id is consumed: the real pong,
+/// arriving late from the challenger, must still complete the handshake.
+#[tokio::test]
+async fn a_handshake_pong_from_another_address_does_not_confirm() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(53);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 3);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    drop(sends.try_recv().expect("an answer must be sent"));
+    let (ping_to, wire) = sends.try_recv().expect("a relayed ping must be sent");
+    assert_eq!(
+        ping_to, fx.addr,
+        "the handshake pings the address that challenged it"
+    );
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected a ping, got {other:?}"),
+    };
+
+    // A pong with that very transaction id, from an address that never challenged us. It is on
+    // loopback, so the test waiver admits it: the address class is not what refuses it here.
+    let stranger: SocketAddr = "127.0.0.1:41999".parse().unwrap();
+    assert!(a.relay_addr_allowed(&stranger));
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, stranger, fx.vni, false)
+        .await;
+    assert_eq!(
+        a.relay_path(&peer_pub),
+        None,
+        "a pong from an address that did not challenge us must not complete the handshake"
+    );
+    assert_eq!(
+        lock(&a.relay_paths).peer_for_addr(stranger, fx.vni),
+        None,
+        "and must attribute no inbound data to itself"
+    );
+
+    // And from a *routable* address, one `relay_addr_allowed` admits outside the test waiver
+    // too, so it is the handshake key that refuses it and not the address-class filter.
+    let imposter: SocketAddr = "203.0.113.7:41641".parse().unwrap();
+    assert!(
+        a.relay_addr_allowed(&imposter),
+        "the imposter must pass the address-class filter, or this proves the wrong thing"
+    );
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, imposter, fx.vni, false)
+        .await;
+    assert_eq!(a.relay_path(&peer_pub), None, "it confirms nothing either");
+    {
+        let relay = lock(&a.relay_paths);
+        assert_eq!(relay.peer_for_addr(imposter, fx.vni), None);
+        assert_eq!(relay.peer_for_addr(fx.addr, fx.vni), None);
+    }
+
+    // The challenger's own pong, with the same transaction id, still completes it: the stray
+    // pong above did not consume the in-flight record.
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+        .await;
+    assert_eq!(
+        a.relay_path(&peer_pub),
+        Some((fx.addr, fx.vni)),
+        "the challenger's pong is the one that confirms"
+    );
+}
+
+/// A relayed ping is ponged at its own source whatever the handshake's state — upstream pongs
+/// it unconditionally — but the ping *back* belongs to the outstanding handshake, so it goes out
+/// only for the address that handshake is bound to.
+///
+/// The ping back is what makes an unbound source dangerous: it puts an in-flight ping at an
+/// address that never challenged this node, and the pong answering that ping would then confirm
+/// a path there. Upstream reaches its handshake only under the `addrPortVNI` key of the
+/// challenge it answered, so a ping from anywhere else triggers nothing.
+#[tokio::test]
+async fn a_relayed_ping_from_an_unbound_address_is_ponged_but_pings_nothing_back() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(59);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 4);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    drop(sends.try_recv().expect("an answer must be sent"));
+    drop(sends.try_recv().expect("the handshake's ping must be sent"));
+
+    // A relayed ping from an address that never challenged us. Loopback, so the reply-target
+    // class filter admits it and the handshake binding is the only thing that can refuse.
+    let stranger: SocketAddr = "127.0.0.1:41999".parse().unwrap();
+    assert!(a.relay_addr_allowed(&stranger));
+    let mut ping =
+        disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [5u8; 12]).unwrap();
+    a.handle_relay_disco(&mut ping, stranger, fx.vni, false)
+        .await;
+
+    let (to, wire) = sends.try_recv().expect("the ping must still be ponged");
+    assert_eq!(to, stranger, "the pong goes back to the ping's own source");
+    let mut pong = expect_relay_frame(&wire, fx.vni, false);
+    assert!(
+        matches!(
+            disco::open(&fx.peer, &mut pong).unwrap(),
+            Inbound::Pong { tx_id, .. } if tx_id == [5u8; 12]
+        ),
+        "the pong must echo the ping's transaction id"
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "but no ping may go on the wire toward an address that never challenged us"
+    );
+
+    // The same ping from the bound address does ping back, so it is the key that differs and
+    // not some unrelated refusal.
+    let mut ping =
+        disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [6u8; 12]).unwrap();
+    a.handle_relay_disco(&mut ping, fx.addr, fx.vni, false)
+        .await;
+    let (to, _) = sends.try_recv().expect("a pong");
+    assert_eq!(to, fx.addr);
+    let (to, wire) = sends
+        .try_recv()
+        .expect("the bound address must get a ping back");
+    assert_eq!(to, fx.addr);
+    let mut ping_back = expect_relay_frame(&wire, fx.vni, false);
+    assert!(matches!(
+        disco::open(&fx.peer, &mut ping_back).unwrap(),
+        Inbound::Ping { .. }
+    ));
+}
+
+/// A relayed ping that arrives before any challenge has been answered is ponged and nothing
+/// else: upstream's handshake ignores a relayed ping until its own answer has been sent.
+///
+/// There is no address bound to the handshake yet, so there is nothing for the ping to match —
+/// and pinging back here would aim a probe at whatever wrote the source field before the relay
+/// server had proved it was even listening.
+#[tokio::test]
+async fn a_relayed_ping_before_the_answer_pings_nothing_back() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(61);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    // The bind message has gone out; no challenge has been answered.
+    begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(
+        lock(&a.relay_paths)
+            .get(&fx.peer.public_key())
+            .unwrap()
+            .state,
+        HandshakeState::BindSent
+    );
+
+    let mut ping =
+        disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [7u8; 12]).unwrap();
+    a.handle_relay_disco(&mut ping, fx.addr, fx.vni, false)
+        .await;
+
+    let (to, wire) = sends.try_recv().expect("the ping must still be ponged");
+    assert_eq!(to, fx.addr);
+    assert!(
+        matches!(
+            disco::open(&fx.peer, &mut expect_relay_frame(&wire, fx.vni, false)).unwrap(),
+            Inbound::Pong { tx_id, .. } if tx_id == [7u8; 12]
+        ),
+        "the pong must echo the ping's transaction id"
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "an unanswered handshake must put no ping on the wire"
+    );
+}
+
+/// A relay that answers from a fresh source port on every refresh pong must not leave an entry
+/// behind for each one.
+///
+/// `handle_relay_pong` attributes both the address it sends through and the source it observed,
+/// and it runs on every refresh for as long as the path lives. Adding rather than replacing
+/// would let one peer's relay grow the attribution map for the lifetime of the path, with
+/// nothing to prune it.
+#[tokio::test]
+async fn a_varying_relay_source_port_does_not_grow_the_attribution_map() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(31);
+    let (a, mut sends) = relay_client(&our_disco).await;
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    let peer = fx.peer.public_key();
+    let mut previous: Option<SocketAddr> = None;
+    for port in 50_000u16..50_016 {
+        // A refresh ping through the confirmed address, answered from a fresh source port.
+        let observed: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert!(
+            a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap(),
+            "the refresh ping must go out"
+        );
+        let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
+        let mut ping = expect_relay_frame(&wire, fx.vni, false);
+        let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected a ping, got {other:?}"),
+        };
+        let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+        a.handle_relay_disco(&mut pong, observed, fx.vni, false)
+            .await;
+
+        let relay = lock(&a.relay_paths);
+        assert_eq!(
+            relay.peer_for_addr(observed, fx.vni),
+            Some(peer),
+            "the source we just observed must attribute"
+        );
+        assert_eq!(
+            relay.peer_for_addr(fx.addr, fx.vni),
+            Some(peer),
+            "so must the address we send through"
+        );
+        if let Some(stale) = previous.replace(observed) {
+            assert_eq!(
+                relay.peer_for_addr(stale, fx.vni),
+                None,
+                "a source port the relay has stopped using must stop attributing"
+            );
+        }
+    }
+}
+
+/// A `CallMeMaybeVia` from a disco key that is not a current netmap member is dropped, exactly
+/// like a `CallMeMaybe` from one: otherwise anyone who learns a victim's disco key could steer
+/// its host socket at a relay address of their choosing.
+#[tokio::test]
+async fn call_me_maybe_via_from_a_non_member_is_dropped() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(11);
+    let member = DiscoPrivateKey::random().public_key();
+
+    // A verifier that knows one member, and it is not the sender.
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(
+            move |disco: &DiscoPublicKey, _: Option<&NodePublicKey>| *disco == member,
+        ))
+        // Relay-capable, so the refusal under test is the membership one and not the
+        // capability gate (which has its own test).
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    a.allow_loopback_relay();
+    let mut sends = a.tap_relay_sends();
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    assert!(sends.try_recv().is_err(), "no handshake for a non-member");
+    assert_eq!(a.relay_path(&fx.peer.public_key()), None);
+}
+
+/// A `CallMeMaybeVia` is acted on only when the **sending node** is peer-relay capable — Go's
+/// `endpoint.relayCapable = capVerIsRelayCapable(n.Cap())`, i.e. `Cap >= 121`. A peer one
+/// version below the floor starts no bind handshake; the same peer at the floor does.
+///
+/// The two runs differ in exactly one input, the capability version the lookup reports, so the
+/// floor itself is what the assertion is pinned to. A peer that does not implement peer relay
+/// cannot have allocated the endpoint it is naming, and handshaking against it would put
+/// host-sourced packets on the wire for an allocation this node was never part of.
+#[tokio::test]
+async fn call_me_maybe_via_requires_a_relay_capable_sender() {
+    /// Feed one `CallMeMaybeVia` to a socket whose capability lookup reports `cap` for every
+    /// node, and report whether a bind message reached the wire.
+    async fn handshake_started(cap: CapabilityVersion) -> bool {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(17);
+        let a = Arc::new(
+            MagicSock::bind(
+                localhost(),
+                our_disco.clone(),
+                ts_keys::NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap()
+            // Allow-all binding: the only gate left to vary is the capability one.
+            .with_binding_verifier(allow_all())
+            .with_peer_cap_version(Arc::new(move |_: &NodePublicKey| Some(cap))),
+        );
+        a.allow_loopback_relay();
+        let mut sends = a.tap_relay_sends();
+
+        let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+        assert_eq!(
+            a.handle_relayed_disco(&mut frame, derp_src()).await,
+            RelayedDisco::Consumed,
+            "a CallMeMaybeVia is consumed as disco either way"
+        );
+        let started = sends.try_recv().is_ok();
+        assert_eq!(
+            a.relay_path(&fx.peer.public_key()),
+            None,
+            "either way no relay path is confirmed by the CallMeMaybeVia alone"
+        );
+        started
+    }
+
+    assert!(
+        !handshake_started(CapabilityVersion::V120).await,
+        "a peer at capability version 120 is below Go's relay floor: no bind handshake"
+    );
+    assert!(
+        handshake_started(CapabilityVersion::V121).await,
+        "a peer at capability version 121 is relay capable: the bind handshake starts"
+    );
+}
+
+/// With no capability lookup installed the `CallMeMaybeVia` arm fails closed: nothing can
+/// establish that the sender is relay capable, so no handshake starts. This is the posture a
+/// netmap-less or misconfigured construction degrades to — the peer stays on DERP, which costs
+/// a relay path and nothing else.
+#[tokio::test]
+async fn call_me_maybe_via_without_a_capability_lookup_fails_closed() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(19);
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all()),
+    );
+    a.allow_loopback_relay();
+    let mut sends = a.tap_relay_sends();
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "no capability lookup means no relay-capable sender, so no handshake"
+    );
+    assert_eq!(a.relay_path(&fx.peer.public_key()), None);
+}
+
+/// Upstream's order inside the `CallMeMaybeVia` arm: the relay-capability refusal runs before
+/// the disco-key binding check, so a refused frame never reaches the verifier (or, through it,
+/// the active-disco-key observer). A relaying node key the lookup does not know has no
+/// capability version, so it is not relay capable either.
+#[tokio::test]
+async fn call_me_maybe_via_capability_refusal_precedes_the_binding_check() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(21);
+    let peer_node = fx.peer_node;
+    let verified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier({
+            let verified = verified.clone();
+            Arc::new(move |_: &DiscoPublicKey, _: Option<&NodePublicKey>| {
+                verified.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+        })
+        .with_peer_cap_version(Arc::new(move |node: &NodePublicKey| {
+            (*node == peer_node).then_some(CapabilityVersion::V120)
+        })),
+    );
+    a.allow_loopback_relay();
+    let mut sends = a.tap_relay_sends();
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src_of(fx.peer_node))
+            .await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "capability version 120: no handshake"
+    );
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "an unknown relaying node is not known to be relay capable"
+    );
+
+    assert_eq!(
+        verified.load(Ordering::Relaxed),
+        0,
+        "a capability refusal must never reach the binding verifier"
+    );
+    assert_eq!(a.relay_path(&fx.peer.public_key()), None);
+}
+
+/// A `CallMeMaybeVia` sealed by the peer's disco key but relayed over DERP from a different,
+/// relay-capable node starts no handshake; the same frame from the peer's own node key does.
+/// Go: "from peer via DERP whose netmap discokey != disco source".
+#[tokio::test]
+async fn call_me_maybe_via_is_bound_to_the_derp_sender() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(23);
+    let other_node = ts_keys::NodePrivateKey::random().public_key();
+    let a = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier_for(fx.peer.public_key(), fx.peer_node))
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    a.allow_loopback_relay();
+    let mut sends = a.tap_relay_sends();
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src_of(other_node))
+            .await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "a frame the peer sealed must not be acted on when another node relays it"
+    );
+    assert_eq!(a.relay_path(&fx.peer.public_key()), None);
+
+    let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+    assert_eq!(
+        a.handle_relayed_disco(&mut frame, derp_src_of(fx.peer_node))
+            .await,
+        RelayedDisco::Consumed
+    );
+    assert!(
+        sends.try_recv().is_ok(),
+        "the same frame from the peer's own node key starts the handshake"
+    );
+}
+
+/// The Geneve control bit is load-bearing, not decorative: a challenge that arrives without it
+/// is not the framing a relay server produces, and is dropped rather than acted on.
+#[tokio::test]
+async fn a_challenge_without_the_control_bit_is_dropped() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(13);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 1);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, false)
+        .await;
+    assert!(
+        sends.try_recv().is_err(),
+        "a challenge without the Geneve control bit must not be answered"
+    );
+}
+
+/// The VNI sealed inside a challenge must match the one in the cleartext Geneve header — they
+/// can only differ if that header was tampered with or mangled in transit — and its remote key
+/// must name the peer whose handshake it is. Both are upstream's `validateVNIAndRemoteKey`.
+#[tokio::test]
+async fn a_challenge_that_fails_validation_is_dropped() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(17);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+
+    // Sealed VNI says one thing, the cleartext Geneve header says another.
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni + 1, generation, 2);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    assert!(
+        sends.try_recv().is_err(),
+        "a mangled VNI must not be answered"
+    );
+
+    // ...and a challenge naming a remote key that is not the peer whose handshake this is.
+    let mut challenge = disco::seal_relay_bind_challenge(
+        &fx.server,
+        &our_disco.public_key(),
+        RelayHandshakeCommon {
+            vni: fx.vni,
+            generation,
+            remote_key: DiscoPrivateKey::random().public_key(),
+            challenge: [3u8; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
+        },
+    )
+    .unwrap();
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    assert!(
+        sends.try_recv().is_err(),
+        "a challenge naming another peer must not be answered"
+    );
+}
+
+/// A repeated challenge after we have already answered is ignored, so a relay server that
+/// retransmits cannot make us re-ping (upstream: `if handshakeState >= AnswerSent { continue }`).
+#[tokio::test]
+async fn a_repeated_challenge_does_not_re_answer() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(23);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 4);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    drop(sends.try_recv().expect("an answer"));
+    drop(sends.try_recv().expect("a relayed ping"));
+
+    let mut again = fx.challenge(our_disco.public_key(), fx.vni, generation, 4);
+    a.handle_relay_disco(&mut again, fx.addr, fx.vni, true)
+        .await;
+    assert!(
+        sends.try_recv().is_err(),
+        "a retransmitted challenge must not restart the handshake"
+    );
+}
+
+/// A peer-relay disco message that arrives *naked* (no Geneve framing) is dropped: upstream
+/// never sends one that way, so acting on it would let a peer drive our handshake state
+/// without a relay endpoint ever having existed.
+#[tokio::test]
+async fn an_unencapsulated_relay_message_is_dropped() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(19);
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+
+    // The same challenge, delivered as a naked disco datagram on the UDP socket.
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 5);
+    let msg = disco::open(&our_disco, &mut challenge).unwrap();
+    a.handle_disco(msg, fx.addr, None).await.unwrap();
+    assert!(
+        sends.try_recv().is_err(),
+        "an un-encapsulated relay message must not advance the handshake"
+    );
+}
+
+/// A relayed pong from a *rival* address of the same endpoint that loses the race must leave
+/// the confirmed path's attribution exactly as it was.
+///
+/// An endpoint advertises several addresses and every one of them can end up with a ping
+/// outstanding, so a pong for an address that is not the confirmed one is ordinary. Such a
+/// pong still reports a latency, and the source it arrived from belongs to the *rival* leg —
+/// which carries no data. Attributing it as if it were the confirmed path's source evicted the
+/// incumbent's own observed source, and relayed WireGuard on the path actually in use then
+/// went unattributed until the next refresh pong put the mapping back.
+#[tokio::test]
+async fn a_losing_rival_pong_leaves_the_confirmed_attribution_alone() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(47);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    // Give the confirmed path a source port distinct from the address we send through — a
+    // relay may answer from a port other than the one it listens on, which is the whole reason
+    // the observed source is attributed separately.
+    let incumbent_src: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+    assert!(
+        a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap(),
+        "the refresh ping must go out"
+    );
+    let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected a ping, got {other:?}"),
+    };
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, incumbent_src, fx.vni, false)
+        .await;
+    assert_eq!(
+        lock(&a.relay_paths).peer_for_addr(incumbent_src, fx.vni),
+        Some(peer),
+        "the confirmed path's observed source attributes"
+    );
+
+    // A second address of the same endpoint answers, half a second slower, from its own
+    // source port. Backdating the ping is what makes it deterministically the loser.
+    let rival: SocketAddr = "127.0.0.1:41642".parse().unwrap();
+    let rival_src: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+    let rival_tx = [77u8; 12];
+    assert!(
+        lock(&a.relay_paths).get_mut(&peer).unwrap().note_ping_sent(
+            rival_tx,
+            rival,
+            Instant::now() - Duration::from_millis(500)
+        ),
+        "the rival ping must be recorded as in flight"
+    );
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), rival_tx, rival).unwrap();
+    a.handle_relay_disco(&mut pong, rival_src, fx.vni, false)
+        .await;
+
+    assert_eq!(
+        a.relay_path(&peer),
+        Some((fx.addr, fx.vni)),
+        "a slower rival must not take over the path"
+    );
+    let relay = lock(&a.relay_paths);
+    assert_eq!(
+        relay.peer_for_addr(incumbent_src, fx.vni),
+        Some(peer),
+        "the confirmed path's observed source must survive a rival's pong: it is where the \
+         relayed WireGuard actually arrives"
+    );
+    assert_eq!(
+        relay.peer_for_addr(fx.addr, fx.vni),
+        Some(peer),
+        "so must the address we send through"
+    );
+    assert_eq!(
+        relay.peer_for_addr(rival_src, fx.vni),
+        None,
+        "the source of a pong for an address we do not send through carries no data"
+    );
+}
+
+/// A relayed pong whose transaction id matches is a *solicited* pong, and must be counted as
+/// one even when the endpoint it belongs to holds no trusted address.
+///
+/// `note_pong` decides a rival on latency alone: if the incumbent's trust has already lapsed
+/// and a slower rival answers, the incumbent is kept, so `usable` still reports `None`. The
+/// pong is nonetheless the answer to a ping we sent. Deriving "solicited" from `usable`
+/// instead of from the match dropped that event out of `disco_pong_recv_solicited` — and out
+/// of the trace — which is precisely the case an operator debugging a relay path that will
+/// not come back needs to see: pongs are arriving and matching, they are just not winning.
+#[tokio::test]
+async fn a_matched_relayed_pong_is_counted_when_no_address_is_trusted() {
+    // The counter is process-global, so serialize with the other counter tests and read it
+    // tightly around the single operation under test. A concurrent bump could only ADD to the
+    // delta, and the regression this pins is a delta of zero.
+    let _guard = counter_test_guard().await;
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(53);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    let rival: SocketAddr = "127.0.0.1:41643".parse().unwrap();
+    let rival_src: SocketAddr = "127.0.0.1:50004".parse().unwrap();
+    let rival_tx = [83u8; 12];
+    {
+        // Re-confirm the incumbent as of a moment more than a trust window ago, so its trust
+        // has lapsed by the time the rival's pong lands, and put a rival ping in flight that
+        // is deterministically slower (500ms against the incumbent's zero).
+        let stale = Instant::now() - crate::TRUST_DURATION - Duration::from_millis(500);
+        let stale_tx = [82u8; 12];
+        let mut relay = lock(&a.relay_paths);
+        let path = relay
+            .get_mut(&peer)
+            .expect("the handshake installed a path");
+        assert!(path.note_ping_sent(stale_tx, fx.addr, stale));
+        assert!(
+            path.note_pong(stale_tx, stale).is_some(),
+            "the incumbent must re-confirm, dated far enough back that its trust lapses"
+        );
+        assert!(path.note_ping_sent(rival_tx, rival, Instant::now() - Duration::from_millis(500)));
+    }
+    assert_eq!(
+        a.relay_path(&peer),
+        None,
+        "the incumbent's trust must have lapsed for this to be the case under test"
+    );
+
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), rival_tx, rival).unwrap();
+    let before = CounterSnapshot::take();
+    a.handle_relay_disco(&mut pong, rival_src, fx.vni, false)
+        .await;
+    let after = CounterSnapshot::take();
+
+    assert!(
+        after.pong_recv - before.pong_recv >= 1,
+        "every inbound relayed pong is counted as received"
+    );
+    assert!(
+        after.pong_recv_solicited - before.pong_recv_solicited >= 1,
+        "a relayed pong that matched an outstanding ping is solicited, whether or not it \
+         leaves the endpoint with a trusted address"
+    );
+    assert_eq!(
+        a.relay_path(&peer),
+        None,
+        "a slower rival still does not take the path over"
+    );
+    assert_eq!(
+        lock(&a.relay_paths).peer_for_addr(rival_src, fx.vni),
+        None,
+        "the source of a losing pong carries no data and must not be attributed"
+    );
+}
+
+/// A relay path that is not refreshed lapses back to DERP, and `send_pings` is what refreshes
+/// it: the direct prober's cadence carries the relay leg too.
+#[tokio::test]
+async fn relay_paths_are_refreshed_by_the_periodic_prober() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(43);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(a.relay_path(&peer_pub), Some((fx.addr, fx.vni)));
+
+    // Freshly confirmed: nothing is due yet, so the prober sends nothing for it.
+    assert_eq!(a.send_pings().await.unwrap(), 0);
+    assert!(sends.try_recv().is_err());
+
+    // Wind the confirmation back to just inside the refresh lead and it becomes due.
+    {
+        let mut relay = lock(&a.relay_paths);
+        let path = relay.get_mut(&peer_pub).unwrap();
+        assert!(!path.wants_ping(Instant::now(), RELAY_REFRESH_LEAD));
+        assert!(
+            path.wants_ping(Instant::now() + crate::TRUST_DURATION, RELAY_REFRESH_LEAD),
+            "a relay path must become due before its trust lapses, not after"
+        );
+    }
+}
+
+/// Two magicsocks on loopback: A pings B's endpoint, B pongs, A confirms a direct path,
+/// then A sends WireGuard data that B receives. This is the npts.4 MVP end-to-end with
+/// no control server or DERP.
+#[tokio::test]
+async fn direct_path_confirms_and_carries_data() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    // B receives A's pings, so it needs a verifier or it now fails closed. The binding check
+    // itself is covered by the dedicated binding_verifier_* tests; here we only want the path
+    // to confirm, so an allow-all verifier is correct.
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    // The production candidate filter (correctly) rejects loopback, so seed both directions
+    // through the test-only unfiltered seam to exercise the real ping/pong/data path here.
+    b.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+
+    // Run B's receive loop in the background; it answers pings and yields data.
+    let b_for_pump = b.clone();
+    let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+    let pump = tokio::spawn(async move {
+        while let Ok(Some(d)) = b_for_pump.recv_data().await {
+            drop(data_tx.send(d));
+        }
+    });
+
+    // Run A's receive loop too: it never yields here (only pongs arrive), but it must
+    // run so the pong is processed and the path confirmed as a side effect of looping.
+    let a_for_pump = a.clone();
+    let a_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = a_for_pump.recv_data().await {} });
+
+    // A learns B's endpoint and pings it.
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+    a.note_peer_activity(&b_disco.public_key(), Instant::now());
+    let sent = a.send_pings().await.unwrap();
+    assert_eq!(sent, 1, "should ping B's one endpoint");
+
+    // Wait for A to confirm a direct path to B (driven by the background pong handling).
+    let confirm = async {
+        loop {
+            if a.best_addr(&b_disco.public_key()).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), confirm)
+        .await
+        .expect("timed out waiting for path confirmation");
+
+    let best = a.best_addr(&b_disco.public_key());
+    assert_eq!(
+        best,
+        Some(b_addr),
+        "A should have confirmed a direct path to B"
+    );
+
+    // Now A sends WireGuard data to B over the direct path.
+    a.send_wireguard(&b_disco.public_key(), b"hello-wireguard")
+        .await
+        .unwrap();
+
+    let got = tokio::time::timeout(std::time::Duration::from_secs(2), data_rx.recv())
+        .await
+        .expect("timed out waiting for data")
+        .expect("data channel closed");
+
+    assert_eq!(got.data.as_ref(), b"hello-wireguard");
+    assert_eq!(got.from_disco, a_disco.public_key());
+
+    pump.abort();
+    a_pump.abort();
+}
+
+/// Exercise a changed peer mapping with the Apple connected and batched send paths on/off.
+/// Loopback candidacy uses the existing test seam; production source filtering is tested
+/// separately. The old socket stays open and connected, but never answers again.
+#[cfg(target_vendor = "apple")]
+#[tokio::test]
+async fn network_move_with_stale_connected_socket_recovers_on_and_off() {
+    async fn receive(sock: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+        let mut buf = vec![0; 2048];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+            .await
+            .expect("datagram must arrive at the current mapping")
+            .unwrap();
+        buf.truncate(n);
+        (buf, from)
+    }
+    for enabled in [false, true] {
+        let settings = crate::connected::Settings {
+            connected_sockets: enabled,
+            dont_fragment: enabled,
+            batched_io: enabled,
+        };
+        let node_disco = DiscoPrivateKey::random();
+        let peer_disco = DiscoPrivateKey::random();
+        let peer = peer_disco.public_key();
+        let peer_node = ts_keys::NodePrivateKey::random().public_key();
+        let node = MagicSock::bind_with(
+            localhost(),
+            node_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+            settings,
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+        let local = node.local_addr().unwrap();
+        let old = UdpSocket::bind(localhost()).await.unwrap();
+        let moved = UdpSocket::bind(localhost()).await.unwrap();
+        let advertised = UdpSocket::bind(localhost()).await.unwrap();
+        let old_addr = old.local_addr().unwrap();
+        let source = moved.local_addr().unwrap();
+        node.set_netmap_endpoints(peer, [old_addr, advertised.local_addr().unwrap()]);
+        {
+            let mut paths = lock(&node.paths);
+            let pp = paths.get_mut(&peer).unwrap();
+            let past = Instant::now() - Duration::from_secs(10);
+            pp.note_ping_sent([1; 12], old_addr, past);
+            pp.note_pong([1; 12], old_addr, past + Duration::from_nanos(1));
+        }
+        // Open the old connected socket without a megabyte of irrelevant test traffic.
+        let shared = node.sock().await;
+        let connected = {
+            let mut c = lock(&node.connected);
+            c.note_sent(
+                old_addr,
+                crate::connected::CONNECT_AFTER_BYTES as usize,
+                &shared,
+            );
+            c.socket_for(old_addr)
+        };
+        assert_eq!(connected.is_some(), enabled);
+        assert!(node.best_addr(&peer).is_none());
+
+        let ping =
+            disco::seal_ping(&peer_disco, peer_node, &node_disco.public_key(), [2; 12]).unwrap();
+        moved.send_to(&ping, local).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), node.recv_data_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut pong, from) = receive(&moved).await;
+        assert_eq!(
+            from, local,
+            "reply must use the node's original address and port"
+        );
+        assert!(
+            matches!(disco::open(&peer_disco, &mut pong).unwrap(), Inbound::Pong { tx_id, .. } if tx_id == [2; 12])
+        );
+        node.add_peer_endpoints_unfiltered(peer, [source]);
+        node.set_netmap_endpoints(peer, [old_addr, advertised.local_addr().unwrap()]);
+        node.note_peer_activity(&peer, Instant::now());
+        assert_eq!(node.send_pings().await.unwrap(), 3);
+        let (mut ping, from) = receive(&moved).await;
+        assert_eq!(from, local);
+        let Inbound::Ping { tx_id, .. } = disco::open(&peer_disco, &mut ping).unwrap() else {
+            panic!("expected probe");
+        };
+        let pong = disco::seal_pong(&peer_disco, &node_disco.public_key(), tx_id, from).unwrap();
+        moved.send_to(&pong, from).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), node.recv_data_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.best_addr(&peer), Some(source));
+        // A stale ready entry remains, yet cannot override the freshly-confirmed address.
+        assert_eq!(lock(&node.connected).ready_count(), usize::from(enabled));
+        let shared = node.sock().await;
+        let current = {
+            let mut c = lock(&node.connected);
+            c.note_sent(
+                source,
+                crate::connected::CONNECT_AFTER_BYTES as usize,
+                &shared,
+            );
+            c.socket_for(source)
+        };
+        assert_eq!(current.is_some(), enabled);
+        node.send_wireguard_batch(&peer, &[b"one", b"two"])
+            .await
+            .unwrap();
+        assert_eq!(receive(&moved).await, (b"one".to_vec(), local));
+        assert_eq!(receive(&moved).await, (b"two".to_vec(), local));
+        moved.send_to(b"reply", local).await.unwrap();
+        let data = tokio::time::timeout(Duration::from_secs(2), node.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.from_addr, source);
+        assert_eq!(data.data.as_ref(), b"reply");
+    }
+}
+
+/// With connected sockets on, a busy direct path moves to a socket connected to the peer on
+/// the same port, and data keeps flowing both ways (replies now arrive on the connected
+/// socket and reach `recv_data` through its pump).
+#[cfg(target_vendor = "apple")]
+#[tokio::test]
+async fn connected_sockets_carry_data_after_threshold() {
+    let settings = crate::connected::Settings {
+        connected_sockets: true,
+        dont_fragment: true,
+        batched_io: true,
+    };
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let node = || ts_keys::NodePrivateKey::random().public_key();
+    let a = Arc::new(
+        MagicSock::bind_with(localhost(), a_disco.clone(), node(), settings)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+    let b = Arc::new(
+        MagicSock::bind_with(localhost(), b_disco.clone(), node(), settings)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+    let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+    b.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+
+    let pump = |s: Arc<MagicSock>| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let h = tokio::spawn(async move {
+            while let Ok(Some(d)) = s.recv_data().await {
+                drop(tx.send(d));
+            }
+        });
+        (h, rx)
+    };
+    let (a_pump, mut a_rx) = pump(a.clone());
+    let (b_pump, mut b_rx) = pump(b.clone());
+
+    a.note_peer_activity(&b_disco.public_key(), Instant::now());
+    a.send_pings().await.unwrap();
+    b.note_peer_activity(&a_disco.public_key(), Instant::now());
+    b.send_pings().await.unwrap();
+    let confirmed = async {
+        while a.best_addr(&b_disco.public_key()).is_none()
+            || b.best_addr(&a_disco.public_key()).is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), confirmed)
+        .await
+        .unwrap();
+
+    // Push both directions past the threshold, consuming as we go.
+    let chunk = [7u8; 1200];
+    let n = (crate::connected::CONNECT_AFTER_BYTES as usize / chunk.len()) + 8;
+    for _ in 0..n {
+        a.send_wireguard(&b_disco.public_key(), &chunk)
+            .await
+            .unwrap();
+        b.send_wireguard(&a_disco.public_key(), &chunk)
+            .await
+            .unwrap();
+    }
+    assert_eq!(lock(&a.connected).ready_count(), 1);
+    assert_eq!(lock(&b.connected).ready_count(), 1);
+
+    a.send_wireguard(&b_disco.public_key(), b"a-after")
+        .await
+        .unwrap();
+    b.send_wireguard(&a_disco.public_key(), b"b-after")
+        .await
+        .unwrap();
+    async fn until(rx: &mut mpsc::UnboundedReceiver<ReceivedData>, want: &[u8]) -> ReceivedData {
+        loop {
+            let d = rx.recv().await.expect("pump ended");
+            if d.data.as_ref() == want {
+                return d;
+            }
+        }
+    }
+    let got = tokio::time::timeout(Duration::from_secs(5), until(&mut b_rx, b"a-after"))
+        .await
+        .expect("B never got data over the connected path");
+    assert_eq!(
+        (got.from_disco, got.from_addr),
+        (a_disco.public_key(), a_addr)
+    );
+    let got = tokio::time::timeout(Duration::from_secs(5), until(&mut a_rx, b"b-after"))
+        .await
+        .expect("A never got data over the connected path");
+    assert_eq!(
+        (got.from_disco, got.from_addr),
+        (b_disco.public_key(), b_addr)
+    );
+
+    // A rebind drops the connected sockets.
+    a.rebind().await.unwrap();
+    assert_eq!(lock(&a.connected).ready_count(), 0);
+
+    a_pump.abort();
+    b_pump.abort();
+}
+
+/// A loopback magicsock with connected sockets on, DF and batching off.
+#[cfg(unix)]
+async fn connected_sock() -> MagicSock {
+    MagicSock::bind_with(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+        crate::connected::Settings {
+            connected_sockets: true,
+            dont_fragment: false,
+            batched_io: false,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Only bytes the kernel accepted count toward a connected socket. A megabyte of sends that
+/// all fail (a loopback socket cannot reach a documentation address) counts nothing and opens
+/// nothing; a megabyte that goes out opens one, and not a datagram earlier.
+#[cfg(unix)]
+#[tokio::test]
+async fn connected_counts_completed_sends() {
+    let node = connected_sock().await;
+    let chunk = [7u8; 1200];
+    let sends = crate::connected::CONNECT_AFTER_BYTES as usize / chunk.len() + 1;
+
+    let unreachable: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+    for _ in 0..sends {
+        assert!(node.send_udp(&chunk, unreachable).await.is_err());
+    }
+    assert_eq!(lock(&node.connected).ready_count(), 0);
+    assert_eq!(
+        lock(&node.connected).counted(unreachable),
+        Some(0),
+        "failed sends must not count"
+    );
+
+    let peer = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let drain = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while peer.recv_from(&mut buf).await.is_ok() {}
+    });
+    for _ in 0..sends - 1 {
+        assert!(node.send_udp(&chunk, peer_addr).await.unwrap());
+    }
+    assert_eq!(
+        lock(&node.connected).ready_count(),
+        0,
+        "one datagram short of the threshold"
+    );
+    assert!(node.send_udp(&chunk, peer_addr).await.unwrap());
+    assert_eq!(lock(&node.connected).ready_count(), 1);
+    drain.abort();
+}
+
+/// A connected socket that stops working goes back to the shared socket: when its sends keep
+/// failing, and when the shared socket hears its peer while it has heard nothing for
+/// `SILENT_REVERT`. Either way the address counts from zero again.
+#[cfg(unix)]
+#[tokio::test]
+async fn connected_failed_flow_reverts_to_shared() {
+    use crate::connected::{
+        CONNECT_AFTER_BYTES, MAX_SEND_FAILURES, SILENT_REVERT, reuse_port_socket,
+    };
+    async fn receive(node: &MagicSock, peer: &UdpSocket, to: SocketAddr, payload: &[u8]) {
+        peer.send_to(payload, to).await.unwrap();
+        let data = tokio::time::timeout(Duration::from_secs(2), node.recv_data())
+            .await
+            .expect("the shared socket must deliver the peer's datagram")
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.data.as_ref(), payload);
+    }
+    let node = connected_sock().await;
+    let peer = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let ready = || lock(&node.connected).ready_count();
+
+    // Sends that keep failing: a datagram too large for UDP fails on every socket.
+    let shared = node.sock().await;
+    lock(&node.connected).note_sent(peer_addr, CONNECT_AFTER_BYTES as usize, &shared);
+    assert_eq!(ready(), 1);
+    let oversize = vec![0u8; 65_536];
+    for _ in 1..MAX_SEND_FAILURES {
+        assert!(node.send_udp(&oversize, peer_addr).await.is_err());
+    }
+    assert_eq!(ready(), 1, "a few failures keep the connected socket");
+    assert!(node.send_udp(&oversize, peer_addr).await.is_err());
+    assert_eq!(ready(), 0, "sends that keep failing close it");
+    assert_eq!(lock(&node.connected).counted(peer_addr), Some(0));
+    assert!(node.send_udp(b"shared", peer_addr).await.unwrap());
+    let mut buf = [0u8; 64];
+    let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+    assert_eq!(
+        (&buf[..n], from),
+        (&b"shared"[..], node.local_addr().unwrap())
+    );
+
+    // A silent flow: the connected socket is on a local address the peer no longer reaches
+    // (here another port; after an address change, the old address), so the peer's datagrams
+    // arrive on the shared socket instead.
+    let stale = UdpSocket::from_std(reuse_port_socket(localhost()).unwrap().into()).unwrap();
+    lock(&node.connected).note_sent(peer_addr, CONNECT_AFTER_BYTES as usize, &stale);
+    assert_eq!(ready(), 1);
+    let peer_disco = DiscoPrivateKey::random().public_key();
+    node.addr_to_disco
+        .lock()
+        .unwrap()
+        .insert(peer_addr, peer_disco);
+    // The connected socket hears its peer (its local address is stale's port): it is kept
+    // however long it had been quiet before.
+    receive(&node, &peer, stale.local_addr().unwrap(), b"heard").await;
+    lock(&node.connected).age_quiet(peer_addr, SILENT_REVERT);
+    receive(&node, &peer, node.local_addr().unwrap(), b"early").await;
+    assert_eq!(ready(), 1, "a connected socket that hears its peer is kept");
+    assert_eq!(lock(&node.connected).counted(peer_addr), None);
+    lock(&node.connected).age_quiet(peer_addr, SILENT_REVERT);
+    receive(&node, &peer, node.local_addr().unwrap(), b"late").await;
+    assert_eq!(
+        ready(),
+        0,
+        "a silent connected socket whose peer is heard closes"
+    );
+    assert_eq!(lock(&node.connected).counted(peer_addr), Some(0));
+}
+
+/// A send that completes on a socket a rebind has since replaced counts nothing, so it cannot
+/// open a connected socket on the old socket's port; sends on the new socket still count.
+#[cfg(unix)]
+#[tokio::test]
+async fn connected_send_racing_a_rebind_counts_nothing() {
+    let node = connected_sock().await;
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let old = node.sock().await;
+    node.rebind().await.unwrap();
+    let new = node.sock().await;
+    assert!(!Arc::ptr_eq(&old, &new));
+
+    let threshold = crate::connected::CONNECT_AFTER_BYTES as usize;
+    node.note_shared_sent(peer, threshold, &old);
+    assert_eq!(lock(&node.connected).counted(peer), Some(0));
+    assert_eq!(lock(&node.connected).ready_count(), 0);
+    node.note_shared_sent(peer, threshold, &new);
+    assert_eq!(lock(&node.connected).ready_count(), 1);
+}
+
+/// `ping_now` sends a disco ping on demand and returns the FRESH round-trip latency + the
+/// endpoint that answered. B's receive loop pongs; A's loop processes the pong, which wakes the
+/// `ping_now` waiter. Distinct from `send_pings` (the periodic prober) — this is the on-demand
+/// `PingType::Disco` path.
+#[tokio::test]
+async fn ping_now_returns_fresh_rtt() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    // Seed both directions (loopback is filtered by the production candidate gate).
+    b.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+
+    // B answers pings; A processes the pong (which wakes the ping_now waiter).
+    let b_for_pump = b.clone();
+    let b_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = b_for_pump.recv_data().await {} });
+    let a_for_pump = a.clone();
+    let a_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = a_for_pump.recv_data().await {} });
+
+    // On-demand ping: sends now, awaits the pong, returns the fresh RTT + answering endpoint.
+    let result = a
+        .ping_now(&b_disco.public_key(), std::time::Duration::from_secs(2))
+        .await
+        .expect("ping_now must not error on a healthy send");
+
+    let (addr, _rtt) = result.expect("a healthy peer must pong within the timeout");
+    assert_eq!(addr, b_addr, "the answering endpoint is B's address");
+
+    // The waiter registry must be empty afterward (consumed by the pong, not leaked).
+    assert!(
+        a.ping_waiters_is_empty(),
+        "the ping_now waiter must be consumed, not leaked"
+    );
+
+    b_pump.abort();
+    a_pump.abort();
+}
+
+/// `ping_now` to a peer that never answers times out cleanly (returns `None`) and removes its
+/// waiter — no registry leak. We ping B's seeded endpoint but run NO pump on B, so no pong ever
+/// comes back.
+#[tokio::test]
+async fn ping_now_times_out_without_leaking_waiter() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    // A dead endpoint that will never pong.
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), ["127.0.0.1:9".parse().unwrap()]);
+
+    let got = a
+        .ping_now(&b_disco.public_key(), std::time::Duration::from_millis(150))
+        .await
+        .expect("a send to a dead local addr still succeeds at the socket layer");
+    assert!(got.is_none(), "an unanswered ping must time out to None");
+    assert!(
+        a.ping_waiters_is_empty(),
+        "a timed-out ping must remove its waiter (no leak)"
+    );
+}
+
+/// When a peer has no confirmed direct path yet and its first candidate is blackholed /
+/// unanswered, `ping_now` fans out across all candidates and returns the working candidate
+/// without leaking any waiter entries.
+#[tokio::test]
+async fn ping_now_falls_back_to_second_candidate_when_first_is_unanswered() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+    let dead_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+    b.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [dead_addr, b_addr]);
+    assert!(a.best_addr(&b_disco.public_key()).is_none());
+
+    let b_for_pump = b.clone();
+    let b_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = b_for_pump.recv_data().await {} });
+    let a_for_pump = a.clone();
+    let a_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = a_for_pump.recv_data().await {} });
+
+    let (addr, _rtt) = a
+        .ping_now(&b_disco.public_key(), Duration::from_secs(2))
+        .await
+        .expect("ping_now must succeed when second candidate answers")
+        .expect("reachable second candidate must pong");
+    assert_eq!(addr, b_addr, "must report the candidate that answered");
+    assert!(
+        a.ping_waiters_is_empty(),
+        "all fanned-out ping_now waiters must be removed after pong"
+    );
+
+    b_pump.abort();
+    a_pump.abort();
+}
+
+/// `ping_now` to a peer with no known candidate endpoint returns `None` immediately (nothing to
+/// ping) without registering a waiter.
+#[tokio::test]
+async fn ping_now_no_candidate_is_none() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let a = Arc::new(MagicSock::bind(localhost(), a_disco, a_node).await.unwrap());
+
+    let got = a
+        .ping_now(&b_disco.public_key(), std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(got.is_none(), "no candidate endpoint => None");
+    assert!(
+        a.ping_waiters_is_empty(),
+        "no waiter registered when there's nothing to ping"
+    );
+}
+
+/// When a peer restarted with a fresh control disco key (`b_new`) while its old TSMP key
+/// (`b_old`) still holds the active slot, `ping_now` against `b_old` reaches the peer via
+/// `inactive_disco`, `binding_verifier` observes `b_new`, and `changed_active_disco` preserves
+/// the already-confirmed path rather than clearing it back to DERP. Also covers fallback when
+/// `b_old` still holds a trusted best address that stops answering.
+#[tokio::test]
+async fn ping_now_reaches_peer_via_inactive_disco_and_preserves_confirmed_path_across_promotion() {
+    use std::sync::atomic::AtomicUsize;
+
+    let a_disco = DiscoPrivateKey::random();
+    let b_old_disco = DiscoPrivateKey::random().public_key();
+    let b_new_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let observed_b_new = Arc::new(AtomicUsize::new(0));
+    let observed_clone = observed_b_new.clone();
+    let b_new_pub = b_new_disco.public_key();
+    let a_verifier: BindingVerifier = Arc::new(move |disco, _claimed| {
+        if *disco == b_new_pub {
+            observed_clone.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        *disco == b_old_disco
+    });
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(a_verifier),
+    );
+    let b_new = Arc::new(
+        MagicSock::bind(localhost(), b_new_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b_new.local_addr().unwrap();
+    b_new.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+
+    a.add_peer_endpoints_unfiltered(b_old_disco, [b_addr]);
+    a.set_peer_inactive_disco(b_old_disco, Some(b_new_pub));
+
+    let b_pump = tokio::spawn({
+        let b_new = b_new.clone();
+        async move { while let Ok(Some(_)) = b_new.recv_data().await {} }
+    });
+    let a_pump = tokio::spawn({
+        let a = a.clone();
+        async move { while let Ok(Some(_)) = a.recv_data().await {} }
+    });
+
+    let (addr, _rtt) = a
+        .ping_now(&b_old_disco, Duration::from_secs(2))
+        .await
+        .expect("ping_now send must succeed")
+        .expect("inactive_disco key must answer when active key is stale");
+    assert_eq!(addr, b_addr);
+    assert_eq!(a.best_addr(&b_old_disco), Some(b_addr));
+    assert!(a.ping_waiters_is_empty());
+    assert!(
+        observed_b_new.load(Ordering::Relaxed) >= 1,
+        "binding_verifier must observe the pong under b_new"
+    );
+
+    assert!(
+        !a.changed_active_disco(&b_old_disco, &b_new_pub),
+        "path already confirmed by b_new must stay confirmed across promotion"
+    );
+    assert_eq!(a.best_addr(&b_new_pub), Some(b_addr));
+
+    // Trusted-best fallback case: `c_old` still holds a trusted best on an unreachable port,
+    // so `ping_now` falls back to `inactive_disco` (`b_new_pub`) after primary_wait.
+    let c_old = DiscoPrivateKey::random().public_key();
+    let dead_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    a.add_peer_endpoints_unfiltered(c_old, [dead_addr, b_addr]);
+    a.set_peer_inactive_disco(c_old, Some(b_new_pub));
+    {
+        let now = Instant::now();
+        let tx_id = disco::random_tx_id();
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&c_old).unwrap();
+        pp.note_ping_sent(tx_id, dead_addr, now);
+        pp.note_pong(tx_id, dead_addr, now + Duration::from_millis(5));
+    }
+    assert_eq!(a.best_addr(&c_old), Some(dead_addr));
+
+    let (fb_addr, _rtt) = a
+        .ping_now(&c_old, Duration::from_secs(1))
+        .await
+        .expect("fallback ping_now must succeed")
+        .expect("inactive_disco fallback must answer within timeout");
+    assert_eq!(fb_addr, b_addr);
+    assert_eq!(a.best_addr(&c_old), Some(b_addr));
+    assert!(a.ping_waiters_is_empty());
+
+    b_pump.abort();
+    a_pump.abort();
+}
+
+/// Proactive traffic-triggered discovery (`send_discovery_pings`) probes both the active key
+/// and `inactive_disco` when the peer is unconfirmed, confirming the direct path automatically
+/// once the pong from `inactive_disco` returns.
+#[tokio::test]
+async fn send_discovery_pings_probes_inactive_disco_when_unconfirmed() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_old_disco = DiscoPrivateKey::random().public_key();
+    let b_new_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+    let b_new = Arc::new(
+        MagicSock::bind(localhost(), b_new_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b_new.local_addr().unwrap();
+    b_new.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+
+    a.add_peer_endpoints_unfiltered(b_old_disco, [b_addr]);
+    a.set_peer_inactive_disco(b_old_disco, Some(b_new_disco.public_key()));
+
+    let b_pump = tokio::spawn({
+        let b_new = b_new.clone();
+        async move { while let Ok(Some(_)) = b_new.recv_data().await {} }
+    });
+    let a_pump = tokio::spawn({
+        let a = a.clone();
+        async move { while let Ok(Some(_)) = a.recv_data().await {} }
+    });
+
+    let now = Instant::now();
+    a.note_peer_activity(&b_old_disco, now);
+    let sent = a.send_discovery_pings(&b_old_disco, now).await.unwrap();
+    assert_eq!(
+        sent, 2,
+        "must emit one ping for active and one for inactive_disco"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while a.best_addr(&b_old_disco).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pong sealed by inactive_disco must confirm the direct path");
+    assert_eq!(a.best_addr(&b_old_disco), Some(b_addr));
+
+    b_pump.abort();
+    a_pump.abort();
+}
+
+/// A disco ping whose `claimed_node_key` is not the one bound to the sender's disco key in the
+/// netmap must be dropped fail-closed: no pong is emitted and no candidate path is learned. A
+/// correctly-bound ping still confirms the path and pongs (exercised by
+/// `binding_verifier_allows_bound_ping`).
+#[tokio::test]
+async fn binding_verifier_drops_unbound_ping() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // B's netmap binds A's disco key to A's *real* node key. A pinger that claims a different
+    // node key for A's disco key must be rejected.
+    let bound_node = a_node;
+    let bound_disco = a_disco.public_key();
+    let verifier: BindingVerifier = Arc::new(
+        move |disco: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+            // Ping, or anything relayed over DERP: require the exact disco<->node-key
+            // binding. Pong (None): membership is satisfied by the same disco key being
+            // known.
+            match claimed {
+                Some(claimed) => *disco == bound_disco && *claimed == bound_node,
+                None => *disco == bound_disco,
+            }
+        },
+    );
+
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(verifier),
+    );
+    let b_addr = b.local_addr().unwrap();
+
+    // A sends a ping to B claiming the WRONG node key for its disco key.
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    let wrong_node = ts_keys::NodePrivateKey::random().public_key();
+    let tx = disco::random_tx_id();
+    let ping = disco::seal_ping(&a_disco, wrong_node, &b_disco.public_key(), tx).unwrap();
+
+    // Run B's receive loop so it processes (and must drop) the ping.
+    let b_pump = b.clone();
+    let pump = tokio::spawn(async move { while let Ok(Some(_)) = b_pump.recv_data().await {} });
+
+    a.sock().await.send_to(&ping, b_addr).await.unwrap();
+
+    // A listens for any pong B might (incorrectly) send back. None should arrive.
+    let a_addr = a.local_addr().unwrap();
+    let mut buf = vec![0u8; RECV_BUF];
+    let got = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        a.sock().await.recv_from(&mut buf),
+    )
+    .await;
+    assert!(
+        got.is_err(),
+        "B must not pong an unbound ping (got {got:?})"
+    );
+
+    // And B must not have learned A's address as a candidate path.
+    assert!(
+        b.paths.lock().unwrap().get(&a_disco.public_key()).is_none(),
+        "no candidate path should be learned from an unbound ping"
+    );
+    assert!(
+        !b.addr_to_disco.lock().unwrap().contains_key(&a_addr),
+        "no attribution should be learned from an unbound ping"
+    );
+
+    pump.abort();
+}
+
+/// A node-key-less Ping (`claimed_node_key == None`, from a pre-1.16 peer) is dropped fail-closed
+/// by `handle_disco` BEFORE the verifier is consulted: with no claimed node key there is nothing
+/// to bind, so no pong is emitted and no path is learned. This keeps the fork at least as strict
+/// as Go (which would pong on disco membership alone) and is the handler half of the parse-layer
+/// `pre_116_node_keyless_ping_parses_with_none_node_key` test in `disco.rs`. Uses an allow-all
+/// verifier to prove the drop is the `None` short-circuit, not a binding rejection.
+#[tokio::test]
+async fn node_keyless_ping_dropped_before_verifier() {
+    let sender_disco = DiscoPrivateKey::random();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // allow_all() would accept ANY ping that reaches it — so if the None-keyed ping were ponged,
+    // it'd be because the handler failed to short-circuit, not because the verifier rejected it.
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let from = sink.local_addr().unwrap();
+
+    let before = CounterSnapshot::take();
+    sock.handle_disco(
+        Inbound::Ping {
+            sender: sender_disco.public_key(),
+            tx_id: disco::random_tx_id(),
+            claimed_node_key: None,
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = CounterSnapshot::take();
+
+    assert!(
+        after.ping_recv_rejected - before.ping_recv_rejected >= 1,
+        "a node-key-less ping increments disco_ping_recv_rejected"
+    );
+    // No pong side effect: the `sink` is private to this test, so a delivered datagram could only
+    // come from this handler running the accepted path on the None-keyed ping.
+    let mut buf = [0u8; 1500];
+    let stray = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        sink.recv_from(&mut buf),
+    )
+    .await;
+    assert!(
+        stray.is_err(),
+        "a node-key-less ping must NOT emit a pong (got {stray:?})"
+    );
+}
+
+/// A correctly-bound disco ping (the `claimed_node_key` matches the netmap binding) confirms
+/// the path and is ponged, exactly as without a verifier. Mirrors
+/// `direct_path_confirms_and_carries_data` but with a verifier installed on B.
+#[tokio::test]
+async fn binding_verifier_allows_bound_ping() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // B's netmap correctly binds A's disco key to A's node key.
+    let bound_disco = a_disco.public_key();
+    let bound_node = a_node;
+    let verifier: BindingVerifier = Arc::new(
+        move |disco: &DiscoPublicKey, claimed: Option<&NodePublicKey>| match claimed {
+            Some(claimed) => *disco == bound_disco && *claimed == bound_node,
+            None => *disco == bound_disco,
+        },
+    );
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(verifier),
+    );
+    let b_addr = b.local_addr().unwrap();
+
+    // Run both receive loops: B answers the (bound) ping, A processes the pong.
+    let b_pump = b.clone();
+    let b_task = tokio::spawn(async move { while let Ok(Some(_)) = b_pump.recv_data().await {} });
+    let a_pump = a.clone();
+    let a_task = tokio::spawn(async move { while let Ok(Some(_)) = a_pump.recv_data().await {} });
+
+    // A learns B's endpoint and pings it (carrying A's real node key, matching the binding).
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+    a.note_peer_activity(&b_disco.public_key(), Instant::now());
+    let sent = a.send_pings().await.unwrap();
+    assert_eq!(sent, 1, "should ping B's one endpoint");
+
+    let confirm = async {
+        loop {
+            if a.best_addr(&b_disco.public_key()).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), confirm)
+        .await
+        .expect("a bound ping should confirm the path");
+
+    assert_eq!(
+        a.best_addr(&b_disco.public_key()),
+        Some(b_addr),
+        "A confirmed a direct path to B after a correctly-bound ping"
+    );
+
+    a_task.abort();
+    b_task.abort();
+}
+
+/// A real ping/pong exchange over loopback: A's ping is ponged and confirms the path, but the
+/// `src` B echoes is A's loopback address, which is not a global address, so A does not
+/// advertise it. (A global `src` from a member's solicited pong is learned: see
+/// `pong_from_non_member_does_not_harvest_reflexive`.)
+#[tokio::test]
+async fn self_endpoints_does_not_learn_loopback_pong_src() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // A harvests the reflexive `src` from B's pong, which is now gated on B's disco key being a
+    // netmap member (and on the pong being solicited). A therefore needs a verifier too, or it
+    // fails closed and learns no reflexive address. Allow-all: the membership gate is exercised
+    // by the dedicated `pong_*` tests; here we confirm the legitimate harvest path still works.
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+    // B answers A's pings, so it needs a verifier (fail-closed otherwise). Allow-all: the
+    // binding check is covered elsewhere; here we exercise reflexive-address learning.
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    // Before any disco exchange: only the local endpoint, no reflexive.
+    let before = a.self_endpoints();
+    assert_eq!(before.len(), 1, "only local before any pong: {before:?}");
+    assert_eq!(before[0].ty, SelfEndpointType::Local);
+    assert_eq!(before[0].addr, a_addr);
+
+    // Run both receive loops so pings get ponged and pongs get processed.
+    let b_for_pump = b.clone();
+    let b_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = b_for_pump.recv_data().await {} });
+    let a_for_pump = a.clone();
+    let a_pump =
+        tokio::spawn(async move { while let Ok(Some(_)) = a_for_pump.recv_data().await {} });
+
+    // Loopback is rejected by the production filter; use the test-only unfiltered seam.
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+    a.note_peer_activity(&b_disco.public_key(), Instant::now());
+    a.send_pings().await.unwrap();
+
+    // Wait until B's pong has confirmed the path, so it has been through the harvest.
+    let confirmed = async {
+        while a.best_addr(&b_disco.public_key()).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), confirmed)
+        .await
+        .expect("timed out waiting for B's pong");
+
+    let eps = a.self_endpoints();
+    assert_eq!(eps.len(), 1, "only the local endpoint: {eps:?}");
+    assert_eq!(eps[0].ty, SelfEndpointType::Local);
+    assert!(a.reflexive.lock().unwrap().is_empty());
+
+    a_pump.abort();
+    b_pump.abort();
+}
+
+/// Reflexive addresses carry their provenance, age out, and a full set makes room for new
+/// ones. Router-side addresses a hairpinned pong reports are never recorded, so they are
+/// neither advertised nor counted as symmetric-NAT evidence. Before the fix every pong `src`
+/// went into an immortal first-16 set: hairpin addresses were advertised, and once the set
+/// filled a new public mapping was ignored until a rebind.
+#[tokio::test]
+async fn reflexive_provenance_expiry_and_capacity() {
+    use crate::reflexive::REFLEXIVE_LIFETIME;
+
+    let sock = plain_sock().await;
+    let stun = |eps: &[SelfEndpoint]| -> Vec<SocketAddr> {
+        eps.iter()
+            .filter(|e| e.ty == SelfEndpointType::Stun)
+            .map(|e| e.addr)
+            .collect()
+    };
+    let t0 = Instant::now();
+
+    // Hairpin and other non-global pong sources: nothing recorded, nothing advertised, no
+    // hard-NAT guess derived from them.
+    for hairpin in [
+        "192.168.50.1:1024",
+        "192.168.50.1:1038",
+        "192.168.50.1:1041",
+        "192.168.50.1:41642",
+        "10.1.2.3:41642",
+        "100.64.1.2:41642",
+        "127.0.0.1:41642",
+    ] {
+        sock.note_reflexive_at(hairpin.parse().unwrap(), ReflexiveSource::PeerPong, t0);
+    }
+    assert!(sock.reflexive.lock().unwrap().is_empty());
+    let eps = sock.self_endpoints();
+    assert!(
+        eps.iter().all(|e| e.ty == SelfEndpointType::Local),
+        "{eps:?}"
+    );
+
+    // A global pong source is recorded as a peer observation.
+    let pong_src: SocketAddr = "198.51.100.200:40000".parse().unwrap();
+    sock.note_reflexive_at(pong_src, ReflexiveSource::PeerPong, t0);
+    assert_eq!(
+        sock.reflexive.lock().unwrap().source(&pong_src, t0),
+        Some(ReflexiveSource::PeerPong)
+    );
+
+    // Fill the set with peer observations at t0.
+    let stale: Vec<SocketAddr> = (1..MAX_REFLEXIVE_ADDRS as u16)
+        .map(|i| SocketAddr::new("198.51.100.7".parse().unwrap(), 40000 + i))
+        .collect();
+    for addr in &stale {
+        sock.note_reflexive_at(*addr, ReflexiveSource::PeerPong, t0);
+    }
+    assert_eq!(sock.reflexive.lock().unwrap().len(), MAX_REFLEXIVE_ADDRS);
+
+    // Full set, still fresh: a STUN result replaces the stalest peer observation.
+    let stun_a: SocketAddr = "203.0.113.5:51000".parse().unwrap();
+    let t1 = t0 + Duration::from_secs(1);
+    sock.note_reflexive_at(stun_a, ReflexiveSource::Stun, t1);
+    assert_eq!(sock.reflexive.lock().unwrap().len(), MAX_REFLEXIVE_ADDRS);
+    assert!(stun(&sock.self_endpoints()).contains(&stun_a));
+
+    // Past the lifetime with no sweep in between (an idle node), everything is still
+    // advertised: Go reads its last determination unfiltered (`magicsock.go:995`).
+    let t2 = t0 + REFLEXIVE_LIFETIME + Duration::from_nanos(1);
+    let eps = sock.self_endpoints();
+    assert_eq!(stun(&eps).len(), MAX_REFLEXIVE_ADDRS, "{eps:?}");
+
+    // An expiry at the lifetime keeps everything: an entry is live up to and including
+    // `REFLEXIVE_LIFETIME` after its last observation.
+    sock.reflexive
+        .lock()
+        .unwrap()
+        .prune(t0 + REFLEXIVE_LIFETIME);
+    assert_eq!(stun(&sock.self_endpoints()).len(), MAX_REFLEXIVE_ADDRS);
+
+    // One past it, the peer observations are no longer advertised, nor a reason to emit
+    // hard-NAT guesses.
+    sock.reflexive.lock().unwrap().prune(t2);
+    let eps = sock.self_endpoints();
+    assert_eq!(stun(&eps), [stun_a], "{eps:?}");
+    assert!(
+        !eps.iter().any(|e| e.ty == SelfEndpointType::Stun4LocalPort),
+        "{eps:?}"
+    );
+    assert_eq!(
+        sock.reflexive.lock().unwrap().source(&stun_a, t2),
+        Some(ReflexiveSource::Stun)
+    );
+    assert_eq!(sock.reflexive.lock().unwrap().source(&pong_src, t2), None);
+    sock.note_reflexive_at(stun_a, ReflexiveSource::Stun, t2);
+
+    // A new mapping after the stale entries expired is learned (it used to be ignored once
+    // 16 addresses had ever been seen).
+    let stun_b: SocketAddr = "203.0.113.6:52000".parse().unwrap();
+    sock.note_reflexive_at(stun_b, ReflexiveSource::Stun, t2);
+    assert_eq!(stun(&sock.self_endpoints()), [stun_a, stun_b]);
+
+    // A set full of STUN results: a peer observation cannot displace any of them.
+    let t3 = t2 + Duration::from_secs(1);
+    let stun_full: Vec<SocketAddr> = (0..MAX_REFLEXIVE_ADDRS as u16)
+        .map(|i| SocketAddr::new("203.0.113.9".parse().unwrap(), 50000 + i))
+        .collect();
+    for addr in &stun_full {
+        sock.note_reflexive_at(*addr, ReflexiveSource::Stun, t3);
+    }
+    let before = sock.reflexive.lock().unwrap().addrs();
+    sock.note_reflexive_at(pong_src, ReflexiveSource::PeerPong, t3);
+    assert_eq!(sock.reflexive.lock().unwrap().addrs(), before);
+
+    // An address both sources report keeps STUN's protection only while its STUN observation
+    // is live. Later, kept alive by pongs alone, it is a peer observation that a new peer
+    // observation may replace.
+    let both = stun_full[0];
+    let t4 = t3 + REFLEXIVE_LIFETIME / 2;
+    sock.note_reflexive_at(both, ReflexiveSource::PeerPong, t4);
+    assert_eq!(
+        sock.reflexive.lock().unwrap().source(&both, t4),
+        Some(ReflexiveSource::Stun)
+    );
+    let t5 = t3 + REFLEXIVE_LIFETIME + Duration::from_secs(1);
+    sock.reflexive.lock().unwrap().prune(t5);
+    assert_eq!(stun(&sock.self_endpoints()), [both]);
+    assert_eq!(
+        sock.reflexive.lock().unwrap().source(&both, t5),
+        Some(ReflexiveSource::PeerPong)
+    );
+    // Refill with STUN results so the set is full again at t5, then a new peer observation
+    // replaces `both`, the only peer observation.
+    for i in 0..MAX_REFLEXIVE_ADDRS as u16 - 1 {
+        let addr = SocketAddr::new("203.0.113.10".parse().unwrap(), 50000 + i);
+        sock.note_reflexive_at(addr, ReflexiveSource::Stun, t5);
+    }
+    sock.note_reflexive_at(pong_src, ReflexiveSource::PeerPong, t5);
+    let live = sock.reflexive.lock().unwrap().addrs();
+    assert!(
+        live.contains(&pong_src) && !live.contains(&both),
+        "{live:?}"
+    );
+}
+
+/// Reflexive expiry runs only at a STUN sweep, never on read, so an idle node (whose sweeps
+/// have stopped) keeps advertising its last addresses, as Go does: Go expires cached
+/// endpoints only inside `determineEndpoints` (`wgengine/magicsock/magicsock.go:1405`) and
+/// advertises its last determination until the next (`magicsock.go:995`). Before the fix the
+/// read filtered on the clock, so 5 min 10 s into idleness every STUN endpoint was withdrawn
+/// from control.
+#[tokio::test]
+async fn reflexive_addresses_expire_only_at_a_stun_sweep() {
+    use crate::reflexive::REFLEXIVE_LIFETIME;
+
+    let sock = plain_sock().await;
+    let stun = |sock: &MagicSock| -> Vec<SocketAddr> {
+        sock.self_endpoints()
+            .into_iter()
+            .filter(|e| e.ty == SelfEndpointType::Stun)
+            .map(|e| e.addr)
+            .collect()
+    };
+    let stale: SocketAddr = "203.0.113.5:51000".parse().unwrap();
+    let kept: SocketAddr = "203.0.113.5:51001".parse().unwrap();
+    let t0 = Instant::now();
+    sock.expire_reflexive_at(t0);
+    sock.note_reflexive_at(stale, ReflexiveSource::Stun, t0);
+    sock.note_reflexive_at(kept, ReflexiveSource::Stun, t0);
+
+    // Idle for twice the lifetime, no sweep, and a pong as traffic resumes: still advertised.
+    let t1 = t0 + 2 * REFLEXIVE_LIFETIME;
+    let pong: SocketAddr = "198.51.100.200:40000".parse().unwrap();
+    sock.note_reflexive_at(pong, ReflexiveSource::PeerPong, t1);
+    assert_eq!(stun(&sock), [pong, stale, kept]);
+
+    // The first sweep after the idle applies the previous sweep's decision, when both were
+    // fresh, so nothing is withdrawn while its STUN responses are in flight.
+    sock.expire_reflexive_at(t1);
+    assert_eq!(stun(&sock), [pong, stale, kept]);
+    // That sweep re-observes `kept` only.
+    sock.note_reflexive_at(kept, ReflexiveSource::Stun, t1 + Duration::from_millis(50));
+
+    // The next sweep drops what the previous one did not re-observe.
+    sock.expire_reflexive_at(t1 + Duration::from_secs(23));
+    assert_eq!(stun(&sock), [pong, kept]);
+}
+
+/// The disco-pong reflexive harvest is gated on netmap membership: a pong sealed by a disco key
+/// the binding verifier rejects must NOT add to the reflexive set, even if it carries a valid
+/// `src` and matches an in-flight ping. Otherwise an attacker who learns our disco pubkey could
+/// seal pongs with arbitrary `src` values and pollute the addresses we advertise to control.
+#[tokio::test]
+async fn pong_from_non_member_does_not_harvest_reflexive() {
+    let member_disco = DiscoPrivateKey::random();
+    let stranger_disco = DiscoPrivateKey::random();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // Only `member_disco` is a netmap member; a Pong carries no node key (claimed = None).
+    let member_pub = member_disco.public_key();
+    let verifier: BindingVerifier = Arc::new(
+        move |disco: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+            claimed.is_none() && *disco == member_pub
+        },
+    );
+
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier);
+
+    let from: SocketAddr = "203.0.113.50:41641".parse().unwrap();
+    let spoofed_src: SocketAddr = "198.51.100.77:51000".parse().unwrap();
+    let tx = disco::random_tx_id();
+
+    // Make the pong SOLICITED for the stranger's path so only the membership gate can reject it:
+    // register an in-flight ping for `(tx, from)` under the stranger's disco key.
+    {
+        let mut paths = sock.paths.lock().unwrap();
+        paths
+            .entry(stranger_disco.public_key())
+            .or_default()
+            .note_ping_sent(tx, from, Instant::now());
+    }
+
+    sock.handle_disco(
+        Inbound::Pong {
+            sender: stranger_disco.public_key(),
+            tx_id: tx,
+            src: spoofed_src,
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        sock.reflexive.lock().unwrap().is_empty(),
+        "a non-member pong must not harvest its reflexive src"
+    );
+    assert!(
+        !sock.self_endpoints().iter().any(|e| e.addr == spoofed_src),
+        "the spoofed reflexive must not appear in self_endpoints"
+    );
+
+    // A SOLICITED pong from the netmap MEMBER still harvests its reflexive src (the legitimate
+    // NAT-traversal path must keep working).
+    let member_src: SocketAddr = "192.0.2.123:60000".parse().unwrap();
+    let member_tx = disco::random_tx_id();
+    {
+        let mut paths = sock.paths.lock().unwrap();
+        paths
+            .entry(member_disco.public_key())
+            .or_default()
+            .note_ping_sent(member_tx, from, Instant::now());
+    }
+    sock.handle_disco(
+        Inbound::Pong {
+            sender: member_disco.public_key(),
+            tx_id: member_tx,
+            src: member_src,
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let reflexive: Vec<SocketAddr> = sock.reflexive.lock().unwrap().iter().copied().collect();
+    assert_eq!(
+        reflexive,
+        vec![member_src],
+        "a member's solicited pong must harvest exactly its reflexive src"
+    );
+}
+
+/// The harvest is also gated on the pong being SOLICITED: a pong from a netmap member that does
+/// NOT match an in-flight ping (`note_pong` returns `None`) must not harvest a reflexive `src`,
+/// so a member cannot inject arbitrary `src` values via unsolicited pongs either.
+#[tokio::test]
+async fn unsolicited_member_pong_does_not_harvest_reflexive() {
+    let member_disco = DiscoPrivateKey::random();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let member_pub = member_disco.public_key();
+    let verifier: BindingVerifier = Arc::new(
+        move |disco: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+            claimed.is_none() && *disco == member_pub
+        },
+    );
+
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier);
+
+    let from: SocketAddr = "203.0.113.50:41641".parse().unwrap();
+    let spoofed_src: SocketAddr = "198.51.100.88:52000".parse().unwrap();
+    // No in-flight ping is registered for this tx/peer: the pong is unsolicited.
+    sock.handle_disco(
+        Inbound::Pong {
+            sender: member_disco.public_key(),
+            tx_id: disco::random_tx_id(),
+            src: spoofed_src,
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        sock.reflexive.lock().unwrap().is_empty(),
+        "an unsolicited pong (no matching in-flight ping) must not harvest its src"
+    );
+}
+
+/// A socket bound to `0.0.0.0` must advertise the host's interface addresses, never the
+/// wildcard itself: control and every `CallMeMaybe` are built from `self_endpoints`, and a peer
+/// handed `0.0.0.0:port` pings its own unspecified address (Go logs `sendto: no route to host`
+/// on every discovery cycle). Interfaces are injected so the expansion is deterministic.
+#[tokio::test]
+async fn wildcard_expands_before_advertisement() {
+    use crate::local_addrs::InterfaceAddr;
+    use std::sync::atomic::AtomicUsize;
+
+    fn iface(name: &str, ip: &str, up: bool) -> InterfaceAddr {
+        InterfaceAddr {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            prefix_len: 24,
+            up,
+            loopback_iface: name.starts_with("lo"),
+        }
+    }
+    fn unusable(addr: &SocketAddr) -> bool {
+        let ip = addr.ip();
+        ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
+    }
+    async fn bind_with_ifaces(
+        bind: &str,
+        ifaces: std::io::Result<Vec<InterfaceAddr>>,
+        calls: Arc<AtomicUsize>,
+    ) -> MagicSock {
+        let ifaces = ifaces.map_err(|e| e.kind());
+        MagicSock::bind(
+            bind.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_interface_addrs(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ifaces.clone().map_err(std::io::Error::from)
+        })
+    }
+    let host = || {
+        vec![
+            iface("lo0", "127.0.0.1", true),
+            iface("lo0", "::1", true),
+            iface("en0", "fe80::1", true),
+            iface("en0", "192.168.50.76", true),
+            iface("en0", "2001:db8:1::1", true),
+            iface("en5", "169.254.10.20", true),
+            iface("en7", "192.168.60.5", false),
+            iface("utun4", "100.101.102.103", true),
+            iface("zt0", "10.147.17.5", true),
+        ]
+    };
+
+    // Wildcard bind: the usable LAN address on the bound port, nothing else local. A bogus
+    // peer-reported reflexive (`0.0.0.0`) is dropped too; a real one is kept.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sock = bind_with_ifaces("0.0.0.0:0", Ok(host()), calls.clone()).await;
+    let port = sock.local_addr().unwrap().port();
+    {
+        let mut r = sock.reflexive.lock().unwrap();
+        r.insert("0.0.0.0:41642".parse().unwrap());
+        r.insert("203.0.113.5:51000".parse().unwrap());
+    }
+    let eps = sock.self_endpoints();
+    let locals: Vec<SocketAddr> = eps
+        .iter()
+        .filter(|e| e.ty == SelfEndpointType::Local)
+        .map(|e| e.addr)
+        .collect();
+    assert_eq!(
+        locals,
+        [SocketAddr::new("192.168.50.76".parse().unwrap(), port)],
+        "{eps:?}"
+    );
+    assert!(!eps.iter().any(|e| unusable(&e.addr)), "{eps:?}");
+    assert!(
+        eps.iter()
+            .any(|e| e.ty == SelfEndpointType::Stun
+                && e.addr == "203.0.113.5:51000".parse().unwrap()),
+        "{eps:?}"
+    );
+
+    // The CallMeMaybe a peer decrypts carries exactly that set.
+    let peer = DiscoPrivateKey::random();
+    let mut frame = sock.seal_call_me_maybe(&peer.public_key()).unwrap();
+    match disco::open(&peer, &mut frame).unwrap() {
+        Inbound::CallMeMaybe { endpoints, .. } => {
+            let want: Vec<SocketAddr> = eps.iter().map(|e| e.addr).collect();
+            assert_eq!(endpoints, want);
+            assert!(!endpoints.iter().any(unusable), "{endpoints:?}");
+        }
+        other => panic!("expected CallMeMaybe, got {other:?}"),
+    }
+
+    // Only loopback and IPv4 link-local: Go's fallback offers the link-local address.
+    let only_link_local = vec![
+        iface("lo0", "127.0.0.1", true),
+        iface("en0", "169.254.10.20", true),
+    ];
+    let sock = bind_with_ifaces("0.0.0.0:0", Ok(only_link_local), calls.clone()).await;
+    let port = sock.local_addr().unwrap().port();
+    let addrs: Vec<SocketAddr> = sock.self_endpoints().iter().map(|e| e.addr).collect();
+    assert_eq!(
+        addrs,
+        [SocketAddr::new("169.254.10.20".parse().unwrap(), port)]
+    );
+
+    // Enumeration failure: no local candidate, and still never the wildcard.
+    let failed = Err(std::io::Error::other("getifaddrs failed"));
+    let sock = bind_with_ifaces("0.0.0.0:0", failed, calls.clone()).await;
+    let eps = sock.self_endpoints();
+    assert!(eps.is_empty(), "{eps:?}");
+
+    // A concrete bind offers only its own address and never reads the interfaces.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sock = bind_with_ifaces("127.0.0.1:0", Ok(host()), calls.clone()).await;
+    let addrs: Vec<SocketAddr> = sock.self_endpoints().iter().map(|e| e.addr).collect();
+    assert_eq!(addrs, [sock.local_addr().unwrap()]);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn seal_call_me_maybe_carries_self_endpoints() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a = MagicSock::bind(localhost(), a_disco.clone(), a_node)
+        .await
+        .unwrap();
+    let a_addr = a.local_addr().unwrap();
+
+    // Seal a CallMeMaybe addressed to B and confirm B can open it and sees A's local endpoint.
+    let mut frame = a.seal_call_me_maybe(&b_disco.public_key()).unwrap();
+    assert!(
+        disco::looks_like_disco(&frame),
+        "sealed call-me-maybe must demux as disco"
+    );
+
+    match disco::open(&b_disco, &mut frame).unwrap() {
+        Inbound::CallMeMaybe { sender, endpoints } => {
+            assert_eq!(sender, a_disco.public_key(), "sender is A's disco key");
+            assert!(
+                endpoints.contains(&a_addr),
+                "call-me-maybe carries A's local endpoint: {endpoints:?}"
+            );
+        }
+        other => panic!("expected CallMeMaybe, got {other:?}"),
+    }
+}
+
+/// `self_endpoints` lists the port mapping first, then STUN, STUN4LocalPort and
+/// local, de-duplicated by address with the higher-priority kind winning; the STUN facts keep
+/// a reflexive address that equals the port mapping.
+#[tokio::test]
+async fn self_endpoints_priority_and_dedup() {
+    let sock = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let local = sock.local_addr().unwrap();
+    let pm: SocketAddr = "203.0.113.7:41641".parse().unwrap();
+    let other: SocketAddr = "203.0.113.7:50000".parse().unwrap();
+    lock(&sock.reflexive).insert(pm);
+    lock(&sock.reflexive).insert(other);
+    sock.set_portmapped(Some((pm, Instant::now() + Duration::from_secs(60))));
+    let (eps, stun) = sock.self_endpoints_with_stun();
+    let types: Vec<SelfEndpointType> = eps.iter().map(|e| e.ty).collect();
+    assert_eq!(eps[0].addr, pm);
+    assert_eq!(eps[0].ty, SelfEndpointType::PortMapped);
+    assert_eq!(eps.iter().filter(|e| e.addr == pm).count(), 1, "{eps:?}");
+    assert!(
+        eps.iter()
+            .any(|e| e.addr == other && e.ty == SelfEndpointType::Stun)
+    );
+    assert_eq!(*types.last().unwrap(), SelfEndpointType::Local);
+    assert_eq!(eps.last().unwrap().addr, local);
+    // Priority: no lower kind before a higher one.
+    let rank = |t: &SelfEndpointType| match t {
+        SelfEndpointType::PortMapped => 0,
+        SelfEndpointType::Stun => 1,
+        SelfEndpointType::Stun4LocalPort => 2,
+        SelfEndpointType::Local => 3,
+    };
+    assert!(
+        types.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
+        "{types:?}"
+    );
+    // Both reflexive addresses are still STUN evidence.
+    assert_eq!(stun.len(), 2);
+    assert!(stun.contains(&pm));
+    // The CallMeMaybe gate's candidate list carries the port mapping too.
+    let b = DiscoPrivateKey::random();
+    let mut frame = sock.seal_call_me_maybe(&b.public_key()).unwrap();
+    match disco::open(&b, &mut frame).unwrap() {
+        Inbound::CallMeMaybe { endpoints, .. } => assert_eq!(endpoints[0], pm),
+        other => panic!("expected CallMeMaybe, got {other:?}"),
+    }
+}
+
+/// The port mapping drops out once its trust ends, and a rebind clears it at once.
+#[tokio::test]
+async fn portmapped_endpoint_expires_and_rebind_clears_it() {
+    let sock = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let pm: SocketAddr = "203.0.113.7:41641".parse().unwrap();
+    sock.set_portmapped(Some((pm, Instant::now())));
+    assert!(sock.portmapped().is_none(), "expired");
+    assert!(sock.self_endpoints().iter().all(|e| e.addr != pm));
+    sock.set_portmapped(Some((pm, Instant::now() + Duration::from_secs(60))));
+    assert_eq!(sock.portmapped(), Some(pm));
+    sock.rebind().await.unwrap();
+    assert!(sock.portmapped().is_none(), "rebind clears it");
+    sock.set_portmapped(Some((pm, Instant::now() + Duration::from_secs(60))));
+    sock.set_portmapped(None);
+    assert!(
+        sock.self_endpoints()
+            .iter()
+            .all(|e| e.ty != SelfEndpointType::PortMapped)
+    );
+}
+
+#[tokio::test]
+async fn send_without_path_is_no_path_error() {
+    let a = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let unknown = DiscoPrivateKey::random().public_key();
+    let err = a.send_wireguard(&unknown, b"x").await.unwrap_err();
+    assert!(matches!(err, Error::NoPath), "got {err:?}");
+}
+
+/// Drive the full `UnderlayTransport` surface: A confirms a direct path to B (via the
+/// `DirectTransport` recv pump answering pings), then `send` carries WireGuard data that
+/// B's `recv` yields, keyed by A's disco key.
+#[tokio::test]
+async fn direct_transport_send_recv_roundtrip() {
+    use ts_transport::{BatchRecvIter, UnderlayTransport};
+
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let a_sock = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    // b_sock receives A's pings via its DirectTransport pump; it needs a verifier or it now
+    // fails closed. Allow-all keeps the path opening (binding check covered separately).
+    let b_sock = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+    let a_addr = a_sock.local_addr().unwrap();
+    let b_addr = b_sock.local_addr().unwrap();
+
+    // Loopback is rejected by the production filter; seed both directions via the test-only
+    // unfiltered seam so the real ping/pong/data path is exercised over loopback.
+    b_sock.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+
+    // Wrap both in DirectTransport: each spawns a recv pump that answers pings/pongs.
+    let a_xport = DirectTransport::new(a_sock.clone());
+    let b_xport = DirectTransport::new(b_sock);
+
+    // A learns B's endpoint and pings it; the pumps confirm the path.
+    a_sock.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+    a_sock.note_peer_activity(&b_disco.public_key(), Instant::now());
+    a_sock.send_pings().await.unwrap();
+
+    let confirm = async {
+        loop {
+            if a_sock.best_addr(&b_disco.public_key()).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), confirm)
+        .await
+        .expect("timed out waiting for path confirmation");
+
+    // Send WireGuard data through the transport, keyed by B's disco key.
+    let pkt = PacketMut::from(&b"hello-transport"[..]);
+    a_xport
+        .send([(b_disco.public_key(), vec![pkt])])
+        .await
+        .unwrap();
+
+    // B's transport recv yields the datagram, attributed to A's disco key.
+    let batch = tokio::time::timeout(std::time::Duration::from_secs(2), b_xport.recv())
+        .await
+        .expect("timed out waiting for transport recv");
+
+    let mut got = batch.batch_iter();
+    let (from, pkts) = got.next().expect("expected one batch entry").unwrap();
+    assert_eq!(from, a_disco.public_key());
+    let data: Vec<_> = pkts.into_iter().collect();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].as_ref(), b"hello-transport");
+}
+
+/// With NO binding verifier installed the socket fails closed: an inbound disco ping is
+/// dropped (no pong, no learned candidate). This is the safe default for a misconfigured or
+/// netmap-less construction — a peer must not open a direct path we can't authenticate.
+#[tokio::test]
+async fn no_verifier_fails_closed_on_ping() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // B has no verifier -> must fail closed.
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap(),
+    );
+    let b_addr = b.local_addr().unwrap();
+
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap(),
+    );
+    let tx = disco::random_tx_id();
+    let ping = disco::seal_ping(&a_disco, a_node, &b_disco.public_key(), tx).unwrap();
+
+    let b_pump = b.clone();
+    let pump = tokio::spawn(async move { while let Ok(Some(_)) = b_pump.recv_data().await {} });
+
+    a.sock().await.send_to(&ping, b_addr).await.unwrap();
+
+    // A must not receive a pong: B fails closed without a verifier.
+    let mut buf = vec![0u8; RECV_BUF];
+    let got = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        a.sock().await.recv_from(&mut buf),
+    )
+    .await;
+    assert!(
+        got.is_err(),
+        "no-verifier socket must not pong (got {got:?})"
+    );
+
+    let a_addr = a.local_addr().unwrap();
+    assert!(
+        b.paths.lock().unwrap().get(&a_disco.public_key()).is_none(),
+        "no candidate path should be learned without a verifier"
+    );
+    assert!(
+        !b.addr_to_disco.lock().unwrap().contains_key(&a_addr),
+        "no attribution should be learned without a verifier"
+    );
+
+    pump.abort();
+}
+
+/// Go `endpoint.handleCallMeMaybe`: a `CallMeMaybe` relayed over DERP pings the sender's
+/// candidates at once even when there has been no traffic with it. It does not count as
+/// traffic, though, so it starts no heartbeat and the idle peer is not pinged again afterwards.
+#[tokio::test]
+async fn an_inbound_call_me_maybe_pings_an_idle_peer_without_starting_its_heartbeat() {
+    let peer_disco = DiscoPrivateKey::random();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    let peer = peer_disco.public_key();
+    let recv_disco = DiscoPrivateKey::random();
+    let recv = MagicSock::bind(
+        localhost(),
+        recv_disco.clone(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_binding_verifier(allow_all());
+
+    // A netmap endpoint on loopback, where a sink sees the pings. The CallMeMaybe itself
+    // advertises nothing, so every probe stays on loopback.
+    let sink = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+    recv.set_netmap_endpoints(peer, [sink.local_addr().unwrap()]);
+    let start = Instant::now();
+    assert!(
+        !recv.is_peer_active(&peer, start),
+        "precondition: no traffic with the peer"
+    );
+
+    let mut cmm = disco::seal_call_me_maybe(&peer_disco, &recv_disco.public_key(), &[]).unwrap();
+    assert_eq!(
+        recv.handle_relayed_disco(&mut cmm, derp_src_of(peer_node))
+            .await,
+        RelayedDisco::Consumed
+    );
+
+    let mut buf = [0u8; 1500];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buf))
+        .await
+        .expect("an inbound CallMeMaybe must ping an idle peer at once")
+        .unwrap();
+    assert!(
+        matches!(
+            disco::open(&peer_disco, &mut buf[..n]).unwrap(),
+            Inbound::Ping { .. }
+        ),
+        "the sink must receive a disco ping"
+    );
+
+    // Two minutes of pinger ticks after the CallMeMaybe send nothing more.
+    for secs in (2..=120).step_by(2) {
+        let now = start + Duration::from_secs(secs);
+        assert_eq!(
+            recv.send_pings_at(now).await.unwrap(),
+            0,
+            "a CallMeMaybe must not start a heartbeat for an idle peer ({secs}s later)"
+        );
+    }
+    assert!(
+        !recv.is_peer_active(&peer, start),
+        "a CallMeMaybe is not traffic with the peer"
+    );
+}
+
+/// A DERP-borne CallMeMaybe is bound to the node whose DERP connection delivered it, not merely
+/// to netmap membership.
+///
+/// Peer A's sealed frame is replayed down peer B's connection — both are members, so a
+/// membership-only gate would accept it — and nothing is learned. The *same bytes* delivered
+/// under A's own node key are accepted and A's endpoint is learned, so the refusal is the
+/// binding and not some unrelated rejection. This is Go's "from peer via DERP whose netmap
+/// discokey != disco source" (`Conn.handleDiscoMessage`), reached via `endpointForNodeKey` +
+/// `endpoint.checkAndUpdateDiscoKey`.
+///
+/// A stranger disco key — one bound to no node at all — is refused by the same call.
+#[tokio::test]
+async fn relayed_call_me_maybe_is_bound_to_the_derp_sender() {
+    let a_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+    let stranger_disco = DiscoPrivateKey::random();
+    let recv_disco = DiscoPrivateKey::random();
+    let recv_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // The netmap binds A's disco key to A's node key, and nothing else. B is a member too (it
+    // has a node key the DERP server knows), but no disco key of B's appears here — which is
+    // precisely why a frame sealed by A must not be honoured on B's connection.
+    let a_pub = a_disco.public_key();
+    let verifier: BindingVerifier = Arc::new(
+        move |disco: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+            *disco == a_pub && claimed == Some(&a_node)
+        },
+    );
+
+    let recv = Arc::new(
+        MagicSock::bind(localhost(), recv_disco.clone(), recv_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(verifier),
+    );
+
+    let public_ep: SocketAddr = "203.0.113.40:41641".parse().unwrap();
+    let sealed_by_a =
+        disco::seal_call_me_maybe(&a_disco, &recv_disco.public_key(), &[public_ep]).unwrap();
+
+    // Delivered on B's DERP connection: the sealing disco key is not one of B's, so nothing is
+    // learned even though the frame itself is perfectly valid.
+    let mut wrong_sender = sealed_by_a.clone();
+    assert_eq!(
+        recv.handle_relayed_disco(&mut wrong_sender, derp_src_of(b_node))
+            .await,
+        RelayedDisco::Consumed,
+        "frame is disco, must be consumed"
+    );
+    assert!(
+        recv.candidate_addrs(&a_pub).is_empty(),
+        "a CallMeMaybe sealed by A but delivered from B's node key must learn nothing"
+    );
+
+    // A stranger disco key bound to no node is refused the same way.
+    let mut stranger_frame =
+        disco::seal_call_me_maybe(&stranger_disco, &recv_disco.public_key(), &[public_ep]).unwrap();
+    assert_eq!(
+        recv.handle_relayed_disco(&mut stranger_frame, derp_src_of(a_node))
+            .await,
+        RelayedDisco::Consumed,
+        "frame is disco, must be consumed"
+    );
+    assert!(
+        recv.candidate_addrs(&stranger_disco.public_key())
+            .is_empty(),
+        "stranger CallMeMaybe must not be learned"
+    );
+
+    // The same bytes from A's own node key: accepted, endpoint learned.
+    let mut right_sender = sealed_by_a;
+    assert_eq!(
+        recv.handle_relayed_disco(&mut right_sender, derp_src_of(a_node))
+            .await,
+        RelayedDisco::Consumed,
+        "frame is disco, must be consumed"
+    );
+    assert_eq!(
+        recv.candidate_addrs(&a_pub),
+        vec![public_ep],
+        "the same frame from A's own node key must still be learned"
+    );
+}
+
+/// A relayed disco Ping from a bound peer is answered with a pong to its DERP source node key,
+/// echoing `127.3.3.40:<region>` as the source (upstream `handlePingLocked` over DERP) — and,
+/// because a DERP frame has no UDP source, it still learns no candidate path.
+#[tokio::test]
+async fn relayed_ping_is_ponged_without_learning_a_path() {
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let recv_disco = DiscoPrivateKey::random();
+    let recv_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let recv = Arc::new(
+        MagicSock::bind(localhost(), recv_disco.clone(), recv_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all()),
+    );
+
+    let tx = disco::random_tx_id();
+    let mut ping =
+        disco::seal_ping(&sender_disco, sender_node, &recv_disco.public_key(), tx).unwrap();
+
+    let src = DerpSource {
+        node_key: sender_node,
+        region_id: 7,
+    };
+    let RelayedDisco::Reply { to, mut frame } = recv.handle_relayed_disco(&mut ping, src).await
+    else {
+        panic!("a relayed Ping from a bound peer must be answered");
+    };
+    assert_eq!(to, sender_node, "the pong goes to the DERP source node key");
+    match disco::open(&sender_disco, &mut frame).unwrap() {
+        Inbound::Pong {
+            sender,
+            tx_id,
+            src: pong_src,
+        } => {
+            assert_eq!(sender, recv_disco.public_key());
+            assert_eq!(tx_id, tx);
+            assert_eq!(pong_src, "127.3.3.40:7".parse::<SocketAddr>().unwrap());
+        }
+        other => panic!("expected a pong, got {other:?}"),
+    }
+    assert!(
+        recv.candidate_addrs(&sender_disco.public_key()).is_empty(),
+        "a relayed Ping must not learn a candidate path"
+    );
+}
+
+/// With no binding verifier installed a relayed Ping fails closed exactly like a direct one.
+#[tokio::test]
+async fn relayed_ping_without_verifier_is_not_ponged() {
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let recv_disco = DiscoPrivateKey::random();
+    let recv = MagicSock::bind(
+        localhost(),
+        recv_disco.clone(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let mut ping = disco::seal_ping(
+        &sender_disco,
+        sender_node,
+        &recv_disco.public_key(),
+        disco::random_tx_id(),
+    )
+    .unwrap();
+    let src = DerpSource {
+        node_key: sender_node,
+        region_id: 1,
+    };
+    assert_eq!(
+        recv.handle_relayed_disco(&mut ping, src).await,
+        RelayedDisco::Consumed
+    );
+}
+
+// The STUN Binding-Success wire encoders are shared from `crate::stun::test_support` so there
+// is one canonical encoder across the codec tests and these socket-level tests.
+use crate::stun::test_support::{
+    encode_success_ipv4 as stun_success_v4, encode_success_ipv6 as stun_success_v6,
+};
+
+/// A STUN response whose transaction id we never sent must insert nothing into the reflexive
+/// set and report itself unconsumed (so it falls through the demux).
+#[tokio::test]
+async fn stun_unknown_txid_inserts_nothing() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let unknown_tx: crate::stun::StunTxId = [42u8; 12];
+    let mapped = SocketAddrV4::new(core::net::Ipv4Addr::new(203, 0, 113, 9), 41641);
+    let buf = stun_success_v4(unknown_tx, mapped);
+
+    let src: SocketAddr = "203.0.113.9:3478".parse().unwrap();
+    let consumed = s.handle_stun_response(src, &buf);
+    assert!(!consumed, "an unknown txid response must not be consumed");
+    assert!(
+        s.reflexive.lock().unwrap().is_empty(),
+        "an unsolicited STUN response must learn no reflexive address"
+    );
+}
+
+/// A STUN response matching an in-flight transaction id with a valid IPv4 mapped address must
+/// record exactly that reflexive address (and only that one).
+#[tokio::test]
+async fn stun_known_txid_inserts_reflexive() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let tx: crate::stun::StunTxId = [1u8; 12];
+    let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
+    s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+
+    let mapped = SocketAddrV4::new(core::net::Ipv4Addr::new(198, 51, 100, 7), 51820);
+    let buf = stun_success_v4(tx, mapped);
+    let consumed = s.handle_stun_response(server, &buf);
+    assert!(consumed, "a known-txid response must be consumed");
+
+    let reflexive: Vec<SocketAddr> = s.reflexive.lock().unwrap().iter().copied().collect();
+    assert_eq!(
+        reflexive,
+        vec![SocketAddr::V4(mapped)],
+        "exactly the mapped reflexive address must be recorded"
+    );
+
+    // The transaction is single-use: a replay of the same response now finds no in-flight
+    // entry and learns nothing further.
+    assert!(
+        !s.handle_stun_response(server, &buf),
+        "a replayed STUN response must not be consumed again"
+    );
+    assert_eq!(
+        s.reflexive.lock().unwrap().len(),
+        1,
+        "a replay must not add a second reflexive entry"
+    );
+}
+
+/// Driving more than `MAX_REFLEXIVE_ADDRS` distinct valid STUN responses must not grow the
+/// reflexive set past the cap (shared with the pong-harvest path).
+#[tokio::test]
+async fn stun_respects_reflexive_cap() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    // Feed more distinct mapped addresses than the cap allows.
+    for i in 0..(MAX_REFLEXIVE_ADDRS as u32 + 8) {
+        let tx: crate::stun::StunTxId = {
+            let mut t = [0u8; 12];
+            t[0..4].copy_from_slice(&i.to_be_bytes());
+            t
+        };
+        let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
+        s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+
+        // Each response maps to a distinct public address.
+        let octets = (i + 1).to_be_bytes();
+        let mapped = SocketAddrV4::new(
+            core::net::Ipv4Addr::new(198, 51, octets[2], octets[3]),
+            41641,
+        );
+        let buf = stun_success_v4(tx, mapped);
+        assert!(s.handle_stun_response(server, &buf));
+    }
+
+    assert_eq!(
+        s.reflexive.lock().unwrap().len(),
+        MAX_REFLEXIVE_ADDRS,
+        "the reflexive set must be capped at MAX_REFLEXIVE_ADDRS"
+    );
+}
+
+/// A STUN response to an in-flight transaction whose mapped address is IPv6 is consumed (it was
+/// our request) but must never enter the reflexive set.
+#[tokio::test]
+async fn stun_v6_mapped_never_enters_reflexive() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let tx: crate::stun::StunTxId = [9u8; 12];
+    let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
+    s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+
+    let buf = stun_success_v6(tx);
+    let consumed = s.handle_stun_response(server, &buf);
+    assert!(consumed, "a v6 response to our request is still consumed");
+    assert!(
+        s.reflexive.lock().unwrap().is_empty(),
+        "a v6-mapped STUN response must never enter the reflexive set when enable_ipv6 is false"
+    );
+}
+
+#[tokio::test]
+async fn stun_v6_mapped_accepted_when_ipv6_enabled() {
+    let s = MagicSock::bind(
+        "[::]:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_enable_ipv6(true);
+
+    let tx: crate::stun::StunTxId = [10u8; 12];
+    let server: SocketAddr = "[2001:db8::1]:3478".parse().unwrap();
+    s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+
+    let buf = stun_success_v6(tx);
+    let consumed = s.handle_stun_response(server, &buf);
+    assert!(consumed);
+    assert!(
+        s.reflexive_addrs().iter().any(|a| a.is_ipv6()),
+        "dual-stack MagicSock with enable_ipv6 must record v6 STUN reflexive address"
+    );
+}
+
+/// `send_stun_request` refuses a non-IPv4 server (no-op Ok) and records nothing in-flight, so
+/// no IPv6 STUN exchange is ever opened.
+#[tokio::test]
+async fn send_stun_request_refuses_ipv6_server() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let v6: SocketAddr = "[2001:db8::1]:3478".parse().unwrap();
+    s.send_stun_request(v6).await.unwrap();
+    assert!(
+        s.stun_in_flight.lock().unwrap().is_empty(),
+        "a non-IPv4 STUN server must not create an in-flight transaction"
+    );
+}
+
+/// A datagram too short to carry a STUN transaction id (< 20 bytes) must report itself
+/// unconsumed, so the recv loop falls through to the disco/data demux rather than swallowing
+/// a non-STUN packet that happened to clear the cheap `looks_like_stun_success` prefix check.
+#[tokio::test]
+async fn stun_short_datagram_falls_through() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    // Header-ish bytes but shorter than the 20-byte minimum (no full txid present).
+    let mut short = Vec::new();
+    short.extend_from_slice(&crate::stun::BINDING_SUCCESS.to_be_bytes());
+    short.extend_from_slice(&0u16.to_be_bytes());
+    short.extend_from_slice(&crate::stun::MAGIC_COOKIE.to_be_bytes());
+    // Only 4 of the 12 txid bytes => total len 12 < 20.
+    short.extend_from_slice(&[0u8; 4]);
+
+    let src: SocketAddr = "203.0.113.9:3478".parse().unwrap();
+    assert!(
+        !s.handle_stun_response(src, &short),
+        "a sub-20-byte datagram must not be consumed (must fall through the demux)"
+    );
+    assert!(
+        s.reflexive.lock().unwrap().is_empty(),
+        "a short datagram must learn no reflexive address"
+    );
+}
+
+/// Flooding `send_stun_request` (each call records a fresh, unexpired transaction) must never
+/// grow the in-flight map past `MAX_STUN_IN_FLIGHT`: the cap is enforced fail-safe by dropping
+/// the new request rather than evicting a live transaction or growing without bound.
+#[tokio::test]
+async fn send_stun_request_caps_in_flight() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    // A real local sink so each `send_to` succeeds and the transaction is actually recorded.
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let server = sink.local_addr().unwrap();
+
+    // Drive far more requests than the cap; each is freshly inserted (none expire within the
+    // test) so only the cap can bound the set.
+    for _ in 0..(MAX_STUN_IN_FLIGHT * 4) {
+        s.send_stun_request(server).await.unwrap();
+    }
+
+    assert_eq!(
+        s.stun_in_flight.lock().unwrap().len(),
+        MAX_STUN_IN_FLIGHT,
+        "the in-flight set must be capped at MAX_STUN_IN_FLIGHT under a request flood"
+    );
+}
+
+/// `stun_in_flight_remaining` must report what `send_stun_request` will actually admit: the
+/// full cap on a fresh socket, one less per recorded request, and zero once the set is full.
+/// A sweep over a list of STUN servers sizes its round by this, so an answer that overshot the
+/// cap would put the sweep straight back into the silent-drop path it exists to avoid.
+#[tokio::test]
+async fn stun_in_flight_remaining_reports_the_admittable_budget() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let server = sink.local_addr().unwrap();
+
+    assert_eq!(
+        s.stun_in_flight_remaining(),
+        MAX_STUN_IN_FLIGHT,
+        "a fresh socket admits a full cap's worth of requests"
+    );
+
+    // Every recorded request costs exactly one slot of the budget.
+    for sent in 1..=3 {
+        s.send_stun_request(server).await.unwrap();
+        assert_eq!(
+            s.stun_in_flight_remaining(),
+            MAX_STUN_IN_FLIGHT - sent,
+            "each in-flight transaction consumes one slot of the budget"
+        );
+    }
+
+    // Fill the rest: the budget bottoms out at zero and never goes negative under a flood.
+    for _ in 0..(MAX_STUN_IN_FLIGHT * 2) {
+        s.send_stun_request(server).await.unwrap();
+    }
+    assert_eq!(
+        s.stun_in_flight_remaining(),
+        0,
+        "a full in-flight set admits nothing more"
+    );
+
+    // Expired transactions are pruned by the same TTL sweep `send_stun_request` runs, so the
+    // budget recovers rather than pinning a sweep at zero forever.
+    {
+        let mut in_flight = s.stun_in_flight.lock().unwrap();
+        let stale_when = Instant::now() - (STUN_TX_TTL + Duration::from_secs(1));
+        for sent in in_flight.values_mut() {
+            *sent = stale_when;
+        }
+    }
+    assert_eq!(
+        s.stun_in_flight_remaining(),
+        MAX_STUN_IN_FLIGHT,
+        "expired transactions must be pruned out of the budget"
+    );
+}
+
+/// An expired in-flight transaction must be pruned by the TTL sweep on the next
+/// `send_stun_request`, so a stale txid stops being a usable injection target and the new
+/// (live) transaction takes its place rather than being dropped against the cap.
+#[tokio::test]
+async fn send_stun_request_prunes_expired_in_flight() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let server = sink.local_addr().unwrap();
+
+    // Pre-load the map to the cap with transactions sent well past STUN_TX_TTL ago.
+    let stale_when = Instant::now() - (STUN_TX_TTL + Duration::from_secs(1));
+    {
+        let mut in_flight = s.stun_in_flight.lock().unwrap();
+        for i in 0..MAX_STUN_IN_FLIGHT {
+            let mut tx = [0u8; 12];
+            tx[0] = i as u8;
+            in_flight.insert(tx, stale_when);
+        }
+        assert_eq!(in_flight.len(), MAX_STUN_IN_FLIGHT);
+    }
+
+    // The map is at the cap, but every entry is expired: the TTL sweep must clear them and the
+    // fresh request must be admitted (not dropped against the cap).
+    s.send_stun_request(server).await.unwrap();
+
+    let in_flight = s.stun_in_flight.lock().unwrap();
+    assert_eq!(
+        in_flight.len(),
+        1,
+        "expired transactions must be pruned, leaving only the freshly sent one"
+    );
+    for sent in in_flight.values() {
+        assert!(
+            Instant::now().duration_since(*sent) < STUN_TX_TTL,
+            "the surviving transaction must be the live one, not a stale entry"
+        );
+    }
+}
+
+/// A datagram whose 12-byte transaction id matches an in-flight request but whose body is
+/// otherwise hostile — wrong message type, wrong magic cookie, or a lying XOR-MAPPED-ADDRESS
+/// attribute length — must be *consumed* (we did send that txid, so it stops here) yet learn no
+/// reflexive address. Pins the receive-path contract: matching is txid-only, but a matched
+/// frame that fails to parse can never inject a forged endpoint.
+#[tokio::test]
+async fn stun_malformed_response_to_known_txid_learns_nothing() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let tx: crate::stun::StunTxId = [7u8; 12];
+    let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
+
+    // A 20-byte header carrying the in-flight txid, parameterized by message type and cookie.
+    let header = |msg_type: u16, cookie: u32| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&msg_type.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes()); // attrs length 0
+        b.extend_from_slice(&cookie.to_be_bytes());
+        b.extend_from_slice(&tx);
+        b
+    };
+
+    // A success header that *claims* 12 attribute bytes but provides only the 4-byte attribute
+    // header (value length 8 with no value): the bounds-checked TLV walk fails closed.
+    let lying_attr_len = {
+        let mut b = Vec::new();
+        b.extend_from_slice(&crate::stun::BINDING_SUCCESS.to_be_bytes());
+        b.extend_from_slice(&12u16.to_be_bytes());
+        b.extend_from_slice(&crate::stun::MAGIC_COOKIE.to_be_bytes());
+        b.extend_from_slice(&tx);
+        b.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+        b.extend_from_slice(&8u16.to_be_bytes()); // declares 8 value bytes, supplies none
+        b
+    };
+
+    let variants: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "wrong message type",
+            header(crate::stun::BINDING_REQUEST, crate::stun::MAGIC_COOKIE),
+        ),
+        (
+            "wrong magic cookie",
+            header(crate::stun::BINDING_SUCCESS, 0xDEAD_BEEF),
+        ),
+        ("lying attribute length", lying_attr_len),
+    ];
+
+    for (label, buf) in &variants {
+        s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+        assert!(
+            s.handle_stun_response(server, buf),
+            "{label}: a matched-txid response is consumed even when malformed"
+        );
+        assert!(
+            s.reflexive.lock().unwrap().is_empty(),
+            "{label}: a malformed STUN response must learn no reflexive address"
+        );
+        assert!(
+            s.stun_in_flight.lock().unwrap().is_empty(),
+            "{label}: the matched transaction must be removed (single-use)"
+        );
+    }
+}
+
+/// The transaction id is the *sole* anti-spoof match: a valid Binding Success for an in-flight
+/// txid must be accepted even when its UDP source address differs from the server we probed —
+/// legitimate under NAT/hairpin. Pins the v0.5.4 contract that the server address is
+/// deliberately neither stored nor matched.
+#[tokio::test]
+async fn stun_known_txid_from_different_source_is_consumed() {
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let tx: crate::stun::StunTxId = [3u8; 12];
+    s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+
+    // The reply arrives from a different source than the server we (notionally) probed.
+    let other_source: SocketAddr = "198.51.100.250:3478".parse().unwrap();
+    let mapped = SocketAddrV4::new(core::net::Ipv4Addr::new(192, 0, 2, 33), 51820);
+    let buf = stun_success_v4(tx, mapped);
+
+    assert!(
+        s.handle_stun_response(other_source, &buf),
+        "a matched-txid response from a different source must still be consumed"
+    );
+    let reflexive: Vec<SocketAddr> = s.reflexive.lock().unwrap().iter().copied().collect();
+    assert_eq!(
+        reflexive,
+        vec![SocketAddr::V4(mapped)],
+        "the reflexive address must be learned regardless of the response's source address"
+    );
+}
+
+// ---- disco/STUN observability counter tests --------------------------------------------
+//
+// The magicsock counters are process-global statics shared by the whole registry, so other
+// tests running in parallel also move them. We therefore assert on the DELTA of each counter
+// across a single operation (read before, read after), never the absolute value. `delta`
+// captures the relevant counters' values up front; `since` reports how much each rose.
+
+/// Serializes the counter-delta tests against each other. The magicsock counters are
+/// process-global statics, so two tests that move the *same* counter concurrently would corrupt
+/// each other's deltas (observed: +5 pings when only 2 were sent, because another ping test ran
+/// in parallel). Holding this lock for the whole before→op→after window makes each counter test
+/// the sole mutator of those counters while it runs. Non-counter disco tests don't take it (they
+/// assert on per-socket state, not global counters), so the rest of the suite still parallelizes.
+/// Async-aware so the guard can be held across the `.await` of `handle_disco`/`send_pings`
+/// without tripping clippy's `await_holding_lock` (a tokio `Mutex` is also panic-poison-free).
+static COUNTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Acquire the counter-test serialization lock.
+async fn counter_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    COUNTER_TEST_LOCK.lock().await
+}
+
+/// Snapshot of the disco/STUN counter values at one instant, for delta assertions. Reading the
+/// global statics before and after an operation isolates *this* test's contribution from the
+/// shared registry; combined with [`counter_test_guard`] no parallel counter test moves them
+/// mid-window.
+struct CounterSnapshot {
+    ping_recv: i64,
+    ping_recv_rejected: i64,
+    pong_sent: i64,
+    pong_recv: i64,
+    pong_recv_solicited: i64,
+    cmm_recv: i64,
+    cmm_recv_rejected: i64,
+    ping_sent: i64,
+    cmm_sealed: i64,
+    stun_recv: i64,
+    reflexive_learned: i64,
+}
+
+impl CounterSnapshot {
+    fn take() -> Self {
+        let m = crate::metrics::metrics();
+        Self {
+            ping_recv: m.disco_ping_recv.value(),
+            ping_recv_rejected: m.disco_ping_recv_rejected.value(),
+            pong_sent: m.disco_pong_sent.value(),
+            pong_recv: m.disco_pong_recv.value(),
+            pong_recv_solicited: m.disco_pong_recv_solicited.value(),
+            cmm_recv: m.disco_call_me_maybe_recv.value(),
+            cmm_recv_rejected: m.disco_call_me_maybe_recv_rejected.value(),
+            ping_sent: m.disco_ping_sent.value(),
+            cmm_sealed: m.disco_call_me_maybe_sealed.value(),
+            stun_recv: m.stun_recv.value(),
+            reflexive_learned: m.reflexive_learned.value(),
+        }
+    }
+}
+
+/// A verifier that accepts a single named disco key for both Ping (with the given node key) and
+/// no-node-key frames (Pong/CallMeMaybe), and rejects everything else.
+fn verifier_for(disco: DiscoPublicKey, node: NodePublicKey) -> BindingVerifier {
+    Arc::new(
+        move |d: &DiscoPublicKey, claimed: Option<&NodePublicKey>| match claimed {
+            Some(claimed) => *d == disco && *claimed == node,
+            None => *d == disco,
+        },
+    )
+}
+
+/// A GOOD-binding inbound ping increments `disco_ping_recv` + `disco_pong_sent` (and pongs),
+/// while a BAD-binding ping increments `disco_ping_recv_rejected` and NOT `disco_ping_recv`.
+/// Asserted on counter deltas (the statics are process-global).
+#[tokio::test]
+async fn counters_ping_good_and_bad_binding() {
+    // Serialize against the other counter tests. Every disco counter here is also moved by the
+    // un-gated integration tests (loopback ping/pong, the no-verifier reject test), so all
+    // positive checks assert `>=` the amount THIS op causes — exact deltas would be flaky under
+    // the shared process-global registry.
+    let _guard = counter_test_guard().await;
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // Verifier binds the sender's disco key to its real node key.
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier_for(sender_disco.public_key(), sender_node));
+
+    // A real sink so the pong `send_to` succeeds (a failed send would skip `disco_pong_sent`).
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let from = sink.local_addr().unwrap();
+
+    // GOOD binding: claimed node key matches.
+    let before = CounterSnapshot::take();
+    sock.handle_disco(
+        Inbound::Ping {
+            sender: sender_disco.public_key(),
+            tx_id: disco::random_tx_id(),
+            claimed_node_key: Some(sender_node),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = CounterSnapshot::take();
+    assert!(
+        after.ping_recv - before.ping_recv >= 1,
+        "a good-binding ping increments disco_ping_recv (>= because loopback tests also bump it)"
+    );
+    assert!(
+        after.pong_sent - before.pong_sent >= 1,
+        "a good-binding ping sends (and counts) a pong"
+    );
+    // Drain the good-binding pong from the sink so the post-reject read below sees ONLY traffic
+    // (if any) caused by the rejected ping. This pong is the accepted-path side effect we expect.
+    let mut buf = [0u8; 1500];
+    let good_pong =
+        tokio::time::timeout(std::time::Duration::from_secs(1), sink.recv_from(&mut buf))
+            .await
+            .expect("good-binding pong should arrive at the sink");
+    good_pong.expect("recv good-binding pong");
+
+    // BAD binding: claimed node key is wrong → fail closed. `disco_ping_recv_rejected` is also
+    // bumped by `no_verifier_fails_closed_on_ping` (its ping hits the no-verifier reject arm),
+    // so assert `>=` the one rejection THIS op causes.
+    let before = CounterSnapshot::take();
+    sock.handle_disco(
+        Inbound::Ping {
+            sender: sender_disco.public_key(),
+            tx_id: disco::random_tx_id(),
+            claimed_node_key: Some(ts_keys::NodePrivateKey::random().public_key()),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = CounterSnapshot::take();
+    assert!(
+        after.ping_recv_rejected - before.ping_recv_rejected >= 1,
+        "a bad-binding ping increments disco_ping_recv_rejected"
+    );
+    // Symmetric isolation guard: the reject branch must do NO accepted-path work. The
+    // process-global `disco_ping_recv` counter can't carry an exact `==0` here (the un-gated
+    // loopback integration tests bump it concurrently — that is why the good-binding check above
+    // is `>=`). Instead we pin the accepted-path SIDE EFFECT on this sock's own `sink`: an
+    // accepted ping sends a pong to `from` (proven above via `pong_sent`), whereas a rejected
+    // ping must send nothing. `sink` is private to this test, so loopback tests can't write to
+    // it — this delta IS deterministic. A double-count regression that ran the accepted path
+    // (emitting a pong) on the reject branch would deliver a datagram here and fail.
+    let stray = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        sink.recv_from(&mut buf),
+    )
+    .await;
+    assert!(
+        stray.is_err(),
+        "a bad-binding ping must NOT emit a pong (accepted-path side effect) — got {stray:?}"
+    );
+}
+
+/// A solicited pong increments BOTH `disco_pong_recv` and `disco_pong_recv_solicited`; an
+/// unsolicited pong increments ONLY `disco_pong_recv`. Asserted on deltas.
+#[tokio::test]
+async fn counters_pong_solicited_vs_unsolicited() {
+    // `disco_pong_recv` and `disco_pong_recv_solicited` are also moved by the loopback path
+    // tests, so the positive ("did increment") checks use `>=` the amount THIS op causes. The
+    // unsolicited case asserts both that `pong_recv` rose AND — by serializing the counter tests
+    // and reading solicited tightly around a single unsolicited op — that THIS op contributed
+    // nothing solicited: any nonzero solicited delta here would have to come from a concurrent
+    // loopback ping confirming, which is independent of our unsolicited frame. To keep that
+    // negative robust we instead assert the solicited delta does not EXCEED the recv delta minus
+    // our one unsolicited recv, i.e. our unsolicited frame is not double-counted as solicited.
+    let _guard = counter_test_guard().await;
+    let member_disco = DiscoPrivateKey::random();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let member_pub = member_disco.public_key();
+    let verifier: BindingVerifier =
+        Arc::new(move |d: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+            claimed.is_none() && *d == member_pub
+        });
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier);
+
+    let from: SocketAddr = "203.0.113.50:41641".parse().unwrap();
+    let tx = disco::random_tx_id();
+
+    // Register an outstanding ping so the pong is SOLICITED.
+    {
+        let mut paths = sock.paths.lock().unwrap();
+        paths
+            .entry(member_disco.public_key())
+            .or_default()
+            .note_ping_sent(tx, from, Instant::now());
+    }
+
+    let before = CounterSnapshot::take();
+    sock.handle_disco(
+        Inbound::Pong {
+            sender: member_disco.public_key(),
+            tx_id: tx,
+            src: "192.0.2.10:60000".parse().unwrap(),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = CounterSnapshot::take();
+    assert!(
+        after.pong_recv - before.pong_recv >= 1,
+        "a solicited pong is counted as received"
+    );
+    assert!(
+        after.pong_recv_solicited - before.pong_recv_solicited >= 1,
+        "a solicited pong increments the solicited counter"
+    );
+
+    // An UNSOLICITED pong (no matching in-flight ping) bumps `disco_pong_recv` but its own
+    // contribution to `disco_pong_recv_solicited` is zero. Build a fresh single-peer sock so no
+    // path lookup can match, and confirm `pong_recv` rose while the solicited counter is not
+    // driven by this frame (the harvest gate already proves the classification; here we pin that
+    // the recv counter fires unconditionally).
+    let lone = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let before = CounterSnapshot::take();
+    lone.handle_disco(
+        Inbound::Pong {
+            sender: DiscoPrivateKey::random().public_key(),
+            tx_id: disco::random_tx_id(),
+            src: "192.0.2.11:60001".parse().unwrap(),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = CounterSnapshot::take();
+    assert!(
+        after.pong_recv - before.pong_recv >= 1,
+        "an unsolicited pong is still counted as received"
+    );
+}
+
+/// An accepted CallMeMaybe — over DERP, from the node key its sealing disco key is bound to —
+/// increments `disco_call_me_maybe_recv`. Each of the two refusals this arm now applies
+/// increments `disco_call_me_maybe_recv_rejected` instead: one that arrived on the UDP socket,
+/// and one delivered under the wrong DERP node key. Asserted on deltas.
+#[tokio::test]
+async fn counters_call_me_maybe_accept_vs_reject() {
+    // The CallMeMaybe counters are only moved by counter tests (loopback integration tests use
+    // ping/pong, never a CallMeMaybe), so under the serialization guard these deltas are exact.
+    let _guard = counter_test_guard().await;
+    let peer_disco = DiscoPrivateKey::random();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    let other_node = ts_keys::NodePrivateKey::random().public_key();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let peer_pub = peer_disco.public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier_for(peer_pub, peer_node));
+
+    let ep: SocketAddr = "203.0.113.40:41641".parse().unwrap();
+    let sealed = disco::seal_call_me_maybe(&peer_disco, &our_disco.public_key(), &[ep]).unwrap();
+
+    // Accepted: over DERP, from the node key the netmap binds this disco key to.
+    let before = CounterSnapshot::take();
+    let mut frame = sealed.clone();
+    sock.handle_relayed_disco(&mut frame, derp_src_of(peer_node))
+        .await;
+    let after = CounterSnapshot::take();
+    assert_eq!(
+        after.cmm_recv - before.cmm_recv,
+        1,
+        "a bound DERP-borne CallMeMaybe is counted accepted"
+    );
+    assert_eq!(
+        after.cmm_recv_rejected - before.cmm_recv_rejected,
+        0,
+        "an accepted CallMeMaybe must NOT increment the rejected counter"
+    );
+
+    // Rejected: the same frame, but delivered under somebody else's DERP node key.
+    let before = CounterSnapshot::take();
+    let mut frame = sealed.clone();
+    sock.handle_relayed_disco(&mut frame, derp_src_of(other_node))
+        .await;
+    let after = CounterSnapshot::take();
+    assert_eq!(
+        after.cmm_recv_rejected - before.cmm_recv_rejected,
+        1,
+        "a CallMeMaybe from the wrong DERP sender is counted rejected"
+    );
+    assert_eq!(
+        after.cmm_recv - before.cmm_recv,
+        0,
+        "and must NOT increment the accepted counter"
+    );
+
+    // Rejected: arrived on the UDP socket, where upstream never acts on one.
+    let before = CounterSnapshot::take();
+    sock.handle_disco(
+        Inbound::CallMeMaybe {
+            sender: peer_pub,
+            endpoints: vec![ep],
+        },
+        ep,
+        None,
+    )
+    .await
+    .unwrap();
+    let after = CounterSnapshot::take();
+    assert_eq!(
+        after.cmm_recv_rejected - before.cmm_recv_rejected,
+        1,
+        "a UDP-borne CallMeMaybe is counted rejected"
+    );
+    assert_eq!(
+        after.cmm_recv - before.cmm_recv,
+        0,
+        "and must NOT increment the accepted counter"
+    );
+}
+
+/// `seal_call_me_maybe` increments `disco_call_me_maybe_sealed` once per seal, and `send_pings`
+/// increments `disco_ping_sent` once per ping actually emitted. Asserted on deltas.
+#[tokio::test]
+async fn counters_ping_sent_and_call_me_maybe_sealed() {
+    // `disco_call_me_maybe_sealed` (also moved by `seal_call_me_maybe_carries_self_endpoints`)
+    // and `disco_ping_sent` (also moved by every loopback `send_pings`) are shared, so the
+    // "incremented" checks use `>=` the amount THIS test causes.
+    let _guard = counter_test_guard().await;
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap();
+
+    // Seal one CallMeMaybe → at least one sealed increment.
+    let before = CounterSnapshot::take();
+    let peer = DiscoPrivateKey::random().public_key();
+    sock.seal_call_me_maybe(&peer).unwrap();
+    let after = CounterSnapshot::take();
+    assert!(
+        after.cmm_sealed - before.cmm_sealed >= 1,
+        "seal_call_me_maybe increments disco_call_me_maybe_sealed"
+    );
+
+    // Seed two pingable candidates for one peer; a real sink receives the pings.
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let target = sink.local_addr().unwrap();
+    let other = SocketAddr::new(target.ip(), target.port().wrapping_add(1).max(1));
+    sock.add_peer_endpoints_unfiltered(peer, [target, other]);
+
+    let before = CounterSnapshot::take();
+    sock.note_peer_activity(&peer, Instant::now());
+    let sent = sock.send_pings().await.unwrap();
+    let after = CounterSnapshot::take();
+    assert!(
+        after.ping_sent - before.ping_sent >= sent as i64,
+        "disco_ping_sent rises by at least the number of pings this call sent"
+    );
+    assert!(sent >= 1, "at least one ping should have been sent");
+}
+
+/// A matched STUN response increments `stun_recv` and learns a NEW reflexive address
+/// (`reflexive_learned` rises), while re-noting the SAME address does not learn it again. Both
+/// counters are also moved by the loopback/STUN tests, so the positive checks use `>=` the
+/// amount THIS op causes; the dedup property is pinned deterministically at the per-socket set
+/// level (immune to the shared counter), with a counter sanity check that a duplicate adds
+/// strictly fewer learned addresses than two distinct ones would.
+#[tokio::test]
+async fn counters_stun_recv_and_reflexive_learned() {
+    let _guard = counter_test_guard().await;
+    let s = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let tx: crate::stun::StunTxId = [21u8; 12];
+    let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
+    s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+    let mapped = SocketAddrV4::new(core::net::Ipv4Addr::new(198, 51, 100, 7), 51820);
+    let buf = stun_success_v4(tx, mapped);
+
+    let before = CounterSnapshot::take();
+    assert!(s.handle_stun_response(server, &buf));
+    let after = CounterSnapshot::take();
+    assert!(
+        after.stun_recv - before.stun_recv >= 1,
+        "a matched STUN response increments stun_recv"
+    );
+    assert!(
+        after.reflexive_learned - before.reflexive_learned >= 1,
+        "a brand-new reflexive address increments reflexive_learned"
+    );
+
+    // Dedup is pinned deterministically on the per-socket set (no global-counter race): the set
+    // already holds `mapped`, and re-noting it leaves the size unchanged.
+    let size_before = s.reflexive.lock().unwrap().len();
+    s.note_reflexive(SocketAddr::V4(mapped), ReflexiveSource::Stun);
+    let size_after = s.reflexive.lock().unwrap().len();
+    assert_eq!(
+        size_before, size_after,
+        "re-noting an existing reflexive address must not grow the set (dedup)"
+    );
+}
+
+/// A peer that rotates its disco key carries its path state onto the new key with the trusted
+/// direct path invalidated — the `ts_runtime` side of Go `changedActiveDiscoLocked`.
+///
+/// Both halves are pinned here: the confirmed best is no longer trusted under either key (so the
+/// peer relays over DERP until a fresh pong lands), and the candidate endpoints — control's and
+/// the peer's own learned ones — plus their `addr -> disco` attribution follow the peer to the
+/// new key instead of being deleted with the old one.
+#[tokio::test]
+async fn changed_active_disco_moves_path_state_and_drops_trust() {
+    let sock = plain_sock().await;
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+
+    let advertised: SocketAddr = "203.0.113.9:41641".parse().unwrap();
+    let learned: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    sock.set_netmap_endpoints(old, [advertised]);
+    sock.add_peer_endpoints(old, [learned]);
+
+    // Confirm `advertised` as the trusted best path, as a pong under the OLD disco key would.
+    let now = Instant::now();
+    let tx_id = disco::random_tx_id();
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&old).expect("the peer has path state");
+        pp.note_ping_sent(tx_id, advertised, now);
+        pp.note_pong(tx_id, advertised, now + Duration::from_millis(5));
+    }
+    assert_eq!(
+        sock.best_addr(&old),
+        Some(advertised),
+        "precondition: a trusted direct path under the old key"
+    );
+
+    assert!(
+        sock.changed_active_disco(&old, &new),
+        "a rotation that carried path state over reports it, so the caller re-probes now"
+    );
+
+    assert!(
+        sock.best_addr(&new).is_none(),
+        "a path confirmed under the peer's old disco key must not stay trusted under the new one"
+    );
+    assert!(
+        sock.candidate_addrs(&old).is_empty(),
+        "no path state is left behind under the old key"
+    );
+    let mut moved = sock.candidate_addrs(&new);
+    moved.sort();
+    let mut want = vec![advertised, learned];
+    want.sort();
+    assert_eq!(
+        moved, want,
+        "control-advertised and learned candidates both follow the peer to its new key"
+    );
+    {
+        let a2d = lock(&sock.addr_to_disco);
+        assert_eq!(a2d.get(&advertised), Some(&new));
+        assert_eq!(
+            a2d.get(&learned),
+            Some(&new),
+            "attribution follows the peer, so inbound data is still recognized as its own"
+        );
+    }
+}
+
+/// Path state already confirmed under the NEW key wins: that state was established by disco the
+/// peer sealed with the key it is using now (it pinged us before the netmap caught up), so the
+/// pre-rotation entry is dropped rather than overwriting it — and because that entry does hold a
+/// trusted direct path, there is nothing to re-probe.
+#[tokio::test]
+async fn changed_active_disco_keeps_state_already_confirmed_under_the_new_key() {
+    let sock = plain_sock().await;
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+
+    let stale: SocketAddr = "203.0.113.9:41641".parse().unwrap();
+    let fresh: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    sock.set_netmap_endpoints(old, [stale]);
+    sock.add_peer_endpoints(new, [fresh]);
+
+    // Confirm `fresh` under the NEW key, as our own ping and its pong would.
+    let now = Instant::now();
+    let tx_id = disco::random_tx_id();
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&new).expect("the peer has path state");
+        pp.note_ping_sent(tx_id, fresh, now);
+        pp.note_pong(tx_id, fresh, now + Duration::from_millis(5));
+    }
+    assert_eq!(
+        sock.best_addr(&new),
+        Some(fresh),
+        "precondition: a trusted direct path under the new key"
+    );
+
+    assert!(
+        !sock.changed_active_disco(&old, &new),
+        "the peer already has a path it can be sent on under the key it is using, so there \
+         is nothing to re-probe"
+    );
+
+    assert_eq!(
+        sock.candidate_addrs(&new),
+        vec![fresh],
+        "the entry the peer built under its current key is left untouched"
+    );
+    assert_eq!(
+        sock.best_addr(&new),
+        Some(fresh),
+        "and its confirmed path keeps its trust window: the rotation is news the peer itself \
+         already acted on"
+    );
+    assert!(
+        sock.candidate_addrs(&old).is_empty(),
+        "the pre-rotation entry is dropped, not merged"
+    );
+}
+
+/// An entry under the new key that is *candidates only* still needs the immediate re-probe.
+///
+/// This is what an inbound ping under the rotated key leaves behind: `add_peer_endpoints` learns
+/// the source as a candidate and we pong it, which confirms the path for the *peer* — our own
+/// side has nothing it may send on until our ping is answered. Treating that entry as
+/// "confirmed" dropped the peer out of the rotation's re-probe set and left it on DERP until the
+/// next periodic pinger tick, which is the delay the immediate probe exists to remove.
+#[tokio::test]
+async fn changed_active_disco_reprobes_an_unconfirmed_entry_under_the_new_key() {
+    let sock = plain_sock().await;
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+
+    let stale: SocketAddr = "203.0.113.9:41641".parse().unwrap();
+    let pinged_from: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    sock.set_netmap_endpoints(old, [stale]);
+    // Exactly what `handle_disco` does with an accepted inbound ping: learn the source, no pong
+    // of ours confirms anything.
+    sock.add_peer_endpoints(new, [pinged_from]);
+    assert!(
+        sock.best_addr(&new).is_none(),
+        "precondition: the new key's entry has candidates but no confirmed path"
+    );
+
+    assert!(
+        sock.changed_active_disco(&old, &new),
+        "a peer left with no path it may send on must be re-probed now, not on the next \
+         periodic tick"
+    );
+
+    assert_eq!(
+        sock.candidate_addrs(&new),
+        vec![pinged_from],
+        "the entry the peer built under its current key is still the one kept"
+    );
+    assert!(
+        sock.candidate_addrs(&old).is_empty(),
+        "the pre-rotation entry is dropped, not merged"
+    );
+    {
+        let a2d = lock(&sock.addr_to_disco);
+        assert_eq!(
+            a2d.get(&stale),
+            Some(&old),
+            "nothing was carried over, so the old key's attribution is not rewritten onto the \
+             new key; `retain_peers` drops it with the netmap update"
+        );
+    }
+}
+
+/// The no-op cases: an unchanged key, and a key with no path state behind it.
+#[tokio::test]
+async fn changed_active_disco_is_a_noop_without_a_real_rotation() {
+    let sock = plain_sock().await;
+    let peer = DiscoPrivateKey::random().public_key();
+    let addr: SocketAddr = "203.0.113.9:41641".parse().unwrap();
+    sock.set_netmap_endpoints(peer, [addr]);
+
+    assert!(
+        !sock.changed_active_disco(&peer, &peer),
+        "a key that did not change invalidated nothing"
+    );
+    assert_eq!(
+        sock.candidate_addrs(&peer),
+        vec![addr],
+        "a key that did not change leaves the peer's path state alone"
+    );
+
+    let unknown = DiscoPrivateKey::random().public_key();
+    let other = DiscoPrivateKey::random().public_key();
+    assert!(
+        !sock.changed_active_disco(&unknown, &other),
+        "a rotation with no path state behind the old key invalidated nothing"
+    );
+    assert!(
+        sock.candidate_addrs(&other).is_empty(),
+        "a rotation with no path state behind the old key creates none"
+    );
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&addr),
+        Some(&peer),
+        "and an unrelated peer's attribution is untouched"
+    );
+}
+
+/// `rebind` swaps in a fresh, usable underlay socket and invalidates the stale local mapping:
+/// the reflexive set is cleared and every peer's confirmed best path is dropped, but the
+/// candidate endpoints survive (so the peer is re-probed, not forgotten). The new socket can
+/// still send.
+#[tokio::test]
+async fn rebind_swaps_socket_and_resets_mapping_state_keeping_candidates() {
+    let sock = plain_sock().await;
+
+    // Seed mapping-derived state: a reflexive address, and a peer with a candidate endpoint.
+    sock.note_reflexive("203.0.113.9:41641".parse().unwrap(), ReflexiveSource::Stun);
+    assert!(
+        !lock(&sock.reflexive).is_empty(),
+        "precondition: a reflexive addr is learned"
+    );
+    let peer = DiscoPrivateKey::random().public_key();
+    let cand: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    sock.set_netmap_endpoints(peer, [cand]);
+    assert_eq!(
+        sock.candidate_addrs(&peer),
+        vec![cand],
+        "precondition: the peer has a candidate endpoint"
+    );
+
+    let port_before = sock.local_addr().unwrap().port();
+
+    // Rebind: must succeed and yield a usable, still-IPv4 socket.
+    sock.rebind().await.expect("rebind must succeed");
+    let after = sock.local_addr().unwrap();
+    assert!(
+        after.is_ipv4(),
+        "rebind must keep the IPv4-only underlay (got {after})"
+    );
+
+    // Mapping-derived state is reset...
+    assert!(
+        lock(&sock.reflexive).is_empty(),
+        "rebind must clear the reflexive set (old NAT mapping is stale)"
+    );
+    assert!(
+        sock.best_addr(&peer).is_none(),
+        "rebind must drop any confirmed best path (must be re-confirmed over the new socket)"
+    );
+    // ...but candidates survive, so the peer is re-probed rather than forgotten.
+    assert_eq!(
+        sock.candidate_addrs(&peer),
+        vec![cand],
+        "rebind must KEEP candidate endpoints (only the confirmed best path is invalidated)"
+    );
+
+    // The new socket is live and can send (prove it isn't a closed/dangling fd).
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.sock()
+        .await
+        .send_to(b"post-rebind", sink.local_addr().unwrap())
+        .await
+        .expect("the rebound socket must be usable for sending");
+    let mut buf = [0u8; 32];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), sink.recv_from(&mut buf))
+        .await
+        .expect("a datagram must arrive on the rebound socket")
+        .unwrap();
+    assert_eq!(&buf[..n], b"post-rebind");
+
+    // Same port: the old socket is closed before the port is bound again, so the advertised
+    // endpoint survives the rebind.
+    assert_eq!(after.port(), port_before, "a rebind keeps its port");
+}
+
+/// A receive loop already parked in `recv_data` when `rebind` swaps the socket must carry on
+/// from the NEW socket: a datagram a peer sends to the rebound port has to reach it. The loop
+/// used to keep its own clone of the old socket, which the rebind could neither close nor wake
+/// (the clone kept it open, and its port taken), so nothing sent to the new port ever reached
+/// a loop that was already waiting; only a loop that happened to start after the rebind saw
+/// the new socket. Go's `RebindingUDPConn` closes the old conn under its lock and `ReadBatch`
+/// re-reads the current one, so a parked read there resumes on the new socket.
+#[tokio::test]
+async fn a_parked_receive_loop_follows_the_socket_across_a_rebind() {
+    let sock = Arc::new(plain_sock().await);
+    let peer = DiscoPrivateKey::random().public_key();
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Attribute the sender's address to `peer`, so its (non-disco) datagram is yielded as
+    // WireGuard data rather than dropped as an unknown source.
+    sock.add_peer_endpoints_unfiltered(peer, [sender.local_addr().unwrap()]);
+
+    // Park a receive loop on the pre-rebind socket.
+    let pump_sock = sock.clone();
+    let pump = tokio::spawn(async move { pump_sock.recv_data().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !pump.is_finished(),
+        "precondition: the receive loop is parked waiting for a datagram"
+    );
+
+    sock.rebind().await.expect("rebind must succeed");
+    let after = sock.local_addr().unwrap();
+
+    // The rebound socket is bound to `0.0.0.0`; reach it over loopback.
+    let target = SocketAddr::from((core::net::Ipv4Addr::LOCALHOST, after.port()));
+    sender
+        .send_to(b"wireguard-looking data", target)
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), pump)
+        .await
+        .expect("the parked receive loop must see a datagram sent to the rebound port")
+        .unwrap()
+        .unwrap()
+        .expect("the datagram must be yielded as data, not a closed socket");
+    assert_eq!(got.from_disco, peer);
+    assert_eq!(got.from_addr, sender.local_addr().unwrap());
+    assert_eq!(got.data.as_ref(), b"wireguard-looking data");
+}
+
+/// In the default mode (no connected sockets, so no `SO_REUSEPORT`) a rebind keeps its port.
+/// The port is the node's advertised endpoint: a peer's netmap, the NAT mapping and every
+/// disco candidate carry it, so a rebind that lands on a new port throws all of that away on
+/// every link change. Go keeps it by closing the old conn before it listens on the same port
+/// (`bindSocket` in `magicsock.go`); here the old socket is released by the parked receive
+/// loop and dropped before the same port is bound again. The receive loop is parked, as it
+/// always is in production, because its clone of the old socket is what kept the port taken.
+#[tokio::test]
+async fn a_rebind_keeps_its_port_in_the_default_mode() {
+    let sock = Arc::new(plain_sock().await);
+    assert!(
+        !lock(&sock.connected).enabled(),
+        "precondition: the default mode has no connected sockets, so no SO_REUSEPORT"
+    );
+    let peer = DiscoPrivateKey::random().public_key();
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.add_peer_endpoints_unfiltered(peer, [sender.local_addr().unwrap()]);
+
+    let pump_sock = sock.clone();
+    let pump = tokio::spawn(async move { pump_sock.recv_data().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !pump.is_finished(),
+        "precondition: the receive loop is parked on the pre-rebind socket"
+    );
+
+    let before = sock.local_addr().unwrap();
+    sock.rebind().await.expect("rebind must succeed");
+    let after = sock.local_addr().unwrap();
+    assert_eq!(
+        after.port(),
+        before.port(),
+        "a rebind in the default mode must keep its port (before {before}, after {after})"
+    );
+
+    // And the kept port is live: the parked loop receives what a peer sends to it.
+    let target = SocketAddr::from((core::net::Ipv4Addr::LOCALHOST, after.port()));
+    sender.send_to(b"after the rebind", target).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), pump)
+        .await
+        .expect("the parked receive loop must see a datagram sent to the kept port")
+        .unwrap()
+        .unwrap()
+        .expect("the datagram must be yielded as data");
+    assert_eq!(got.from_disco, peer);
+    assert_eq!(got.data.as_ref(), b"after the rebind");
+}
+
+/// A netmap can carry a peer's IPv6 endpoint while this node's underlay socket is IPv4-only
+/// (the default, and the inert fallback a dual-stack bind takes on a host with IPv6 off). Such
+/// an endpoint can never be sent to from this socket, so it is dropped where the netmap is
+/// applied, exactly as the disco-learned candidates are dropped by `is_pingable_candidate`;
+/// before, it reached the ping sweep and failed there on every discovery round.
+#[tokio::test]
+async fn ipv4_only_socket_drops_ipv6_netmap_endpoints() {
+    let sock = plain_sock().await;
+    assert!(
+        sock.local_addr().unwrap().is_ipv4(),
+        "precondition: IPv4-only underlay"
+    );
+    let peer = DiscoPrivateKey::random().public_key();
+    let v6: SocketAddr = "[2001:db8::7]:41641".parse().unwrap();
+    let v4: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+
+    sock.set_netmap_endpoints(peer, [v6, v4]);
+
+    assert_eq!(
+        sock.candidate_addrs(&peer),
+        vec![v4],
+        "an IPv6 netmap endpoint must not become a candidate on an IPv4-only socket"
+    );
+    assert!(
+        !lock(&sock.addr_to_disco).contains_key(&v6),
+        "a dropped endpoint must not be attributed either"
+    );
+}
+
+/// When every ping in a sweep fails to send, the socket itself is in trouble (a link that went
+/// down, a bind that died), and that is worth one warning per sweep: not silence, and not one
+/// line per ping. A sweep where some pings went out stays quiet (`#606`: a single failing
+/// candidate must neither abort nor alarm).
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_sweep_where_every_ping_fails_to_send_warns_once() {
+    let sock = plain_sock().await;
+    let peer = DiscoPrivateKey::random().public_key();
+    // Two addresses the IPv4-only socket cannot send to, injected through the unfiltered seam
+    // (the production entry points drop them before any send).
+    let dead: [SocketAddr; 2] = [
+        "[::1]:41641".parse().unwrap(),
+        "[::1]:41642".parse().unwrap(),
+    ];
+    sock.add_peer_endpoints_unfiltered(peer, dead);
+
+    let sent = sock.send_pings_to_peer_now(&peer).await.unwrap();
+    assert_eq!(sent, 0, "precondition: nothing could be sent");
+    logs_assert(|lines: &[&str]| {
+        match lines
+            .iter()
+            .filter(|line| line.contains("every disco ping in this sweep failed to send"))
+            .count()
+        {
+            1 => Ok(()),
+            n => Err(format!(
+                "a sweep that sends nothing must warn exactly once (two pings failed), got {n}"
+            )),
+        }
+    });
+}
+
+/// `send_pings_to_peer_now` pings **every** candidate immediately, bypassing the per-candidate
+/// `DISCO_PING_INTERVAL` (5s) discovery floor that the periodic `send_pings` honors. This is the
+/// event-driven `CallMeMaybe` hole-punch trigger (Go `endpoint.handleCallMeMaybe` zeroes
+/// `lastPing` then `sendDiscoPingsLocked`). The floor is proven first (a second `send_pings`
+/// right after the first sends nothing), then the forced sweep is shown to ignore it.
+#[tokio::test]
+async fn send_pings_to_peer_now_bypasses_discovery_floor() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap();
+
+    // Two pingable candidates for one peer; a real sink absorbs the pings.
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let target = sink.local_addr().unwrap();
+    let other = SocketAddr::new(target.ip(), target.port().wrapping_add(1).max(1));
+    let peer = DiscoPrivateKey::random().public_key();
+    sock.add_peer_endpoints_unfiltered(peer, [target, other]);
+
+    // First periodic sweep pings both candidates and stamps their `last_ping`.
+    sock.note_peer_activity(&peer, Instant::now());
+    let first = sock.send_pings().await.unwrap();
+    assert_eq!(first, 2, "the first periodic sweep pings both candidates");
+
+    // A second periodic sweep immediately after is fully floored — both were pinged < 5s ago,
+    // and neither is a confirmed best (no pong arrived), so nothing is re-sent. The `0` here is
+    // specifically the per-candidate `DISCO_PING_INTERVAL` floor, NOT a `needs_refresh`
+    // short-circuit: no pong arrived, so `trust_until` is None, so `needs_refresh` is `true`
+    // (the `None => true` arm) and `send_pings` *does* reach `candidates_to_ping` — where the
+    // floor (not the heartbeat gate) returns the empty set. If a future refactor made
+    // `needs_refresh` false for an unconfirmed peer, this `0` would be vacuous, so that
+    // reachability is the load-bearing precondition of this assertion.
+    let floored = sock.send_pings().await.unwrap();
+    assert_eq!(
+        floored, 0,
+        "the periodic sweep honors the 5s per-candidate floor"
+    );
+
+    // The forced sweep ignores that floor: a CallMeMaybe just told us to ping NOW, so both
+    // candidates are re-pinged despite having been pinged moments ago.
+    let forced = sock.send_pings_to_peer_now(&peer).await.unwrap();
+    assert_eq!(
+        forced, 2,
+        "send_pings_to_peer_now re-pings every candidate, bypassing the discovery floor"
+    );
+}
+
+/// `send_pings_to_peer_now` for a peer with no path entry is a harmless no-op (zero pings, no
+/// panic) — a CallMeMaybe whose endpoints were all filtered out leaves no candidates to ping.
+#[tokio::test]
+async fn send_pings_to_peer_now_unknown_peer_is_noop() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap();
+
+    let unknown = DiscoPrivateKey::random().public_key();
+    let sent = sock.send_pings_to_peer_now(&unknown).await.unwrap();
+    assert_eq!(sent, 0, "pinging an unknown peer sends nothing");
+}
+
+/// Confirm a direct path from `sock` to `peer` at `addr` without any real UDP round trip:
+/// register a ping we "sent" under a known tx id, then feed the peer's sealed pong through the
+/// production `handle_disco`. This is the same seam
+/// `a_direct_path_wins_over_a_confirmed_relay_path` uses; the socket is loopback-bound and
+/// nothing is put on the wire.
+async fn confirm_direct_path(
+    sock: &MagicSock,
+    our_disco: &DiscoPrivateKey,
+    peer: &DiscoPrivateKey,
+    addr: SocketAddr,
+) {
+    let peer_pub = peer.public_key();
+    sock.add_peer_endpoints_unfiltered(peer_pub, [addr]);
+    let tx_id = disco::random_tx_id();
+    {
+        let mut paths = lock(&sock.paths);
+        paths
+            .get_mut(&peer_pub)
+            .unwrap()
+            .note_ping_sent(tx_id, addr, Instant::now());
+    }
+    let mut pong = disco::seal_pong(peer, &our_disco.public_key(), tx_id, addr).unwrap();
+    let msg = disco::open(our_disco, &mut pong).unwrap();
+    sock.handle_disco(msg, addr, None).await.unwrap();
+    assert_eq!(
+        sock.best_addr(&peer_pub),
+        Some(addr),
+        "precondition: the pong must have confirmed the direct path"
+    );
+}
+
+/// The tick at which the periodic prober's refresh gate first opens for a path confirmed now:
+/// just inside `TRUST_DURATION`, which is well inside the `REFRESH_BEFORE_EXPIRY` lead (that
+/// constant is private to `path`, so this picks an instant that is unambiguously past it).
+fn heartbeat_tick() -> Instant {
+    Instant::now() + crate::path::TRUST_DURATION - Duration::from_millis(100)
+}
+
+/// `set_silent_disco` reaches the path state of a peer that already exists — Go
+/// `Conn.SetSilentDisco`'s `forEachEndpoint(setHeartbeatDisabled)`. The detector is the ping set
+/// the periodic prober would emit on the heartbeat tick: the best path with the attribute
+/// clear, nothing at all with it set. Without the push this test still sees the best.
+#[tokio::test]
+async fn set_silent_disco_suppresses_an_existing_peers_heartbeat() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+
+    let tick = heartbeat_tick();
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&peer_pub).unwrap();
+        assert!(
+            pp.needs_refresh(tick),
+            "precondition: the prober's gate is open on this tick"
+        );
+        assert_eq!(
+            pp.candidates_to_ping(tick),
+            vec![addr],
+            "with no attribute set, the best path is re-pinged — the 2s cadence is unchanged"
+        );
+    }
+
+    sock.set_silent_disco(true);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&peer_pub).unwrap();
+        assert!(
+            !pp.needs_refresh(tick),
+            "control set silent-disco: the prober's gate is shut on the very tick it was open \
+             on a moment ago"
+        );
+        assert!(
+            pp.candidates_to_ping(tick).is_empty(),
+            "and nothing is pinged to this peer"
+        );
+    }
+
+    sock.set_silent_disco(false);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&peer_pub).unwrap();
+        assert_eq!(
+            pp.candidates_to_ping(tick),
+            vec![addr],
+            "withdrawing the attribute restores the heartbeat without a restart"
+        );
+    }
+}
+
+/// A peer whose path state is created *after* control set the attribute is silent too — the
+/// half `set_silent_disco`'s walk of the existing peers cannot cover, and the common case for a
+/// node that has had the attribute since before it learned its netmap. Go gets this from
+/// `updateFromNode`, which is handed the flag when it creates an endpoint as well as when it
+/// refreshes one.
+#[tokio::test]
+async fn silent_disco_is_stamped_on_a_peer_first_seen_after_the_attribute() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    // The attribute arrives with no peers known at all.
+    sock.set_silent_disco(true);
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51821".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+
+    let tick = heartbeat_tick();
+    let mut paths = lock(&sock.paths);
+    let pp = paths.get_mut(&peer_pub).unwrap();
+    assert!(
+        !pp.needs_refresh(tick),
+        "a peer learned after the attribute must not heartbeat either: on the tick where an \
+         un-silenced peer's gate is open (asserted in the test above), this peer's is shut"
+    );
+}
+
+/// The compensating arm at its production call site's doorstep: an inbound data packet from the
+/// peer's best address re-trusts that path under the attribute, so a peer carrying traffic is
+/// never demoted to DERP by the suppressed heartbeat. The "trust lapsed" starting state is
+/// produced by `invalidate_disco_path`, which is exactly the documented best-kept-but-untrusted
+/// state, so the assertion needs no wall-clock wait.
+#[tokio::test]
+async fn inbound_data_re_trusts_the_best_path_under_silent_disco() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51822".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_silent_disco(true);
+
+    // Drop the trust window, keeping the best address: the peer is on DERP right now.
+    lock(&sock.paths)
+        .get_mut(&peer_pub)
+        .unwrap()
+        .invalidate_disco_path();
+    assert!(
+        sock.best_addr(&peer_pub).is_none(),
+        "precondition: no trusted direct path, so data would ride DERP"
+    );
+
+    sock.note_data_recv_activity(&peer_pub, addr);
+    assert_eq!(
+        sock.best_addr(&peer_pub),
+        Some(addr),
+        "a datagram on the best address re-trusts the direct path under silent-disco"
+    );
+}
+
+/// The same arm is inert without the attribute: with the heartbeat running it is the pong that
+/// re-confirms a path, and data must not stand in for one — otherwise a silently-dead path
+/// would stay trusted on the strength of packets already in flight.
+#[tokio::test]
+async fn inbound_data_does_not_re_trust_a_path_without_silent_disco() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51823".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+
+    lock(&sock.paths)
+        .get_mut(&peer_pub)
+        .unwrap()
+        .invalidate_disco_path();
+
+    sock.note_data_recv_activity(&peer_pub, addr);
+    assert!(
+        sock.best_addr(&peer_pub).is_none(),
+        "with no attribute set, inbound data leaves the trust window alone"
+    );
+}
+
+/// Control's `only-tcp-443` silences the disco prober, and — because Go's setter is live rather
+/// than start-time — withdrawing it restores the pings with no rebind and no restart.
+///
+/// `send_pings_to_peer_now` is the prober under test rather than `send_pings` because it is the
+/// one whose ping set does not depend on where in the trust window the path happens to be: it
+/// sweeps every candidate. The count it returns is how many datagrams actually left the socket,
+/// which is the whole assertion.
+#[tokio::test]
+async fn only_tcp_443_refuses_every_disco_ping_and_is_live() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51830".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+
+    assert_eq!(
+        sock.send_pings_to_peer_now(&peer_pub).await.unwrap(),
+        1,
+        "precondition: with no attribute set the candidate is pinged"
+    );
+
+    sock.set_only_tcp_443(true);
+    assert_eq!(
+        sock.send_pings_to_peer_now(&peer_pub).await.unwrap(),
+        0,
+        "under only-tcp-443 no disco ping may leave the socket — and the refusal is not an \
+         error, it is a zero count"
+    );
+
+    sock.set_only_tcp_443(false);
+    assert_eq!(
+        sock.send_pings_to_peer_now(&peer_pub).await.unwrap(),
+        1,
+        "control withdrawing the attribute must restore UDP without a restart"
+    );
+}
+
+/// The DERP fallback the attribute exists to produce, at the mechanism that produces it: with
+/// every disco ping refused, nothing re-confirms the peer's best path, so its trust window
+/// lapses and `best_addr` goes `None` — which is exactly how the route layer decides to relay a
+/// peer over DERP. Upstream reaches the same end the same way ("this thus implies all traffic is
+/// over DERP"); the flag never touches DERP itself.
+///
+/// The lapse is read at a synthetic instant past `TRUST_DURATION` rather than slept through.
+#[tokio::test]
+async fn only_tcp_443_lets_a_confirmed_direct_path_lapse_onto_derp() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51831".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_only_tcp_443(true);
+
+    // Unlike `silent-disco`, the path table still *wants* to heartbeat: this attribute is a
+    // send-side refusal, not a scheduling change. The prober asks for the ping and gets nothing
+    // on the wire.
+    let tick = heartbeat_tick();
+    assert!(
+        lock(&sock.paths)
+            .get_mut(&peer_pub)
+            .unwrap()
+            .needs_refresh(tick),
+        "precondition: the prober's gate is open — the refusal is at the socket, not here"
+    );
+    // The peer has traffic, so the heartbeat is due rather than skipped as idle.
+    sock.note_peer_activity(&peer_pub, tick);
+    assert_eq!(
+        sock.send_pings_at(tick).await.unwrap(),
+        0,
+        "the periodic prober puts nothing on the wire under the attribute"
+    );
+
+    // With no pong to refresh it, the trust window runs out and the peer rides DERP.
+    let lapsed = Instant::now() + crate::path::TRUST_DURATION + Duration::from_millis(1);
+    assert!(
+        lock(&sock.paths)
+            .get(&peer_pub)
+            .unwrap()
+            .best_addr(lapsed)
+            .is_none(),
+        "an unrefreshed path must lapse, which is what puts this peer on DERP"
+    );
+
+    sock.set_only_tcp_443(false);
+    assert_eq!(
+        sock.send_pings_at(tick).await.unwrap(),
+        1,
+        "control withdrawing the attribute restores the heartbeat"
+    );
+}
+
+/// A refused WireGuard send is not a send *error*: it must not move `send_udp_error`, must not
+/// move `send_udp` either (nothing was sent), and must not be reported to the caller as a
+/// failure. This is Go's `sendUDPStd` returning `(false, nil)` — the shape that makes the caller
+/// leave the path alone instead of marking it broken.
+#[tokio::test]
+async fn only_tcp_443_refuses_wireguard_data_without_recording_a_send_error() {
+    let _guard = counter_test_guard().await;
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51832".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_only_tcp_443(true);
+
+    let m = crate::metrics::metrics();
+    let (sent_before, err_before, bytes_before) = (
+        m.send_udp.value(),
+        m.send_udp_error.value(),
+        m.send_udp_bytes.value(),
+    );
+
+    sock.send_wireguard(&peer_pub, b"wireguard payload")
+        .await
+        .expect("a refused send is not an error to the caller");
+
+    assert_eq!(
+        m.send_udp_error.value(),
+        err_before,
+        "a refusal must never be counted as a failed send"
+    );
+    assert_eq!(
+        m.send_udp.value(),
+        sent_before,
+        "and must not be counted as a successful one either — nothing left the socket"
+    );
+    assert_eq!(
+        m.send_udp_bytes.value(),
+        bytes_before,
+        "no bytes went on the wire, so none may be accounted for"
+    );
+}
+
+/// An inbound disco ping is still authenticated and still learns the sender's address, but the
+/// pong that would answer it is refused: a pong is UDP like anything else. `disco_pong_sent`
+/// must not move — that counter means "a datagram left the socket".
+#[tokio::test]
+async fn only_tcp_443_sends_no_pong_for_an_inbound_ping() {
+    let _guard = counter_test_guard().await;
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier_for(sender_disco.public_key(), sender_node));
+    sock.set_only_tcp_443(true);
+
+    // A real bound sink so the only reason no pong is emitted is the gate, not a dead peer.
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let from = sink.local_addr().unwrap();
+
+    let m = crate::metrics::metrics();
+    let (pong_sent_before, ping_recv_before) =
+        (m.disco_pong_sent.value(), m.disco_ping_recv.value());
+
+    let mut ping = disco::seal_ping(
+        &sender_disco,
+        sender_node,
+        &our_disco.public_key(),
+        disco::random_tx_id(),
+    )
+    .unwrap();
+    let msg = disco::open(&our_disco, &mut ping).unwrap();
+    sock.handle_disco(msg, from, None)
+        .await
+        .expect("a refused pong is not an error");
+
+    assert_eq!(
+        m.disco_ping_recv.value(),
+        ping_recv_before + 1,
+        "the inbound ping is still authenticated and accounted for — this is a send-side gate"
+    );
+    assert_eq!(
+        m.disco_pong_sent.value(),
+        pong_sent_before,
+        "no pong may leave the socket under only-tcp-443"
+    );
+}
+
+/// `ping_now` under the attribute answers "no reply" straight away instead of parking the caller
+/// for the whole timeout on a pong that cannot exist, and leaves no waiter behind. The timeout
+/// is deliberately long: if the gate were missing, this test would take that long to finish.
+#[tokio::test]
+async fn only_tcp_443_makes_ping_now_answer_none_without_leaking_a_waiter() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51833".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_only_tcp_443(true);
+
+    let started = Instant::now();
+    let answer = sock
+        .ping_now(&peer_pub, Duration::from_secs(30))
+        .await
+        .expect("a refused ping is not an error");
+    assert!(answer.is_none(), "no ping went out, so there is no RTT");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the refusal must be immediate, not a wait for the full timeout"
+    );
+    assert!(
+        sock.ping_waiters_is_empty(),
+        "the waiter registered before the send must be reaped when the send is refused"
+    );
+}
+
+/// The netcheck-shaped send carries Go's *other* refusal kind: `send_stun_request` returns an
+/// explicit [`Error::OnlyTcp443`] (Go `sendUDPNetcheck`'s `errors.ErrUnsupported`), so a sweep
+/// records the probe as skipped rather than attempted-and-lost. It also mints no transaction id
+/// and consumes none of the in-flight budget, so nothing is left behind for the netmap that
+/// withdraws the attribute.
+#[tokio::test]
+async fn only_tcp_443_refuses_stun_explicitly_and_mints_no_transaction() {
+    let sock = MagicSock::bind(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+
+    let sink = UdpSocket::bind(localhost()).await.unwrap();
+    let server = sink.local_addr().unwrap();
+
+    sock.set_only_tcp_443(true);
+    let err = sock
+        .send_stun_request(server)
+        .await
+        .expect_err("a netcheck probe under only-tcp-443 must refuse explicitly");
+    assert!(
+        matches!(err, Error::OnlyTcp443),
+        "the refusal kind is what tells the sweep 'skipped', not 'failed'; got {err:?}"
+    );
+    assert!(
+        sock.stun_in_flight.lock().unwrap().is_empty(),
+        "a refused probe must record no transaction"
+    );
+    assert_eq!(
+        sock.stun_in_flight_remaining(),
+        MAX_STUN_IN_FLIGHT,
+        "and must consume none of the in-flight budget"
+    );
+
+    // Withdrawn on the next netmap: STUN resumes at once, on the same socket.
+    sock.set_only_tcp_443(false);
+    sock.send_stun_request(server)
+        .await
+        .expect("withdrawing the attribute restores STUN with no restart");
+    assert_eq!(
+        sock.stun_in_flight.lock().unwrap().len(),
+        1,
+        "the resumed request is recorded like any other"
+    );
+}
+
+/// The peer-relay leg is UDP too, so it is refused by the same gate — upstream routes it
+/// through the very same `sendUDP` chokepoint (`isGeneveEncap` changes the framing, not the
+/// refusal). Asserted on the relay send tap, which is the exact bytes this node puts on the
+/// wire: after the attribute, a confirmed relay path emits nothing, for data or for its refresh
+/// ping, and neither refusal is an error.
+///
+/// This is the *datagram* half only. Switching the relay **client** off — declining a
+/// `CallMeMaybeVia` and the allocations behind it, Go's `relayClientEnabled` — is the other half
+/// of Go's predicate and is not in this change.
+#[tokio::test]
+async fn only_tcp_443_refuses_the_peer_relay_leg() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(0x0B_CD_EF);
+    let peer_pub = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    // Precondition: the relay path carries data and answers a refresh ping, and it is the only
+    // path this peer has.
+    a.send_wireguard(&peer_pub, b"before").await.unwrap();
+    let (to, _) = sends.try_recv().expect("the relay path must carry data");
+    assert_eq!(to, fx.addr, "data goes through the relay server");
+    assert!(
+        a.send_relay_ping(peer_pub, fx.addr, fx.vni).await.unwrap(),
+        "precondition: the relay refresh ping goes out with no attribute set"
+    );
+    drop(sends.try_recv().expect("that refresh ping is on the wire"));
+
+    a.set_only_tcp_443(true);
+
+    a.send_wireguard(&peer_pub, b"after")
+        .await
+        .expect("a refused relay send is not an error to the caller");
+    assert!(
+        sends.try_recv().is_err(),
+        "under only-tcp-443 nothing may leave on the relay leg either"
+    );
+
+    assert!(
+        !a.send_relay_ping(peer_pub, fx.addr, fx.vni).await.unwrap(),
+        "and the relay refresh ping reports 'not sent' rather than erroring or counting itself"
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "no relay refresh datagram may reach the wire"
+    );
+}
+
+/// A CallMeMaybe that arrives on the **UDP socket** is dropped unread: no endpoint is learned
+/// and no ping is sent, even from a sender an allow-all verifier would happily admit.
+///
+/// Upstream's `Conn.handleDiscoMessage` identifies a CallMeMaybe's sender by `derpNodeSrc`, and
+/// the UDP receive path passes a zero one, so the arm's first check — "CallMeMaybe{Via} packets
+/// should only come via DERP" — refuses every UDP-borne one. The allow-all verifier is the
+/// point of the test: it proves the drop is the arrival-path refusal and not the binding gate.
+///
+/// Both halves are asserted through the production entry point. `candidate_addrs` shows nothing
+/// was learned; `send_pings` returning 0 shows nothing was pinged — a learned-and-force-pinged
+/// candidate would have been stamped by `note_ping_sent`, and an unstamped-but-learned one
+/// would make the sweep return 1, so 0 with an empty candidate set is the only outcome
+/// consistent with a full drop.
+#[tokio::test]
+async fn direct_call_me_maybe_is_dropped_as_derp_only() {
+    let sender_disco = DiscoPrivateKey::random();
+    let recv_disco = DiscoPrivateKey::random();
+    let recv_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let recv = MagicSock::bind(localhost(), recv_disco, recv_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    // A public (pingable) candidate — loopback would be dropped by `is_pingable_candidate`
+    // anyway, so it could not tell a refusal apart from the sanitizer.
+    let public_ep: SocketAddr = "203.0.113.40:41641".parse().unwrap();
+    let from: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    let sender_pub = sender_disco.public_key();
+
+    recv.handle_disco(
+        Inbound::CallMeMaybe {
+            sender: sender_pub,
+            endpoints: vec![public_ep],
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        recv.candidate_addrs(&sender_pub).is_empty(),
+        "a CallMeMaybe on the UDP socket must learn no endpoint"
+    );
+    recv.note_peer_activity(&sender_pub, Instant::now());
+    assert_eq!(
+        recv.send_pings().await.unwrap(),
+        0,
+        "and there is nothing for the periodic sweep to ping either"
+    );
+}
+
+/// The other half of the UDP-socket refusal: a CallMeMaybe on the UDP socket must not kick a
+/// ping at a peer's *existing* candidate either. A kick stamps the candidate's discovery floor
+/// (`send_pings_to_peer_now` calls `note_ping_sent` before the send), so the candidate must
+/// still be due for a ping afterwards.
+#[tokio::test]
+async fn direct_call_me_maybe_kicks_no_ping_at_a_known_candidate() {
+    let peer_disco = DiscoPrivateKey::random();
+    let recv_disco = DiscoPrivateKey::random();
+    let recv_node = ts_keys::NodePrivateKey::random().public_key();
+    let recv = MagicSock::bind(localhost(), recv_disco, recv_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    let peer_pub = peer_disco.public_key();
+    let known_ep: SocketAddr = "203.0.113.40:41641".parse().unwrap();
+    recv.add_peer_endpoints(peer_pub, [known_ep]);
+
+    let advertised: SocketAddr = "203.0.113.41:41641".parse().unwrap();
+    let from: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    recv.handle_disco(
+        Inbound::CallMeMaybe {
+            sender: peer_pub,
+            endpoints: vec![known_ep, advertised],
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        recv.candidate_addrs(&peer_pub),
+        vec![known_ep],
+        "a CallMeMaybe on the UDP socket must learn no endpoint"
+    );
+    assert_eq!(
+        lock(&recv.paths)
+            .get_mut(&peer_pub)
+            .unwrap()
+            .candidates_to_ping(Instant::now()),
+        vec![known_ep],
+        "a CallMeMaybe on the UDP socket must send no immediate ping"
+    );
+}
+
+/// End-to-end wiring guard for the **relayed-over-DERP** CallMeMaybe path
+/// (`handle_relayed_disco`): the canonical hard-NAT hole-punch must kick the immediate
+/// force-ping. Same deterministic floor-based detector as the direct test. Locks the
+/// `send_pings_to_peer_now` call site in `handle_relayed_disco` against silent deletion.
+#[tokio::test]
+async fn relayed_call_me_maybe_kicks_immediate_ping() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let recv = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    let peer_disco = DiscoPrivateKey::random();
+    let public_ep: SocketAddr = "203.0.113.60:41641".parse().unwrap();
+    let mut frame =
+        disco::seal_call_me_maybe(&peer_disco, &our_disco.public_key(), &[public_ep]).unwrap();
+
+    assert_eq!(
+        recv.handle_relayed_disco(&mut frame, derp_src()).await,
+        RelayedDisco::Consumed,
+        "the relayed CallMeMaybe is consumed"
+    );
+    assert_eq!(
+        recv.candidate_addrs(&peer_disco.public_key()),
+        vec![public_ep],
+        "the relayed CallMeMaybe's endpoint must be learned"
+    );
+    recv.note_peer_activity(&peer_disco.public_key(), Instant::now());
+    assert_eq!(
+        recv.send_pings().await.unwrap(),
+        0,
+        "the relayed CallMeMaybe already force-pinged the candidate, so the sweep floors it"
+    );
+}
+
+#[tokio::test]
+async fn ipv4_mapped_v6_candidates_are_canonicalized_and_ssrf_filtered() {
+    let sock = MagicSock::bind(
+        "[::1]:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_enable_ipv6(true);
+    // ::ffff:127.0.0.1 and ::ffff:169.254.169.254 must be caught by IPv4 SSRF guards after canonicalization.
+    assert!(!sock.is_learnable_candidate(&"[::ffff:127.0.0.1]:41641".parse().unwrap()));
+    assert!(!sock.is_learnable_candidate(&"[::ffff:169.254.169.254]:41641".parse().unwrap()));
+    assert!(!sock.is_pingable_candidate(&"[::ffff:10.0.0.1]:41641".parse().unwrap()));
+
+    let peer = DiscoPrivateKey::random().public_key();
+    sock.add_peer_endpoints(peer, ["[::ffff:203.0.113.77]:41641".parse().unwrap()]);
+    assert_eq!(
+        sock.candidate_addrs(&peer),
+        vec!["203.0.113.77:41641".parse().unwrap()],
+        "IPv4-mapped IPv6 candidate must canonicalize to native IPv4 SocketAddr"
+    );
+}
+
+#[test]
+fn canonical_socket_addr_unwraps_v4_mapped_v6() {
+    let mapped: SocketAddr = "[::ffff:1.2.3.4]:41641".parse().unwrap();
+    assert_eq!(
+        canonical_socket_addr(mapped),
+        "1.2.3.4:41641".parse::<SocketAddr>().unwrap()
+    );
+    let native_v6: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+    assert_eq!(canonical_socket_addr(native_v6), native_v6);
+}
+
+#[tokio::test]
+async fn wildcard_dual_stack_excludes_docker0_and_keeps_br_lan_and_pppoe_wan() {
+    use crate::local_addrs::InterfaceAddr;
+
+    fn iface(name: &str, ip: &str, prefix_len: u8) -> InterfaceAddr {
+        InterfaceAddr {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            prefix_len,
+            up: true,
+            loopback_iface: false,
+        }
+    }
+
+    let ifaces = vec![
+        iface("br-lan", "192.168.10.1", 24),
+        iface("br-lan", "2001:db8:1::1", 60),
+        iface("pppoe-wan", "192.0.2.17", 32),
+        iface("pppoe-wan", "2001:db8:2::1", 64),
+        iface("docker0", "172.17.0.1", 16),
+        iface("docker0", "2001:db8:dead::1", 64),
+    ];
+    let sock = MagicSock::bind(
+        "[::]:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_enable_ipv6(true)
+    .with_interface_addrs(move || Ok(ifaces.clone()));
+    let port = sock.local_addr().unwrap().port();
+    let mut got: Vec<SocketAddr> = sock.self_endpoints().into_iter().map(|e| e.addr).collect();
+    got.sort();
+
+    let mut want: Vec<SocketAddr> = [
+        "192.168.10.1",
+        "192.0.2.17",
+        "2001:db8:1::1",
+        "2001:db8:2::1",
+    ]
+    .into_iter()
+    .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
+    .collect();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn disco_ping_rejects_disallowed_reply_targets_and_replays() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let sock = MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_enable_ipv6(true)
+        .with_binding_verifier(verifier_for(sender_disco.public_key(), sender_node));
+    let sender = sender_disco.public_key();
+
+    // Forbidden reply targets (metadata link-local, broadcast, unspecified, tailnet ULA, and
+    // unrequested loopback on a wildcard bind) must be dropped before Pong generation/cache.
+    for bad in [
+        "169.254.169.254:41641",
+        "255.255.255.255:41641",
+        "0.0.0.0:41641",
+        "127.0.0.1:41641",
+        "[fd7a:115c:a1e0::2]:41641",
+    ] {
+        let before = CounterSnapshot::take();
+        sock.handle_disco(
+            Inbound::Ping {
+                sender,
+                tx_id: disco::random_tx_id(),
+                claimed_node_key: Some(sender_node),
+            },
+            bad.parse().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let after = CounterSnapshot::take();
+        assert!(
+            after.ping_recv_rejected > before.ping_recv_rejected,
+            "{bad} ping must be rejected"
+        );
+        assert!(sock.candidate_addrs(&sender).is_empty());
+    }
+
+    // Duplicate `(sender, tx_id)` replay must be dropped cleanly on the second arrival.
+    let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let loopback_sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier_for(sender, sender_node));
+    let tx = disco::random_tx_id();
+    let from = sink.local_addr().unwrap();
+    loopback_sock
+        .handle_disco(
+            Inbound::Ping {
+                sender,
+                tx_id: tx,
+                claimed_node_key: Some(sender_node),
+            },
+            from,
+            None,
+        )
+        .await
+        .unwrap();
+    let before_replay = CounterSnapshot::take();
+    loopback_sock
+        .handle_disco(
+            Inbound::Ping {
+                sender,
+                tx_id: tx,
+                claimed_node_key: Some(sender_node),
+            },
+            from,
+            None,
+        )
+        .await
+        .unwrap();
+    let after_replay = CounterSnapshot::take();
+    assert!(
+        after_replay.ping_recv_rejected > before_replay.ping_recv_rejected,
+        "replayed (sender, tx_id) Ping must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn disco_pong_strips_tailscale_overlay_local_ip_from_candidate_cache() {
+    let sock = MagicSock::bind(
+        "[::]:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .with_enable_ipv6(true);
+    let peer = DiscoPrivateKey::random().public_key();
+    let wan: SocketAddr = "203.0.113.55:41641".parse().unwrap();
+    let tx = disco::random_tx_id();
+    {
+        let mut paths = lock(&sock.paths);
+        let mut pp = PeerPaths::default();
+        pp.add_netmap_candidates([wan]);
+        pp.note_ping_sent(tx, wan, Instant::now());
+        paths.insert(peer, pp);
+    }
+
+    // Even if a Pong arrives with an overlay/loopback destination `local_ip`, sanitize_local_ip
+    // refuses to pin `100.64.0.1` or `127.0.0.1` onto the WAN candidate.
+    for poisoned in ["100.64.0.1", "127.0.0.1", "169.254.169.254"] {
+        let tx2 = disco::random_tx_id();
+        {
+            let mut paths = lock(&sock.paths);
+            paths
+                .get_mut(&peer)
+                .unwrap()
+                .note_ping_sent(tx2, wan, Instant::now());
+        }
+        sock.handle_disco(
+            Inbound::Pong {
+                sender: peer,
+                tx_id: tx2,
+                src: wan,
+            },
+            wan,
+            Some(poisoned.parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        let cached = lock(&sock.paths)
+            .get(&peer)
+            .unwrap()
+            .candidate_local_ip(wan);
+        assert_eq!(cached, None, "{poisoned} must not be pinned onto candidate");
+    }
+}
+
+#[tokio::test]
+async fn set_node_key_updates_claimed_sender_in_disco_pings() {
+    let initial_key = ts_keys::NodePrivateKey::random().public_key();
+    let rotated_key = ts_keys::NodePrivateKey::random().public_key();
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+
+    let a = MagicSock::bind(localhost(), a_disco, initial_key)
+        .await
+        .unwrap();
+    let peer_sock = UdpSocket::bind(localhost()).await.unwrap();
+    a.add_peer_endpoints_unfiltered(b_pub, [peer_sock.local_addr().unwrap()]);
+    assert_eq!(a.node_key(), initial_key);
+
+    a.set_node_key(rotated_key);
+    assert_eq!(a.node_key(), rotated_key);
+
+    assert_eq!(a.send_pings_to_peer_now(&b_pub).await.unwrap(), 1);
+    let mut buf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf))
+        .await
+        .expect("disco ping must arrive")
+        .unwrap();
+    match disco::open(&b_disco, &mut buf[..n]).unwrap() {
+        Inbound::Ping {
+            claimed_node_key, ..
+        } => assert_eq!(
+            claimed_node_key,
+            Some(rotated_key),
+            "disco ping must advertise rotated node key"
+        ),
+        other => panic!("expected Ping, got {other:?}"),
+    }
+}

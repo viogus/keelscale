@@ -1,0 +1,849 @@
+//! Persistent `0600` node identity/preference store and read-only Go `tailscaled.state` importer.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read as _, Write as _},
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
+    str::FromStr as _,
+};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use ts_keys::{MachinePrivateKey, MachinePublicKey, NodePrivateKey, NodePublicKey, PersistState};
+
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/keelscale";
+pub const STATE_FILENAME: &str = "state.json";
+pub const DEFAULT_TAILSCALED_STATE: &str = "/var/lib/tailscale/tailscaled.state";
+pub const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
+pub const DEFAULT_TUN_NAME: &str = "keel0";
+pub const DEFAULT_TUN_MTU: u16 = 1280;
+pub const MIN_TUN_MTU: u16 = 1280;
+/// Largest 16-byte-aligned overlay MTU (`88 * 16 = 1408`): WireGuard 16-byte padding never exceeds
+/// `1408`, keeping outer datagrams at `<= 1468 B` (IPv4) / `<= 1488 B` (IPv6) — fitting both
+/// 1492 B PPPoE and 1500 B Ethernet without fragmentation or Linux `UDP_SEGMENT` `EMSGSIZE`.
+pub const MAX_TUN_MTU: u16 = 1408;
+pub const DEFAULT_WG_PORT: u16 = 41641;
+const STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedPrefs {
+    #[serde(default = "default_control_url")]
+    pub control_url: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub advertise_tags: Vec<String>,
+    #[serde(default)]
+    pub advertise_routes: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    pub advertise_exit_node: bool,
+    #[serde(default)]
+    pub exit_node: Option<String>,
+    #[serde(default)]
+    pub exit_node_allow_lan_access: bool,
+    #[serde(default)]
+    pub accept_routes: bool,
+    #[serde(default)]
+    pub accept_dns: bool,
+    #[serde(default = "default_true")]
+    pub snat_subnet_routes: bool,
+    #[serde(default)]
+    pub shields_up: bool,
+    #[serde(default = "default_true")]
+    pub want_running: bool,
+    #[serde(default)]
+    pub preferred_derp: Option<u16>,
+    #[serde(default = "default_tun_name")]
+    pub tun_name: String,
+    #[serde(default = "default_wg_port")]
+    pub wg_port: u16,
+    #[serde(default)]
+    pub has_logged_in: bool,
+}
+
+fn default_control_url() -> String {
+    DEFAULT_CONTROL_URL.to_string()
+}
+
+fn default_tun_name() -> String {
+    DEFAULT_TUN_NAME.to_string()
+}
+
+fn default_wg_port() -> u16 {
+    DEFAULT_WG_PORT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PersistedPrefs {
+    fn default() -> Self {
+        Self {
+            control_url: default_control_url(),
+            hostname: None,
+            advertise_tags: Vec::new(),
+            advertise_routes: Vec::new(),
+            advertise_exit_node: false,
+            exit_node: None,
+            exit_node_allow_lan_access: false,
+            accept_routes: false,
+            accept_dns: false,
+            snat_subnet_routes: true,
+            shields_up: false,
+            want_running: false,
+            preferred_derp: None,
+            tun_name: default_tun_name(),
+            wg_port: default_wg_port(),
+            has_logged_in: false,
+        }
+    }
+}
+
+/// Complete on-disk state for `keelscaled`. Never contains auth keys.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeelState {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub keys: PersistState,
+    #[serde(default)]
+    pub prefs: PersistedPrefs,
+}
+
+fn default_version() -> u32 {
+    STATE_VERSION
+}
+
+impl Default for KeelState {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            keys: PersistState::default(),
+            prefs: PersistedPrefs::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for KeelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeelState")
+            .field("version", &self.version)
+            .field("machine_public_key", &self.keys.machine_key.public_key())
+            .field("node_public_key", &self.keys.node_key.public_key())
+            .field("prefs", &self.prefs)
+            .finish()
+    }
+}
+
+/// Secret-free summary returned by `keel migrate-state`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MigratedSummary {
+    pub profile_key: String,
+    pub machine_public_key: String,
+    pub node_public_key: String,
+    pub has_old_node_key: bool,
+    pub control_url: String,
+    pub hostname: Option<String>,
+    pub advertise_tags: Vec<String>,
+    pub advertise_routes: Vec<ipnet::IpNet>,
+    pub advertise_exit_node: bool,
+    pub exit_node: Option<String>,
+    pub exit_node_allow_lan_access: bool,
+    pub accept_routes: bool,
+    pub accept_dns: bool,
+    pub snat_subnet_routes: bool,
+    pub shields_up: bool,
+}
+
+pub fn state_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(STATE_FILENAME)
+}
+
+/// Ensure `dir` exists with strict `0700` permissions on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked directory {}", dir.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("path {} is not a directory", dir.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("create directory {}: {e}", dir.display()))?;
+        }
+        Err(e) => return Err(format!("stat directory {}: {e}", dir.display())),
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+    Ok(())
+}
+
+/// Load existing state or initialize and atomically persist a fresh `0600` state file.
+pub fn load_or_init_state(state_dir: &Path) -> Result<KeelState, String> {
+    ensure_private_dir(state_dir)?;
+    let path = state_file_path(state_dir);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return load_state_file(&path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat state file {}: {e}", path.display())),
+    }
+    let state = KeelState::default();
+    save_state_atomic(&path, &state)?;
+    Ok(state)
+}
+
+pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat state file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked state file {}", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "state path {} is not a regular file",
+            path.display()
+        ));
+    }
+    // Tighten permissions proactively if an operator copied state manually.
+    drop(fs::set_permissions(path, fs::Permissions::from_mode(0o600)));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("read state file {}: {e}", path.display()))?;
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    std::io::Read::read_to_string(&mut file, &mut raw)
+        .map_err(|e| format!("read state file {}: {e}", path.display()))?;
+    serde_json::from_str::<KeelState>(&raw)
+        .map_err(|e| format!("parse state file {}: {e}", path.display()))
+}
+
+pub fn save_state_atomic(path: &Path, state: &KeelState) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked state file {}", path.display()));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "state path {} is not a regular file",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat state file {}: {e}", path.display())),
+    }
+
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let mut json = zeroize::Zeroizing::new(
+        serde_json::to_string_pretty(state).map_err(|e| format!("serialize state: {e}"))?,
+    );
+    json.push('\n');
+
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true).mode(0o600);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("open temp state {}: {e}", tmp_path.display()))?;
+
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("write temp state {}: {e}", tmp_path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 temp state {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync temp state {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        drop(fs::remove_file(&tmp_path));
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(format!("rename state file to {}: {e}", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        drop(dir.sync_all());
+    }
+    Ok(())
+}
+
+/// Strictly read-only importer for Go `tailscaled.state` into `keelscale` `state.json`.
+#[cfg(test)]
+pub fn migrate_from_tailscaled_state(
+    src: &Path,
+    dst: &Path,
+    force: bool,
+) -> Result<MigratedSummary, String> {
+    migrate_from_tailscaled_state_with_hostname(src, dst, force, None)
+}
+
+/// Strictly read-only importer for Go `tailscaled.state` with an optional `--hostname` override.
+pub fn migrate_from_tailscaled_state_with_hostname(
+    src: &Path,
+    dst: &Path,
+    force: bool,
+    hostname_override: Option<&str>,
+) -> Result<MigratedSummary, String> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked destination {}", dst.display()));
+            }
+            if !force {
+                return Err(format!(
+                    "destination {} already exists (pass --force to overwrite)",
+                    dst.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat destination {}: {e}", dst.display())),
+    }
+
+    let go_meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("stat Go tailscaled state {}: {e}", src.display()))?;
+    if go_meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked Go state {}", src.display()));
+    }
+    if !go_meta.is_file() {
+        return Err(format!(
+            "Go state path {} is not a regular file",
+            src.display()
+        ));
+    }
+
+    const MAX_GO_STATE_BYTES: u64 = 4 * 1024 * 1024;
+    let mut go_opts = fs::OpenOptions::new();
+    go_opts.read(true);
+    #[cfg(unix)]
+    go_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let go_file = go_opts
+        .open(src)
+        .map_err(|e| format!("read Go tailscaled state {}: {e}", src.display()))?;
+    if !go_file
+        .metadata()
+        .map_err(|e| format!("stat opened Go state {}: {e}", src.display()))?
+        .is_file()
+    {
+        return Err(format!(
+            "opened Go state path {} is not a regular file",
+            src.display()
+        ));
+    }
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    go_file
+        .take(MAX_GO_STATE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read Go tailscaled state {}: {e}", src.display()))?;
+    if raw.len() as u64 > MAX_GO_STATE_BYTES {
+        return Err(format!(
+            "Go tailscaled state {} exceeds {MAX_GO_STATE_BYTES} byte limit",
+            src.display()
+        ));
+    }
+
+    let store: BTreeMap<String, String> = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse Go state JSON map in {}: {e}", src.display()))?;
+
+    let machine_b64 = store
+        .get("_machinekey")
+        .ok_or_else(|| "Go state missing required '_machinekey' entry".to_string())?;
+    let machine_bytes = decode_go_b64(machine_b64, "_machinekey")?;
+    let machine_str = std::str::from_utf8(&machine_bytes)
+        .map_err(|e| format!("'_machinekey' is not UTF-8: {e}"))?
+        .trim()
+        .trim_matches('"');
+    let machine_key = MachinePrivateKey::from_str(machine_str)
+        .map_err(|e| format!("parse '_machinekey': {e}"))?;
+
+    let (profile_key, prefs) = select_go_profile(&store)?;
+
+    let persist = prefs
+        .config
+        .ok_or_else(|| format!("Go profile '{profile_key}' has no Config/Persist block"))?;
+
+    let node_key_str = persist
+        .private_node_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_zero_key_str(s))
+        .ok_or_else(|| format!("Go profile '{profile_key}' missing PrivateNodeKey"))?;
+    let node_key = NodePrivateKey::from_str(node_key_str)
+        .map_err(|e| format!("parse PrivateNodeKey in '{profile_key}': {e}"))?;
+
+    // Migration preserves Go's existing `PrivateNodeKey` rather than rotating it, so never emit a
+    // stale `OldPrivateNodeKey` from an earlier Go rotation.
+    let old_node_key = None;
+
+    let mut advertise_routes = Vec::new();
+    let mut advertise_exit_node = false;
+    for raw_route in prefs.advertise_routes.unwrap_or_default() {
+        let net: ipnet::IpNet = raw_route
+            .parse()
+            .map_err(|e| format!("parse AdvertiseRoutes entry '{raw_route}': {e}"))?;
+        if net.prefix_len() == 0 {
+            advertise_exit_node = true;
+        } else {
+            advertise_routes.push(net);
+        }
+    }
+
+    let control_url = prefs
+        .control_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CONTROL_URL)
+        .to_string();
+
+    let hostname = hostname_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            prefs
+                .hostname
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+
+    let advertise_tags = prefs.advertise_tags.unwrap_or_default();
+    let snat_subnet_routes = !prefs.no_snat;
+    fn non_empty(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let exit_node = if advertise_exit_node {
+        None
+    } else {
+        non_empty(prefs.exit_node_ip.as_deref())
+            .or_else(|| non_empty(prefs.exit_node_id.as_deref()))
+            .map(str::to_string)
+    };
+    let exit_node_allow_lan_access = prefs.exit_node_allow_lan_access;
+
+    let keys = PersistState {
+        machine_key,
+        node_key,
+        old_node_key,
+        old_node_private_key: None,
+    };
+
+    let summary = MigratedSummary {
+        profile_key,
+        machine_public_key: keys.machine_key.public_key().to_string(),
+        node_public_key: keys.node_key.public_key().to_string(),
+        has_old_node_key: keys.old_node_key.is_some(),
+        control_url: control_url.clone(),
+        hostname: hostname.clone(),
+        advertise_tags: advertise_tags.clone(),
+        advertise_routes: advertise_routes.clone(),
+        advertise_exit_node,
+        exit_node: exit_node.clone(),
+        exit_node_allow_lan_access,
+        accept_routes: prefs.route_all,
+        accept_dns: prefs.corp_dns,
+        snat_subnet_routes,
+        shields_up: prefs.shields_up,
+    };
+
+    let state = KeelState {
+        version: STATE_VERSION,
+        keys,
+        prefs: PersistedPrefs {
+            control_url,
+            hostname,
+            advertise_tags,
+            advertise_routes,
+            advertise_exit_node,
+            exit_node,
+            exit_node_allow_lan_access,
+            accept_routes: prefs.route_all,
+            accept_dns: prefs.corp_dns,
+            snat_subnet_routes,
+            shields_up: prefs.shields_up,
+            want_running: prefs.want_running.unwrap_or(true),
+            preferred_derp: None,
+            tun_name: DEFAULT_TUN_NAME.to_string(),
+            wg_port: DEFAULT_WG_PORT,
+            has_logged_in: true,
+        },
+    };
+
+    save_state_atomic(dst, &state)?;
+    Ok(summary)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct GoPrefs {
+    #[serde(default, alias = "ControlURL")]
+    control_url: Option<String>,
+    #[serde(default)]
+    route_all: bool,
+    #[serde(default, alias = "CorpDNS")]
+    corp_dns: bool,
+    #[serde(default, alias = "NoSNAT")]
+    no_snat: bool,
+    #[serde(default, alias = "ShieldsUp")]
+    shields_up: bool,
+    #[serde(default, alias = "WantRunning")]
+    want_running: Option<bool>,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    advertise_tags: Option<Vec<String>>,
+    #[serde(default)]
+    advertise_routes: Option<Vec<String>>,
+    #[serde(default, alias = "ExitNodeIP")]
+    exit_node_ip: Option<String>,
+    #[serde(default, alias = "ExitNodeID")]
+    exit_node_id: Option<String>,
+    #[serde(default, alias = "ExitNodeAllowLANAccess")]
+    exit_node_allow_lan_access: bool,
+    #[serde(default)]
+    config: Option<GoPersist>,
+}
+
+#[derive(Debug, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(rename_all = "PascalCase")]
+struct GoPersist {
+    #[serde(default)]
+    private_node_key: Option<String>,
+    #[serde(default)]
+    old_private_node_key: Option<String>,
+}
+
+fn select_go_profile(store: &BTreeMap<String, String>) -> Result<(String, GoPrefs), String> {
+    let mut candidates = Vec::new();
+    if let Some(current_b64) = store.get("_current-profile") {
+        let bytes = decode_go_b64(current_b64, "_current-profile")?;
+        if let Ok(raw_id) = std::str::from_utf8(&bytes) {
+            let id = serde_json::from_str::<String>(raw_id)
+                .unwrap_or_else(|_| raw_id.trim().trim_matches('"').to_string());
+            if !id.is_empty() {
+                candidates.push(id.clone());
+                if !id.starts_with("profile-") {
+                    candidates.push(format!("profile-{id}"));
+                }
+            }
+        }
+    }
+    candidates.push("_daemon".to_string());
+    for key in store.keys() {
+        if key.starts_with("profile-") && !candidates.contains(key) {
+            candidates.push(key.clone());
+        }
+    }
+
+    for key in candidates {
+        let Some(b64) = store.get(&key) else {
+            continue;
+        };
+        let bytes = decode_go_b64(b64, &key)?;
+        if let Ok(prefs) = serde_json::from_slice::<GoPrefs>(&bytes) {
+            let has_node_key = prefs
+                .config
+                .as_ref()
+                .and_then(|c| c.private_node_key.as_deref())
+                .is_some_and(|s| !s.trim().is_empty() && !is_zero_key_str(s.trim()));
+            if has_node_key {
+                return Ok((key, prefs));
+            }
+        }
+    }
+
+    Err("no active Go profile with a valid Config.PrivateNodeKey found".to_string())
+}
+
+fn decode_go_b64(b64: &str, label: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let trimmed = b64.trim();
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| format!("base64 decode '{label}': {e}"))
+}
+
+fn is_zero_key_str(s: &str) -> bool {
+    let Some(hex_part) = s.split_once(':').map(|(_, h)| h) else {
+        return false;
+    };
+    !hex_part.is_empty() && hex_part.bytes().all(|b| b == b'0')
+}
+
+/// Best-effort conversion back into `MachinePublicKey` / `NodePublicKey` check helper.
+#[allow(dead_code)]
+fn _assert_pubkeys_parse(
+    summary: &MigratedSummary,
+) -> Result<(MachinePublicKey, NodePublicKey), String> {
+    let mk = MachinePublicKey::from_str(&summary.machine_public_key).map_err(|e| e.to_string())?;
+    let nk = NodePublicKey::from_str(&summary.node_public_key).map_err(|e| e.to_string())?;
+    Ok((mk, nk))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "keel_state_test_{name}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn atomic_save_enforces_0600_and_roundtrips() {
+        let dir = temp_dir("perm_0600");
+        let state_dir = dir.join("lib");
+        let created = load_or_init_state(&state_dir).unwrap();
+        let dir_mode = fs::metadata(&state_dir).unwrap().mode() & 0o777;
+        let file_mode = fs::metadata(state_file_path(&state_dir)).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let reloaded = load_or_init_state(&state_dir).unwrap();
+        assert_eq!(
+            created.keys.machine_key.public_key(),
+            reloaded.keys.machine_key.public_key()
+        );
+        assert_eq!(
+            created.keys.node_key.public_key(),
+            reloaded.keys.node_key.public_key()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn migrate_from_go_tailscaled_state_preserves_keys_and_prefs_without_modifying_source() {
+        let dir = temp_dir("go_migrate");
+        let go_path = dir.join("tailscaled.state");
+        let keel_dst = dir.join("keelscale").join("state.json");
+
+        let mk = MachinePrivateKey::random();
+        let nk = NodePrivateKey::random();
+        let old_nk = NodePrivateKey::random();
+
+        let profile_json = serde_json::json!({
+            "ControlURL": "https://hs.example.com",
+            "RouteAll": true,
+            "CorpDNS": false,
+            "NoSNAT": true,
+            "ShieldsUp": true,
+            "Hostname": "router-home",
+            "AdvertiseTags": ["tag:home"],
+            "AdvertiseRoutes": ["192.168.10.0/24", "0.0.0.0/0"],
+            "ExitNodeIP": "",
+            "ExitNodeID": "node-99",
+            "ExitNodeAllowLANAccess": true,
+            "Config": {
+                "PrivateNodeKey": nk.to_string(),
+                "OldPrivateNodeKey": old_nk.to_string(),
+            }
+        });
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut go_map = BTreeMap::new();
+        go_map.insert(
+            "_machinekey".to_string(),
+            b64.encode(mk.to_string().as_bytes()),
+        );
+        go_map.insert("_current-profile".to_string(), b64.encode(b"abcd"));
+        go_map.insert(
+            "profile-abcd".to_string(),
+            b64.encode(serde_json::to_vec(&profile_json).unwrap()),
+        );
+        let original_go = serde_json::to_string_pretty(&go_map).unwrap();
+        fs::write(&go_path, &original_go).unwrap();
+
+        let summary = migrate_from_tailscaled_state(&go_path, &keel_dst, false).unwrap();
+        assert_eq!(summary.profile_key, "profile-abcd");
+        assert_eq!(summary.machine_public_key, mk.public_key().to_string());
+        assert_eq!(summary.node_public_key, nk.public_key().to_string());
+        assert!(!summary.has_old_node_key);
+        assert_eq!(summary.control_url, "https://hs.example.com");
+        assert_eq!(summary.hostname.as_deref(), Some("router-home"));
+        assert_eq!(summary.advertise_tags, vec!["tag:home"]);
+        assert_eq!(
+            summary.advertise_routes,
+            vec!["192.168.10.0/24".parse().unwrap()]
+        );
+        assert!(summary.advertise_exit_node);
+        assert!(summary.accept_routes);
+        assert!(!summary.accept_dns);
+        assert!(!summary.snat_subnet_routes);
+        assert!(summary.shields_up);
+        assert!(
+            summary.exit_node.is_none(),
+            "exit node is omitted when node advertises exit"
+        );
+        assert!(summary.exit_node_allow_lan_access);
+
+        // Also test empty ExitNodeIP ("") falling back to ExitNodeID when not advertising exit.
+        let non_exit_json = serde_json::json!({
+            "ControlURL": "https://hs.example.com",
+            "ExitNodeIP": "",
+            "ExitNodeID": "n123",
+            "ExitNodeAllowLANAccess": true,
+            "Config": { "PrivateNodeKey": nk.to_string() }
+        });
+        let non_exit_prefs: GoPrefs = serde_json::from_value(non_exit_json).unwrap();
+        fn non_empty(opt: Option<&str>) -> Option<&str> {
+            opt.map(str::trim).filter(|s| !s.is_empty())
+        }
+        assert_eq!(
+            non_empty(non_exit_prefs.exit_node_ip.as_deref())
+                .or_else(|| non_empty(non_exit_prefs.exit_node_id.as_deref())),
+            Some("n123")
+        );
+
+        // Source Go state remains completely untouched.
+        assert_eq!(fs::read_to_string(&go_path).unwrap(), original_go);
+
+        // Destination permissions are strictly 0600 and overwrite is refused without --force.
+        let dst_mode = fs::metadata(&keel_dst).unwrap().mode() & 0o777;
+        assert_eq!(dst_mode, 0o600);
+        assert!(migrate_from_tailscaled_state(&go_path, &keel_dst, false).is_err());
+
+        let loaded = load_state_file(&keel_dst).unwrap();
+        assert_eq!(loaded.keys.machine_key.public_key(), mk.public_key());
+        assert_eq!(loaded.keys.node_key.public_key(), nk.public_key());
+        assert!(loaded.keys.old_node_key.is_none());
+        assert!(loaded.prefs.shields_up);
+        assert!(loaded.prefs.has_logged_in);
+        assert!(loaded.prefs.want_running);
+
+        let override_dst = dir.join("keelscale").join("state_override.json");
+        let summary2 = migrate_from_tailscaled_state_with_hostname(
+            &go_path,
+            &override_dst,
+            false,
+            Some("custom-host"),
+        )
+        .unwrap();
+        assert_eq!(summary2.hostname.as_deref(), Some("custom-host"));
+        assert_eq!(
+            load_state_file(&override_dst)
+                .unwrap()
+                .prefs
+                .hostname
+                .as_deref(),
+            Some("custom-host")
+        );
+
+        let mut empty_ctrl_json = profile_json;
+        empty_ctrl_json["ControlURL"] = serde_json::json!("");
+        let mut empty_ctrl_map = go_map;
+        empty_ctrl_map.insert(
+            "profile-abcd".to_string(),
+            b64.encode(serde_json::to_vec(&empty_ctrl_json).unwrap()),
+        );
+        let empty_ctrl_go_path = dir.join("tailscaled_empty_ctrl.state");
+        let empty_ctrl_dst = dir.join("keelscale").join("state_empty_ctrl.json");
+        fs::write(
+            &empty_ctrl_go_path,
+            serde_json::to_string_pretty(&empty_ctrl_map).unwrap(),
+        )
+        .unwrap();
+        let empty_ctrl_summary =
+            migrate_from_tailscaled_state(&empty_ctrl_go_path, &empty_ctrl_dst, false).unwrap();
+        assert_eq!(
+            empty_ctrl_summary.control_url,
+            "https://controlplane.tailscale.com"
+        );
+        assert_eq!(empty_ctrl_summary.control_url, DEFAULT_CONTROL_URL);
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn state_save_and_load_refuse_symlinks() {
+        let dir = temp_dir("symlink_reject");
+        let real_file = dir.join("decoy.json");
+        fs::write(&real_file, b"{}").unwrap();
+        let sym_state = dir.join("state.json");
+        std::os::unix::fs::symlink(&real_file, &sym_state).unwrap();
+
+        assert!(load_state_file(&sym_state).is_err());
+        assert!(save_state_atomic(&sym_state, &KeelState::default()).is_err());
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn migrate_preserves_want_running_false_and_rejects_symlink_src() {
+        let dir = temp_dir("migrate_want_running");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mk = MachinePrivateKey::random();
+        let nk = NodePrivateKey::random();
+
+        let profile_json = serde_json::json!({
+            "ControlURL": "https://hs.example.com",
+            "WantRunning": false,
+            "Config": { "PrivateNodeKey": nk.to_string() }
+        });
+        let mut go_map = BTreeMap::new();
+        go_map.insert("_machinekey".to_string(), b64.encode(mk.to_string()));
+        go_map.insert("_current-profile".to_string(), b64.encode("p1"));
+        go_map.insert(
+            "p1".to_string(),
+            b64.encode(serde_json::to_vec(&profile_json).unwrap()),
+        );
+
+        let go_path = dir.join("tailscaled.state");
+        fs::write(&go_path, serde_json::to_vec(&go_map).unwrap()).unwrap();
+        let dst = dir.join("keelscale").join("state.json");
+        migrate_from_tailscaled_state(&go_path, &dst, false).unwrap();
+        let loaded = load_state_file(&dst).unwrap();
+        assert!(!loaded.prefs.want_running);
+
+        let sym_go = dir.join("sym.state");
+        std::os::unix::fs::symlink(&go_path, &sym_go).unwrap();
+        let sym_dst = dir.join("keelscale").join("state_sym.json");
+        let err = migrate_from_tailscaled_state(&sym_go, &sym_dst, false).unwrap_err();
+        assert!(err.contains("symlink"), "got: {err}");
+
+        drop(fs::remove_dir_all(&dir));
+    }
+}

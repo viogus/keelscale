@@ -1,0 +1,313 @@
+//! Underlay socket binding, buffer tuning, receive batch state, and socket helper utilities.
+
+use ts_packet::PacketMut;
+
+use super::*;
+
+/// Maximum UDP datagram we will read. Tailscale uses 1280-byte WireGuard MTU; round up for
+/// disco and headers.
+pub(super) const RECV_BUF: usize = crate::receive_batch::BUFFER_LEN;
+
+/// A WireGuard datagram received from a peer over a confirmed direct path, tagged with the
+/// disco key of the peer it came from (resolved to a [`NodePublicKey`] by the caller).
+#[derive(Debug)]
+pub struct ReceivedData {
+    /// The disco key of the sender (the magicsock identity; the route layer maps this to a
+    /// node/peer id).
+    pub from_disco: DiscoPublicKey,
+    /// The source address the datagram arrived from.
+    pub from_addr: SocketAddr,
+    /// The WireGuard datagram payload.
+    pub data: PacketMut,
+}
+
+pub(super) struct ReceiveState {
+    pub(super) connected: mpsc::Receiver<crate::connected::Received>,
+    pub(super) pending: VecDeque<crate::receive_batch::Datagram>,
+    /// Reusable flat buffer populated directly by non-blocking kernel `recvmmsg` burst drains,
+    /// avoiding `Vec<Datagram>` -> `VecDeque<Datagram>` double-copying on the steady-state hot path.
+    pub(super) batch_scratch: Vec<crate::receive_batch::Datagram>,
+    pub(super) ready: VecDeque<ReceivedData>,
+    /// Control-frame demux error encountered after `ready` items and BEFORE remaining `pending` items.
+    pub(super) pending_error: Option<Error>,
+    /// Kernel recv syscall error encountered AFTER datagrams already staged into `batch_scratch`.
+    pub(super) pending_recv_error: Option<Error>,
+    pub(super) receiver: Option<crate::receive_batch::Receiver>,
+    /// Reused watch subscription for `MagicSock::sock` (avoids per-batch `watch::subscribe()`
+    /// while never retaining a cloned `Arc<UdpSocket>` across calls, preserving rebind semantics).
+    pub(super) rebound: tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
+    /// Throttle `note_data_recv_activity_with_local_ip` (`self.paths` lock) to once per 250 ms
+    /// for identical `(peer, from, local_ip)` while silent-disco is active.
+    pub(super) last_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>, Instant)>,
+    /// Bounds consecutive `connected` channel drains so a flooding connected-socket peer cannot
+    /// starve the shared UDP socket (STUN, Disco, and non-connected peers).
+    pub(super) connected_streak: u8,
+    pub(super) udp_gro: bool,
+    pub(super) ordinary_buffer: Vec<u8>,
+}
+
+pub(super) const SILENT_DISCO_ACTIVITY_THROTTLE: Duration = Duration::from_millis(250);
+pub(super) const MAX_CONNECTED_STREAK: u8 = 4;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct BatchDemuxCache {
+    pub(super) last_peer: Option<(SocketAddr, DiscoPublicKey)>,
+    pub(super) deferred_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>,
+}
+
+pub(super) const MAX_DEMUX_BATCH: usize = 128;
+
+pub(super) async fn demux_receive_batch_with<
+    C: Send,
+    F: core::future::Future<Output = (Result<Option<ReceivedData>, Error>, C)> + Send,
+>(
+    state: &mut ReceiveState,
+    mut ctx: C,
+    mut demux: impl FnMut(crate::receive_batch::Datagram, C) -> F + Send,
+) -> (Result<Vec<ReceivedData>, Error>, C) {
+    for _ in 0..MAX_DEMUX_BATCH {
+        let Some(datagram) = state.pending.pop_front() else {
+            break;
+        };
+        let (res, next_ctx) = demux(datagram, ctx).await;
+        ctx = next_ctx;
+        match res {
+            Ok(Some(data)) => state.ready.push_back(data),
+            Ok(None) => {}
+            Err(error) if !state.ready.is_empty() => {
+                // Deliver data preceding a failing control frame before reporting its error.
+                state.pending_error = Some(error);
+                break;
+            }
+            Err(error) => return (Err(error), ctx),
+        }
+    }
+    (Ok(state.ready.drain(..).collect()), ctx)
+}
+
+#[cfg(test)]
+pub(super) async fn demux_receive_batch<
+    F: core::future::Future<Output = Result<Option<ReceivedData>, Error>> + Send,
+>(
+    state: &mut ReceiveState,
+    mut demux: impl FnMut(crate::receive_batch::Datagram) -> F + Send,
+) -> Result<Vec<ReceivedData>, Error> {
+    demux_receive_batch_with(state, (), move |d, ()| {
+        let fut = demux(d);
+        async move { (fut.await, ()) }
+    })
+    .await
+    .0
+}
+
+/// Shared, per-peer path state keyed by the peer's disco key.
+pub(super) type Paths = Arc<Mutex<HashMap<DiscoPublicKey, PeerPaths>>>;
+
+/// Cap on the number of outstanding (unanswered) STUN Binding Requests we track at once.
+///
+/// Each in-flight request holds a transaction id we will accept a response for; bounding the set
+/// stops an attacker who can make us probe (or a misbehaving prober loop) from growing the map
+/// without limit. When the cap is reached after pruning expired entries, a new request is dropped
+/// fail-safe (we keep the ones already in flight) rather than evicting a live one.
+///
+/// Sharing the value 16 with [`MAX_REFLEXIVE_ADDRS`](crate::reflexive::MAX_REFLEXIVE_ADDRS) is a coincidence, not a relation — they bound
+/// independent sets (outstanding requests vs. learned reflexive addresses); do not unify them.
+pub(super) const MAX_STUN_IN_FLIGHT: usize = 16;
+
+/// Re-ping a confirmed peer-relay path once it is within this much of its trust expiring.
+///
+/// Same lead, and the same reasoning, as the direct path's `REFRESH_BEFORE_EXPIRY`: the relay path
+/// is trusted for [`TRUST_DURATION`][crate::TRUST_DURATION] (6.5s) after a relayed pong, and the
+/// prober runs on `ts_runtime::direct::PING_INTERVAL` (2s), so a 3.5s lead leaves room for a ping
+/// *and* its pong to land before trust lapses. Without it the path would flap peer-relay↔DERP every
+/// trust window.
+pub(super) const RELAY_REFRESH_LEAD: Duration = Duration::from_millis(3500);
+
+/// How long an outstanding STUN transaction id stays valid. A response arriving after this is
+/// treated as stale/spoofed (its txid is pruned before lookup) and learns nothing. Bounds how
+/// long a transaction id is a usable injection target.
+pub(super) const STUN_TX_TTL: Duration = Duration::from_secs(5);
+
+/// At most one warning per this window for disco pongs that failed to send; the rest go to debug
+/// and are counted in the next warning. A peer pings an unreachable candidate every few seconds,
+/// so a line per failure would flood the log. This throttle is ours, not Go's: Go logs every
+/// failure (`sendDiscoMessage`, `wgengine/magicsock/magicsock.go:2076-2078`) and tailscaled's
+/// `RateLimitedFn` (`cmd/tailscaled/tailscaled.go:509`) exempts every `"magicsock: disco: "`
+/// line (`types/logger/logger.go:142`); tsnet applies no limiter at all. Go also skips the log
+/// while `networkDown()`; the engine has no link-monitor signal, so it does not.
+pub(super) const PONG_SEND_FAILURE_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+/// Time-based budget for one repeated warning: the first failure warns, later ones inside
+/// [`PONG_SEND_FAILURE_LOG_WINDOW`] are only counted.
+#[derive(Debug, Default)]
+pub(super) struct WarnBudget {
+    pub(super) last_warned: Option<Instant>,
+    pub(super) suppressed: u64,
+}
+
+impl WarnBudget {
+    /// Record one failure at `now`. Returns `Some(suppressed)` (failures since the last warning)
+    /// when this one should be logged as a warning, `None` when it is inside the window.
+    pub(super) fn admit(&mut self, now: Instant, window: Duration) -> Option<u64> {
+        if self
+            .last_warned
+            .is_some_and(|t| now.saturating_duration_since(t) < window)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last_warned = Some(now);
+        Some(core::mem::take(&mut self.suppressed))
+    }
+}
+
+/// Acquire a [`Mutex`] guard, recovering from poisoning instead of propagating the panic.
+///
+/// These locks guard plain maps/sets with no cross-field invariant that a mid-update panic could
+/// leave half-applied, so recovering the inner data is safe. Recovering (rather than `.unwrap()`)
+/// is the anti-leak-safe choice: a single panic while a guard is held must not poison the lock and
+/// cascade-kill every other task that touches it (the pinger, the DERP relay demux, the route
+/// query) — that would take the whole dataplane down instead of failing closed to DERP.
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `prefer_port` (so the
+/// advertised endpoint stays stable across a link change) and falling back to an ephemeral port if
+/// it's taken. Honors the same family rule as the original bind: IPv4-only `0.0.0.0` by default
+/// (the sacred privacy-proxy invariant), or dual-stack `[::]` with an inert IPv4 fallback when
+/// `want_v6`. Never widens past what the original bind would have chosen.
+pub(super) async fn rebind_socket(
+    prefer_port: u16,
+    want_v6: bool,
+    reuse_port: bool,
+) -> std::io::Result<(UdpSocket, bool)> {
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let bind = |a| bind_underlay(a, reuse_port);
+
+    // IPv4-only default — byte-for-byte the historical family.
+    if !want_v6 {
+        let v4 = |port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        return match bind(v4(prefer_port)).await {
+            Ok(s) => Ok(s),
+            // Same port taken (or otherwise unbindable): fall back to an ephemeral port.
+            Err(_) if prefer_port != 0 => bind(v4(0)).await,
+            Err(e) => Err(e),
+        };
+    }
+
+    // Dual-stack: try `[::]:prefer_port`, then `[::]:0`, then the inert IPv4 fallback (a host with
+    // IPv6 disabled at the kernel) — mirroring `direct.rs::bind_underlay_addr`'s posture.
+    let v6 = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+    if let Ok(s) = bind(v6(prefer_port)).await {
+        return Ok(s);
+    }
+    if prefer_port != 0
+        && let Ok(s) = bind(v6(0)).await
+    {
+        return Ok(s);
+    }
+    let v4 = |port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    if prefer_port != 0
+        && let Ok(s) = bind(v4(prefer_port)).await
+    {
+        return Ok(s);
+    }
+    bind(v4(0)).await
+}
+
+/// Canonicalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back into plain `SocketAddr::V4`
+/// so kernel dual-stack `[::]` sockets match `addr_to_disco` / SSRF filters / Disco pong src keys.
+pub(crate) fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// Apply `SO_MARK = 0x90000` on Linux underlay sockets so kernel RPDB rules (`fwmark 0x90000/0xff0000`)
+/// bypass `table 5280`. Best-effort so unprivileged environments continue cleanly.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_set_so_mark(s: &socket2::Socket) {
+    const UNDERLAY_FWMARK: u32 = 0x90000;
+    if let Err(err) = s.set_mark(UNDERLAY_FWMARK) {
+        tracing::debug!(error = %err, mark = UNDERLAY_FWMARK, "magicsock: SO_MARK skipped");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_set_so_mark(_s: &socket2::Socket) {}
+
+/// Bind an underlay socket; with `reuse_port` (connected sockets enabled) it is created
+/// `SO_REUSEPORT` so connected per-path sockets can share its port. Returns `(socket, udp_gro)`.
+pub(super) async fn bind_underlay(
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> std::io::Result<(UdpSocket, bool)> {
+    let udp = if reuse_port {
+        UdpSocket::from_std(crate::connected::reuse_port_socket(addr)?.into())?
+    } else {
+        let domain = socket2::Domain::for_address(addr);
+        let s = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        if addr.is_ipv6() {
+            // Explicitly enable dual-stack even if host sets `net.ipv6.bindv6only=1`.
+            s.set_only_v6(false)?;
+        }
+        try_set_so_mark(&s);
+        s.set_nonblocking(true)?;
+        s.bind(&addr.into())?;
+        UdpSocket::from_std(s.into())?
+    };
+    crate::pktinfo::enable_pktinfo(&udp, addr.is_ipv6());
+    let udp_gro = !reuse_port && crate::pktinfo::enable_udp_gro(&udp);
+    Ok((udp, udp_gro))
+}
+
+/// Underlay socket buffer size, both directions (Go magicsock's `socketBufferSize`).
+pub(super) const SOCKET_BUFFER_SIZE: usize = 7 << 20;
+
+/// How long a default-mode [`MagicSock::rebind`] waits for the old socket's last clone to be
+/// released before it gives up on keeping the port (see [`MagicSock::wait_for_release`]).
+pub(super) const REBIND_RELEASE_WAIT: Duration = Duration::from_millis(500);
+
+/// Raise the underlay socket's send and receive buffers to [`SOCKET_BUFFER_SIZE`], as Go's magicsock
+/// does. The defaults are small (macOS: a 9216-byte UDP send buffer, about seven WireGuard packets),
+/// so a burst overflows them and the excess is dropped (`ENOBUFS` on send), which TCP inside the
+/// tunnel then has to recover from. Best effort: the kernel may clamp the size, and a failure only
+/// costs throughput.
+///
+/// On Linux the portable options are capped at `net.core.{w,r}mem_max`, so like Go
+/// (`net/sockopts/sockopts_linux.go`) this first tries `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE`, which
+/// need `CAP_NET_ADMIN`, and falls back to the portable options when that fails.
+pub(crate) fn tune_socket_buffers(sock: &UdpSocket) {
+    let s = socket2::SockRef::from(sock);
+    #[cfg(target_os = "linux")]
+    let (send_forced, recv_forced) = (
+        force_buffer_size(sock, libc::SO_SNDBUFFORCE),
+        force_buffer_size(sock, libc::SO_RCVBUFFORCE),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (send_forced, recv_forced) = (false, false);
+    if !send_forced && let Err(e) = s.set_send_buffer_size(SOCKET_BUFFER_SIZE) {
+        tracing::debug!(error = %e, "magicsock: could not raise UDP send buffer");
+    }
+    if !recv_forced && let Err(e) = s.set_recv_buffer_size(SOCKET_BUFFER_SIZE) {
+        tracing::debug!(error = %e, "magicsock: could not raise UDP receive buffer");
+    }
+}
+
+/// Set a socket buffer with a Linux `*BUFFORCE` option; `false` if the kernel refused it.
+#[cfg(target_os = "linux")]
+fn force_buffer_size(sock: &UdpSocket, option: libc::c_int) -> bool {
+    use std::os::fd::AsRawFd;
+    let size = SOCKET_BUFFER_SIZE as libc::c_int;
+    // SAFETY: `sock` is an open socket for the duration of the call; the option value points at a
+    // live `c_int` and its exact size is passed.
+    let r = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            (&raw const size).cast(),
+            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    r == 0
+}

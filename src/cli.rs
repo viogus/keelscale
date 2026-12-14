@@ -1,0 +1,2024 @@
+//! `keel` CLI subcommands (`up`, `set`, `down`, `status`, `ip`, `whois`, `debug`, `netcheck`, `ping`, `migrate-state`, `cleanup-net`, `version`).
+
+use std::{
+    fmt,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+use zeroize::Zeroize as _;
+
+use crate::{
+    ipc::{
+        AclDropsPayload, DEFAULT_SOCKET_PATH, DerpPinUpdate, ExitNodeUpdate, IpcRequest,
+        IpcResponse, ResponsePayload, SetParams, StatusNodePayload, UpParams, WhoIsPayload,
+        send_request,
+    },
+    state::{DEFAULT_STATE_DIR, DEFAULT_TAILSCALED_STATE, DEFAULT_TUN_NAME, state_file_path},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CliErrorKind {
+    DisplayHelp,
+    DisplayVersion,
+    InvalidArgs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CliParseError {
+    kind: CliErrorKind,
+    message: String,
+}
+
+impl CliParseError {
+    pub(crate) fn kind(&self) -> CliErrorKind {
+        self.kind
+    }
+
+    pub(crate) fn help(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::DisplayHelp,
+            message: msg.into(),
+        }
+    }
+
+    pub(crate) fn version(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::DisplayVersion,
+            message: msg.into(),
+        }
+    }
+
+    pub(crate) fn invalid(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::InvalidArgs,
+            message: msg.into(),
+        }
+    }
+}
+
+impl fmt::Display for CliParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliParseError {}
+
+pub(crate) fn split_opt(tok: &str) -> (&str, Option<&str>) {
+    if tok.starts_with("--")
+        && let Some((k, v)) = tok.split_once('=')
+    {
+        return (k, Some(v));
+    }
+    (tok, None)
+}
+
+pub(crate) fn take_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, CliParseError> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    *idx += 1;
+    let Some(val) = args.get(*idx) else {
+        return Err(CliParseError::invalid(format!(
+            "error: a value is required for '{flag}' but none was supplied\n"
+        )));
+    };
+    if val.starts_with('-') && val != "-" {
+        return Err(CliParseError::invalid(format!(
+            "error: unexpected argument '{val}' found while expecting a value for '{flag}'\n"
+        )));
+    }
+    Ok(val.clone())
+}
+
+pub(crate) fn parse_bool_flag(flag: &str, inline: Option<&str>) -> Result<bool, CliParseError> {
+    match inline {
+        None => Ok(true),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(CliParseError::invalid(format!(
+            "error: invalid value '{other}' for '{flag}': expected true or false\n"
+        ))),
+    }
+}
+
+fn take_opt_bool(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<bool, CliParseError> {
+    if let Some(v) = inline {
+        return match v {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(CliParseError::invalid(format!(
+                "error: invalid value '{v}' for '{flag}': expected true or false\n"
+            ))),
+        };
+    }
+    match args.get(*idx + 1).map(String::as_str) {
+        None => Ok(true),
+        Some(next) if next.starts_with('-') => Ok(true),
+        Some("true") => {
+            *idx += 1;
+            Ok(true)
+        }
+        Some("false") => {
+            *idx += 1;
+            Ok(false)
+        }
+        Some(other) => Err(CliParseError::invalid(format!(
+            "error: invalid value '{other}' for '{flag}': expected true or false\n"
+        ))),
+    }
+}
+
+const KEEL_HELP: &str = "\
+Keelscale control CLI
+
+Usage: keel [OPTIONS] <COMMAND>
+
+Commands:
+  up             Connect to the tailnet and update runtime preferences
+  set            Update runtime preferences without resetting unspecified flags
+  down           Disconnect from the tailnet cleanly while leaving keelscaled running
+  status         Show node identity, tunnel paths, peer status, and ACL drop count
+  ip             Show tailnet IP addresses for this node or a peer
+  whois          Look up owning node, user, and capabilities for a tailnet IP
+  debug          Inspect runtime debugging counters and ring buffers
+  netcheck       Probe DERP latencies and STUN reflexive endpoints
+  ping           Ping a tailnet peer via Disco (direct UDP) or WireGuard-over-DERP
+  migrate-state  Import NodeKey/MachineKey and prefs from an existing Go tailscaled.state
+  cleanup-net    Idempotently remove residual policy rules, table 5280 routes, and TUN link
+  derper         Run built-in pure-Rust DERP v2 + STUN relay server
+  version        Print CLI binary version and connected keelscaled version/PID
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --socket <SOCKET>  Path to keelscaled Unix control socket [default: /var/run/keelscale/keelscaled.sock]
+  -h, --help             Print help
+  -V, --version          Print version
+";
+
+fn subcommand_help(sub: &str) -> &'static str {
+    match sub {
+        "up" => {
+            "\
+Connect to the tailnet and update runtime preferences (reads KEEL_AUTHKEY/TS_AUTHKEY from env)
+
+Usage: keel up [OPTIONS]
+
+Options:
+      --login-server <URL>
+      --hostname <HOSTNAME>
+      --advertise-tags <TAGS>
+      --advertise-routes <ROUTES>
+      --advertise-exit-node [BOOL]
+      --accept-routes [BOOL]
+      --accept-dns [BOOL]
+      --snat-subnet-routes [BOOL]
+      --exit-node <IP_OR_NAME>
+      --exit-node-allow-lan-access [BOOL]
+      --preferred-derp <ID>
+      --force-reauth [BOOL]
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "set" => {
+            "\
+Update runtime preferences without resetting unspecified flags (persists when stopped)
+
+Usage: keel set [OPTIONS]
+
+Options:
+      --hostname <HOSTNAME>
+      --advertise-tags <TAGS>
+      --advertise-routes <ROUTES>
+      --advertise-exit-node [BOOL]
+      --accept-routes [BOOL]
+      --accept-dns [BOOL]
+      --snat-subnet-routes [BOOL]
+      --exit-node <IP_OR_NAME>
+      --exit-node-allow-lan-access [BOOL]
+      --preferred-derp <ID>
+      --shields-up [BOOL]
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "down" => {
+            "\
+Disconnect from the tailnet cleanly while leaving keelscaled running
+
+Usage: keel down [OPTIONS]
+
+Options:
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "status" => {
+            "\
+Show node identity, tunnel paths, peer status, and ACL drop count
+
+Usage: keel status [OPTIONS]
+
+Options:
+      --json
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "ip" => {
+            "\
+Show tailnet IP addresses for this node or a peer
+
+Usage: keel ip [OPTIONS] [PEER]
+
+Options:
+  -4, --ipv4             Only print IPv4 addresses
+  -6, --ipv6             Only print IPv6 addresses
+  -1, --one              Only print the first matching address
+      --json             Output machine-readable JSON
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "whois" => {
+            "\
+Look up owning node, user, and capabilities for a tailnet IP[:PORT]
+
+Usage: keel whois [OPTIONS] <IP[:PORT]>
+
+Options:
+      --json             Output machine-readable JSON
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "debug" => {
+            "\
+Inspect runtime debugging counters and ring buffers
+
+Usage: keel debug <COMMAND>
+
+Commands:
+  drops    Inspect inbound ACL / shields-up packet drop records
+
+Options:
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "debug drops" => {
+            "\
+Inspect inbound ACL / shields-up packet drop records
+
+Usage: keel debug drops [OPTIONS]
+
+Options:
+      --json             Output machine-readable JSON
+      --clear            Clear retained drop records after reading
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "netcheck" => {
+            "\
+Probe DERP latencies and STUN reflexive endpoints
+
+Usage: keel netcheck [OPTIONS]
+
+Options:
+      --json
+      --cached
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "ping" => {
+            "\
+Ping a tailnet peer via Disco (direct UDP) or WireGuard-over-DERP
+
+Usage: keel ping [OPTIONS] <TARGET>
+
+Options:
+  -c, --count <COUNT>      Number of pings to send [default: 4]
+      --timeout <TIMEOUT>  Per-probe timeout in seconds [default: 3]
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "migrate-state" => {
+            "\
+Import NodeKey/MachineKey and prefs from an existing Go tailscaled.state (read-only on source)
+
+Usage: keel migrate-state [OPTIONS]
+
+Options:
+      --from <FROM>
+      --to <TO>
+      --force
+      --hostname <HOSTNAME>
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "cleanup-net" => {
+            "\
+Idempotently remove residual policy rules, table 5280 routes, and TUN link after a crash
+
+Usage: keel cleanup-net [OPTIONS]
+
+Options:
+      --tun <TUN>        Kernel TUN interface name (`keel*` or `tailscale*`)
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "version" => {
+            "\
+Print CLI binary version and connected keelscaled version/PID
+
+Usage: keel version [OPTIONS]
+
+Options:
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "derper" => crate::DERPER_HELP,
+        _ => KEEL_HELP,
+    }
+}
+
+#[derive(Debug)]
+pub struct CliArgs {
+    /// Path to keelscaled Unix control socket.
+    pub socket: PathBuf,
+    pub command: CliCommand,
+}
+
+#[derive(Debug)]
+pub enum CliCommand {
+    /// Connect to the tailnet and update runtime preferences (reads KEEL_AUTHKEY/TS_AUTHKEY from env).
+    Up(UpCliArgs),
+    /// Update runtime preferences (persists when stopped; applies live or rebuilds when running).
+    Set(SetCliArgs),
+    /// Disconnect from the tailnet cleanly while leaving keelscaled running.
+    Down,
+    /// Show node identity, tunnel paths, peer status, and ACL drop count.
+    Status {
+        /// Output machine-readable JSON.
+        json: bool,
+    },
+    /// Show tailnet IP addresses for this node or a named peer.
+    Ip {
+        /// Only return IPv4 addresses.
+        ipv4: bool,
+        /// Only return IPv6 addresses.
+        ipv6: bool,
+        /// Return only the first matching address.
+        one: bool,
+        /// Output machine-readable JSON.
+        json: bool,
+        /// Optional peer hostname, FQDN, node ID, or IP (defaults to self).
+        peer: Option<String>,
+    },
+    /// Look up owning node, user profile, and capabilities for a tailnet ``IP[:PORT]``.
+    WhoIs {
+        /// Tailnet `IP` or `IP:PORT` to query.
+        target: String,
+        /// Output machine-readable JSON.
+        json: bool,
+    },
+    /// Inspect inbound ACL / shields-up packet drops retained in the ring buffer.
+    DebugDrops {
+        /// Output machine-readable JSON.
+        json: bool,
+        /// Drain retained ring-buffer entries after reading.
+        clear: bool,
+    },
+    /// Probe DERP latencies and STUN reflexive endpoints.
+    Netcheck {
+        /// Output machine-readable JSON.
+        json: bool,
+        /// Return the cached report instead of forcing a fresh probe.
+        cached: bool,
+    },
+    /// Ping a tailnet peer via Disco (direct UDP) or WireGuard-over-DERP.
+    Ping {
+        /// Peer hostname, FQDN, or tailnet IP.
+        target: String,
+        /// Number of pings to send.
+        count: u32,
+        /// Per-probe timeout in seconds.
+        timeout: u64,
+    },
+    /// Import NodeKey/MachineKey and prefs from an existing Go tailscaled.state (read-only on source).
+    MigrateState {
+        /// Source Go tailscaled.state file path.
+        from: PathBuf,
+        /// Destination keelscale state directory (writes `<to>/state.json` with 0600 mode).
+        to: PathBuf,
+        /// Overwrite existing destination state.json if present.
+        force: bool,
+        /// Override hostname recorded in migrated state (useful when Go prefs omitted it).
+        hostname: Option<String>,
+    },
+    /// Idempotently remove residual policy rules, table 5280 routes, and TUN link after a crash.
+    CleanupNet {
+        /// Kernel TUN interface name (`keel*` or `tailscale*`).
+        tun: String,
+    },
+    /// Print CLI binary version and connected keelscaled version/PID.
+    Version,
+}
+
+#[derive(Debug, Default)]
+pub struct UpCliArgs {
+    /// Base URL of the coordination server (e.g. `https://hs.example.com`).
+    pub login_server: Option<String>,
+    /// Hostname to register with control.
+    pub hostname: Option<String>,
+    /// Comma-separated ACL tags (e.g. tag:vps or tag:home,tag:recovery).
+    pub advertise_tags: Option<Vec<String>>,
+    /// Comma-separated CIDRs to advertise as a subnet router.
+    pub advertise_routes: Option<Vec<String>>,
+    /// Advertise this node as a 0.0.0.0/0 + ::/0 exit node.
+    pub advertise_exit_node: Option<bool>,
+    /// Accept subnet routes advertised by peers.
+    pub accept_routes: Option<bool>,
+    /// Manage /etc/resolv.conf using tailnet MagicDNS settings.
+    pub accept_dns: Option<bool>,
+    /// Apply SNAT on forwarded subnet-router traffic (false = preserve client tailnet IP).
+    pub snat_subnet_routes: Option<bool>,
+    /// Route internet-bound traffic through this exit node (IP/name, or `none` to clear).
+    pub exit_node: Option<String>,
+    /// Allow direct access to local LAN subnets while using an exit node.
+    pub exit_node_allow_lan_access: Option<bool>,
+    /// Pin a preferred DERP region id, or pass `auto` / `0` to clear the pin.
+    pub preferred_derp: Option<String>,
+    /// Force node-key rotation and re-registration using `KEEL_AUTHKEY` / `TS_AUTHKEY`.
+    pub force_reauth: Option<bool>,
+}
+
+/// CLI options for `keel set`.
+#[derive(Debug, Default)]
+pub struct SetCliArgs {
+    /// Hostname to register with control (pass empty string to clear to OS hostname).
+    pub hostname: Option<String>,
+    /// Comma-separated ACL tags (e.g. tag:vps, or `none` to clear).
+    pub advertise_tags: Option<Vec<String>>,
+    /// Comma-separated CIDRs to advertise (or `none` to clear).
+    pub advertise_routes: Option<Vec<String>>,
+    /// Advertise this node as a 0.0.0.0/0 + ::/0 exit node.
+    pub advertise_exit_node: Option<bool>,
+    /// Accept subnet routes advertised by peers.
+    pub accept_routes: Option<bool>,
+    /// Manage DNS using tailnet MagicDNS / split-DNS settings.
+    pub accept_dns: Option<bool>,
+    /// Apply SNAT on forwarded subnet-router traffic (false = preserve client tailnet IP).
+    pub snat_subnet_routes: Option<bool>,
+    /// Route internet-bound traffic through this exit node (IP/name, or `none` to clear).
+    pub exit_node: Option<String>,
+    /// Allow direct access to local LAN subnets while using an exit node.
+    pub exit_node_allow_lan_access: Option<bool>,
+    /// Pin a preferred DERP region id, or pass `auto` / `none` / `0` to clear the pin.
+    pub preferred_derp: Option<String>,
+    /// Drop all non-self incoming tailnet connections (`shields-up`).
+    pub shields_up: Option<bool>,
+}
+
+impl CliArgs {
+    pub(crate) fn try_parse_from<I, T>(iter: I) -> Result<Self, CliParseError>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        let args: Vec<String> = iter.into_iter().map(Into::into).collect();
+        let mut socket = PathBuf::from(DEFAULT_SOCKET_PATH);
+        let mut idx = 1usize;
+        let mut subcommand: Option<&str> = None;
+
+        while idx < args.len() {
+            let tok = &args[idx];
+            if tok == "-h" || tok == "--help" {
+                return Err(CliParseError::help(KEEL_HELP));
+            }
+            if tok == "-V" || tok == "--version" {
+                return Err(CliParseError::version(format!(
+                    "keel {}\n",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            let (flag, inline) = split_opt(tok);
+            if flag == "--socket" {
+                socket = PathBuf::from(take_value(&args, &mut idx, "--socket", inline)?);
+                idx += 1;
+                continue;
+            }
+            if tok.starts_with('-') {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n\n{KEEL_HELP}"
+                )));
+            }
+            subcommand = Some(match tok.as_str() {
+                "up" => "up",
+                "set" => "set",
+                "down" => "down",
+                "status" => "status",
+                "ip" => "ip",
+                "whois" => "whois",
+                "debug" => "debug",
+                "netcheck" => "netcheck",
+                "ping" => "ping",
+                "migrate-state" => "migrate-state",
+                "cleanup-net" => "cleanup-net",
+                "version" => "version",
+                "help" => {
+                    idx += 1;
+                    return Err(parse_help_subcommand(&args, &mut idx, &mut socket));
+                }
+                other => {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unrecognized subcommand '{other}'\n\n{KEEL_HELP}"
+                    )));
+                }
+            });
+            idx += 1;
+            break;
+        }
+
+        let Some(sub) = subcommand else {
+            return Err(CliParseError::invalid(format!(
+                "error: a subcommand is required\n\n{KEEL_HELP}"
+            )));
+        };
+
+        let command = match sub {
+            "up" => CliCommand::Up(parse_up(&args, &mut idx, &mut socket)?),
+            "set" => CliCommand::Set(parse_set(&args, &mut idx, &mut socket)?),
+            "down" => {
+                parse_no_args(&args, &mut idx, &mut socket, sub)?;
+                CliCommand::Down
+            }
+            "status" => CliCommand::Status {
+                json: parse_status(&args, &mut idx, &mut socket)?,
+            },
+            "ip" => parse_ip(&args, &mut idx, &mut socket)?,
+            "whois" => parse_whois(&args, &mut idx, &mut socket)?,
+            "debug" => parse_debug(&args, &mut idx, &mut socket)?,
+            "netcheck" => {
+                let (json, cached) = parse_netcheck(&args, &mut idx, &mut socket)?;
+                CliCommand::Netcheck { json, cached }
+            }
+            "ping" => parse_ping(&args, &mut idx, &mut socket)?,
+            "migrate-state" => parse_migrate_state(&args, &mut idx, &mut socket)?,
+            "cleanup-net" => CliCommand::CleanupNet {
+                tun: parse_cleanup_net(&args, &mut idx, &mut socket)?,
+            },
+            "version" => {
+                parse_no_args(&args, &mut idx, &mut socket, sub)?;
+                CliCommand::Version
+            }
+            _ => unreachable!(),
+        };
+
+        Ok(Self { socket, command })
+    }
+}
+
+fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf) -> CliParseError {
+    let mut topic: Option<&str> = None;
+    while *idx < args.len() {
+        let tok = &args[*idx];
+        if tok == "-h" || tok == "--help" {
+            return CliParseError::help(topic.map_or(KEEL_HELP, subcommand_help));
+        }
+        let (flag, inline) = split_opt(tok);
+        if flag == "--socket" {
+            if let Err(err) = take_value(args, idx, "--socket", inline).map(|v| {
+                *socket = PathBuf::from(v);
+            }) {
+                return err;
+            }
+            *idx += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            return CliParseError::invalid(format!(
+                "error: unexpected argument '{tok}' found\n\n{KEEL_HELP}"
+            ));
+        }
+        if topic.is_none() {
+            if matches!(
+                tok.as_str(),
+                "up" | "set"
+                    | "down"
+                    | "status"
+                    | "ip"
+                    | "whois"
+                    | "debug"
+                    | "netcheck"
+                    | "ping"
+                    | "migrate-state"
+                    | "cleanup-net"
+                    | "derper"
+                    | "version"
+                    | "help"
+            ) {
+                topic = Some(tok.as_str());
+                *idx += 1;
+                continue;
+            }
+            return CliParseError::invalid(format!(
+                "error: unrecognized subcommand '{tok}'\n\n{KEEL_HELP}"
+            ));
+        }
+        if topic == Some("debug") && tok == "drops" {
+            topic = Some("debug drops");
+            *idx += 1;
+            continue;
+        }
+        return CliParseError::invalid(format!(
+            "error: unexpected argument '{tok}' found\n\n{KEEL_HELP}"
+        ));
+    }
+    CliParseError::help(topic.map_or(KEEL_HELP, subcommand_help))
+}
+
+fn check_global_or_help(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+    sub: &str,
+) -> Result<bool, CliParseError> {
+    let tok = &args[*idx];
+    if tok == "-h" || tok == "--help" {
+        return Err(CliParseError::help(subcommand_help(sub)));
+    }
+    let (flag, inline) = split_opt(tok);
+    if flag == "--socket" {
+        *socket = PathBuf::from(take_value(args, idx, "--socket", inline)?);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_no_args(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+    sub: &str,
+) -> Result<(), CliParseError> {
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, sub)? {
+            *idx += 1;
+            continue;
+        }
+        return Err(CliParseError::invalid(format!(
+            "error: unexpected argument '{}' found\n\n{}",
+            args[*idx],
+            subcommand_help(sub)
+        )));
+    }
+    Ok(())
+}
+
+fn parse_status(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<bool, CliParseError> {
+    let mut json = false;
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "status")? {
+            *idx += 1;
+            continue;
+        }
+        let (flag, inline) = split_opt(&args[*idx]);
+        if flag == "--json" {
+            json = parse_bool_flag("--json", inline)?;
+        } else {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{}' found\n",
+                args[*idx]
+            )));
+        }
+        *idx += 1;
+    }
+    Ok(json)
+}
+
+fn parse_netcheck(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<(bool, bool), CliParseError> {
+    let mut json = false;
+    let mut cached = false;
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "netcheck")? {
+            *idx += 1;
+            continue;
+        }
+        let (flag, inline) = split_opt(&args[*idx]);
+        match flag {
+            "--json" => json = parse_bool_flag("--json", inline)?,
+            "--cached" => cached = parse_bool_flag("--cached", inline)?,
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{}' found\n",
+                    args[*idx]
+                )));
+            }
+        }
+        *idx += 1;
+    }
+    Ok((json, cached))
+}
+
+fn parse_ping(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<CliCommand, CliParseError> {
+    let mut target: Option<String> = None;
+    let mut count: u32 = 4;
+    let mut timeout: u64 = 3;
+    let mut after_double_dash = false;
+
+    while *idx < args.len() {
+        let tok = &args[*idx];
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            *idx += 1;
+            continue;
+        }
+        if !after_double_dash {
+            if check_global_or_help(args, idx, socket, "ping")? {
+                *idx += 1;
+                continue;
+            }
+            if let Some(rest) = tok.strip_prefix("-c") {
+                let raw = if let Some(v) = rest.strip_prefix('=') {
+                    v.to_string()
+                } else if !rest.is_empty() {
+                    rest.to_string()
+                } else {
+                    take_value(args, idx, "-c", None)?
+                };
+                count = raw.parse().map_err(|e| {
+                    CliParseError::invalid(format!(
+                        "error: invalid value '{raw}' for '-c <COUNT>': {e}\n"
+                    ))
+                })?;
+                *idx += 1;
+                continue;
+            }
+            let (flag, inline) = split_opt(tok);
+            match flag {
+                "--count" => {
+                    let raw = take_value(args, idx, "--count", inline)?;
+                    count = raw.parse().map_err(|e| {
+                        CliParseError::invalid(format!(
+                            "error: invalid value '{raw}' for '--count <COUNT>': {e}\n"
+                        ))
+                    })?;
+                    *idx += 1;
+                    continue;
+                }
+                "--timeout" => {
+                    let raw = take_value(args, idx, "--timeout", inline)?;
+                    timeout = raw.parse().map_err(|e| {
+                        CliParseError::invalid(format!(
+                            "error: invalid value '{raw}' for '--timeout <TIMEOUT>': {e}\n"
+                        ))
+                    })?;
+                    *idx += 1;
+                    continue;
+                }
+                _ if tok.starts_with('-') => {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unexpected argument '{tok}' found\n"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{tok}' found\n"
+            )));
+        }
+        target = Some(tok.clone());
+        *idx += 1;
+    }
+
+    let Some(target) = target else {
+        return Err(CliParseError::invalid(format!(
+            "error: the following required arguments were not provided:\n  <TARGET>\n\n{}",
+            subcommand_help("ping")
+        )));
+    };
+    Ok(CliCommand::Ping {
+        target,
+        count,
+        timeout,
+    })
+}
+
+fn parse_migrate_state(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<CliCommand, CliParseError> {
+    let mut from = PathBuf::from(DEFAULT_TAILSCALED_STATE);
+    let mut to = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut force = false;
+    let mut hostname: Option<String> = None;
+
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "migrate-state")? {
+            *idx += 1;
+            continue;
+        }
+        let (flag, inline) = split_opt(&args[*idx]);
+        match flag {
+            "--from" => from = PathBuf::from(take_value(args, idx, "--from", inline)?),
+            "--to" => to = PathBuf::from(take_value(args, idx, "--to", inline)?),
+            "--force" => force = parse_bool_flag("--force", inline)?,
+            "--hostname" => hostname = Some(take_value(args, idx, "--hostname", inline)?),
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{}' found\n",
+                    args[*idx]
+                )));
+            }
+        }
+        *idx += 1;
+    }
+
+    Ok(CliCommand::MigrateState {
+        from,
+        to,
+        force,
+        hostname,
+    })
+}
+
+fn parse_cleanup_net(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<String, CliParseError> {
+    let mut tun = DEFAULT_TUN_NAME.to_string();
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "cleanup-net")? {
+            *idx += 1;
+            continue;
+        }
+        let (flag, inline) = split_opt(&args[*idx]);
+        if flag == "--tun" {
+            tun = take_value(args, idx, "--tun", inline)?;
+        } else {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{}' found\n",
+                args[*idx]
+            )));
+        }
+        *idx += 1;
+    }
+    Ok(tun)
+}
+
+struct CommonPrefFields<'a> {
+    hostname: &'a mut Option<String>,
+    advertise_tags: &'a mut Option<Vec<String>>,
+    advertise_routes: &'a mut Option<Vec<String>>,
+    advertise_exit_node: &'a mut Option<bool>,
+    accept_routes: &'a mut Option<bool>,
+    accept_dns: &'a mut Option<bool>,
+    snat_subnet_routes: &'a mut Option<bool>,
+    exit_node: &'a mut Option<String>,
+    exit_node_allow_lan_access: &'a mut Option<bool>,
+    preferred_derp: &'a mut Option<String>,
+}
+
+fn try_parse_common_pref_flag(
+    flag: &str,
+    inline: Option<&str>,
+    args: &[String],
+    idx: &mut usize,
+    fields: &mut CommonPrefFields<'_>,
+) -> Result<bool, CliParseError> {
+    match flag {
+        "--hostname" => {
+            *fields.hostname = Some(take_value(args, idx, "--hostname", inline)?);
+        }
+        "--advertise-tags" => {
+            let raw = take_value(args, idx, "--advertise-tags", inline)?;
+            fields
+                .advertise_tags
+                .get_or_insert_with(Vec::new)
+                .extend(raw.split(',').map(str::to_string));
+        }
+        "--advertise-routes" => {
+            let raw = take_value(args, idx, "--advertise-routes", inline)?;
+            fields
+                .advertise_routes
+                .get_or_insert_with(Vec::new)
+                .extend(raw.split(',').map(str::to_string));
+        }
+        "--advertise-exit-node" => {
+            *fields.advertise_exit_node =
+                Some(take_opt_bool(args, idx, "--advertise-exit-node", inline)?);
+        }
+        "--accept-routes" => {
+            *fields.accept_routes = Some(take_opt_bool(args, idx, "--accept-routes", inline)?);
+        }
+        "--accept-dns" => {
+            *fields.accept_dns = Some(take_opt_bool(args, idx, "--accept-dns", inline)?);
+        }
+        "--snat-subnet-routes" => {
+            *fields.snat_subnet_routes =
+                Some(take_opt_bool(args, idx, "--snat-subnet-routes", inline)?);
+        }
+        "--exit-node" => {
+            *fields.exit_node = Some(take_value(args, idx, "--exit-node", inline)?);
+        }
+        "--exit-node-allow-lan-access" => {
+            *fields.exit_node_allow_lan_access = Some(take_opt_bool(
+                args,
+                idx,
+                "--exit-node-allow-lan-access",
+                inline,
+            )?);
+        }
+        "--preferred-derp" => {
+            *fields.preferred_derp = Some(take_value(args, idx, "--preferred-derp", inline)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn parse_up(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<UpCliArgs, CliParseError> {
+    let mut up = UpCliArgs::default();
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "up")? {
+            *idx += 1;
+            continue;
+        }
+        if args[*idx] == "--" {
+            *idx += 1;
+            if let Some(extra) = args.get(*idx) {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{extra}' found\n"
+                )));
+            }
+            break;
+        }
+        let (flag, inline) = split_opt(&args[*idx]);
+        let mut common = CommonPrefFields {
+            hostname: &mut up.hostname,
+            advertise_tags: &mut up.advertise_tags,
+            advertise_routes: &mut up.advertise_routes,
+            advertise_exit_node: &mut up.advertise_exit_node,
+            accept_routes: &mut up.accept_routes,
+            accept_dns: &mut up.accept_dns,
+            snat_subnet_routes: &mut up.snat_subnet_routes,
+            exit_node: &mut up.exit_node,
+            exit_node_allow_lan_access: &mut up.exit_node_allow_lan_access,
+            preferred_derp: &mut up.preferred_derp,
+        };
+        if !try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
+            match flag {
+                "--login-server" => {
+                    up.login_server = Some(take_value(args, idx, "--login-server", inline)?);
+                }
+                "--force-reauth" => {
+                    up.force_reauth = Some(take_opt_bool(args, idx, "--force-reauth", inline)?);
+                }
+                _ => {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unexpected argument '{}' found\n",
+                        args[*idx]
+                    )));
+                }
+            }
+        }
+        *idx += 1;
+    }
+    Ok(up)
+}
+
+fn parse_set(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<SetCliArgs, CliParseError> {
+    let mut set = SetCliArgs::default();
+    let mut any_flag = false;
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "set")? {
+            *idx += 1;
+            continue;
+        }
+        if args[*idx] == "--" {
+            *idx += 1;
+            if let Some(extra) = args.get(*idx) {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{extra}' found\n"
+                )));
+            }
+            break;
+        }
+        let (flag, inline) = split_opt(&args[*idx]);
+        let mut common = CommonPrefFields {
+            hostname: &mut set.hostname,
+            advertise_tags: &mut set.advertise_tags,
+            advertise_routes: &mut set.advertise_routes,
+            advertise_exit_node: &mut set.advertise_exit_node,
+            accept_routes: &mut set.accept_routes,
+            accept_dns: &mut set.accept_dns,
+            snat_subnet_routes: &mut set.snat_subnet_routes,
+            exit_node: &mut set.exit_node,
+            exit_node_allow_lan_access: &mut set.exit_node_allow_lan_access,
+            preferred_derp: &mut set.preferred_derp,
+        };
+        if try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
+            any_flag = true;
+        } else if flag == "--shields-up" {
+            set.shields_up = Some(take_opt_bool(args, idx, "--shields-up", inline)?);
+            any_flag = true;
+        } else {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{}' found\n",
+                args[*idx]
+            )));
+        }
+        *idx += 1;
+    }
+    if !any_flag {
+        return Err(CliParseError::invalid(format!(
+            "error: at least one preference flag is required\n\n{}",
+            subcommand_help("set")
+        )));
+    }
+    Ok(set)
+}
+
+fn parse_ip(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<CliCommand, CliParseError> {
+    let mut ipv4 = false;
+    let mut ipv6 = false;
+    let mut one = false;
+    let mut json = false;
+    let mut peer: Option<String> = None;
+    let mut after_double_dash = false;
+
+    while *idx < args.len() {
+        if !after_double_dash {
+            if check_global_or_help(args, idx, socket, "ip")? {
+                *idx += 1;
+                continue;
+            }
+            let tok = &args[*idx];
+            if tok == "--" {
+                after_double_dash = true;
+                *idx += 1;
+                continue;
+            }
+            let (flag, inline) = split_opt(tok);
+            match flag {
+                "-4" => {
+                    ipv4 = true;
+                    *idx += 1;
+                    continue;
+                }
+                "-6" => {
+                    ipv6 = true;
+                    *idx += 1;
+                    continue;
+                }
+                "-1" => {
+                    one = true;
+                    *idx += 1;
+                    continue;
+                }
+                "--ipv4" => {
+                    ipv4 = parse_bool_flag("--ipv4", inline)?;
+                    *idx += 1;
+                    continue;
+                }
+                "--ipv6" => {
+                    ipv6 = parse_bool_flag("--ipv6", inline)?;
+                    *idx += 1;
+                    continue;
+                }
+                "--one" => {
+                    one = parse_bool_flag("--one", inline)?;
+                    *idx += 1;
+                    continue;
+                }
+                "--json" => {
+                    json = parse_bool_flag("--json", inline)?;
+                    *idx += 1;
+                    continue;
+                }
+                _ if tok.starts_with('-') => {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unexpected argument '{tok}' found\n"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if peer.is_some() {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{}' found\n",
+                args[*idx]
+            )));
+        }
+        peer = Some(args[*idx].clone());
+        *idx += 1;
+    }
+
+    if ipv4 && ipv6 {
+        return Err(CliParseError::invalid(
+            "error: --ipv4 (-4) and --ipv6 (-6) are mutually exclusive\n",
+        ));
+    }
+
+    Ok(CliCommand::Ip {
+        ipv4,
+        ipv6,
+        one,
+        json,
+        peer,
+    })
+}
+
+fn parse_whois(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<CliCommand, CliParseError> {
+    let mut json = false;
+    let mut target: Option<String> = None;
+    let mut after_double_dash = false;
+
+    while *idx < args.len() {
+        if !after_double_dash {
+            if check_global_or_help(args, idx, socket, "whois")? {
+                *idx += 1;
+                continue;
+            }
+            let tok = &args[*idx];
+            if tok == "--" {
+                after_double_dash = true;
+                *idx += 1;
+                continue;
+            }
+            let (flag, inline) = split_opt(tok);
+            match flag {
+                "--json" => {
+                    json = parse_bool_flag("--json", inline)?;
+                    *idx += 1;
+                    continue;
+                }
+                _ if tok.starts_with('-') => {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unexpected argument '{tok}' found\n"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if target.is_some() {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{}' found\n",
+                args[*idx]
+            )));
+        }
+        target = Some(args[*idx].clone());
+        *idx += 1;
+    }
+
+    let Some(target) = target else {
+        return Err(CliParseError::invalid(format!(
+            "error: the following required arguments were not provided:\n  <IP[:PORT]>\n\n{}",
+            subcommand_help("whois")
+        )));
+    };
+    Ok(CliCommand::WhoIs { target, json })
+}
+
+fn parse_debug(
+    args: &[String],
+    idx: &mut usize,
+    socket: &mut PathBuf,
+) -> Result<CliCommand, CliParseError> {
+    let mut sub: Option<&str> = None;
+    while *idx < args.len() {
+        if check_global_or_help(args, idx, socket, "debug")? {
+            *idx += 1;
+            continue;
+        }
+        let tok = &args[*idx];
+        if tok.starts_with('-') {
+            return Err(CliParseError::invalid(format!(
+                "error: unexpected argument '{tok}' found\n"
+            )));
+        }
+        sub = Some(match tok.as_str() {
+            "drops" => "drops",
+            other => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unrecognized debug subcommand '{other}'\n\n{}",
+                    subcommand_help("debug")
+                )));
+            }
+        });
+        *idx += 1;
+        break;
+    }
+
+    let Some(debug_sub) = sub else {
+        return Err(CliParseError::invalid(format!(
+            "error: a debug subcommand is required\n\n{}",
+            subcommand_help("debug")
+        )));
+    };
+
+    match debug_sub {
+        "drops" => {
+            let mut json = false;
+            let mut clear = false;
+            while *idx < args.len() {
+                if check_global_or_help(args, idx, socket, "debug drops")? {
+                    *idx += 1;
+                    continue;
+                }
+                let (flag, inline) = split_opt(&args[*idx]);
+                match flag {
+                    "--json" => json = parse_bool_flag("--json", inline)?,
+                    "--clear" => clear = parse_bool_flag("--clear", inline)?,
+                    _ => {
+                        return Err(CliParseError::invalid(format!(
+                            "error: unexpected argument '{}' found\n",
+                            args[*idx]
+                        )));
+                    }
+                }
+                *idx += 1;
+            }
+            Ok(CliCommand::DebugDrops { json, clear })
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
+    let args = match CliArgs::try_parse_from(argv) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                CliErrorKind::DisplayHelp | CliErrorKind::DisplayVersion
+            ) {
+                print!("{err}");
+                return Ok(());
+            }
+            return Err(err.to_string());
+        }
+    };
+    let socket = args.socket;
+
+    match args.command {
+        CliCommand::MigrateState {
+            from,
+            to,
+            force,
+            hostname,
+        } => {
+            let dst = if to.extension().is_some_and(|e| e == "json") {
+                to
+            } else {
+                state_file_path(&to)
+            };
+            let summary = crate::state::migrate_from_tailscaled_state_with_hostname(
+                &from,
+                &dst,
+                force,
+                hostname.as_deref(),
+            )?;
+            println!(
+                "Migrated Go state '{}' -> {} (0600)",
+                clean_term(&summary.profile_key),
+                clean_term(&dst.display().to_string())
+            );
+            println!("  MachineKey : {}", summary.machine_public_key);
+            println!("  NodeKey    : {}", summary.node_public_key);
+            println!("  ControlURL : {}", clean_term(&summary.control_url));
+            if let Some(h) = summary.hostname {
+                println!("  Hostname   : {}", clean_term(&h));
+            }
+            if !summary.advertise_tags.is_empty() {
+                println!(
+                    "  Tags       : {}",
+                    clean_term(&summary.advertise_tags.join(","))
+                );
+            }
+            if !summary.advertise_routes.is_empty() {
+                let routes: Vec<String> = summary
+                    .advertise_routes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                println!("  Routes     : {}", routes.join(","));
+            }
+            println!(
+                "  AcceptRoutes={} AcceptDNS={} SnatSubnetRoutes={} AdvertiseExitNode={} ShieldsUp={}",
+                summary.accept_routes,
+                summary.accept_dns,
+                summary.snat_subnet_routes,
+                summary.advertise_exit_node,
+                summary.shields_up
+            );
+            if let Some(ex) = summary.exit_node {
+                println!(
+                    "  ExitNode   : {} (allow-lan={})",
+                    clean_term(&ex),
+                    summary.exit_node_allow_lan_access
+                );
+            }
+            Ok(())
+        }
+        CliCommand::CleanupNet { tun } => {
+            if crate::ipc::send_request_with_timeout(
+                &socket,
+                &IpcRequest::Version,
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .is_ok()
+            {
+                return Err(format!(
+                    "refusing cleanup-net while keelscaled is active on {}",
+                    socket.display()
+                ));
+            }
+            ts_host_net::cleanup_host_net(&tun).map_err(|e| e.to_string())
+        }
+        CliCommand::Version => print_version(&socket).await,
+        CliCommand::Down => {
+            let payload = expect_ok(send_request(&socket, &IpcRequest::Down).await?)?;
+            if let ResponsePayload::Message { message } = payload {
+                println!("{}", clean_term(&message));
+            }
+            Ok(())
+        }
+        CliCommand::Status { json } => {
+            let payload = expect_ok(send_request(&socket, &IpcRequest::Status).await?)?;
+            let ResponsePayload::Status(status) = payload else {
+                return Err("unexpected IPC response payload for status".to_string());
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status)
+                        .map_err(|e| format!("format status JSON: {e}"))?
+                );
+            } else {
+                print_status_table(&status);
+            }
+            Ok(())
+        }
+        CliCommand::Netcheck { json, cached } => {
+            let payload = expect_ok(
+                send_request(&socket, &IpcRequest::Netcheck { refresh: !cached }).await?,
+            )?;
+            let ResponsePayload::Netcheck(nc) = payload else {
+                return Err("unexpected IPC response payload for netcheck".to_string());
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&nc)
+                        .map_err(|e| format!("format netcheck JSON: {e}"))?
+                );
+            } else {
+                print_netcheck(&nc);
+            }
+            Ok(())
+        }
+        CliCommand::Ping {
+            target,
+            count,
+            timeout,
+        } => run_ping(&socket, &target, count, timeout).await,
+        CliCommand::Up(up) => run_up(&socket, up).await,
+        CliCommand::Set(set) => run_set(&socket, set).await,
+        CliCommand::Ip {
+            ipv4,
+            ipv6,
+            one,
+            json,
+            peer,
+        } => run_ip(&socket, ipv4, ipv6, one, json, peer.as_deref()).await,
+        CliCommand::WhoIs { target, json } => run_whois(&socket, &target, json).await,
+        CliCommand::DebugDrops { json, clear } => run_debug_drops(&socket, json, clear).await,
+    }
+}
+
+fn parse_preferred_derp_cli(raw: Option<&str>) -> Result<DerpPinUpdate, String> {
+    match raw.map(str::trim) {
+        None => Ok(DerpPinUpdate::Keep),
+        Some("auto") | Some("none") | Some("0") | Some("") => Ok(DerpPinUpdate::Auto),
+        Some(v) => {
+            let id: u16 = v
+                .parse()
+                .map_err(|e| format!("invalid --preferred-derp '{v}': {e}"))?;
+            Ok(DerpPinUpdate::Pin(id))
+        }
+    }
+}
+
+fn normalize_advertise_tags_cli(raw: Option<Vec<String>>) -> Option<Vec<String>> {
+    raw.map(|tags| {
+        tags.into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    })
+}
+
+fn parse_exit_node_cli(raw: Option<&str>) -> ExitNodeUpdate {
+    match raw.map(str::trim) {
+        None => ExitNodeUpdate::Keep,
+        Some(v)
+            if v.is_empty()
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false") =>
+        {
+            ExitNodeUpdate::Clear
+        }
+        Some(v) => ExitNodeUpdate::Set(v.to_string()),
+    }
+}
+
+async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
+    let preferred_derp = parse_preferred_derp_cli(up.preferred_derp.as_deref())?;
+    let advertise_tags = normalize_advertise_tags_cli(up.advertise_tags);
+    let exit_node = parse_exit_node_cli(up.exit_node.as_deref());
+
+    let mut auth_key = read_env_authkey();
+    let params = UpParams {
+        control_url: up.login_server,
+        hostname: up.hostname,
+        advertise_tags,
+        advertise_routes: up.advertise_routes,
+        advertise_exit_node: up.advertise_exit_node,
+        accept_routes: up.accept_routes,
+        accept_dns: up.accept_dns,
+        snat_subnet_routes: up.snat_subnet_routes,
+        exit_node,
+        exit_node_allow_lan_access: up.exit_node_allow_lan_access,
+        preferred_derp,
+        force_reauth: up.force_reauth,
+        auth_key: auth_key.take(),
+    };
+
+    let setting_exit_node = matches!(params.exit_node, ExitNodeUpdate::Set(_));
+    let resp = send_request(socket, &IpcRequest::Up(params)).await;
+    // `UpParams` zeroizes `auth_key` on drop immediately after sending.
+    let payload = expect_ok(resp?)?;
+    if let ResponsePayload::Status(status) = payload {
+        print_status_table(&status);
+        if setting_exit_node && !status.exit_node_allow_lan_access {
+            eprintln!(
+                "note: exit node active with LAN access blocked (pass --exit-node-allow-lan-access=true to keep direct non-advertised LAN/SSH access)"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
+    let preferred_derp = parse_preferred_derp_cli(set.preferred_derp.as_deref())?;
+    let advertise_tags = normalize_advertise_tags_cli(set.advertise_tags);
+    let exit_node = parse_exit_node_cli(set.exit_node.as_deref());
+
+    let params = SetParams {
+        hostname: set.hostname,
+        advertise_tags,
+        advertise_routes: set.advertise_routes,
+        advertise_exit_node: set.advertise_exit_node,
+        accept_routes: set.accept_routes,
+        accept_dns: set.accept_dns,
+        snat_subnet_routes: set.snat_subnet_routes,
+        exit_node,
+        exit_node_allow_lan_access: set.exit_node_allow_lan_access,
+        preferred_derp,
+        shields_up: set.shields_up,
+    };
+    if params.is_empty() {
+        return Err(
+            "no preference updates specified; run `keel set --help` for options".to_string(),
+        );
+    }
+
+    let setting_exit_node = matches!(params.exit_node, ExitNodeUpdate::Set(_));
+    let payload = expect_ok(send_request(socket, &IpcRequest::Set(params)).await?)?;
+    if let ResponsePayload::Status(status) = payload {
+        print_status_table(&status);
+        if setting_exit_node && !status.exit_node_allow_lan_access {
+            eprintln!(
+                "note: exit node active with LAN access blocked (pass --exit-node-allow-lan-access=true to keep direct non-advertised LAN/SSH access)"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct IpJsonOutput {
+    id: String,
+    dns_name: String,
+    ips: Vec<String>,
+}
+
+fn find_status_node<'a>(
+    nodes: impl Iterator<Item = &'a StatusNodePayload> + Clone,
+    query: &str,
+) -> Option<&'a StatusNodePayload> {
+    let trimmed = query.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let canon = ip.to_canonical();
+        return nodes.clone().find(|n| {
+            n.tailscale_ips
+                .iter()
+                .filter_map(|s| s.parse::<IpAddr>().ok())
+                .any(|cand| cand.to_canonical() == canon)
+        });
+    }
+    if let Some(by_id) = nodes.clone().find(|n| n.id == trimmed) {
+        return Some(by_id);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    if let Some(by_fqdn) = nodes
+        .clone()
+        .find(|n| n.dns_name.trim_end_matches('.').to_ascii_lowercase() == needle)
+    {
+        return Some(by_fqdn);
+    }
+    nodes.into_iter().find(|n| {
+        n.dns_name
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .split('.')
+            .next()
+            == Some(needle.as_str())
+    })
+}
+
+async fn run_ip(
+    socket: &Path,
+    ipv4: bool,
+    ipv6: bool,
+    one: bool,
+    json: bool,
+    peer: Option<&str>,
+) -> Result<(), String> {
+    if ipv4 && ipv6 {
+        return Err("--ipv4 and --ipv6 are mutually exclusive".to_string());
+    }
+    let payload = expect_ok(send_request(socket, &IpcRequest::Status).await?)?;
+    let ResponsePayload::Status(status) = payload else {
+        return Err("unexpected IPC response payload for ip".to_string());
+    };
+
+    let node = match peer {
+        None => status.self_node.as_ref().ok_or_else(|| {
+            format!(
+                "no tailnet IPs assigned yet (backend state: {})",
+                clean_term(&status.backend_state)
+            )
+        })?,
+        Some(q) => find_status_node(status.self_node.iter().chain(status.peers.iter()), q)
+            .ok_or_else(|| format!("unknown tailnet peer '{}'", clean_term(q)))?,
+    };
+
+    let (want_v4, want_v6) = if ipv4 {
+        (true, false)
+    } else if ipv6 {
+        (false, true)
+    } else {
+        (true, true)
+    };
+
+    let mut ips: Vec<String> = Vec::new();
+    for want_family_v4 in [true, false] {
+        if (want_family_v4 && !want_v4) || (!want_family_v4 && !want_v6) {
+            continue;
+        }
+        for raw in &node.tailscale_ips {
+            if let Ok(ip) = raw.parse::<IpAddr>()
+                && ip.is_ipv4() == want_family_v4
+            {
+                ips.push(ip.to_string());
+            }
+        }
+    }
+    if one {
+        ips.truncate(1);
+    }
+
+    if ips.is_empty() {
+        return Err(format!(
+            "no matching tailnet IPs for '{}'",
+            clean_term(&node.dns_name)
+        ));
+    }
+
+    if json {
+        let out = IpJsonOutput {
+            id: node.id.clone(),
+            dns_name: node.dns_name.clone(),
+            ips,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| format!("format ip JSON: {e}"))?
+        );
+    } else {
+        for ip in &ips {
+            println!("{ip}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_whois(socket: &Path, target: &str, json: bool) -> Result<(), String> {
+    let payload = expect_ok(
+        send_request(
+            socket,
+            &IpcRequest::WhoIs {
+                target: target.to_string(),
+            },
+        )
+        .await?,
+    )?;
+    let ResponsePayload::WhoIs(w) = payload else {
+        return Err("unexpected IPC response payload for whois".to_string());
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&w).map_err(|e| format!("format whois JSON: {e}"))?
+        );
+    } else {
+        print_whois(&w);
+    }
+    Ok(())
+}
+
+fn print_whois(w: &WhoIsPayload) {
+    let self_marker = if w.is_self { " (self)" } else { "" };
+    println!("Node:");
+    println!("  Name      : {}{self_marker}", clean_term(&w.name));
+    println!("  ID        : {}", clean_term(&w.node_id));
+    if !w.tailscale_ips.is_empty() {
+        let ips: Vec<String> = w.tailscale_ips.iter().map(|s| clean_term(s)).collect();
+        println!("  IPs       : {}", ips.join(", "));
+    }
+    if !w.tags.is_empty() {
+        let tags: Vec<String> = w.tags.iter().map(|s| clean_term(s)).collect();
+        println!("  Tags      : {}", tags.join(", "));
+    }
+    if let Some(ref u) = w.user_profile {
+        println!("User:");
+        println!("  ID        : {}", u.id);
+        if !u.login_name.is_empty() {
+            println!("  Login     : {}", clean_term(&u.login_name));
+        }
+        if let Some(ref disp) = u.display_name {
+            println!("  Name      : {}", clean_term(disp));
+        }
+        if !u.groups.is_empty() {
+            let groups: Vec<String> = u.groups.iter().map(|g| clean_term(g)).collect();
+            println!("  Groups    : {}", groups.join(", "));
+        }
+    }
+    if !w.capabilities.is_empty() {
+        println!("Capabilities:");
+        for cap in &w.capabilities {
+            let vals: Vec<String> = cap.values.iter().map(|v| clean_term(v)).collect();
+            println!("  {}: {}", clean_term(&cap.name), vals.join(", "));
+        }
+    }
+    if !w.cap_map.is_empty() {
+        println!("Peer Caps (flow):");
+        for cap in &w.cap_map {
+            let vals: Vec<String> = cap.values.iter().map(|v| clean_term(v)).collect();
+            println!("  {}: {}", clean_term(&cap.name), vals.join(", "));
+        }
+    }
+}
+
+fn ip_proto_label(proto: u8) -> &'static str {
+    match proto {
+        1 => "ICMP",
+        6 => "TCP",
+        17 => "UDP",
+        58 => "ICMPv6",
+        _ => "OTHER",
+    }
+}
+
+async fn run_debug_drops(socket: &Path, json: bool, clear: bool) -> Result<(), String> {
+    let payload = expect_ok(send_request(socket, &IpcRequest::AclDrops { clear }).await?)?;
+    let ResponsePayload::AclDrops(d) = payload else {
+        return Err("unexpected IPC response payload for debug drops".to_string());
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&d)
+                .map_err(|e| format!("format debug drops JSON: {e}"))?
+        );
+    } else {
+        print_acl_drops(&d);
+    }
+    Ok(())
+}
+
+fn print_acl_drops(d: &AclDropsPayload) {
+    println!(
+        "ACL drops: total={} retained={}/{} cleared={}",
+        d.total_drops, d.retained, d.capacity, d.cleared
+    );
+    if d.entries.is_empty() {
+        println!("  (no drop records in ring buffer)");
+        return;
+    }
+    for e in &d.entries {
+        println!(
+            "  seq={} ts_ms={} peer={} proto={}({}) shields_up={} {} -> {}",
+            e.seq,
+            e.timestamp_ms,
+            e.peer_id,
+            e.ip_proto,
+            ip_proto_label(e.ip_proto),
+            e.shields_up,
+            clean_term(&e.src),
+            clean_term(&e.dst)
+        );
+    }
+}
+
+async fn run_ping(
+    socket: &Path,
+    target: &str,
+    count: u32,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let n = count.max(1);
+    let timeout_ms = timeout_secs.max(1).saturating_mul(1000);
+    let mut rtts = Vec::with_capacity(n as usize);
+
+    for seq in 0..n {
+        let resp = send_request(
+            socket,
+            &IpcRequest::PingOnce {
+                target: target.to_string(),
+                timeout_ms,
+            },
+        )
+        .await;
+
+        match resp.and_then(expect_ok) {
+            Ok(ResponsePayload::PingOnce(p)) => {
+                rtts.push(p.rtt_ms);
+                if let Some(ref direct) = p.direct {
+                    println!(
+                        "pong from {} ({}) via {} in {:.2}ms ({})",
+                        clean_term(&p.target_name),
+                        clean_term(&p.target_ip),
+                        clean_term(direct),
+                        p.rtt_ms,
+                        clean_term(&p.method)
+                    );
+                } else {
+                    println!(
+                        "pong from {} ({}) via DERP({}) in {:.2}ms ({})",
+                        clean_term(&p.target_name),
+                        clean_term(&p.target_ip),
+                        clean_term(p.relay.as_deref().unwrap_or("?")),
+                        p.rtt_ms,
+                        clean_term(&p.method)
+                    );
+                }
+            }
+            Ok(_) => eprintln!("unexpected ping response"),
+            Err(err) => eprintln!("ping seq={seq} error: {}", clean_term(&err)),
+        }
+
+        if seq + 1 < n {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    if rtts.is_empty() {
+        return Err(format!("0/{n} pings succeeded to {}", clean_term(target)));
+    }
+    let min = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = rtts.iter().copied().fold(0.0_f64, f64::max);
+    let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+    println!(
+        "{}/{} responses received: min={min:.2}ms avg={avg:.2}ms max={max:.2}ms",
+        rtts.len(),
+        n
+    );
+    Ok(())
+}
+
+const BUILD_ENV_TAG: &str = if cfg!(target_env = "musl") {
+    "rust-musl"
+} else {
+    "rust"
+};
+
+async fn print_version(socket: &Path) -> Result<(), String> {
+    println!("keel {} ({BUILD_ENV_TAG})", env!("CARGO_PKG_VERSION"));
+    match send_request(socket, &IpcRequest::Version).await {
+        Ok(IpcResponse::Ok(payload)) => {
+            if let ResponsePayload::Version {
+                version,
+                pid,
+                uptime_secs,
+            } = *payload
+            {
+                println!(
+                    "keelscaled {} (pid={pid}, uptime={uptime_secs}s)",
+                    clean_term(&version)
+                );
+            }
+        }
+        Ok(IpcResponse::Error { message }) => {
+            println!("keelscaled error: {}", clean_term(&message));
+        }
+        Err(err) => {
+            println!("keelscaled: not reachable ({})", clean_term(&err));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn clean_term(s: &str) -> String {
+    s.chars()
+        .filter(|c| !ts_control::is_terminal_unsafe_char(*c))
+        .collect()
+}
+
+fn print_status_table(s: &crate::ipc::StatusPayload) {
+    println!(
+        "BackendState: {} | TUN: {} (MTU {}) | Control: {}",
+        clean_term(&s.backend_state),
+        clean_term(&s.tun_name),
+        s.tun_mtu,
+        clean_term(&s.control_url)
+    );
+    if let Some(ref me) = s.self_node {
+        let ips: Vec<String> = me.tailscale_ips.iter().map(|v| clean_term(v)).collect();
+        let routes: Vec<String> = me.allowed_routes.iter().map(|r| clean_term(r)).collect();
+        println!(
+            "Self: {} [{}] | Routes: [{}]",
+            clean_term(&me.dns_name),
+            ips.join(", "),
+            routes.join(", ")
+        );
+    }
+    println!(
+        "Flags: accept-routes={} accept-dns={} snat-subnet-routes={} advertise-exit-node={} | PreferredDERP: {} | ACLDrops: {}",
+        s.accept_routes,
+        s.accept_dns,
+        s.snat_subnet_routes,
+        s.advertise_exit_node,
+        s.preferred_derp
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        s.acl_drops
+    );
+    if s.exit_node.is_some() || s.active_exit_node_id.is_some() {
+        println!(
+            "ExitNode: selected={} active_id={} allow-lan-access={}",
+            s.exit_node
+                .as_deref()
+                .map(clean_term)
+                .unwrap_or_else(|| "none".to_string()),
+            s.active_exit_node_id
+                .as_deref()
+                .map(clean_term)
+                .unwrap_or_else(|| "none".to_string()),
+            s.exit_node_allow_lan_access,
+        );
+    }
+    if !s.reflexive_addrs.is_empty() {
+        let reflexive: Vec<String> = s.reflexive_addrs.iter().map(|a| clean_term(a)).collect();
+        println!("ReflexiveAddrs: {}", reflexive.join(", "));
+    }
+    if let Some(ref suffix) = s.magic_dns_suffix {
+        println!("MagicDNS: enabled (suffix={})", clean_term(suffix));
+    }
+    for warning in &s.health {
+        println!("Health: {}", clean_term(warning));
+    }
+    println!();
+    println!("{:<16} {:<30} {:<10} PATH", "TAILNET IP", "NAME", "STATE");
+    for p in &s.peers {
+        let ip = clean_term(p.tailscale_ips.first().map(String::as_str).unwrap_or("-"));
+        let online = match p.online {
+            Some(true) => "online",
+            Some(false) => "offline",
+            None => "unknown",
+        };
+        let mut path = match (&p.cur_addr, &p.relay) {
+            (Some(addr), _) => format!("direct {}", clean_term(addr)),
+            (None, Some(code)) => format!("relay \"{}\"", clean_term(code)),
+            (None, None) => "-".to_string(),
+        };
+        if s.active_exit_node_id.as_deref() == Some(p.id.as_str()) {
+            path.push_str(" [exit-node ACTIVE]");
+        } else if p.is_exit_node {
+            path.push_str(" [exit-node]");
+        }
+        println!(
+            "{ip:<16} {:<30} {online:<10} {path}",
+            clean_term(&p.dns_name)
+        );
+    }
+}
+
+fn print_netcheck(nc: &crate::ipc::NetcheckPayload) {
+    println!(
+        "Preferred DERP: {}",
+        nc.preferred_derp
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+    if !nc.reflexive_addrs.is_empty() {
+        let reflexive: Vec<String> = nc.reflexive_addrs.iter().map(|a| clean_term(a)).collect();
+        println!("Reflexive endpoints: {}", reflexive.join(", "));
+    }
+    println!("DERP latencies:");
+    for r in &nc.region_latencies {
+        println!("  region {:<4}: {:.2} ms", r.region_id, r.latency_ms);
+    }
+}
+
+fn expect_ok(resp: IpcResponse) -> Result<ResponsePayload, String> {
+    match resp {
+        IpcResponse::Ok(payload) => Ok(*payload),
+        IpcResponse::Error { message } => Err(clean_term(&message)),
+    }
+}
+
+fn read_env_authkey() -> Option<String> {
+    for var in ["KEEL_AUTHKEY", "TS_AUTHKEY"] {
+        if let Ok(mut val) = std::env::var(var) {
+            let trimmed = val.trim().to_string();
+            val.zeroize();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

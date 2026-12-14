@@ -1,0 +1,29 @@
+[package]
+name = "keelscale_capability"
+version.workspace = true
+description = "tailscale capability version, node capability, and peer capability definitions"
+categories = ["no-std"]
+keywords = ["tailscale", "capability", "version", "node", "peer"]
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "ts_capability"
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
+url = { workspace = true, optional = true }
+
+[features]
+default = []
+node = ["serde", "dep:serde_json"]
+peer = ["dep:url"]
+serde = ["dep:serde"]
+
+[lints]
+workspace = true

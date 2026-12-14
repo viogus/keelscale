@@ -1,0 +1,1 @@
+[{"SrcIPs":["100.64.0.0/10","cap:alpha"],"IPProto":[6,17,1],"DstPorts":[{"IP":"100.64.0.2/32","Ports":{"First":80,"Last":443}}]}]

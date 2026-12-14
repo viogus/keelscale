@@ -1,0 +1,1771 @@
+use core::net::Ipv4Addr;
+
+use ts_control::{Node, StableNodeId, TailnetAddress};
+use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+use super::*;
+use crate::peer_tracker::PeerDb;
+
+#[tokio::test]
+async fn receive_handoff_bounds_chunks_and_preserves_peer_fifo_and_tails() {
+    for limit in [4, usize::MAX] {
+        for count in [0, 1, 4, 5, 16, 64, 65] {
+            let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+            let producer = tokio::spawn(async move {
+                for peer in [PeerId(1), PeerId(2)] {
+                    let packets = (0..count)
+                        .map(|n| ts_packet::PacketMut::from(vec![n as u8]))
+                        .collect();
+                    assert!(handoff_received(&tx, peer, packets, limit).await);
+                }
+            });
+            for peer in [PeerId(1), PeerId(2)] {
+                let mut received = Vec::new();
+                loop {
+                    let (from, packets) = rx.recv().await.unwrap();
+                    assert_eq!(from, peer);
+                    assert!(packets.len() <= limit);
+                    assert!(!packets.is_empty() || count == 0);
+                    received.extend(packets.into_iter().map(|p| p.as_ref()[0]));
+                    if received.len() == count {
+                        break;
+                    }
+                }
+                assert_eq!(received, (0..count as u8).collect::<Vec<_>>());
+            }
+            producer.await.unwrap();
+            assert!(rx.recv().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn receive_handoff_yields_between_chunks_and_stops_on_closed_channel() {
+    let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+    let producer = tokio::spawn(async move {
+        handoff_received(
+            &tx,
+            PeerId(1),
+            (0..16)
+                .map(|n| ts_packet::PacketMut::from(vec![n]))
+                .collect(),
+            4,
+        )
+        .await
+    });
+    let (_, first) = rx.recv().await.unwrap();
+    assert_eq!(first.len(), 4);
+    // The consumer runs before the whole kernel batch is published, even on one worker.
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    drop(rx);
+    assert!(!producer.await.unwrap());
+}
+
+/// Build a minimal netmap peer with the given disco and node keys.
+fn node_with_keys(disco: DiscoPublicKey, node_key: NodePublicKey, stable: &str) -> Node {
+    Node {
+        id: 1,
+        stable_id: StableNodeId(stable.to_string()),
+        hostname: "peer".to_string(),
+        user_id: 0,
+        tailnet: Some("ts.net".to_string()),
+        tags: vec![],
+        addresses: vec![
+            "100.64.0.9/32".parse().unwrap(),
+            "fd7a::9/128".parse().unwrap(),
+        ],
+        tailnet_address: TailnetAddress {
+            ipv4: "100.64.0.9/32".parse().unwrap(),
+            ipv6: "fd7a::9/128".parse().unwrap(),
+        },
+        node_key,
+        node_key_expiry: None,
+        expired: false,
+        online: None,
+        last_seen: None,
+        machine_key: None,
+        disco_key: Some(disco),
+        accepted_routes: vec![],
+        underlay_addresses: vec![],
+        derp_region: None,
+        cap: Default::default(),
+        cap_map: Default::default(),
+        peerapi_port: None,
+        peerapi_dns_proxy: false,
+        is_wireguard_only: false,
+        exit_node_dns_resolvers: vec![],
+        peer_relay: false,
+        ssh_host_keys: vec![],
+        service_vips: Default::default(),
+        unsigned_peer_api_only: false,
+    }
+}
+
+/// The capability lookup the magicsock's inbound `CallMeMaybeVia` gate runs on reports the
+/// peer's netmap `Node.Cap`, and fails closed (`None`) for a node key that is not a current
+/// peer or before any netmap is loaded — which is what makes that gate refuse.
+///
+/// Keyed on the node key, not the disco key: the gate runs on the node whose DERP connection
+/// delivered the message, before its disco keys are consulted.
+#[test]
+fn peer_cap_version_is_read_off_the_netmap_by_node_key() {
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let stranger = NodePrivateKey::random().public_key();
+
+    let mut node = node_with_keys(disco, node_key, "n1");
+    node.cap = CapabilityVersion::V121;
+    let db = db_with(node);
+
+    assert_eq!(
+        peer_cap_version_of(&db, &node_key),
+        Some(CapabilityVersion::V121),
+        "a peer's advertised capability version is reported as control sent it"
+    );
+    assert_eq!(
+        peer_cap_version_of(&db, &stranger),
+        None,
+        "a node key that is not a current peer has no capability version"
+    );
+
+    let empty: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
+    assert_eq!(
+        peer_cap_version_of(&empty, &node_key),
+        None,
+        "with no netmap loaded the lookup fails closed"
+    );
+}
+
+fn db_with(node: Node) -> Arc<RwLock<Option<Arc<PeerDb>>>> {
+    let mut db = PeerDb::default();
+    db.upsert(&node);
+    Arc::new(RwLock::new(Some(Arc::new(db))))
+}
+
+/// A peer db holding `node` under its active disco key plus `inactive` as the peer's other
+/// known key — the mid-rotation state the peer tracker publishes.
+fn db_with_inactive_key(node: Node, inactive: DiscoPublicKey) -> Arc<RwLock<Option<Arc<PeerDb>>>> {
+    let mut db = PeerDb::default();
+    let id = db.upsert(&node);
+    db.set_inactive_disco_key(id, Some(inactive));
+    Arc::new(RwLock::new(Some(Arc::new(db))))
+}
+
+/// An observer channel plus its receiver, for driving [`verify_binding`] in tests.
+fn observer() -> (
+    DiscoKeyObserver,
+    tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+) {
+    tokio::sync::mpsc::unbounded_channel()
+}
+
+/// A Ping whose claimed node key matches the netmap binding is accepted; a mismatched node key
+/// (or unknown disco key, or empty netmap) is rejected. This is the disco<->node-key binding
+/// check that stops a peer opening a direct path under a node key control did not bind to it.
+#[test]
+fn verify_binding_ping_requires_exact_node_key() {
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let other_key = NodePrivateKey::random().public_key();
+
+    let db = db_with(node_with_keys(disco, node_key, "n1"));
+    let (tx, mut rx) = observer();
+
+    assert!(
+        verify_binding(&db, &tx, &disco, Some(&node_key)),
+        "correct disco<->node-key binding must be accepted"
+    );
+    assert!(
+        !verify_binding(&db, &tx, &disco, Some(&other_key)),
+        "a claimed node key that is not the bound one must be rejected"
+    );
+
+    let unknown_disco = DiscoPrivateKey::random().public_key();
+    assert!(
+        !verify_binding(&db, &tx, &unknown_disco, Some(&node_key)),
+        "a disco key not in the netmap must be rejected"
+    );
+
+    let empty: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
+    assert!(
+        !verify_binding(&empty, &tx, &disco, Some(&node_key)),
+        "with no netmap loaded the verifier fails closed"
+    );
+
+    assert!(
+        rx.try_recv().is_err(),
+        "a frame under the peer's ACTIVE key reports no active-key switch"
+    );
+}
+
+/// A Pong carries no node key and arrives with no DERP sender to bind it to (claimed=None):
+/// membership is sufficient. A member disco key is accepted; a stranger disco key is rejected.
+/// This stops a spoofed disco key from steering us into advertising a reflexive address of its
+/// choosing.
+#[test]
+fn verify_binding_pong_is_membership_only() {
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+
+    let db = db_with(node_with_keys(disco, node_key, "n1"));
+    let (tx, _rx) = observer();
+
+    assert!(
+        verify_binding(&db, &tx, &disco, None),
+        "a netmap-member disco key must be accepted for a Pong"
+    );
+
+    let stranger = DiscoPrivateKey::random().public_key();
+    assert!(
+        !verify_binding(&db, &tx, &stranger, None),
+        "a non-member disco key must be rejected for a Pong"
+    );
+}
+
+/// A peer mid-rotation sends disco under the key it has not switched away from. The frame must
+/// be accepted — refusing it costs the peer its direct path until control catches up — and the
+/// sighting must be reported so the peer tracker makes that key the one we send to (Go
+/// `endpoint.checkAndUpdateDiscoKey`).
+#[test]
+fn verify_binding_accepts_the_peers_inactive_disco_key_and_reports_it() {
+    let active = DiscoPrivateKey::random().public_key();
+    let inactive = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+
+    let db = db_with_inactive_key(node_with_keys(active, node_key, "n1"), inactive);
+    let peer = db
+        .read()
+        .unwrap()
+        .as_ref()
+        .and_then(|db| db.has(&node_key))
+        .expect("the peer is in the db");
+    let (tx, mut rx) = observer();
+
+    assert!(
+        verify_binding(&db, &tx, &inactive, Some(&node_key)),
+        "a ping under the peer's other known disco key must be accepted"
+    );
+    let seen = rx.try_recv().expect("the sighting is reported");
+    assert_eq!(seen.peer, peer);
+    assert_eq!(seen.key, inactive);
+
+    // A Pong (no node key on the wire, no DERP sender) resolves the same way.
+    assert!(
+        verify_binding(&db, &tx, &inactive, None),
+        "a Pong under the peer's other known disco key must be accepted"
+    );
+    assert_eq!(rx.try_recv().expect("reported too").key, inactive);
+}
+
+/// The refusals that give the two-key check its security value, all against the SAME db that
+/// accepts the inactive key above.
+///
+/// A third key — one belonging to neither of the peer's two slots — is still refused, and so is
+/// a frame that presents a real inactive key with somebody else's node key. Neither reports a
+/// switch: a refused frame must not be able to move a peer's active key.
+#[test]
+fn verify_binding_refuses_a_key_in_neither_slot() {
+    let active = DiscoPrivateKey::random().public_key();
+    let inactive = DiscoPrivateKey::random().public_key();
+    let third = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let other_node_key = NodePrivateKey::random().public_key();
+
+    let db = db_with_inactive_key(node_with_keys(active, node_key, "n1"), inactive);
+    let (tx, mut rx) = observer();
+
+    assert!(
+        !verify_binding(&db, &tx, &third, Some(&node_key)),
+        "a disco key in neither slot must be refused even for a known node key"
+    );
+    assert!(
+        !verify_binding(&db, &tx, &third, None),
+        "and for a Pong, which has no node key to check at all"
+    );
+    assert!(
+        !verify_binding(&db, &tx, &inactive, Some(&other_node_key)),
+        "the inactive key is still bound to its own node key"
+    );
+
+    assert!(
+        rx.try_recv().is_err(),
+        "a refused frame must never report an active-key switch"
+    );
+}
+
+/// One probe round to a v4 STUN server emits a well-formed STUN Binding Request from the one
+/// bound underlay socket: 20 bytes, message type `0x0001`, magic cookie `0x2112A442`. This
+/// pins the per-tick fan-out that `run_stun_prober` drives, independent of the interval/actor
+/// machinery.
+#[tokio::test]
+async fn probe_stun_servers_once_sends_binding_request() {
+    let sock = Arc::new(
+        MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // A real local v4 sink so the request is actually delivered and observable.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server: SocketAddr = sink.local_addr().unwrap();
+
+    let cursor = Mutex::new(0);
+    probe_stun_servers_once(&sock, &[server], &cursor).await;
+
+    let mut buf = [0u8; 64];
+    let (n, _from) = tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buf))
+        .await
+        .expect("a STUN binding request must arrive at the v4 server")
+        .unwrap();
+
+    // A STUN Binding Request is 40 bytes: the 20-byte header + SOFTWARE("tailnode") +
+    // FINGERPRINT, matching Go net/stun.Request (a bare header is rejected by Tailscale's DERP
+    // STUN servers as ErrWrongSoftware). See ts_magicsock::stun::encode_binding_request.
+    assert_eq!(
+        n, 40,
+        "a STUN Binding Request is the 40-byte SOFTWARE+FINGERPRINT form"
+    );
+    assert_eq!(
+        &buf[0..2],
+        &0x0001u16.to_be_bytes(),
+        "message type must be Binding Request (0x0001)"
+    );
+    assert_eq!(
+        &buf[2..4],
+        &0x0014u16.to_be_bytes(),
+        "message length must be 0x0014 (the 20 trailing attribute bytes)"
+    );
+    assert_eq!(
+        &buf[4..8],
+        &0x2112_A442u32.to_be_bytes(),
+        "the STUN magic cookie must be present at bytes[4..8]"
+    );
+    // SOFTWARE attribute: type 0x8022, len 8, value "tailnode".
+    assert_eq!(
+        &buf[20..22],
+        &0x8022u16.to_be_bytes(),
+        "SOFTWARE attribute type"
+    );
+    assert_eq!(&buf[24..32], b"tailnode", "SOFTWARE value must be tailnode");
+    // FINGERPRINT attribute: type 0x8028, len 4.
+    assert_eq!(
+        &buf[32..34],
+        &0x8028u16.to_be_bytes(),
+        "FINGERPRINT attribute type"
+    );
+}
+
+/// A server list longer than the socket's in-flight budget must not starve its tail forever.
+///
+/// This is the regression: `send_stun_request` drops silently once its in-flight set is full, a
+/// real derp map lists far more FixedAddr-v4 STUN servers than that cap, and a round's sends all
+/// land before any response can free a slot — so the old blind `for server in servers` fan-out
+/// probed the same head every sweep and never reached the tail at all. A round must instead stop
+/// at the budget and leave the cursor on the first server it could not reach, so the next round
+/// starts there.
+///
+/// Asserted through the socket's own budget rather than by receiving the datagrams: the point
+/// under test is where the round stops and resumes, and `stun_in_flight_remaining` is the same
+/// number `send_stun_request` admits against. Which servers a window covers is pinned by
+/// [`stun_probe_window_rotates_across_rounds`]; that a request reaches the wire is pinned by
+/// [`probe_stun_servers_once_sends_binding_request`].
+#[tokio::test]
+async fn probe_stun_servers_once_stops_at_the_in_flight_budget() {
+    let sock = Arc::new(
+        MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // The budget the socket will actually admit this round, read from the production accessor
+    // rather than hard-coded: the cap lives in ts_magicsock and is private there.
+    let budget = sock.stun_in_flight_remaining();
+    assert!(budget > 0, "a fresh socket must admit some requests");
+
+    // A server list deliberately longer than that budget — the shape of a real derp map, and
+    // the premise of the bug. Real bound sockets so every `send_to` has a live destination.
+    let mut sinks = Vec::new();
+    for _ in 0..(budget + 4) {
+        sinks.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    }
+    let servers: Vec<SocketAddr> = sinks.iter().map(|s| s.local_addr().unwrap()).collect();
+    assert!(
+        servers.len() > budget,
+        "the test needs a server list longer than the in-flight budget"
+    );
+
+    let cursor = Mutex::new(0);
+    probe_stun_servers_once(&sock, &servers, &cursor).await;
+
+    // The round consumed exactly the budget — it neither stopped short nor ran on into the
+    // silent-drop path for the remaining servers.
+    assert_eq!(
+        sock.stun_in_flight_remaining(),
+        0,
+        "the round must use the whole in-flight budget"
+    );
+    assert_eq!(
+        *cursor.lock().await,
+        budget,
+        "the cursor must resume at the first server this round could not reach"
+    );
+
+    // A later sweep, whose in-flight set has drained (a real round is ~23s later and
+    // STUN_TX_TTL is 5s), picks up at that cursor rather than back at the head — so the tail
+    // this round starved is what the next round probes first.
+    let (next_round, _) = stun_probe_window(&servers, *cursor.lock().await, budget);
+    for starved in &servers[budget..] {
+        assert!(
+            next_round.contains(starved),
+            "{starved} was starved this round and must be probed in the next"
+        );
+    }
+}
+
+/// Two sweeps that overlap must leave the rotation one round further on — never rewound.
+///
+/// The periodic `run_stun_prober` task and the actor's on-demand sweep (`re_stun`,
+/// `rebind_and_reprobe`) are separate tasks sharing one cursor, so they can run at the same
+/// time; the actor mailbox orders actor messages against each other, not against that task.
+/// When a round read the cursor, sent, and wrote the cursor back as three separable steps, the
+/// pair could interleave so that both sized a window off the same cursor and the same in-flight
+/// budget — the second round's sends then hit `send_stun_request`'s silent drop — and so that
+/// the round holding the stale cursor wrote its `next` *after* the other round's, rewinding the
+/// rotation by however much the first round had already consumed (all the way to the head when
+/// the first round had consumed the whole budget) and reinstating the tail starvation the
+/// cursor exists to prevent.
+///
+/// The invariant is one round at a time: whichever sweep wins spends the whole budget and parks
+/// the cursor past it, and the other finds the in-flight set full, sends nothing, and leaves
+/// the cursor where it was. Two worker threads so the overlap is real parallelism, not two
+/// tasks taking turns on one thread.
+///
+/// Repeated over fresh state because a single overlapping pair can run effectively
+/// sequentially, and the unserialized shape happens to leave the right answer when it does.
+/// Against that shape (cursor read and written back around the sends rather than held across
+/// them) this catches the rewind on the first or second pair, and both flavours of it — the
+/// full rewind to the head and the partial one. Over `ROUNDS` pairs missing it is very
+/// unlikely, but it is still a probabilistic catch rather than a proof: the invariant itself is
+/// held by construction, by the guard living for the whole of `probe_stun_servers_once`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_stun_sweeps_advance_one_rotation_and_never_rewind() {
+    // Overlapping pairs to run. Each is a fresh socket and a fresh cursor; the sinks are
+    // shared, so a pair costs one UDP bind and a handful of loopback sends.
+    const ROUNDS: usize = 25;
+
+    let budget = MagicSock::bind(
+        BIND_ADDR.parse().unwrap(),
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap()
+    .stun_in_flight_remaining();
+    assert!(budget > 0, "a fresh socket must admit some requests");
+
+    // A server list longer than one round's budget — the shape of a real derp map, and the only
+    // shape where the rotation (and therefore a rewind of it) is observable. Real bound sockets
+    // so every `send_to` has a live destination.
+    let mut sinks = Vec::new();
+    for _ in 0..(budget + 2) {
+        sinks.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    }
+    let servers: Arc<Vec<SocketAddr>> =
+        Arc::new(sinks.iter().map(|s| s.local_addr().unwrap()).collect());
+
+    for round in 0..ROUNDS {
+        let sock = Arc::new(
+            MagicSock::bind(
+                BIND_ADDR.parse().unwrap(),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let cursor: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+        let sweeps: Vec<_> = (0..2)
+            .map(|_| {
+                let (sock, servers, cursor) = (sock.clone(), servers.clone(), cursor.clone());
+                tokio::spawn(async move {
+                    probe_stun_servers_once(&sock, &servers, &cursor).await;
+                })
+            })
+            .collect();
+        for sweep in sweeps {
+            sweep.await.unwrap();
+        }
+
+        let parked = *cursor.lock().await;
+        // The rewind, in both its shapes: back to the head when the late round read a spent
+        // budget, and short by whatever the first round had already sent otherwise.
+        assert!(
+            parked >= budget,
+            "round {round}: the rotation rewound by {} — the late sweep wrote a `next` sized \
+             off the cursor the first sweep had already moved past",
+            budget - parked
+        );
+        assert_eq!(
+            parked, budget,
+            "round {round}: the two sweeps must advance the rotation exactly one round; \
+             anything past the budget is a window nobody actually probed"
+        );
+        assert_eq!(
+            sock.stun_in_flight_remaining(),
+            0,
+            "round {round}: the pair must spend one round's budget between them, not size two \
+             rounds off the same budget"
+        );
+
+        // The next round therefore picks up the tail this pair could not reach, rather than
+        // re-probing the head a third time.
+        let (next_round, _) = stun_probe_window(&servers, parked, budget);
+        for starved in &servers[budget..] {
+            assert!(
+                next_round.contains(starved),
+                "round {round}: {starved} was starved by the overlapping pair and must be \
+                 probed next round"
+            );
+        }
+    }
+}
+
+/// A sweep that arrives while another round owns the cursor waits for it, and while it waits it
+/// spends none of the in-flight budget.
+///
+/// This is the ordering half of the serialization: a round takes the cursor *before* it queries
+/// `stun_in_flight_remaining`, so a second sweep cannot even size a window — let alone send —
+/// while another round holds the cursor. That the exclusion also spans the sends is not
+/// something this test can observe (a narrow lock would park the spawned sweep at the same first
+/// acquisition); it follows from the guard living for the whole of `probe_stun_servers_once`,
+/// and it is what `MagicSock::stun_in_flight_remaining`'s "we are the only inserter" premise
+/// needs. Held from the test itself rather than by a second sweep so the wait is unambiguous.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stun_sweep_waits_for_the_round_ahead_of_it() {
+    let sock = Arc::new(
+        MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+    let budget = sock.stun_in_flight_remaining();
+
+    // A real bound destination so the send has somewhere to go.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server: SocketAddr = sink.local_addr().unwrap();
+
+    let cursor: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    // Stand in for a round already in flight (the periodic prober's, say).
+    let round_in_flight = cursor.clone().lock_owned().await;
+
+    let sweep = tokio::spawn({
+        let (sock, cursor) = (sock.clone(), cursor.clone());
+        async move {
+            probe_stun_servers_once(&sock, &[server], &cursor).await;
+        }
+    });
+
+    // Give the spawned sweep every chance to run past the lock, then check it did not: no
+    // transaction recorded (so nothing was sent — `send_stun_request` records before it sends)
+    // and the round still parked.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !sweep.is_finished(),
+        "a sweep must wait for the round in front of it rather than run beside it"
+    );
+    assert_eq!(
+        sock.stun_in_flight_remaining(),
+        budget,
+        "a waiting sweep must not have spent any of the budget the round ahead of it is sizing \
+         against"
+    );
+
+    drop(round_in_flight);
+
+    tokio::time::timeout(Duration::from_secs(2), sweep)
+        .await
+        .expect("the sweep must proceed once the cursor is released")
+        .unwrap();
+    assert_eq!(
+        sock.stun_in_flight_remaining(),
+        budget - 1,
+        "the released sweep spends exactly its one request"
+    );
+}
+
+/// The rotation itself: successive rounds over a list longer than one round's budget must cover
+/// every server, with no server probed twice inside a round and no gap between rounds.
+#[test]
+fn stun_probe_window_rotates_across_rounds() {
+    // RFC 5737 documentation addresses; 20 servers, 16 per round.
+    let servers: Vec<SocketAddr> = (1..=20u8)
+        .map(|i| SocketAddr::from((Ipv4Addr::new(192, 0, 2, i), 3478)))
+        .collect();
+    let budget = 16;
+
+    let (round1, next) = stun_probe_window(&servers, 0, budget);
+    assert_eq!(round1, servers[..16], "round 1 probes the head of the list");
+    assert_eq!(
+        next, 16,
+        "round 2 resumes at the first server round 1 skipped"
+    );
+
+    let (round2, next) = stun_probe_window(&servers, next, budget);
+    let expected2: Vec<SocketAddr> = servers[16..]
+        .iter()
+        .chain(servers[..12].iter())
+        .copied()
+        .collect();
+    assert_eq!(round2, expected2, "round 2 wraps from the cursor");
+    assert_eq!(next, 12);
+
+    // The starved tail of round 1 is covered by round 2 — the whole point.
+    for s in &servers[16..] {
+        assert!(
+            round2.contains(s),
+            "{s} was starved in round 1 and must be probed in round 2"
+        );
+    }
+    // Two rounds cover every server at least once.
+    for s in &servers {
+        assert!(
+            round1.contains(s) || round2.contains(s),
+            "{s} must be probed within two rounds"
+        );
+    }
+}
+
+/// Degenerate windows: no servers, and a budget wider than the list. A budget wider than the
+/// list must not probe a server twice in one round (the cap makes the duplicate a silent drop,
+/// which would starve a real server for its sake).
+#[test]
+fn stun_probe_window_handles_short_lists() {
+    let (window, next) = stun_probe_window(&[], 7, 16);
+    assert!(window.is_empty(), "an empty derp map probes nothing");
+    assert_eq!(next, 0, "an empty list resets the cursor");
+
+    let servers: Vec<SocketAddr> = (1..=3u8)
+        .map(|i| SocketAddr::from((Ipv4Addr::new(192, 0, 2, i), 3478)))
+        .collect();
+    let (window, next) = stun_probe_window(&servers, 2, 16);
+    assert_eq!(
+        window.len(),
+        servers.len(),
+        "a budget wider than the list probes each server exactly once"
+    );
+    assert_eq!(window[0], servers[2], "the round starts at the cursor");
+    for s in &servers {
+        assert_eq!(
+            window.iter().filter(|w| *w == s).count(),
+            1,
+            "{s} must be probed exactly once per round"
+        );
+    }
+    assert_eq!(next, 2, "a full pass leaves the cursor where it started");
+
+    // An out-of-range cursor (the derp map shrank between rounds) is taken modulo the length.
+    let (window, _) = stun_probe_window(&servers, 99, 1);
+    assert_eq!(window, vec![servers[99 % 3]]);
+}
+
+/// With `enable_ipv6 == false` (the default) the underlay socket binds the historical IPv4
+/// path: its local address is in the v4 family (`0.0.0.0`). This pins the sacred default — the
+/// privacy-proxy deployment must stay byte-for-byte IPv4-only when the gate is off.
+#[tokio::test]
+async fn bind_underlay_addr_v4_default_is_unchanged() {
+    let sock = bind_underlay_addr(
+        false,
+        0,
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .expect("the IPv4 underlay bind must succeed");
+
+    let local = sock.local_addr().expect("a bound socket has a local addr");
+    assert!(
+        local.is_ipv4(),
+        "with enable_ipv6 == false the underlay must bind the v4 family, got {local}"
+    );
+    assert_eq!(
+        local.ip(),
+        "0.0.0.0".parse::<core::net::IpAddr>().unwrap(),
+        "the v4 default binds the unspecified v4 address"
+    );
+}
+
+/// A pinned `wireguard_listen_port` (Go `--port`) binds exactly that UDP port when it is free —
+/// the stable-endpoint behavior an operator behind a fixed-pinhole firewall needs. Uses a port
+/// the OS just handed out (then released) to avoid colliding with anything already bound.
+#[tokio::test]
+async fn bind_underlay_addr_pins_requested_port_when_free() {
+    // Grab an OS-assigned port, then release it so we can pin it deterministically.
+    let probe = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let want = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let sock = bind_underlay_addr(
+        false,
+        want,
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .expect("pinned-port underlay bind must succeed");
+
+    let local = sock.local_addr().expect("a bound socket has a local addr");
+    assert!(local.is_ipv4(), "still the v4 family, got {local}");
+    assert_eq!(
+        local.port(),
+        want,
+        "a free pinned port must be bound exactly (got {local})"
+    );
+}
+
+/// A pinned port that is already taken must NOT fail bring-up: the bind falls back to an
+/// OS-chosen ephemeral port (mirroring `rebind_socket`'s `Err(_) if prefer_port != 0 => bind(0)`
+/// fallback), so a port collision can never take the node down. The bound port ends up different
+/// from the (occupied) pinned one.
+#[tokio::test]
+async fn bind_underlay_addr_falls_back_to_ephemeral_when_port_taken() {
+    // Occupy a port for the whole test so the pinned bind below must collide.
+    let occupier = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let taken = occupier.local_addr().unwrap().port();
+
+    let sock = bind_underlay_addr(
+        false,
+        taken,
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .expect("a taken pinned port must fall back to ephemeral, never error");
+
+    let local = sock.local_addr().expect("a bound socket has a local addr");
+    assert!(local.is_ipv4(), "still the v4 family, got {local}");
+    assert_ne!(
+        local.port(),
+        taken,
+        "the occupied port must not be bound; an ephemeral port is used instead"
+    );
+    assert_ne!(local.port(), 0, "a real ephemeral port must be assigned");
+    drop(occupier);
+}
+
+/// With `enable_ipv6 == true` a dual-stack bind on `[::]:0` is attempted. On a normal dev host
+/// that yields a v6-family socket; if this environment cannot bind v6 at all, the documented
+/// inert fallback returns a v4 socket instead (never a panic, never an error). Either outcome is
+/// acceptable here — the non-flaky guarantee is that a usable socket comes back. The positive
+/// "is v6" assertion is gated on the v6 bind actually succeeding so CI without v6 loopback
+/// doesn't flake.
+#[tokio::test]
+async fn bind_underlay_addr_v6_attempts_dual_stack_or_falls_back() {
+    let sock = bind_underlay_addr(
+        true,
+        0,
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .expect("bind must succeed (dual-stack, else inert IPv4 fallback) and never error");
+
+    let local = sock.local_addr().expect("a bound socket has a local addr");
+
+    // Probe whether this host can bind `[::]:0` at all. If it can, the underlay must have taken
+    // the dual-stack (v6-family) path; if it can't, the inert fallback must have produced a v4
+    // socket. This keeps the assertion deterministic on both v6-capable and v6-disabled hosts.
+    match tokio::net::UdpSocket::bind("[::]:0").await {
+        Ok(_) => assert!(
+            local.is_ipv6(),
+            "on a v6-capable host enable_ipv6 == true must bind the v6 (dual-stack) family, \
+             got {local}"
+        ),
+        Err(_) => assert!(
+            local.is_ipv4(),
+            "on a host that cannot bind v6 the inert fallback must yield a v4 socket, got \
+             {local}"
+        ),
+    }
+}
+
+/// An empty server list (the derp map lists no FixedAddr-v4 STUN servers) is a no-op: nothing is
+/// sent and we silently fall back to pong-harvest. Probing must not require a STUN server.
+#[tokio::test]
+async fn probe_stun_servers_once_empty_list_is_noop() {
+    let sock = Arc::new(
+        MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // No servers => no sends, no panic, returns promptly, and the cursor stays parked.
+    let cursor = Mutex::new(0);
+    probe_stun_servers_once(&sock, &[], &cursor).await;
+    assert_eq!(*cursor.lock().await, 0);
+}
+
+/// Control's `only-tcp-443` stops the STUN sweep whole: no Binding Request leaves the socket and
+/// the rotation does not move, so the round is *skipped* rather than spent. Go's netcheck does
+/// the same at the same altitude — it skips `makeProbePlan` entirely under the knob (and the
+/// ICMP probes with it), leaving a report built from its HTTPS measurements alone.
+///
+/// Asserted through the socket's in-flight budget, the same observable
+/// `probe_stun_servers_once_stops_at_the_in_flight_budget` uses: a request that reached the wire
+/// is one that recorded a transaction. Withdrawing the attribute resumes the sweep with no
+/// restart, which is the live-setter half of the port.
+#[tokio::test]
+async fn only_tcp_443_skips_the_whole_stun_sweep() {
+    let sock = Arc::new(
+        MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Real bound sinks so every `send_to` has a live destination — the only thing that can stop
+    // a request here is the gate.
+    let mut sinks = Vec::new();
+    for _ in 0..3 {
+        sinks.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    }
+    let servers: Vec<SocketAddr> = sinks.iter().map(|s| s.local_addr().unwrap()).collect();
+
+    // The budget of a socket with nothing outstanding, read from the production accessor (the
+    // cap itself lives in ts_magicsock and is private there). Every recorded request spends one.
+    let budget = sock.stun_in_flight_remaining();
+    assert!(
+        budget > servers.len(),
+        "the test needs a budget the whole server list fits inside"
+    );
+
+    sock.set_only_tcp_443(true);
+    let cursor = Mutex::new(0);
+    probe_stun_servers_once(&sock, &servers, &cursor).await;
+
+    assert_eq!(
+        sock.stun_in_flight_remaining(),
+        budget,
+        "under only-tcp-443 no Binding Request may be sent, so no transaction is recorded"
+    );
+    assert_eq!(
+        *cursor.lock().await,
+        0,
+        "a skipped round must not advance the rotation — the next real round starts here"
+    );
+
+    // Control withdraws it on a later netmap: the sweep resumes on the same socket.
+    sock.set_only_tcp_443(false);
+    probe_stun_servers_once(&sock, &servers, &cursor).await;
+    assert_eq!(
+        sock.stun_in_flight_remaining(),
+        budget - servers.len(),
+        "withdrawing the attribute restores STUN with no restart"
+    );
+    assert_eq!(
+        *cursor.lock().await,
+        0,
+        "the resumed round wrapped the whole (short) list, parking the cursor back at the head"
+    );
+}
+
+/// Control's `only-tcp-443` reaches the underlay socket the way control sends it: as a key on
+/// the **self** node's cap map, read on every netmap by the handler's body
+/// ([`apply_self_node_knobs`]) and pushed onto the [`MagicSock`]. This pins the whole wiring —
+/// the wire key, the accessor and the push — and both directions of it, because Go's
+/// `SetOnlyTCP443` is live: a netmap that restates the self node without the attribute is
+/// control withdrawing it, and UDP must come back with no restart.
+/// The advertiser publishes the priority-ordered list, republishes on a change in
+/// the port-mapping facets alone, not on an unchanged state, and a port-mapper change wakes it
+/// well before the 5 s tick.
+#[tokio::test]
+async fn advertiser_follows_port_map_changes_promptly() {
+    let sock = Arc::new(
+        MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+    let (pm_tx, pm_rx) = tokio::sync::watch::channel(None);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(run_advertiser(sock.clone(), pm_rx, shutdown_rx, move |a| {
+        let out = out_tx.clone();
+        async move {
+            out.send(a).ok();
+        }
+    }));
+    let first = out_rx.recv().await.unwrap();
+    assert_eq!(first.endpoints.len(), 1);
+    assert_eq!(first.port_map, None);
+    assert!(!first.stun.working_udp);
+
+    let wait = Duration::from_secs(1);
+    let pm: SocketAddr = "203.0.113.7:41641".parse().unwrap();
+    let facets = ts_control::PortMapFacets {
+        upnp: None,
+        pmp: Some(true),
+        pcp: Some(true),
+        have_port_map: true,
+    };
+    sock.set_portmapped(Some((
+        pm,
+        std::time::Instant::now() + Duration::from_secs(60),
+    )));
+    pm_tx.send_replace(Some(facets));
+    let adv = tokio::time::timeout(wait, out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(adv.endpoints[0].addr, pm);
+    assert_eq!(
+        adv.endpoints[0].ty,
+        ts_magicsock::SelfEndpointType::PortMapped
+    );
+    assert_eq!(adv.port_map, Some(facets));
+    // A port mapping alone is not evidence that UDP works.
+    assert!(!adv.stun.working_udp);
+
+    // Unchanged: no republish.
+    pm_tx.send_replace(Some(facets));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), out_rx.recv())
+            .await
+            .is_err()
+    );
+    // Facets only: republished.
+    pm_tx.send_replace(Some(ts_control::PortMapFacets {
+        pcp: Some(false),
+        ..facets
+    }));
+    let adv = tokio::time::timeout(wait, out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(adv.port_map.unwrap().pcp, Some(false));
+    task.abort();
+}
+
+/// A port mapping alone opens the CallMeMaybe gate, like a STUN address; a local
+/// address alone does not.
+#[test]
+fn call_me_maybe_gate_counts_a_port_mapping() {
+    let ep = |ty| SelfEndpoint {
+        addr: "203.0.113.7:41641".parse().unwrap(),
+        ty,
+    };
+    use ts_magicsock::SelfEndpointType::{Local, PortMapped, Stun, Stun4LocalPort};
+    assert!(has_reflexive_candidate(&[ep(PortMapped)]));
+    assert!(has_reflexive_candidate(&[ep(Local), ep(Stun)]));
+    assert!(!has_reflexive_candidate(&[ep(Local)]));
+    assert!(!has_reflexive_candidate(&[ep(Stun4LocalPort)]));
+    assert!(!has_reflexive_candidate(&[]));
+}
+
+#[tokio::test]
+async fn only_tcp_443_rides_the_self_node_to_the_underlay_socket() {
+    let sock = MagicSock::bind(
+        BIND_ADDR.parse().unwrap(),
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let force = AtomicBool::new(false);
+
+    let mut self_node = node_with_keys(
+        DiscoPrivateKey::random().public_key(),
+        NodePrivateKey::random().public_key(),
+        "self",
+    );
+
+    apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+    assert!(
+        !sock.only_tcp_443(),
+        "a self node without the attribute leaves UDP alone"
+    );
+
+    self_node
+        .cap_map
+        .insert("only-tcp-443".to_string(), Vec::new());
+    apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+    assert!(
+        sock.only_tcp_443(),
+        "the only-tcp-443 cap-map key is what silences the underlay socket"
+    );
+
+    // A response that carries no self node at all is a field-level or peer-only update, not a
+    // withdrawal: reading it as one would put UDP back on a network that alarms on it.
+    apply_self_node_knobs(None, &force, Some(&sock));
+    assert!(
+        sock.only_tcp_443(),
+        "a netmap with no self node must leave the flag exactly as it was"
+    );
+
+    self_node.cap_map.remove("only-tcp-443");
+    apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+    assert!(
+        !sock.only_tcp_443(),
+        "control restating the self node without the attribute restores UDP, with no restart"
+    );
+}
+
+/// The inert (bind-failed, DERP-only) manager has no socket to push the flag onto, and applying
+/// the knobs must still be a harmless no-op rather than a panic — the same posture
+/// [`DirectManager::rebind`] has. The background-STUN knob still lands, as it does not need one.
+#[test]
+fn applying_the_self_node_knobs_without_a_socket_is_a_noop() {
+    let force = AtomicBool::new(false);
+    let mut self_node = node_with_keys(
+        DiscoPrivateKey::random().public_key(),
+        NodePrivateKey::random().public_key(),
+        "self",
+    );
+    self_node
+        .cap_map
+        .insert("only-tcp-443".to_string(), Vec::new());
+    self_node
+        .cap_map
+        .insert("debug-always-stun".to_string(), Vec::new());
+
+    apply_self_node_knobs(Some(&self_node), &force, None);
+    assert!(
+        force.load(Ordering::Relaxed),
+        "the background-STUN knob needs no socket and must still be applied"
+    );
+}
+
+/// The periodic STUN sweep is gated on having at least one peer — Go magicsock's
+/// `shouldDoPeriodicReSTUNLocked` `len(c.peerSet) == 0` stop condition. With no netmap loaded,
+/// or a netmap with zero peers, the gate is closed (no STUN, so no "peerless but steady STUN"
+/// fingerprint); once a peer is present it opens.
+#[test]
+fn stun_probe_gated_on_peer_presence() {
+    // No netmap loaded yet → fail-quiet (closed), like `verify_binding`'s empty case.
+    let empty: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
+    assert!(
+        !stun_probe_should_run(&empty),
+        "with no netmap loaded the prober must not STUN"
+    );
+
+    // A netmap with zero peers → still closed.
+    let no_peers: Arc<RwLock<Option<Arc<PeerDb>>>> =
+        Arc::new(RwLock::new(Some(Arc::new(PeerDb::default()))));
+    assert!(
+        !stun_probe_should_run(&no_peers),
+        "an empty peer set must not STUN (Go's len(peerSet)==0 stop)"
+    );
+
+    // One peer present → open.
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let with_peer = db_with(node_with_keys(disco, node_key, "n1"));
+    assert!(
+        stun_probe_should_run(&with_peer),
+        "with a peer present the prober resumes STUN"
+    );
+}
+
+/// `re_stun` (Go `Conn.ReSTUN`) is the STUN sweep WITHOUT a rebind: its body is exactly the
+/// shared [`DirectManager::stun_sweep_once`] gate — skip while there are no peers (Go's
+/// `len(peerSet)==0` stop), otherwise fetch the v4 STUN servers and probe each. This pins the two
+/// gate decisions `re_stun` makes (the peer-presence gate it shares with the periodic prober, and
+/// the empty-server-list no-op), independent of the actor machinery — the same way the periodic
+/// prober's per-tick fan-out is pinned by [`probe_stun_servers_once_*`]. The inert (no-socket,
+/// DERP-only) path is the `self.sock.is_none()` early-return, structurally identical to
+/// [`DirectManager::rebind`]'s inert no-op.
+#[tokio::test]
+async fn re_stun_sweep_gate_matches_periodic_prober() {
+    // No peers (and no netmap) → the sweep is gated closed, so re_stun probes nothing.
+    let no_peers: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
+    assert!(
+        !stun_probe_should_run(&no_peers),
+        "re_stun must skip the sweep with no peers, like the periodic prober"
+    );
+
+    // With a peer present the gate opens; an empty derp v4-STUN list is then a clean no-op
+    // (probing must never require a STUN server — pong-harvest backstops it).
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let with_peer = db_with(node_with_keys(disco, node_key, "n1"));
+    assert!(
+        stun_probe_should_run(&with_peer),
+        "re_stun sweeps once a peer is present"
+    );
+    let sock = Arc::new(
+        MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap(),
+    );
+    // Empty server list (what an unavailable/stale derp map yields) → no sends, returns promptly.
+    probe_stun_servers_once(&sock, &[], &Mutex::new(0)).await;
+}
+
+/// The datapath idle stop condition — Go magicsock's `idleFor > sessionActiveTimeout` arm of
+/// `shouldDoPeriodicReSTUNLocked`, whose `idleFunc` is the TUN device's `IdleDuration`.
+///
+/// A node with peers but no traffic must fall quiet 45s after the last datapath send instead of
+/// STUNning the derp map's STUN servers every ~23s forever; that is the same "steady STUN with no
+/// peer traffic" fingerprint the peer-count arm exists to avoid. The clock is backdated rather
+/// than slept through, so this pins the threshold and not the scheduler.
+#[test]
+fn periodic_stun_stops_when_the_datapath_has_been_idle_past_the_session_timeout() {
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let with_peer = db_with(node_with_keys(disco, node_key, "n1"));
+    // Control has not set `debug-always-stun`: the idle stop applies.
+    let no_override = AtomicBool::new(false);
+
+    // A datapath that just sent → well inside the window, so the sweep runs.
+    let busy = DatapathActivity::new();
+    assert!(
+        should_do_periodic_restun(&with_peer, &busy, &no_override),
+        "an active datapath with a peer must keep STUNning"
+    );
+
+    // Idle for less than the timeout → still running (the arm is `>`, not `>=`, and 45s is
+    // deliberately longer than the ~20-26s sweep cadence).
+    let nearly_idle = DatapathActivity::idle_for(SESSION_ACTIVE_TIMEOUT - Duration::from_secs(5));
+    assert!(
+        should_do_periodic_restun(&with_peer, &nearly_idle, &no_override),
+        "idle for under sessionActiveTimeout must not stop the sweep"
+    );
+
+    // Idle past the timeout → stopped.
+    let idle = DatapathActivity::idle_for(SESSION_ACTIVE_TIMEOUT + Duration::from_secs(1));
+    assert!(
+        !should_do_periodic_restun(&with_peer, &idle, &no_override),
+        "a datapath idle past sessionActiveTimeout must stop the periodic sweep"
+    );
+
+    // The on-demand sweeps (`re_stun`, `rebind_and_reprobe`) are NOT idle-gated: Go gates only
+    // `periodicReSTUN`, so an explicit re-probe after a link change still runs on a quiet node.
+    assert!(
+        stun_probe_should_run(&with_peer),
+        "the on-demand sweep gate must ignore idleness, as Go's Conn.ReSTUN does"
+    );
+}
+
+/// The idle stop's one override — control's `debug-always-stun` node attribute (Go
+/// `controlknobs.Knobs.ForceBackgroundSTUN`). It is what lets control ask for the pre-idle-stop
+/// behaviour back, and it overrides the idle arm ONLY: a peerless node stays quiet with the
+/// attribute set, because Go's peer-count arm returns before the idle arm is reached.
+#[test]
+fn debug_always_stun_overrides_the_idle_stop_and_nothing_else() {
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let with_peer = db_with(node_with_keys(disco, node_key, "n1"));
+    let idle = DatapathActivity::idle_for(SESSION_ACTIVE_TIMEOUT + Duration::from_secs(1));
+
+    let forced = AtomicBool::new(true);
+    assert!(
+        should_do_periodic_restun(&with_peer, &idle, &forced),
+        "debug-always-stun must keep the sweep running on an idle datapath"
+    );
+
+    // Same attribute, no peers: still quiet. The override must not resurrect the peer-count arm.
+    let no_peers: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
+    assert!(
+        !should_do_periodic_restun(&no_peers, &idle, &forced),
+        "debug-always-stun must not make a peerless node STUN"
+    );
+}
+
+/// The attribute reaches the gate the way control sends it: as a key on the **self** node's cap
+/// map. This pins the wire key (`debug-always-stun`) end-to-end through the accessor the direct
+/// manager reads, so a typo in the literal can't silently disable control's only override.
+#[test]
+fn the_override_is_read_off_the_self_nodes_cap_map() {
+    let mut self_node = node_with_keys(
+        DiscoPrivateKey::random().public_key(),
+        NodePrivateKey::random().public_key(),
+        "self",
+    );
+    assert!(
+        !self_node.force_background_stun(),
+        "a self node without the attribute leaves the idle stop in force"
+    );
+    self_node
+        .cap_map
+        .insert("debug-always-stun".to_string(), vec![]);
+    assert!(
+        self_node.force_background_stun(),
+        "the debug-always-stun cap-map key is what turns the override on"
+    );
+}
+
+/// Traffic resuming re-opens the gate immediately, with no netmap change and no waiting for
+/// control — the property that keeps the idle stop from costing connectivity. The reset goes
+/// through the production seam ([`OverlayToDataplane::send`], the one call every datapath send
+/// from the netstack, the TUN pump and the forwarder makes), not through a test-only poke.
+#[test]
+fn traffic_resuming_restarts_the_sweep_without_a_netmap_change() {
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    let with_peer = db_with(node_with_keys(disco, node_key, "n1"));
+    let no_override = AtomicBool::new(false);
+
+    let activity = DatapathActivity::idle_for(SESSION_ACTIVE_TIMEOUT + Duration::from_secs(1));
+    assert!(
+        !should_do_periodic_restun(&with_peer, &activity, &no_override),
+        "precondition: the idle datapath has stopped the sweep"
+    );
+
+    // One packet out of the datapath, through the real overlay->dataplane send. `_down` is held
+    // so the channel stays open and the send actually succeeds.
+    let (up, _down) = crate::dataplane::OverlayToDataplane::for_test(activity.clone());
+    up.send(vec![ts_packet::PacketMut::from(vec![0u8; 20])])
+        .expect("the dataplane receiver is still alive");
+
+    assert!(
+        should_do_periodic_restun(&with_peer, &activity, &no_override),
+        "the sweep must resume on the next tick after traffic returns, with the same netmap"
+    );
+}
+
+/// The periodic STUN delay is a uniform random value in `[20s, 26s)`, matching Go magicsock's
+/// `RandomDurationBetween(20s, 26s)` re-arm — never a fixed 30s beat, and always strictly under
+/// the ~30s UDP-NAT-timeout ceiling. Sampling many draws pins both the bounds and that the value
+/// actually varies (jitter), so a regression to a constant interval is caught.
+#[test]
+fn stun_probe_delay_is_jittered_within_go_bounds() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1000 {
+        let d = stun_probe_delay();
+        assert!(
+            d >= STUN_PROBE_INTERVAL_MIN && d < STUN_PROBE_INTERVAL_MAX,
+            "delay {d:?} out of [20s, 26s)"
+        );
+        assert!(
+            d < Duration::from_secs(30),
+            "delay {d:?} must stay under the 30s UDP-NAT-timeout ceiling"
+        );
+        seen.insert(d);
+    }
+    // 1000 draws across a 6s (≈6e9 ns) range must yield many distinct values — a fixed-interval
+    // regression would collapse this to 1.
+    assert!(
+        seen.len() > 100,
+        "expected jittered delays, got only {} distinct value(s)",
+        seen.len()
+    );
+}
+
+/// Build a peer db from nodes.
+fn db_of(nodes: impl IntoIterator<Item = Node>) -> PeerDb {
+    let mut db = PeerDb::default();
+    for node in nodes {
+        db.upsert(&node);
+    }
+    db
+}
+
+/// The signal the disco-path invalidation hangs off: a peer that kept its node key but is now
+/// published under a different disco key has rotated, and its trusted direct path is no longer
+/// backed by anything the peer signs today.
+#[test]
+fn disco_key_rotation_is_detected_across_snapshots() {
+    let node_key = NodePrivateKey::random().public_key();
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+
+    let before = db_of([node_with_keys(old, node_key, "n1")]);
+    let after = db_of([node_with_keys(new, node_key, "n1")]);
+
+    assert_eq!(
+        disco_key_rotations(Some(&before), &after),
+        vec![DiscoKeyRotation {
+            node_key,
+            previous: old,
+            current: new,
+        }],
+    );
+
+    // Republishing the same snapshot is not a rotation — the reconcile below it runs on every
+    // peer state update, so a false positive would drop a healthy path's trust every time.
+    assert!(disco_key_rotations(Some(&after), &after).is_empty());
+}
+
+/// The three non-rotations, each of which would cost a working path if it were treated as one:
+/// a peer that has no previous snapshot, one acquiring its first disco key, and one that rotated
+/// its NODE key (a fresh endpoint upstream, with no path state to carry across).
+#[test]
+fn disco_key_rotations_ignores_non_rotations() {
+    let node_key = NodePrivateKey::random().public_key();
+    let disco = DiscoPrivateKey::random().public_key();
+    let with_key = node_with_keys(disco, node_key, "n1");
+    let without_key = Node {
+        disco_key: None,
+        ..with_key.clone()
+    };
+
+    assert!(
+        disco_key_rotations(None, &db_of([with_key.clone()])).is_empty(),
+        "the first snapshot has nothing to diff against"
+    );
+    assert!(
+        disco_key_rotations(
+            Some(&db_of([without_key.clone()])),
+            &db_of([with_key.clone()])
+        )
+        .is_empty(),
+        "acquiring a first disco key is not a rotation"
+    );
+    assert!(
+        disco_key_rotations(Some(&db_of([with_key.clone()])), &db_of([without_key])).is_empty(),
+        "losing the disco key leaves nothing to carry over"
+    );
+
+    let rekeyed = Node {
+        node_key: NodePrivateKey::random().public_key(),
+        disco_key: Some(DiscoPrivateKey::random().public_key()),
+        ..with_key.clone()
+    };
+    assert!(
+        disco_key_rotations(Some(&db_of([with_key])), &db_of([rekeyed])).is_empty(),
+        "a node-key rotation is a new endpoint, not a disco-key change on the old one"
+    );
+}
+
+/// Only the peer that rotated is reported: an unrelated peer's confirmed path must not lose its
+/// trust because someone else changed keys.
+#[test]
+fn disco_key_rotations_reports_only_the_peer_that_rotated() {
+    let rotator = NodePrivateKey::random().public_key();
+    let steady = NodePrivateKey::random().public_key();
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+    let steady_disco = DiscoPrivateKey::random().public_key();
+
+    let before = db_of([
+        node_with_keys(old, rotator, "n1"),
+        node_with_keys(steady_disco, steady, "n2"),
+    ]);
+    let after = db_of([
+        node_with_keys(new, rotator, "n1"),
+        node_with_keys(steady_disco, steady, "n2"),
+    ]);
+
+    assert_eq!(
+        disco_key_rotations(Some(&before), &after),
+        vec![DiscoKeyRotation {
+            node_key: rotator,
+            previous: old,
+            current: new,
+        }],
+    );
+}
+
+/// A rotated peer is re-probed the moment its path is invalidated, not on the next pinger tick.
+///
+/// `PeerPaths::invalidate_disco_path` keeps the best address but drops its trust, so the peer
+/// relays over DERP until a fresh pong lands. Upstream covers that window by dual-sending to the
+/// retained address and DERP (`addrForSendLocked`); this tree routes a peer through one underlay
+/// transport at a time and cannot, so the window has to be short instead — which it only is if
+/// the pings go out on the rotation rather than up to a `PING_INTERVAL` later.
+///
+/// The assertion is the count of datagrams that actually left the socket, one per candidate the
+/// rotation carried onto the new key. The candidates are control-advertised (the netmap seam
+/// takes an address as given); a peer-learned loopback address would be dropped by the
+/// `is_learnable_candidate` sanitizer, which is not what this test is about.
+#[tokio::test]
+async fn a_rotated_peer_is_reprobed_immediately() {
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .expect("the test underlay socket must bind");
+
+    // Two candidates on loopback so the pings have somewhere real to go.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let advertised = sink.local_addr().unwrap();
+    let second = SocketAddr::new(advertised.ip(), advertised.port().wrapping_add(1).max(1));
+
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+    sock.set_netmap_endpoints(old, [advertised, second]);
+
+    assert!(
+        sock.changed_active_disco(&old, &new),
+        "precondition: the rotation carried the peer's path state onto the new key"
+    );
+
+    let pinged = reprobe_rotated_peers(&sock, &[new]).await;
+    assert_eq!(
+        pinged, 2,
+        "every candidate the rotation carried over is re-probed straight away, so the peer \
+         re-confirms a direct path in one round trip instead of waiting out a pinger tick"
+    );
+}
+
+/// The empty and unknown cases are quiet no-ops: nothing to re-probe sends nothing, and a key
+/// with no path state behind it (the peer left the netmap between the rotation and the sweep)
+/// is not an error.
+#[tokio::test]
+async fn reprobing_nothing_sends_nothing() {
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        NodePrivateKey::random().public_key(),
+    )
+    .await
+    .expect("the test underlay socket must bind");
+
+    assert_eq!(reprobe_rotated_peers(&sock, &[]).await, 0);
+    assert_eq!(
+        reprobe_rotated_peers(&sock, &[DiscoPrivateKey::random().public_key()]).await,
+        0,
+        "a peer with no path state is skipped rather than failing the sweep"
+    );
+}
+
+/// The relay a test's `CallMeMaybe`s go to: records who each one was for.
+#[derive(Clone, Default)]
+struct RecordingRelay(Arc<std::sync::Mutex<Vec<NodePublicKey>>>);
+
+impl RecordingRelay {
+    fn sent_to(&self, node: NodePublicKey) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| **n == node)
+            .count()
+    }
+}
+
+impl DiscoRelay for RecordingRelay {
+    async fn region_for_node(&self, _node: NodePublicKey) -> Option<ts_derp::RegionId> {
+        Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()))
+    }
+
+    async fn send_disco(&self, peer: NodePublicKey, _region: ts_derp::RegionId, _: Vec<u8>) {
+        self.0.lock().unwrap().push(peer);
+    }
+}
+
+/// A loopback magicsock that has learned a reflexive address from a loopback STUN responder,
+/// so it has something to offer in a `CallMeMaybe`. Its receive loop keeps running.
+async fn sock_with_reflexive() -> Arc<MagicSock> {
+    let allow_all: BindingVerifier = Arc::new(|_, _| true);
+    let sock = Arc::new(
+        MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all),
+    );
+    let recv = sock.clone();
+    tokio::spawn(async move { while let Ok(Some(_)) = recv.recv_data().await {} });
+
+    let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    probe_stun_servers_once(&sock, &[stun.local_addr().unwrap()], &Mutex::new(0)).await;
+    let mut request = [0u8; 64];
+    let (_, from) = tokio::time::timeout(Duration::from_secs(2), stun.recv_from(&mut request))
+        .await
+        .expect("a STUN binding request")
+        .unwrap();
+
+    // A Binding Success Response for that transaction with an IPv4 XOR-MAPPED-ADDRESS of
+    // 192.0.2.10:41641 (RFC 5389 §15.2: port and address XORed with the magic cookie).
+    const COOKIE: u32 = 0x2112_A442;
+    let mut response = Vec::new();
+    response.extend_from_slice(&0x0101u16.to_be_bytes());
+    response.extend_from_slice(&12u16.to_be_bytes());
+    response.extend_from_slice(&COOKIE.to_be_bytes());
+    response.extend_from_slice(&request[8..20]);
+    response.extend_from_slice(&0x0020u16.to_be_bytes());
+    response.extend_from_slice(&8u16.to_be_bytes());
+    response.extend_from_slice(&[0x00, 0x01]);
+    response.extend_from_slice(&(41641u16 ^ (COOKIE >> 16) as u16).to_be_bytes());
+    response.extend_from_slice(&(u32::from(Ipv4Addr::new(192, 0, 2, 10)) ^ COOKIE).to_be_bytes());
+    stun.send_to(&response, from).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !have_reflexive(&sock) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the STUN response taught us a reflexive address");
+    sock
+}
+
+/// A loopback sink for one peer's pings, read without the tokio reactor so a paused clock
+/// cannot hide a datagram that has already arrived.
+fn ping_sink() -> std::net::UdpSocket {
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    sink
+}
+
+/// How many datagrams have reached `sink` since it was last drained.
+fn drain(sink: &std::net::UdpSocket) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut n = 0;
+    while sink.recv_from(&mut buf).is_ok() {
+        n += 1;
+    }
+    n
+}
+
+/// Go `endpoint.heartbeat` runs only while a session is active (`sessionActiveTimeout`, 45s),
+/// and `CallMeMaybe` is only sent from the discovery it drives. A peer we exchange no traffic
+/// with is never pinged and never sent a `CallMeMaybe`; one whose traffic stopped gets neither
+/// once its 45s are up. Before this, both went on every few seconds for the life of the node.
+#[tokio::test]
+async fn an_idle_peer_gets_no_pings_and_no_call_me_maybe() {
+    let sock = sock_with_reflexive().await;
+    tokio::time::pause();
+
+    let (idle_sink, quiet_sink) = (ping_sink(), ping_sink());
+    let (idle_disco, quiet_disco) = (
+        DiscoPrivateKey::random().public_key(),
+        DiscoPrivateKey::random().public_key(),
+    );
+    let (idle_node, quiet_node) = (
+        NodePrivateKey::random().public_key(),
+        NodePrivateKey::random().public_key(),
+    );
+    sock.set_netmap_endpoints(idle_disco, [idle_sink.local_addr().unwrap()]);
+    sock.set_netmap_endpoints(quiet_disco, [quiet_sink.local_addr().unwrap()]);
+    let peer_db = Arc::new(RwLock::new(Some(Arc::new(db_of([
+        node_with_keys(idle_disco, idle_node, "idle"),
+        node_with_keys(quiet_disco, quiet_node, "quiet"),
+    ])))));
+
+    // The quiet peer had traffic just now; the idle one never has.
+    sock.note_peer_activity(&quiet_disco, discovery_now());
+
+    let relay = RecordingRelay::default();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pinger = tokio::spawn(run_pinger(sock.clone(), stopped.clone()));
+    let cmm = tokio::spawn(run_call_me_maybe(
+        sock.clone(),
+        peer_db,
+        relay.clone(),
+        stopped,
+    ));
+
+    // The quiet peer's session, and a little more.
+    tokio::time::sleep(ts_magicsock::SESSION_ACTIVE_TIMEOUT + Duration::from_secs(5)).await;
+    assert!(drain(&quiet_sink) > 0, "an active peer is pinged");
+    let quiet_cmm = relay.sent_to(quiet_node);
+    assert!(quiet_cmm > 0, "an active peer is sent a CallMeMaybe");
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(
+        drain(&quiet_sink),
+        0,
+        "no pings once the session has been idle for SESSION_ACTIVE_TIMEOUT"
+    );
+    assert_eq!(
+        relay.sent_to(quiet_node),
+        quiet_cmm,
+        "no CallMeMaybe once the session has been idle for SESSION_ACTIVE_TIMEOUT"
+    );
+    assert_eq!(
+        drain(&idle_sink),
+        0,
+        "a peer with no traffic is never pinged"
+    );
+    assert_eq!(
+        relay.sent_to(idle_node),
+        0,
+        "a peer with no traffic is never sent a CallMeMaybe"
+    );
+
+    stop.send(true).unwrap();
+    pinger.await.unwrap();
+    cmm.await.unwrap();
+}
+
+/// The first packet to an idle peer starts discovery at once, as Go's `endpoint.send` does
+/// (`sendDiscoPingsLocked(now, true)`): its candidates are pinged and it is sent a
+/// `CallMeMaybe` without waiting for the periodic pinger or `CallMeMaybe` tick. Neither loop
+/// runs here, so the packet is the only thing that can start it.
+#[tokio::test]
+async fn traffic_to_an_idle_peer_starts_discovery_at_once() {
+    let sock = sock_with_reflexive().await;
+    tokio::time::pause();
+
+    let sink = ping_sink();
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    sock.set_netmap_endpoints(disco, [sink.local_addr().unwrap()]);
+    let mut db = PeerDb::default();
+    let peer = db.upsert(&node_with_keys(disco, node_key, "peer"));
+    let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+
+    let activity = PeerActivity::default();
+    let relay = RecordingRelay::default();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let kicker = tokio::spawn(run_discovery_on_traffic(
+        sock.clone(),
+        peer_db,
+        activity.clone(),
+        relay.clone(),
+        stopped,
+    ));
+
+    // The first data packet for the idle peer, taken by an underlay the way the dataplane hands
+    // it over.
+    let (mut from_dataplane, dataplane) = UnderlayFromDataplane::for_test(activity);
+    let data = ts_packet::PacketMut::from([vec![4u8, 0, 0, 0], vec![0; 60]].concat());
+    dataplane.try_send((peer, vec![data])).unwrap();
+    assert_eq!(from_dataplane.recv().await.unwrap().0, peer);
+
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while relay.sent_to(node_key) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("traffic to an idle peer must send it a CallMeMaybe at once");
+    assert_eq!(relay.sent_to(node_key), 1);
+    assert_eq!(
+        drain(&sink),
+        1,
+        "traffic to an idle peer must ping its candidate at once"
+    );
+
+    stop.send(true).unwrap();
+    kicker.await.unwrap();
+}
+
+/// A handshake response sent to a peer we hold no trusted direct path to pings its candidate
+/// once, so this node can answer the initiator's next retry directly even with no DERP. It
+/// must not mark the peer active and must not send a `CallMeMaybe`: an idle session that only
+/// rekeys must not get a 45 s discovery window. Neither the pinger nor the `CallMeMaybe` loop
+/// runs here, so the response is the only thing that can cause the ping.
+#[tokio::test]
+async fn handshake_response_without_a_trusted_path_probes_the_initiator_once() {
+    let sock = sock_with_reflexive().await;
+    tokio::time::pause();
+
+    let sink = ping_sink();
+    let disco = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+    sock.set_netmap_endpoints(disco, [sink.local_addr().unwrap()]);
+    let mut db = PeerDb::default();
+    let peer = db.upsert(&node_with_keys(disco, node_key, "peer"));
+    let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+
+    let activity = PeerActivity::default();
+    let relay = RecordingRelay::default();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let kicker = tokio::spawn(run_discovery_on_traffic(
+        sock.clone(),
+        peer_db,
+        activity.clone(),
+        relay.clone(),
+        stopped,
+    ));
+
+    // The dataplane's handshake-response hook emits a one-shot probe even if `ur_out` dropped
+    // the response for lack of a DERP or direct underlay.
+    activity.note_probes(&[peer]);
+
+    let mut pinged = 0;
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while pinged == 0 {
+            pinged += drain(&sink);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a handshake response without a trusted path must ping the initiator");
+    assert_eq!(pinged, 1, "exactly one ping per candidate");
+    assert_eq!(
+        relay.sent_to(node_key),
+        0,
+        "a handshake response must not send a CallMeMaybe"
+    );
+    assert!(
+        !sock.is_peer_active(&disco, discovery_now()),
+        "a handshake response must not mark the peer active"
+    );
+
+    // Past PeerActivity's 1 s debounce, MagicSock's 5 s discovery floor still prevents a
+    // repeat ping for a second handshake response inside 5 s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    activity.note_probes(&[peer]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(drain(&sink), 0, "the 5 s discovery floor still applies");
+
+    stop.send(true).unwrap();
+    kicker.await.unwrap();
+}
+
+#[test]
+fn cached_peer_lookups_invalidate_immediately_on_revocation_and_rotation() {
+    let disco_old = DiscoPrivateKey::random().public_key();
+    let disco_new = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+
+    let mut db = PeerDb::default();
+    let peer_id = db.upsert(&node_with_keys(disco_old, node_key, "peer"));
+    let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+    let peer_db_gen = Arc::new(AtomicU64::new(0));
+
+    let mut d2p = CachedDiscoToPeer::new(peer_db.clone(), peer_db_gen.clone());
+    let mut p2d = CachedPeerToDisco::new(peer_db.clone(), peer_db_gen.clone());
+
+    assert_eq!(d2p.resolve(disco_old), Some(peer_id));
+    assert_eq!(p2d.resolve(peer_id), Some(disco_old));
+
+    // Rotate disco key and bump generation under write lock.
+    {
+        let mut next_db = PeerDb::default();
+        let rotated_id = next_db.upsert(&node_with_keys(disco_new, node_key, "peer"));
+        let mut guard = poisoned_write(&peer_db);
+        *guard = Some(Arc::new(next_db));
+        peer_db_gen.fetch_add(1, Ordering::Release);
+        assert_eq!(rotated_id, peer_id);
+    }
+    assert_eq!(d2p.resolve(disco_old), None);
+    assert_eq!(d2p.resolve(disco_new), Some(peer_id));
+    assert_eq!(p2d.resolve(peer_id), Some(disco_new));
+
+    // Revoke peer completely and bump generation under write lock.
+    {
+        let mut guard = poisoned_write(&peer_db);
+        *guard = Some(Arc::new(PeerDb::default()));
+        peer_db_gen.fetch_add(1, Ordering::Release);
+    }
+    assert_eq!(d2p.resolve(disco_new), None);
+    assert_eq!(p2d.resolve(peer_id), None);
+}

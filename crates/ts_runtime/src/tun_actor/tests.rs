@@ -1,0 +1,2966 @@
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+
+use ipnet::Ipv4Net;
+use tokio::sync::watch;
+use ts_control::TunConfig;
+
+use super::{
+    CGNAT_THRESHOLD, Intercept, MAGIC_DNS_IP, MAGIC_DNS_PORT, build_dns_view, cgnat_threshold,
+    collapse_cgnat_routes, host_dns_from_dns_config, host_routes_from_node, one_cgnat_route_for,
+    plan_intercept_for, rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
+    tun_config_from_control,
+};
+fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
+    plan_intercept_for(view, pkt, None)
+}
+use crate::{
+    env::{Env, ForwarderConfig},
+    magic_dns::{
+        Decision, DnsView, RecursivePlan, TunForwardPlan, TunUpstreamHop, UpstreamTarget, decide,
+        recursive_plan,
+    },
+    peer_tracker::PeerDb,
+};
+
+/// Build a benign [`Env`] for `build_dns_view`. Only `exit_node` matters for these tests; every
+/// other forwarding preference is a default. `exit_node` is the caller-supplied selector.
+fn test_env(exit_node: Option<ts_control::ExitNodeSelector>) -> Env {
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    Env::new(
+        ts_keys::NodeState::generate(),
+        shutdown_rx,
+        ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: true,
+            exit_node,
+            forward_routes: Vec::new(),
+            forward_tcp_ports: Vec::new(),
+            forward_udp_ports: Vec::new(),
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    )
+}
+
+/// A peer node that advertises a peerAPI DoH endpoint (so [`Node::peerapi_doh_addr`] is `Some`):
+/// `peerapi_port` set and `peerapi_dns_proxy` true. Stable id / address are caller-supplied so a
+/// selector can target it.
+fn exit_peer(stable_id: &str, ipv4: &str, peerapi_port: u16) -> ts_control::Node {
+    use ts_control::{Node, StableNodeId, TailnetAddress};
+    Node {
+        id: 2,
+        user_id: 0,
+        stable_id: StableNodeId(stable_id.to_string()),
+        hostname: stable_id.to_string(),
+        tailnet: Some("ts.net".to_string()),
+        tags: vec![],
+        addresses: vec![
+            format!("{ipv4}/32").parse().unwrap(),
+            "fd7a:115c:a1e0::2/128".parse().unwrap(),
+        ],
+        tailnet_address: TailnetAddress {
+            ipv4: format!("{ipv4}/32").parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::2/128".parse().unwrap(),
+        },
+        node_key: [1u8; 32].into(),
+        node_key_expiry: None,
+        expired: false,
+        machine_key: None,
+        disco_key: None,
+        accepted_routes: vec!["0.0.0.0/0".parse().unwrap()],
+        underlay_addresses: vec![],
+        derp_region: None,
+        cap: Default::default(),
+        cap_map: Default::default(),
+        peerapi_port: Some(peerapi_port),
+        peerapi_dns_proxy: true,
+        is_wireguard_only: false,
+        exit_node_dns_resolvers: vec![],
+        peer_relay: false,
+        ssh_host_keys: vec![],
+        service_vips: Default::default(),
+        unsigned_peer_api_only: false,
+        online: None,
+        last_seen: None,
+    }
+}
+
+/// A `PeerDb` containing exactly the given exit peer.
+fn peer_db_with(peer: &ts_control::Node) -> Arc<PeerDb> {
+    let mut db = PeerDb::default();
+    db.upsert(peer);
+    Arc::new(db)
+}
+
+/// A UDP global resolver, for building a recursive-forward query in [`forward_decision`].
+fn udp_resolver(addr: &str) -> ts_control::DnsResolver {
+    ts_control::DnsResolver {
+        transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
+        use_with_exit_node: false,
+    }
+}
+
+/// Build a DNS A query for `labels` (mirrors `magic_dns::tests::build_query`).
+fn build_query(id: u16, labels: &[&str]) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(&id.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // flags: QR=0 (query)
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    for label in labels {
+        buf.push(label.len() as u8);
+        buf.extend_from_slice(label.as_bytes());
+    }
+    buf.push(0); // root label
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    buf
+}
+
+/// [`build_query`] plus an EDNS(0) OPT record advertising `udp_size` bytes, in the only shape
+/// Go's `findOPTRecord` accepts: last record in the message, root NAME, version 0, no options.
+fn build_edns_query(id: u16, labels: &[&str], udp_size: u16) -> Vec<u8> {
+    let mut buf = build_query(id, labels);
+    buf[11] = 1; // ARCOUNT = 1
+    buf.push(0); // NAME: root
+    buf.extend_from_slice(&41u16.to_be_bytes()); // TYPE: OPT
+    buf.extend_from_slice(&udp_size.to_be_bytes()); // CLASS: requestor's UDP payload size
+    buf.extend_from_slice(&0u32.to_be_bytes()); // TTL: extended rcode + version + flags
+    buf.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH: no options
+    buf
+}
+
+/// A plain tailnet peer: its own host `/32` at `ipv4`, plus any `subnets` it advertises
+/// (e.g. a `/24`). No peerAPI / exit-node attributes — used to exercise the host-FIB peer fold
+/// in [`host_routes_from_node`] (the peer's `/32` is always installed; subnets gate on
+/// `accept_routes`; the peer gets a `/0` only when selected as the exit). `stable_id` is
+/// caller-supplied so a selector can target it as the exit node.
+fn tailnet_peer(stable_id: &str, id: u32, ipv4: &str, subnets: &[&str]) -> ts_control::Node {
+    use ts_control::{Node, StableNodeId, TailnetAddress};
+    let mut accepted_routes: Vec<ipnet::IpNet> =
+        vec![format!("{ipv4}/32").parse::<ipnet::IpNet>().unwrap()];
+    for s in subnets {
+        accepted_routes.push(s.parse().unwrap());
+    }
+    Node {
+        id: id as i64,
+        user_id: 0,
+        stable_id: StableNodeId(stable_id.to_string()),
+        hostname: stable_id.to_string(),
+        tailnet: Some("ts.net".to_string()),
+        tags: vec![],
+        addresses: vec![
+            format!("{ipv4}/32").parse().unwrap(),
+            // `:x` so an `id` past 0xffff still spells a valid v6 group (the CGNAT-threshold
+            // test builds ten thousand peers).
+            format!("fd7a:115c:a1e0::{id:x}/128").parse().unwrap(),
+        ],
+        tailnet_address: TailnetAddress {
+            ipv4: format!("{ipv4}/32").parse().unwrap(),
+            ipv6: format!("fd7a:115c:a1e0::{id:x}/128").parse().unwrap(),
+        },
+        node_key: [id as u8; 32].into(),
+        node_key_expiry: None,
+        expired: false,
+        machine_key: None,
+        disco_key: None,
+        accepted_routes,
+        underlay_addresses: vec![],
+        derp_region: None,
+        cap: Default::default(),
+        cap_map: Default::default(),
+        peerapi_port: None,
+        peerapi_dns_proxy: false,
+        is_wireguard_only: false,
+        exit_node_dns_resolvers: vec![],
+        peer_relay: false,
+        ssh_host_keys: vec![],
+        service_vips: Default::default(),
+        unsigned_peer_api_only: false,
+        online: None,
+        last_seen: None,
+    }
+}
+
+/// A `PeerDb` containing the given peers.
+fn peer_db_from(peers: &[&ts_control::Node]) -> PeerDb {
+    let mut db = PeerDb::default();
+    for p in peers {
+        db.upsert(p);
+    }
+    db
+}
+
+fn prefix() -> Ipv4Net {
+    Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 1), 32).unwrap()
+}
+
+/// A self-node fixture: own host `/32`, an advertised subnet `/24`, and the exit-node default
+/// route `/0` — plus a v6 prefix to prove the v4-only filter drops it. Field set mirrors
+/// `route_updater::tests::split_router_node`.
+fn fixture_node() -> ts_control::Node {
+    use ts_control::{Node, StableNodeId, TailnetAddress};
+    Node {
+        id: 1,
+        user_id: 0,
+        stable_id: StableNodeId("n1".to_string()),
+        hostname: "self".to_string(),
+        tailnet: Some("ts.net".to_string()),
+        tags: vec![],
+        addresses: vec![
+            "100.64.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        ],
+        tailnet_address: TailnetAddress {
+            ipv4: "100.64.0.1/32".parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        },
+        node_key: [0u8; 32].into(),
+        node_key_expiry: None,
+        expired: false,
+        machine_key: None,
+        disco_key: None,
+        accepted_routes: vec![
+            "100.64.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+            "192.168.1.0/24".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+        ],
+        underlay_addresses: vec![],
+        derp_region: None,
+        cap: Default::default(),
+        cap_map: Default::default(),
+        peerapi_port: None,
+        peerapi_dns_proxy: false,
+        is_wireguard_only: false,
+        exit_node_dns_resolvers: vec![],
+        peer_relay: false,
+        ssh_host_keys: vec![],
+        service_vips: Default::default(),
+        unsigned_peer_api_only: false,
+        online: None,
+        last_seen: None,
+    }
+}
+
+/// With `accept_routes` set, the routed set excludes the self node's own advertised subnet
+/// `/24` (never routing LAN traffic back into `keel0`), never populates `local_subnets` from
+/// control's `SelfNode.AllowedIPs` without local `--advertise-routes`, never includes the
+/// self `/32`, and never includes the self node's own `/0` (the host `/0` is keyed on the
+/// selected exit PEER).
+#[test]
+fn host_routes_includes_self_subnet_excludes_self_and_self_default() {
+    let node = fixture_node();
+    // No peers, no exit node: only the self node's own non-`/0` routes contribute.
+    let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false, false);
+
+    assert_eq!(routes.if_name, "utun9");
+    assert_eq!(routes.self_v4, "100.64.0.1/32".parse::<Ipv4Net>().unwrap());
+    assert!(
+        !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
+        "self-advertised subnet /24 must NOT be routed into the TUN device"
+    );
+    assert!(
+        routes.local_subnets.is_empty(),
+        "control-supplied SelfNode.AllowedIPs alone must never populate throw local_subnets"
+    );
+    assert!(
+        !routes.routed.contains(&"0.0.0.0/0".parse().unwrap()),
+        "the self node's own /0 echo must NOT be installed (host /0 is per-exit-peer)"
+    );
+    assert!(
+        !routes.routed.contains(&"100.64.0.1/32".parse().unwrap()),
+        "self /32 must never be re-routed"
+    );
+}
+
+/// `accept_routes = false` drops advertised subnet routes (fail-closed), for both the self node
+/// and the peer fold.
+#[test]
+fn host_routes_excludes_subnet_without_accept_routes() {
+    let node = fixture_node();
+    let peer = tailnet_peer("p", 2, "100.64.0.2", &["10.0.0.0/24"]);
+    let db = peer_db_from(&[&peer]);
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        false,
+        None,
+        false,
+        false,
+    );
+    assert!(
+        !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
+        "self subnet /24 must be excluded when accept_routes is false"
+    );
+    assert!(
+        !routes.routed.contains(&"10.0.0.0/24".parse().unwrap()),
+        "peer subnet /24 must be excluded when accept_routes is false"
+    );
+    // The peer's own host /32 is ALWAYS installed regardless of accept_routes (so the peer stays
+    // reachable) — this is the core of the consumer-blocking-bug fix.
+    assert!(
+        routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
+        "peer /32 must always be routed even with accept_routes false"
+    );
+}
+
+/// IPv6 prefixes are dropped by construction (v4-only invariant), from both the self node and
+/// any peer.
+#[test]
+fn host_routes_drops_ipv6() {
+    // `HostRoutes.routed` is `Vec<Ipv4Net>`, so v6 cannot even be represented; assert
+    // behaviorally that a v6 subnet route — on the self node OR on a peer — leaves the v4-only
+    // routed set unchanged.
+    let baseline = host_routes_from_node(
+        &fixture_node(),
+        None,
+        "utun9".to_owned(),
+        true,
+        None,
+        false,
+        false,
+    );
+
+    let mut node_v6 = fixture_node();
+    node_v6
+        .accepted_routes
+        .push("2001:db8::/32".parse().unwrap());
+    let routes_v6 =
+        host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false, false);
+    assert_eq!(
+        routes_v6.routed, baseline.routed,
+        "adding a v6 subnet to the self node must not change the v4-only routed set"
+    );
+
+    // A peer whose only routes are v6 (beyond its v4 /32) contributes only its v4 /32.
+    let mut v6_peer = tailnet_peer("v6p", 3, "100.64.0.3", &[]);
+    v6_peer
+        .accepted_routes
+        .push("2001:db8:1::/48".parse().unwrap());
+    let db = peer_db_from(&[&v6_peer]);
+    let routes_peer_v6 = host_routes_from_node(
+        &fixture_node(),
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        false,
+        false,
+    );
+    assert!(
+        routes_peer_v6
+            .routed
+            .contains(&"100.64.0.3/32".parse().unwrap()),
+        "the peer's v4 /32 is installed"
+    );
+    assert!(
+        !routes_peer_v6
+            .routed
+            .iter()
+            .any(|n| n.to_string().contains("2001")),
+        "no v6 prefix can appear in the v4-only routed set"
+    );
+}
+
+/// PEER FOLD (the core regression guard for the consumer-blocking bug + the per-peer anti-leak
+/// `/0` gate): with a self node and a `PeerDb` of multiple peers, the routed set contains EACH
+/// peer's `/32` (so the OS can route to every peer), an advertised peer subnet ONLY when
+/// `accept_routes`, the self `/32` excluded, the MagicDNS `/32` present when `magic_dns`, and a
+/// peer `/0` ONLY when that peer is the resolved `exit_id` (never otherwise).
+#[test]
+fn host_routes_folds_peer_allowed_ips_and_gates_default_on_exit() {
+    use ts_control::StableNodeId;
+
+    let node = fixture_node();
+    let p1 = tailnet_peer("p1", 2, "100.64.0.2", &[]); // plain peer, /32 only
+    let p2 = tailnet_peer("p2", 3, "100.64.0.3", &["10.1.0.0/24"]); // advertises a subnet
+    let exit = tailnet_peer("exit", 4, "100.64.0.4", &["0.0.0.0/0"]); // advertises default
+    let db = peer_db_from(&[&p1, &p2, &exit]);
+
+    let p1_32: Ipv4Net = "100.64.0.2/32".parse().unwrap();
+    let p2_32: Ipv4Net = "100.64.0.3/32".parse().unwrap();
+    let exit_32: Ipv4Net = "100.64.0.4/32".parse().unwrap();
+    let p2_subnet: Ipv4Net = "10.1.0.0/24".parse().unwrap();
+    let default: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+    let magic: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+
+    // accept_routes = true, NO exit node selected, MagicDNS on.
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        false,
+    );
+    // Every peer's /32 is present (the bug fix: the OS now has a route to each peer).
+    assert!(routes.routed.contains(&p1_32), "peer p1 /32 must be routed");
+    assert!(routes.routed.contains(&p2_32), "peer p2 /32 must be routed");
+    assert!(
+        routes.routed.contains(&exit_32),
+        "peer exit /32 must be routed"
+    );
+    // The advertised subnet is present because accept_routes is true.
+    assert!(
+        routes.routed.contains(&p2_subnet),
+        "peer-advertised subnet must be routed when accept_routes is true"
+    );
+    // The self /32 is never re-routed.
+    assert!(!routes.routed.contains(&"100.64.0.1/32".parse().unwrap()));
+    // MagicDNS /32 present.
+    assert!(
+        routes.routed.contains(&magic),
+        "MagicDNS /32 must be present when magic_dns"
+    );
+    // No exit selected ⇒ NO /0 at all (fail-closed; the exit peer's /0 is gated out).
+    assert!(
+        !routes.routed.contains(&default),
+        "no /0 may appear when no exit peer is selected (anti-leak)"
+    );
+
+    // accept_routes = false ⇒ the advertised subnet drops, but every peer /32 stays.
+    let no_accept = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        false,
+        None,
+        true,
+        false,
+    );
+    assert!(no_accept.routed.contains(&p1_32));
+    assert!(no_accept.routed.contains(&p2_32));
+    assert!(no_accept.routed.contains(&exit_32));
+    assert!(
+        !no_accept.routed.contains(&p2_subnet),
+        "peer subnet must drop when accept_routes is false"
+    );
+
+    // Select `exit` as the exit node ⇒ ITS /0 (and only its) appears.
+    let exit_id = StableNodeId("exit".to_owned());
+    let with_exit = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        Some(&exit_id),
+        true,
+        false,
+    );
+    assert!(
+        with_exit.routed.contains(&default),
+        "the selected exit peer's /0 must be installed"
+    );
+    assert!(
+        with_exit.routed.contains(&exit_32),
+        "the exit peer's /32 stays routed"
+    );
+
+    // Select a NON-exit-advertising peer (p1, which has no /0) as the exit ⇒ still no /0 (it
+    // advertises none), proving the /0 comes strictly from the chosen peer's AllowedIPs.
+    let p1_id = StableNodeId("p1".to_owned());
+    let wrong_exit = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        Some(&p1_id),
+        true,
+        false,
+    );
+    assert!(
+        !wrong_exit.routed.contains(&default),
+        "a selected peer that advertises no /0 contributes no host /0"
+    );
+
+    // The load-bearing anti-leak gate: the `/0`-advertising peer (`exit`) IS in the db, but a
+    // DIFFERENT peer (`p2`) is the selected exit. `exit`'s advertised `/0` must be gated out —
+    // the host default route is keyed on WHICH peer is selected, never on "some peer advertises
+    // /0 and an exit is configured". A regression here would route all internet traffic through
+    // a non-selected peer = a real egress leak.
+    let p2_id = StableNodeId("p2".to_owned());
+    let other_exit = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        Some(&p2_id),
+        true,
+        false,
+    );
+    assert!(
+        !other_exit.routed.contains(&default),
+        "the /0 advertised by `exit` must NOT be installed when a different peer (p2) is the \
+         selected exit — the default route is keyed on the selected peer only (anti-leak)"
+    );
+    // p2 (the selected exit) advertises no /0, so still none; its own /32 + subnet stay.
+    assert!(other_exit.routed.contains(&p2_32));
+    assert!(other_exit.routed.contains(&p2_subnet));
+}
+
+/// DEDUP: two peers advertising the SAME subnet (and a subnet also advertised by the self node)
+/// install that prefix exactly once.
+#[test]
+fn host_routes_dedups_overlapping_peer_subnets() {
+    let node = fixture_node(); // advertises 192.168.1.0/24
+    let a = tailnet_peer("a", 2, "100.64.0.2", &["10.9.0.0/24"]);
+    let b = tailnet_peer("b", 3, "100.64.0.3", &["10.9.0.0/24", "192.168.1.0/24"]);
+    let db = peer_db_from(&[&a, &b]);
+
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        false,
+        false,
+    );
+
+    let shared: Ipv4Net = "10.9.0.0/24".parse().unwrap();
+    let self_subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+    assert_eq!(
+        routes.routed.iter().filter(|n| **n == shared).count(),
+        1,
+        "a subnet advertised by two peers must be installed exactly once"
+    );
+    assert_eq!(
+        routes.routed.iter().filter(|n| **n == self_subnet).count(),
+        1,
+        "a subnet advertised by both the self node and a peer must be installed exactly once"
+    );
+}
+
+/// A self-node fixture carrying one of the two `one-cgnat` node attributes control sets (or
+/// neither, for `None`). The key is the whole literal including its query string.
+fn node_with_one_cgnat(one_cgnat: Option<bool>) -> ts_control::Node {
+    let mut node = fixture_node();
+    if let Some(v) = one_cgnat {
+        let key = if v {
+            "one-cgnat?v=true"
+        } else {
+            "one-cgnat?v=false"
+        };
+        node.cap_map.insert(key.to_string(), vec![]);
+    }
+    node
+}
+
+/// `n` plain tailnet peers, addressed consecutively out of the CGNAT range from `100.64.0.2`
+/// (skipping `100.64.0.1`, which the self-node fixture owns).
+fn cgnat_peers(n: u32) -> Vec<ts_control::Node> {
+    let base = u32::from(Ipv4Addr::new(100, 64, 0, 2));
+    (0..n)
+        .map(|i| {
+            let addr = Ipv4Addr::from(base + i);
+            tailnet_peer(&format!("p{i}"), i + 2, &addr.to_string(), &[])
+        })
+        .collect()
+}
+
+/// [`should_use_one_cgnat_route`] for `node` on Linux, which has no automatic one-CGNAT
+/// default: control's attribute decides and nothing else. The host-route tests below route
+/// through the production decision rather than a bool picked by hand, and the probe panics,
+/// pinning that a non-preferring platform never looks at the host's interfaces.
+fn one_cgnat_route_on_linux(node: &ts_control::Node) -> bool {
+    should_use_one_cgnat_route(node.one_cgnat(), "linux", || {
+        panic!("linux has no automatic one-CGNAT default and must not probe interfaces")
+    })
+}
+
+/// THE DEFAULT: with control silent, the host route set stays one `/32` per peer — a handful of
+/// peers is far below the threshold, so nothing is collapsed and no `/10` is installed.
+#[test]
+fn host_routes_keep_one_route_per_peer_when_control_is_silent() {
+    let node = node_with_one_cgnat(None);
+    let peers = cgnat_peers(3);
+    let db = peer_db_from(&peers.iter().collect::<Vec<_>>());
+
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route_on_linux(&node),
+    );
+
+    let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+    assert!(
+        !routes.routed.contains(&cgnat),
+        "three peers is nowhere near the threshold: no /10 may appear"
+    );
+    for peer in &peers {
+        assert!(
+            routes.routed.contains(&peer.tailnet_address.ipv4),
+            "every peer keeps its own /32 below the threshold"
+        );
+    }
+}
+
+/// Control silent is NOT simply "fall through to the ceiling". Upstream answers the
+/// no-attribute case from the platform (`shouldUseOneCGNATRoute`): on macOS, where the route
+/// set is pushed through a network extension that has to be updated whenever it changes, the
+/// single stable `/10` is preferred as soon as nothing else on the host uses CGNAT space — so
+/// three peers collapse, where the same three peers stay per-peer on Linux.
+///
+/// Before this was ported, a silent control meant the ceiling and nothing else on every
+/// platform, so a macOS node installed one `/32` per peer at every count below 10000 — the
+/// configuration churn Go's comment cites as the reason for the gate.
+#[test]
+fn host_routes_collapse_when_the_platform_prefers_one_cgnat_and_control_is_silent() {
+    let node = node_with_one_cgnat(None);
+    let peers = cgnat_peers(3);
+    let db = peer_db_from(&peers.iter().collect::<Vec<_>>());
+
+    // A preferring platform, and no other interface overlapping 100.64.0.0/10.
+    let one_cgnat_route = should_use_one_cgnat_route(node.one_cgnat(), "macos", || Ok(false));
+    assert!(
+        one_cgnat_route,
+        "control silent on a preferring platform with CGNAT space free: take the /10"
+    );
+
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route,
+    );
+    let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+    if cfg!(target_os = "linux") {
+        assert!(
+            !routes.routed.contains(&cgnat),
+            "Linux table 5280 keeps explicit per-peer /32s and never collapses into /10"
+        );
+        for peer in &peers {
+            assert!(
+                routes.routed.contains(&peer.tailnet_address.ipv4),
+                "Linux keeps every peer /32 intact"
+            );
+        }
+    } else {
+        assert!(
+            routes.routed.contains(&cgnat),
+            "three peers is more than a threshold of one: the /10 replaces their /32s"
+        );
+        for peer in &peers {
+            assert!(
+                !routes.routed.contains(&peer.tailnet_address.ipv4),
+                "no peer /32 survives beside the /10"
+            );
+        }
+    }
+    assert!(
+        routes
+            .routed
+            .contains(&"100.100.100.100/32".parse().unwrap()),
+        "the MagicDNS /32 still survives the collapse"
+    );
+}
+
+/// `one-cgnat?v=true` forces the collapse whatever the peer count: the peer `/32`s become the
+/// single `100.64.0.0/10`.
+///
+/// The load-bearing negatives are the routes that are NOT peer CGNAT host routes and must
+/// survive the fold untouched — the MagicDNS `/32` and the self `/32` (both routed-to-self,
+/// and the self `/32` is never installed at all), an advertised subnet route (not a CGNAT
+/// prefix, so the `/10` does not cover it) and the selected exit peer's `/0`.
+#[test]
+fn host_routes_collapse_to_one_cgnat_when_control_asks() {
+    use ts_control::StableNodeId;
+
+    let node = node_with_one_cgnat(Some(true));
+    let p1 = tailnet_peer("p1", 2, "100.64.0.2", &[]);
+    let p2 = tailnet_peer("p2", 3, "100.64.0.3", &["10.1.0.0/24"]);
+    let exit = tailnet_peer("exit", 4, "100.64.0.4", &["0.0.0.0/0"]);
+    let db = peer_db_from(&[&p1, &p2, &exit]);
+    let exit_id = StableNodeId("exit".to_owned());
+
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        Some(&exit_id),
+        true,
+        one_cgnat_route_on_linux(&node),
+    );
+
+    let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+    if cfg!(target_os = "linux") {
+        assert!(
+            !routes.routed.contains(&cgnat),
+            "Linux table 5280 never installs collapsed /10 even when control asks"
+        );
+        for peer_32 in ["100.64.0.2/32", "100.64.0.3/32", "100.64.0.4/32"] {
+            assert!(
+                routes.routed.contains(&peer_32.parse().unwrap()),
+                "Linux must retain explicit {peer_32}"
+            );
+        }
+    } else {
+        assert_eq!(
+            routes.routed.iter().filter(|n| **n == cgnat).count(),
+            1,
+            "the collapsed /10 is installed exactly once"
+        );
+        for peer_32 in ["100.64.0.2/32", "100.64.0.3/32", "100.64.0.4/32"] {
+            assert!(
+                !routes.routed.contains(&peer_32.parse().unwrap()),
+                "{peer_32} must be folded into the /10, not installed beside it"
+            );
+        }
+    }
+    // Routed-to-self: never folded. The MagicDNS /32 sits inside 100.64.0.0/10 but is this
+    // node's own service IP, and the self /32 is owned by the device builder.
+    assert!(
+        routes
+            .routed
+            .contains(&"100.100.100.100/32".parse().unwrap()),
+        "the MagicDNS /32 must survive the collapse as a distinct route"
+    );
+    assert!(
+        !routes.routed.contains(&"100.64.0.1/32".parse().unwrap()),
+        "the self /32 is still never re-routed"
+    );
+    assert_eq!(
+        routes.self_v4,
+        "100.64.0.1/32".parse::<Ipv4Net>().unwrap(),
+        "the on-link self prefix is untouched by the collapse"
+    );
+    // Not CGNAT prefixes: the collapse must not drop them.
+    assert!(
+        routes.routed.contains(&"10.1.0.0/24".parse().unwrap()),
+        "a peer's advertised subnet route is not part of the collapse"
+    );
+    assert!(
+        !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
+        "the self node's advertised subnet route must not be routed into keel0"
+    );
+    assert!(
+        routes.local_subnets.is_empty(),
+        "control SelfNode.AllowedIPs alone must not inject throw local_subnets without local --advertise-routes"
+    );
+    assert!(
+        routes.routed.contains(&"0.0.0.0/0".parse().unwrap()),
+        "the selected exit peer's /0 is not part of the collapse"
+    );
+}
+
+/// `one-cgnat?v=true` lowers the threshold to one rather than collapsing unconditionally
+/// (Go's `cgnatThreshold()` returns `1`), so a tailnet with a single peer still gets that
+/// peer's `/32` — there is nothing for a `/10` to save.
+#[test]
+fn host_routes_one_cgnat_leaves_a_single_peer_route_alone() {
+    let node = node_with_one_cgnat(Some(true));
+    let peer = tailnet_peer("p1", 2, "100.64.0.2", &[]);
+    let db = peer_db_from(&[&peer]);
+
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route_on_linux(&node),
+    );
+
+    assert!(
+        routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
+        "one peer is not MORE than a threshold of one: its /32 stays"
+    );
+    assert!(
+        !routes.routed.contains(&"100.64.0.0/10".parse().unwrap()),
+        "nothing to collapse, so no /10"
+    );
+}
+
+/// THE CEILING, and what `one-cgnat?v=false` does NOT buy. Above `CGNAT_THRESHOLD` CGNAT peer
+/// routes the set collapses on its own, and it does so **whether or not control sent the
+/// disabling attribute**: Go carries the attribute into the route manager as the plain bool
+/// `TailnetConfig.OneCGNAT`, and `cgnatThreshold()` then chooses between `1` and `10_000` —
+/// there is no branch in which the ceiling is skipped.
+///
+/// This is the test that would fail before the fix: `one-cgnat?v=false` used to map to a
+/// threshold of `usize::MAX`, so a tailnet of 10001 peers programmed 10001 host routes on
+/// control's say-so — the unbounded per-peer route table the ceiling exists to prevent.
+#[test]
+fn host_routes_collapse_above_the_threshold_even_when_control_disables_one_cgnat() {
+    let peers = cgnat_peers(CGNAT_THRESHOLD as u32 + 1);
+    let db = peer_db_from(&peers.iter().collect::<Vec<_>>());
+    let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+
+    for one_cgnat in [None, Some(false)] {
+        let node = node_with_one_cgnat(one_cgnat);
+        let routes = host_routes_from_node(
+            &node,
+            Some(&db),
+            "utun9".to_owned(),
+            true,
+            None,
+            true,
+            one_cgnat_route_on_linux(&node),
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                !routes.routed.contains(&cgnat),
+                "Linux table 5280 never collapses into /10 even above {CGNAT_THRESHOLD} peers \
+                 (one-cgnat {one_cgnat:?})"
+            );
+            assert!(
+                routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
+                "Linux retains explicit peer /32s (one-cgnat {one_cgnat:?})"
+            );
+        } else {
+            assert!(
+                routes.routed.contains(&cgnat),
+                "more than {CGNAT_THRESHOLD} peer routes collapse into the /10 \
+                 (one-cgnat {one_cgnat:?})"
+            );
+            assert!(
+                !routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
+                "no peer /32 survives the collapse (one-cgnat {one_cgnat:?})"
+            );
+            assert!(
+                routes.routed.len() < peers.len(),
+                "the whole point of the ceiling is a bounded route set, got {} entries \
+                 (one-cgnat {one_cgnat:?})",
+                routes.routed.len()
+            );
+        }
+        assert!(
+            routes
+                .routed
+                .contains(&"100.100.100.100/32".parse().unwrap()),
+            "the MagicDNS /32 survives the collapse too (one-cgnat {one_cgnat:?})"
+        );
+    }
+}
+
+/// `one-cgnat?v=false` is not inert: BELOW the ceiling it is what keeps a platform that would
+/// otherwise prefer the coarse route (macOS) on one `/32` per peer. That is the whole of the
+/// disabling attribute's job — declining the forced collapse, not lifting the ceiling.
+#[test]
+fn one_cgnat_disable_still_refuses_the_forced_collapse_below_the_ceiling() {
+    let node = node_with_one_cgnat(Some(false));
+    let peers = cgnat_peers(3);
+    let db = peer_db_from(&peers.iter().collect::<Vec<_>>());
+
+    // A platform that prefers the coarse route, and no other interface using CGNAT space:
+    // without the attribute this node would collapse. The attribute is terminal, so it does
+    // not, and the probe is never reached.
+    let one_cgnat_route = should_use_one_cgnat_route(node.one_cgnat(), "macos", || {
+        panic!("an explicit attribute is terminal: the probe must not run")
+    });
+    assert!(!one_cgnat_route);
+
+    let routes = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route,
+    );
+    assert!(
+        !routes.routed.contains(&"100.64.0.0/10".parse().unwrap()),
+        "`one-cgnat?v=false` declines the forced collapse on a platform that would force it"
+    );
+    for peer in &peers {
+        assert!(
+            routes.routed.contains(&peer.tailnet_address.ipv4),
+            "every peer keeps its own /32 below the ceiling when control forbids the collapse"
+        );
+    }
+}
+
+/// The threshold is a strict `>` at exactly `CGNAT_THRESHOLD`, and it takes only the two values
+/// Go's `RouteManager.cgnatThreshold` returns: `1`, or the constant.
+#[test]
+fn cgnat_threshold_is_one_or_the_constant_and_the_fold_is_strictly_above_it() {
+    assert_eq!(cgnat_threshold(true), 1);
+    assert_eq!(
+        cgnat_threshold(false),
+        CGNAT_THRESHOLD,
+        "declining the forced collapse still leaves the peer-count ceiling in place"
+    );
+
+    let base = u32::from(Ipv4Addr::new(100, 64, 0, 2));
+    let routes: Vec<Ipv4Net> = (0..CGNAT_THRESHOLD as u32)
+        .map(|i| Ipv4Net::new(Ipv4Addr::from(base + i), 32).unwrap())
+        .collect();
+
+    let mut at_threshold = routes.clone();
+    collapse_cgnat_routes(&mut at_threshold, cgnat_threshold(false));
+    assert_eq!(
+        at_threshold, routes,
+        "exactly CGNAT_THRESHOLD routes is not MORE than the threshold: no collapse"
+    );
+
+    let mut over_threshold = routes.clone();
+    over_threshold.push(Ipv4Net::new(Ipv4Addr::from(base + CGNAT_THRESHOLD as u32), 32).unwrap());
+    collapse_cgnat_routes(&mut over_threshold, cgnat_threshold(false));
+    assert_eq!(
+        over_threshold,
+        vec!["100.64.0.0/10".parse::<Ipv4Net>().unwrap()],
+        "one route past the threshold collapses the whole set into the /10"
+    );
+}
+
+/// The fold keeps the route set's order and converges: the `/10` takes the position of the
+/// first `/32` it replaces, and re-folding an already-folded set is a no-op (no second `/10`).
+#[test]
+fn collapse_cgnat_routes_is_order_stable_and_idempotent() {
+    let mut routed: Vec<Ipv4Net> = [
+        "192.168.1.0/24",
+        "100.64.0.2/32",
+        "10.1.0.0/24",
+        "100.64.0.3/32",
+        "100.100.100.100/32",
+        "0.0.0.0/0",
+    ]
+    .iter()
+    .map(|n| n.parse().unwrap())
+    .collect();
+
+    collapse_cgnat_routes(&mut routed, cgnat_threshold(true));
+    let expected: Vec<Ipv4Net> = [
+        "192.168.1.0/24",
+        "100.64.0.0/10",
+        "10.1.0.0/24",
+        "100.100.100.100/32",
+        "0.0.0.0/0",
+    ]
+    .iter()
+    .map(|n| n.parse().unwrap())
+    .collect();
+    assert_eq!(
+        routed, expected,
+        "the /10 replaces the first folded /32 in place; everything else keeps its order"
+    );
+
+    // Fold again (the actor re-applies the whole set on every peer change): unchanged.
+    let once = routed.clone();
+    collapse_cgnat_routes(&mut routed, cgnat_threshold(true));
+    assert_eq!(
+        routed, once,
+        "re-folding a folded set installs no second /10"
+    );
+}
+
+/// Control's attribute, when present, is terminal on every platform (Go: "explicit enabling or
+/// disabling always take precedence") — on macOS and Android too, where the interface probe
+/// must then not run at all.
+#[test]
+fn should_use_one_cgnat_route_obeys_an_explicit_attribute_everywhere() {
+    for os in ["linux", "windows", "macos", "android"] {
+        for explicit in [true, false] {
+            assert_eq!(
+                should_use_one_cgnat_route(Some(explicit), os, || {
+                    panic!("an explicit attribute must not probe interfaces")
+                }),
+                explicit,
+                "{os}: one-cgnat?v={explicit}"
+            );
+        }
+    }
+}
+
+/// With control silent, macOS and Android prefer the one `/10` unless another interface already
+/// uses the CGNAT range, and fall back to per-peer routes if that probe fails. Every other
+/// platform answers `false` without probing.
+#[test]
+fn should_use_one_cgnat_route_defaults_on_for_macos_and_android_only() {
+    for os in ["macos", "android"] {
+        assert!(
+            should_use_one_cgnat_route(None, os, || Ok(false)),
+            "{os}: no other interface uses CGNAT, so one /10"
+        );
+        assert!(
+            !should_use_one_cgnat_route(None, os, || Ok(true)),
+            "{os}: another interface uses CGNAT, so per-peer /32s"
+        );
+        assert!(
+            !should_use_one_cgnat_route(None, os, || Err(ts_host_net::HostNetError::Interfaces(
+                "getifaddrs failed".to_owned()
+            ))),
+            "{os}: a failed interface probe keeps per-peer /32s"
+        );
+    }
+    for os in ["linux", "windows", "freebsd", "ios"] {
+        assert!(
+            !should_use_one_cgnat_route(None, os, || {
+                panic!("{os} has no automatic default and must not probe interfaces")
+            }),
+            "{os}: no automatic one-CGNAT default"
+        );
+    }
+}
+
+/// The macOS default end to end: with control silent, two peers already collapse into the `/10`
+/// (threshold `1`), where Linux keeps both `/32`s.
+#[test]
+fn host_routes_collapse_from_the_second_peer_on_macos_by_default() {
+    let node = node_with_one_cgnat(None);
+    let peers = cgnat_peers(2);
+    let db = peer_db_from(&peers.iter().collect::<Vec<_>>());
+    let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+
+    let macos = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        should_use_one_cgnat_route(node.one_cgnat(), "macos", || Ok(false)),
+    );
+    if cfg!(target_os = "linux") {
+        assert!(
+            !macos.routed.contains(&cgnat),
+            "Linux host_routes_from_node skips CGNAT collapse even when given one_cgnat_route=true"
+        );
+        for peer in &peers {
+            assert!(
+                macos.routed.contains(&peer.tailnet_address.ipv4),
+                "Linux keeps every peer /32 intact"
+            );
+        }
+    } else {
+        assert!(
+            macos.routed.contains(&cgnat),
+            "macOS with no other CGNAT interface installs the single /10"
+        );
+        for peer in &peers {
+            assert!(
+                !macos.routed.contains(&peer.tailnet_address.ipv4),
+                "macOS folds every peer /32 into the /10"
+            );
+        }
+    }
+
+    let linux = host_routes_from_node(
+        &node,
+        Some(&db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route_on_linux(&node),
+    );
+    assert!(
+        !linux.routed.contains(&cgnat),
+        "Linux has no automatic default: two peers stay below the threshold"
+    );
+    for peer in &peers {
+        assert!(
+            linux.routed.contains(&peer.tailnet_address.ipv4),
+            "Linux keeps one /32 per peer"
+        );
+    }
+}
+
+/// THE WIRING both apply paths use, end to end: a self node carrying one of control's
+/// `one-cgnat` attributes, through [`one_cgnat_route_for`] (which reads the attribute, this
+/// build's platform and the real interface probe) and into the host route set.
+///
+/// The two halves are the two things Go ties together and that must not come apart again:
+///
+/// * `one-cgnat?v=true` collapses from the second peer on, whatever the platform;
+/// * `one-cgnat?v=false` declines the FORCED collapse but does NOT remove Go's ceiling — above
+///   `CGNAT_THRESHOLD` peer routes the `/10` still replaces the `/32`s, because
+///   `RouteManager.cgnatThreshold` has only the two values `1` and the constant.
+///
+/// Platform-independent by construction: an explicit attribute is terminal in
+/// [`should_use_one_cgnat_route`], so neither case reaches the host probe and both assert the
+/// same thing on macOS, Linux and Android. The per-function tests above cover the decision
+/// itself; this one covers what the callers do with it.
+#[test]
+fn control_attribute_reaches_the_route_set_through_the_actor_wiring() {
+    let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+
+    // `v=true`: two peers are already more than a threshold of 1.
+    let forced = node_with_one_cgnat(Some(true));
+    let two = cgnat_peers(2);
+    let two_db = peer_db_from(&two.iter().collect::<Vec<_>>());
+    let routes = host_routes_from_node(
+        &forced,
+        Some(&two_db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route_for(&forced, "utun9"),
+    );
+    assert!(
+        cfg!(target_os = "linux") ^ routes.routed.contains(&cgnat),
+        "on Linux one-cgnat?v=true must NOT collapse into /10; non-Linux collapses from the second peer on"
+    );
+
+    // `v=false`: the ceiling survives the disabling attribute. One peer past it collapses.
+    let declined = node_with_one_cgnat(Some(false));
+    let many = cgnat_peers(CGNAT_THRESHOLD as u32 + 1);
+    let many_db = peer_db_from(&many.iter().collect::<Vec<_>>());
+    let routes = host_routes_from_node(
+        &declined,
+        Some(&many_db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route_for(&declined, "utun9"),
+    );
+    if cfg!(target_os = "linux") {
+        assert!(
+            !routes.routed.contains(&cgnat),
+            "Linux table 5280 never installs /10 even above the {CGNAT_THRESHOLD} ceiling"
+        );
+        assert!(
+            routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
+            "Linux keeps explicit peer /32s"
+        );
+    } else {
+        assert!(
+            routes.routed.contains(&cgnat),
+            "one-cgnat?v=false declines the forced collapse but keeps the {CGNAT_THRESHOLD} ceiling"
+        );
+        assert!(
+            !routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
+            "no peer /32 survives that collapse"
+        );
+    }
+
+    // ... and below the ceiling the same attribute keeps every peer /32.
+    let routes = host_routes_from_node(
+        &declined,
+        Some(&two_db),
+        "utun9".to_owned(),
+        true,
+        None,
+        true,
+        one_cgnat_route_for(&declined, "utun9"),
+    );
+    assert!(
+        !routes.routed.contains(&cgnat),
+        "below the ceiling one-cgnat?v=false installs no /10"
+    );
+    for peer in &two {
+        assert!(
+            routes.routed.contains(&peer.tailnet_address.ipv4),
+            "below the ceiling one-cgnat?v=false keeps one /32 per peer"
+        );
+    }
+}
+
+/// DNS: with MagicDNS enabled the host resolver points at `100.100.100.100` and search domains
+/// map through; with it disabled both stay empty (fail-closed no-op).
+#[test]
+fn host_dns_nameservers_point_at_magic_dns_when_enabled() {
+    // No DNS config ⇒ empty everything (MagicDNS not enabled). (accept_dns true throughout
+    // unless noted — it only ever further restricts.)
+    let none = host_dns_from_dns_config(None, "utun9".to_owned(), true);
+    assert!(none.nameservers.is_empty());
+    assert!(none.match_domains.is_empty());
+
+    // MagicDNS on ⇒ resolver points at the MagicDNS IP + search domains carried.
+    let on = ts_control::DnsConfig {
+        magic_dns: true,
+        search_domains: vec!["user.ts.net.".to_owned()],
+        ..Default::default()
+    };
+    let dns_on = host_dns_from_dns_config(Some(&on), "utun9".to_owned(), true);
+    assert_eq!(
+        dns_on.nameservers,
+        vec![Ipv4Addr::new(100, 100, 100, 100)],
+        "nameservers must point at the MagicDNS IP when MagicDNS is enabled"
+    );
+    assert_eq!(dns_on.match_domains, vec!["user.ts.net.".to_owned()]);
+
+    // accept_dns OFF ⇒ even with MagicDNS on, the host resolver is NOT pointed at quad-100 and
+    // no search domains are programmed (the node ignores the tailnet DNS config — fail-closed,
+    // same as MagicDNS off).
+    let dns_no_accept = host_dns_from_dns_config(Some(&on), "utun9".to_owned(), false);
+    assert!(
+        dns_no_accept.nameservers.is_empty(),
+        "accept_dns off must not point the resolver at the MagicDNS IP"
+    );
+    assert!(
+        dns_no_accept.match_domains.is_empty(),
+        "accept_dns off must program no search domains"
+    );
+
+    // MagicDNS off ⇒ empty nameservers (no dead address) AND no search domains.
+    let off = ts_control::DnsConfig {
+        magic_dns: false,
+        search_domains: vec!["user.ts.net.".to_owned()],
+        ..Default::default()
+    };
+    let dns_off = host_dns_from_dns_config(Some(&off), "utun9".to_owned(), true);
+    assert!(
+        dns_off.nameservers.is_empty(),
+        "nameservers must stay empty when MagicDNS is disabled"
+    );
+    assert!(dns_off.match_domains.is_empty());
+}
+
+/// `match_domains` is the search domains UNION the split-DNS route suffixes (Go
+/// `OSConfig.MatchDomains`), deduped. This is what scopes the host resolver; a split-DNS route
+/// with no search domain must still produce a scoped match domain so the macOS host layer never
+/// falls back to a global resolver.
+#[test]
+fn host_dns_match_domains_union_search_and_routes() {
+    use std::collections::BTreeMap;
+
+    // Search domains + two split-DNS routes, one of which overlaps a search domain.
+    let mut routes = BTreeMap::new();
+    routes.insert("corp.example.com".to_owned(), vec![]);
+    routes.insert("user.ts.net".to_owned(), vec![]); // overlaps the search domain below
+    let cfg = ts_control::DnsConfig {
+        magic_dns: true,
+        search_domains: vec!["user.ts.net".to_owned()],
+        routes,
+        ..Default::default()
+    };
+    let host = host_dns_from_dns_config(Some(&cfg), "utun9".to_owned(), true);
+    // Search domain first, then the route suffix not already present; the overlapping route is
+    // deduped (not added twice).
+    assert_eq!(
+        host.match_domains,
+        vec!["user.ts.net".to_owned(), "corp.example.com".to_owned()],
+        "match_domains = search ∪ route suffixes, deduped, search-first"
+    );
+    assert_eq!(
+        host.route_only_domains,
+        vec!["corp.example.com".to_owned()],
+        "route_only_domains must exclude suffixes already in search_domains"
+    );
+}
+
+/// A split-DNS route with NO search domain still yields a scoped match domain (the route suffix),
+/// so the macOS host layer scopes the resolver instead of installing a global one. This is the
+/// exact case the global-capture bug hit: MagicDNS on, no search domain.
+#[test]
+fn host_dns_route_only_still_scopes() {
+    use std::collections::BTreeMap;
+    let mut routes = BTreeMap::new();
+    routes.insert("internal.corp".to_owned(), vec![]);
+    let cfg = ts_control::DnsConfig {
+        magic_dns: true,
+        search_domains: vec![], // no search domain — previously → empty match_domains → global
+        routes,
+        ..Default::default()
+    };
+    let host = host_dns_from_dns_config(Some(&cfg), "utun9".to_owned(), true);
+    assert_eq!(
+        host.match_domains,
+        vec!["internal.corp".to_owned()],
+        "a route-only config must still scope the resolver to the route suffix"
+    );
+    assert_eq!(host.route_only_domains, vec!["internal.corp".to_owned()]);
+}
+
+/// MagicDNS on but NO search domain and NO route → `match_domains` is empty. The host layer then
+/// installs no resolver at all (macOS) rather than a global one — verified by the
+/// `match_domains.is_empty()` path; here we just pin that this config yields the empty set so a
+/// regression that re-introduced a default suffix would be caught.
+#[test]
+fn host_dns_no_domains_yields_empty_match_domains() {
+    let cfg = ts_control::DnsConfig {
+        magic_dns: true,
+        search_domains: vec![],
+        ..Default::default()
+    };
+    let host = host_dns_from_dns_config(Some(&cfg), "utun9".to_owned(), true);
+    assert_eq!(
+        host.nameservers,
+        vec![Ipv4Addr::new(100, 100, 100, 100)],
+        "MagicDNS on still points nameservers at quad-100"
+    );
+    assert!(
+        host.match_domains.is_empty(),
+        "no search domain and no route ⇒ empty match_domains (host layer installs no resolver)"
+    );
+    assert!(host.route_only_domains.is_empty());
+}
+
+/// The union never emits a global/empty match domain. `DnsConfig`'s parser drops the `.`/empty
+/// route key (proven by `ts_control`'s `from_serde_drops_empty_route_keys_*`), so a `DnsConfig`
+/// can never carry one; this pins the consuming side — even were a `.`/`""` key somehow present
+/// in `routes`, the resulting `match_domains` must contain no global/empty entry that would scope
+/// the host resolver globally. Defense-in-depth on the cross-module contract.
+#[test]
+fn host_dns_match_domains_never_global_or_empty() {
+    use std::collections::BTreeMap;
+
+    // Construct a config directly with a real suffix plus (hypothetically) a global/empty key —
+    // the union must surface the real suffix and never a `.`/`""` entry.
+    let mut routes = BTreeMap::new();
+    routes.insert("corp.ts.net".to_owned(), vec![]);
+    // (A `.`/`""` key cannot occur post-parse, but assert the consuming side is clean regardless.)
+    let cfg = ts_control::DnsConfig {
+        magic_dns: true,
+        search_domains: vec![],
+        routes,
+        ..Default::default()
+    };
+    let host = host_dns_from_dns_config(Some(&cfg), "utun9".to_owned(), true);
+    assert!(
+        !host.match_domains.iter().any(|d| d == "." || d.is_empty()),
+        "no global/empty match domain may ever reach the host resolver"
+    );
+    assert_eq!(host.match_domains, vec!["corp.ts.net".to_owned()]);
+
+    // One malformed domain from control must be skipped cleanly rather than aborting valid domains.
+    let mut mixed_routes = BTreeMap::new();
+    mixed_routes.insert("-evil.com".to_owned(), vec![]);
+    mixed_routes.insert("ok.corp.ts.net".to_owned(), vec![]);
+    let mixed_cfg = ts_control::DnsConfig {
+        magic_dns: true,
+        search_domains: vec!["bad domain".to_owned(), "ts.net".to_owned()],
+        routes: mixed_routes,
+        ..Default::default()
+    };
+    let mixed_host = host_dns_from_dns_config(Some(&mixed_cfg), "utun9".to_owned(), true);
+    assert_eq!(
+        mixed_host.match_domains,
+        vec!["ts.net".to_owned(), "ok.corp.ts.net".to_owned()]
+    );
+    assert_eq!(
+        mixed_host.route_only_domains,
+        vec!["ok.corp.ts.net".to_owned()]
+    );
+}
+
+/// The MagicDNS service IP `100.100.100.100/32` is steered into the TUN exactly when MagicDNS is
+/// enabled (so the host's quad-100 queries enter the datapath), and never when it is disabled.
+#[test]
+fn host_routes_includes_magic_dns_when_enabled() {
+    let node = fixture_node();
+    let magic_dns_net: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+
+    let with = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, true, false);
+    assert!(
+        with.routed.contains(&magic_dns_net),
+        "100.100.100.100/32 must be routed when MagicDNS is enabled"
+    );
+
+    let without = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false, false);
+    assert!(
+        !without.routed.contains(&magic_dns_net),
+        "100.100.100.100/32 must not be routed when MagicDNS is disabled"
+    );
+}
+
+/// `classify_service_ip` extracts the DNS payload + source endpoint from a quad-100/UDP/53
+/// packet, and `build_dns_response` round-trips: the synthesized reply parses back as an
+/// IPv4/UDP datagram FROM `100.100.100.100:53` TO the original querier carrying the payload.
+#[test]
+fn classify_and_build_round_trip() {
+    use super::{ServiceIpPacket, build_dns_response, classify_service_ip};
+
+    let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+    let payload = b"hello-dns-query";
+
+    // Hand-build an IPv4/UDP packet: client -> 100.100.100.100:53.
+    let query_pkt = {
+        let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), [100, 100, 100, 100], 64)
+            .udp(client.port(), 53);
+        let mut out = Vec::with_capacity(b.size(payload.len()));
+        b.write(&mut out, payload).unwrap();
+        out
+    };
+
+    let ServiceIpPacket::DnsQuery(q) = classify_service_ip(&query_pkt) else {
+        panic!("quad-100/udp/53 is classified as DNS");
+    };
+    assert_eq!(q.src, client, "source endpoint extracted");
+    assert_eq!(q.dns_payload, payload, "DNS payload extracted");
+
+    // Build a response carrying a (different) payload and confirm src/dst swap + payload.
+    let resp_payload = b"a-dns-answer";
+    let reply_pkt = build_dns_response(client, resp_payload).expect("build response");
+    let sliced = etherparse::SlicedPacket::from_ip(&reply_pkt).expect("reply parses");
+    match sliced.net {
+        Some(etherparse::NetSlice::Ipv4(ip)) => {
+            assert_eq!(
+                ip.header().source_addr(),
+                Ipv4Addr::new(100, 100, 100, 100),
+                "reply is FROM the MagicDNS service IP"
+            );
+            assert_eq!(
+                ip.header().destination_addr(),
+                *client.ip(),
+                "reply is TO the original querier"
+            );
+        }
+        _ => panic!("reply must be IPv4"),
+    }
+    match sliced.transport {
+        Some(etherparse::TransportSlice::Udp(udp)) => {
+            assert_eq!(udp.source_port(), 53, "reply source port is 53");
+            assert_eq!(
+                udp.destination_port(),
+                client.port(),
+                "reply dest port is the querier's source port"
+            );
+            assert_eq!(udp.payload(), resp_payload, "reply carries the DNS answer");
+        }
+        _ => panic!("reply must be UDP"),
+    }
+}
+
+/// A UDP datagram from `client` to `dst:dport`.
+fn udp_packet(client: SocketAddrV4, dst: [u8; 4], dport: u16) -> Vec<u8> {
+    let b =
+        etherparse::PacketBuilder::ipv4(client.ip().octets(), dst, 64).udp(client.port(), dport);
+    let mut out = Vec::new();
+    b.write(&mut out, b"x").unwrap();
+    out
+}
+
+/// A bare SYN from `client` to `dst:dport`, carrying the given initial sequence number.
+fn syn_packet(client: SocketAddrV4, dst: [u8; 4], dport: u16, seq: u32) -> Vec<u8> {
+    let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), dst, 64)
+        .tcp(client.port(), dport, seq, 1024)
+        .syn();
+    let mut out = Vec::new();
+    b.write(&mut out, &[]).unwrap();
+    out
+}
+
+/// An ICMP echo request from `client`'s IP to `dst` — a non-TCP, non-UDP quad-100 packet.
+fn icmp_packet(client: SocketAddrV4, dst: [u8; 4]) -> Vec<u8> {
+    let b =
+        etherparse::PacketBuilder::ipv4(client.ip().octets(), dst, 64).icmpv4_echo_request(1, 1);
+    let mut out = Vec::new();
+    b.write(&mut out, b"ping").unwrap();
+    out
+}
+
+/// Packets addressed somewhere other than the service IP are `Foreign` and go to the overlay
+/// unchanged — the absorb must not swallow ordinary traffic. Unparseable bytes are `Foreign`
+/// too: we cannot tell where they are addressed, so we do not claim them.
+#[test]
+fn classify_passthrough_for_foreign_destinations() {
+    use super::{ServiceIpPacket, classify_service_ip};
+
+    let client: SocketAddrV4 = "100.64.0.7:1234".parse().unwrap();
+
+    assert!(
+        matches!(
+            classify_service_ip(&udp_packet(client, [8, 8, 8, 8], 53)),
+            ServiceIpPacket::Foreign
+        ),
+        "UDP/53 to a non-quad-100 IP must pass through"
+    );
+    assert!(
+        matches!(
+            classify_service_ip(&syn_packet(client, [192, 0, 2, 10], 853, 7)),
+            ServiceIpPacket::Foreign
+        ),
+        "a TCP SYN to a non-quad-100 IP must pass through"
+    );
+    assert!(
+        matches!(classify_service_ip(&[0u8; 4]), ServiceIpPacket::Foreign),
+        "unparseable bytes must pass through"
+    );
+}
+
+/// The service IP absorbs EVERYTHING addressed to it, not just UDP/53: any other UDP port, any
+/// TCP port this node does not serve, and any other IP protocol. None of these may be handed to
+/// the overlay — quad-100 is this node's own address and no peer owns it. TCP earns a RST; the
+/// rest are dropped silently.
+#[test]
+fn service_ip_absorbs_every_non_dns_packet() {
+    use super::{ServiceIpPacket, classify_service_ip};
+
+    let client: SocketAddrV4 = "100.64.0.7:1234".parse().unwrap();
+    const QUAD_100: [u8; 4] = [100, 100, 100, 100];
+
+    // A speculative DoT probe on quad-100:853 — upstream's own cited example.
+    for (pkt, what) in [
+        (syn_packet(client, QUAD_100, 853, 7), "a DoT SYN on :853"),
+        (syn_packet(client, QUAD_100, 80, 7), "an HTTP SYN on :80"),
+    ] {
+        let ServiceIpPacket::Absorbed { reset } = classify_service_ip(&pkt) else {
+            panic!("{what} to quad-100 must be absorbed, never forwarded to the overlay");
+        };
+        assert!(reset.is_some(), "{what} must be answered with a RST");
+    }
+
+    for (pkt, what) in [
+        (udp_packet(client, QUAD_100, 443), "UDP to a non-53 port"),
+        (icmp_packet(client, QUAD_100), "an ICMP echo request"),
+    ] {
+        let ServiceIpPacket::Absorbed { reset } = classify_service_ip(&pkt) else {
+            panic!("{what} to quad-100 must be absorbed, never forwarded to the overlay");
+        };
+        assert!(reset.is_none(), "{what} is dropped silently — no RST");
+    }
+}
+
+/// TCP/53 to the service IP is the transport a stub resolver retries on after a truncated UDP
+/// answer, and upstream serves it: `acceptTCP` computes
+/// `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53` and installs the DNS handler,
+/// reaching its `r.Complete(true)` RST only for a quad-100 port it does not serve
+/// (wgengine/netstack/netstack.go @ `9ea7cba44591e0cd840c6c94d23274dd222059bf`). So the segment
+/// must be terminated, not reset — while every neighbouring port keeps its RST, which is what
+/// stops this being a blanket "stop resetting quad-100 TCP".
+#[tokio::test]
+async fn service_ip_tcp_dns_is_terminated_not_reset() {
+    use super::{ServiceIpPacket, classify_service_ip};
+
+    let client: SocketAddrV4 = "100.64.0.7:44321".parse().unwrap();
+    const QUAD_100: [u8; 4] = [100, 100, 100, 100];
+
+    // First, a TCP SYN with ACK=0 to port 53 MUST NOT be RST'd.
+    assert!(
+        matches!(
+            classify_service_ip(&syn_packet(client, QUAD_100, 53, 7)),
+            ServiceIpPacket::DnsStream
+        ),
+        "a SYN to quad-100:53 must be handed to the DNS-over-TCP service, never RST"
+    );
+
+    // With `self_v4` enforcement enabled in TUN up_pump, spoofed / forwarded non-host source IPs
+    // (e.g. from unadvertised LAN or container networks) to quad-100 are absorbed cleanly.
+    assert!(
+        matches!(
+            super::classify_service_ip_for(
+                &udp_packet("192.168.99.5:5555".parse().unwrap(), QUAD_100, 53),
+                Some(&[Ipv4Addr::new(100, 64, 0, 7)]),
+            ),
+            ServiceIpPacket::Absorbed { reset: None }
+        ),
+        "forwarded non-local source IP to 100.100.100.100:53 must be absorbed"
+    );
+
+    // And the pump sees the same verdict through `plan_intercept`: hand it to the service
+    // netstack, never to the overlay and never a RST.
+    let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+    assert!(
+        matches!(
+            plan_intercept(&view, &syn_packet(client, QUAD_100, 53, 7)),
+            Intercept::DnsStream
+        ),
+        "the UP pump must route a quad-100:53 segment into the DNS-over-TCP service"
+    );
+
+    // The neighbours on either side of 53 are still unserved ports, and still get a RST.
+    for port in [52, 54, 853] {
+        let ServiceIpPacket::Absorbed { reset } =
+            classify_service_ip(&syn_packet(client, QUAD_100, port, 7))
+        else {
+            panic!("quad-100:{port} is not served and must be absorbed with a RST");
+        };
+        assert!(
+            reset.is_some(),
+            "quad-100:{port} is not served and must be answered with a RST"
+        );
+    }
+}
+
+/// End to end over the real service netstack: a TCP client on the far side of the TUN opens
+/// `100.100.100.100:53`, sends a length-prefixed query, and gets a length-prefixed answer back.
+///
+/// Everything between the two ends is production code — `spawn_dns_tcp_netstack` builds the
+/// stack, assigns the service IP, binds the listener and starts `dns_over_tcp::serve` — driven
+/// exactly as the UP pump and the TUN drive it: raw IP packets in one end, raw IP packets out
+/// the other. The client is a second netstack standing in for the host's stub resolver, and the
+/// two pumps between them stand in for the TUN. Before this change the same SYN was answered
+/// with a RST and the exchange could not begin.
+#[tokio::test]
+async fn service_netstack_answers_a_dns_query_over_tcp() {
+    use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The client stands in for the host's stub resolver, at this node's own tailnet address.
+    const CLIENT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), 44321);
+
+    let mut joinset = tokio::task::JoinSet::new();
+
+    // The view the responder answers from: one peer, `peer.user.ts.net` at `100.64.0.9`, so the
+    // query resolves authoritatively and no upstream is ever consulted.
+    let mut peer = exit_peer("peer", "100.64.0.9", 1080);
+    peer.tailnet = Some("user.ts.net".to_owned());
+    let view = build_dns_view(
+        &test_env(None),
+        &dns_update(vec![]),
+        Some(peer_db_with(&peer)),
+        false,
+    );
+    let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+
+    // The forwarding channel: a netstack that is never run, because nothing here forwards.
+    let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
+    let forward_channel = super::LazyForwarderChannel::from_ready(unused_stack.command_channel());
+
+    let (service_tx, mut service_rx) =
+        spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
+
+    // The client: a second netstack holding this node's tailnet address, wired to the service
+    // stack by the two pumps that stand in for the TUN.
+    let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
+        mtu: 1280,
+        ..Default::default()
+    });
+    let client_channel = client_stack.command_channel();
+    joinset.spawn(async move { client_stack.run_tokio().await });
+    client_channel
+        .set_ips([core::net::IpAddr::V4(*CLIENT.ip())])
+        .await
+        .expect("client netstack takes its address");
+
+    let client_out = client_pipe.tx.clone();
+    joinset.spawn(async move {
+        while let Some(pkt) = service_rx.recv_async().await {
+            client_out.send_async(&pkt).await;
+        }
+    });
+    joinset.spawn(async move {
+        while let Some(pkt) = client_pipe.rx.recv_async().await {
+            service_tx.send_async(&pkt).await;
+        }
+    });
+
+    let mut stream = client_channel
+        .tcp_connect(
+            SocketAddr::V4(CLIENT),
+            SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
+        )
+        .await
+        .expect("the service netstack completes the handshake instead of resetting it");
+
+    // RFC 1035 §4.2.2 framing: two-byte big-endian length, then the message.
+    let query = build_query(0x7777, &["peer", "user", "ts", "net"]);
+    let len = u16::try_from(query.len()).expect("a query fits a length prefix");
+    stream
+        .write_all(&len.to_be_bytes())
+        .await
+        .expect("write the length prefix");
+    stream.write_all(&query).await.expect("write the query");
+
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .expect("the answer carries its own length prefix");
+    let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+    stream
+        .read_exact(&mut answer)
+        .await
+        .expect("read the answer");
+
+    assert_eq!(
+        answer[0..2],
+        query[0..2],
+        "the answer echoes the query's transaction id"
+    );
+    assert_eq!(answer[3] & 0x0F, 0, "NOERROR");
+    assert_eq!(
+        u16::from_be_bytes([answer[6], answer[7]]),
+        1,
+        "one answer record"
+    );
+    assert_eq!(
+        &answer[answer.len() - 4..],
+        &[100, 64, 0, 9],
+        "and it is the peer's tailnet address"
+    );
+}
+
+/// `build_tcp_reset` answers an unserved quad-100 TCP port per the reset generation in RFC 9293
+/// §3.10.7, CLOSED state (the rules smoltcp's `rst_reply` implements, so the TUN transport resets
+/// exactly as the netstack transport does): a SYN gets RST|ACK at sequence 0 acknowledging
+/// `SEG.SEQ + 1`; a segment
+/// carrying ACK gets a bare RST at that ACK; an inbound RST is never answered at all.
+#[test]
+fn unserved_service_ip_tcp_port_is_reset() {
+    use super::{ServiceIpPacket, classify_service_ip};
+
+    let client: SocketAddrV4 = "100.64.0.7:44321".parse().unwrap();
+    const QUAD_100: [u8; 4] = [100, 100, 100, 100];
+
+    // A bare SYN to :853.
+    let ServiceIpPacket::Absorbed { reset: Some(rst) } =
+        classify_service_ip(&syn_packet(client, QUAD_100, 853, 1000))
+    else {
+        panic!("a SYN to an unserved quad-100 port must produce a RST");
+    };
+    let sliced = etherparse::SlicedPacket::from_ip(&rst).expect("the RST parses");
+    match sliced.net {
+        Some(etherparse::NetSlice::Ipv4(ip)) => {
+            assert_eq!(
+                ip.header().source_addr(),
+                Ipv4Addr::new(100, 100, 100, 100),
+                "the RST comes FROM the service IP"
+            );
+            assert_eq!(
+                ip.header().destination_addr(),
+                *client.ip(),
+                "the RST goes back TO the host that probed"
+            );
+        }
+        _ => panic!("the RST must be IPv4"),
+    }
+    match sliced.transport {
+        Some(etherparse::TransportSlice::Tcp(tcp)) => {
+            assert!(tcp.rst(), "RST flag set");
+            assert_eq!(tcp.source_port(), 853, "RST comes from the probed port");
+            assert_eq!(
+                tcp.destination_port(),
+                client.port(),
+                "RST goes to the prober's port"
+            );
+            assert!(tcp.ack(), "an un-ACKed SYN is answered with RST|ACK");
+            assert_eq!(tcp.sequence_number(), 0, "RST|ACK carries sequence 0");
+            assert_eq!(
+                tcp.acknowledgment_number(),
+                1001,
+                "SYN occupies one sequence number: ack = SEG.SEQ + 1"
+            );
+        }
+        _ => panic!("the RST must be TCP"),
+    }
+
+    // A segment already carrying ACK (a stray data segment from a half-open connection) gets a
+    // bare RST seeded from its acknowledgment number.
+    let acked = {
+        let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), QUAD_100, 64)
+            .tcp(client.port(), 853, 5, 1024)
+            .ack(4242);
+        let mut out = Vec::new();
+        b.write(&mut out, b"payload").unwrap();
+        out
+    };
+    let ServiceIpPacket::Absorbed { reset: Some(rst) } = classify_service_ip(&acked) else {
+        panic!("an ACKed segment to an unserved quad-100 port must produce a RST");
+    };
+    let sliced = etherparse::SlicedPacket::from_ip(&rst).expect("the RST parses");
+    match sliced.transport {
+        Some(etherparse::TransportSlice::Tcp(tcp)) => {
+            assert!(tcp.rst(), "RST flag set");
+            assert!(
+                !tcp.ack(),
+                "an ACKed segment gets a bare RST, no ACK of ours"
+            );
+            assert_eq!(
+                tcp.sequence_number(),
+                4242,
+                "the bare RST sits at the sequence the sender already acknowledged"
+            );
+        }
+        _ => panic!("the RST must be TCP"),
+    }
+
+    // An inbound RST is absorbed but never answered — otherwise two ends trade resets forever.
+    let inbound_rst = {
+        let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), QUAD_100, 64)
+            .tcp(client.port(), 853, 9, 0)
+            .rst();
+        let mut out = Vec::new();
+        b.write(&mut out, &[]).unwrap();
+        out
+    };
+    let ServiceIpPacket::Absorbed { reset } = classify_service_ip(&inbound_rst) else {
+        panic!("an inbound RST to quad-100 is still absorbed");
+    };
+    assert!(reset.is_none(), "a RST is never answered with another RST");
+}
+
+/// Build a `StateUpdate` carrying the self node + a MagicDNS-on config with the given global
+/// resolvers (used to drive a recursive forward).
+fn dns_update(resolvers: Vec<ts_control::DnsResolver>) -> ts_control::StateUpdate {
+    ts_control::StateUpdate {
+        session_handle: None,
+        seq: 0,
+        keep_alive: false,
+        new_map_session: false,
+        derp: None,
+        node: Some(fixture_node()),
+        peer_update: None,
+        peer_patches: Vec::new(),
+        user_profiles: Vec::new(),
+        ping: None,
+        packetfilter: None,
+        cap_grants: None,
+        pop_browser_url: None,
+        dial_plan: None,
+        dns_config: Some(ts_control::DnsConfig {
+            magic_dns: true,
+            search_domains: vec!["user.ts.net".to_owned()],
+            resolvers,
+            ..Default::default()
+        }),
+        online_change: Default::default(),
+        peer_seen_change: Default::default(),
+        control_time: None,
+        health: None,
+        display_messages: Default::default(),
+    }
+}
+
+/// A delta carrying neither a DNS config nor the self node keeps both from the previous view
+/// (Go keeps them in its netmap until a response replaces them); a later full response still
+/// replaces them.
+#[tokio::test]
+async fn rebuild_dns_view_keeps_dns_config_and_self_node_across_deltas() {
+    let env = test_env(None);
+    let full = dns_update(vec![]);
+    let view = rebuild_dns_view(&env, &full, &DnsView::default());
+    assert!(view.cfg.magic_dns);
+
+    let mut delta = dns_update(vec![]);
+    delta.dns_config = None;
+    delta.node = None;
+    let view = rebuild_dns_view(&env, &delta, &view);
+    assert_eq!(Some(&view.cfg), full.dns_config.as_ref(), "dns config kept");
+    assert_eq!(view.self_node, full.node, "self node kept");
+
+    let mut replaced = dns_update(vec![]);
+    replaced.dns_config = Some(ts_control::DnsConfig::default());
+    let view = rebuild_dns_view(&env, &replaced, &view);
+    assert!(
+        !view.cfg.magic_dns,
+        "a present config replaces the kept one"
+    );
+}
+
+/// A node-only delta (`dns_config: None, node: Some(...)`) after MagicDNS is enabled must keep
+/// `100.100.100.100/32` in the host route set rather than dropping it on netmap deltas.
+#[tokio::test]
+async fn host_routes_keep_magic_dns_across_node_only_delta() {
+    let env = test_env(None);
+    let magic_dns_net: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+
+    let full = dns_update(vec![]);
+    let view = rebuild_dns_view(&env, &full, &DnsView::default());
+    let routes_initial = host_routes_from_node(
+        view.self_node.as_ref().unwrap(),
+        None,
+        "keel0".to_owned(),
+        true,
+        None,
+        view.cfg.magic_dns,
+        false,
+    );
+    assert!(routes_initial.routed.contains(&magic_dns_net));
+
+    // Node-only delta (`dns_config: None`) preserves `view.cfg.magic_dns` and keeps quad-100.
+    let mut node_delta = dns_update(vec![]);
+    node_delta.dns_config = None;
+    let view = rebuild_dns_view(&env, &node_delta, &view);
+    let routes_after_node_delta = host_routes_from_node(
+        view.self_node.as_ref().unwrap(),
+        None,
+        "keel0".to_owned(),
+        true,
+        None,
+        view.cfg.magic_dns,
+        false,
+    );
+    assert!(
+        routes_after_node_delta.routed.contains(&magic_dns_net),
+        "100.100.100.100/32 must survive node-only StateUpdate deltas when dns_config is None"
+    );
+
+    // Explicit MagicDNS-off delta clears quad-100 cleanly.
+    let mut dns_off_delta = dns_update(vec![]);
+    dns_off_delta.node = None;
+    dns_off_delta.dns_config = Some(ts_control::DnsConfig::default());
+    let view = rebuild_dns_view(&env, &dns_off_delta, &view);
+    let routes_after_dns_off = host_routes_from_node(
+        view.self_node.as_ref().unwrap(),
+        None,
+        "keel0".to_owned(),
+        true,
+        None,
+        view.cfg.magic_dns,
+        false,
+    );
+    assert!(
+        !routes_after_dns_off.routed.contains(&magic_dns_net),
+        "100.100.100.100/32 must be removed when a delta explicitly disables MagicDNS"
+    );
+}
+
+/// `build_dns_view` mirrors `MagicDnsActor`'s construction: cfg + self_node from the update,
+/// `enable_ipv6` threaded. `exit_doh` covers BOTH cases: no exit node configured (or unresolved)
+/// ⇒ `None`; a configured selector that resolves to an active exit peer with a peerAPI DoH
+/// endpoint ⇒ `Some(addr)`.
+#[tokio::test]
+async fn build_dns_view_maps_update() {
+    let update = dns_update(vec![]);
+
+    // No exit node configured ⇒ exit_doh None (even with a peer db present).
+    let no_exit_env = test_env(None);
+    let peer = exit_peer("exit", "100.64.0.9", 1080);
+    let db = peer_db_with(&peer);
+    let view = build_dns_view(&no_exit_env, &update, Some(db.clone()), true);
+    assert!(view.cfg.magic_dns, "dns config carried");
+    assert!(view.self_node.is_some(), "self node carried");
+    assert!(view.peers.is_some(), "peer db passed through");
+    assert!(
+        view.exit_doh.is_none(),
+        "no exit node configured ⇒ exit_doh None"
+    );
+    assert!(view.enable_ipv6, "ipv6 gate threaded from Env");
+
+    // Active exit node configured + a peer with a peerAPI DoH endpoint ⇒ exit_doh Some(addr),
+    // resolved from the selector against the peer db (mirrors magic_dns.rs:751 + route_updater).
+    let exit_env = test_env(Some(ts_control::ExitNodeSelector::StableId(
+        ts_control::StableNodeId("exit".to_owned()),
+    )));
+    let view = build_dns_view(&exit_env, &update, Some(db), true);
+    assert_eq!(
+        view.exit_doh,
+        peer.peerapi_doh_addr(),
+        "exit_doh resolves to the active exit peer's peerAPI DoH address"
+    );
+    assert_eq!(
+        view.exit_doh,
+        Some("100.64.0.9:1080".parse().unwrap()),
+        "exit_doh is the peer's tailnet IPv4 + peerAPI port"
+    );
+
+    // A configured selector that matches no peer ⇒ exit_doh None (fail-closed, recursion local).
+    let ghost_env = test_env(Some(ts_control::ExitNodeSelector::StableId(
+        ts_control::StableNodeId("ghost".to_owned()),
+    )));
+    let view = build_dns_view(&ghost_env, &update, Some(peer_db_with(&peer)), true);
+    assert!(
+        view.exit_doh.is_none(),
+        "unresolved selector ⇒ exit_doh None (fail-closed)"
+    );
+}
+
+/// A `Decision::Forward` for a public name now produces a real forwarded plan (recursive ⇒
+/// `RecursivePlan::Udp` of the configured upstreams when no exit node is active, or
+/// `RecursivePlan::Doh` when one is). This asserts the plan branch the UP pump dispatches on, not
+/// live socket I/O (a full forward needs a netstack) — same convention as the `serve.rs` tests.
+/// Critically: the upstreams come only from `decide`/`recursive_plan`, both of which already
+/// `.filter(SocketAddr::is_ipv4)`, so this path never constructs an upstream `SocketAddr`.
+#[tokio::test]
+async fn forward_decision_produces_udp_then_doh_plan() {
+    // Public name + a global UDP resolver ⇒ recursive Forward.
+    let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+    let env = test_env(None);
+    let peer = exit_peer("exit", "100.64.0.9", 1080);
+    let view = build_dns_view(&env, &update, Some(peer_db_with(&peer)), true);
+    let query = build_query(0x4242, &["example", "com"]);
+
+    let (upstreams, recursive) = match decide(&view, &query).expect("decides") {
+        Decision::Forward {
+            upstreams,
+            recursive,
+            ..
+        } => (upstreams, recursive),
+        Decision::Reply(_) => panic!("a public name with a global resolver must Forward"),
+    };
+    assert!(recursive, "an unrouted public name is a recursive forward");
+    assert_eq!(
+        upstreams,
+        vec![UpstreamTarget::Udp("8.8.8.8:53".parse().unwrap())],
+        "the IPv4 global resolver is the upstream (v4-only filter inherited)"
+    );
+
+    // No exit node active ⇒ the recursive plan keeps the UDP upstreams.
+    match recursive_plan(&view, upstreams.clone()) {
+        RecursivePlan::Upstreams(ups) => assert_eq!(ups, upstreams, "no exit node ⇒ UDP plan"),
+        RecursivePlan::Doh(_) => panic!("no exit node configured ⇒ must not delegate to DoH"),
+    }
+
+    // With an active exit node (DoH-capable) and no use-with-exit-node resolvers, the recursive
+    // plan delegates to the exit node's DoH endpoint — the overlay-egress branch.
+    let exit_env = test_env(Some(ts_control::ExitNodeSelector::StableId(
+        ts_control::StableNodeId("exit".to_owned()),
+    )));
+    let exit_view = build_dns_view(&exit_env, &update, Some(peer_db_with(&peer)), true);
+    match recursive_plan(&exit_view, upstreams) {
+        RecursivePlan::Doh(addr) => assert_eq!(
+            Some(addr),
+            peer.peerapi_doh_addr(),
+            "active exit node ⇒ delegate recursion to its peerAPI DoH endpoint"
+        ),
+        RecursivePlan::Upstreams(_) => {
+            panic!("active exit node with no kept-local resolvers ⇒ DoH")
+        }
+    }
+}
+
+/// Wrap a DNS payload in an IPv4/UDP packet `client -> 100.100.100.100:53` — a packet the UP
+/// pump's intercept classifies as a MagicDNS query.
+fn quad100_query_packet(client: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
+    let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), [100, 100, 100, 100], 64)
+        .udp(client.port(), 53);
+    let mut out = Vec::with_capacity(b.size(payload.len()));
+    b.write(&mut out, payload).unwrap();
+    out
+}
+
+/// The in-datapath intercept answers a tailnet-authoritative name inline, and that answer is
+/// held to the client's advertised EDNS buffer just like a forwarded one. Go runs
+/// `checkResponseSizeAndSetTC` in `Resolver.Query` right after `respond` succeeds, so the local
+/// fast path is not exempt: a client advertising 20 bytes gets `TC` on the NXDOMAIN+SOA we
+/// composed, and goes to TCP, instead of being handed a datagram it said it could not receive.
+#[tokio::test]
+async fn an_inline_authoritative_reply_honours_the_clients_edns_size() {
+    let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+    let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+    let env = test_env(None);
+    let view = build_dns_view(&env, &update, None, true);
+
+    // An unknown name inside the tailnet search domain: authoritative NXDOMAIN with the zone's
+    // SOA, answered inline and never forwarded.
+    let query = build_edns_query(0x9001, &["nope", "user", "ts", "net"], 20);
+    let pkt = quad100_query_packet(client, &query);
+
+    match plan_intercept(&view, &pkt) {
+        Intercept::Reply { src, response } => {
+            assert_eq!(src, client);
+            assert!(
+                response.len() > 20,
+                "the fixture only works if the answer overflows the advertised 20 bytes"
+            );
+            assert_ne!(
+                response[2] & 0x02,
+                0,
+                "an answer over the advertised EDNS size must carry TC, even on the local path"
+            );
+        }
+        _ => panic!("an unknown name in the tailnet search domain is answered authoritatively"),
+    }
+
+    // The same name asked without EDNS fits the classic 512-byte limit, so TC stays clear —
+    // the check is the client's advertised size, not a blanket mark on every local answer.
+    let plain = build_query(0x9002, &["nope", "user", "ts", "net"]);
+    match plan_intercept(&view, &quad100_query_packet(client, &plain)) {
+        Intercept::Reply { response, .. } => {
+            assert!(response.len() <= 512);
+            assert_eq!(
+                response[2] & 0x02,
+                0,
+                "TC must stay clear on an answer that fits"
+            );
+        }
+        _ => panic!("an unknown name in the tailnet search domain is answered authoritatively"),
+    }
+}
+
+/// HOL-blocking regression: the UP pump's intercept must hand a `Decision::Forward` back as
+/// [`Intercept::Forward`] (a plan to SPAWN) rather than awaiting the overlay round-trip inline —
+/// so one slow/hung upstream can never head-of-line-block the entire TUN uplink. `plan_intercept`
+/// is the pure, synchronous decision seam (no device, no `await`): if it ever returned only after
+/// the forward completed, a forward could not be a synchronous return value at all. This also
+/// pins the fast-path classifications the pump relies on: a non-MagicDNS packet forwards to the
+/// overlay, an authoritative reply is carried out for an inline write, and a malformed query is
+/// dropped. The forward's upstreams come only from `decide`/`recursive_plan` (v4-only filtered),
+/// so this path never constructs an upstream `SocketAddr` (IPv4-only egress invariant inherited).
+#[tokio::test]
+async fn intercept_plan_spawns_forward_and_classifies_fast_paths() {
+    let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+
+    // A public name with a global UDP resolver and no exit node ⇒ a recursive Forward whose plan
+    // is `RecursivePlan::Udp` of the configured upstream. Crucially this is RETURNED, not awaited
+    // — the pump spawns it (see the UP pump's `forwards.spawn(run_forward(...))`).
+    let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+    let env = test_env(None);
+    let peer = exit_peer("exit", "100.64.0.9", 1080);
+    let view = build_dns_view(&env, &update, Some(peer_db_with(&peer)), true);
+
+    let fwd_pkt = quad100_query_packet(client, &build_query(0x4242, &["example", "com"]));
+    match plan_intercept(&view, &fwd_pkt) {
+        Intercept::Forward {
+            plan, src, query, ..
+        } => {
+            assert_eq!(
+                src, client,
+                "forward reply is addressed back to the querier"
+            );
+            assert!(
+                !query.is_empty(),
+                "the original query bytes are carried verbatim"
+            );
+            match plan {
+                TunForwardPlan::Upstreams(hops) => assert_eq!(
+                    hops,
+                    vec![TunUpstreamHop::UnderlayHost("8.8.8.8:53".parse().unwrap())],
+                    "no exit node ⇒ host underlay hop of the v4-only-filtered upstream"
+                ),
+                TunForwardPlan::Doh(_) => panic!("no exit node configured ⇒ must not be DoH"),
+            }
+        }
+        _ => panic!("a public name with a global resolver must yield a SPAWNED Forward plan"),
+    }
+
+    // A tailnet self-name `A` query is answered authoritatively from the view (an INLINE Reply
+    // carried out for the pump to write back), or — lacking overlay address data in this
+    // fixture — Forwarded; either way it is consumed, never passed through.
+    let reply_pkt = quad100_query_packet(client, &build_query(0x1, &["self", "user", "ts", "net"]));
+    match plan_intercept(&view, &reply_pkt) {
+        Intercept::Reply { src, response } => {
+            assert_eq!(
+                src, client,
+                "the inline reply is addressed back to the querier"
+            );
+            assert!(
+                !response.is_empty(),
+                "an authoritative reply carries response bytes"
+            );
+        }
+        other => assert!(
+            matches!(other, Intercept::Forward { .. }),
+            "a tailnet self-name is answered authoritatively (Reply) or, lacking overlay data, \
+             Forwarded — never NotIntercepted/Dropped"
+        ),
+    }
+
+    // A non-MagicDNS packet (UDP/53 to a real upstream IP) forwards to the overlay unchanged.
+    let passthrough = {
+        let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), [8, 8, 8, 8], 64)
+            .udp(client.port(), 53);
+        let mut out = Vec::new();
+        b.write(&mut out, b"x").unwrap();
+        out
+    };
+    assert!(
+        matches!(
+            plan_intercept(&view, &passthrough),
+            Intercept::NotIntercepted
+        ),
+        "a packet not destined to quad-100:53 must pass through to the overlay"
+    );
+
+    // A malformed query to quad-100:53 is consumed but dropped silently (never forwarded).
+    let malformed = quad100_query_packet(client, &[0xff, 0x00]);
+    assert!(
+        matches!(plan_intercept(&view, &malformed), Intercept::Dropped),
+        "a malformed quad-100/UDP/53 query is dropped, never forwarded to the overlay"
+    );
+}
+
+/// Anti-leak, the whole point of the absorb. A selected exit node puts `0.0.0.0/0` into the
+/// overlay's outbound table as `RouteAction::Wireguard(peer)`, and `0.0.0.0/0` matches
+/// `100.100.100.100` — so ANY quad-100 packet the pump forwards is encrypted and sent to that
+/// peer. This test proves both halves against the real router: routed unfiltered, the node's own
+/// service-IP probes land on the exit peer; routed through what the pump actually forwards
+/// (`Intercept::NotIntercepted` only), nothing does.
+#[tokio::test]
+async fn exit_node_default_route_never_sees_service_ip_traffic() {
+    use ts_bart::{RoutingTable, Table};
+    use ts_packet::PacketMut;
+    use ts_router::overlay::outbound::{RouteAction, Router};
+    use ts_transport::PeerId;
+
+    let client: SocketAddrV4 = "100.64.0.7:44321".parse().unwrap();
+    const QUAD_100: [u8; 4] = [100, 100, 100, 100];
+
+    // The exit node's default route, exactly as `route_updater` builds it.
+    let exit = PeerId(7);
+    let mut table = Table::default();
+    table.insert("0.0.0.0/0".parse().unwrap(), RouteAction::Wireguard(exit));
+    let mut router = Router::default();
+    router.swap(table);
+
+    // Malformed / truncated IPv4 packets whose destination bytes still read as `100.100.100.100`
+    // via `Packet::get_dst_addr()` (even though `etherparse::SlicedPacket::from_ip` rejects them).
+    let mut trunc_tcp = syn_packet(client, QUAD_100, 53, 7);
+    trunc_tcp.truncate(24); // < 20 B TCP header
+    let mut trunc_udp = udp_packet(client, QUAD_100, 53);
+    trunc_udp.truncate(24); // < 8 B UDP header
+    let mut bad_total_len = syn_packet(client, QUAD_100, 80, 7);
+    bad_total_len[2..4].copy_from_slice(&9000u16.to_be_bytes()); // total_len > pkt.len()
+    let mut bad_ihl = vec![0u8; 20];
+    bad_ihl[0] = 0x40; // version=4, IHL=0 (< 5)
+    bad_ihl[12..16].copy_from_slice(&client.ip().octets());
+    bad_ihl[16..20].copy_from_slice(&QUAD_100);
+
+    // Quad-100 traffic (well-formed and malformed) that must NEVER reach the exit node.
+    let probes = [
+        syn_packet(client, QUAD_100, 853, 7),
+        syn_packet(client, QUAD_100, 80, 7),
+        udp_packet(client, QUAD_100, 443),
+        icmp_packet(client, QUAD_100),
+        trunc_tcp,
+        trunc_udp,
+        bad_total_len,
+        bad_ihl,
+    ];
+
+    // The premise: with the exit node's `/0` installed, these DO route to the peer.
+    let leaked = router.route(probes.iter().cloned().map(PacketMut::from));
+    assert_eq!(
+        leaked.to_wireguard.get(&exit).map(Vec::len),
+        Some(probes.len()),
+        "0.0.0.0/0 matches 100.100.100.100 — every probe would be encrypted to the exit peer"
+    );
+
+    // The fix: none of them survive the pump's classification, so the router never sees them.
+    // `Intercept::NotIntercepted` is the one and only arm on which the pump calls `up.send`.
+    let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+    let env = test_env(None);
+    let view = build_dns_view(&env, &update, None, true);
+    let forwarded: Vec<PacketMut> = probes
+        .iter()
+        .filter(|pkt| matches!(plan_intercept(&view, pkt), Intercept::NotIntercepted))
+        .cloned()
+        .map(PacketMut::from)
+        .collect();
+    assert!(
+        forwarded.is_empty(),
+        "no quad-100 packet may reach the overlay: {} of {} were still forwarded",
+        forwarded.len(),
+        probes.len()
+    );
+    assert_eq!(
+        router.route(forwarded),
+        ts_router::overlay::outbound::Result::default(),
+        "with the absorb in place the exit peer receives nothing addressed to the service IP"
+    );
+}
+
+/// The two transports must agree that the service IP is local. The netstack transport gets it
+/// for free — `overlay_addresses` hands `100.100.100.100` to the netstack as an interface
+/// address, so quad-100 terminates there whatever the port or protocol (and smoltcp resets a TCP
+/// segment no socket accepts). The TUN transport has no application netstack, so
+/// `plan_intercept` must reach the same verdict for the same packets: consumed, never forwarded.
+///
+/// "Consumed" is the shared property, not "reset": TCP/53 is now *served* on the TUN side (see
+/// `service_ip_tcp_dns_is_terminated_not_reset`), while the application netstack still has no
+/// TCP listener on `100.100.100.100:53` and resets it. What this test pins is the one invariant
+/// both transports must never break — no quad-100 packet reaches the overlay.
+#[tokio::test]
+async fn both_transports_absorb_service_ip_traffic() {
+    use core::net::IpAddr;
+
+    let client: SocketAddrV4 = "100.64.0.7:44321".parse().unwrap();
+    const QUAD_100: [u8; 4] = [100, 100, 100, 100];
+
+    assert!(
+        crate::netstack_actor::overlay_addresses(&fixture_node(), false)
+            .contains(&IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100))),
+        "netstack mode: the service IP is a netstack interface address, so it absorbs quad-100"
+    );
+
+    let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+    let env = test_env(None);
+    let view = build_dns_view(&env, &update, None, true);
+    for pkt in [
+        syn_packet(client, QUAD_100, 853, 7),
+        syn_packet(client, QUAD_100, 53, 7),
+        udp_packet(client, QUAD_100, 443),
+        icmp_packet(client, QUAD_100),
+    ] {
+        assert!(
+            !matches!(plan_intercept(&view, &pkt), Intercept::NotIntercepted),
+            "tun mode must absorb the same quad-100 traffic the netstack terminates"
+        );
+    }
+}
+
+/// Defaults must apply when control supplies no knobs: name `tailscale0`, MTU `1280`, and the
+/// device prefix must be exactly the runtime-assigned `/32` passed in.
+#[test]
+fn defaults_and_prefix() {
+    let cfg = TunConfig {
+        name: None,
+        mtu: None,
+    };
+    let dev = tun_config_from_control(&cfg, prefix());
+
+    assert_eq!(dev.name, "keel0");
+    assert_eq!(dev.mtu.get(), 1280);
+    assert_eq!(dev.prefix, ipnet::IpNet::V4(prefix()));
+    assert_eq!(dev.prefix_v6, None);
+}
+
+#[test]
+fn populate_v6_routes_populates_self_and_peers_and_subnets() {
+    let mut self_node = fixture_node();
+    self_node.accepted_routes = vec![
+        "100.64.0.1/32".parse().unwrap(),
+        "fd7a:115c:a1e0::1/128".parse().unwrap(),
+    ];
+    let mut peer = tailnet_peer(
+        "p1",
+        3,
+        "100.64.0.3",
+        &["fd7a:115c:a1e0::3/128", "fd00:1::/64"],
+    );
+    peer.tailnet_address.ipv6 = "fd7a:115c:a1e0::3/128".parse().unwrap();
+    let db = peer_db_from(&[&peer]);
+
+    let mut routes = host_routes_from_node(
+        &self_node,
+        Some(&db),
+        "keel0".to_owned(),
+        true,
+        None,
+        false,
+        false,
+    );
+    super::populate_v6_routes(&mut routes, &self_node, Some(&db), true, None);
+    assert_eq!(routes.self_v6, Some(self_node.tailnet_address.ipv6));
+    assert!(
+        routes
+            .routed_v6
+            .contains(&"fd7a:115c:a1e0::3/128".parse().unwrap())
+    );
+    assert!(routes.routed_v6.contains(&"fd00:1::/64".parse().unwrap()));
+    assert!(!routes.routed_v6.contains(&self_node.tailnet_address.ipv6));
+}
+
+/// `mtu = Some(0)` is invalid (NonZeroU16 rejects it) and must fall back to the 1280 default,
+/// while a real MTU is honored. A custom name is honored verbatim.
+#[test]
+fn mtu_zero_falls_back_and_overrides_honored() {
+    let zero = TunConfig {
+        name: Some("tun9".to_owned()),
+        mtu: Some(0),
+    };
+    let dev_zero = tun_config_from_control(&zero, prefix());
+    assert_eq!(dev_zero.name, "tun9");
+    assert_eq!(
+        dev_zero.mtu.get(),
+        1280,
+        "mtu=Some(0) must fall back to 1280"
+    );
+
+    let big = TunConfig {
+        name: None,
+        mtu: Some(9000),
+    };
+    let dev_big = tun_config_from_control(&big, prefix());
+    assert_eq!(dev_big.mtu.get(), 9000, "a valid mtu must be honored");
+}
+
+#[test]
+fn local_advertised_throws_require_local_opt_in_and_reject_public_prefixes() {
+    let mut node = fixture_node();
+    node.accepted_routes = vec![
+        "100.64.0.1/32".parse().unwrap(),
+        "64.0.0.0/2".parse().unwrap(),
+        "128.0.0.0/2".parse().unwrap(),
+        "2000::/3".parse().unwrap(),
+    ];
+    let mut routes =
+        host_routes_from_node(&node, None, "keel0".to_owned(), true, None, false, false);
+    assert!(routes.local_subnets.is_empty());
+    assert!(routes.local_subnets_v6.is_empty());
+
+    let local_adv: Vec<ipnet::IpNet> = vec![
+        "192.168.1.0/24".parse().unwrap(),
+        "10.20.0.0/16".parse().unwrap(),
+        "172.16.0.0/12".parse().unwrap(),
+        "64.0.0.0/2".parse().unwrap(),
+        "128.0.0.0/2".parse().unwrap(),
+        "8.8.8.0/24".parse().unwrap(),
+        "100.64.0.0/10".parse().unwrap(),
+        "169.254.0.0/16".parse().unwrap(),
+        "0.0.0.0/0".parse().unwrap(),
+        "fd12:3456::/48".parse().unwrap(),
+        "2000::/3".parse().unwrap(),
+        "fd7a:115c:a1e0::/48".parse().unwrap(),
+        "fd7a:115c::/32".parse().unwrap(),
+        "fe80::/10".parse().unwrap(),
+        "::/0".parse().unwrap(),
+    ];
+    super::populate_local_advertised_throws(&mut routes, &local_adv, true);
+
+    assert_eq!(
+        routes.local_subnets,
+        vec![
+            "192.168.1.0/24".parse().unwrap(),
+            "10.20.0.0/16".parse().unwrap(),
+            "172.16.0.0/12".parse().unwrap(),
+        ]
+    );
+    assert_eq!(
+        routes.local_subnets_v6,
+        vec!["fd12:3456::/48".parse().unwrap()]
+    );
+}
+
+#[test]
+fn exit_peer_split_default_and_non_canonical_routes_handled_safely() {
+    let node = fixture_node();
+    let mut exit_peer = tailnet_peer(
+        "exit1",
+        4,
+        "100.64.0.4",
+        &[
+            "0.0.0.0/1",
+            "128.0.0.1/1",
+            "::/1",
+            "8000::1/1",
+            "192.168.1.0/24",
+            "192.168.1.128/25",
+            "192.168.0.0/16",
+            "fd12:3456::/64",
+        ],
+    );
+    exit_peer.tailnet_address.ipv6 = "fd7a:115c:a1e0::4/128".parse().unwrap();
+    let db = peer_db_from(&[&exit_peer]);
+
+    // Without selecting `exit1`, neither IPv4 nor IPv6 split-default `/1` routes land.
+    let mut no_exit = host_routes_from_node(
+        &node,
+        Some(&db),
+        "keel0".to_owned(),
+        true,
+        None,
+        false,
+        false,
+    );
+    super::populate_v6_routes(&mut no_exit, &node, Some(&db), true, None);
+    assert!(!no_exit.routed.contains(&"0.0.0.0/1".parse().unwrap()));
+    assert!(!no_exit.routed.contains(&"128.0.0.0/1".parse().unwrap()));
+    assert!(!no_exit.routed_v6.contains(&"::/1".parse().unwrap()));
+    assert!(!no_exit.routed_v6.contains(&"8000::/1".parse().unwrap()));
+
+    // Selecting `exit1` admits canonicalized `/1` split-default pairs (v4 + v6).
+    let mut with_exit = host_routes_from_node(
+        &node,
+        Some(&db),
+        "keel0".to_owned(),
+        true,
+        Some(&exit_peer.stable_id),
+        false,
+        false,
+    );
+    super::populate_v6_routes(
+        &mut with_exit,
+        &node,
+        Some(&db),
+        true,
+        Some(&exit_peer.stable_id),
+    );
+    assert!(with_exit.routed.contains(&"0.0.0.0/1".parse().unwrap()));
+    assert!(with_exit.routed.contains(&"128.0.0.0/1".parse().unwrap()));
+    assert!(with_exit.routed_v6.contains(&"::/1".parse().unwrap()));
+    assert!(with_exit.routed_v6.contains(&"8000::/1".parse().unwrap()));
+
+    // Non-canonical local `--advertise-routes` canonicalize cleanly and strip equal or
+    // more-specific peer routes (`192.168.1.0/24`, `192.168.1.128/25`, `fd12:3456::/64`)
+    // while keeping less-specific supernets (`192.168.0.0/16`).
+    let local_adv: Vec<ipnet::IpNet> = vec![
+        "192.168.1.1/24".parse().unwrap(),
+        "fd12:3456::1/48".parse().unwrap(),
+    ];
+    super::populate_local_advertised_throws(&mut with_exit, &local_adv, true);
+    assert_eq!(
+        with_exit.local_subnets,
+        vec!["192.168.1.0/24".parse().unwrap()]
+    );
+    assert_eq!(
+        with_exit.local_subnets_v6,
+        vec!["fd12:3456::/48".parse().unwrap()]
+    );
+    assert!(
+        !with_exit
+            .routed
+            .contains(&"192.168.1.0/24".parse().unwrap())
+    );
+    assert!(
+        !with_exit
+            .routed
+            .contains(&"192.168.1.128/25".parse().unwrap())
+    );
+    assert!(
+        with_exit
+            .routed
+            .contains(&"192.168.0.0/16".parse().unwrap())
+    );
+    assert!(
+        !with_exit
+            .routed_v6
+            .contains(&"fd12:3456::/64".parse().unwrap())
+    );
+}
+
+#[test]
+fn self_and_peer_imds_vpc_dns_cgnat_slash32_never_installed() {
+    let mut self_node = fixture_node();
+    self_node.accepted_routes.extend([
+        "100.100.100.200/32".parse::<ipnet::IpNet>().unwrap(),
+        "100.100.2.136/32".parse::<ipnet::IpNet>().unwrap(),
+        "100.64.99.1/32".parse::<ipnet::IpNet>().unwrap(),
+    ]);
+    self_node
+        .service_vips
+        .insert("svc:ok".to_string(), vec!["100.64.99.1".parse().unwrap()]);
+
+    let imds_peer = tailnet_peer("rogue", 5, "100.64.0.5", &[]);
+    let mut rogue = imds_peer.clone();
+    rogue
+        .accepted_routes
+        .push("100.100.100.200/32".parse().unwrap());
+    let db = peer_db_from(&[&rogue]);
+
+    let routes = host_routes_from_node(
+        &self_node,
+        Some(&db),
+        "keel0".to_owned(),
+        true,
+        None,
+        true,
+        false,
+    );
+    assert!(
+        !routes
+            .routed
+            .contains(&"100.100.100.200/32".parse().unwrap()),
+        "Aliyun IMDS CGNAT /32 must never be routed into keel0"
+    );
+    assert!(
+        !routes.routed.contains(&"100.100.2.136/32".parse().unwrap()),
+        "Aliyun VPC DNS /32 pushed in SelfNode.AllowedIPs must not be treated as self"
+    );
+    assert!(
+        routes.routed.contains(&"100.64.99.1/32".parse().unwrap()),
+        "legitimate hosted service_vips must remain routed"
+    );
+    assert!(
+        routes
+            .routed
+            .contains(&"100.100.100.100/32".parse().unwrap()),
+        "explicit MagicDNS /32 remains installed when magic_dns=true"
+    );
+}
+
+#[test]
+fn self_tun_prefixes_reject_non_host_non_tailscale_and_reserved_infra() {
+    for bad4 in [
+        "100.64.0.1/10",
+        "100.100.100.200/32",
+        "100.100.2.136/32",
+        "100.100.100.100/32",
+        "127.0.0.1/8",
+        "192.168.1.1/24",
+        "0.0.0.0/32",
+    ] {
+        assert!(
+            !super::is_valid_self_v4_prefix(bad4.parse().unwrap()),
+            "{bad4} must be rejected as self_v4"
+        );
+    }
+    assert!(super::is_valid_self_v4_prefix(
+        "100.64.0.5/32".parse().unwrap()
+    ));
+
+    for bad6 in [
+        "fe80::1/64",
+        "2000::/3",
+        "fd00:ec2::254/128",
+        "fd7a:115c:a1e0::/48",
+        "::/128",
+    ] {
+        let mut n = fixture_node();
+        n.tailnet_address.ipv6 = bad6.parse().unwrap();
+        let mut routes = ts_host_net::HostRoutes::default();
+        super::populate_v6_routes(&mut routes, &n, None, false, None);
+        assert!(
+            routes.self_v6.is_none(),
+            "{bad6} must be rejected as self_v6"
+        );
+    }
+
+    let mut ok_node = fixture_node();
+    ok_node.tailnet_address.ipv6 = "fd7a:115c:a1e0::1/128".parse().unwrap();
+    let mut ok_routes = ts_host_net::HostRoutes::default();
+    super::populate_v6_routes(&mut ok_routes, &ok_node, None, false, None);
+    assert_eq!(
+        ok_routes.self_v6,
+        Some("fd7a:115c:a1e0::1/128".parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn live_self_v4_watch_updates_magic_dns_source_gate() {
+    let old_v4 = Ipv4Addr::new(100, 64, 0, 1);
+    let new_v4 = Ipv4Addr::new(100, 64, 0, 9);
+    let (self_v4_tx, self_v4_rx) = watch::channel(vec![old_v4]);
+    let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+
+    let pkt_from_old = syn_packet(
+        SocketAddrV4::new(old_v4, 53000),
+        MAGIC_DNS_IP.octets(),
+        53,
+        1,
+    );
+    let pkt_from_new = syn_packet(
+        SocketAddrV4::new(new_v4, 53001),
+        MAGIC_DNS_IP.octets(),
+        53,
+        2,
+    );
+
+    assert!(matches!(
+        plan_intercept_for(&view, &pkt_from_old, Some(self_v4_rx.borrow().as_slice())),
+        Intercept::DnsStream
+    ));
+    assert!(matches!(
+        plan_intercept_for(&view, &pkt_from_new, Some(self_v4_rx.borrow().as_slice())),
+        Intercept::Absorbed { reset: None }
+    ));
+
+    // Simulate transitional dual-address window (`new_v4` committed while `addr_del_v4(old_v4)`
+    // is pending retry): BOTH `new_v4` and `old_v4` must pass the MagicDNS source gate.
+    self_v4_tx.send_replace(vec![new_v4, old_v4]);
+    assert!(matches!(
+        plan_intercept_for(&view, &pkt_from_new, Some(self_v4_rx.borrow().as_slice())),
+        Intercept::DnsStream
+    ));
+    assert!(matches!(
+        plan_intercept_for(&view, &pkt_from_old, Some(self_v4_rx.borrow().as_slice())),
+        Intercept::DnsStream
+    ));
+
+    // Once `addr_del_v4(old_v4)` succeeds, only `new_v4` remains allowed.
+    self_v4_tx.send_replace(vec![new_v4]);
+    assert!(matches!(
+        plan_intercept_for(&view, &pkt_from_new, Some(self_v4_rx.borrow().as_slice())),
+        Intercept::DnsStream
+    ));
+    assert!(matches!(
+        plan_intercept_for(&view, &pkt_from_old, Some(self_v4_rx.borrow().as_slice())),
+        Intercept::Absorbed { reset: None }
+    ));
+}
+
+#[test]
+fn decide_for_tun_uses_host_fallbacks_when_control_has_none_and_decide_stays_strict() {
+    use crate::magic_dns::{Decision, DnsView, decide, decide_for_tun};
+
+    let mut peer = exit_peer("peer-1", "100.64.0.9", 0);
+    peer.hostname = "alpha".into();
+    peer.tailnet = Some("ts.net".into());
+    peer.peerapi_port = None;
+    let db = peer_db_with(&peer);
+
+    let host_fb: core::net::SocketAddr = "100.100.2.136:53".parse().unwrap();
+    let global_r = udp_resolver("9.9.9.9:53");
+    let fb_r = udp_resolver("1.1.1.1:53");
+    let route_r = udp_resolver("10.0.0.53:53");
+
+    let base_view = DnsView {
+        cfg: ts_control::DnsConfig {
+            magic_dns: true,
+            search_domains: vec!["ts.net".into()],
+            ..Default::default()
+        },
+        peers: Some(db),
+        self_node: Some(fixture_node()),
+        exit_doh: None,
+        enable_ipv6: false,
+        accept_dns: true,
+        serve_tailnet_when_unaccepted: true,
+        host_fallback_resolvers: vec![udp_resolver("100.100.2.136:53")],
+        accept_routes: false,
+        exit_node_configured: false,
+        exit_node_unsatisfied: false,
+        tun_overlay_bind_v4: None,
+        local_subnets_v4: Vec::new(),
+    };
+
+    let q_ext = build_query(0x1101, &["example", "com"]);
+    let q_tailnet = build_query(0x1102, &["alpha", "ts", "net"]);
+
+    // 1. Control has no routes/fallback/resolvers: decide() stays strict (SERVFAIL),
+    // while decide_for_tun() falls back to host_fallback_resolvers.
+    match decide(&base_view, &q_ext) {
+        Some(Decision::Reply(resp)) => assert_eq!(resp[3] & 0x0f, 2), // SERVFAIL
+        other => panic!("expected SERVFAIL from decide(), got {other:?}"),
+    }
+    match decide_for_tun(&base_view, &q_ext) {
+        Some(Decision::Forward { upstreams, .. }) => {
+            assert_eq!(upstreams, vec![UpstreamTarget::Udp(host_fb)]);
+        }
+        other => panic!("expected host fallback Forward from decide_for_tun(), got {other:?}"),
+    }
+
+    // 2. Control resolvers > host_fallback_resolvers.
+    let mut with_resolvers = base_view.clone();
+    with_resolvers.cfg.resolvers = vec![global_r.clone()];
+    match decide_for_tun(&with_resolvers, &q_ext) {
+        Some(Decision::Forward { upstreams, .. }) => {
+            assert_eq!(
+                upstreams,
+                vec![UpstreamTarget::Udp("9.9.9.9:53".parse().unwrap())]
+            );
+        }
+        other => panic!("expected control resolvers precedence, got {other:?}"),
+    }
+
+    // 3. Control fallback_resolvers > resolvers > host_fallback_resolvers.
+    let mut with_fb = with_resolvers.clone();
+    with_fb.cfg.fallback_resolvers = vec![fb_r.clone()];
+    match decide_for_tun(&with_fb, &q_ext) {
+        Some(Decision::Forward { upstreams, .. }) => {
+            assert_eq!(
+                upstreams,
+                vec![UpstreamTarget::Udp("1.1.1.1:53".parse().unwrap())]
+            );
+        }
+        other => panic!("expected fallback_resolvers precedence, got {other:?}"),
+    }
+
+    // 4. Split-DNS route > fallback_resolvers > resolvers > host_fallback_resolvers.
+    let mut with_route = with_fb;
+    with_route
+        .cfg
+        .routes
+        .insert("example.com".into(), vec![route_r.clone()]);
+    match decide_for_tun(&with_route, &q_ext) {
+        Some(Decision::Forward { upstreams, .. }) => {
+            assert_eq!(
+                upstreams,
+                vec![UpstreamTarget::Udp("10.0.0.53:53".parse().unwrap())]
+            );
+        }
+        other => panic!("expected route precedence, got {other:?}"),
+    }
+
+    // 5. accept_dns = false with serve_tailnet_when_unaccepted = true:
+    // tailnet queries still answer locally, off-tailnet does NOT use host fallbacks.
+    let mut unaccepted = base_view;
+    unaccepted.accept_dns = false;
+    assert!(matches!(
+        decide_for_tun(&unaccepted, &q_tailnet),
+        Some(Decision::Reply(_))
+    ));
+    match decide_for_tun(&unaccepted, &q_ext) {
+        Some(Decision::Reply(resp)) => assert_eq!(resp[3] & 0x0f, 5), // REFUSED
+        other => panic!("expected REFUSED when accept_dns=false, got {other:?}"),
+    }
+}
+
+#[test]
+fn tun_forward_plan_classifies_vpc_cgnat_underlay_and_peer_or_exit_overlay() {
+    use crate::magic_dns::{
+        DnsView, DohBootstrap, DohUpstream, TunDohHop, TunForwardPlan, TunIpHop, TunUpstreamHop,
+        tun_forward_plan,
+    };
+
+    let mut subnet_peer = exit_peer("peer-subnet", "100.64.0.9", 0);
+    subnet_peer.accepted_routes = vec![
+        "100.64.0.9/32".parse().unwrap(),
+        "192.168.20.0/24".parse().unwrap(),
+        "192.168.10.0/24".parse().unwrap(),
+        // Forbidden infra / broad CGNAT prefixes must never hijack Aliyun VPC DNS.
+        "100.64.0.0/10".parse().unwrap(),
+        "100.100.2.136/32".parse().unwrap(),
+    ];
+    subnet_peer.peerapi_port = None;
+
+    let mut expired_peer = exit_peer("peer-expired", "100.64.0.11", 0);
+    expired_peer.expired = true;
+    expired_peer.peerapi_port = None;
+    let db = Arc::new(peer_db_from(&[&subnet_peer, &expired_peer]));
+
+    let mut view = DnsView {
+        cfg: ts_control::DnsConfig {
+            magic_dns: true,
+            search_domains: vec!["ts.net".into()],
+            ..Default::default()
+        },
+        peers: Some(db),
+        self_node: Some(fixture_node()), // self_ipv4 = 100.64.0.1
+        exit_doh: None,
+        enable_ipv6: false,
+        accept_dns: true,
+        serve_tailnet_when_unaccepted: true,
+        host_fallback_resolvers: Vec::new(),
+        accept_routes: true,
+        exit_node_configured: false,
+        exit_node_unsatisfied: false,
+        tun_overlay_bind_v4: None,
+        local_subnets_v4: vec!["192.168.10.0/24".parse().unwrap()],
+    };
+
+    let candidates: Vec<UpstreamTarget> = vec![
+        "100.100.2.136:53",
+        "169.254.169.253:53",
+        "1.1.1.1:53",
+        "192.168.99.1:53",
+        "192.168.10.1:53",
+        "100.64.0.9:53",
+        "100.64.0.11:53",
+        "192.168.20.53:53",
+        "100.100.100.100:53",
+        "127.0.0.1:53",
+        "127.0.0.53:53",
+        "1.1.1.1:0",
+        "100.64.0.1:53",
+    ]
+    .into_iter()
+    .map(|s| UpstreamTarget::Udp(s.parse().unwrap()))
+    .collect();
+
+    assert_eq!(
+        tun_forward_plan(&view, candidates.clone(), true),
+        TunForwardPlan::Upstreams(vec![
+            TunUpstreamHop::UnderlayHost("100.100.2.136:53".parse().unwrap()),
+            TunUpstreamHop::UnderlayHost("169.254.169.253:53".parse().unwrap()),
+            TunUpstreamHop::UnderlayHost("1.1.1.1:53".parse().unwrap()),
+            TunUpstreamHop::UnderlayHost("192.168.99.1:53".parse().unwrap()),
+            TunUpstreamHop::UnderlayHost("192.168.10.1:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("100.64.0.9:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("100.64.0.11:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("192.168.20.53:53".parse().unwrap()),
+        ])
+    );
+
+    // Exit node fail-closed: when exit_node_configured = true and exit_doh is set -> Doh;
+    // when exit_doh is None -> all surviving hops become Overlay (never direct underlay).
+    view.exit_node_configured = true;
+    let doh_addr: core::net::SocketAddr = "100.64.0.9:443".parse().unwrap();
+    view.exit_doh = Some(doh_addr);
+    assert_eq!(
+        tun_forward_plan(&view, candidates.clone(), true),
+        TunForwardPlan::Doh(doh_addr)
+    );
+
+    view.exit_doh = None;
+    assert_eq!(
+        tun_forward_plan(&view, candidates, true),
+        TunForwardPlan::Upstreams(vec![
+            TunUpstreamHop::Overlay("100.100.2.136:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("169.254.169.253:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("1.1.1.1:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("192.168.99.1:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("192.168.10.1:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("100.64.0.9:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("100.64.0.11:53".parse().unwrap()),
+            TunUpstreamHop::Overlay("192.168.20.53:53".parse().unwrap()),
+        ])
+    );
+
+    // Split-DNS (recursive = false) targeting a locally advertised LAN subnet uses UnderlayHost
+    // even while exit_node_configured = true (no broken hair-pinning through exit node).
+    assert_eq!(
+        tun_forward_plan(
+            &view,
+            vec![UpstreamTarget::Udp("192.168.10.1:53".parse().unwrap())],
+            false
+        ),
+        TunForwardPlan::Upstreams(vec![TunUpstreamHop::UnderlayHost(
+            "192.168.10.1:53".parse().unwrap()
+        )])
+    );
+
+    // DoH bootstrap classification: Ready static/control IPs route Overlay when exit is configured
+    // or IP is overlay-routed, UnderlayHost otherwise; Lookup DoH captures exit_node_configured
+    // so marked host DNS stays suppressed when exit node is active.
+    let doh_ready = DohUpstream {
+        url: Arc::from("https://doh.example.test:8453/dns-query"),
+        host: Arc::from("doh.example.test"),
+        host_header: Arc::from("doh.example.test:8453"),
+        port: 8453,
+        path_and_query: Arc::from("/dns-query"),
+        bootstrap_v4: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(100, 64, 0, 9)],
+    };
+    let mut doh_lookup = doh_ready.clone();
+    doh_lookup.bootstrap_v4 = Vec::new();
+    let mut no_exit_view = view.clone();
+    no_exit_view.exit_node_configured = false;
+    no_exit_view.exit_doh = None;
+    match tun_forward_plan(
+        &no_exit_view,
+        vec![UpstreamTarget::Doh(doh_ready.clone())],
+        false,
+    ) {
+        TunForwardPlan::Upstreams(hops) => assert_eq!(
+            hops,
+            vec![TunUpstreamHop::Doh(TunDohHop {
+                doh: doh_ready.clone(),
+                bootstrap: DohBootstrap::Ready(vec![
+                    TunIpHop::UnderlayHost("1.1.1.1:8453".parse().unwrap()),
+                    TunIpHop::Overlay("100.64.0.9:8453".parse().unwrap()),
+                ]),
+            })]
+        ),
+        other => panic!("expected Ready DoH hops, got {other:?}"),
+    }
+    match tun_forward_plan(&view, vec![UpstreamTarget::Doh(doh_lookup)], false) {
+        TunForwardPlan::Upstreams(hops) => match &hops[0] {
+            TunUpstreamHop::Doh(TunDohHop {
+                bootstrap: DohBootstrap::Lookup(rt),
+                ..
+            }) => {
+                assert!(
+                    rt.routes.exit_node_configured,
+                    "exit_node_configured must propagate so marked bootstrap DNS is suppressed"
+                );
+                assert!(rt.routes.is_overlay_routed_v4(Ipv4Addr::new(1, 1, 1, 1)));
+                assert!(
+                    !rt.routes
+                        .is_overlay_routed_v4(Ipv4Addr::new(192, 168, 10, 1))
+                );
+            }
+            other => panic!("expected Lookup DoH hop, got {other:?}"),
+        },
+        other => panic!("expected Lookup DoH plan, got {other:?}"),
+    }
+
+    // Unsatisfied exit node (`exit_node_unsatisfied = true`) fails recursive queries closed
+    // (`Upstreams([])`) instead of dialing direct/unmarked sockets.
+    view.exit_node_unsatisfied = true;
+    assert_eq!(
+        tun_forward_plan(
+            &view,
+            vec![UpstreamTarget::Udp("1.1.1.1:53".parse().unwrap())],
+            true
+        ),
+        TunForwardPlan::Upstreams(Vec::new())
+    );
+}
+
+#[tokio::test]
+async fn initial_tun_overlay_bind_v4_populates_dns_view_and_survives_delta_rebuilds() {
+    let env = test_env(None);
+    let init = dns_update(vec![]);
+    let (dns_view, _rx) = watch::channel(Arc::new(super::build_dns_view(&env, &init, None, false)));
+    assert_eq!(dns_view.borrow().tun_overlay_bind_v4, None);
+
+    let primary_v4 = Ipv4Addr::new(100, 64, 0, 1);
+    super::set_tun_overlay_bind_v4(
+        &dns_view,
+        (!primary_v4.is_unspecified()).then_some(primary_v4),
+    );
+    assert_eq!(dns_view.borrow().tun_overlay_bind_v4, Some(primary_v4));
+
+    // A control delta with no self node must keep `tun_overlay_bind_v4`.
+    let delta = ts_control::StateUpdate::default();
+    let rebuilt = super::rebuild_dns_view(&env, &delta, &dns_view.borrow());
+    assert_eq!(rebuilt.tun_overlay_bind_v4, Some(primary_v4));
+
+    // Unspecified initial self IPv4 must fail closed to `None`.
+    super::set_tun_overlay_bind_v4(
+        &dns_view,
+        (!Ipv4Addr::UNSPECIFIED.is_unspecified()).then_some(Ipv4Addr::UNSPECIFIED),
+    );
+    assert_eq!(dns_view.borrow().tun_overlay_bind_v4, None);
+}

@@ -1,0 +1,255 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/keelscale-engine",
+    "crates/ts_bart",
+    "crates/ts_bitset",
+    "crates/ts_capability",
+    "crates/ts_control",
+    "crates/ts_control_serde",
+    "crates/ts_dataplane",
+    "crates/ts_derp",
+    "crates/ts_disco_protocol",
+    "crates/ts_forwarder",
+    "crates/ts_host_net",
+    "crates/ts_http_util",
+    "crates/ts_keys",
+    "crates/ts_magicsock",
+    "crates/ts_metrics",
+    "crates/ts_netcheck",
+    "crates/ts_netmon",
+    "crates/ts_netstack_smoltcp",
+    "crates/ts_packet",
+    "crates/ts_packetfilter",
+    "crates/ts_portmapper",
+    "crates/ts_router",
+    "crates/ts_runtime",
+    "crates/ts_transport",
+    "crates/ts_tunnel",
+]
+exclude = ["vendor/idna_adapter"]
+
+[workspace.package]
+edition = "2024"
+license = "BSD-3-Clause"
+publish = false
+version = "0.8.7"
+repository = "https://github.com/viogus/keelscale"
+rust-version = "1.94.1"
+
+[workspace.dependencies]
+aead = { version = "0.5", features = ["std"] }
+base64 = "0.22"
+blake2 = "0.10"
+bytes = "1"
+cfg-if = "1.0"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false }
+crypto_box = "0.9"
+divan = "0.1"
+flume = "0.12"
+futures = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+hashbrown = "0.17"
+heapless = "0.9.4"
+hex = "0.4"
+hkdf = { version = "0.12", features = ["std"] }
+http = "1.4"
+httparse = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1"] }
+ipnet = { version = "2.12", default-features = false }
+pin-project-lite = "0.2"
+portable-atomic = "1"
+proptest = "1"
+ring = "0.17"
+itertools = "0.14"
+rand = "0.10"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_with = "3"
+smallvec = "1.15"
+static_assertions = "1.1"
+smoltcp = { version = "0.14", default-features = false }
+thiserror = { version = "2", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
+tokio-util = { version = "0.7", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["attributes"] }
+tracing-test = "0.2"
+url = { version = "2", default-features = false }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "precomputed-tables", "getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
+wycheproof = "0.6"
+zerocopy = { version = "0.8", features = ["derive"] }
+zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+zrip = { version = "0.8.24", default-features = false, features = ["std"] }
+zrip-core = { version = "0.14.0", default-features = false, features = ["std"] }
+zrip-decode = { version = "0.8.18", default-features = false, features = ["std"] }
+
+# Local workspace crates
+keelscale-engine = { path = "crates/keelscale-engine", package = "keelscale-engine" }
+ts_bart = { path = "crates/ts_bart", package = "keelscale_bart" }
+ts_bitset = { path = "crates/ts_bitset", package = "keelscale_bitset", default-features = false }
+ts_capability = { path = "crates/ts_capability", package = "keelscale_capability" }
+ts_control = { path = "crates/ts_control", package = "keelscale_control" }
+ts_control_serde = { path = "crates/ts_control_serde", package = "keelscale_control_serde" }
+ts_dataplane = { path = "crates/ts_dataplane", package = "keelscale_dataplane" }
+ts_derp = { path = "crates/ts_derp", package = "keelscale_derp" }
+ts_disco_protocol = { path = "crates/ts_disco_protocol", package = "keelscale_disco_protocol" }
+ts_forwarder = { path = "crates/ts_forwarder", package = "keelscale_forwarder" }
+ts_host_net = { path = "crates/ts_host_net", package = "keelscale_host_net" }
+ts_http_util = { path = "crates/ts_http_util", package = "keelscale_http_util" }
+ts_keys = { path = "crates/ts_keys", package = "keelscale_keys" }
+ts_magicsock = { path = "crates/ts_magicsock", package = "keelscale_magicsock" }
+ts_metrics = { path = "crates/ts_metrics", package = "keelscale_metrics" }
+ts_netcheck = { path = "crates/ts_netcheck", package = "keelscale_netcheck" }
+ts_netmon = { path = "crates/ts_netmon", package = "keelscale_netmon" }
+ts_netstack_smoltcp = { path = "crates/ts_netstack_smoltcp", package = "keelscale_netstack_smoltcp" }
+ts_packet = { path = "crates/ts_packet", package = "keelscale_packet" }
+ts_packetfilter = { path = "crates/ts_packetfilter", package = "keelscale_packetfilter" }
+ts_portmapper = { path = "crates/ts_portmapper", package = "keelscale_portmapper" }
+ts_router = { path = "crates/ts_router", package = "keelscale_router" }
+ts_runtime = { path = "crates/ts_runtime", package = "keelscale_runtime", default-features = false }
+ts_transport = { path = "crates/ts_transport", package = "keelscale_transport" }
+ts_tunnel = { path = "crates/ts_tunnel", package = "keelscale_tunnel" }
+
+[workspace.lints.rust]
+closure_returning_async_block = "warn"
+let_underscore = "warn"
+
+[workspace.lints.clippy]
+cargo = { level = "warn", priority = -1 }
+too_many_arguments = "allow"
+multiple_crate_versions = "allow"
+# Every `unsafe { .. }` block must carry a `// SAFETY:` comment stating its real invariants.
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Keep `cargo test --release` and `cargo bench` distinct from `[profile.release]` (`opt-level = "z"`
+# + `panic = "abort"`) so `build.rs` never strips `.eh_frame` from unwinding release test harnesses.
+[profile.bench]
+opt-level = 3
+
+# Keep only true per-packet data-plane hot-path crates (and the Tokio reactor/executor) at
+# opt-level = 3; cold control-plane, netlink, TLS/DERP handshake, netstack, and CLI crates
+# inherit the workspace opt-level = "z" to minimize flash footprint, RssFile code pages, and
+# Cortex-A53 L1 I-Cache pressure.
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.keelscale_tunnel]
+opt-level = 3
+[profile.release.package.keelscale_dataplane]
+opt-level = 3
+[profile.release.package.keelscale_packet]
+opt-level = 3
+[profile.release.package.keelscale_packetfilter]
+opt-level = 3
+[profile.release.package.keelscale_bart]
+opt-level = 3
+[profile.release.package.keelscale_bitset]
+opt-level = 3
+[profile.release.package.keelscale_router]
+opt-level = 3
+[profile.release.package.keelscale_transport]
+opt-level = 3
+[profile.release.package.keelscale_magicsock]
+opt-level = 3
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package.etherparse]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.smallvec]
+opt-level = 3
+[profile.release.package.zerocopy]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package."hashbrown@0.17.1"]
+opt-level = 3
+[profile.release.package.foldhash]
+opt-level = 3
+[profile.release.package.flume]
+opt-level = 3
+[profile.release.package.mio]
+opt-level = 3
+[profile.release.package.socket2]
+opt-level = 3
+
+[package]
+name = "keelscale"
+description = "Pure-Rust Tailscale / Headscale-compatible node daemon, CLI, and DERP relay"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "keelscaled"
+path = "src/main.rs"
+
+[dependencies]
+keelscale-engine = { workspace = true, default-features = false, features = ["tun", "ring-aead", "network-monitor"] }
+ts_control.workspace = true
+ts_derp.workspace = true
+ts_disco_protocol.workspace = true
+ts_host_net.workspace = true
+ts_keys.workspace = true
+ts_magicsock.workspace = true
+base64.workspace = true
+bytes.workspace = true
+crypto_box.workspace = true
+futures.workspace = true
+http.workspace = true
+httparse.workspace = true
+ipnet.workspace = true
+rustls-pemfile = "2"
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-util = { workspace = true, features = ["codec", "io"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+ring.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = []
+portmapper = ["keelscale-engine/portmapper"]
+# TEST BUILDS ONLY. Lets the daemon fetch the control key over plain HTTP so the offline end-to-end
+# harness (`scripts/e2e/`) can run against a throwaway Headscale on a private network (DERP TLS
+# uses a runtime-pinned self-signed cert via `certname: "sha256-raw:..."`). Off by default and
+# never enabled by the release build (`build-musl`), so shipped binaries contain none of this
+# relaxed-trust code. Do not enable in any build that is deployed.
+e2e-insecure = ["ts_control/insecure-keyfetch"]
+
+[lints]
+workspace = true
+
+# Clean-room no_std ASCII/Punycode idna_adapter (avoids icu4x tables and idna_adapter 1.0.0's
+# debug_assert panic on <ASCII-uppercase><non-ASCII> inputs under idna 1.1.0).
+[patch.crates-io]
+idna_adapter = { path = "vendor/idna_adapter" }

@@ -1,0 +1,1072 @@
+use core::fmt;
+
+use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
+use futures::{SinkExt, StreamExt};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
+    sync::Mutex,
+};
+use tokio_util::codec::{FramedRead, FramedWrite};
+use ts_http_util::Client as _;
+use ts_keys::{NodeKeyPair, NodePublicKey};
+use ts_packet::PacketMut;
+use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
+use url::Url;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+use crate::{
+    Error, ServerConnInfo, frame,
+    frame::{
+        ClientInfo, FrameType, Health, PeerGoneReason, Ping, RawFrame, Restarting, ServerInfo,
+        ServerKey,
+    },
+    rate_limit::RateLimiter,
+};
+
+type DefaultIo = DerpStream;
+
+/// Upgraded DERP transport stream, downcasting `hyper::upgrade::Upgraded` to the concrete
+/// [`ts_http_util::tls::TlsStream<tokio::net::TcpStream>`] when possible so framed DERP reads
+/// and writes avoid virtual dispatch.
+#[derive(Debug)]
+pub struct DerpStream {
+    io: DerpIo,
+    read_buf: bytes::Bytes,
+}
+
+#[derive(Debug)]
+// Keep the hot TLS variant inline instead of boxing it solely to shrink this long-lived stream enum.
+#[allow(clippy::large_enum_variant)]
+enum DerpIo {
+    Downcast(ts_http_util::tls::TlsStream<tokio::net::TcpStream>),
+    Boxed(ts_http_util::Upgraded),
+}
+
+impl DerpStream {
+    fn from_upgraded(upgraded: ts_http_util::Upgraded) -> Self {
+        match ts_http_util::try_downcast_upgraded::<
+            ts_http_util::tls::TlsStream<tokio::net::TcpStream>,
+        >(upgraded)
+        {
+            Ok((tls, read_buf)) => Self {
+                io: DerpIo::Downcast(tls),
+                read_buf,
+            },
+            Err(upgraded) => Self {
+                io: DerpIo::Boxed(upgraded),
+                read_buf: bytes::Bytes::new(),
+            },
+        }
+    }
+}
+
+impl AsyncRead for DerpStream {
+    fn poll_read(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        if !self.read_buf.is_empty() {
+            let n = self.read_buf.len().min(buf.remaining());
+            let head = self.read_buf.split_to(n);
+            buf.put_slice(&head);
+            return core::task::Poll::Ready(Ok(()));
+        }
+        match &mut self.io {
+            DerpIo::Downcast(s) => core::pin::Pin::new(s).poll_read(cx, buf),
+            DerpIo::Boxed(s) => core::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for DerpStream {
+    fn poll_write(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &[u8],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        match &mut self.io {
+            DerpIo::Downcast(s) => core::pin::Pin::new(s).poll_write(cx, buf),
+            DerpIo::Boxed(s) => core::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match &mut self.io {
+            DerpIo::Downcast(s) => core::pin::Pin::new(s).poll_flush(cx),
+            DerpIo::Boxed(s) => core::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match &mut self.io {
+            DerpIo::Downcast(s) => core::pin::Pin::new(s).poll_shutdown(cx),
+            DerpIo::Boxed(s) => core::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        match &mut self.io {
+            DerpIo::Downcast(s) => core::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+            DerpIo::Boxed(s) => core::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.io {
+            DerpIo::Downcast(s) => s.is_write_vectored(),
+            DerpIo::Boxed(s) => s.is_write_vectored(),
+        }
+    }
+}
+
+/// Type alias for the default derp client over upgraded HTTP on a tokio executor.
+pub type DefaultClient = Client<DefaultIo>;
+
+/// Single-region DERP client.
+pub struct Client<Io> {
+    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
+    write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
+    /// Send rate-limiter from the server's `ServerInfo` token-bucket advertisement, or `None` when
+    /// the server advertised no limit. Gates the data-packet send path ([`send_one`](Self::send_one))
+    /// so we honor the server's `TokenBucketBytesPerSecond` directive — mirroring Go
+    /// `derp.Client.send`'s `rate.AllowN` drop.
+    ///
+    /// A **`std::sync::Mutex`** (not the async `tokio::Mutex` used for the conns): [`allow_n`] is a
+    /// tiny synchronous float computation with no `.await`, so a blocking mutex is the right tool —
+    /// and crucially its `!Send` guard makes "never held across an await" a *compile-time* guarantee
+    /// rather than a property maintained by hand. Held only across the cheap token check, never the
+    /// socket write (Go holds one `wmu` for both; splitting keeps the limiter check off the write
+    /// critical section while preserving correctness — tokens are debited atomically here and a
+    /// dropped packet never reaches the write).
+    ///
+    /// [`allow_n`]: crate::rate_limit::RateLimiter::allow_n
+    rate_limiter: std::sync::Mutex<Option<RateLimiter>>,
+    /// Incremented whenever any frame is received on the stream (including KeepAlive/Ping/Pong).
+    /// Monotonic counter incremented on every decoded DERP frame (including KeepAlive/Ping/Pong).
+    rx_seq: Arc<AtomicU64>,
+    /// Notified whenever `rx_seq` advances, so the home DERP watchdog wakes promptly.
+    rx_notify: Arc<tokio::sync::Notify>,
+    /// Bounded non-blocking queue of server `Ping` payloads waiting to be answered with `Pong`
+    /// without blocking `recv_one` across `select!` cancellation points.
+    pong_tx: tokio::sync::mpsc::Sender<[u8; 8]>,
+    pong_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<[u8; 8]>>>,
+}
+
+/// Establish and upgrade a http connection to the derp region.
+#[tracing::instrument(skip_all, err(level = tracing::Level::DEBUG))]
+pub async fn connect<'c>(
+    region: impl IntoIterator<Item = &'c ServerConnInfo>,
+) -> Result<Option<DefaultIo>, Error> {
+    // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
+    // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
+    // reachable-but-unconnectable region is still `Ok(None)`.
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
+        return Ok(None);
+    };
+
+    let url = Url::parse(&format!("https://{addr}/derp"))?;
+
+    let client = ts_http_util::http1::connect(conn).await?;
+
+    let resp = client
+        .send(ts_http_util::make_upgrade_req(&url, "DERP", None)?)
+        .await?;
+
+    let upgraded = ts_http_util::do_upgrade(resp)
+        .await
+        .map_err(tokio::io::Error::other)
+        .map_err(Error::from)?;
+
+    Ok(Some(DerpStream::from_upgraded(upgraded)))
+}
+
+impl<Io> Client<Io>
+where
+    Io: AsyncRead + AsyncWrite,
+{
+    /// Perform a derp handshake over the given transport and return a [`Client`].
+    #[tracing::instrument(skip_all)]
+    pub async fn handshake(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
+        let (read_conn, write_conn) = tokio::io::split(conn);
+
+        let mut fw = FramedWrite::new(write_conn, frame::Codec);
+        let mut fr = FramedRead::new(read_conn, frame::Codec);
+
+        let frame = fr.next().await.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "stream ended before server key",
+            )
+        })??;
+        let (sk, _rest) = frame
+            .get()
+            .as_type::<ServerKey>()
+            .ok_or_else(|| std::io::Error::other("initial message was not serverkey"))?;
+
+        sk.validate()?;
+
+        tracing::trace!(
+            server_public_key = %sk.key,
+            "derp server public key"
+        );
+
+        let (client_info, encrypted) = make_clientinfo(node_keypair, &sk.key)?;
+        tracing::trace!(?client_info);
+
+        fw.send((
+            RawFrame::from_body(&client_info, encrypted.len())?,
+            encrypted.as_ref(),
+        ))
+        .await?;
+
+        tracing::trace!("sent client info");
+
+        let frame = fr.next().await.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "stream ended before server info",
+            )
+        })??;
+        let (si, payload) = frame
+            .get()
+            .as_type::<ServerInfo>()
+            .ok_or_else(|| std::io::Error::other("frame was not serverinfo"))?;
+
+        tracing::trace!(server_info = ?si, "got server info");
+
+        let info = decrypt_server_info(node_keypair, sk, si, payload)?;
+        tracing::trace!(server_info = ?info);
+
+        // Honor the server's advertised send rate-limit (Go `setSendRateLimiter`): a zero/absent
+        // `TokenBucketBytesPerSecond` means no limiter, otherwise a token bucket the data-packet
+        // send path gates on. Previously this decoded payload was dropped on the floor, so the
+        // client sent at full rate regardless of the server's directive.
+        let rate_limiter = RateLimiter::from_server_info(
+            info.token_bucket_bytes_per_second(),
+            info.token_bucket_bytes_burst(),
+        );
+
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        Ok(Self {
+            read_conn: Mutex::new(fr),
+            write_conn: Mutex::new(fw),
+            rate_limiter: std::sync::Mutex::new(rate_limiter),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+        })
+    }
+
+    /// Take the bounded channel yielding queued `Pong` payloads produced when [`Self::recv_one`]
+    /// receives a server `Ping` frame (so callers inside `tokio::select!` never lose pongs to
+    /// cancellation).
+    pub fn take_pong_rx(&self) -> Option<tokio::sync::mpsc::Receiver<[u8; 8]>> {
+        self.pong_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Monotonic counter incremented on every decoded DERP frame (including KeepAlive/Ping/Pong).
+    pub fn rx_seq(&self) -> u64 {
+        self.rx_seq.load(Ordering::Acquire)
+    }
+
+    /// Resolves when `rx_seq` next advances on an inbound frame.
+    pub fn rx_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.rx_notify.notified()
+    }
+
+    /// Send an active DERP Ping frame (bypasses data rate limiter).
+    pub async fn send_ping(&self, payload: [u8; 8]) -> Result<(), Error> {
+        self.send_frame(&Ping { payload }).await
+    }
+
+    /// Send a data packet to a nodekey on the derp server.
+    ///
+    /// Gated by the server-advertised send rate-limit (if any): when over the limit the packet is
+    /// **dropped silently** (`Ok(())`, no frame written) — matching Go `derp.Client.send`'s
+    /// `if !c.rate.AllowN(...) { return nil }`. A drop is not an error: the data plane retransmits,
+    /// and surfacing it as `Err` would tear down the region task. Only data packets are rate-limited;
+    /// control frames ([`send_frame`](Self::send_frame), e.g. Pong) bypass the limiter, exactly as Go
+    /// rate-limits only `Send` and not `SendPing`/`SendPong`.
+    pub async fn send_one(&self, node_key: NodePublicKey, msg: &[u8]) -> Result<(), Error> {
+        // The wire size Go feeds to `AllowN`: frame header + dest key + payload. Computed even when
+        // no limiter is set (cheap) so the check is a single branch below.
+        let wire_len = crate::rate_limit::send_packet_wire_len(msg.len());
+        {
+            // Recover from a poisoned lock rather than propagate: the guarded value is a lone token
+            // bucket with no cross-field invariant, and `allow_n` can't panic, so a poisoned guard
+            // can only come from an unrelated panic elsewhere — `into_inner` keeps the limiter live.
+            let mut limiter = self
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(limiter) = limiter.as_mut()
+                && !limiter.allow_n(Instant::now(), wire_len)
+            {
+                // Over the server's advertised rate: drop the packet (fail-open, like Go).
+                tracing::trace!(%node_key, wire_len, "derp send over rate limit, dropping packet");
+                return Ok(());
+            }
+        }
+        self.send_frame_with_extra(&frame::SendPacket { dest: node_key }, msg)
+            .await
+    }
+
+    /// Send a frame to the derp server.
+    pub async fn send_frame(
+        &self,
+        frame: &(impl frame::Body + zerocopy::IntoBytes + zerocopy::Immutable + Send),
+    ) -> Result<(), Error> {
+        self.send_frame_with_extra(frame, &[]).await
+    }
+
+    /// Send a frame to the derp server with the specified additional payload.
+    pub async fn send_frame_with_extra(
+        &self,
+        frame: &(impl frame::Body + zerocopy::IntoBytes + zerocopy::Immutable + Send),
+        additional_payload: &[u8],
+    ) -> Result<(), Error> {
+        let raw = RawFrame::from_body(frame, additional_payload.len())?;
+
+        {
+            let mut wr = self.write_conn.lock().await;
+            wr.send((raw, additional_payload)).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
+    /// DERP control messages (KeepAlive, Ping, etc) are handled inline and are not returned.
+    pub async fn recv_one(&self) -> Result<(NodePublicKey, PacketMut), Error> {
+        // DERP exchanges control messages (KeepAlives, Pings, etc) in-band with data messages
+        // (SendPacket, RecvPacket, etc). The caller only cares about the payloads of data
+        // messages, so we recv_one_raw() in a loop to handle any control messages while waiting
+        // for data messages.
+
+        loop {
+            let frame = {
+                let mut r = self.read_conn.lock().await;
+                r.next().await.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
+                })??
+            };
+            let frame = frame.get();
+            self.rx_seq.fetch_add(1, Ordering::Release);
+            self.rx_notify.notify_waiters();
+
+            match frame.header.typ {
+                #[allow(deprecated)]
+                FrameType::KeepAlive => {
+                    // `rx_seq` was incremented above so liveness watchers already see progress.
+                    tracing::trace!("received KeepAlive frame");
+                }
+                FrameType::Ping => {
+                    let Some((&ping, _)) = frame.as_type::<Ping>() else {
+                        tracing::warn!("ping frame was not ping");
+                        continue;
+                    };
+
+                    tracing::trace!(payload = ?ping.payload, "ping");
+                    // Queue non-blockingly so cancelling `recv_one` in `tokio::select!` can never
+                    // drop a server `Pong` mid-write. If no consumer drained `pong_rx`, fall back
+                    // after taking the fast path only when `pong_tx` still has capacity.
+                    if let Err(err) = self.pong_tx.try_send(ping.payload) {
+                        tracing::debug!(?err, "pong reply queue full; dropping duplicate ping reply");
+                    }
+                }
+                FrameType::Pong => {
+                    tracing::trace!("received Pong");
+                }
+                FrameType::PeerGone => {
+                    // Wire body: a 32-byte peer key, optionally followed by a 1-byte reason code.
+                    // The reason byte is a later protocol addition, so a 32-byte (reason-less) body
+                    // is valid and the reason defaults to `Disconnected` — exactly as Go's
+                    // `derp_client` does: `if n < KeyLen { continue }`, then
+                    // `reason := PeerGoneReasonDisconnected; if n > KeyLen { reason = ..b[KeyLen] }`.
+                    // KeyLen is 32, NOT 33 — an earlier revision wrongly required the full 33-byte
+                    // `PeerGone` struct via `as_type`, silently dropping a legitimate 32-byte
+                    // (reason-less) PeerGone. A body shorter than the 32-byte key is server junk:
+                    // drop it and keep reading rather than panicking and unwinding the DERP region
+                    // task (severing the relay for DERP-only peers).
+                    const KEY_LEN: usize = 32;
+                    let body = frame.raw_body;
+                    let Some(key_bytes) = body.first_chunk::<KEY_LEN>() else {
+                        tracing::warn!(len = body.len(), "dropping short derp peer-gone frame");
+                        continue;
+                    };
+                    let key = NodePublicKey::from(*key_bytes);
+                    // Reason byte is optional and parsed totally (any byte maps to a
+                    // `PeerGoneReason`, never an error), so an unknown/future reason code never
+                    // tears down the loop — Go casts the byte unvalidated.
+                    let reason = body
+                        .get(KEY_LEN)
+                        .map(|&b| PeerGoneReason::from(b))
+                        .unwrap_or(PeerGoneReason::Disconnected);
+
+                    tracing::debug!(
+                        peer = %key,
+                        %reason,
+                        "peer gone from derp server"
+                    );
+                }
+                FrameType::Health => {
+                    // The server reports a connection-health problem; the whole trailing payload is
+                    // a UTF-8 problem string (empty = healthy again). Informational, NOT a teardown
+                    // signal — Go's client returns it as a `HealthMessage` and the engine forwards it
+                    // to a health tracker, never disconnecting. Log it and keep reading.
+                    let problem: String = frame
+                        .as_type::<Health>()
+                        .map(|(_health, payload)| {
+                            String::from_utf8_lossy(payload)
+                                .chars()
+                                .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+                                .filter(|&c| {
+                                    !c.is_control()
+                                        && !matches!(
+                                            c,
+                                            '\u{200b}'..='\u{200f}'
+                                                | '\u{202a}'..='\u{202e}'
+                                                | '\u{2066}'..='\u{2069}'
+                                                | '\u{061c}'
+                                                | '\u{feff}'
+                                        )
+                                })
+                                .take(512)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if problem.is_empty() {
+                        tracing::debug!("derp server reports connection healthy again");
+                    } else {
+                        tracing::warn!(%problem, "derp server reports connection health problem");
+                    }
+                }
+                FrameType::Restarting => {
+                    // The server announces it is restarting, advising when / how long to reconnect
+                    // (two big-endian u32 millisecond durations). Advisory only — Go's own clients
+                    // parse but don't act on the timings, relying on the normal reconnect-with-backoff
+                    // path once the connection drops; we do the same (log and keep reading — the loop
+                    // ends naturally when the server closes the connection, then the caller reconnects
+                    // with backoff). A short (<8-byte) frame is tolerated, not fatal.
+                    match frame.as_type::<Restarting>() {
+                        Some((restarting, _rest)) => tracing::info!(
+                            reconnect_in_ms = restarting.reconnect.get(),
+                            try_for_ms = restarting.total.get(),
+                            "derp server is restarting"
+                        ),
+                        None => tracing::warn!("dropping short derp server-restarting frame"),
+                    }
+                }
+                FrameType::RecvPacket => {
+                    // Server-originated, length-capped but with no minimum, so a body shorter than
+                    // the 32-byte source `NodePublicKey` makes `as_type` return `None`. A raw
+                    // `.unwrap()` would panic and unwind the DERP region task; instead drop the
+                    // short packet and keep reading, mirroring Go's `if n < keyLen { logf; continue }`.
+                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
+                        tracing::warn!("dropping short derp recv-packet frame");
+                        continue;
+                    };
+
+                    return Ok((recv.src, payload.into()));
+                }
+                t => {
+                    // A known-but-not-yet-handled server frame type is SKIPPED, never fatal — like
+                    // Go's DERP client (`recvTimeout` has a `default: continue`). Treating it as an
+                    // error (the old behavior) tore down and reconnected the connection on benign
+                    // control frames the server legitimately sends, flapping the home-DERP relay that
+                    // DERP-only peers depend on. (Truly unknown wire `u8` frame types are skipped
+                    // earlier in `frame::Codec::decode` up to `MAX_RECV_FRAME_SIZE`.)
+                    tracing::debug!(frame_type = ?t, "ignoring unhandled derp frame type");
+                }
+            }
+        }
+    }
+}
+
+impl Client<DefaultIo> {
+    /// Connect to and handshake with the derp server with the given URL over HTTP.
+    pub async fn connect<'c>(
+        region: impl IntoIterator<Item = &'c ServerConnInfo>,
+        node_keypair: &NodeKeyPair,
+    ) -> Result<Self, Error> {
+        // `connect` returns `Ok(None)` when no server in the region was reachable. This method must
+        // yield a `Client`, so a `None` is a (retryable) connection failure, not a success — surface
+        // it as an `Err` for the caller's reconnect loop rather than `.unwrap()`-panicking.
+        let conn = connect(region).await?.ok_or_else(|| {
+            Error::IoFailure(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "no derp server in region was reachable",
+            ))
+        })?;
+
+        Client::handshake(conn, node_keypair).await
+    }
+}
+
+impl<Io> fmt::Debug for Client<Io> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl<Io> fmt::Display for Client<Io> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Client").finish()
+    }
+}
+
+fn make_clientinfo(
+    node_keypair: &NodeKeyPair,
+    server_key: &ts_keys::DerpServerPublicKey,
+) -> Result<(ClientInfo, Vec<u8>), Error> {
+    let cbox = crypto_box::SalsaBox::new(&server_key.into(), &(&node_keypair.private).into());
+    let nonce = crypto_box::SalsaBox::generate_nonce(&mut OsRng);
+
+    let json = serde_json::to_vec(&frame::ClientInfoPayload {
+        can_ack_pings: false,
+        is_prober: false,
+        // A leaf client sends no mesh key; `None` omits the field entirely (Go omits a zero
+        // `DERPMesh`). The old `"none"` sentinel was never a valid Go `DERPMesh` and only happened
+        // to be ignored because the snake_case key never matched anything server-side.
+        mesh_key: None,
+        version: 2,
+    })?;
+    let encrypted = cbox
+        .encrypt(&nonce, &json[..])
+        .map_err(|_| frame::Error::EncryptionFailed)?;
+
+    Ok((
+        ClientInfo {
+            key: node_keypair.public,
+            nonce: nonce.into(),
+        },
+        encrypted,
+    ))
+}
+
+fn decrypt_server_info(
+    node_keypair: &NodeKeyPair,
+    sk: &ServerKey,
+    server_info: &ServerInfo,
+    payload: &[u8],
+) -> Result<frame::ServerInfoPayload, Error> {
+    let mut payload = PacketMut::from(payload);
+
+    let mut cbox = crypto_box::SalsaBox::new(&sk.key.into(), &(&node_keypair.private).into());
+    cbox.decrypt_in_place(&server_info.nonce.into(), &[], &mut payload)
+        .map_err(|e| frame::Error::DecryptionFailed(format!("err: {e}")))?;
+
+    let sip = serde_json::from_slice::<frame::ServerInfoPayload>(payload.as_ref())?;
+    if sip.version() != frame::PROTOCOL_VERSION {
+        return Err(Error::UnsupportedProtocolVersion(
+            sip.version(),
+            frame::PROTOCOL_VERSION,
+        ));
+    }
+
+    Ok(sip)
+}
+
+impl<Io> UnderlayTransport for Client<Io>
+where
+    Io: AsyncRead + AsyncWrite + Send,
+{
+    type PeerKey = NodePublicKey;
+    type Error = Error;
+
+    async fn send(
+        &self,
+        packet_batch: impl BatchSendIter<Self::PeerKey>,
+    ) -> Result<(), Self::Error> {
+        for (key, pkt) in packet_batch.batch_iter() {
+            for pkt in pkt {
+                self.send_one(key, pkt.as_ref()).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+        [self.recv_one().await.map(|(k, pkt)| (k, [pkt]))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    use super::*;
+    use crate::{
+        Error, IpUsage, ServerConnInfo, TlsValidationConfig,
+        frame::{self, Header, RawFrame},
+    };
+
+    /// Build a `Client` over an in-memory duplex whose server side has already been fed `frames`
+    /// (each `(FrameType, body)`), then closed. Lets `recv_one` be driven against synthetic
+    /// server→client frames without a real DERP server.
+    async fn client_fed(frames: &[(FrameType, &[u8])]) -> Client<tokio::io::DuplexStream> {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+
+        // Encode each frame onto the server side using the wire Codec, then EOF. The body lives in
+        // `raw_body`; pass it as the extra-payload tuple element (the `(RawFrame, &[u8])` encoder)
+        // with an empty `RawFrame` body so the header length matches `raw_body.len()`.
+        let mut enc = FramedWrite::new(&mut server_io, frame::Codec);
+        for (typ, body) in frames {
+            let header = Header::new(*typ, body.len() as u32).expect("valid header");
+            let raw = RawFrame {
+                header,
+                raw_body: &[],
+            };
+            // `SinkExt::feed` with an explicit tuple item disambiguates the two `Encoder` impls.
+            futures::SinkExt::<(RawFrame, &[u8])>::feed(&mut enc, (raw, *body))
+                .await
+                .expect("encode frame");
+        }
+        futures::SinkExt::<(RawFrame, &[u8])>::flush(&mut enc)
+            .await
+            .expect("flush");
+        server_io.shutdown().await.expect("close server side");
+
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        Client {
+            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
+            rate_limiter: std::sync::Mutex::new(None),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+        }
+    }
+
+    /// Wiring guard for the server-advertised send rate-limit: `send_one` must DROP (silently, as
+    /// `Ok`) a data packet that would exceed the limiter, writing nothing to the wire — and a
+    /// `send_one` that fits must reach the server. This locks the rate-limit gate in `send_one`
+    /// against silent removal; without it, deleting the `allow_n` check leaves every other test green.
+    ///
+    /// We build a `Client` whose write half is a duplex we read back: a tiny burst admits the first
+    /// packet, the second (same instant, over the drained bucket) is dropped, so exactly one
+    /// `FrameSendPacket` lands on the wire.
+    #[tokio::test]
+    async fn send_one_honors_server_rate_limit() {
+        use crate::rate_limit::{RateLimiter, send_packet_wire_len};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+
+        // A 4-byte payload's wire size, and a burst that admits exactly ONE such packet (rate 0 so
+        // no refill within the test — `from_server_info` rejects rate 0, so build directly).
+        let payload = [1u8, 2, 3, 4];
+        let one_packet = send_packet_wire_len(payload.len());
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        let client = Client {
+            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            // burst == one packet, rate 1 byte/s (negligible refill across the back-to-back sends).
+            rate_limiter: std::sync::Mutex::new(Some(RateLimiter::new(1, one_packet))),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+        };
+
+        let dest = NodePublicKey::from([0x42u8; 32]);
+        // First send fits the full burst → delivered. Second (same instant, bucket drained) → dropped.
+        client
+            .send_one(dest, &payload)
+            .await
+            .expect("first send ok");
+        client
+            .send_one(dest, &payload)
+            .await
+            .expect("second send (dropped) is still Ok");
+
+        // Drop the client so its write half closes, giving the reader an EOF after the delivered
+        // frame(s) — otherwise `next()` would block waiting for more.
+        drop(client);
+
+        // Read back what actually reached the server: exactly one SendPacket frame.
+        let mut server_rd = FramedRead::new(server_io, frame::Codec);
+        let mut delivered = 0usize;
+        while let Some(frame) = server_rd.next().await {
+            let frame = frame.expect("decode client→server frame");
+            if frame.get().as_type::<frame::SendPacket>().is_some() {
+                delivered += 1;
+            }
+        }
+        assert_eq!(
+            delivered, 1,
+            "only the in-budget packet reaches the wire; the over-limit one is dropped"
+        );
+    }
+
+    /// Regression: a `Health` frame (0x14) must be consumed in-band, NOT treated as a fatal
+    /// "unexpected frame type". Before the fix, `recv_one` returned `Err(UnexpectedRecvFrameType)`
+    /// on any non-data control frame, tearing down + reconnecting the DERP connection on benign
+    /// frames the server legitimately sends (flapping the home-DERP relay). Here we feed a Health
+    /// frame then EOF: the loop must skip the Health frame and surface the EOF (`UnexpectedEof`),
+    /// proving the Health frame itself was not the error.
+    #[tokio::test]
+    async fn health_frame_is_skipped_not_fatal() {
+        let client = client_fed(&[(FrameType::Health, b"duplicate connection")]).await;
+        let got = client.recv_one().await;
+        match got {
+            Err(Error::IoFailure(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            other => panic!("expected EOF after a skipped Health frame, got {other:?}"),
+        }
+    }
+
+    /// Regression: a `Restarting` frame (0x15) — two big-endian u32 ms durations — is likewise
+    /// skipped, not fatal.
+    #[tokio::test]
+    async fn restarting_frame_is_skipped_not_fatal() {
+        // Restarting: reconnect_in = 1234ms, try_for = 5678ms (big-endian u32s).
+        let mut body = Vec::new();
+        body.extend_from_slice(&1234u32.to_be_bytes());
+        body.extend_from_slice(&5678u32.to_be_bytes());
+        let client = client_fed(&[(FrameType::Restarting, &body)]).await;
+        let got = client.recv_one().await;
+        match got {
+            Err(Error::IoFailure(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            other => panic!("expected EOF after a skipped Restarting frame, got {other:?}"),
+        }
+    }
+
+    /// Regression for the forward-compatible catch-all: a known-but-unhandled server frame type
+    /// (`ForwardPacket`, 0x0a, which has no dedicated match arm in `recv_one`) must hit `t =>` and
+    /// be ignored, not tear down the connection, while advancing `rx_seq`.
+    #[tokio::test]
+    async fn unhandled_known_frame_type_is_skipped_not_fatal() {
+        let client = client_fed(&[(FrameType::ForwardPacket, &[0u8; 8])]).await;
+        match client.recv_one().await {
+            Err(Error::IoFailure(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            other => panic!("expected EOF after a skipped ForwardPacket frame, got {other:?}"),
+        }
+        assert_eq!(client.rx_seq(), 1);
+    }
+
+    /// `KeepAlive` frames advance `rx_seq` (notifying keepalive watchdogs) and continue `recv_one`.
+    #[tokio::test]
+    async fn keepalive_increments_rx_seq_and_is_skipped() {
+        let src: NodePublicKey = [6u8; 32].into();
+        let mut good = Vec::new();
+        good.extend_from_slice(&src.to_bytes());
+        good.extend_from_slice(b"after-keepalive");
+        #[allow(deprecated)]
+        let client =
+            client_fed(&[(FrameType::KeepAlive, &[]), (FrameType::RecvPacket, &good)]).await;
+        let (got_src, pkt) = client
+            .recv_one()
+            .await
+            .expect("KeepAlive must advance rx_seq without blocking subsequent RecvPacket");
+        assert_eq!(got_src, src);
+        assert_eq!(pkt.as_ref(), b"after-keepalive");
+        assert_eq!(client.rx_seq(), 2);
+    }
+
+    /// End-to-end verification that raw unknown wire frame type bytes (here `0x7f`) are skipped by
+    /// `frame::Codec::decode` before reaching `recv_one`, allowing subsequent `RecvPacket` frames
+    /// to be delivered cleanly over the same `Client`.
+    #[tokio::test]
+    async fn unknown_wire_frame_is_skipped_end_to_end_by_recv_one() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let src: NodePublicKey = [7u8; 32].into();
+        let payload = b"after-unknown-wire-frame";
+
+        // Write a raw unknown frame (typ=0x7f, 12-byte body), then a valid RecvPacket (typ=0x05).
+        let unknown_body = [0xAAu8; 12];
+        server_io
+            .write_all(&[0x7f])
+            .await
+            .expect("write unknown typ");
+        server_io
+            .write_all(&(unknown_body.len() as u32).to_be_bytes())
+            .await
+            .expect("write unknown len");
+        server_io
+            .write_all(&unknown_body)
+            .await
+            .expect("write unknown body");
+
+        let recv_len = (32 + payload.len()) as u32;
+        server_io
+            .write_all(&[FrameType::RecvPacket as u8])
+            .await
+            .expect("write RecvPacket typ");
+        server_io
+            .write_all(&recv_len.to_be_bytes())
+            .await
+            .expect("write RecvPacket len");
+        server_io
+            .write_all(&src.to_bytes())
+            .await
+            .expect("write RecvPacket src");
+        server_io
+            .write_all(payload)
+            .await
+            .expect("write RecvPacket payload");
+        server_io.shutdown().await.expect("shutdown server duplex");
+
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        let client = Client {
+            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            rate_limiter: std::sync::Mutex::new(None),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+        };
+
+        let (got_src, pkt) = client
+            .recv_one()
+            .await
+            .expect("unknown wire frame 0x7f must be skipped before RecvPacket");
+        assert_eq!(got_src, src);
+        assert_eq!(pkt.as_ref(), payload);
+        // `frame::Codec::decode` skips unknown wire types before yielding to `recv_one`, so only
+        // the decoded `RecvPacket` increments `rx_seq`.
+        assert_eq!(client.rx_seq(), 1);
+    }
+
+    /// The production scenario: a `Health` control frame interleaved *before* a real `RecvPacket`
+    /// data frame. `recv_one` must skip the Health frame and then DELIVER the following data packet
+    /// (src + payload) — proving the loop continues to useful data, not merely that the control
+    /// frame wasn't fatal. A refactor that turned the Health arm into an early `return` would pass
+    /// the skip-then-EOF tests but fail this one.
+    #[tokio::test]
+    async fn health_frame_is_skipped_then_following_data_packet_is_delivered() {
+        let src: NodePublicKey = [7u8; 32].into();
+        // RecvPacket wire body = src (32 bytes) followed by the data payload.
+        let mut recv_body = Vec::new();
+        recv_body.extend_from_slice(&src.to_bytes());
+        recv_body.extend_from_slice(b"hello-derp");
+        let client = client_fed(&[
+            (FrameType::Health, b"duplicate connection"),
+            (FrameType::RecvPacket, &recv_body),
+        ])
+        .await;
+        let (got_src, pkt) = client
+            .recv_one()
+            .await
+            .expect("data packet delivered after a skipped Health frame");
+        assert_eq!(
+            got_src, src,
+            "delivered packet carries the original src key"
+        );
+        assert_eq!(
+            pkt.as_ref(),
+            b"hello-derp",
+            "delivered packet carries the payload"
+        );
+    }
+
+    /// Regression (tsr-8w0): a `RecvPacket` frame whose body is shorter than the 32-byte source key
+    /// must be DROPPED, not panic the recv loop. The body is server-originated and only length-
+    /// capped (no minimum), so a malicious/buggy/MITM DERP server can send a 0–31-byte RecvPacket;
+    /// the old `as_type().unwrap()` panicked and unwound the DERP region task (severing the relay for
+    /// DERP-only peers). The loop must skip it and keep reading — here a valid packet follows and is
+    /// delivered, proving skip-then-continue (Go's `if n < keyLen { logf; continue }`).
+    #[tokio::test]
+    async fn short_recv_packet_is_dropped_then_following_packet_delivered() {
+        let src: NodePublicKey = [9u8; 32].into();
+        let mut good = Vec::new();
+        good.extend_from_slice(&src.to_bytes());
+        good.extend_from_slice(b"after-short");
+        let client = client_fed(&[
+            // 5-byte body: far shorter than the 32-byte src key → as_type None.
+            (FrameType::RecvPacket, &[1u8, 2, 3, 4, 5]),
+            (FrameType::RecvPacket, &good),
+        ])
+        .await;
+        let (got_src, pkt) = client
+            .recv_one()
+            .await
+            .expect("a valid packet after a short one must still be delivered");
+        assert_eq!(got_src, src);
+        assert_eq!(pkt.as_ref(), b"after-short");
+    }
+
+    /// Regression (tsr-8w0): a `PeerGone` frame shorter than the 32-byte key must be dropped, not
+    /// panic. Feed a too-short PeerGone then EOF: the loop must skip it and surface the EOF
+    /// (`UnexpectedEof`), proving the short PeerGone was not fatal.
+    #[tokio::test]
+    async fn short_peer_gone_is_dropped_not_fatal() {
+        // 10-byte body: shorter than the 32-byte key → dropped.
+        let client = client_fed(&[(FrameType::PeerGone, &[0u8; 10])]).await;
+        match client.recv_one().await {
+            Err(Error::IoFailure(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            other => panic!("expected EOF after a skipped short PeerGone frame, got {other:?}"),
+        }
+    }
+
+    /// A 32-byte (reason-less) PeerGone is the older, valid wire form: Go's `derp_client` accepts it
+    /// (`if n < KeyLen { continue }` with KeyLen=32, reason defaulted). It must NOT be dropped — a
+    /// prior revision required the full 33-byte struct and silently dropped this. Feed a 32-byte
+    /// PeerGone then a valid packet: the packet must be delivered, proving the PeerGone was consumed
+    /// (not dropped, not fatal) and the loop continued.
+    #[tokio::test]
+    async fn reasonless_32_byte_peer_gone_is_accepted_then_continues() {
+        let src: NodePublicKey = [9u8; 32].into();
+        let mut good = Vec::new();
+        good.extend_from_slice(&src.to_bytes());
+        good.extend_from_slice(b"after-gone");
+        let client = client_fed(&[
+            (FrameType::PeerGone, &[0xABu8; 32]), // 32-byte key, no reason byte
+            (FrameType::RecvPacket, &good),
+        ])
+        .await;
+        let (got_src, pkt) = client.recv_one().await.expect(
+            "a 32-byte reason-less PeerGone must be accepted, then the next packet delivered",
+        );
+        assert_eq!(got_src, src);
+        assert_eq!(pkt.as_ref(), b"after-gone");
+    }
+
+    /// A PeerGone carrying an UNKNOWN reason byte (e.g. a future code, or Go's mesh `0xf0`) must NOT
+    /// tear down the recv loop: Go casts the byte unvalidated. A prior revision errored the whole
+    /// loop on any byte other than 0x00/0x01. Feed a 33-byte PeerGone with reason 0xee then a valid
+    /// packet: the packet must be delivered, proving the unknown reason was tolerated.
+    #[tokio::test]
+    async fn peer_gone_with_unknown_reason_is_not_fatal() {
+        let src: NodePublicKey = [9u8; 32].into();
+        let mut gone = vec![0xABu8; 32];
+        gone.push(0xee); // unknown reason byte
+        let mut good = Vec::new();
+        good.extend_from_slice(&src.to_bytes());
+        good.extend_from_slice(b"after-gone");
+        let client =
+            client_fed(&[(FrameType::PeerGone, &gone), (FrameType::RecvPacket, &good)]).await;
+        let (got_src, pkt) = client
+            .recv_one()
+            .await
+            .expect("an unknown PeerGone reason must be tolerated, then the next packet delivered");
+        assert_eq!(got_src, src);
+        assert_eq!(pkt.as_ref(), b"after-gone");
+    }
+
+    /// A region whose only server has both IP families disabled: `dial_region_tls` returns
+    /// `Ok(None)` (unreachable) synchronously, with no network I/O.
+    fn unreachable_region() -> Vec<ServerConnInfo> {
+        vec![ServerConnInfo {
+            hostname: "derp.invalid".to_owned(),
+            ipv4: IpUsage::Disable,
+            ipv6: IpUsage::Disable,
+            // Both IP families are disabled, so the dial returns `Ok(None)` before TLS is ever
+            // attempted — the validation variant is irrelevant here (just pick a non-feature-gated
+            // one).
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: "derp.invalid".to_owned(),
+            },
+            https_port: 443,
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        }]
+    }
+
+    /// Regression for `tsr-u6i`: the free `connect` must report an unreachable region as `Ok(None)`,
+    /// never `.unwrap()`-panic. (The bug `.unwrap()`'d the `dial_region_tls` result, which panics on
+    /// a TLS-setup `Err`; this also pins that the no-reachable-server path stays a clean `Ok(None)`.)
+    #[tokio::test]
+    async fn connect_unreachable_region_is_none_not_panic() {
+        let region = unreachable_region();
+        let got = super::connect(&region).await;
+        assert!(
+            matches!(got, Ok(None)),
+            "an unreachable region must be Ok(None), got {got:?}"
+        );
+    }
+
+    /// Regression for `tsr-u6i`: `Client::connect` must yield an `Err` for an unreachable region
+    /// rather than `.unwrap()`-panicking on the `Ok(None)`. A panic here unwinds the spawned region
+    /// task past its reconnect loop and is silently absorbed by the `JoinSet`, permanently killing
+    /// the region; an `Err` lets the loop retry.
+    #[tokio::test]
+    async fn client_connect_unreachable_region_is_err_not_panic() {
+        let region = unreachable_region();
+        let keys = ts_keys::NodeKeyPair::new();
+        let got = super::Client::connect(&region, &keys).await;
+        assert!(
+            got.is_err(),
+            "Client::connect on an unreachable region must be Err, not a panic or Ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn derp_stream_drains_buffered_prefix_before_inner_reads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, mut server_io) = tokio::io::duplex(512);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let mut filled = 0usize;
+            while !req_buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = server_io.read(&mut req_buf[filled..]).await.unwrap();
+                assert!(n > 0);
+                filled += n;
+            }
+            server_io
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\nBODY",
+                )
+                .await
+                .unwrap();
+            let mut ping = [0u8; 2];
+            server_io.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"OK");
+        });
+
+        let client: ts_http_util::Http1<ts_http_util::EmptyBody> =
+            ts_http_util::http1::connect(client_io).await.unwrap();
+        let url = Url::parse("http://localhost/derp").unwrap();
+        let resp = client
+            .send(ts_http_util::make_upgrade_req(&url, "DERP", None).unwrap())
+            .await
+            .unwrap();
+        let upgraded = ts_http_util::do_upgrade(resp).await.unwrap();
+        let mut stream = super::DerpStream {
+            io: super::DerpIo::Boxed(upgraded),
+            read_buf: bytes::Bytes::from_static(b"HDR:"),
+        };
+
+        // Read in small slices to verify partial prefix draining followed seamlessly by inner I/O.
+        let mut out = [0u8; 8];
+        let mut got = 0usize;
+        while got < out.len() {
+            let n = stream.read(&mut out[got..got + 2]).await.unwrap();
+            assert!(n > 0);
+            got += n;
+        }
+        assert_eq!(&out, b"HDR:BODY");
+        stream.write_all(b"OK").await.unwrap();
+        server_task.await.unwrap();
+    }
+}

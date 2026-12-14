@@ -1,0 +1,422 @@
+//! Hot-reloadable rustls (`ring`) certificate configuration for `keelscaled derper`.
+
+use std::{
+    fs,
+    io::{BufReader, Read as _},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, RwLock},
+    time::{Duration, SystemTime},
+};
+
+use tokio::sync::watch;
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::ring,
+        pki_types::{CertificateDer, PrivateKeyDer},
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
+    },
+};
+use zeroize::Zeroizing;
+
+use super::DerperError;
+
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
+const CERT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) modified: Option<SystemTime>,
+    pub(crate) len: u64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+}
+
+pub(crate) fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, DerperError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let pmeta = fs::symlink_metadata(parent).map_err(|source| DerperError::Io {
+            context: "stat parent directory",
+            source,
+        })?;
+        if pmeta.file_type().is_symlink() {
+            return Err(DerperError::Policy(format!(
+                "refusing symlinked {label} directory {}",
+                parent.display()
+            )));
+        }
+        if !pmeta.is_dir() {
+            return Err(DerperError::Policy(format!(
+                "{label} parent path {} is not a directory",
+                parent.display()
+            )));
+        }
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|source| DerperError::Io {
+        context: "stat regular file",
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(DerperError::Policy(format!(
+            "refusing symlinked {label} path {}",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(DerperError::Policy(format!(
+            "{label} path {} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+
+    Ok(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        dev,
+        ino,
+    })
+}
+
+pub(crate) fn read_regular_limited(
+    path: &Path,
+    stamp: FileStamp,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<Vec<u8>, DerperError> {
+    if stamp.len > max_bytes {
+        return Err(DerperError::Policy(format!(
+            "{label} file {} exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|source| DerperError::Io {
+        context: "open regular file",
+        source,
+    })?;
+    let fd_meta = file.metadata().map_err(|source| DerperError::Io {
+        context: "stat open regular file",
+        source,
+    })?;
+    if !fd_meta.is_file() {
+        return Err(DerperError::Policy(format!(
+            "open {label} path {} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fd_meta.dev() != stamp.dev || fd_meta.ino() != stamp.ino {
+            return Err(DerperError::Policy(format!(
+                "{label} file {} changed while opening",
+                path.display()
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(stamp.len as usize);
+    let n = file
+        .take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|source| DerperError::Io {
+            context: "read regular file",
+            source,
+        })?;
+    if n as u64 > max_bytes {
+        return Err(DerperError::Policy(format!(
+            "{label} file {} exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    Ok(out)
+}
+
+/// Parse a PEM certificate chain and private key into a verified `ring` [`CertifiedKey`].
+pub(crate) fn certified_key_from_pem(
+    cert_chain_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<CertifiedKey>, DerperError> {
+    let mut cert_reader = BufReader::new(cert_chain_pem);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| DerperError::Tls(format!("parse PEM certificate chain: {e}")))?;
+    if certs.is_empty() {
+        return Err(DerperError::Tls(
+            "PEM certificate file contains no certificates".to_string(),
+        ));
+    }
+
+    let mut key_reader = BufReader::new(key_pem);
+    let key_der: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| DerperError::Tls(format!("parse PEM private key: {e}")))?
+        .ok_or_else(|| {
+            DerperError::Tls("PEM key file contains no supported private key".to_string())
+        })?;
+
+    let signing_key = ring::sign::any_supported_type(&key_der)
+        .map_err(|e| DerperError::Tls(format!("load private key into ring signer: {e}")))?;
+    let certified = CertifiedKey::new(certs, signing_key);
+    certified
+        .keys_match()
+        .map_err(|e| DerperError::Tls(format!("certificate does not match private key: {e}")))?;
+
+    Ok(Arc::new(certified))
+}
+
+/// Thread-safe, hot-reloadable TLS certificate resolver keeping the last valid certificate if a
+/// mid-rotation reload fails.
+#[derive(Debug)]
+pub(crate) struct ReloadableCertResolver {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    current: RwLock<Arc<CertifiedKey>>,
+    last_stamp: Mutex<(FileStamp, FileStamp)>,
+}
+
+impl ReloadableCertResolver {
+    pub(crate) fn load(cert_path: PathBuf, key_path: PathBuf) -> Result<Self, DerperError> {
+        let cert_stamp = read_stamp(&cert_path, "TLS")?;
+        let key_stamp = read_stamp(&key_path, "TLS")?;
+        let cert_pem = read_regular_limited(&cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
+        let key_pem =
+            Zeroizing::new(read_regular_limited(&key_path, key_stamp, MAX_PEM_BYTES, "TLS")?);
+        let ck = certified_key_from_pem(&cert_pem, &key_pem)?;
+
+        Ok(Self {
+            cert_path,
+            key_path,
+            current: RwLock::new(ck),
+            last_stamp: Mutex::new((cert_stamp, key_stamp)),
+        })
+    }
+
+    pub(crate) fn force_reload(&self) -> Result<(), DerperError> {
+        self.reload_inner(true).map(|_| ())
+    }
+
+    pub(crate) fn reload_if_changed(&self) -> Result<bool, DerperError> {
+        self.reload_inner(false)
+    }
+
+    fn reload_inner(&self, force: bool) -> Result<bool, DerperError> {
+        let cert_stamp = read_stamp(&self.cert_path, "TLS")?;
+        let key_stamp = read_stamp(&self.key_path, "TLS")?;
+        if !force {
+            let guard = self
+                .last_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == (cert_stamp, key_stamp) {
+                return Ok(false);
+            }
+        }
+
+        let cert_pem = read_regular_limited(&self.cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
+        let key_pem =
+            Zeroizing::new(read_regular_limited(&self.key_path, key_stamp, MAX_PEM_BYTES, "TLS")?);
+        let next = certified_key_from_pem(&cert_pem, &key_pem)?;
+
+        {
+            let mut cur = self
+                .current
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cur = next;
+        }
+        {
+            let mut stamp = self
+                .last_stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stamp = (cert_stamp, key_stamp);
+        }
+
+        Ok(true)
+    }
+}
+
+impl ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let guard = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Arc::clone(&*guard))
+    }
+}
+
+/// Returns the cached `ring`-backed `CryptoProvider` for `derper` TLS configs.
+pub(super) fn ring_crypto_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    static RING_PROVIDER: LazyLock<Arc<tokio_rustls::rustls::crypto::CryptoProvider>> =
+        LazyLock::new(|| {
+            // Keelscale intentionally pins pure-Rust/asm `ring` rather than `aws-lc-rs` for static
+            // musl and OpenWrt builds.
+            #[allow(deprecated)]
+            let provider = ring::default_provider();
+            Arc::new(provider)
+        });
+    Arc::clone(&RING_PROVIDER)
+}
+
+pub(crate) fn build_tls_acceptor(
+    resolver: Arc<ReloadableCertResolver>,
+) -> Result<TlsAcceptor, DerperError> {
+    let mut cfg = ServerConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DerperError::Tls(format!("TLS protocol versions: {e}")))?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+pub(crate) async fn watch_reloads(
+    cert_resolver: Arc<ReloadableCertResolver>,
+    auth_keys: Option<Arc<super::verify::ReloadableAuthorizedKeys>>,
+    state: Arc<super::server::DerpServerState>,
+    #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut poll = tokio::time::interval(CERT_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll.tick().await;
+
+    loop {
+        #[cfg(unix)]
+        let trigger_force: bool = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            _ = poll.tick() => false,
+            Some(()) = async {
+                match sighup.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => true,
+        };
+
+        #[cfg(not(unix))]
+        let trigger_force: bool = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            _ = poll.tick() => false,
+        };
+
+        let r = Arc::clone(&cert_resolver);
+        let ak = auth_keys.clone();
+        if trigger_force {
+            state.verifier.clear_cache();
+        }
+        let res = tokio::task::spawn_blocking(move || {
+            let cert_res = if trigger_force {
+                r.force_reload().map(|()| true)
+            } else {
+                r.reload_if_changed()
+            };
+            let auth_res = ak.map(|keys| {
+                if trigger_force {
+                    keys.force_reload().map(Some)
+                } else {
+                    keys.reload_if_changed()
+                }
+            });
+            (cert_res, auth_res)
+        })
+        .await;
+
+        match res {
+            Ok((cert_res, auth_res)) => {
+                match cert_res {
+                    Ok(true) => {
+                        tracing::info!(
+                            via_sighup = trigger_force,
+                            "reloaded TLS certificate and key"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            via_sighup = trigger_force,
+                            "TLS certificate reload failed; keeping previous certificate"
+                        );
+                    }
+                }
+                if let Some(auth_res) = auth_res {
+                    match auth_res {
+                        Ok(Some(count)) => {
+                            let evicted = state.evict_unauthorized();
+                            tracing::info!(
+                                via_sighup = trigger_force,
+                                authorized_keys = count,
+                                evicted_sessions = evicted,
+                                "reloaded DERP authorized node keys"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                via_sighup = trigger_force,
+                                "DERP authorized node keys reload failed; keeping previous allowlist"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "TLS/allowlist reload task failed");
+            }
+        }
+
+        if state.verifier.has_verify_socket() {
+            let evicted = recheck_verify_socket(&state).await;
+            if evicted > 0 || trigger_force {
+                tracing::info!(
+                    via_sighup = trigger_force,
+                    evicted_verify_socket = evicted,
+                    "re-verified active DERP sessions against verify-socket"
+                );
+            }
+        }
+    }
+}
+
+pub(crate) async fn recheck_verify_socket(state: &super::server::DerpServerState) -> usize {
+    let keys = state.connected_keys();
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut revoked = Vec::new();
+    for key in keys {
+        if !state.verifier.is_admitted(key).await {
+            revoked.push(key);
+        }
+    }
+    state.evict_keys(&revoked, "revoked by verify-socket")
+}

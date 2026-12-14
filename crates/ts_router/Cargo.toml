@@ -1,0 +1,25 @@
+[package]
+name = "keelscale_router"
+version.workspace = true
+description = "overlay and underlay routers for keelscale dataplane"
+categories = ["network-programming", "data-structures"]
+keywords = ["tailscale", "router", "dataplane", "network", "ip"]
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "ts_router"
+
+[dependencies]
+ts_bart.workspace = true
+ts_packet.workspace = true
+ts_transport.workspace = true
+
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[Unit]
+Description=Keelscale pure-Rust DERP + STUN relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/keel-derper --cert-path /etc/derper/certs/derp.example.com.crt --key-path /etc/derper/certs/derp.example.com.key --server-key-path /etc/derper/derper.key --authorized-keys-file /etc/derper/authorized_keys
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

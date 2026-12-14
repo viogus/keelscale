@@ -1,0 +1,54 @@
+[package]
+name = "keelscale-engine"
+version.workspace = true
+description = "keelscale pure-Rust Tailscale protocol engine"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "keelscale_engine"
+
+[dependencies]
+ts_runtime.workspace = true
+ts_control.workspace = true
+ts_metrics.workspace = true
+ts_packet.workspace = true
+ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
+ts_keys.workspace = true
+
+ipnet.workspace = true
+rand.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "io-util", "sync"] }
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+tracing-test = "0.2"
+ts_keys.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["portmapper"]
+ring-aead = ["ts_runtime/ring-aead"]
+portmapper = ["ts_runtime/portmapper"]
+tun = ["ts_runtime/tun"]
+network-monitor = ["ts_runtime/network-monitor"]

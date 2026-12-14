@@ -1,0 +1,51 @@
+[package]
+name = "keelscale_http_util"
+version.workspace = true
+description = "tailscale-specific http utilities"
+categories = ["network-programming"]
+keywords = ["tailscale", "http"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_http_util"
+[dependencies]
+# Unconditionally required dependencies.
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+httparse.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+ring = "0.17"
+rustls-pemfile = "2"
+subtle = "2"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+url.workspace = true
+webpki-roots = "1.0"
+
+[features]
+# Enable the `tls::connect_insecure` helper, which skips certificate verification.
+insecure = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = "0.6"
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }
+
+[lints]
+workspace = true

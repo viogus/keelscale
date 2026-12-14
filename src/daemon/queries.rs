@@ -1,0 +1,608 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use super::DaemonCtx;
+use crate::{
+    ipc::{
+        AclDropEntryPayload, AclDropsPayload, NetcheckPayload, PingPayload, RegionLatencyPayload,
+        StatusNodePayload, StatusPayload, WhoIsCapPayload, WhoIsPayload, WhoIsUserPayload,
+    },
+    state::DEFAULT_TUN_MTU,
+};
+
+const ACL_DROP_RING_CAPACITY: usize = 64;
+
+pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, String> {
+    let (control_url, prefs_snapshot) = {
+        let st = ctx
+            .state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        (st.prefs.control_url.clone(), st.prefs.clone())
+    };
+
+    let (
+        qh,
+        control_url,
+        tun_name,
+        tun_mtu,
+        accept_routes,
+        accept_dns,
+        snat_subnet_routes,
+        advertise_routes,
+        advertise_exit_node,
+        exit_node,
+        exit_node_allow_lan_access,
+    ) = {
+        let guard = ctx.device.read().await;
+        let Some(ref running) = *guard else {
+            let is_starting = ctx.starting.load(Ordering::Acquire);
+            return Ok(StatusPayload {
+                backend_state: if is_starting { "Starting" } else { "Stopped" }.to_string(),
+                control_url,
+                tun_name: ctx
+                    .args
+                    .tun_name
+                    .clone()
+                    .unwrap_or_else(|| "userspace".to_string()),
+                tun_mtu: if ctx.args.tun_name.is_some() {
+                    ctx.args.tun_mtu
+                } else {
+                    DEFAULT_TUN_MTU
+                },
+                self_node: None,
+                peers: Vec::new(),
+                magic_dns_suffix: None,
+                preferred_derp: prefs_snapshot.preferred_derp.map(u32::from),
+                reflexive_addrs: Vec::new(),
+                acl_drops: 0,
+                health: vec![if is_starting {
+                    "daemon is starting tailnet session...".to_string()
+                } else {
+                    "device is stopped; run `keel up`".to_string()
+                }],
+                accept_routes: prefs_snapshot.accept_routes,
+                accept_dns: prefs_snapshot.accept_dns,
+                snat_subnet_routes: prefs_snapshot.snat_subnet_routes,
+                advertise_routes: prefs_snapshot
+                    .advertise_routes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                advertise_exit_node: prefs_snapshot.advertise_exit_node,
+                exit_node: prefs_snapshot.exit_node,
+                active_exit_node_id: None,
+                exit_node_allow_lan_access: prefs_snapshot.exit_node_allow_lan_access,
+            });
+        };
+        (
+            running.device.query_handle(),
+            running.control_url.clone(),
+            running.tun_name.clone(),
+            running.tun_mtu,
+            running.accept_routes,
+            running.accept_dns,
+            running.snat_subnet_routes,
+            running
+                .advertise_routes
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            running.advertise_exit_node,
+            running.exit_node.clone(),
+            running.exit_node_allow_lan_access,
+        )
+    };
+
+    let st = qh
+        .status()
+        .await
+        .map_err(|e| format!("query device status: {e}"))?;
+    let nc = qh.netcheck().await.ok();
+    let reflexive = qh
+        .reflexive_addrs()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.to_string())
+        .collect();
+
+    Ok(StatusPayload {
+        backend_state: format!("{:?}", qh.device_state()),
+        control_url,
+        tun_name,
+        tun_mtu,
+        self_node: st.self_node.as_ref().map(map_status_node),
+        peers: st.peers.iter().map(map_status_node).collect(),
+        magic_dns_suffix: st.magic_dns_suffix,
+        preferred_derp: nc.and_then(|r| r.preferred_derp),
+        reflexive_addrs: reflexive,
+        acl_drops: qh.acl_drops(),
+        health: st.health,
+        accept_routes,
+        accept_dns,
+        snat_subnet_routes,
+        advertise_routes,
+        advertise_exit_node,
+        exit_node,
+        active_exit_node_id: qh.active_exit_node().map(|id| id.0),
+        exit_node_allow_lan_access,
+    })
+}
+
+pub(super) fn map_status_node(node: &keelscale_engine::StatusNode) -> StatusNodePayload {
+    StatusNodePayload {
+        id: node.stable_id.0.clone(),
+        dns_name: node.display_name.clone(),
+        tailscale_ips: node
+            .tailscale_ips
+            .iter()
+            .filter(|ip| !ip.is_unspecified())
+            .map(ToString::to_string)
+            .collect(),
+        online: node.online,
+        cur_addr: node.cur_addr.map(|a| a.to_string()),
+        relay: node.relay.clone(),
+        allowed_routes: node
+            .allowed_routes
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        is_exit_node: node.is_exit_node,
+        expired: node.expired,
+    }
+}
+
+pub(super) fn parse_whois_socket_addr(target: &str) -> Result<SocketAddr, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("invalid whois target '': expected <IP> or <IP:PORT>".to_string());
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(SocketAddr::new(sa.ip().to_canonical(), sa.port()));
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip.to_canonical(), 0));
+    }
+    Err(format!(
+        "invalid whois target '{target}': expected <IP> or <IP:PORT>"
+    ))
+}
+
+pub(super) async fn handle_whois(ctx: &Arc<DaemonCtx>, target: &str) -> Result<WhoIsPayload, String> {
+    let sock_addr = parse_whois_socket_addr(target)?;
+    let qh = {
+        let guard = ctx.device.read().await;
+        guard
+            .as_ref()
+            .ok_or_else(|| "device is stopped; run `keel up` first".to_string())?
+            .device
+            .query_handle()
+    };
+
+    let lookup = qh
+        .whois_or_self(sock_addr)
+        .await
+        .map_err(|e| format!("whois lookup failed: {e}"))?;
+
+    let Some((whois, is_self)) = lookup else {
+        if let Ok(st) = qh.status().await
+            && let Some(router) = st.peers.iter().find(|p| {
+                p.allowed_routes
+                    .iter()
+                    .any(|net| net.prefix_len() > 1 && net.contains(&sock_addr.ip()))
+            })
+        {
+            return Err(format!(
+                "IP {} has no owning tailnet node (subnet routed via peer '{}' ({}))",
+                sock_addr.ip(),
+                router.display_name,
+                router.stable_id.0
+            ));
+        }
+        return Err(format!(
+            "IP {} is not owned by any node in the tailnet",
+            sock_addr.ip()
+        ));
+    };
+
+    let status_node = keelscale_engine::StatusNode::from_node(&whois.node);
+    let tailscale_ips = status_node
+        .tailscale_ips
+        .into_iter()
+        .filter(|ip| !ip.is_unspecified())
+        .map(|ip| ip.to_string())
+        .collect();
+
+    Ok(WhoIsPayload {
+        node_id: whois.node.stable_id.0.clone(),
+        name: whois
+            .node
+            .fqdn_opt(false)
+            .unwrap_or_else(|| whois.node.hostname.clone()),
+        tailscale_ips,
+        tags: whois.node.tags,
+        is_self,
+        user_profile: whois.user_profile.map(|u| WhoIsUserPayload {
+            id: u.id,
+            login_name: u.login_name,
+            display_name: u.display_name,
+            groups: u.groups,
+        }),
+        capabilities: whois
+            .capabilities
+            .into_iter()
+            .map(|(name, values)| WhoIsCapPayload { name, values })
+            .collect(),
+        cap_map: whois
+            .cap_map
+            .into_iter()
+            .map(|(name, values)| WhoIsCapPayload { name, values })
+            .collect(),
+    })
+}
+
+pub(super) async fn handle_acl_drops(
+    ctx: &Arc<DaemonCtx>,
+    clear: bool,
+) -> Result<AclDropsPayload, String> {
+    let guard = ctx.device.read().await;
+    let running = guard
+        .as_ref()
+        .ok_or_else(|| "device is stopped; run `keel up` first".to_string())?;
+
+    let total_drops = running.device.acl_drops();
+    let entries: Vec<AclDropEntryPayload> = running
+        .device
+        .acl_drop_log(clear)
+        .into_iter()
+        .map(|rec| AclDropEntryPayload {
+            seq: rec.seq,
+            timestamp_ms: rec.timestamp_ms,
+            peer_id: rec.peer_id.0,
+            src: rec.src.to_string(),
+            dst: rec.dst.to_string(),
+            ip_proto: rec.ip_proto,
+            shields_up: rec.shields_up,
+        })
+        .collect();
+
+    Ok(AclDropsPayload {
+        total_drops,
+        retained: entries.len(),
+        capacity: ACL_DROP_RING_CAPACITY,
+        cleared: clear,
+        entries,
+    })
+}
+
+pub(super) async fn build_netcheck(
+    ctx: &Arc<DaemonCtx>,
+    refresh: bool,
+) -> Result<NetcheckPayload, String> {
+    let qh = {
+        let guard = ctx.device.read().await;
+        guard
+            .as_ref()
+            .ok_or_else(|| "device is stopped; run `keel up` first".to_string())?
+            .device
+            .query_handle()
+    };
+
+    let mut report = if refresh {
+        qh.netcheck_now()
+            .await
+            .map_err(|e| format!("run netcheck: {e}"))?
+    } else {
+        qh.netcheck()
+            .await
+            .map_err(|e| format!("read cached netcheck: {e}"))?
+    };
+
+    let reflexive_addrs = qh
+        .reflexive_addrs()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.to_string())
+        .collect();
+
+    if report.region_latencies.is_empty() && !refresh {
+        report = qh.netcheck_now().await.unwrap_or(report);
+    }
+
+    Ok(NetcheckPayload {
+        preferred_derp: report.preferred_derp,
+        region_latencies: report
+            .region_latencies
+            .into_iter()
+            .map(|r| RegionLatencyPayload {
+                region_id: r.region_id,
+                latency_ms: r.latency.as_secs_f64() * 1000.0,
+            })
+            .collect(),
+        reflexive_addrs,
+    })
+}
+
+fn find_ping_binary() -> Option<&'static Path> {
+    ["/bin/ping", "/usr/bin/ping", "/sbin/ping"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn find_ping6_binary() -> Option<&'static Path> {
+    ["/sbin/ping6", "/usr/sbin/ping6", "/bin/ping6", "/usr/bin/ping6"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+}
+
+fn find_icmp_ping_binary(peer_ip: IpAddr) -> Option<&'static Path> {
+    #[cfg(target_os = "macos")]
+    {
+        if peer_ip.is_ipv6() {
+            find_ping6_binary()
+        } else {
+            find_ping_binary()
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = peer_ip;
+        find_ping_binary()
+    }
+}
+
+async fn snapshot_peer_path(
+    qh: &keelscale_engine::DeviceQueryHandle,
+    peer_stable_id: &ts_control::StableNodeId,
+) -> Option<(Option<SocketAddr>, Option<String>)> {
+    qh.status().await.ok().and_then(|st| {
+        st.peers
+            .iter()
+            .find(|p| &p.stable_id == peer_stable_id)
+            .map(|p| (p.cur_addr, p.relay.clone()))
+    })
+}
+
+/// Classify a successful OS TUN ICMP ping fallback from the peer's live `(cur_addr, relay)` snapshot.
+pub(super) fn classify_icmp_ping_path(
+    cur_addr: Option<SocketAddr>,
+    relay: Option<String>,
+) -> (Option<String>, Option<String>, &'static str) {
+    match cur_addr {
+        Some(addr) => (Some(addr.to_string()), None, "icmp"),
+        None => (None, relay, "derp+icmp"),
+    }
+}
+
+/// Format the active path summary (`direct=<addr>` or `relay=<code>`) for ping timeout errors.
+pub(super) fn format_ping_timeout_path(
+    cur_addr: Option<SocketAddr>,
+    relay: Option<&str>,
+) -> String {
+    match cur_addr {
+        Some(addr) => format!("direct={addr}"),
+        None => format!("relay={}", relay.unwrap_or("unknown")),
+    }
+}
+
+pub(super) async fn handle_ping_once(
+    ctx: &Arc<DaemonCtx>,
+    target: &str,
+    timeout: Duration,
+) -> Result<PingPayload, String> {
+    let timeout = timeout.clamp(Duration::from_millis(500), Duration::from_secs(15));
+    let ping_start = Instant::now();
+
+    let (qh, tun_if) = {
+        let guard = ctx.device.read().await;
+        let running = guard
+            .as_ref()
+            .ok_or_else(|| "device is stopped; run `keel up` first".to_string())?;
+        (
+            running.device.query_handle(),
+            ctx.args.tun_name.as_ref().map(|_| running.tun_name.clone()),
+        )
+    };
+
+    let status = qh
+        .status()
+        .await
+        .map_err(|e| format!("read peer list: {e}"))?;
+
+    let (peer_ip, peer) = find_peer_for_target(&status.peers, target)?;
+    let peer_stable_id = peer.stable_id.clone();
+    let peer_name = peer.display_name.clone();
+    let mut cur_addr = peer.cur_addr;
+    let mut relay_code = peer.relay.clone();
+
+    let icmp_bin = tun_if
+        .as_ref()
+        .and_then(|_| find_icmp_ping_binary(peer_ip));
+    let disco_budget = if icmp_bin.is_some() {
+        timeout.min(Duration::from_millis(1500))
+    } else {
+        timeout
+    };
+    match qh.ping_disco(peer_ip, disco_budget).await {
+        Ok(Some((addr, rtt))) => {
+            return Ok(PingPayload {
+                target_ip: peer_ip.to_string(),
+                target_name: peer_name,
+                direct: Some(addr.to_string()),
+                relay: None,
+                rtt_ms: rtt.as_secs_f64() * 1000.0,
+                method: "disco".to_string(),
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(error = %err, peer = %peer_ip, "disco ping failed; trying ICMP fallback");
+        }
+    }
+
+    if let (Some(tun_name), Some(ping_bin)) = (tun_if.as_ref(), icmp_bin) {
+        let remaining = timeout
+            .saturating_sub(ping_start.elapsed())
+            .max(Duration::from_secs(1));
+        let mut cmd = tokio::process::Command::new(ping_bin);
+        cmd.args(["-n", "-c", "1"]);
+        #[cfg(target_os = "linux")]
+        {
+            if peer_ip.is_ipv6() {
+                cmd.arg("-6");
+            }
+            let secs = remaining.as_secs().max(1);
+            cmd.args(["-W", &secs.to_string(), "-I", tun_name]);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tun_name;
+            if !peer_ip.is_ipv6() {
+                let millis = remaining.as_millis().max(500);
+                cmd.args(["-W", &millis.to_string()]);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = tun_name;
+            if peer_ip.is_ipv6() {
+                cmd.arg("-6");
+            }
+            let secs = remaining.as_secs().max(1);
+            cmd.args(["-W", &secs.to_string()]);
+        }
+        cmd.arg("--")
+            .arg(peer_ip.to_string())
+            .env_remove("KEEL_AUTHKEY")
+            .env_remove("TS_AUTHKEY")
+            .kill_on_drop(true);
+
+        let t0 = Instant::now();
+        let output_res =
+            tokio::time::timeout(remaining + Duration::from_secs(1), cmd.output()).await;
+        if let Some((fresh_cur_addr, fresh_relay)) = snapshot_peer_path(&qh, &peer_stable_id).await
+        {
+            cur_addr = fresh_cur_addr;
+            relay_code = fresh_relay;
+        }
+        if let Ok(Ok(output)) = output_res {
+            let elapsed = t0.elapsed();
+            if output.status.success() {
+                let parsed_ms = parse_icmp_ping_ms(&String::from_utf8_lossy(&output.stdout))
+                    .unwrap_or(elapsed.as_secs_f64() * 1000.0);
+                let (direct, relay, method) = classify_icmp_ping_path(cur_addr, relay_code);
+                return Ok(PingPayload {
+                    target_ip: peer_ip.to_string(),
+                    target_name: peer_name,
+                    direct,
+                    relay,
+                    rtt_ms: parsed_ms,
+                    method: method.to_string(),
+                });
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::debug!(
+                status = %output.status,
+                stderr = %stderr.trim(),
+                peer = %peer_ip,
+                "ICMP ping fallback exited non-zero"
+            );
+        }
+    }
+
+    Err(format!(
+        "timed out waiting for pong from {} ({}) [{}]",
+        peer_name,
+        peer_ip,
+        format_ping_timeout_path(cur_addr, relay_code.as_deref())
+    ))
+}
+
+pub(super) async fn handle_verify_peer_key(
+    ctx: &Arc<DaemonCtx>,
+    key: ts_keys::NodePublicKey,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let qh = {
+            let guard = ctx.device.read().await;
+            let running = guard.as_ref()?;
+            Some(running.device.query_handle())
+        }?;
+        Some(qh.verify_peer_key(key).await)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+fn find_peer_for_target<'a>(
+    peers: &'a [keelscale_engine::StatusNode],
+    target: &str,
+) -> Result<(IpAddr, &'a keelscale_engine::StatusNode), String> {
+    let trimmed = target.trim().trim_end_matches('.');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if let Some(peer) = peers.iter().find(|p| p.tailscale_ips.contains(&ip)) {
+            return Ok((ip, peer));
+        }
+        if let Some(peer) = peers.iter().find(|p| {
+            p.allowed_routes
+                .iter()
+                .any(|net| net.prefix_len() > 1 && net.contains(&ip))
+        }) {
+            return Ok((ip, peer));
+        }
+        return Err(format!(
+            "IP {ip} does not belong to any tailnet peer or advertised subnet route"
+        ));
+    }
+
+    let needle = trimmed.to_ascii_lowercase();
+    for peer in peers {
+        let fqdn = peer.display_name.trim_end_matches('.').to_ascii_lowercase();
+        let short = fqdn.split('.').next().unwrap_or(&fqdn);
+        if fqdn == needle || short == needle {
+            let ip = peer
+                .tailscale_ips
+                .iter()
+                .find(|ip| ip.is_ipv4())
+                .or_else(|| peer.tailscale_ips.first())
+                .copied()
+                .ok_or_else(|| format!("peer '{}' has no tailnet IP", peer.display_name))?;
+            return Ok((ip, peer));
+        }
+    }
+
+    Err(format!("unknown tailnet peer or IP: {target}"))
+}
+
+#[cfg(test)]
+pub(super) fn resolve_peer_target(
+    peers: &[keelscale_engine::StatusNode],
+    target: &str,
+) -> Result<(IpAddr, String, Option<String>), String> {
+    let (ip, peer) = find_peer_for_target(peers, target)?;
+    Ok((ip, peer.display_name.clone(), peer.relay.clone()))
+}
+
+fn parse_icmp_ping_ms(stdout: &str) -> Option<f64> {
+    let idx = stdout.find("time=")?;
+    let rest = &stdout[idx + 5..];
+    let num = rest
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    num.parse::<f64>().ok()
+}

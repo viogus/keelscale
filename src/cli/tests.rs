@@ -1,0 +1,543 @@
+use super::*;
+
+#[test]
+fn parses_gate2_up_flags_both_equals_and_bare() {
+    let args = CliArgs::try_parse_from([
+        "keel",
+        "up",
+        "--login-server",
+        "https://hs.example.com",
+        "--hostname",
+        "edge-node-1",
+        "--advertise-tags=tag:vps",
+        "--accept-routes=true",
+        "--accept-dns=false",
+        "--snat-subnet-routes=false",
+        "--preferred-derp",
+        "901",
+        "--exit-node",
+        "exit-node-1",
+        "--exit-node-allow-lan-access",
+    ])
+    .unwrap();
+
+    match args.command {
+        CliCommand::Up(up) => {
+            assert_eq!(up.login_server.as_deref(), Some("https://hs.example.com"));
+            assert_eq!(up.hostname.as_deref(), Some("edge-node-1"));
+            assert_eq!(up.advertise_tags, Some(vec!["tag:vps".to_string()]));
+            assert_eq!(up.accept_routes, Some(true));
+            assert_eq!(up.accept_dns, Some(false));
+            assert_eq!(up.snat_subnet_routes, Some(false));
+            assert_eq!(up.preferred_derp.as_deref(), Some("901"));
+            assert_eq!(up.exit_node.as_deref(), Some("exit-node-1"));
+            assert_eq!(up.exit_node_allow_lan_access, Some(true));
+        }
+        _ => panic!("expected Up subcommand"),
+    }
+
+    let clear_args = CliArgs::try_parse_from([
+        "keel",
+        "up",
+        "--exit-node=none",
+        "--exit-node-allow-lan-access=false",
+        "--force-reauth",
+    ])
+    .unwrap();
+    match clear_args.command {
+        CliCommand::Up(up) => {
+            assert_eq!(up.exit_node.as_deref(), Some("none"));
+            assert_eq!(up.exit_node_allow_lan_access, Some(false));
+            assert_eq!(up.force_reauth, Some(true));
+        }
+        _ => panic!("expected Up subcommand"),
+    }
+
+    let explicit_false = CliArgs::try_parse_from(["keel", "up", "--force-reauth=false"]).unwrap();
+    match explicit_false.command {
+        CliCommand::Up(up) => assert_eq!(up.force_reauth, Some(false)),
+        _ => panic!("expected Up subcommand"),
+    }
+
+    let explicit_space_false =
+        CliArgs::try_parse_from(["keel", "up", "--force-reauth", "false"]).unwrap();
+    match explicit_space_false.command {
+        CliCommand::Up(up) => assert_eq!(up.force_reauth, Some(false)),
+        _ => panic!("expected Up subcommand"),
+    }
+
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "up", "--force-reauth=maybe"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+}
+
+#[test]
+fn parses_cleanup_net_default_and_explicit_tun() {
+    let default_args = CliArgs::try_parse_from(["keel", "cleanup-net"]).unwrap();
+    match default_args.command {
+        CliCommand::CleanupNet { tun } => assert_eq!(tun, DEFAULT_TUN_NAME),
+        _ => panic!("expected CleanupNet subcommand"),
+    }
+
+    let explicit = CliArgs::try_parse_from(["keel", "cleanup-net", "--tun", "tailscale0"]).unwrap();
+    match explicit.command {
+        CliCommand::CleanupNet { tun } => assert_eq!(tun, "tailscale0"),
+        _ => panic!("expected CleanupNet subcommand"),
+    }
+}
+
+#[tokio::test]
+async fn run_cli_cleanup_net_help_returns_ok() {
+    let err = CliArgs::try_parse_from(["keel", "cleanup-net", "--help"]).unwrap_err();
+    assert_eq!(err.kind(), CliErrorKind::DisplayHelp);
+    assert!(err.to_string().contains("cleanup-net"));
+    run_cli(vec!["keel".into(), "cleanup-net".into(), "--help".into()])
+        .await
+        .expect("--help must return Ok(()) so exit code is 0");
+}
+
+#[test]
+fn parses_global_socket_before_and_after_subcommand_and_edge_cases() {
+    let before =
+        CliArgs::try_parse_from(["keel", "--socket", "/tmp/a.sock", "status", "--json"]).unwrap();
+    assert_eq!(before.socket, PathBuf::from("/tmp/a.sock"));
+    assert!(matches!(before.command, CliCommand::Status { json: true }));
+
+    let after = CliArgs::try_parse_from(["keel", "status", "--socket=/tmp/b.sock"]).unwrap();
+    assert_eq!(after.socket, PathBuf::from("/tmp/b.sock"));
+    assert!(matches!(after.command, CliCommand::Status { json: false }));
+
+    let bare_then_val = CliArgs::try_parse_from([
+        "keel",
+        "up",
+        "--accept-routes",
+        "--accept-dns",
+        "false",
+        "--advertise-routes=10.0.0.0/8,192.168.1.0/24",
+        "--exit-node=",
+    ])
+    .unwrap();
+    match bare_then_val.command {
+        CliCommand::Up(up) => {
+            assert_eq!(up.accept_routes, Some(true));
+            assert_eq!(up.accept_dns, Some(false));
+            assert_eq!(
+                up.advertise_routes,
+                Some(vec!["10.0.0.0/8".into(), "192.168.1.0/24".into()])
+            );
+            assert_eq!(up.exit_node.as_deref(), Some(""));
+        }
+        _ => panic!("expected Up"),
+    }
+
+    let ping_short =
+        CliArgs::try_parse_from(["keel", "ping", "-c7", "--timeout=5", "--", "peer1"]).unwrap();
+    match ping_short.command {
+        CliCommand::Ping {
+            target,
+            count,
+            timeout,
+        } => {
+            assert_eq!(target, "peer1");
+            assert_eq!(count, 7);
+            assert_eq!(timeout, 5);
+        }
+        _ => panic!("expected Ping"),
+    }
+
+    let ver = CliArgs::try_parse_from(["keel", "--version"]).unwrap_err();
+    assert_eq!(ver.kind(), CliErrorKind::DisplayVersion);
+    assert!(ver.to_string().contains(env!("CARGO_PKG_VERSION")));
+
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "up", "--accept-routes", "maybe"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "unknown"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+
+    let top_help = CliArgs::try_parse_from(["keel", "help"]).unwrap_err();
+    assert_eq!(top_help.kind(), CliErrorKind::DisplayHelp);
+    assert!(top_help.to_string().contains("Usage: keel"));
+
+    let up_help = CliArgs::try_parse_from(["keel", "help", "up"]).unwrap_err();
+    assert_eq!(up_help.kind(), CliErrorKind::DisplayHelp);
+    assert!(up_help.to_string().contains("--advertise-routes"));
+    assert!(up_help.to_string().contains("--force-reauth"));
+
+    let repeated = CliArgs::try_parse_from([
+        "keel",
+        "up",
+        "--advertise-tags",
+        "tag:edge",
+        "--advertise-tags=tag:router",
+        "--advertise-routes",
+        "10.1.0.0/16",
+        "--advertise-routes",
+        "10.2.0.0/16",
+        "--",
+    ])
+    .unwrap();
+    let CliCommand::Up(up) = repeated.command else {
+        panic!("expected up");
+    };
+    assert_eq!(
+        up.advertise_tags.as_deref(),
+        Some(&["tag:edge".to_string(), "tag:router".to_string()][..])
+    );
+    assert_eq!(
+        up.advertise_routes.as_deref(),
+        Some(&["10.1.0.0/16".to_string(), "10.2.0.0/16".to_string()][..])
+    );
+}
+
+#[tokio::test]
+async fn run_cli_cleanup_net_refuses_when_daemon_active() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        % 1_000_000;
+    let sock_path = std::env::temp_dir().join(format!("kc-{}-{}.sock", std::process::id(), uniq));
+    drop(std::fs::remove_file(&sock_path));
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(reader);
+        let mut req = String::new();
+        lines.read_line(&mut req).await.unwrap();
+        let resp = serde_json::to_string(&IpcResponse::Ok(Box::new(ResponsePayload::Version {
+            version: "0.4.0".into(),
+            pid: 123,
+            uptime_secs: 5,
+        })))
+        .unwrap();
+        writer.write_all(resp.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let err = run_cli(vec![
+        "keel".into(),
+        "--socket".into(),
+        sock_path.to_string_lossy().into_owned(),
+        "cleanup-net".into(),
+        "--tun".into(),
+        "keel0".into(),
+    ])
+    .await
+    .unwrap_err();
+    assert!(err.contains("while keelscaled is active"), "got: {err}");
+    server.await.unwrap();
+    drop(std::fs::remove_file(&sock_path));
+}
+
+#[test]
+fn parses_set_ip_whois_and_debug_drops_flags() {
+    let set_args = CliArgs::try_parse_from([
+        "keel",
+        "set",
+        "--hostname=router-1",
+        "--advertise-tags=none",
+        "--advertise-routes=none",
+        "--accept-dns=true",
+        "--shields-up",
+        "--exit-node=none",
+        "--preferred-derp=auto",
+    ])
+    .unwrap();
+    let CliCommand::Set(set) = set_args.command else {
+        panic!("expected Set");
+    };
+    assert_eq!(set.hostname.as_deref(), Some("router-1"));
+    assert_eq!(set.advertise_tags, Some(vec!["none".to_string()]));
+    assert_eq!(set.advertise_routes, Some(vec!["none".to_string()]));
+    assert_eq!(set.accept_dns, Some(true));
+    assert_eq!(set.shields_up, Some(true));
+    assert_eq!(set.exit_node.as_deref(), Some("none"));
+    assert_eq!(set.preferred_derp.as_deref(), Some("auto"));
+
+    // `keel set` without options must fail cleanly; `keel set --help` prints help.
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "set"]).unwrap_err().kind(),
+        CliErrorKind::InvalidArgs
+    );
+    let set_help = CliArgs::try_parse_from(["keel", "set", "--help"]).unwrap_err();
+    assert_eq!(set_help.kind(), CliErrorKind::DisplayHelp);
+    assert!(set_help.to_string().contains("--shields-up"));
+
+    let ip_args = CliArgs::try_parse_from(["keel", "ip", "-4", "-1", "--json", "alpha"]).unwrap();
+    assert!(matches!(
+        ip_args.command,
+        CliCommand::Ip {
+            ipv4: true,
+            ipv6: false,
+            one: true,
+            json: true,
+            peer: Some(ref p),
+        } if p == "alpha"
+    ));
+    let ip_v6 = CliArgs::try_parse_from(["keel", "ip", "-6"]).unwrap();
+    assert!(matches!(
+        ip_v6.command,
+        CliCommand::Ip {
+            ipv4: false,
+            ipv6: true,
+            one: false,
+            json: false,
+            peer: None,
+        }
+    ));
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "ip", "-4", "-6"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+
+    let whois_args =
+        CliArgs::try_parse_from(["keel", "whois", "--json", "100.64.0.2:443"]).unwrap();
+    assert!(matches!(
+        whois_args.command,
+        CliCommand::WhoIs {
+            ref target,
+            json: true,
+        } if target == "100.64.0.2:443"
+    ));
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "whois"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+
+    let drops_args =
+        CliArgs::try_parse_from(["keel", "debug", "drops", "--json", "--clear"]).unwrap();
+    assert!(matches!(
+        drops_args.command,
+        CliCommand::DebugDrops {
+            json: true,
+            clear: true,
+        }
+    ));
+    let debug_help = CliArgs::try_parse_from(["keel", "help", "debug", "drops"]).unwrap_err();
+    assert_eq!(debug_help.kind(), CliErrorKind::DisplayHelp);
+    assert!(debug_help.to_string().contains("--clear"));
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "debug", "unknown"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+}
+
+#[tokio::test]
+async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
+    use crate::ipc::{
+        AclDropEntryPayload, StatusNodePayload, StatusPayload, WhoIsCapPayload, WhoIsUserPayload,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        % 1_000_000;
+    let sock_path =
+        std::env::temp_dir().join(format!("kc-new-{}-{}.sock", std::process::id(), uniq));
+    drop(std::fs::remove_file(&sock_path));
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(reader);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            let req: IpcRequest = serde_json::from_str(&line).unwrap();
+            let payload = match req {
+                IpcRequest::Set(p) => {
+                    assert_eq!(p.shields_up, Some(true));
+                    assert_eq!(p.advertise_tags, Some(vec!["none".to_string()]));
+                    ResponsePayload::Status(Box::new(StatusPayload {
+                        backend_state: "Running".into(),
+                        control_url: "https://hs.example.com".into(),
+                        tun_name: "keel0".into(),
+                        tun_mtu: 1280,
+                        self_node: Some(StatusNodePayload {
+                            id: "n1".into(),
+                            dns_name: "self.e2e.test".into(),
+                            tailscale_ips: vec!["100.64.0.1".into(), "fd7a:115c:a1e0::1".into()],
+                            online: Some(true),
+                            cur_addr: None,
+                            relay: None,
+                            allowed_routes: vec![],
+                            is_exit_node: false,
+                            expired: false,
+                        }),
+                        peers: vec![],
+                        magic_dns_suffix: Some("e2e.test".into()),
+                        preferred_derp: None,
+                        reflexive_addrs: vec![],
+                        acl_drops: 0,
+                        health: vec![],
+                        accept_routes: false,
+                        accept_dns: true,
+                        snat_subnet_routes: true,
+                        advertise_routes: vec![],
+                        advertise_exit_node: false,
+                        exit_node: None,
+                        active_exit_node_id: None,
+                        exit_node_allow_lan_access: false,
+                    }))
+                }
+                IpcRequest::Status => ResponsePayload::Status(Box::new(StatusPayload {
+                    backend_state: "Running".into(),
+                    control_url: "https://hs.example.com".into(),
+                    tun_name: "keel0".into(),
+                    tun_mtu: 1280,
+                    self_node: Some(StatusNodePayload {
+                        id: "n1".into(),
+                        dns_name: "self.e2e.test".into(),
+                        tailscale_ips: vec!["100.64.0.1".into(), "fd7a:115c:a1e0::1".into()],
+                        online: Some(true),
+                        cur_addr: None,
+                        relay: None,
+                        allowed_routes: vec![],
+                        is_exit_node: false,
+                        expired: false,
+                    }),
+                    peers: vec![StatusNodePayload {
+                        id: "n2".into(),
+                        dns_name: "beta.e2e.test".into(),
+                        tailscale_ips: vec!["100.64.0.2".into(), "fd7a:115c:a1e0::2".into()],
+                        online: Some(true),
+                        cur_addr: None,
+                        relay: Some("sin".into()),
+                        allowed_routes: vec![],
+                        is_exit_node: false,
+                        expired: false,
+                    }],
+                    magic_dns_suffix: Some("e2e.test".into()),
+                    preferred_derp: None,
+                    reflexive_addrs: vec![],
+                    acl_drops: 0,
+                    health: vec![],
+                    accept_routes: false,
+                    accept_dns: true,
+                    snat_subnet_routes: true,
+                    advertise_routes: vec![],
+                    advertise_exit_node: false,
+                    exit_node: None,
+                    active_exit_node_id: None,
+                    exit_node_allow_lan_access: false,
+                })),
+                IpcRequest::WhoIs { target } => {
+                    assert_eq!(target, "100.64.0.2");
+                    ResponsePayload::WhoIs(WhoIsPayload {
+                        node_id: "n2".into(),
+                        name: "beta.e2e.test".into(),
+                        tailscale_ips: vec!["100.64.0.2".into()],
+                        tags: vec![],
+                        is_self: false,
+                        user_profile: Some(WhoIsUserPayload {
+                            id: 42,
+                            login_name: "alice@example.com".into(),
+                            display_name: None,
+                            groups: vec!["group:eng".into()],
+                        }),
+                        capabilities: vec![WhoIsCapPayload {
+                            name: "can-funnel".into(),
+                            values: vec!["false".into()],
+                        }],
+                        cap_map: vec![],
+                    })
+                }
+                IpcRequest::AclDrops { clear } => {
+                    assert!(clear);
+                    ResponsePayload::AclDrops(AclDropsPayload {
+                        total_drops: 1,
+                        retained: 1,
+                        capacity: 64,
+                        cleared: true,
+                        entries: vec![AclDropEntryPayload {
+                            seq: 1,
+                            timestamp_ms: 1_700_000_000_000,
+                            peer_id: 2,
+                            src: "100.64.0.2:40000".into(),
+                            dst: "100.64.0.1:80".into(),
+                            ip_proto: 6,
+                            shields_up: false,
+                        }],
+                    })
+                }
+                other => panic!("unexpected request: {other:?}"),
+            };
+            let resp = serde_json::to_string(&IpcResponse::Ok(Box::new(payload))).unwrap();
+            writer.write_all(resp.as_bytes()).await.unwrap();
+            writer.write_all(b"\n").await.unwrap();
+            writer.flush().await.unwrap();
+        }
+    });
+
+    let sock = sock_path.to_string_lossy().into_owned();
+    run_cli(vec![
+        "keel".into(),
+        "--socket".into(),
+        sock.clone(),
+        "set".into(),
+        "--shields-up".into(),
+        "--advertise-tags=none".into(),
+    ])
+    .await
+    .unwrap();
+    run_cli(vec![
+        "keel".into(),
+        "--socket".into(),
+        sock.clone(),
+        "ip".into(),
+        "-4".into(),
+        "-1".into(),
+        "--json".into(),
+        "beta".into(),
+    ])
+    .await
+    .unwrap();
+    run_cli(vec![
+        "keel".into(),
+        "--socket".into(),
+        sock.clone(),
+        "whois".into(),
+        "--json".into(),
+        "100.64.0.2".into(),
+    ])
+    .await
+    .unwrap();
+    run_cli(vec![
+        "keel".into(),
+        "--socket".into(),
+        sock,
+        "debug".into(),
+        "drops".into(),
+        "--json".into(),
+        "--clear".into(),
+    ])
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+    drop(std::fs::remove_file(&sock_path));
+}

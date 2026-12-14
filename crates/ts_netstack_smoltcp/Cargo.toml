@@ -1,0 +1,143 @@
+[package]
+name = "keelscale_netstack_smoltcp"
+version.workspace = true
+description = "userspace netstack built on smoltcp"
+categories = ["network-programming"]
+keywords = ["tailscale", "socket", "network", "smoltcp", "netstack"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_netstack_smoltcp"
+[lints]
+workspace = true
+
+[dependencies]
+# Unconditionally required dependencies.
+bytes.workspace = true
+flume.workspace = true
+futures-util = { workspace = true, features = ["async-await", "async-await-macro"] }
+heapless.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# Required dependencies for the "futures-io" feature.
+futures-io = { version = "0.3", optional = true }
+
+# Required dependencies for the "tokio" feature.
+tokio = { workspace = true, optional = true, features = ["time"] }
+
+# Required dependencies for the "tun" feature.
+ts_transport = { workspace = true, optional = true, features = ["tun"] }
+
+[dependencies.smoltcp]
+workspace = true
+default-features = false
+features = [
+    "alloc",
+    "async",
+    "proto-ipv6",
+    "proto-ipv6-fragmentation",
+    "proto-ipv4",
+    "proto-ipv4-fragmentation",
+    "medium-ip",
+    "socket-tcp",
+    # Reno congestion control, as gVisor runs it in Go (wgengine/netstack/netstack.go). Without a
+    # controller feature smoltcp falls back to NoControl and a sender pushes a full receive window
+    # into a lossy path.
+    "socket-tcp-reno",
+    "assembler-max-segment-count-32",
+    "socket-udp",
+    "socket-icmp",
+    "socket-raw",
+    # IPv6-on-overlay (gated, default off) assigns up to 3 interface addresses (v4 /32 + v6 /128,
+    # plus headroom). smoltcp defaults to iface-max-addr-count-2, which would silently overflow
+    # (direct_set_ips returns false → netstack gets no addresses) the moment the IPv6 gate is on.
+    "iface-max-addr-count-5",
+]
+
+[dev-dependencies]
+# Required dependencies for benchmarks and examples.
+rand.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true, features = ["release_max_level_off"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+
+[features]
+std = []
+tokio = ["dep:tokio", "std"]
+futures-io = ["dep:futures-io", "std"]
+# provide a device driver using ts_transport's native TUN implementation
+tun = ["dep:ts_transport", "std"]
+
+[[example]]
+name = "udp_tun"
+required-features = ["tun", "std", "tokio"]
+
+[[example]]
+name = "tcp_listen_tun"
+required-features = ["tun", "std", "tokio"]
+
+[[example]]
+name = "tcp_connect_tun"
+required-features = ["tun", "std", "tokio"]
+
+[[example]]
+name = "udp_tun_async"
+required-features = ["tun", "std", "tokio"]
+
+[[example]]
+name = "tcp_listen_tun_async"
+required-features = ["tun", "std", "tokio"]
+
+[[example]]
+name = "tcp_connect_tun_async"
+required-features = ["tun", "std", "tokio"]
+
+[[example]]
+name = "tcp_pingpong_pipe"
+required-features = ["std"]
+
+[[example]]
+name = "tcp_pingpong_pipe_async"
+required-features = ["tokio"]
+
+[[bench]]
+name = "throughput_udp"
+required-features = ["tokio"]
+harness = false
+
+[[bench]]
+name = "throughput_tcp"
+required-features = ["tokio"]
+harness = false
+
+[[test]]
+name = "wrong_ip_version"
+required-features = ["tokio"]
+
+[[test]]
+name = "ping"
+required-features = ["tokio"]
+
+[[test]]
+name = "budget"
+required-features = ["tokio"]
+
+[[test]]
+name = "bound_ports"
+required-features = ["std"]
+
+[[test]]
+name = "capacity"
+required-features = ["std"]
+
+[[test]]
+name = "udp"
+required-features = ["std"]

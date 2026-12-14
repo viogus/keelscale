@@ -1,0 +1,30 @@
+# cargo-fuzz crate for Disco/UDP-relay and TSMP/Geneve wire parsers.
+[package]
+name = "ts_disco_protocol-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keelscale_disco_protocol = { path = "..", features = ["alloc"] }
+keelscale_packet = { path = "../../ts_packet", features = ["std"] }
+keelscale_keys = { path = "../../ts_keys" }
+
+[workspace]
+
+[[bin]]
+name = "parse_disco"
+path = "fuzz_targets/parse_disco.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_tsmp_and_geneve"
+path = "fuzz_targets/parse_tsmp_and_geneve.rs"
+test = false
+doc = false

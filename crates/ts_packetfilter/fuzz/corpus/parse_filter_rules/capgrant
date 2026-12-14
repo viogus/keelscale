@@ -1,0 +1,1 @@
+[{"SrcIPs":["*"],"CapGrant":[{"Dsts":["100.64.0.0/16"],"CapMap":{"tailscale.com/cap/web":["\"read\""]}}]}]

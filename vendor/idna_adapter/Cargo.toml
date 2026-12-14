@@ -1,0 +1,12 @@
+[package]
+name = "idna_adapter"
+version = "1.2.2"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+description = "Clean-room no_std ASCII + Punycode pass-through adapter for idna 1.1 without icu4x tables"
+
+[features]
+compiled_data = []
+
+[workspace]

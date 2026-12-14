@@ -1,0 +1,1033 @@
+use super::*;
+
+fn test_peer(name: &str, ip: IpAddr, subnet: Option<ipnet::IpNet>) -> keelscale_engine::StatusNode {
+    let mut allowed = vec![ipnet::IpNet::from(ip)];
+    if let Some(net) = subnet {
+        allowed.push(net);
+    }
+    let ipv6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+    keelscale_engine::StatusNode {
+        stable_id: ts_control::StableNodeId("n1".to_string()),
+        display_name: name.to_string(),
+        ipv4: ip,
+        ipv6,
+        tailscale_ips: vec![ip, ipv6],
+        online: Some(true),
+        last_seen: None,
+        cur_addr: None,
+        relay: Some("sin".to_string()),
+        allowed_routes: allowed,
+        is_exit_node: false,
+        ssh_host_keys: Vec::new(),
+        expired: false,
+    }
+}
+
+#[test]
+fn parse_advertise_routes_empty_clears_without_error() {
+    let (nets, exit) = parse_advertise_routes_arg(&["".to_string(), "  ".to_string()]).unwrap();
+    assert!(nets.is_empty());
+    assert!(!exit);
+
+    let (nets2, exit2) = parse_advertise_routes_arg(&[
+        "192.168.10.0/24".to_string(),
+        "".to_string(),
+        "0.0.0.0/0".to_string(),
+    ])
+    .unwrap();
+    assert_eq!(nets2, vec!["192.168.10.0/24".parse().unwrap()]);
+    assert!(exit2);
+
+    for bad in [
+        "0.0.0.0/1",
+        "128.0.0.0/1",
+        "127.0.0.0/8",
+        "169.254.169.254/32",
+        "100.100.100.200/32",
+        "100.64.0.0/10",
+    ] {
+        assert!(
+            parse_advertise_routes_arg(&[bad.to_string()]).is_err(),
+            "{bad} must be rejected by --advertise-routes"
+        );
+    }
+}
+
+#[test]
+fn resolve_peer_target_rejects_public_ips_and_accepts_peer_or_subnet() {
+    let peers = vec![test_peer(
+        "router-a.tailnet.internal",
+        "100.64.0.1".parse().unwrap(),
+        Some("192.168.10.0/24".parse().unwrap()),
+    )];
+
+    let (ip1, name1, _) = resolve_peer_target(&peers, "100.64.0.1").unwrap();
+    assert_eq!(ip1, "100.64.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(name1, "router-a.tailnet.internal");
+
+    let (ip2, name2, _) = resolve_peer_target(&peers, "192.168.10.50").unwrap();
+    assert_eq!(ip2, "192.168.10.50".parse::<IpAddr>().unwrap());
+    assert_eq!(name2, "router-a.tailnet.internal");
+
+    assert!(resolve_peer_target(&peers, "8.8.8.8").is_err());
+}
+
+#[tokio::test]
+async fn bind_unix_socket_sets_0600_and_accepts_connections() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ks_{}_{}", std::process::id(), nanos % 10_000));
+    let sock = dir.join("k.sock");
+
+    ensure_socket_available(&sock).await.unwrap();
+    let listener = bind_unix_socket(&sock).unwrap();
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let client = UnixStream::connect(&sock).await.unwrap();
+    let (_accepted, _) = listener.accept().await.unwrap();
+    drop(client);
+    drop(listener);
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn boot_error_classification_retries_transient_control_timeout() {
+    assert!(!is_permanent_boot_error(
+        "device failed to reach Running state: control plane unreachable: fetch server key: tcp connect timed out"
+    ));
+    assert!(!is_permanent_boot_error(
+        "start engine device: bind magic sock: Address already in use"
+    ));
+    assert!(is_permanent_boot_error(
+        "interactive login required: open https://example.com"
+    ));
+    assert!(is_permanent_boot_error(
+        "parse control URL 'bad': relative URL without a base"
+    ));
+    assert!(is_permanent_boot_error(
+        "TUN configuration failed: Operation not permitted"
+    ));
+    assert!(is_permanent_boot_error(
+        "daemon shutting down during startup"
+    ));
+    assert!(is_permanent_boot_error(
+        "device failed to reach Running state: authentication rejected by control: invalid key"
+    ));
+    assert!(is_permanent_boot_error(
+        "device failed to reach Running state: node key expired; re-authentication required"
+    ));
+}
+
+#[test]
+fn exit_node_validation_and_dns_detection() {
+    let mut self_node = test_peer(
+        "router-a.tailnet.internal",
+        "100.64.0.1".parse().unwrap(),
+        None,
+    );
+    self_node.stable_id = ts_control::StableNodeId("self-1".to_string());
+    let mut exit_peer = test_peer(
+        "exit-a.tailnet.internal",
+        "100.64.0.10".parse().unwrap(),
+        None,
+    );
+    exit_peer.stable_id = ts_control::StableNodeId("exit-1".to_string());
+    exit_peer.is_exit_node = true;
+    let mut plain_peer = test_peer(
+        "router-b.tailnet.internal",
+        "100.64.0.2".parse().unwrap(),
+        None,
+    );
+    plain_peer.stable_id = ts_control::StableNodeId("peer-2".to_string());
+
+    let status = keelscale_engine::Status {
+        self_node: Some(self_node),
+        peers: vec![exit_peer, plain_peer],
+        active_exit_node: None,
+        magic_dns_suffix: None,
+        health: Vec::new(),
+    };
+
+    let empty_peers_status = keelscale_engine::Status {
+        self_node: status.self_node.clone(),
+        peers: Vec::new(),
+        active_exit_node: None,
+        magic_dns_suffix: None,
+        health: Vec::new(),
+    };
+    assert!(validate_exit_node_target("exit-a", Some(&empty_peers_status)).is_err());
+
+    assert!(validate_exit_node_target("127.0.0.1", Some(&status)).is_err());
+    assert!(validate_exit_node_target("::ffff:127.0.0.1", Some(&status)).is_err());
+    assert!(validate_exit_node_target("192.168.1.1", Some(&status)).is_err());
+    assert!(validate_exit_node_target("::ffff:192.168.1.1", Some(&status)).is_err());
+    assert!(validate_exit_node_target("   ", Some(&status)).is_err());
+    assert!(validate_exit_node_target("id:", Some(&status)).is_err());
+    assert!(validate_exit_node_target("router-a", Some(&status)).is_err());
+    assert!(validate_exit_node_target("100.64.0.1", Some(&status)).is_err());
+    assert!(validate_exit_node_target("router-b", Some(&status)).is_err());
+    assert!(validate_exit_node_target("nonexistent", Some(&status)).is_err());
+    assert!(validate_exit_node_target("exit-a", Some(&status)).is_ok());
+    assert!(validate_exit_node_target("100.64.0.10", Some(&status)).is_ok());
+
+    let (sel_bare_id, pref_bare_id) =
+        validate_exit_node_target_with_pref("exit-1", Some(&status)).unwrap();
+    assert_eq!(
+        sel_bare_id,
+        keelscale_engine::ExitNodeSelector::StableId(ts_control::StableNodeId(
+            "exit-1".to_string()
+        ))
+    );
+    assert_eq!(pref_bare_id, "id:exit-1");
+    assert_eq!(
+        validate_exit_node_target(&pref_bare_id, None).unwrap(),
+        sel_bare_id
+    );
+    assert!(validate_exit_node_target("id:self-1", Some(&status)).is_err());
+    assert!(validate_exit_node_target("id:peer-2", Some(&status)).is_err());
+
+    let resolv_sample = "\
+# generated
+nameserver 127.0.0.1
+nameserver 100.100.100.100
+nameserver 223.5.5.5
+";
+    assert_eq!(
+        parse_exit_node_dns_from_text(resolv_sample),
+        Some("223.5.5.5:53".parse().unwrap())
+    );
+    assert_eq!(
+        parse_exit_node_dns_from_text("nameserver 100.100.100.100\n"),
+        None
+    );
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_state = std::env::temp_dir().join(format!(
+        "ks_exit_dns_{}_{}",
+        std::process::id(),
+        nanos % 10_000
+    ));
+    std::fs::create_dir_all(&tmp_state).unwrap();
+    std::fs::write(
+        tmp_state.join(crate::resolv::BACKUP_FILENAME),
+        "nameserver 9.9.9.9\n",
+    )
+    .unwrap();
+    assert_eq!(
+        detect_exit_node_dns(&tmp_state),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 53)
+    );
+    // Symlinked or world-writable resolv backup files must be rejected safely.
+    let evil_target = tmp_state.join("evil.conf");
+    std::fs::write(&evil_target, "nameserver 6.6.6.6\n").unwrap();
+    let sym_backup = tmp_state.join("sym.conf");
+    std::os::unix::fs::symlink("/dev/null", &sym_backup).unwrap();
+    assert!(read_trusted_resolv_file(&sym_backup, false).is_none());
+    let world_backup = tmp_state.join("world.conf");
+    std::fs::write(&world_backup, "nameserver 6.6.6.6\n").unwrap();
+    std::fs::set_permissions(&world_backup, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(read_trusted_resolv_file(&world_backup, false).is_none());
+    drop(std::fs::remove_dir_all(&tmp_state));
+}
+
+#[test]
+fn persist_keys_equal_tracks_active_old_anchor_and_backup_private_key() {
+    let base = ts_keys::PersistState::default();
+    assert!(persist_keys_equal(&base, &base));
+
+    let mut rotated = base.clone();
+    rotated.rotate_node_key();
+    assert!(!persist_keys_equal(&base, &rotated));
+
+    let mut cleared_priv_only = rotated.clone();
+    cleared_priv_only.old_node_private_key = None;
+    assert!(!persist_keys_equal(&rotated, &cleared_priv_only));
+
+    let mut rolled_back = rotated;
+    assert!(rolled_back.rollback_node_key());
+    assert!(persist_keys_equal(&base, &rolled_back));
+}
+
+#[test]
+fn resolve_up_reauth_plan_covers_force_suppress_and_default_modes() {
+    use secrecy::ExposeSecret as _;
+
+    assert!(same_control_url(
+        "https://hs.example.com",
+        "https://hs.example.com/"
+    ));
+    assert!(same_control_url(
+        "HTTPS://HS.EXAMPLE.COM:443",
+        "https://hs.example.com"
+    ));
+    assert!(!same_control_url(
+        "https://hs.example.com",
+        "https://hs2.example.com"
+    ));
+
+    // `--force-reauth` without CLI or daemon auth key fails closed before teardown.
+    let err = resolve_up_reauth_plan(Some(true), true, false, None, || None)
+        .err()
+        .expect("missing auth key must fail");
+    assert!(err.contains("cannot --force-reauth without an auth key"));
+
+    // `--force-reauth` prefers CLI auth key and falls back to daemon env on the same server.
+    let from_cli = resolve_up_reauth_plan(
+        Some(true),
+        true,
+        false,
+        Some(SecretString::from("cli-key".to_string())),
+        || Some(SecretString::from("daemon-key".to_string())),
+    )
+    .unwrap();
+    assert!(from_cli.explicit_reauth);
+    assert_eq!(from_cli.auth.unwrap().expose_secret(), "cli-key");
+
+    let from_daemon = resolve_up_reauth_plan(Some(true), true, false, None, || {
+        Some(SecretString::from("daemon-key".to_string()))
+    })
+    .unwrap();
+    assert!(from_daemon.explicit_reauth);
+    assert_eq!(from_daemon.auth.unwrap().expose_secret(), "daemon-key");
+
+    // Cross-server `--force-reauth` never leaks old server's `daemon_env_auth` to new server.
+    assert!(
+        resolve_up_reauth_plan(Some(true), true, true, None, || {
+            Some(SecretString::from("server-a-daemon-key".to_string()))
+        })
+        .is_err()
+    );
+
+    // `--force-reauth` on a never-logged-in node still forces explicit rotation.
+    let unlogged_force = resolve_up_reauth_plan(
+        Some(true),
+        false,
+        false,
+        Some(SecretString::from("first-key".to_string())),
+        || None,
+    )
+    .unwrap();
+    assert!(unlogged_force.explicit_reauth);
+    assert_eq!(unlogged_force.auth.unwrap().expose_secret(), "first-key");
+
+    // `--force-reauth=false` suppresses ambient CLI auth on an already-logged-in same server,
+    // while keeping `cli_auth` (and suppressing `daemon_env_auth`) when switching servers.
+    let suppressed = resolve_up_reauth_plan(
+        Some(false),
+        true,
+        false,
+        Some(SecretString::from("stale-shell-key".to_string())),
+        || Some(SecretString::from("daemon-key".to_string())),
+    )
+    .unwrap();
+    assert!(!suppressed.explicit_reauth);
+    assert!(suppressed.auth.is_none());
+
+    let cross_srv_false = resolve_up_reauth_plan(
+        Some(false),
+        true,
+        true,
+        Some(SecretString::from("server-b-key".to_string())),
+        || Some(SecretString::from("server-a-daemon-key".to_string())),
+    )
+    .unwrap();
+    assert!(!cross_srv_false.explicit_reauth);
+    assert_eq!(
+        cross_srv_false.auth.unwrap().expose_secret(),
+        "server-b-key"
+    );
+
+    let cross_srv_false_no_cli = resolve_up_reauth_plan(Some(false), true, true, None, || {
+        Some(SecretString::from("server-a-daemon-key".to_string()))
+    })
+    .unwrap();
+    assert!(cross_srv_false_no_cli.auth.is_none());
+
+    let initial_with_false = resolve_up_reauth_plan(
+        Some(false),
+        false,
+        false,
+        Some(SecretString::from("boot-key".to_string())),
+        || None,
+    )
+    .unwrap();
+    assert!(!initial_with_false.explicit_reauth);
+    assert_eq!(initial_with_false.auth.unwrap().expose_secret(), "boot-key");
+
+    // Omitted flag (`None`) preserves legacy behavior.
+    let default_logged_no_cli = resolve_up_reauth_plan(None, true, false, None, || {
+        Some(SecretString::from("daemon-key".to_string()))
+    })
+    .unwrap();
+    assert!(!default_logged_no_cli.explicit_reauth);
+    assert!(default_logged_no_cli.auth.is_none());
+
+    let default_logged_cli = resolve_up_reauth_plan(
+        None,
+        true,
+        false,
+        Some(SecretString::from("cli-key".to_string())),
+        || None,
+    )
+    .unwrap();
+    assert!(default_logged_cli.explicit_reauth);
+    assert_eq!(default_logged_cli.auth.unwrap().expose_secret(), "cli-key");
+}
+
+#[tokio::test]
+async fn handle_up_force_reauth_without_key_preserves_state_and_cancel_latch() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ks_force_reauth_{}_{}",
+        std::process::id(),
+        nanos % 100_000
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut initial = load_or_init_state(&dir).unwrap();
+    initial.prefs.has_logged_in = true;
+    initial.prefs.want_running = false;
+    let orig_pub = initial.keys.node_key.public_key();
+    let state_path = state_file_path(&dir);
+    save_state_atomic(&state_path, &initial).unwrap();
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keel.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            preferred_derp: None,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(initial),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(true),
+        ipc_sem: Arc::new(Semaphore::new(4)),
+        shutdown_rx,
+    });
+
+    let mut params = UpParams::default();
+    params.force_reauth = Some(true);
+    params.accept_routes = Some(true);
+
+    // Only run the no-env assertion when ambient test env has no auth key set.
+    if read_authkey_env().is_none() {
+        let err = handle_up(&ctx, &params, None)
+            .await
+            .expect_err("--force-reauth without auth key must fail");
+        assert!(err.contains("cannot --force-reauth without an auth key"));
+        assert!(
+            ctx.auto_boot_cancelled.load(Ordering::Acquire),
+            "rejected handle_up must not clear auto_boot_cancelled"
+        );
+        let st = ctx.state.lock().unwrap();
+        assert_eq!(st.keys.node_key.public_key(), orig_pub);
+        assert!(!st.prefs.want_running);
+        assert!(!st.prefs.accept_routes);
+        drop(st);
+        let reloaded = load_or_init_state(&dir).unwrap();
+        assert_eq!(reloaded.keys.node_key.public_key(), orig_pub);
+        assert!(!reloaded.prefs.want_running);
+        assert!(!reloaded.prefs.accept_routes);
+    }
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_latch() {
+    assert_eq!(
+        parse_advertise_tags_arg(&[
+            "tag:vps".into(),
+            "  ".into(),
+            "tag:vps".into(),
+            "tag:home-1".into(),
+        ])
+        .unwrap(),
+        vec!["tag:vps".to_string(), "tag:home-1".to_string()]
+    );
+    assert!(parse_advertise_tags_arg(&["".into()]).unwrap().is_empty());
+    for bad in [
+        "server",
+        "tag:",
+        "tag:1bad",
+        "tag:bad_char",
+        "tag:bad space",
+    ] {
+        assert!(
+            parse_advertise_tags_arg(&[bad.to_string()]).is_err(),
+            "{bad} must be rejected by --advertise-tags"
+        );
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ks_cross_srv_{}_{}",
+        std::process::id(),
+        nanos % 100_000
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut initial = load_or_init_state(&dir).unwrap();
+    let k0 = initial.keys.node_key.public_key();
+    initial.keys.rotate_node_key();
+    let k1 = initial.keys.node_key.public_key();
+    initial.prefs.control_url = "http://127.0.0.1:9".to_string();
+    initial.prefs.has_logged_in = true;
+    initial.prefs.want_running = false;
+    let state_path = state_file_path(&dir);
+    save_state_atomic(&state_path, &initial).unwrap();
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keel.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            preferred_derp: None,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(initial),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(true),
+        ipc_sem: Arc::new(Semaphore::new(4)),
+        shutdown_rx,
+    });
+
+    // Failed cross-server `--force-reauth --login-server` (unreachable closed loopback port)
+    // must keep `auto_boot_cancelled == true` AND leave Window-B `(K_1, K_0)` untouched.
+    let mut params = UpParams::default();
+    params.control_url = Some("http://127.0.0.1:1".to_string());
+    params.force_reauth = Some(true);
+    let err = handle_up(
+        &ctx,
+        &params,
+        Some(SecretString::from("tskey-auth-test".to_string())),
+    )
+    .await
+    .expect_err("unreachable cross-server up must fail");
+    assert!(!err.is_empty());
+    assert!(
+        ctx.auto_boot_cancelled.load(Ordering::Acquire),
+        "failed handle_up must preserve auto_boot_cancelled latch"
+    );
+    {
+        let st = ctx.state.lock().unwrap();
+        assert_eq!(st.keys.node_key.public_key(), k1);
+        assert_eq!(st.keys.old_node_key, Some(k0));
+        assert_eq!(
+            st.keys
+                .old_node_private_key
+                .as_ref()
+                .map(ts_keys::NodePrivateKey::public_key),
+            Some(k0)
+        );
+        assert_eq!(st.prefs.control_url, "http://127.0.0.1:9");
+    }
+    let reloaded = load_or_init_state(&dir).unwrap();
+    assert_eq!(reloaded.keys.node_key.public_key(), k1);
+    assert_eq!(reloaded.keys.old_node_key, Some(k0));
+    assert_eq!(reloaded.prefs.control_url, "http://127.0.0.1:9");
+
+    // Reject non-http(s), credentials, query, or fragment in `--login-server` upfront.
+    for bad_url in [
+        "file:///tmp/hs",
+        "https://user:pass@hs.example",
+        "https://hs.example/login",
+        "https://hs.example/sub/",
+        "https://hs.example/?foo=bar",
+        "https://hs.example/#frag",
+    ] {
+        let mut bad_params = UpParams::default();
+        bad_params.control_url = Some(bad_url.to_string());
+        assert!(
+            handle_up(&ctx, &bad_params, None).await.is_err(),
+            "{bad_url} must be rejected upfront"
+        );
+    }
+
+    // Fresh unlogged-in state + failed `--login-server http://127.0.0.1:1 --force-reauth`:
+    // must NOT stage an `old_node_key` on disk before dialing, and if keys mutate before
+    // `has_logged_in` (`sync_persist_state_if_changed`), `control_url` updates atomically
+    // alongside `keys` so same-server retries keep `switching_existing_server == false`.
+    let dir2 = dir.join("fresh");
+    std::fs::create_dir_all(&dir2).unwrap();
+    let fresh_st = load_or_init_state(&dir2).unwrap();
+    let fresh_k0 = fresh_st.keys.node_key.public_key();
+    let (_shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let ctx2 = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir2.clone(),
+            socket_path: dir2.join("keel.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            preferred_derp: None,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(fresh_st),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(true),
+        ipc_sem: Arc::new(Semaphore::new(4)),
+        shutdown_rx: shutdown_rx2,
+    });
+    let mut p2 = UpParams::default();
+    p2.control_url = Some("http://127.0.0.1:1".to_string());
+    p2.force_reauth = Some(true);
+    let err2 = handle_up(
+        &ctx2,
+        &p2,
+        Some(SecretString::from("tskey-fresh".to_string())),
+    )
+    .await
+    .expect_err("unreachable fresh --force-reauth up must fail");
+    assert!(
+        !err2.contains("without an auth key"),
+        "expected dial failure rather than missing-key error, got: {err2}"
+    );
+    {
+        let st2 = ctx2.state.lock().unwrap();
+        assert_eq!(st2.keys.node_key.public_key(), fresh_k0);
+        assert!(st2.keys.old_node_key.is_none());
+        assert!(st2.keys.old_node_private_key.is_none());
+    }
+    let reloaded_fresh = load_or_init_state(&dir2).unwrap();
+    assert_eq!(reloaded_fresh.keys.node_key.public_key(), fresh_k0);
+    assert!(reloaded_fresh.keys.old_node_key.is_none());
+    // Unanchored key updates (`old_node_key == None && old_node_private_key == None`) on an
+    // unlogged-in node must NOT overwrite `prefs.control_url` before `commit_res` succeeds,
+    // whereas anchored rotations (`old_node_key.is_some()`) pair `control_url` with `keys`.
+    let mut unanchored_keys = ctx2.state.lock().unwrap().keys.clone();
+    unanchored_keys.node_key = ts_keys::NodeKeyPair::new().private;
+    unanchored_keys.old_node_key = None;
+    unanchored_keys.old_node_private_key = None;
+    sync_persist_state_if_changed(
+        &ctx2,
+        unanchored_keys.clone(),
+        Some("https://wrong-hs.example"),
+    )
+    .await;
+    {
+        let st2 = ctx2.state.lock().unwrap();
+        assert_eq!(
+            st2.keys.node_key.public_key(),
+            unanchored_keys.node_key.public_key()
+        );
+        assert_eq!(
+            st2.prefs.control_url,
+            crate::state::DEFAULT_CONTROL_URL,
+            "unanchored key mutation before login must not overwrite prefs.control_url"
+        );
+    }
+
+    let mut rotated_keys = ctx2.state.lock().unwrap().keys.clone();
+    rotated_keys.rotate_node_key();
+    sync_persist_state_if_changed(&ctx2, rotated_keys.clone(), Some("https://hs.corp.example"))
+        .await;
+    {
+        let st2 = ctx2.state.lock().unwrap();
+        assert_eq!(
+            st2.keys.node_key.public_key(),
+            rotated_keys.node_key.public_key()
+        );
+        assert_eq!(st2.prefs.control_url, "https://hs.corp.example");
+        assert!(!st2.prefs.has_logged_in);
+    }
+
+    // Cross-server `PersistSync` gate: nacks pre-commit rotations without touching `state.json`,
+    // then durably persists and acks once `cross_server_committed` flips to `true`.
+    let gate_sync = keelscale_engine::PersistSync::new(rotated_keys.clone());
+    let gate_flag = Arc::new(AtomicBool::new(false));
+    let (gate_rx, gate_ack) = gate_sync.subscribe_synced();
+    let (gate_cancel_tx, gate_cancel_rx) = watch::channel(false);
+    let gate_task = spawn_key_persist_watcher(
+        Arc::clone(&ctx2),
+        gate_rx,
+        gate_cancel_rx,
+        Arc::clone(&gate_flag),
+        "https://hs.corp.example".to_string(),
+    );
+    let (p_tx, _p_rx) = watch::channel(rotated_keys.clone());
+    let (a_tx, _a_rx) = watch::channel(ts_keys::NodeKeyPair::new());
+    let sinks = ts_control::KeyRotationSinks {
+        persist: p_tx,
+        active_node_key: a_tx,
+        persist_sync: Some(gate_sync),
+        reauth_aborted: None,
+    };
+    let mut node_st = ts_keys::NodeState::from(rotated_keys.clone());
+    node_st.clear_old_node_key();
+    node_st.rotate_node_key();
+    assert!(
+        !sinks.notify_rotated(&node_st).await,
+        "pre-commit cross-server rotation must be nacked without overwriting disk"
+    );
+    assert_eq!(
+        load_or_init_state(&dir2)
+            .unwrap()
+            .keys
+            .node_key
+            .public_key(),
+        rotated_keys.node_key.public_key()
+    );
+    gate_flag.store(true, Ordering::Release);
+    node_st.clear_old_node_key();
+    node_st.rotate_node_key();
+    assert!(
+        sinks.notify_rotated(&node_st).await,
+        "post-commit rotation must fsync and ack"
+    );
+    assert_eq!(
+        load_or_init_state(&dir2)
+            .unwrap()
+            .keys
+            .node_key
+            .public_key(),
+        node_st.node_keys.public
+    );
+    stop_key_persist_watcher(&gate_cancel_tx, &gate_ack, gate_task).await;
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn verify_peer_key_ipc_fails_closed_when_device_not_running() {
+    let dir = std::env::temp_dir().join(format!("keel_verify_ipc_test_{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (_tx, rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keelscaled.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 41641,
+            preferred_derp: None,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(KeelState::default()),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(false),
+        ipc_sem: Arc::new(Semaphore::new(4)),
+        shutdown_rx: rx,
+    });
+
+    let resp = dispatch_request(
+        &ctx,
+        IpcRequest::VerifyPeerKey {
+            node_key: [7u8; 32],
+        },
+    )
+    .await;
+    assert!(matches!(
+        resp,
+        IpcResponse::Ok(payload) if matches!(*payload, ResponsePayload::VerifyPeerKey { admitted: false })
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn parse_advertise_none_clears_and_rejects_mixed() {
+    assert!(
+        parse_advertise_tags_arg(&["none".into()])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        parse_advertise_tags_arg(&["NONE".into()])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(parse_advertise_tags_arg(&["none".into(), "tag:vps".into()]).is_err());
+
+    let (routes, exit) = parse_advertise_routes_arg(&["none".into()]).unwrap();
+    assert!(routes.is_empty());
+    assert!(!exit);
+    assert_eq!(
+        parse_advertise_routes_arg(&["NONE".into()]).unwrap(),
+        (Vec::new(), false)
+    );
+    assert!(parse_advertise_routes_arg(&["none".into(), "10.0.0.0/8".into()]).is_err());
+}
+
+#[test]
+fn prefs_need_rebuild_flags_shields_up_and_preserves_live_flags() {
+    let base = PersistedPrefs::default();
+    let mut live_only = base.clone();
+    live_only.accept_dns = true;
+    live_only.accept_routes = true;
+    live_only.exit_node = Some("100.64.0.2".into());
+    live_only.exit_node_allow_lan_access = true;
+    assert!(!prefs_need_rebuild(&base, &live_only));
+
+    let mut shields = base.clone();
+    shields.shields_up = true;
+    assert!(prefs_need_rebuild(&base, &shields));
+}
+
+#[tokio::test]
+async fn handle_set_offline_updates_and_clears_prefs_without_starting_device() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "keel_set_offline_{}_{}",
+        std::process::id(),
+        nanos % 100_000
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let initial = load_or_init_state(&dir).unwrap();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keel.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            preferred_derp: None,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(initial),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(true),
+        ipc_sem: Arc::new(Semaphore::new(4)),
+        shutdown_rx,
+    });
+
+    // Empty `keel set` must fail cleanly without altering state.
+    let err_empty = dispatch_request(&ctx, IpcRequest::Set(SetParams::default())).await;
+    assert!(matches!(err_empty, IpcResponse::Error { .. }));
+
+    let set1 = SetParams {
+        hostname: Some("edge-gw".into()),
+        advertise_tags: Some(vec!["tag:router".into()]),
+        advertise_routes: Some(vec!["192.168.50.0/24".into()]),
+        accept_routes: Some(true),
+        accept_dns: Some(true),
+        snat_subnet_routes: Some(false),
+        shields_up: Some(true),
+        preferred_derp: DerpPinUpdate::Pin(901),
+        ..SetParams::default()
+    };
+    let resp1 = dispatch_request(&ctx, IpcRequest::Set(set1)).await;
+    let IpcResponse::Ok(payload1) = resp1 else {
+        panic!("expected Ok status payload, got: {resp1:?}");
+    };
+    let ResponsePayload::Status(st1) = *payload1 else {
+        panic!("expected Status payload");
+    };
+    assert_eq!(st1.backend_state, "Stopped");
+    assert!(st1.accept_routes);
+    assert!(st1.accept_dns);
+    assert!(!st1.snat_subnet_routes);
+    assert_eq!(st1.advertise_routes, vec!["192.168.50.0/24".to_string()]);
+    assert_eq!(st1.preferred_derp, Some(901));
+    assert!(ctx.device.read().await.is_none());
+
+    let disk1 = load_or_init_state(&dir).unwrap();
+    assert!(!disk1.prefs.want_running);
+    assert_eq!(disk1.prefs.hostname.as_deref(), Some("edge-gw"));
+    assert_eq!(disk1.prefs.advertise_tags, vec!["tag:router".to_string()]);
+    assert!(disk1.prefs.shields_up);
+
+    // Clear fields back with `none` and `""`.
+    let set2 = SetParams {
+        hostname: Some("".into()),
+        advertise_tags: Some(vec!["none".into()]),
+        advertise_routes: Some(vec!["none".into()]),
+        shields_up: Some(false),
+        preferred_derp: DerpPinUpdate::Auto,
+        ..SetParams::default()
+    };
+    let resp2 = dispatch_request(&ctx, IpcRequest::Set(set2)).await;
+    assert!(matches!(resp2, IpcResponse::Ok(_)));
+
+    let disk2 = load_or_init_state(&dir).unwrap();
+    assert!(disk2.prefs.hostname.is_none());
+    assert!(disk2.prefs.advertise_tags.is_empty());
+    assert!(disk2.prefs.advertise_routes.is_empty());
+    assert!(!disk2.prefs.shields_up);
+    assert_eq!(disk2.prefs.preferred_derp, None);
+
+    // Stopped device returns clear errors for WhoIs and AclDrops.
+    assert!(matches!(
+        dispatch_request(
+            &ctx,
+            IpcRequest::WhoIs {
+                target: "100.64.0.1".into()
+            }
+        )
+        .await,
+        IpcResponse::Error { .. }
+    ));
+    assert!(matches!(
+        dispatch_request(&ctx, IpcRequest::AclDrops { clear: false }).await,
+        IpcResponse::Error { .. }
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn parse_whois_socket_addr_handles_v4_v6_ports_and_rejects_names() {
+    assert_eq!(
+        parse_whois_socket_addr("100.64.0.2").unwrap(),
+        "100.64.0.2:0".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_whois_socket_addr("100.64.0.2:443").unwrap(),
+        "100.64.0.2:443".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_whois_socket_addr("fd7a:115c:a1e0::2").unwrap(),
+        "[fd7a:115c:a1e0::2]:0".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_whois_socket_addr("[fd7a:115c:a1e0::2]").unwrap(),
+        "[fd7a:115c:a1e0::2]:0".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_whois_socket_addr("[fd7a:115c:a1e0::2]:8080").unwrap(),
+        "[fd7a:115c:a1e0::2]:8080".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_whois_socket_addr("[::ffff:100.64.0.2]:80").unwrap(),
+        "100.64.0.2:80".parse::<SocketAddr>().unwrap()
+    );
+    assert!(parse_whois_socket_addr("alpha.e2e.test").is_err());
+    assert!(parse_whois_socket_addr("   ").is_err());
+}
+
+#[test]
+fn parse_host_fallback_resolvers_preserves_vpc_and_skips_loopback_or_quad100() {
+    let sample = "\
+# cloud-init resolv.conf
+nameserver 127.0.0.53
+nameserver 100.100.100.100
+nameserver 0.0.0.0 ; unspecified
+nameserver 224.0.0.1 # multicast
+nameserver 100.100.2.136
+nameserver 100.100.2.138 ; duplicate or second Aliyun DNS
+nameserver 100.100.2.136
+nameserver 169.254.169.253
+nameserver 192.168.10.1
+nameserver 2001:4860:4860::8888
+";
+    assert_eq!(
+        parse_host_fallback_resolvers_from_text(sample),
+        vec![
+            "100.100.2.136:53".parse::<SocketAddr>().unwrap(),
+            "100.100.2.138:53".parse::<SocketAddr>().unwrap(),
+            "169.254.169.253:53".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn classify_icmp_ping_path_reports_direct_icmp_without_unknown_derp() {
+    let ep: SocketAddr = "[2001:db8:10::1]:41641".parse().unwrap();
+    assert_eq!(
+        classify_icmp_ping_path(Some(ep), None),
+        (Some("[2001:db8:10::1]:41641".to_string()), None, "icmp")
+    );
+    assert_eq!(
+        classify_icmp_ping_path(Some(ep), Some("r1".to_string())),
+        (Some("[2001:db8:10::1]:41641".to_string()), None, "icmp")
+    );
+    assert_eq!(
+        classify_icmp_ping_path(None, Some("r1".to_string())),
+        (None, Some("r1".to_string()), "derp+icmp")
+    );
+    assert_eq!(
+        classify_icmp_ping_path(None, None),
+        (None, None, "derp+icmp")
+    );
+    assert_eq!(
+        format_ping_timeout_path(Some(ep), None),
+        "direct=[2001:db8:10::1]:41641"
+    );
+    assert_eq!(format_ping_timeout_path(None, Some("r1")), "relay=r1");
+    assert_eq!(format_ping_timeout_path(None, None), "relay=unknown");
+}
+
+#[test]
+fn ipc_uid_auth_and_socket_staging_safety() {
+    assert!(is_authorized_ipc_uid(0, 1000));
+    assert!(is_authorized_ipc_uid(1000, 1000));
+    assert!(!is_authorized_ipc_uid(1001, 1000));
+
+    let long_dir = PathBuf::from("/tmp").join("a".repeat(95));
+    let long_sock = long_dir.join("k.sock");
+    let err = bind_unix_socket(&long_sock).unwrap_err();
+    assert!(err.contains("too long"));
+}
+
+#[tokio::test]
+async fn ensure_socket_available_rejects_world_writable_non_sticky_parent() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ks_ww_{}_{}", std::process::id(), nanos % 10_000));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = dir.join("k.sock");
+
+    let err = ensure_socket_available(&sock).await.unwrap_err();
+    assert!(err.contains("world-writable"));
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn ipc_request_timeout_gives_up_and_set_165s_budget() {
+    assert_eq!(
+        crate::ipc::request_timeout(&IpcRequest::Up(UpParams::default())),
+        Duration::from_secs(165)
+    );
+    assert_eq!(
+        crate::ipc::request_timeout(&IpcRequest::Set(SetParams::default())),
+        Duration::from_secs(165)
+    );
+    assert_eq!(
+        crate::ipc::request_timeout(&IpcRequest::Version),
+        Duration::from_secs(60)
+    );
+}

@@ -1,0 +1,39 @@
+[package]
+name = "keelscale_netcheck"
+version.workspace = true
+description = "tailscale network checks"
+categories = ["network-programming"]
+keywords = ["tailscale", "network", "netcheck"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_netcheck"
+[dependencies]
+# Our crates.
+ts_control.workspace = true
+ts_http_util.workspace = true
+ts_derp.workspace = true
+
+# Unconditionally required depdendencies.
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+# `test-util` provides the paused virtual clock (`#[tokio::test(start_paused = true)]`) the
+# report/probe-deadline tests use to fire the timeouts in virtual time; `macros` for `#[tokio::test]`.
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+tracing-test.workspace = true
+ts_control_serde.workspace = true
+
+[lints]
+workspace = true

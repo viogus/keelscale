@@ -1,0 +1,275 @@
+#![doc = include_str!("../README.md")]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![allow(uncommon_codepoints)] // zerocopy 0.8.x KnownLayout macro emits 'ẕ'
+
+extern crate alloc;
+
+/// Package version of `ts_control` as reported by cargo.
+// TODO(npry): this is used to populate Hostinfo.ipn_version, which requests "long format":
+//  attach build info and whatever else that entails
+const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
+    version
+} else {
+    ""
+};
+
+/// Maximum size of a control-plane RPC response body read into memory.
+///
+/// The control server is the identity trust root, but a buggy/compromised/MITM'd-past-Noise server
+/// must not be able to OOM the client by answering a small request with an unbounded streamed body.
+/// Every control RPC response (register, key-fetch, id-token, set-dns, logout, WIF) carries a small
+/// JSON payload, so 1 MiB is comfortably generous; reads use
+/// [`ResponseExt::collect_bytes_limited`](ts_http_util::ResponseExt::collect_bytes_limited) with this
+/// cap so the allocation is bounded *during* the read.
+pub(crate) const MAX_CONTROL_RESPONSE: usize = 1024 * 1024;
+
+mod config;
+mod control_dialer;
+mod derp;
+mod dial_plan;
+mod dns;
+mod expiry;
+mod health;
+mod hostinfo;
+#[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
+mod map_request_builder;
+mod net_facets;
+mod node;
+#[doc(hidden)]
+pub mod noise;
+mod service;
+#[cfg(feature = "async_tokio")]
+mod tokio;
+
+use std::fmt;
+
+#[doc(inline)]
+pub use config::{
+    Config, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme,
+    LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes, services_hash,
+    system_hostname,
+};
+pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
+pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
+pub use dial_plan::{DialCandidate, DialMode, DialPlan};
+pub use dns::{DnsConfig, DohEndpoint, ExtraRecord, Resolver as DnsResolver, ResolverTransport};
+pub use expiry::{
+    CLOCK_SKEW_EXPIRY_FLOOR_SECS, EXPIRY_TIMER_SLACK_SECS, ExpiryManager,
+    FLAG_EXPIRED_PEERS_EPOCH_UNIX, FlaggedPeer, MIN_CLOCK_DELTA_SECS, PEER_KEY_EXPIRED,
+    flag_expired_peers_epoch,
+};
+pub use health::{
+    ControlHealthTracker, DisplayMessage, DisplayMessageAction, MAX_CONTROL_HEALTH_TEXT_BYTES,
+    MAX_CONTROL_HEALTH_WARNINGS, is_terminal_unsafe_char, truncate_health_str,
+};
+pub use net_facets::{PortMapFacets, StunFacts};
+pub use node::{
+    ExitNodeSelector, Id as NodeId, Node, NodeCapMap, PeerChange, RESERVED_INFRA_V4,
+    StableId as StableNodeId, TailnetAddress, UserProfile, is_forbidden_non_exit_prefix,
+    is_reserved_infra_ip, is_tailscale_ip, is_valid_self_v4_prefix, is_valid_self_v6_prefix,
+    validate_service_name,
+};
+pub use service::{ServiceError, ServiceMode, resolve_service_listen};
+pub use ts_control_serde::{Endpoint, EndpointType, NODE_ATTR_SUGGEST_EXIT_NODE, UserId};
+
+// Unstable benchmark seam for `benches/netmap_decode.rs`.
+#[cfg(feature = "async_tokio")]
+#[doc(hidden)]
+pub use crate::tokio::NetmapFrameDecoder;
+#[cfg(feature = "async_tokio")]
+pub use crate::tokio::{
+    AsyncControlClient, AuthProbe, CapGrantsUpdate, FilterUpdate, KeyRotationSinks, LogoutError,
+    LogoutInternalErrorKind, NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS,
+    NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS, NetmapCache, PeerUpdate, PersistAckGuard, PersistSync,
+    PersistSyncedReceiver, StateUpdate, logout, netmap_caching_enabled,
+};
+
+/// An error which occurred while connecting to the control server or control plane.
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum Error {
+    /// A machine was not authorized by control to join tailnet; authorize via the supplied URL.
+    #[error("machine was not authorized by control to join tailnet, authorize at {0}")]
+    MachineNotAuthorized(url::Url),
+
+    /// A machine is not yet authorized and control offered **no** interactive auth URL — it is
+    /// awaiting admin approval on an approval-gated tailnet. **Transient and recoverable**: the node
+    /// holds a valid key and must poll-and-retry registration until an admin approves, then it comes
+    /// up with no re-registration (Go's `ipn.State::NeedsMachineAuth` → `Starting` auto-transition).
+    /// Distinct from [`Internal`](Self::Internal)`(MachineAuthorization, _)` so the control runner can
+    /// tell "awaiting approval" (poll) apart from a hard internal failure (stop), and from
+    /// [`MachineNotAuthorized`](Self::MachineNotAuthorized) which carries a URL for interactive login.
+    #[error("machine awaiting admin approval to join tailnet (no interactive auth URL)")]
+    NeedsMachineAuth,
+
+    /// The user supplied an invalid URL.
+    #[error("invalid URL: {0}")]
+    InvalidUrl(url::Url),
+
+    /// Control rejected registration with a specific reason (e.g. a bad/expired/unknown auth key).
+    /// The string is control's verbatim `RegisterResponse.Error` message.
+    #[error("control rejected registration: {0}")]
+    Registration(String),
+
+    /// Control rate-limited us (HTTP 429). The [`Duration`](core::time::Duration) is the
+    /// server-requested cooldown (from `Retry-After`); the retry loop waits exactly this before the
+    /// next attempt rather than its own backoff, so we never re-hit control inside the cooldown.
+    #[error("control rate limited the request; retry after {0:?}")]
+    RateLimited(core::time::Duration),
+
+    /// Some kind of networking error.
+    ///
+    /// These might be addressed by retrying, or might be an unresolvable error.
+    ///
+    /// [`Operation`] is intended to be informational, rather then inspected during handling.
+    #[error("a networking error occurred in {0}")]
+    NetworkError(Operation),
+
+    /// An internal error that users of the library are not expected to handle.
+    ///
+    /// [`InternalErrorKind`] and [`Operation`] are intended to be informational, rather then
+    /// inspected during handling.
+    #[error("{0} error in {1}")]
+    Internal(InternalErrorKind, Operation),
+}
+
+impl Error {
+    fn io_error(err: std::io::Error, op: Operation) -> Self {
+        if crate::is_network_error(&err) {
+            Error::NetworkError(op)
+        } else {
+            Error::Internal(InternalErrorKind::Io, op)
+        }
+    }
+}
+
+/// What kind of internal error has occurred.
+///
+/// This is intended to be useful for reporting a crash to an end user, rather than being handled.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum InternalErrorKind {
+    /// An error in URL parsing.
+    Url,
+    /// An unsuccessful HTTP request or upgrade.
+    Http,
+    /// An error in serialization or deserialization.
+    SerDe,
+    /// An error in I/O.
+    Io,
+    /// An invalid message format.
+    MessageFormat,
+    /// An error parsing a string as UTF8.
+    Utf8,
+    /// Noise framework handshake.
+    NoiseHandshake,
+    /// Tailscale challenge packet.
+    Challenge,
+    /// The user's machine was not authorized to register with a Tailnet and there is no URL for
+    /// the user to authorize at.
+    MachineAuthorization,
+}
+
+impl fmt::Display for InternalErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InternalErrorKind::Url => write!(f, "URL parsing error"),
+            InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
+            InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
+            InternalErrorKind::Io => write!(f, "I/O error"),
+            InternalErrorKind::MessageFormat => write!(f, "message format error"),
+            InternalErrorKind::Utf8 => write!(f, "invalid UTF8"),
+            InternalErrorKind::NoiseHandshake => write!(f, "error in Noise handshake"),
+            InternalErrorKind::Challenge => write!(f, "error with Tailscale challenge packet"),
+            InternalErrorKind::MachineAuthorization => {
+                write!(f, "machine not authorized to register with Tailnet")
+            }
+        }
+    }
+}
+
+/// The phase of connecting the control plane to a Tailnet in which an error occurs.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Operation {
+    /// Requesting a net map.
+    MapRequest,
+    /// Connecting to a control server.
+    ConnectToControlServer,
+    /// Registering the user's device with a Tailnet.
+    Registration,
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Operation::MapRequest => write!(f, "net map request"),
+            Operation::ConnectToControlServer => write!(f, "connection to control server"),
+            Operation::Registration => write!(f, "registration"),
+        }
+    }
+}
+
+impl From<ts_http_util::Error> for Error {
+    fn from(error: ts_http_util::Error) -> Self {
+        tracing::error!(%error, "http error");
+
+        if http_error_is_recoverable(error) {
+            Error::NetworkError(Operation::ConnectToControlServer)
+        } else {
+            Error::Internal(InternalErrorKind::Http, Operation::ConnectToControlServer)
+        }
+    }
+}
+
+impl From<crate::noise::Error> for Error {
+    fn from(error: crate::noise::Error) -> Self {
+        match error {
+            crate::noise::Error::BadFormat => Error::Internal(
+                InternalErrorKind::MessageFormat,
+                Operation::ConnectToControlServer,
+            ),
+            crate::noise::Error::HandshakeFailed => Error::Internal(
+                InternalErrorKind::NoiseHandshake,
+                Operation::ConnectToControlServer,
+            ),
+            crate::noise::Error::Io(err) => {
+                tracing::error!(%err, "IO error in Noise communication");
+                Error::io_error(err, Operation::ConnectToControlServer)
+            }
+        }
+    }
+}
+
+/// Returns true if the input io error should be classed as a network error.
+fn is_network_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        err.kind(),
+        ConnectionRefused
+            | ConnectionReset
+            | HostUnreachable
+            | NetworkUnreachable
+            | ConnectionAborted
+            | NotConnected
+            | TimedOut
+            | AddrNotAvailable
+            | Interrupted
+            | NetworkDown
+    )
+}
+
+/// Returns true if the error is likely to be a transient network error.
+fn http_error_is_recoverable(error: ts_http_util::Error) -> bool {
+    match error {
+        ts_http_util::Error::Io => true,
+        ts_http_util::Error::InvalidInput
+        // A TCP timeout (recoverable) should get classed as an IO error, so any other kind of
+        // timeout is probably not.
+        | ts_http_util::Error::Timeout
+        | ts_http_util::Error::InvalidResponse
+        // A peer that streamed an over-cap body is an attack/misconfig signal, not a transient
+        // blip — terminal, do not retry.
+        | ts_http_util::Error::BodyTooLarge => false,
+        // In the future, this might be recoverable with a reset.
+        ts_http_util::Error::ConnectionClosed => false,
+    }
+}

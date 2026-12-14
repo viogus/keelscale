@@ -1,0 +1,35 @@
+# cargo-fuzz crate for WireGuard handshake and packet receive paths.
+[package]
+name = "ts_tunnel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keelscale_tunnel = { path = ".." }
+keelscale_keys = { path = "../../ts_keys" }
+keelscale_packet = { path = "../../ts_packet", features = ["std"] }
+aead = { version = "0.5", features = ["std"] }
+blake2 = "0.10"
+
+[workspace]
+
+[[bin]]
+name = "wireguard_handshake"
+path = "fuzz_targets/wireguard_handshake.rs"
+test = false
+doc = false
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+[profile.dev.package.chacha20]
+opt-level = 2
+[profile.dev.package.poly1305]
+opt-level = 2
+[profile.dev.package.blake2]
+opt-level = 2

@@ -1,0 +1,6 @@
+// Allow every node to reach every other node. The E2E harness tests connectivity, not ACLs.
+{
+  "acls": [
+    { "action": "accept", "src": ["*"], "dst": ["*:*"] }
+  ]
+}

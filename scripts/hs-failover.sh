@@ -1,0 +1,1214 @@
+#!/bin/sh
+# Control-plane status, failover, and failback automation.
+# Requires a populated private/fleet.env or scripts/fleet.env (copy from scripts/fleet.env.example) or KEEL_FLEET_ENV.
+# Usage:
+#   hs-failover.sh status
+#   hs-failover.sh failover [--to <standby-host>] [--dry-run] [--yes]
+#   hs-failover.sh failback [--from <standby-host>] [--dry-run] [--yes]
+#   hs-failover.sh sync-derp-keys [--from <control-host>] [--dry-run]
+set -eu
+umask 077
+
+REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+FLEET_ENV_EXPLICIT=0
+FLEET_ENV_DUAL_WARN=0
+if [ -n "${KEEL_FLEET_ENV:-}" ]; then
+  FLEET_ENV="$KEEL_FLEET_ENV"
+  FLEET_ENV_EXPLICIT=1
+elif [ -e "$REPO_ROOT/private/fleet.env" ] || [ -L "$REPO_ROOT/private/fleet.env" ]; then
+  FLEET_ENV="$REPO_ROOT/private/fleet.env"
+  if [ -e "$REPO_ROOT/scripts/fleet.env" ] || [ -L "$REPO_ROOT/scripts/fleet.env" ]; then
+    FLEET_ENV_DUAL_WARN=1
+  fi
+elif [ -e "$REPO_ROOT/scripts/fleet.env" ] || [ -L "$REPO_ROOT/scripts/fleet.env" ]; then
+  FLEET_ENV="$REPO_ROOT/scripts/fleet.env"
+else
+  FLEET_ENV="$REPO_ROOT/private/fleet.env"
+fi
+DOMAIN=""
+ZONE_NAME=""
+PRIMARY_HOST=""
+PRIMARY_IP=""
+STANDBY_CN_HOST=""
+STANDBY_CN_IP=""
+STANDBY_INTL_HOST=""
+STANDBY_INTL_IP=""
+FAILBACK_TMPD=""
+FAILBACK_STOPPED_SRC=""
+DERP_SYNC_TMPD=""
+
+load_fleet_env() {
+  local fe_path fe_mode
+  if [ "$FLEET_ENV_DUAL_WARN" = "1" ]; then
+    warn "both private/fleet.env and scripts/fleet.env exist; using private/fleet.env"
+  fi
+  case "$FLEET_ENV" in
+    */*) fe_path="$FLEET_ENV" ;;
+    *)   fe_path="./$FLEET_ENV" ;;
+  esac
+  if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$fe_path" ] || [ -L "$fe_path" ]; then
+    if [ -L "$fe_path" ] && [ ! -e "$fe_path" ]; then
+      echo "ERROR: Broken fleet.env symlink: ${FLEET_ENV}" >&2
+      exit 2
+    fi
+    if [ ! -f "$fe_path" ]; then
+      echo "ERROR: Fleet inventory is not a regular file: ${FLEET_ENV}" >&2
+      exit 2
+    fi
+    if [ ! -r "$fe_path" ]; then
+      echo "ERROR: Fleet inventory exists but is not readable: ${FLEET_ENV}" >&2
+      exit 2
+    fi
+    fe_mode=$(ls -ldL "$fe_path" 2>/dev/null | awk '{print $1}' || true)
+    case "$fe_mode" in
+      ""|????------*) ;;
+      *) warn "Fleet inventory '${FLEET_ENV}' has permissive mode (${fe_mode}); run: chmod 0600 '${FLEET_ENV}'" ;;
+    esac
+    # shellcheck disable=SC1090
+    . "$fe_path"
+  fi
+  DOMAIN="${HS_DOMAIN:-}"
+  ZONE_NAME="${HS_ZONE_NAME:-}"
+  PRIMARY_HOST="${HS_PRIMARY_HOST:-}"
+  PRIMARY_IP="${HS_PRIMARY_IP:-}"
+  STANDBY_CN_HOST="${HS_STANDBY_CN_HOST:-}"
+  STANDBY_CN_IP="${HS_STANDBY_CN_IP:-}"
+  STANDBY_INTL_HOST="${HS_STANDBY_INTL_HOST:-}"
+  STANDBY_INTL_IP="${HS_STANDBY_INTL_IP:-}"
+  if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
+    case "$FLEET_SSH_KNOWN_HOSTS" in
+      /*) ;;
+      *) die "FLEET_SSH_KNOWN_HOSTS must be an absolute path: $FLEET_SSH_KNOWN_HOSTS" ;;
+    esac
+    case "${FLEET_SSH_KNOWN_HOSTS}/" in
+      */../*|*/./*|*//*) die "Invalid FLEET_SSH_KNOWN_HOSTS path: $FLEET_SSH_KNOWN_HOSTS" ;;
+    esac
+    case "$FLEET_SSH_KNOWN_HOSTS" in
+      *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
+    esac
+    [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+    SSH_OPTS="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+  fi
+}
+
+in_word_list() {
+  local want="$1" item had_glob=0
+  case "$-" in *f*) had_glob=1 ;; esac
+  set -f
+  for item in $2; do
+    if [ "$item" = "$want" ]; then
+      [ "$had_glob" = "1" ] || set +f
+      return 0
+    fi
+  done
+  [ "$had_glob" = "1" ] || set +f
+  return 1
+}
+
+ssh_target_for() {
+  local node="$1" line raw=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      ""|\#*) continue ;;
+      "${node}":*)
+        raw="${line#*:}"
+        raw="${raw#"${raw%%[![:space:]]*}"}"
+        break
+        ;;
+    esac
+  done <<EOF
+${FLEET_SSH_OVERRIDES:-}
+EOF
+  printf '%s\n' "${raw:-$node}"
+}
+
+validate_ssh_target() {
+  _vs_raw="$1"
+  _vs_want=""
+  _vs_host_seen=0
+  _vs_glob=0
+  case "$_vs_raw" in
+    *[\'\"\\\;\|\&\$\`\<\>\(\)\*\?\[]*|*"]"*)
+      die "Unsafe characters in SSH target: '$_vs_raw'"
+      ;;
+  esac
+  case "$-" in *f*) _vs_glob=1 ;; esac
+  set -f
+  for _vs_tok in $_vs_raw; do
+    if [ -n "$_vs_want" ]; then
+      case "$_vs_want" in
+        port)
+          case "$_vs_tok" in
+            ""|0*|*[!0-9]*) [ "$_vs_glob" = "1" ] || set +f; die "Invalid SSH port '$_vs_tok' in '$_vs_raw'" ;;
+          esac
+          [ "${#_vs_tok}" -le 5 ] && [ "$_vs_tok" -le 65535 ] || { [ "$_vs_glob" = "1" ] || set +f; die "Out-of-range SSH port '$_vs_tok'"; }
+          ;;
+        user)
+          case "$_vs_tok" in
+            ""|-*|*[!a-zA-Z0-9._-]*) [ "$_vs_glob" = "1" ] || set +f; die "Invalid SSH user '$_vs_tok' in '$_vs_raw'" ;;
+          esac
+          ;;
+      esac
+      _vs_want=""
+      continue
+    fi
+    case "$_vs_tok" in
+      -p) _vs_want="port" ;;
+      -l) _vs_want="user" ;;
+      -4|-6) ;;
+      -*) [ "$_vs_glob" = "1" ] || set +f; die "Disallowed SSH option '$_vs_tok' in '$_vs_raw'" ;;
+      *)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "Unexpected extra SSH target token '$_vs_tok'"; }
+        case "$_vs_tok" in
+          *@*@*|*@|*:*|@*|*[!a-zA-Z0-9.@_:-]*)
+            [ "$_vs_glob" = "1" ] || set +f
+            die "Invalid SSH host specification '$_vs_tok'"
+            ;;
+        esac
+        _vs_host_seen=1
+        ;;
+    esac
+  done
+  [ "$_vs_glob" = "1" ] || set +f
+  [ -z "$_vs_want" ] || die "Missing value after SSH flag in '$_vs_raw'"
+  [ "$_vs_host_seen" = "1" ] || die "Missing SSH hostname in '$_vs_raw'"
+}
+
+ssh_run_n() {
+  local node="$1" target
+  shift
+  target=$(ssh_target_for "$node")
+  validate_ssh_target "$target"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $target "$@"
+  set +f
+  ssh -n "$@"
+}
+
+ssh_run_io() {
+  local node="$1" target
+  shift
+  target=$(ssh_target_for "$node")
+  validate_ssh_target "$target"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $target "$@"
+  set +f
+  ssh "$@"
+}
+
+is_systemd_host() {
+  in_word_list "$1" "${HS_SYSTEMD_HOSTS:-}"
+}
+
+is_sudo_host() {
+  in_word_list "$1" "${HS_SUDO_HOSTS:-}"
+}
+
+require_fleet_env() {
+  load_fleet_env
+  [ "${FLEET_CONFIGURED:-0}" = "1" ] || die "Fleet inventory not configured (${FLEET_ENV}). Copy scripts/fleet.env.example to private/fleet.env and chmod 0600 (or set KEEL_FLEET_ENV)."
+  [ -n "$DOMAIN" ] && [ -n "$ZONE_NAME" ] && [ -n "$PRIMARY_HOST" ] && [ -n "$PRIMARY_IP" ] \
+    && [ -n "$STANDBY_CN_HOST" ] && [ -n "$STANDBY_CN_IP" ] \
+    && [ -n "$STANDBY_INTL_HOST" ] && [ -n "$STANDBY_INTL_IP" ] \
+    && [ -n "${FLEET_MIN_NODES_ONLINE:-}" ] \
+    || die "fleet.env is missing required control-plane variables"
+  for _hf_dom in "$DOMAIN" "$ZONE_NAME"; do
+    case "$_hf_dom" in
+      -*|.*|*.|*..*|*[!A-Za-z0-9.-]*|"")
+        die "Invalid domain/zone name '$_hf_dom' in fleet.env"
+        ;;
+    esac
+  done
+  for _hf_ip in "$PRIMARY_IP" "$STANDBY_CN_IP" "$STANDBY_INTL_IP"; do
+    case "$_hf_ip" in
+      *[!0-9A-Fa-f:.]*|"")
+        die "Invalid control IP '$_hf_ip' in fleet.env"
+        ;;
+    esac
+  done
+  for _hf_host in "$PRIMARY_HOST" "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
+    case "$_hf_host" in
+      -*|*@*@*|*@|*:*|@*|*[!A-Za-z0-9.@_:-]*|"")
+        die "Invalid control host '$_hf_host' in fleet.env"
+        ;;
+    esac
+    validate_ssh_target "$(ssh_target_for "$_hf_host")"
+  done
+}
+
+cleanup_failover() {
+  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" derp_tmpd="$DERP_SYNC_TMPD"
+  FAILBACK_TMPD=""
+  FAILBACK_STOPPED_SRC=""
+  DERP_SYNC_TMPD=""
+  if [ -n "$tmpd" ]; then
+    rm -rf "$tmpd"
+  fi
+  if [ -n "$derp_tmpd" ]; then
+    rm -rf "$derp_tmpd"
+  fi
+  if [ -n "$stopped" ]; then
+    warn "failback interrupted before DNS switch; restarting headscale on $stopped..."
+    if is_systemd_host "$stopped"; then
+      if is_sudo_host "$stopped"; then
+        ssh_run_n "$stopped" 'sudo -n sh -c "rm -rf /var/run/hs-failback-stage; systemctl start headscale"' 2>/dev/null || true
+      else
+        ssh_run_n "$stopped" 'rm -rf /var/run/hs-failback-stage; systemctl start headscale' 2>/dev/null || true
+      fi
+    elif is_sudo_host "$stopped"; then
+      ssh_run_n "$stopped" 'sudo -n sh -c "rm -rf /var/run/hs-failback-stage; rc-service headscale start"' 2>/dev/null || true
+    else
+      ssh_run_n "$stopped" 'rm -rf /var/run/hs-failback-stage; rc-service headscale start' 2>/dev/null || true
+    fi
+  fi
+}
+trap cleanup_failover EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+
+local_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+SSH_OPTS="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+
+log()  { printf '[hs-failover] %s\n' "$*"; }
+warn() { printf '[hs-failover] WARN: %s\n' "$*" >&2; }
+die()  { printf '[hs-failover] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage:
+  $0 status
+  $0 failover [--to ${STANDBY_CN_HOST:-<standby-cn>}|${STANDBY_INTL_HOST:-<standby-intl>}] [--dry-run] [--yes]
+  $0 failback [--from ${STANDBY_CN_HOST:-<standby-cn>}|${STANDBY_INTL_HOST:-<standby-intl>}] [--dry-run] [--yes]
+  $0 sync-derp-keys [--from <control-host>] [--dry-run]
+EOF
+  exit "${1:-2}"
+}
+
+host_ip() {
+  if [ "$1" = "$PRIMARY_HOST" ]; then
+    echo "$PRIMARY_IP"
+  elif [ "$1" = "$STANDBY_CN_HOST" ]; then
+    echo "$STANDBY_CN_IP"
+  elif [ "$1" = "$STANDBY_INTL_HOST" ]; then
+    echo "$STANDBY_INTL_IP"
+  else
+    die "Unknown control host: $1"
+  fi
+}
+
+run_root() {
+  # $1 = control host, $2 = sh -eu script string (no stdin needed)
+  local h="$1" cmd="$2"
+  case "$cmd" in
+    *"'"*) die "Internal error: remote command contains literal single quote" ;;
+  esac
+  if is_sudo_host "$h"; then
+    ssh_run_n "$h" "sudo -n sh -eu -c '$cmd'"
+  else
+    ssh_run_n "$h" "sh -eu -c '$cmd'"
+  fi
+}
+
+cf_api_op() {
+  # Execute Cloudflare DNS read/update inside remote python3 reading /root/.secrets/cf.ini.
+  # Never emits API token. Outputs key=value lines on stdout.
+  # $1 = control host, $2 = read|update, $3 = new_ip (for update)
+  local h="$1" op="$2" new_ip="${3:-}"
+  case "$op$ZONE_NAME$DOMAIN$new_ip" in
+    *"'"*) die "Cloudflare API argument contains forbidden single quote" ;;
+  esac
+  local py_cmd="python3 - '$op' '$ZONE_NAME' '$DOMAIN' '$new_ip'"
+  if is_sudo_host "$h"; then
+    py_cmd="sudo -n $py_cmd"
+  fi
+  ssh_run_io "$h" "$py_cmd" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+op, zone_name, domain, new_ip = sys.argv[1:5]
+tok = ""
+with open("/root/.secrets/cf.ini", "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("dns_cloudflare_api_token"):
+            _, v = line.split("=", 1)
+            tok = v.strip().strip('"').strip("'")
+            break
+if not tok:
+    sys.stderr.write("Missing dns_cloudflare_api_token in /root/.secrets/cf.ini\n")
+    sys.exit(2)
+
+def api(method, path, payload=None):
+    url = "https://api.cloudflare.com/client/v4" + path
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": "Bearer " + tok,
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"Cloudflare HTTP {e.code} on {method} {path}\n")
+        sys.exit(3)
+    if not body.get("success"):
+        sys.stderr.write(f"Cloudflare API success=false on {method} {path}\n")
+        sys.exit(4)
+    return body["result"]
+
+zones = api("GET", "/zones?" + urllib.parse.urlencode({"name": zone_name}))
+z = next((item for item in zones if item.get("name") == zone_name), None)
+if not z:
+    sys.stderr.write(f"Cloudflare zone not found: {zone_name}\n")
+    sys.exit(5)
+
+recs = api("GET", f"/zones/{z['id']}/dns_records?" + urllib.parse.urlencode({"type": "A", "name": domain}))
+r = next((item for item in recs if item.get("name") == domain and item.get("type") == "A"), None)
+if not r:
+    sys.stderr.write(f"Cloudflare A record not found: {domain}\n")
+    sys.exit(6)
+
+if op == "read":
+    print(f"content={r['content']}")
+    print(f"ttl={r['ttl']}")
+    print(f"proxied={str(bool(r['proxied'])).lower()}")
+elif op == "update":
+    if not new_ip:
+        sys.stderr.write("new_ip required for update\n")
+        sys.exit(2)
+    upd = api(
+        "PUT",
+        f"/zones/{z['id']}/dns_records/{r['id']}",
+        {"type": "A", "name": domain, "content": new_ip, "ttl": 300, "proxied": False},
+    )
+    if upd.get("content") != new_ip:
+        sys.stderr.write("Cloudflare update returned mismatched content\n")
+        sys.exit(7)
+    print(f"content={upd['content']}")
+    print(f"ttl={upd['ttl']}")
+    print(f"proxied={str(bool(upd['proxied'])).lower()}")
+else:
+    sys.stderr.write(f"Unknown op: {op}\n")
+    sys.exit(2)
+PY
+}
+
+cf_api_with_fallback() {
+  # Try preferred host first, then remaining control hosts.
+  local preferred="$1" op="$2" new_ip="${3:-}"
+  local h err_log=""
+  for h in "$preferred" "$PRIMARY_HOST" "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
+    if ! ssh_run_n "$h" 'true' 2>/dev/null; then
+      err_log="${err_log}${h}:ssh_unreachable; "
+      continue
+    fi
+    if out=$(cf_api_op "$h" "$op" "$new_ip" 2>&1); then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    err_log="${err_log}${h}:$(printf '%s' "$out" | tr '\n' ' '); "
+  done
+  [ -n "$err_log" ] && printf '%s\n' "$err_log" >&2
+  return 1
+}
+
+probe_host() {
+  local h="$1" ip svc_cmd
+  ip=$(host_ip "$h")
+  if ! ssh_run_n "$h" 'true' 2>/dev/null; then
+    printf '  %-7s (%-15s) ssh=DOWN\n' "$h" "$ip"
+    return 1
+  fi
+  if is_systemd_host "$h"; then
+    svc_cmd="systemctl is-active headscale 2>/dev/null || echo inactive"
+  else
+    svc_cmd="rc-service headscale status 2>/dev/null | head -n1 || echo unknown"
+  fi
+  local svc health db_ok nodes_cnt cn_health
+  svc=$(run_root "$h" "$svc_cmd" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "err")
+  health=$(run_root "$h" "curl -fsS -m 6 --resolve $DOMAIN:443:$ip https://$DOMAIN/health 2>/dev/null || echo fail" 2>/dev/null || echo "fail")
+  db_ok=$(run_root "$h" "sqlite3 /var/lib/headscale/db.sqlite \"PRAGMA quick_check;\" 2>/dev/null || echo err" 2>/dev/null || echo "err")
+  nodes_cnt=$(run_root "$h" "sqlite3 /var/lib/headscale/db.sqlite \"SELECT COUNT(*) FROM nodes;\" 2>/dev/null || echo 0" 2>/dev/null || echo "0")
+  if [ "$h" = "$STANDBY_INTL_HOST" ]; then
+    cn_health="blocked_expected"
+  elif [ -n "${SMOKE_CN_PROBE_HOST:-}" ]; then
+    cn_health=$(ssh_run_n "$SMOKE_CN_PROBE_HOST" "curl -fsS -m 6 --resolve $DOMAIN:443:$ip https://$DOMAIN/health 2>/dev/null || echo fail" 2>/dev/null || echo "${SMOKE_CN_PROBE_HOST}_ssh_err")
+  else
+    cn_health="skipped"
+  fi
+  printf '  %-7s (%-15s) svc=[%s] health=[%s] cn=[%s] db=%s nodes=%s\n' \
+    "$h" "$ip" "$svc" "$health" "$cn_health" "$db_ok" "$nodes_cnt"
+  [ "$health" = '{"status":"pass"}' ] && [ "$db_ok" = "ok" ]
+}
+
+flush_router_dnsmasq() {
+  log "Flushing OpenWrt dnsmasq caches (best-effort)..."
+  local rh
+  set -f
+  for rh in ${ROUTER_DNSMASQ_HOSTS:-}; do
+    set +f
+    run_root "$rh" '/etc/init.d/dnsmasq restart' 2>/dev/null \
+      && log "  $rh dnsmasq restarted" \
+      || warn "$rh dnsmasq restart failed/unreachable"
+    set -f
+  done
+  set +f
+}
+
+poll_dns_1111() {
+  local want="$1" i=0 got=""
+  while [ "$i" -lt 15 ]; do
+    got=$(dig +short "$DOMAIN" @1.1.1.1 2>/dev/null | tail -n1 || true)
+    if [ "$got" = "$want" ]; then
+      log "DNS @1.1.1.1 converged: $DOMAIN -> $got"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  warn "DNS @1.1.1.1 returned '${got:-empty}' after 15s (expected $want; TTL=300 may still be expiring in upstream caches)"
+  return 0
+}
+
+cmd_status() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage 0 ;;
+      *)         die "Unknown option for status: $1" ;;
+    esac
+  done
+  require_fleet_env
+  log "DNS ($DOMAIN):"
+  local cf_out dig_ip
+  if cf_out=$(cf_api_with_fallback "$PRIMARY_HOST" read ""); then
+    printf '  cloudflare: %s\n' "$(printf '%s' "$cf_out" | tr '\n' ' ')"
+  else
+    printf '  cloudflare: ERROR querying Cloudflare API\n'
+  fi
+  dig_ip=$(dig +short "$DOMAIN" @1.1.1.1 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+  printf '  dig @1.1.1.1: %s\n' "${dig_ip:-timeout/empty}"
+
+  log "Control Hosts:"
+  probe_host "$PRIMARY_HOST" || true
+  probe_host "$STANDBY_CN_HOST" || true
+  probe_host "$STANDBY_INTL_HOST" || true
+
+  log "Primary Sync State ($PRIMARY_HOST):"
+  if ssh_run_n "$PRIMARY_HOST" 'true' 2>/dev/null; then
+    local paused status_txt
+    paused=$(run_root "$PRIMARY_HOST" '[ -f /etc/headscale/SYNC_PAUSED ] && echo "PRESENT" || echo "absent"' 2>/dev/null || echo "unknown")
+    status_txt=$(run_root "$PRIMARY_HOST" 'cat /var/run/hs-sync.status 2>/dev/null || echo "missing"' 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    printf '  SYNC_PAUSED=%s | status: %s\n' "$paused" "$status_txt"
+  else
+    printf '  %s ssh=DOWN\n' "$PRIMARY_HOST"
+  fi
+}
+
+cmd_failover() {
+  local target="" dry_run=0 yes=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --to)      [ "$#" -ge 2 ] || die "missing value for --to"; target="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --yes)     yes=1; shift ;;
+      -h|--help) usage 0 ;;
+      *)         die "Unknown option for failover: $1" ;;
+    esac
+  done
+  require_fleet_env
+  : "${target:=$STANDBY_CN_HOST}"
+  if [ "$target" != "$STANDBY_CN_HOST" ] && [ "$target" != "$STANDBY_INTL_HOST" ]; then
+    die "Unsupported --to target '$target' (expected $STANDBY_CN_HOST or $STANDBY_INTL_HOST)"
+  fi
+  if [ "$dry_run" = "0" ] && [ "$yes" != "1" ]; then
+    die "Live failover mutates Cloudflare DNS; pass --yes or use --dry-run"
+  fi
+
+  local target_ip
+  target_ip=$(host_ip "$target")
+  log "Pre-flight checks for failover -> $target ($target_ip)..."
+
+  ssh_run_n "$target" 'true' 2>/dev/null || die "Target $target is unreachable via SSH"
+  local svc health db_ok nodes_cnt
+  if is_systemd_host "$target"; then
+    svc=$(run_root "$target" 'systemctl is-active headscale' 2>/dev/null || echo "inactive")
+    [ "$svc" = "active" ] || die "$target headscale systemd service is '$svc'"
+  else
+    svc=$(run_root "$target" 'rc-service headscale status 2>/dev/null | head -n1' 2>/dev/null || echo "inactive")
+    case "$svc" in
+      *started*) ;;
+      *) die "$target headscale OpenRC service not started ('$svc')" ;;
+    esac
+  fi
+
+  health=$(run_root "$target" "curl -fsS -m 6 --resolve $DOMAIN:443:$target_ip https://$DOMAIN/health" 2>/dev/null || echo "")
+  [ "$health" = '{"status":"pass"}' ] || die "Target $target /health failed: '$health'"
+
+  db_ok=$(run_root "$target" 'sqlite3 /var/lib/headscale/db.sqlite "PRAGMA quick_check;"' 2>/dev/null || echo "err")
+  [ "$db_ok" = "ok" ] || die "Target $target SQLite PRAGMA quick_check failed: '$db_ok'"
+
+  nodes_cnt=$(run_root "$target" 'sqlite3 /var/lib/headscale/db.sqlite "SELECT COUNT(*) FROM nodes;"' 2>/dev/null || echo 0)
+  [ "$nodes_cnt" -ge "$FLEET_MIN_NODES_ONLINE" ] 2>/dev/null || die "Target $target node count too low: $nodes_cnt"
+
+  if [ "$target" = "$STANDBY_CN_HOST" ] && [ -n "${SMOKE_CN_PROBE_HOST:-}" ]; then
+    if ssh_run_n "$SMOKE_CN_PROBE_HOST" 'true' 2>/dev/null; then
+      local cn_health
+      cn_health=$(ssh_run_n "$SMOKE_CN_PROBE_HOST" "curl -fsS -m 6 --resolve $DOMAIN:443:$STANDBY_CN_IP https://$DOMAIN/health" 2>/dev/null || echo "")
+      [ "$cn_health" = '{"status":"pass"}' ] || die "Mainland $SMOKE_CN_PROBE_HOST -> $STANDBY_CN_HOST /health check failed: '$cn_health'"
+      log "  mainland $SMOKE_CN_PROBE_HOST -> $STANDBY_CN_HOST /health OK"
+    else
+      warn "$SMOKE_CN_PROBE_HOST SSH unreachable; skipping mainland reachability probe"
+    fi
+  fi
+
+  local cf_now
+  cf_now=$(cf_api_with_fallback "$target" read "") || die "Cloudflare API read check failed"
+  log "  pre-flight OK ($target svc=$svc nodes=$nodes_cnt cf=[$(printf '%s' "$cf_now" | tr '\n' ' ')])"
+
+  if [ "$dry_run" = "1" ]; then
+    log "[DRY-RUN] Planned failover actions:"
+    log "  1. (best-effort) on $PRIMARY_HOST: create /etc/headscale/SYNC_PAUSED & comment headscale-sync-standby in /etc/crontabs/root"
+    log "  2. Mark $target (and best-effort other standby) with /etc/headscale/PROMOTED_PRIMARY"
+    log "  3. Cloudflare PUT $DOMAIN A -> $target_ip (ttl=300, proxied=false)"
+    log "  4. Restart dnsmasq on routers (${ROUTER_DNSMASQ_HOSTS:-none})"
+    log "  5. Poll dig +short $DOMAIN @1.1.1.1 for $target_ip"
+    if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
+      log "  6. Sync DERP authorized node keys from $target to relays"
+    fi
+    return 0
+  fi
+
+  log "Pausing $PRIMARY_HOST standby sync (best-effort)..."
+  if ssh_run_n "$PRIMARY_HOST" 'true' 2>/dev/null; then
+    run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED && if [ -f /etc/crontabs/root ]; then sed -i "/^[[:space:]]*[^#].*headscale-sync-standby/s/^/# PAUSED_BY_FAILOVER # /" /etc/crontabs/root; fi'
+    log "  $PRIMARY_HOST SYNC_PAUSED + cron guard enabled"
+  else
+    warn "$PRIMARY_HOST unreachable; proceeding with DNS failover (remember to create SYNC_PAUSED before bringing $PRIMARY_HOST back!)"
+  fi
+
+  local other_standby="$STANDBY_INTL_HOST"
+  [ "$target" = "$STANDBY_INTL_HOST" ] && other_standby="$STANDBY_CN_HOST"
+  log "Marking $target (and best-effort $other_standby) as promoted primary (/etc/headscale/PROMOTED_PRIMARY)..."
+  run_root "$target" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY'
+  run_root "$other_standby" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null || true
+
+  log "Updating Cloudflare A record $DOMAIN -> $target_ip..."
+  local cf_upd
+  cf_upd=$(cf_api_with_fallback "$target" update "$target_ip") || die "Cloudflare DNS update failed"
+  log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
+
+  flush_router_dnsmasq
+  poll_dns_1111 "$target_ip"
+  if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
+    sync_derp_keys_impl "$target" 0 || warn "DERP key sync from $target reported errors; retry with '$0 sync-derp-keys --from $target'"
+  fi
+  log "Failover to $target ($target_ip) complete."
+}
+
+cmd_failback() {
+  local src="" dry_run=0 yes=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --from)    [ "$#" -ge 2 ] || die "missing value for --from"; src="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --yes)     yes=1; shift ;;
+      -h|--help) usage 0 ;;
+      *)         die "Unknown option for failback: $1" ;;
+    esac
+  done
+  require_fleet_env
+  : "${src:=$STANDBY_CN_HOST}"
+  if [ "$src" != "$STANDBY_CN_HOST" ] && [ "$src" != "$STANDBY_INTL_HOST" ]; then
+    die "Unsupported --from source '$src' (expected $STANDBY_CN_HOST or $STANDBY_INTL_HOST)"
+  fi
+  if [ "$dry_run" = "0" ] && [ "$yes" != "1" ]; then
+    die "Live failback replaces $PRIMARY_HOST DB and mutates Cloudflare DNS; pass --yes or use --dry-run"
+  fi
+
+  log "Pre-flight checks for failback: $src -> $PRIMARY_HOST ($PRIMARY_IP)..."
+  ssh_run_n "$src" 'true' 2>/dev/null || die "Source standby $src is unreachable"
+  ssh_run_n "$PRIMARY_HOST" 'true' 2>/dev/null || die "Primary $PRIMARY_HOST is unreachable"
+
+  local tls_cert tls_key
+  tls_cert="${HS_TLS_CERT_PATH:-/etc/letsencrypt/live/${DOMAIN}/fullchain.pem}"
+  tls_key="${HS_TLS_KEY_PATH:-/etc/letsencrypt/live/${DOMAIN}/privkey.pem}"
+  for _p in "$tls_cert" "$tls_key"; do
+    case "$_p" in
+      /*) ;;
+      *) die "Invalid TLS path (must be absolute): $_p" ;;
+    esac
+    case "${_p}/" in
+      */../*|*/./*|*//*) die "Invalid TLS path traversal: $_p" ;;
+    esac
+    case "$_p" in
+      *[!A-Za-z0-9./_-]*) die "Invalid characters in TLS path: $_p" ;;
+    esac
+  done
+
+  run_root "$src" 'command -v sqlite3 >/dev/null' || die "sqlite3 missing on $src"
+  run_root "$PRIMARY_HOST" "command -v sqlite3 >/dev/null && test -x /usr/bin/headscale && test -r '${tls_cert}' && test -r '${tls_key}' && test -r /var/lib/headscale/noise_private.key" || die "headscale binary/certs/noise_private.key check failed on $PRIMARY_HOST"
+
+  local db_ok nodes_cnt cf_now
+  db_ok=$(run_root "$src" 'sqlite3 /var/lib/headscale/db.sqlite "PRAGMA quick_check;"' 2>/dev/null || echo "err")
+  [ "$db_ok" = "ok" ] || die "Source $src SQLite PRAGMA quick_check failed: '$db_ok'"
+  nodes_cnt=$(run_root "$src" 'sqlite3 /var/lib/headscale/db.sqlite "SELECT COUNT(*) FROM nodes;"' 2>/dev/null || echo 0)
+  [ "$nodes_cnt" -ge "$FLEET_MIN_NODES_ONLINE" ] 2>/dev/null || die "Source $src node count too low: $nodes_cnt"
+
+  cf_now=$(cf_api_with_fallback "$PRIMARY_HOST" read "") || die "Cloudflare API read check failed"
+  log "  pre-flight OK ($src nodes=$nodes_cnt db=$db_ok, $PRIMARY_HOST certs/key OK, cf=[$(printf '%s' "$cf_now" | tr '\n' ' ')])"
+
+  if [ "$dry_run" = "1" ]; then
+    log "[DRY-RUN] Planned failback actions:"
+    log "  1. Ensure /etc/headscale/SYNC_PAUSED exists on $PRIMARY_HOST"
+    log "  2. Quiesce (stop) headscale on $src before authoritative .backup snapshot & SHA-256 capture"
+    log "  3. Verify SHA-256 + SQLite PRAGMA quick_check on staged bundle, then restore $PRIMARY_HOST DB & start headscale"
+    log "  4. Verify https://$DOMAIN/health on $PRIMARY_HOST and from ${SMOKE_CN_PROBE_HOST:-none}"
+    log "  5. Cloudflare PUT $DOMAIN A -> $PRIMARY_IP (ttl=300, proxied=false) & restart router dnsmasq (${ROUTER_DNSMASQ_HOSTS:-none})"
+    log "  6. Remove PROMOTED_PRIMARY on standbys, remove SYNC_PAUSED, restore cron, and run headscale-sync-standby (restarts $src as warm standby)"
+    return 0
+  fi
+
+  FAILBACK_TMPD=$(mktemp -d)
+  chmod 0700 "$FAILBACK_TMPD"
+
+  log "Ensuring $PRIMARY_HOST standby sync stays paused..."
+  run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED'
+
+  log "Quiescing headscale on $src before authoritative SQLite snapshot..."
+  FAILBACK_STOPPED_SRC="$src"
+  if is_systemd_host "$src"; then
+    run_root "$src" 'systemctl stop headscale' || die "failed to stop headscale on $src before snapshot"
+  else
+    run_root "$src" '
+      rc-service headscale stop >/dev/null 2>&1 || true
+      n=0
+      while pidof headscale >/dev/null 2>&1; do
+        n=$((n + 1))
+        if [ "$n" -gt 15 ]; then
+          echo headscale still running after stop >&2
+          exit 1
+        fi
+        sleep 1
+      done
+    ' || die "failed to quiesce headscale on $src before snapshot"
+  fi
+
+  log "Creating consistent SQLite .backup and config tarball on $src..."
+  local want_sums want_db_sha want_cfg_sha want_noise_sha got_db_sha got_cfg_sha got_noise_sha
+  want_sums=$(run_root "$src" '
+    umask 077
+    KEEP_STAGE=0
+    cleanup_src() { [ "$KEEP_STAGE" = "1" ] || rm -rf /var/run/hs-failback-stage; }
+    trap cleanup_src EXIT
+    rm -rf /var/run/hs-failback-stage
+    mkdir -p /var/run/hs-failback-stage && chmod 0700 /var/run/hs-failback-stage
+    sqlite3 /var/lib/headscale/db.sqlite ".backup /var/run/hs-failback-stage/hs-failback.sqlite"
+    set --
+    for f in acl.hujson derp.yaml policies; do
+      if [ -e "/etc/headscale/$f" ] && [ ! -L "/etc/headscale/$f" ]; then
+        set -- "$@" "$f"
+      fi
+    done
+    [ "$#" -gt 0 ]
+    tar -C /etc/headscale -czf /var/run/hs-failback-stage/hs-failback-cfg.tgz "$@"
+    chmod 600 /var/run/hs-failback-stage/hs-failback.sqlite /var/run/hs-failback-stage/hs-failback-cfg.tgz
+    set -- $(sha256sum /var/run/hs-failback-stage/hs-failback.sqlite)
+    db_sha=$1
+    set -- $(sha256sum /var/run/hs-failback-stage/hs-failback-cfg.tgz)
+    cfg_sha=$1
+    noise_sha="none"
+    if [ -f /var/lib/headscale/noise_private.key ] && [ ! -L /var/lib/headscale/noise_private.key ] && [ -s /var/lib/headscale/noise_private.key ]; then
+      cp -f /var/lib/headscale/noise_private.key /var/run/hs-failback-stage/hs-failback-noise.key
+      chmod 600 /var/run/hs-failback-stage/hs-failback-noise.key
+      set -- $(sha256sum /var/run/hs-failback-stage/hs-failback-noise.key)
+      noise_sha=$1
+    fi
+    KEEP_STAGE=1
+    printf "%s %s %s\n" "$db_sha" "$cfg_sha" "$noise_sha"
+  ') || die "Failed to create failback snapshot on $src"
+  set -f
+  set -- $want_sums
+  set +f
+  want_db_sha="${1:-}"
+  want_cfg_sha="${2:-}"
+  want_noise_sha="${3:-none}"
+  [ -n "$want_db_sha" ] && [ -n "$want_cfg_sha" ] || die "Missing snapshot hashes from $src"
+
+  if is_sudo_host "$src"; then
+    ssh_run_n "$src" 'sudo -n cat /var/run/hs-failback-stage/hs-failback.sqlite' > "$FAILBACK_TMPD/hs-failback.sqlite"
+    ssh_run_n "$src" 'sudo -n cat /var/run/hs-failback-stage/hs-failback-cfg.tgz' > "$FAILBACK_TMPD/hs-failback-cfg.tgz"
+    if [ "$want_noise_sha" != "none" ]; then
+      ssh_run_n "$src" 'sudo -n cat /var/run/hs-failback-stage/hs-failback-noise.key' > "$FAILBACK_TMPD/hs-failback-noise.key"
+    fi
+  else
+    ssh_run_n "$src" 'cat /var/run/hs-failback-stage/hs-failback.sqlite' > "$FAILBACK_TMPD/hs-failback.sqlite"
+    ssh_run_n "$src" 'cat /var/run/hs-failback-stage/hs-failback-cfg.tgz' > "$FAILBACK_TMPD/hs-failback-cfg.tgz"
+    if [ "$want_noise_sha" != "none" ]; then
+      ssh_run_n "$src" 'cat /var/run/hs-failback-stage/hs-failback-noise.key' > "$FAILBACK_TMPD/hs-failback-noise.key"
+    fi
+  fi
+  run_root "$src" 'rm -rf /var/run/hs-failback-stage' || true
+
+  got_db_sha=$(local_sha256 "$FAILBACK_TMPD/hs-failback.sqlite")
+  got_cfg_sha=$(local_sha256 "$FAILBACK_TMPD/hs-failback-cfg.tgz")
+  [ "$got_db_sha" = "$want_db_sha" ] || die "Downloaded SQLite SHA mismatch ($got_db_sha != $want_db_sha)"
+  [ "$got_cfg_sha" = "$want_cfg_sha" ] || die "Downloaded config SHA mismatch ($got_cfg_sha != $want_cfg_sha)"
+  if [ "$want_noise_sha" != "none" ]; then
+    got_noise_sha=$(local_sha256 "$FAILBACK_TMPD/hs-failback-noise.key")
+    [ "$got_noise_sha" = "$want_noise_sha" ] || die "Downloaded noise key SHA mismatch ($got_noise_sha != $want_noise_sha)"
+  fi
+
+  log "Transferring failback bundle to $PRIMARY_HOST, verifying integrity, and restarting headscale..."
+  local stage_prefix="" primary_stop_cmd primary_start_cmd
+  is_sudo_host "$PRIMARY_HOST" && stage_prefix="sudo -n "
+  if is_systemd_host "$PRIMARY_HOST"; then
+    primary_stop_cmd="systemctl stop headscale >/dev/null 2>&1 || true"
+    primary_start_cmd="systemctl start headscale"
+  else
+    primary_stop_cmd="rc-service headscale stop >/dev/null 2>&1 || true"
+    primary_start_cmd="rc-service headscale start"
+  fi
+  ssh_run_io "$PRIMARY_HOST" "${stage_prefix}sh -eu -c \"umask 077 && rm -rf /var/run/hs-failback-stage && mkdir -p /var/run/hs-failback-stage && chmod 0700 /var/run/hs-failback-stage && cat > /var/run/hs-failback-stage/hs-failback.sqlite\"" < "$FAILBACK_TMPD/hs-failback.sqlite"
+  ssh_run_io "$PRIMARY_HOST" "${stage_prefix}sh -eu -c \"umask 077 && cat > /var/run/hs-failback-stage/hs-failback-cfg.tgz\"" < "$FAILBACK_TMPD/hs-failback-cfg.tgz"
+  if [ "$want_noise_sha" != "none" ]; then
+    ssh_run_io "$PRIMARY_HOST" "${stage_prefix}sh -eu -c \"umask 077 && cat > /var/run/hs-failback-stage/hs-failback-noise.key\"" < "$FAILBACK_TMPD/hs-failback-noise.key"
+  fi
+  rm -rf "$FAILBACK_TMPD"
+  FAILBACK_TMPD=""
+  run_root "$PRIMARY_HOST" "
+    TMP_DB=\"\"
+    TMP_NOISE=\"\"
+    cleanup_primary_stage() { rm -rf /var/run/hs-failback-stage; [ -z \"\$TMP_DB\" ] || rm -f \"\$TMP_DB\"; [ -z \"\$TMP_NOISE\" ] || rm -f \"\$TMP_NOISE\"; }
+    trap cleanup_primary_stage EXIT
+    umask 077
+    set -- \$(sha256sum /var/run/hs-failback-stage/hs-failback.sqlite)
+    [ \"\$1\" = \"$want_db_sha\" ]
+    set -- \$(sha256sum /var/run/hs-failback-stage/hs-failback-cfg.tgz)
+    [ \"\$1\" = \"$want_cfg_sha\" ]
+    if [ \"$want_noise_sha\" != \"none\" ]; then
+      set -- \$(sha256sum /var/run/hs-failback-stage/hs-failback-noise.key)
+      [ \"\$1\" = \"$want_noise_sha\" ]
+    fi
+    quick=\$(sqlite3 /var/run/hs-failback-stage/hs-failback.sqlite \"PRAGMA quick_check;\")
+    [ \"\$quick\" = \"ok\" ]
+    [ -d /etc/headscale ] && [ ! -L /etc/headscale ]
+    tar -tzf /var/run/hs-failback-stage/hs-failback-cfg.tgz > /var/run/hs-failback-stage/cfg.list
+    tar -tvzf /var/run/hs-failback-stage/hs-failback-cfg.tgz > /var/run/hs-failback-stage/cfg.vlist
+    [ -s /var/run/hs-failback-stage/cfg.list ] && [ -s /var/run/hs-failback-stage/cfg.vlist ]
+    _rc=0; grep -Eqv '^(config\\.yaml|acl\\.hujson|derp\\.yaml|policies(/([A-Za-z0-9._-]+)?)?)\$' /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eq '(^/|(^|/)\\.\\.(/|\$))' /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eqv '^[-d]' /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eq ' (->|link to) ' /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    mkdir -m 0700 /var/run/hs-failback-stage/unpack
+    tar -o -C /var/run/hs-failback-stage/unpack -xzf /var/run/hs-failback-stage/hs-failback-cfg.tgz
+    [ -z \"\$(find /var/run/hs-failback-stage/unpack -type l)\" ]
+    [ -z \"\$(find /var/run/hs-failback-stage/unpack ! -type d -links +1)\" ]
+    if [ -d /etc/headscale/policies ] && [ ! -L /etc/headscale/policies ]; then
+      if [ -d /var/run/hs-failback-stage/unpack/policies ]; then
+        for existing in /etc/headscale/policies/* /etc/headscale/policies/.*; do
+          [ -e \"\$existing\" ] || [ -L \"\$existing\" ] || continue
+          base=\${existing##*/}
+          case \"\$base\" in .|..) continue ;; esac
+          if [ ! -e \"/var/run/hs-failback-stage/unpack/policies/\$base\" ]; then
+            rm -rf \"\$existing\"
+          fi
+        done
+      else
+        rm -rf /etc/headscale/policies
+      fi
+    fi
+    for item in config.yaml acl.hujson derp.yaml policies; do
+      if [ -e \"/var/run/hs-failback-stage/unpack/\$item\" ]; then
+        cp -Rp \"/var/run/hs-failback-stage/unpack/\$item\" /etc/headscale/
+      fi
+    done
+    HS_DB_OWNER=\"root:root\"
+    HS_CFG_OWNER=\"root:root\"
+    HS_CFG_FMODE=\"0600\"
+    HS_CFG_DMODE=\"0700\"
+    HS_DIR_MODE=\"0755\"
+    if command -v systemctl >/dev/null 2>&1 && id -u headscale >/dev/null 2>&1; then
+      HS_DB_OWNER=\"headscale:headscale\"
+      HS_CFG_OWNER=\"root:headscale\"
+      HS_CFG_FMODE=\"0640\"
+      HS_CFG_DMODE=\"0750\"
+      HS_DIR_MODE=\"0750\"
+    fi
+    chown \"\$HS_CFG_OWNER\" /etc/headscale
+    chmod \"\$HS_DIR_MODE\" /etc/headscale
+    for p in /etc/headscale/config.yaml /etc/headscale/acl.hujson /etc/headscale/derp.yaml /etc/headscale/policies; do
+      if [ -e \"\$p\" ] && [ ! -L \"\$p\" ]; then
+        chown -Rh \"\$HS_CFG_OWNER\" \"\$p\"
+        if [ -d \"\$p\" ]; then
+          find \"\$p\" ! -type l -type d -exec chmod \"\$HS_CFG_DMODE\" {} +
+          find \"\$p\" ! -type l -type f -exec chmod \"\$HS_CFG_FMODE\" {} +
+        else
+          chmod \"\$HS_CFG_FMODE\" \"\$p\"
+        fi
+      fi
+    done
+    [ -d /var/lib/headscale ] && [ ! -L /var/lib/headscale ]
+    $primary_stop_cmd
+    n=0
+    while pidof headscale >/dev/null 2>&1; do
+      n=\$((n + 1))
+      if [ \"\$n\" -gt 15 ]; then
+        echo headscale still running after stop, refusing to replace live DB >&2
+        exit 1
+      fi
+      sleep 1
+    done
+    if [ -f /var/lib/headscale/db.sqlite ] && [ ! -L /var/lib/headscale/db.sqlite ]; then
+      sqlite3 /var/lib/headscale/db.sqlite \".backup /var/lib/headscale/db.sqlite.pre-failback\"
+      chown -h \"\$HS_DB_OWNER\" /var/lib/headscale/db.sqlite.pre-failback
+      chmod 600 /var/lib/headscale/db.sqlite.pre-failback
+    fi
+    [ ! -L /var/lib/headscale/db.sqlite ] && [ ! -d /var/lib/headscale/db.sqlite ]
+    TMP_DB=\$(mktemp /var/lib/headscale/.db.sqlite.tmp.XXXXXX)
+    cp -f /var/run/hs-failback-stage/hs-failback.sqlite \"\$TMP_DB\"
+    chown -h \"\$HS_DB_OWNER\" \"\$TMP_DB\"
+    chmod 600 \"\$TMP_DB\"
+    if [ \"$want_noise_sha\" != \"none\" ]; then
+      [ ! -L /var/lib/headscale/noise_private.key ] && [ ! -d /var/lib/headscale/noise_private.key ]
+      TMP_NOISE=\$(mktemp /var/lib/headscale/.noise_private.key.tmp.XXXXXX)
+      cp -f /var/run/hs-failback-stage/hs-failback-noise.key \"\$TMP_NOISE\"
+      chown -h \"\$HS_DB_OWNER\" \"\$TMP_NOISE\"
+      chmod 600 \"\$TMP_NOISE\"
+    fi
+    rm -rf /var/run/hs-failback-stage
+    mv -f \"\$TMP_DB\" /var/lib/headscale/db.sqlite
+    TMP_DB=\"\"
+    if [ -n \"\$TMP_NOISE\" ]; then
+      mv -f \"\$TMP_NOISE\" /var/lib/headscale/noise_private.key
+      TMP_NOISE=\"\"
+    fi
+    rm -f /var/lib/headscale/db.sqlite-wal /var/lib/headscale/db.sqlite-shm
+    $primary_start_cmd
+  "
+
+  local health_primary health_cn _hi=0
+  health_primary=""
+  while [ "$_hi" -lt 15 ]; do
+    health_primary=$(run_root "$PRIMARY_HOST" "curl -fsS -m 6 --resolve $DOMAIN:443:$PRIMARY_IP https://$DOMAIN/health" 2>/dev/null || echo "")
+    if [ "$health_primary" = '{"status":"pass"}' ]; then
+      break
+    fi
+    sleep 1
+    _hi=$((_hi + 1))
+  done
+  [ "$health_primary" = '{"status":"pass"}' ] || die "$PRIMARY_HOST /health failed after restore: '$health_primary'"
+  if [ -n "${SMOKE_CN_PROBE_HOST:-}" ] && ssh_run_n "$SMOKE_CN_PROBE_HOST" 'true' 2>/dev/null; then
+    _hi=0
+    health_cn=""
+    while [ "$_hi" -lt 15 ]; do
+      health_cn=$(ssh_run_n "$SMOKE_CN_PROBE_HOST" "curl -fsS -m 6 --resolve $DOMAIN:443:$PRIMARY_IP https://$DOMAIN/health" 2>/dev/null || echo "")
+      if [ "$health_cn" = '{"status":"pass"}' ]; then
+        break
+      fi
+      sleep 1
+      _hi=$((_hi + 1))
+    done
+    [ "$health_cn" = '{"status":"pass"}' ] || die "$SMOKE_CN_PROBE_HOST -> $PRIMARY_HOST /health failed after restore: '$health_cn'"
+  fi
+
+  log "Switching Cloudflare A record $DOMAIN -> $PRIMARY_IP..."
+  local cf_upd
+  cf_upd=$(cf_api_with_fallback "$PRIMARY_HOST" update "$PRIMARY_IP") || die "Cloudflare DNS failback update failed"
+  FAILBACK_STOPPED_SRC=""
+  log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
+
+  flush_router_dnsmasq
+  poll_dns_1111 "$PRIMARY_IP"
+
+  log "Clearing PROMOTED_PRIMARY flags on standbys, restarting $src headscale, and re-enabling $PRIMARY_HOST standby sync..."
+  run_root "$STANDBY_CN_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || true
+  run_root "$STANDBY_INTL_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || true
+  if is_systemd_host "$src"; then
+    run_root "$src" 'systemctl start headscale' || warn "failed to restart $src headscale"
+  else
+    run_root "$src" 'rc-service headscale start' || warn "failed to restart $src headscale"
+  fi
+  run_root "$PRIMARY_HOST" '
+    if [ -f /etc/crontabs/root ]; then
+      sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root
+    fi
+    rm -f /etc/headscale/SYNC_PAUSED
+    # External standby/DERP sync helper on the control host (optional if sync-derp-keys is invoked directly).
+    HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || echo "WARN: immediate standby sync failed; cron will retry" >&2
+  '
+  log "Failback to $PRIMARY_HOST ($PRIMARY_IP) complete."
+}
+
+resolve_active_control_host() {
+  local cf_out="" cf_ip="" line=""
+  if cf_out=$(cf_api_with_fallback "$PRIMARY_HOST" read "" 2>/dev/null); then
+    while IFS= read -r line; do
+      case "$line" in
+        content=*)
+          cf_ip="${line#content=}"
+          break
+          ;;
+      esac
+    done <<EOF
+$cf_out
+EOF
+    if [ "$cf_ip" = "$PRIMARY_IP" ]; then
+      printf '%s\n' "$PRIMARY_HOST"
+      return 0
+    elif [ "$cf_ip" = "$STANDBY_CN_IP" ]; then
+      printf '%s\n' "$STANDBY_CN_HOST"
+      return 0
+    elif [ "$cf_ip" = "$STANDBY_INTL_IP" ]; then
+      printf '%s\n' "$STANDBY_INTL_HOST"
+      return 0
+    fi
+  fi
+
+  local promoted_list="" h="" count=0
+  for h in "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
+    if ssh_run_n "$h" 'true' 2>/dev/null && run_root "$h" 'test -f /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null; then
+      promoted_list="$h"
+      count=$((count + 1))
+    fi
+  done
+  if [ "$count" -eq 1 ]; then
+    printf '%s\n' "$promoted_list"
+    return 0
+  fi
+  die "Cannot auto-detect active control host; pass --from <control-host>"
+}
+
+probe_derp_auth_keys_path() {
+  local r_host="$1" r_sudo="$2" sudo_prefix=""
+  [ "$r_sudo" = "1" ] && sudo_prefix="sudo -n "
+  ssh_run_n "$r_host" "${sudo_prefix}sh -eu -c '
+    for p in \$(pidof keel-derper 2>/dev/null || true); do
+      cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
+      case \"\$cmdline\" in
+        /usr/local/bin/keel-derper\\ *|keel-derper\\ *)
+          tr \"\\0\" \"\\n\" 2>/dev/null < \"/proc/\$p/cmdline\" | awk '\''
+            want_ak { print \$0; exit }
+            \$0 == \"--authorized-keys-file\" { want_ak = 1; next }
+            /^--authorized-keys-file=/ { print substr(\$0, 24); exit }
+          '\''
+          exit 0
+          ;;
+      esac
+    done
+  '" 2>/dev/null | tail -n 1 || true
+}
+
+sync_derp_keys_impl() {
+  local src="${1:-}" dry_run="${2:-0}"
+  [ -n "${FLEET_DERP_RELAYS:-}" ] || die "FLEET_DERP_RELAYS is empty in fleet.env"
+  case "$FLEET_MIN_NODES_ONLINE" in
+    ""|*[!0-9]*) die "Invalid FLEET_MIN_NODES_ONLINE '$FLEET_MIN_NODES_ONLINE'" ;;
+  esac
+
+  if [ -z "$src" ]; then
+    src=$(resolve_active_control_host)
+  fi
+  if [ "$src" != "$PRIMARY_HOST" ] && [ "$src" != "$STANDBY_CN_HOST" ] && [ "$src" != "$STANDBY_INTL_HOST" ]; then
+    die "Unsupported control host '$src' (expected $PRIMARY_HOST, $STANDBY_CN_HOST, or $STANDBY_INTL_HOST)"
+  fi
+
+  ssh_run_n "$src" 'true' 2>/dev/null || die "Control host $src is unreachable via SSH"
+  if [ "$src" = "$PRIMARY_HOST" ]; then
+    local paused_state
+    paused_state=$(run_root "$PRIMARY_HOST" '[ -f /etc/headscale/SYNC_PAUSED ] && echo paused || echo active') \
+      || die "Failed to check /etc/headscale/SYNC_PAUSED on $PRIMARY_HOST"
+    [ "$paused_state" != "paused" ] || die "$PRIMARY_HOST has /etc/headscale/SYNC_PAUSED (failover active); pass --from <promoted-standby>"
+  fi
+
+  local tmpd raw_keys valid_keys key_count keys_sha short_sha
+  tmpd=$(mktemp -d)
+  chmod 0700 "$tmpd"
+  DERP_SYNC_TMPD="$tmpd"
+  raw_keys="$tmpd/raw.keys"
+  valid_keys="$tmpd/authorized_keys"
+
+  run_root "$src" '
+    umask 077
+    STAGE=$(mktemp -d /run/hs-derp-export.XXXXXX 2>/dev/null || mktemp -d /tmp/hs-derp-export.XXXXXX)
+    cleanup_exp() { rm -rf "$STAGE"; }
+    trap cleanup_exp EXIT
+    chmod 0700 "$STAGE"
+    command -v sqlite3 >/dev/null
+    sqlite3 /var/lib/headscale/db.sqlite ".backup $STAGE/db.sqlite"
+    test "$(sqlite3 "$STAGE/db.sqlite" "PRAGMA quick_check;")" = "ok"
+    sqlite3 "$STAGE/db.sqlite" "SELECT DISTINCT node_key FROM nodes WHERE node_key IS NOT NULL AND LENGTH(node_key) > 0 ORDER BY node_key;"
+  ' > "$raw_keys" || die "Failed to export node keys from $src"
+
+  LC_ALL=C awk '
+    NR == 1 { sub(/^\357\273\277/, "") }
+    {
+      sub(/\r$/, "")
+      gsub(/^[ \t]+|[ \t]+$/, "")
+      if ($0 == "") next
+      if ($0 !~ /^nodekey:[0-9a-fA-F]+$/ || length($0) != 72 || tolower($0) == "nodekey:0000000000000000000000000000000000000000000000000000000000000000") {
+        bad = 1
+        exit
+      }
+      k = tolower($0)
+      if (!seen[k]++) {
+        print k
+        c++
+      }
+    }
+    END {
+      if (bad || c == 0) exit 1
+    }
+  ' "$raw_keys" > "$valid_keys" || die "Exported node keys from $src failed validation"
+  chmod 0600 "$valid_keys"
+
+  key_count=$(wc -l < "$valid_keys" | tr -d ' ')
+  [ "$key_count" -ge "$FLEET_MIN_NODES_ONLINE" ] 2>/dev/null || die "Exported key count $key_count < FLEET_MIN_NODES_ONLINE ($FLEET_MIN_NODES_ONLINE) from $src"
+  keys_sha=$(local_sha256 "$valid_keys")
+  short_sha=$(printf '%s' "$keys_sha" | cut -c1-8)
+  log "Exported $key_count valid node keys from $src (sha256=${short_sha}...)..."
+
+  local ok_count=0 fail_count=0 entry old_ifs r_host r_init r_sudo r_svc r_ak_path sudo_prefix sync_out
+  set -f
+  for entry in $FLEET_DERP_RELAYS; do
+    old_ifs="$IFS"
+    IFS=":"
+    # shellcheck disable=SC2086
+    set -- $entry
+    IFS="$old_ifs"
+    set +f
+    [ "$#" -ge 5 ] || die "Invalid FLEET_DERP_RELAYS entry '$entry'"
+    r_host="${1:-}"
+    r_init="${3:-}"
+    r_sudo="${4:-0}"
+    r_svc="${5:-}"
+    r_ak_path="${8:-}"
+
+    case "$r_host" in
+      ""|-*|*[!a-zA-Z0-9._-]*) die "Invalid DERP relay host '$r_host'" ;;
+    esac
+    case "$r_init" in
+      systemd|openrc) ;;
+      *) die "$r_host: invalid init system '$r_init'" ;;
+    esac
+    case "$r_sudo" in
+      0|1) ;;
+      *) die "$r_host: invalid sudo flag '$r_sudo'" ;;
+    esac
+    case "$r_svc" in
+      ""|-*|*[!A-Za-z0-9._@-]*) die "$r_host: invalid service name '$r_svc'" ;;
+    esac
+
+    sudo_prefix=""
+    [ "$r_sudo" = "1" ] && sudo_prefix="sudo -n "
+
+    if ! ssh_run_n "$r_host" 'true' 2>/dev/null; then
+      if [ "$r_host" = "$PRIMARY_HOST" ] && [ "$src" != "$PRIMARY_HOST" ]; then
+        warn "$r_host unreachable during failover from $PRIMARY_HOST; skipping co-located relay"
+      else
+        warn "$r_host ($r_init/$r_svc): SSH unreachable"
+        fail_count=$((fail_count + 1))
+      fi
+      set -f
+      continue
+    fi
+
+    if [ -z "$r_ak_path" ]; then
+      r_ak_path=$(probe_derp_auth_keys_path "$r_host" "$r_sudo")
+    fi
+    if [ -z "$r_ak_path" ]; then
+      warn "$r_host ($r_init/$r_svc): missing authorized_keys path (set 8th field in FLEET_DERP_RELAYS or pass --authorized-keys-file)"
+      fail_count=$((fail_count + 1))
+      set -f
+      continue
+    fi
+    case "$r_ak_path" in
+      /*) ;;
+      *) warn "$r_host: invalid authorized_keys path '$r_ak_path'"; fail_count=$((fail_count + 1)); set -f; continue ;;
+    esac
+    case "$r_ak_path" in
+      */|*[!A-Za-z0-9._/-]*)
+        warn "$r_host: unsafe authorized_keys path '$r_ak_path'"
+        fail_count=$((fail_count + 1))
+        set -f
+        continue
+        ;;
+    esac
+    case "${r_ak_path}/" in
+      */../*|*/./*|*//*)
+        warn "$r_host: path traversal in authorized_keys path '$r_ak_path'"
+        fail_count=$((fail_count + 1))
+        set -f
+        continue
+        ;;
+    esac
+
+    if [ "$dry_run" = "1" ]; then
+      printf '  [DRY-RUN] %-7s (%s/%s -> %s): WOULD-SYNC (%s keys, sha256=%s)\n' \
+        "$r_host" "$r_init" "$r_svc" "$r_ak_path" "$key_count" "$short_sha"
+      ok_count=$((ok_count + 1))
+    else
+      if sync_out=$(ssh_run_io "$r_host" "${sudo_prefix}/usr/local/sbin/derp-recv-authorized-keys '$r_ak_path' '$r_init' '$r_svc'" < "$valid_keys"); then
+        printf '  %-7s (%s/%s -> %s): %s\n' "$r_host" "$r_init" "$r_svc" "$r_ak_path" "${sync_out:-OK}"
+        ok_count=$((ok_count + 1))
+      else
+        warn "$r_host ($r_init/$r_svc -> $r_ak_path): derp-recv-authorized-keys failed"
+        fail_count=$((fail_count + 1))
+      fi
+    fi
+    set -f
+  done
+  set +f
+
+  rm -rf "$tmpd"
+  DERP_SYNC_TMPD=""
+  log "DERP key sync finished (ok=$ok_count fail=$fail_count)."
+  [ "$fail_count" -eq 0 ]
+}
+
+cmd_sync_derp_keys() {
+  local src="" dry_run=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --from)    [ "$#" -ge 2 ] || die "missing value for --from"; src="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      -h|--help) usage 0 ;;
+      *)         die "Unknown option for sync-derp-keys: $1" ;;
+    esac
+  done
+  require_fleet_env
+  sync_derp_keys_impl "$src" "$dry_run"
+}
+
+SUB="${1:-}"
+[ -n "$SUB" ] || usage 2
+shift
+case "$SUB" in
+  status)         cmd_status "$@" ;;
+  failover)       cmd_failover "$@" ;;
+  failback)       cmd_failback "$@" ;;
+  sync-derp-keys) cmd_sync_derp_keys "$@" ;;
+  -h|--help)      usage 0 ;;
+  *)              usage 2 ;;
+esac

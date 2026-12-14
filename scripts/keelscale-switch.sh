@@ -1,0 +1,258 @@
+#!/bin/sh
+# Lossless switch helper between keelscaled (Rust) and tailscaled (Go) on systemd, OpenRC, and OpenWrt procd.
+# Usage:
+#   keelscale-switch.sh to-keel  [--tun IFACE] [--hostname NAME] [--timeout SECS]
+#   keelscale-switch.sh rollback [--tun IFACE] [--timeout SECS]
+
+set -eu
+
+KEEL_BIN="/usr/local/bin/keel"
+ACTION="${1:-}"
+[ -n "$ACTION" ] || { echo "Usage: $0 {to-keel|rollback} [--tun IFACE] [--hostname NAME] [--timeout SECS]" >&2; exit 2; }
+shift
+
+TUN_IF=""
+HOSTNAME_ARG=""
+TIMEOUT=30
+
+validate_tun() {
+  case "$1" in
+    ''|*[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-]*)
+      echo "Invalid --tun '$1': disallowed characters" >&2
+      exit 2
+      ;;
+  esac
+  case "$1" in
+    keel*|tailscale*) ;;
+    *) echo "Invalid --tun '$1': must begin with keel or tailscale" >&2; exit 2 ;;
+  esac
+  [ "${#1}" -le 15 ] || {
+    echo "Invalid --tun '$1': exceeds 15 bytes (IFNAMSIZ - 1)" >&2
+    exit 2
+  }
+}
+
+validate_hostname() {
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$' || {
+    echo "Invalid --hostname '$1': must match [A-Za-z0-9._-] without whitespace or quotes" >&2
+    exit 2
+  }
+}
+
+validate_timeout() {
+  printf '%s' "$1" | grep -Eq '^[1-9][0-9]*$' || {
+    echo "Invalid --timeout '$1': must be a positive integer" >&2
+    exit 2
+  }
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --tun)
+      [ "$#" -ge 2 ] || { echo "missing value for --tun" >&2; exit 2; }
+      validate_tun "$2"
+      TUN_IF="$2"
+      shift 2
+      ;;
+    --hostname)
+      [ "$#" -ge 2 ] || { echo "missing value for --hostname" >&2; exit 2; }
+      validate_hostname "$2"
+      HOSTNAME_ARG="$2"
+      shift 2
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || { echo "missing value for --timeout" >&2; exit 2; }
+      validate_timeout "$2"
+      TIMEOUT="$2"
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+detect_platform() {
+  if [ -f /etc/rc.common ] && [ -x /sbin/procd ]; then
+    echo "procd"
+  elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    echo "systemd"
+  elif command -v rc-service >/dev/null 2>&1; then
+    echo "openrc"
+  else
+    echo "Unsupported init system" >&2
+    exit 1
+  fi
+}
+
+cleanup_keel_net() {
+  local iface="$1"
+  if [ -x /usr/local/bin/keelscaled ] && /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
+    /usr/local/bin/keelscaled cleanup-net --tun "$iface" || true
+    return 0
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    for p in 5267 5266 5265 5260 5245 5240; do
+      while ip -4 rule del pref "$p" 2>/dev/null; do :; done
+      while ip -6 rule del pref "$p" 2>/dev/null; do :; done
+    done
+    ip -4 route flush table 5280 2>/dev/null || true
+    ip -6 route flush table 5280 2>/dev/null || true
+    ip link del "$iface" 2>/dev/null || true
+  fi
+}
+
+wait_proc_gone() {
+  local proc="$1"
+  local iface="$2"
+  local i=0
+  while [ "$i" -lt 12 ]; do
+    if ! pidof "$proc" >/dev/null 2>&1 && ! pgrep -x "$proc" >/dev/null 2>&1 && [ ! -e "/sys/class/net/$iface" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  echo "Warning: $proc / $iface did not finish stopping within 12s" >&2
+}
+
+wait_keel_running() {
+  local i=0
+  while [ "$i" -lt "$TIMEOUT" ]; do
+    if "$KEEL_BIN" status --json 2>/dev/null | grep -q '"backend_state": "Running"'; then
+      echo "keelscaled Running after ${i}s"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  echo "Timed out waiting for keelscaled Running after ${TIMEOUT}s" >&2
+  return 1
+}
+
+wait_go_running() {
+  local i=0
+  while [ "$i" -lt "$TIMEOUT" ]; do
+    if tailscale status --json 2>/dev/null | grep -q '"BackendState": "Running"'; then
+      echo "tailscaled Running after ${i}s"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  echo "Timed out waiting for tailscaled Running after ${TIMEOUT}s" >&2
+  return 1
+}
+
+start_go_service() {
+  case "$PLATFORM" in
+    systemd) systemctl enable --now tailscaled.service ;;
+    openrc)
+      rc-update add tailscaled default
+      rc-service tailscaled start
+      ;;
+    procd)
+      /etc/init.d/"$GO_SERVICE" enable
+      /etc/init.d/"$GO_SERVICE" start
+      ;;
+  esac
+}
+
+stop_keel_service() {
+  case "$PLATFORM" in
+    systemd) systemctl disable --now keelscaled.service 2>/dev/null || true ;;
+    openrc)
+      rc-service keelscaled stop 2>/dev/null || true
+      rc-update del keelscaled default 2>/dev/null || true
+      ;;
+    procd)
+      /etc/init.d/keelscaled stop 2>/dev/null || true
+      /etc/init.d/keelscaled disable 2>/dev/null || true
+      wait_proc_gone keelscaled "$IFACE"
+      ;;
+  esac
+}
+
+PLATFORM=$(detect_platform)
+case "$PLATFORM" in
+  procd)
+    GO_STATE="/etc/tailscale/tailscaled.state"
+    KEEL_STATE_DIR="/etc/keelscale"
+    DEFAULT_TUN="tailscale0"
+    GO_SERVICE="tailscale"
+    ;;
+  systemd|openrc)
+    GO_STATE="/var/lib/tailscale/tailscaled.state"
+    KEEL_STATE_DIR="/var/lib/keelscale"
+    DEFAULT_TUN="keel0"
+    GO_SERVICE="tailscaled"
+    ;;
+esac
+
+IFACE="${TUN_IF:-$DEFAULT_TUN}"
+
+case "$ACTION" in
+  to-keel)
+    [ -x "$KEEL_BIN" ] || { echo "Missing $KEEL_BIN" >&2; exit 1; }
+    mkdir -p "$KEEL_STATE_DIR"
+    chmod 0700 "$KEEL_STATE_DIR"
+    if [ -f "$GO_STATE" ] && [ ! -f "$KEEL_STATE_DIR/state.json" ]; then
+      if [ -n "$HOSTNAME_ARG" ]; then
+        "$KEEL_BIN" migrate-state --from "$GO_STATE" --to "$KEEL_STATE_DIR/state.json" --hostname "$HOSTNAME_ARG"
+      else
+        "$KEEL_BIN" migrate-state --from "$GO_STATE" --to "$KEEL_STATE_DIR/state.json"
+      fi
+      chmod 0600 "$KEEL_STATE_DIR/state.json"
+    fi
+
+    case "$PLATFORM" in
+      systemd)
+        systemctl disable --now tailscaled.service 2>/dev/null || true
+        if ! systemctl enable --now keelscaled.service || ! wait_keel_running; then
+          echo "to-keel failed; automatically rolling back to tailscaled" >&2
+          stop_keel_service
+          cleanup_keel_net "$IFACE"
+          start_go_service || true
+          exit 1
+        fi
+        ;;
+      openrc)
+        rc-service tailscaled stop 2>/dev/null || true
+        rc-update del tailscaled default 2>/dev/null || true
+        if ! rc-update add keelscaled default || ! rc-service keelscaled start || ! wait_keel_running; then
+          echo "to-keel failed; automatically rolling back to tailscaled" >&2
+          stop_keel_service
+          cleanup_keel_net "$IFACE"
+          start_go_service || true
+          exit 1
+        fi
+        ;;
+      procd)
+        /etc/init.d/"$GO_SERVICE" stop 2>/dev/null || true
+        /etc/init.d/"$GO_SERVICE" disable 2>/dev/null || true
+        wait_proc_gone tailscaled "$IFACE"
+        cleanup_keel_net "$IFACE"
+        if ! /etc/init.d/keelscaled enable || ! /etc/init.d/keelscaled start || ! wait_keel_running; then
+          echo "to-keel failed; automatically rolling back to $GO_SERVICE" >&2
+          stop_keel_service
+          cleanup_keel_net "$IFACE"
+          start_go_service || true
+          exit 1
+        fi
+        ;;
+    esac
+    ;;
+
+  rollback)
+    stop_keel_service
+    cleanup_keel_net "$IFACE"
+    start_go_service
+    wait_go_running
+    ;;
+
+  *)
+    echo "Unknown action: $ACTION (expected to-keel or rollback)" >&2
+    exit 2
+    ;;
+esac

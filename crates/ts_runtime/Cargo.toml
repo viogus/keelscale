@@ -1,0 +1,109 @@
+[package]
+name = "keelscale_runtime"
+version.workspace = true
+description = "tailscale runtime"
+categories = ["network-programming"]
+keywords = ["tailscale", "runtime"]
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_runtime"
+[dependencies]
+# Zero-copy hand-off of netstack egress buffers to the dataplane (`netstack_actor::into_packet`).
+# Already in the graph via ts_netstack_smoltcp / ts_packet.
+bytes.workspace = true
+# `StatusNode.last_seen` exposes a `chrono::DateTime<Utc>` on a public field (mirrors
+# `ts_control::Node.last_seen` / Go `PeerStatus.LastSeen`). Already a transitive dep via `ts_control`.
+chrono = { workspace = true }
+# Our crates.
+ts_bart.workspace = true
+# The peer capability version (`tailcfg.Node.Cap`) the inbound CallMeMaybeVia gate reads off the
+# netmap before handing it to the magicsock. Already in the graph via `ts_control`.
+ts_capability.workspace = true
+ts_control.workspace = true
+ts_dataplane.workspace = true
+ts_forwarder.workspace = true
+ts_http_util.workspace = true
+ts_keys.workspace = true
+ts_magicsock.workspace = true
+ts_netcheck.workspace = true
+# Optional: the OS link-change monitor core (trait + debouncer + synthetic/no-op monitors). Pulled
+# in ONLY behind the `network-monitor` feature so the default ring-only graph stays free of it (it
+# itself depends on nothing but tokio + tracing; the OS backends in later slices stay hand-rolled on
+# libc, never a route crate). See the `network-monitor` feature below.
+ts_netmon = { workspace = true, optional = true }
+ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
+# The NAT port mapper (NAT-PMP/PCP), behind the default-on `portmapper` feature. LAN control
+# sockets to the gateway's port 5351 only; never a forwarding path.
+ts_portmapper = { workspace = true, optional = true }
+ts_router.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
+ts_packetfilter = { workspace = true, features = ["bart", "checking-filter", "serde-state"] }
+ts_transport.workspace = true
+ts_host_net = { workspace = true, optional = true }
+ts_derp.workspace = true
+ts_tunnel.workspace = true
+
+# Unconditionally required dependencies.
+base64.workspace = true
+# TUN-mode only: parse inbound IPv4+UDP TUN packets and build the MagicDNS reply
+# (recomputing IPv4+UDP checksums) for the in-datapath quad-100 DNS intercept.
+etherparse = { version = "0.19", optional = true }
+futures.workspace = true
+httparse.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync"] }
+tracing.workspace = true
+smallvec.workspace = true
+# For `DeviceState::NeedsLogin(url::Url)` / `RegistrationError::NeedsLogin` — the interactive-auth
+# URL control hands back, surfaced through the device-state machine.
+url.workspace = true
+# Jitter for the DERP reconnect backoff (multiderp). Already a normal dependency of the sibling
+# magicsock/tunnel crates, so this pulls in nothing new.
+rand.workspace = true
+zeroize.workspace = true
+
+[features]
+default = ["portmapper"]
+ring-aead = ["ts_tunnel/ring-aead"]
+# On by default (Go parity): the NAT port mapper asks the LAN gateway for an inbound UDP mapping
+# with NAT-PMP or PCP so peers behind hard NATs can reach this node directly. With it off the
+# driver is not compiled and the port-mapping NetInfo facets stay unset. Config
+# `disable_port_mapper` and `TS_DISABLE_PORTMAPPER` turn it off at runtime.
+portmapper = ["dep:ts_portmapper"]
+# Off by default. Enables the TUN-mode overlay transport (`ts_transport::tun`) so the runtime can
+# run the application data path over a real OS TUN interface instead of the userspace netstack.
+# TUN device creation needs root/CAP_NET_ADMIN; off the ring-only egress path.
+tun = ["ts_transport/tun", "dep:ts_host_net", "dep:etherparse"]
+# Enables the OS network-link monitor: `NetmonSupervisor` paired with `ts_netmon::default_os_monitor`
+# (pure-Rust Linux `AF_NETLINK` `NETLINK_ROUTE` monitor on Linux, no-op elsewhere). When a link,
+# address, or default route changes, `NetmonSupervisor` re-binds the underlay socket and re-probes
+# connectivity. Gated behind both this feature AND `Config::network_monitor`.
+network-monitor = ["dep:ts_netmon"]
+
+[dev-dependencies]
+proptest = "1.11"
+# The fake NAT-PMP/PCP router and `TestCap` for the port-mapper driver tests (loopback only; the
+# `test-harness` feature is never enabled by a normal dependency).
+ts_portmapper = { workspace = true, features = ["test-harness"] }
+# Test-only: decode a real `MapResponse` JSON body so the WhoIs user-profile tests start from the
+# bytes control sends rather than from a hand-built domain struct. `ts_control` already depends on
+# it, so this pulls in no new crate.
+ts_control_serde.workspace = true
+serde_json.workspace = true
+itertools.workspace = true
+# Test-only: `tokio::time::{pause, advance}`, so the netmap expiry-timer test can jump the runtime's
+# timer wheel past the armed delay instead of really sleeping for it. Adds no crate — it is a
+# feature of the tokio already in the graph, and it is dev-only, so nothing on any egress path
+# changes.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

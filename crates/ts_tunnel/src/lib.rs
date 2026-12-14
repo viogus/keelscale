@@ -1,0 +1,25 @@
+#![doc = include_str!("../README.md")]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![allow(uncommon_codepoints)] // zerocopy 0.8.x KnownLayout macro emits 'ẕ'
+
+mod config;
+mod endpoint;
+mod handshake;
+mod macs;
+mod messages;
+mod parallel_aead;
+mod replay;
+#[forbid(unsafe_code)]
+pub mod scheduler;
+mod session;
+mod time;
+mod transport_aead;
+
+pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
+
+pub use crate::{
+    config::{PeerConfig, PeerId, Psk},
+    endpoint::{
+        Endpoint, Event, EventResult, MAX_PRIORITY_MESSAGE_CONTENT_SIZE, RecvResult, SendResult,
+    },
+};

@@ -1,0 +1,907 @@
+//! peerAPI DoH server (`/dns-query`) — the exit-node DNS-proxy half of Go tsnet's peerAPI.
+//!
+//! When this node is selected as another peer's exit node, that peer routes its non-MagicDNS
+//! lookups to us over the overlay as RFC 8484 DNS-over-HTTPS (here plain HTTP/1.1 over the
+//! encrypted WireGuard overlay — exactly what Go does: `http://<peer-ip>:<peerapi>/dns-query`). We
+//! bind a TCP listener on this node's overlay IPv4 at [`Config::peerapi_port`][ts_control::Config::peerapi_port]
+//! and answer those queries.
+//!
+//! ## What we answer
+//!
+//! The request DNS bytes are fed through [`decide_for_peerapi`] (ignoring the exit host's own local
+//! `accept_dns` gate so `--accept-dns=false` exit nodes still answer routed clients, and skipping
+//! local overlay lookups so `PeerDb`, `dns-subdomain-resolve` subtrees, `self_node`, and
+//! `ExtraRecords` never leak across ACL boundaries), keeping `!cfg.magic_dns` and all three
+//! fail-closed anti-leak `NXDOMAIN` guards (`is_tailnet_name`, `100.64.0.0/10` CGNAT reverse PTR,
+//! and `ip6.arpa` reverse PTR) intact.
+//!
+//! Matching Go (`HandlePeerDNSQuery` in `net/dns/resolver/tsdns.go`), an exit node's `/dns-query`
+//! never answers from its own local MagicDNS peer table or static records — routed clients resolve
+//! their own ACL-scoped MagicDNS names locally and delegate only off-tailnet recursion here. Once
+//! forwarded, every allowed non-tailnet name goes to [`Env::exit_host_resolver`][crate::env::Env::exit_host_resolver]
+//! when configured (split-DNS names included), or otherwise over the overlay to the tailnet's
+//! configured resolvers.
+//!
+//! ## Which peers we answer at all
+//!
+//! Before any of that: a peerAPI DNS query is refused `403` unless the querying peer would be
+//! accepted by the live packet filter for TCP port 53 to an off-tailnet destination — Go's
+//! `isPeerAPIDNSAllowed` (`ipn/ipnlocal/peerapi.go`), evaluated once per connection in
+//! [`dns_source_allowed`]. It is a gate on *which peers*, orthogonal to the divergence above about
+//! *which names*: control's ACL has to actually grant that peer internet access through this node
+//! before we resolve anything for it, recursive or authoritative.
+//!
+//! Two more server-side rules, on the *names* rather than the peer, layer on top:
+//!
+//! - **Exit-node filtered set** ([`DnsConfig::exit_node_filters`]): a name in control's
+//!   `ExitNodeFilteredSet` is `REFUSED` before anything else (Go `dnsConfigForNetmap`'s filter).
+//! - **Recursive egress is gated** ([`Env::forward_exit_egress`]): a query that `decide` would
+//!   forward to a real upstream resolver only proceeds when this node has explicitly opted into
+//!   exit egress. Otherwise it is `REFUSED` — **fail-closed**. This is the same anti-leak opt-in
+//!   that governs the TCP exit path: a cloud exit node (default `forward_exit_egress == false`)
+//!   never resolves a peer's public name through its real host resolver, so the cloud host's real
+//!   IP can't leak. A residential node that sets `forward_exit_egress = true` opts into serving
+//!   recursion. That recursion goes to the exit host's own resolver over a host socket when one is
+//!   configured and no exit proxy is (the same egress the node's exit traffic takes), and otherwise
+//!   out over the **overlay** netstack (same as MagicDNS).
+//!
+//! ## Two paths for a forwarded client's DNS (tsr-c39)
+//!
+//! Exit-node DNS for a routed client is **client-side** in Go, and there are exactly two paths — we
+//! implement both, neither requiring exit-side DNS interception:
+//! 1. **DoH delegation (this server).** A modern client redirects its catch-all resolver to this
+//!    node's `/dns-query` (Go `dnsConfigForNetmap`/`exitNodeCanProxyDNS`); we answer here.
+//! 2. **Raw UDP:53 forwarding.** If the client instead emits a plain DNS datagram to a public
+//!    resolver, it is just part of the `0.0.0.0/0` traffic the [`crate::forwarder`] forwards — the
+//!    forwarder does **not** special-case port 53, so it egresses via the same dialer (host IP, or a
+//!    residential proxy) as all other forwarded traffic, fail-closed under `DirectDialer`. So a
+//!    forwarded client's DNS always shares the forwarded-traffic egress; there is no separate DNS
+//!    egress that could leak the origin IP (asserted by `ts_forwarder`'s antileak_runtime tests).
+//!
+//! ## Anti-leak / IPv6-off
+//!
+//! The listener binds the overlay IPv4 only. Without a host resolver, recursive forwarding reuses
+//! [`forward_query`], which binds `0.0.0.0:0` on the overlay netstack for both of its hops — the UDP
+//! query and the TCP hop raced against it — never a host socket. With one, the only host socket this
+//! path opens is to that resolver. A saturated server drops the flow (fail-closed).
+//! Requests are size-capped; one request is answered per connection then it is closed.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use crate::dns_wire::{Rcode, decode_query, encode_response};
+use base64::Engine;
+use netstack::{CreateSocket, netcore::Channel};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+    time::timeout,
+};
+use ts_packetfilter::FilterExt;
+
+#[cfg(test)]
+use crate::magic_dns::check_response_size_and_set_tc;
+use crate::{
+    magic_dns::{
+        ClientTransport, Decision, DnsView, UpstreamTarget, UpstreamTransport, cap_response,
+        decide_for_peerapi, forward_query, response_matches_query,
+    },
+    packetfilter::LiveFilterRx,
+};
+
+/// Largest HTTP request (headers + body) we will read for one DoH query. A DNS message is at most
+/// 65,535 bytes, but a peerAPI DoH query is a single small question; cap well below that to bound
+/// memory and reject abuse. Anything larger is answered `413` and the connection closed.
+const MAX_REQUEST: usize = 8 * 1024;
+
+/// How long the DoH *client* waits for the exit node to answer a delegated query before giving up
+/// and returning the fallback NXDOMAIN. Matches the local UDP upstream timeout.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The transport family this node answers a peer's DoH query as — Go's `family` argument, threaded
+/// into `checkResponseSizeAndSetTC`. `Resolver.HandlePeerDNSQuery` forwards a peer's query with
+/// `packet{q, "tcp", from}`, so the size check is a no-op for everything the DoH *server* returns.
+///
+/// It is not a claim that HTTP is TCP. It is a claim about *whose* datagram budget is at stake: the
+/// peer that POSTed the query holds it, and runs its own `checkResponseSizeAndSetTC` over our answer
+/// against its own client's family before relaying it onward. Marking the answer here as well would
+/// set `TC` on a reply the peer's client can receive perfectly well, sending it off to a TCP retry
+/// it has no reason to make.
+const PEER_CLIENT_TRANSPORT: ClientTransport = ClientTransport::Tcp;
+
+/// Cap on a DoH response body we read into memory from the exit node. A delegated answer is one DNS
+/// message, and a DNS message is at most 65,535 bytes — that is all a DNS-over-TCP two-byte length
+/// prefix (RFC 1035 §4.2.2) can frame. Capping here bounds the allocation a misbehaving/hostile exit
+/// node can force *and* keeps every delegated answer relayable: a 65,536-byte body is not a DNS
+/// message we could ever put back on the wire to a TCP stub resolver, so it is rejected at the read
+/// rather than carried to [`crate::dns_over_tcp`] where the framing would fail and take the client's
+/// connection down with it. Anything past this is treated as a failure (the caller's `fallback`).
+const MAX_CLIENT_RESPONSE: usize = u16::MAX as usize;
+
+/// Delegate a recursive DNS `query` to an exit node's peerAPI DoH endpoint at `doh_addr`, over the
+/// overlay netstack `channel`. Returns the exit node's DNS answer bytes, or the caller-supplied
+/// `fallback` buffer on any failure (connect, write, malformed HTTP, timeout) — **fail-closed,
+/// never a fallback to a local resolver**: when an exit node is selected, recursive DNS must egress
+/// from the exit node, so a failure here resolves to the `fallback` rather than silently leaking the
+/// query (and this host's real IP) to a local upstream. The caller supplies the rcode: the client
+/// recursive path passes a SERVFAIL (a forward failure is soft, not a cacheable non-existence).
+///
+/// Anti-leak: the connection is made over the overlay (`channel.tcp_connect(0.0.0.0:0, doh_addr)`),
+/// so it rides the encrypted WireGuard tunnel to the peer — never a host socket. IPv4-only:
+/// `doh_addr` is always the peer's tailnet IPv4 (see [`Node::peerapi_doh_addr`]).
+///
+/// When the delegated answer is relayed back to a **UDP** stub resolver it is marked truncated if
+/// it exceeds the buffer size `query` advertised (see [`crate::magic_dns::check_response_size_and_set_tc`]), exactly
+/// as on the plain UDP forward. The DoH transport itself has no such limit; the limit belongs to the
+/// client we answer, not to the hop we fetched over — which is why `client` selects it, and why a
+/// [`ClientTransport::Tcp`] client (RFC 7766 §8: no message-size bound) is never marked. Upstream
+/// does the same: Go's `forwarder.send` calls `checkResponseSizeAndSetTC(res, fq.packet, fq.family)`
+/// on the `http://` (peerAPI DoH) branch, and `fq.family` is the *requesting client's* transport,
+/// not HTTP.
+fn finish_doh_round_trip(
+    res: Result<std::io::Result<Vec<u8>>, tokio::time::error::Elapsed>,
+    doh_addr: SocketAddr,
+    query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+    label: &str,
+) -> Vec<u8> {
+    match res {
+        Ok(Ok(resp)) if response_matches_query(query, &resp) => {
+            cap_response(query, resp, client, UpstreamTransport::Tcp)
+        }
+        Ok(Ok(_)) => {
+            // A broken or mismatched exit-node recursive response must fail closed to SERVFAIL,
+            // surfaced at warn so the operator has signal.
+            tracing::warn!(%doh_addr, "{label}: empty or mismatched response from exit node");
+            fallback
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, %doh_addr, "{label}: delegation failed");
+            fallback
+        }
+        Err(_) => {
+            tracing::warn!(%doh_addr, "{label}: delegation timed out");
+            fallback
+        }
+    }
+}
+
+pub(crate) async fn forward_doh(
+    channel: &Channel,
+    doh_addr: SocketAddr,
+    query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+) -> Vec<u8> {
+    let res = timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, query)).await;
+    finish_doh_round_trip(res, doh_addr, query, fallback, client, "peerapi doh client")
+}
+
+/// Delegate a recursive DNS `query` in kernel TUN mode over an **unmarked** host TCP socket bound
+/// explicitly to `bind_v4:0`, so Linux policy routing (`table 5280`) carries DoH through `keel0`
+/// without hitting `ForwarderActor`'s unaddressed userspace netstack.
+#[cfg(feature = "tun")]
+pub(crate) async fn forward_doh_tun_host(
+    bind_v4: Option<Ipv4Addr>,
+    doh_addr: SocketAddr,
+    query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+) -> Vec<u8> {
+    let Some(bind_v4) = bind_v4 else {
+        tracing::warn!(%doh_addr, "peerapi doh tun client: missing active self_v4");
+        return fallback;
+    };
+    let io = async {
+        let sock = tokio::net::TcpSocket::new_v4()?;
+        // NO `try_set_so_mark`: exit-node DoH must route via `table 5280` -> `keel0`.
+        sock.bind(SocketAddr::from((bind_v4, 0)))?;
+        let mut stream = sock.connect(doh_addr).await?;
+        write_doh_request(&mut stream, doh_addr, query).await?;
+        read_doh_response(&mut stream).await
+    };
+    let res = timeout(CLIENT_TIMEOUT, io).await;
+    finish_doh_round_trip(
+        res,
+        doh_addr,
+        query,
+        fallback,
+        client,
+        "peerapi doh tun client",
+    )
+}
+
+async fn write_doh_request<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    doh_addr: SocketAddr,
+    query: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: {doh_addr}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        query.len()
+    );
+    let mut buf = Vec::with_capacity(head.len() + query.len());
+    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(query);
+    stream.write_all(&buf).await?;
+    stream.flush().await
+}
+
+/// Perform one DoH `POST /dns-query` round trip to `doh_addr` over the overlay and return the
+/// response body (the DNS answer). Errors on connect/write/read failure or a malformed HTTP reply.
+async fn doh_round_trip(
+    channel: &Channel,
+    doh_addr: SocketAddr,
+    query: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let local = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+    let mut stream = channel
+        .tcp_connect(local, doh_addr)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    write_doh_request(&mut stream, doh_addr, query).await?;
+    read_doh_response(&mut stream).await
+}
+
+/// Read an HTTP/1.1 DoH response from `stream` and return its body (the DNS answer). Requires a
+/// `200` status; any other status, a missing/oversized body, or a malformed response is an error
+/// (the caller maps that to NXDOMAIN — fail-closed). Reads the body by `Content-Length`.
+async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_CLIENT_RESPONSE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "doh response headers too large",
+            ));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof before doh response headers",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let content_length = parse_response_head(&buf)?;
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof before doh response body complete",
+            ));
+        }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > MAX_CLIENT_RESPONSE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "doh response body too large",
+            ));
+        }
+    }
+    body.truncate(content_length);
+    Ok(body)
+}
+
+/// Parse an HTTP/1.1 DoH response head from `buf` (which must contain the full headers) and return
+/// its declared `Content-Length`. Requires a `200` status and a parseable `Content-Length` within
+/// [`MAX_CLIENT_RESPONSE`]; any other status, a missing/unparseable length, or an oversized body is
+/// an error (the caller maps that to NXDOMAIN — fail-closed). Pure so it is unit-testable without a
+/// live `TcpStream`.
+fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut headers);
+    match resp.parse(buf) {
+        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Partial) | Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed doh response headers",
+            ));
+        }
+    }
+
+    if resp.code != Some(200) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("doh response status {:?}", resp.code),
+        ));
+    }
+
+    let content_length = resp
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "doh response missing length",
+            )
+        })?;
+
+    if content_length > MAX_CLIENT_RESPONSE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "doh response body too large",
+        ));
+    }
+
+    Ok(content_length)
+}
+
+/// Service one DoH connection: read the HTTP request, resolve the DNS query, write the response.
+/// Closes the connection afterward (one request per connection).
+///
+/// `seed` carries the header bytes the shared peerAPI router ([`crate::peerapi`]) already read off
+/// the stream while it determined the route, and `header_end` is the offset just past the
+/// `\r\n\r\n` header terminator within `seed`. The DoH parser resumes from there, so no bytes are
+/// lost when the router hands the connection over.
+///
+/// The querying peer is gated once, here, before any resolution: see [`dns_source_allowed`], which
+/// answers `403` for a peer control's ACL does not grant internet access through this node.
+pub(crate) async fn handle_conn<S: crate::peerapi::PeerStream>(
+    mut stream: S,
+    seed: Vec<u8>,
+    header_end: usize,
+    channel: &crate::forwarder_actor::OverlayChannel,
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+) -> std::io::Result<()> {
+    let request = match read_request(&mut stream, seed, header_end).await? {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+
+    let query = match request {
+        DohRequest::TooLarge => {
+            return write_status(&mut stream, "413 Payload Too Large").await;
+        }
+        DohRequest::BadRequest => {
+            return write_status(&mut stream, "400 Bad Request").await;
+        }
+        DohRequest::NotFound => {
+            return write_status(&mut stream, "404 Not Found").await;
+        }
+        DohRequest::Query(bytes) => bytes,
+    };
+
+    let view = view_rx.borrow().clone();
+    // Both `borrow()` guards are dropped at the end of their own `let` — a `watch::Ref` is not
+    // `Send`, and this task is spawned.
+    let filter = filter_rx.borrow().clone();
+
+    // The source gate, run once for this connection *before* anything is resolved — Go's
+    // `handleDNSQuery` answering `403` when `isPeerAPIDNSAllowed` says no.
+    let src = stream.peer_remote_addr().ip();
+    if !dns_source_allowed(&view, filter.as_ref().map(|f| &*f.0), src) {
+        tracing::debug!(
+            %src,
+            "peerapi doh: 403, the ACL does not grant this peer internet access through us"
+        );
+        return write_status(&mut stream, "403 Forbidden").await;
+    }
+
+    let response = resolve(&view, &query, channel, forward_exit_egress, host_resolver).await;
+    write_dns_response(&mut stream, &response).await
+}
+
+/// Go `packet.TCPSyn`: the SYN bit of a TCP flags byte. `CheckTCP` builds its probe packet with
+/// exactly this flag set, so the probe is a connection *opening* — the one segment an inbound ACL
+/// has any say over.
+const TCP_SYN_FLAG: u8 = 0x02;
+
+/// The destination a `CheckTCP` probe for a `src` of this family names — Go's
+/// `isPeerAPIDNSAllowed`: `0.0.0.0` for an IPv4 peer, `2000::` for an IPv6 one. Both are
+/// off-tailnet (outside `100.64.0.0/10` / `fd7a:115c:a1e0::/48`) and outside any private range, so
+/// a rule matches them only if it grants this peer the *internet* through us — which is exactly the
+/// question being asked. `2000::` is the base of the IANA global-unicast block, chosen upstream for
+/// that reason.
+fn internet_probe_dst(src: std::net::IpAddr) -> std::net::IpAddr {
+    match src {
+        std::net::IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        std::net::IpAddr::V6(_) => std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0).into(),
+    }
+}
+
+/// Whether the peer at `src` may have its DNS queries answered by this node's peerAPI DoH server at
+/// all — the port of Go's `isPeerAPIDNSAllowed` (`ipn/ipnlocal/peerapi.go`), which `handleDNSQuery`
+/// runs ahead of any resolution and answers `403 DNS access denied` when it refuses.
+///
+/// Upstream needs this check *inside* the handler because peerAPI deliberately bypasses the packet
+/// filter: `net/tstun/wrap.go` flips an ACL-refused inbound SYN back to `Accept` when its
+/// destination is the peerAPI port ("Let peerapi through the filter; its ACLs are handled at L7, not
+/// at the packet level"). This fork has no such packet-level carve-out — a peer only reaches this
+/// port if the ACL already admits it there — but the common tailnet policy is permissive about
+/// *ports* and specific about *internet access*, and it is internet access that a DNS proxy hands
+/// out. So the L7 check is still the only thing that asks the right question, and without it any
+/// peer that can open a TCP connection to the peerAPI port gets recursive resolution through this
+/// node's resolvers (on an exit-egress node) and authoritative MagicDNS answers for this node's
+/// tailnet names (on any node).
+///
+/// Two conditions, both fail-closed:
+///
+/// 1. `src` must resolve to a node in the current netmap — Go's peerAPI listener resolves the
+///    connection's source to a peer (`WhoIs`) before a handler ever runs and drops the connection
+///    when it cannot. Same lookup the Taildrop and ingress gates use
+///    ([`PeerDb::get`][crate::peer_tracker::PeerDb::get] by tailnet IP, i.e.
+///    `PeerTracker::peer_by_tailnet_ip`), so an unknown source is refused before the ACL is asked.
+///    This node's *own* address is not special-cased the way the Taildrop and ingress gates do it:
+///    nothing dials our own peerAPI DoH (the MagicDNS client delegates to the active exit node,
+///    which is a peer), so admitting it would only widen the surface.
+/// 2. The live packet filter must accept a TCP SYN from `src` to
+///    [`internet_probe_dst`]`:53` — Go's `filter.CheckTCP(remoteIP, 0.0.0.0-or-2000::, 53) ==
+///    Accept`. No filter yet (no netmap since start) is a refusal, as it is upstream (`f == nil`).
+///
+/// **Go's self arm is deliberately not ported.** Upstream short-circuits to allow when the peer is
+/// untagged and owned by the same user as this node (`IsSelfUntagged`, tightened from a plain
+/// `isSelf` by commit `a4c790224` so a *tagged* node no longer gets the shortcut). This fork carries
+/// no self/owner notion on the peerAPI path — `Node::user_id` is present but nothing here
+/// establishes "the same user" the way Go's profile state does — so a same-user peer is admitted by
+/// the ACL like any other. That is the strictly safer reading of the two: the arm we skip only ever
+/// *widens* upstream's answer.
+///
+/// Pure (no I/O) so both directions are unit-testable.
+pub(crate) fn dns_source_allowed(
+    view: &DnsView,
+    filter: Option<&(dyn ts_packetfilter::Filter + Send + Sync)>,
+    src: std::net::IpAddr,
+) -> bool {
+    if view.peers.as_ref().and_then(|p| p.get(&src)).is_none() {
+        tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
+        return false;
+    }
+
+    // Go: `f := b.filterAtomic.Load(); if f == nil { return false }`.
+    let Some(filter) = filter else {
+        tracing::debug!(%src, "peerapi doh: no packet filter compiled yet; refusing");
+        return false;
+    };
+
+    let info = ts_packetfilter::PacketInfo {
+        src,
+        dst: internet_probe_dst(src),
+        ip_proto: ts_packetfilter::IpProto::TCP,
+        port: 53,
+        l4: ts_packetfilter::L4Header::Tcp {
+            flags: TCP_SYN_FLAG,
+        },
+    };
+
+    // Node capabilities are not threaded into the ACL match anywhere in this fork yet (the
+    // dataplane's rule match passes an empty set too, `ts_dataplane::inbound_filter_verdict`), so a
+    // policy that grants internet access by capability rather than by source prefix will refuse
+    // here. Fail-closed, and it moves in step with the dataplane when caps are wired in.
+    let caps = [];
+    filter.can_access(&info, caps)
+}
+
+/// Resolve a DoH DNS query against `view`, applying the exit-node filtered set and the recursive
+/// egress gate. Returns the DNS wire response bytes.
+///
+/// - Malformed query => `FORMERR` (we still answer something parseable to the peer, never hang).
+/// - Filtered name => `REFUSED` (Go `ExitNodeFilteredSet`).
+/// - Authoritative answer => returned as-is from [`decide_for_peerapi`].
+/// - Recursive forward when `forward_exit_egress` is false => `REFUSED` (fail-closed, no leak).
+/// - Recursive forward when enabled => forwarded over the overlay via [`forward_query`].
+///
+/// A forwarded answer is **never** marked `TC` for size on this path. We are the DoH *server*, and
+/// the peer that POSTed the query is the one holding the datagram budget: it runs its own
+/// `checkResponseSizeAndSetTC` over our answer, against its own client's family, before relaying it
+/// onward. Upstream draws the line the same way — `Resolver.HandlePeerDNSQuery` forwards with
+/// `packet{q, "tcp", from}`, and the family guard at the top of `checkResponseSizeAndSetTC` makes
+/// the check a no-op for it. Marking it here would set `TC` on an answer the peer's own client can
+/// receive, telling it to retry over a transport it has no reason to reach for.
+async fn resolve(
+    view: &DnsView,
+    query: &[u8],
+    channel: &crate::forwarder_actor::OverlayChannel,
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+) -> Vec<u8> {
+    match server_decide(view, query, forward_exit_egress, host_resolver) {
+        ServerDecision::Reply(resp) => resp,
+        // Go's exit-node DNS forwards to the exit host's own (OS) resolver; with one configured,
+        // `server_decide` made it the only upstream, and we ask it over an ordinary host socket. The
+        // egress gate there already applied.
+        ServerDecision::ForwardHost {
+            upstream,
+            query,
+            servfail,
+        } => host_forward(upstream, &query).await.unwrap_or(servfail),
+        ServerDecision::Forward {
+            upstreams,
+            query,
+            servfail,
+        } => match channel {
+            #[cfg(feature = "tun")]
+            crate::forwarder_actor::OverlayChannel::TunHost(bind_v4) => {
+                match crate::magic_dns::tun_forward_plan(view, upstreams, false) {
+                    crate::magic_dns::TunForwardPlan::Upstreams(hops) => {
+                        crate::magic_dns::forward_query_tun(
+                            Some(*bind_v4),
+                            &hops,
+                            &query,
+                            servfail,
+                            PEER_CLIENT_TRANSPORT,
+                            view.upstream_tcp_retry(),
+                        )
+                        .await
+                    }
+                    crate::magic_dns::TunForwardPlan::Doh(_) => servfail,
+                }
+            }
+            _ => {
+                let channel = match channel.get().await {
+                    Ok(ch) => ch,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "forwarder channel unavailable for peerapi DoH forward");
+                        return servfail;
+                    }
+                };
+                forward_query(
+                    &channel,
+                    &upstreams,
+                    &query,
+                    servfail,
+                    PEER_CLIENT_TRANSPORT,
+                    view.upstream_tcp_retry(),
+                )
+                .await
+            }
+        },
+    }
+}
+
+/// Ask `resolver` (this host's resolver) for `query` over UDP, retrying over TCP if the answer is
+/// truncated. `None` on timeout or error (the caller answers SERVFAIL).
+async fn host_forward(resolver: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // One budget for the UDP ask and its TCP retry together: Go's peerAPI DNS handler gives the
+    // whole query 5 s (`arbitraryTimeout`, ipn/ipnlocal/peerapi.go), which is also how long the
+    // asking peer waits for us ([`CLIENT_TIMEOUT`]).
+    const HOST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + HOST_TIMEOUT;
+    let udp = async {
+        let bind: SocketAddr = if resolver.is_ipv4() {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let std_sock = std::net::UdpSocket::bind(bind).ok()?;
+        std_sock.set_nonblocking(true).ok()?;
+        ts_http_util::try_set_so_mark(&std_sock);
+        let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
+        sock.connect(resolver).await.ok()?;
+        sock.send(query).await.ok()?;
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = sock.recv(&mut buf).await.ok()?;
+            if n >= 12 && response_matches_query(query, &buf[..n]) {
+                return Some(buf[..n].to_vec());
+            }
+        }
+    };
+    let resp = tokio::time::timeout_at(deadline, udp).await.ok()??;
+    let truncated = resp.get(2).is_some_and(|flags| flags & 0x02 != 0);
+    if !truncated {
+        return Some(resp);
+    }
+    let tcp = async {
+        let mut s = ts_http_util::connect_tcp_marked(resolver, Some(HOST_TIMEOUT))
+            .await
+            .ok()?;
+        let len = u16::try_from(query.len()).ok()?;
+        s.write_all(&len.to_be_bytes()).await.ok()?;
+        s.write_all(query).await.ok()?;
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).await.ok()?;
+        let mut out = vec![0u8; usize::from(u16::from_be_bytes(len))];
+        s.read_exact(&mut out).await.ok()?;
+        if !response_matches_query(query, &out) {
+            return None;
+        }
+        Some(out)
+    };
+    // A truncated UDP answer is still a valid answer if TCP fails.
+    Some(
+        tokio::time::timeout_at(deadline, tcp)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(resp),
+    )
+}
+
+/// The server-side decision for a DoH query: either a complete response (authoritative answer,
+/// `REFUSED`, or `FORMERR`) or a request to forward over the overlay.
+///
+/// Unlike [`decide_for_peerapi`], this also applies the two exit-node-server rules: the
+/// [`ExitNodeFilteredSet`][DnsConfig::exit_node_filters] (`REFUSED`) and the recursive-egress gate
+/// (`REFUSED` unless `forward_exit_egress`). With a `host_resolver`, it is the one upstream for
+/// every name forwarded (Go's resolver order). Pure (no I/O) so all three are unit-testable.
+#[derive(Debug)]
+enum ServerDecision {
+    Reply(Vec<u8>),
+    ForwardHost {
+        upstream: SocketAddr,
+        query: Vec<u8>,
+        servfail: Vec<u8>,
+    },
+    Forward {
+        upstreams: Vec<UpstreamTarget>,
+        query: Vec<u8>,
+        /// Fallback response if every upstream fails — a SERVFAIL, carried over from the shared
+        /// [`Decision::Forward`]: an off-tailnet name the exit-node DoH server couldn't forward is a
+        /// soft failure, not a cacheable non-existence.
+        servfail: Vec<u8>,
+    },
+}
+
+/// RCODE 2. [`decide_for_peerapi`] answers it only for an off-tailnet name it has no upstream for.
+const RCODE_SERVFAIL: u8 = 2;
+
+fn server_decide(
+    view: &DnsView,
+    query: &[u8],
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+) -> ServerDecision {
+    let Ok(decoded) = decode_query(query) else {
+        // We can't parse it; answer FORMERR with a best-effort echo of the id if present.
+        let id = if query.len() >= 2 {
+            u16::from_be_bytes([query[0], query[1]])
+        } else {
+            0
+        };
+        return ServerDecision::Reply(encode_formerr(id));
+    };
+
+    let canon = decoded.question.name.to_canon();
+
+    // Server-side: a name in control's ExitNodeFilteredSet must never be answered by an exit-node
+    // DNS proxy.
+    if view.cfg.exit_node_filters(&canon) {
+        return ServerDecision::Reply(encode_response(
+            decoded.id,
+            &decoded.question,
+            decoded.recursion_desired,
+            Rcode::Refused,
+            &[],
+            // No SOA: REFUSED asserts nothing about the name, so there is nothing to bound the
+            // caching of, and we are not authoritative for a name we are declining to answer.
+            None,
+        ));
+    }
+
+    match decide_for_peerapi(view, query) {
+        // Malformed (already handled above) — decide_for_peerapi drops it; answer FORMERR defensively.
+        None => ServerDecision::Reply(encode_formerr(decoded.id)),
+        // `decide_for_peerapi` answers SERVFAIL only for an off-tailnet name it has nowhere to forward: the
+        // tailnet configures no resolver for it, or only IPv6 ones. The host resolver is somewhere,
+        // so forward it there like any other off-tailnet name. Go's `HandlePeerDNSQuery` does the
+        // same: the tailnet's resolvers are its fallback, not a precondition.
+        Some(Decision::Reply(resp))
+            if forward_exit_egress
+                && let Some(upstream) = host_resolver
+                && resp.get(3).is_some_and(|b| b & 0x0F == RCODE_SERVFAIL) =>
+        {
+            ServerDecision::ForwardHost {
+                upstream,
+                query: query.to_vec(),
+                servfail: resp,
+            }
+        }
+        Some(Decision::Reply(resp)) => ServerDecision::Reply(resp),
+        Some(Decision::Forward {
+            upstreams,
+            query,
+            servfail,
+            // The exit-node DNS proxy resolves recursively itself; it never re-delegates to its own
+            // exit node, so the client-side recursive flag is irrelevant here.
+            recursive: _,
+        }) => {
+            // Recursive resolution to a real upstream. Gated behind the same anti-leak opt-in as
+            // the TCP exit path: a node that hasn't opted into exit egress must NOT resolve a
+            // peer's public name through its own resolver (would expose its real IP). Fail-closed.
+            if !forward_exit_egress {
+                return ServerDecision::Reply(encode_response(
+                    decoded.id,
+                    &decoded.question,
+                    decoded.recursion_desired,
+                    Rcode::Refused,
+                    &[],
+                    None,
+                ));
+            }
+            // Go's `HandlePeerDNSQuery` sends every allowed name to the exit host's own resolver,
+            // split-DNS names included, and uses the tailnet's resolvers only when the host has
+            // none. A split-DNS resolver such as `10.0.0.53` is an address on the tailnet's side:
+            // dialled from a host socket it would reach whatever holds `10.0.0.53` on the exit
+            // host's LAN.
+            match host_resolver {
+                Some(upstream) => ServerDecision::ForwardHost {
+                    upstream,
+                    query,
+                    servfail,
+                },
+                None => ServerDecision::Forward {
+                    upstreams,
+                    query,
+                    servfail,
+                },
+            }
+        }
+    }
+}
+
+/// A `FORMERR` (format error, RCODE 1) response carrying only the transaction id. Used when the
+/// request body isn't a decodable DNS query, so the peer gets a definite (non-hanging) answer.
+fn encode_formerr(id: u16) -> Vec<u8> {
+    // 12-byte header: id, flags (QR=1, RCODE=1=FORMERR), zeroed counts.
+    let mut msg = vec![0u8; 12];
+    msg[0..2].copy_from_slice(&id.to_be_bytes());
+    msg[2] = 0x80; // QR=1 (response)
+    msg[3] = 0x01; // RCODE = FORMERR
+    msg
+}
+
+/// The parsed outcome of reading one DoH HTTP request.
+enum DohRequest {
+    /// A valid DNS query body to resolve.
+    Query(Vec<u8>),
+    /// The request exceeded [`MAX_REQUEST`].
+    TooLarge,
+    /// The request was malformed, used an unsupported method, or had a bad `dns` parameter.
+    BadRequest,
+    /// The path was not `/dns-query`.
+    NotFound,
+}
+
+/// Parse one DoH HTTP/1.1 request, given the header bytes already read by the shared peerAPI router
+/// in `buf` (with `header_end` the offset just past `\r\n\r\n`). Supports `POST /dns-query` (body is
+/// the raw DNS message, `Content-Type: application/dns-message`) and `GET /dns-query?dns=<base64url>`
+/// (RFC 8484). Reads any remaining body bytes from `stream`. Returns `Ok(None)` if the peer closed
+/// before sending a full request.
+async fn read_request<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: Vec<u8>,
+    header_end: usize,
+) -> std::io::Result<Option<DohRequest>> {
+    let mut tmp = [0u8; 1024];
+
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut req = httparse::Request::new(&mut headers);
+    let parsed = match req.parse(&buf) {
+        Ok(httparse::Status::Complete(n)) => n,
+        // We already located \r\n\r\n, so a Partial here means malformed headers.
+        Ok(httparse::Status::Partial) => return Ok(Some(DohRequest::BadRequest)),
+        Err(_) => return Ok(Some(DohRequest::BadRequest)),
+    };
+    debug_assert_eq!(parsed, header_end);
+
+    let method = req.method.unwrap_or("");
+    let path = req.path.unwrap_or("");
+
+    // Split path and query string.
+    let (raw_path, query_str) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    if raw_path != "/dns-query" {
+        return Ok(Some(DohRequest::NotFound));
+    }
+
+    match method {
+        "GET" => Ok(Some(parse_get(query_str))),
+        "POST" => {
+            let content_length =
+                header_value(&req, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
+            let Some(len) = content_length else {
+                return Ok(Some(DohRequest::BadRequest));
+            };
+            if len > MAX_REQUEST {
+                return Ok(Some(DohRequest::TooLarge));
+            }
+            // The body must be application/dns-message.
+            if !header_value(&req, "content-type")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/dns-message"))
+            {
+                return Ok(Some(DohRequest::BadRequest));
+            }
+
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < len {
+                if buf.len() + tmp.len() > MAX_REQUEST + 1024 {
+                    return Ok(Some(DohRequest::TooLarge));
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Ok(Some(DohRequest::BadRequest));
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(len);
+            Ok(Some(DohRequest::Query(body)))
+        }
+        _ => Ok(Some(DohRequest::BadRequest)),
+    }
+}
+
+/// Parse the `dns` query parameter of a `GET /dns-query` request (RFC 8484: base64url, no padding).
+fn parse_get(query_str: Option<&str>) -> DohRequest {
+    let Some(qs) = query_str else {
+        return DohRequest::BadRequest;
+    };
+    let Some(dns_param) = qs.split('&').find_map(|kv| kv.strip_prefix("dns=")) else {
+        return DohRequest::BadRequest;
+    };
+    match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(dns_param) {
+        Ok(bytes) if bytes.len() <= MAX_REQUEST => DohRequest::Query(bytes),
+        Ok(_) => DohRequest::TooLarge,
+        Err(_) => DohRequest::BadRequest,
+    }
+}
+
+/// Look up a request header value case-insensitively.
+fn header_value<'a>(req: &'a httparse::Request<'_, '_>, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+}
+
+/// Find the byte offset just past the `\r\n\r\n` header terminator, if present. Shared with the
+/// peerAPI router ([`crate::peerapi`]).
+pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+/// Write a `200 OK` DoH response carrying `dns_msg` as `application/dns-message`.
+async fn write_dns_response<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    dns_msg: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        dns_msg.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(dns_msg).await?;
+    stream.flush().await
+}
+
+/// Write a bodyless HTTP error response with the given status line (e.g. `"400 Bad Request"`).
+/// Shared with the peerAPI router ([`crate::peerapi`]).
+pub(crate) async fn write_status<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+) -> std::io::Result<()> {
+    let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests;

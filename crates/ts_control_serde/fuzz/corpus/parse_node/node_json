@@ -1,0 +1,1 @@
+{"ID":1,"StableID":"n1","Name":"a.test.","Addresses":["100.64.0.1/32"],"AllowedIPs":["100.64.0.1/32"],"Endpoints":["198.51.100.1:41641"],"Online":true}

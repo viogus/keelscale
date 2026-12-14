@@ -1,0 +1,2516 @@
+use std::time::Duration as StdDuration;
+
+use zerocopy::TryFromBytes;
+
+use super::*;
+use crate::{config::PeerConfig, session::ReceiveSession};
+
+/// The transport send path zero-pads each payload up to a 16-byte boundary before sealing
+/// (wireguard-go parity — see `session::PADDING_MULTIPLE`), and the receiver delivers the
+/// decrypted payload with that padding intact (the real packet length is recovered downstream
+/// from the inner IP header). So a payload sent through a full handshake+transport roundtrip is
+/// delivered as `payload || zeros` up to the next multiple of 16. Test helper to build that
+/// expected delivered form.
+fn pad16(payload: &[u8]) -> PacketMut {
+    let mut v = payload.to_vec();
+    let padded_len = payload.len().next_multiple_of(16);
+    v.resize(padded_len, 0);
+    PacketMut::from(v.as_slice())
+}
+
+/// The handshake-retransmit delay is `REKEY_TIMEOUT` plus upward-only jitter in
+/// `[0, REKEY_TIMEOUT_JITTER_MAX_MS)` ms, matching wireguard-go `timersHandshakeInitiated`. It is
+/// never below the 5s floor (Go never retransmits early) and never reaches `5s + 334ms`. Sampled
+/// many times to exercise the random range; also asserts the jitter is not degenerate (we do see
+/// more than one distinct value), so a future change that drops the randomness would be caught.
+#[test]
+fn rekey_retransmit_delay_is_jittered_upward_within_go_bounds() {
+    let lo = REKEY_TIMEOUT;
+    let hi = REKEY_TIMEOUT + Duration::from_millis(REKEY_TIMEOUT_JITTER_MAX_MS);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1000 {
+        let d = rekey_retransmit_delay();
+        assert!(
+            d >= lo,
+            "retransmit delay {d:?} must be >= the 5s floor {lo:?}"
+        );
+        assert!(
+            d < hi,
+            "retransmit delay {d:?} must be < 5s + {REKEY_TIMEOUT_JITTER_MAX_MS}ms ({hi:?})"
+        );
+        seen.insert(d.as_millis());
+    }
+    assert!(
+        seen.len() > 1,
+        "the delay must actually be jittered, not a constant"
+    );
+}
+
+/// A bare [`EndpointState`] with an empty [`IdMap`] for unit-testing the session-state helpers
+/// (`get_recv`, `encrypt_or_queue`) directly, without standing up a full handshake.
+fn bare_endpoint_state() -> EndpointState {
+    let my_key = NodeKeyPair::new();
+    EndpointState {
+        my_cookie: MACReceiver::new(&my_key.public),
+        cookies: CookieGenerator::new(&my_key.public),
+        load: Default::default(),
+        my_key,
+        ids: IdMap::default(),
+        timestamps: Default::default(),
+        scheduler: Default::default(),
+    }
+}
+
+/// A random ChaCha20Poly1305 session key for building bare send/recv sessions in tests.
+fn random_session_key() -> chacha20poly1305::Key {
+    rand::random::<[u8; 32]>().into()
+}
+
+/// An instant safely older than `REJECT_AFTER_TIME` (so `expired()` is true), with a saturating
+/// fallback for platforms whose monotonic clock starts near zero.
+fn expired_instant(now: Instant) -> Instant {
+    now.checked_sub(StdDuration::from_secs(300)).unwrap_or(now)
+}
+
+/// FIX #3: `get_recv` must validate the EXPIRY of the session it is about to return. The
+/// `recv_prev` arm previously checked the *current* `recv`'s expiry (a copy-paste bug), so an
+/// expired `recv_prev` could be returned (and a fresh `recv_prev` wrongly rejected whenever the
+/// current `recv` happened to be expired). This pins the corrected behavior on all four
+/// combinations.
+#[test]
+fn get_recv_validates_the_returned_sessions_own_expiry() {
+    let now = Instant::now();
+    let old = expired_instant(now);
+    let recv_id = SessionId::from(0xAAAA);
+    let prev_id = SessionId::from(0xBBBB);
+
+    // Case A: fresh recv + EXPIRED recv_prev. The fresh recv is returnable by its id; the
+    // expired recv_prev must be rejected (the bug returned it because it checked recv's expiry).
+    let mut state = SessionState::Active {
+        send: TransmitSession::new(random_session_key(), recv_id, now),
+        recv: Box::new(ReceiveSession::new(random_session_key(), recv_id, now)),
+        recv_prev: Some(Box::new(ReceiveSession::new(
+            random_session_key(),
+            prev_id,
+            old,
+        ))),
+        is_initiator: false,
+        last_minute_handshake_sent: false,
+    };
+    assert!(
+        state.get_recv(recv_id).is_some(),
+        "fresh current recv must be returnable by its id"
+    );
+    assert!(
+        state.get_recv(prev_id).is_none(),
+        "an EXPIRED recv_prev must be rejected (regression: the arm checked recv's expiry)"
+    );
+
+    // Case B: EXPIRED recv + FRESH recv_prev. The fresh recv_prev must be returnable — the bug
+    // wrongly rejected it because the *current* recv (which it checked) was expired.
+    let mut state = SessionState::Active {
+        send: TransmitSession::new(random_session_key(), recv_id, now),
+        recv: Box::new(ReceiveSession::new(random_session_key(), recv_id, old)),
+        recv_prev: Some(Box::new(ReceiveSession::new(
+            random_session_key(),
+            prev_id,
+            now,
+        ))),
+        is_initiator: false,
+        last_minute_handshake_sent: false,
+    };
+    assert!(
+        state.get_recv(recv_id).is_none(),
+        "an expired current recv must be rejected"
+    );
+    assert!(
+        state.get_recv(prev_id).is_some(),
+        "a FRESH recv_prev must be returnable even when the current recv is expired \
+         (this is the case the bug broke)"
+    );
+}
+
+/// Receive-triggered rekey decision (`keep_key_fresh_receiving`, Go `keepKeyFreshReceiving`):
+/// fires only when WE were the initiator, only past REKEY_AFTER_TIME_RECEIVING (165s), and only
+/// ONCE per keypair. A responder-side session must NEVER fire (else both ends rekey at once).
+#[test]
+fn keep_key_fresh_receiving_is_initiator_only_aged_and_one_shot() {
+    let now = Instant::now();
+    let id = SessionId::from(0xCAFE);
+    let aged = now + Duration::from_secs(170); // past 165s
+    let fresh = now + Duration::from_secs(100); // well within the keypair life
+
+    let make = |is_initiator: bool| SessionState::Active {
+        send: TransmitSession::new(random_session_key(), id, now),
+        recv: Box::new(ReceiveSession::new(random_session_key(), id, now)),
+        recv_prev: None,
+        is_initiator,
+        last_minute_handshake_sent: false,
+    };
+
+    // Responder: never fires, no matter the age.
+    let mut responder = make(false);
+    assert!(
+        !responder.keep_key_fresh_receiving(aged),
+        "the responder must not trigger a receive-path rekey (avoids simultaneous initiation)"
+    );
+
+    // Initiator, but keypair still young: not yet.
+    let mut initiator = make(true);
+    assert!(
+        !initiator.keep_key_fresh_receiving(fresh),
+        "an initiator session younger than 165s must not rekey yet"
+    );
+
+    // Initiator past 165s: fires exactly once, then the one-shot guard suppresses repeats.
+    assert!(
+        initiator.keep_key_fresh_receiving(aged),
+        "an initiator session past 165s must trigger a receive-path rekey"
+    );
+    assert!(
+        !initiator.keep_key_fresh_receiving(aged),
+        "the trigger is one-shot per keypair — a stream of inbound packets enqueues one handshake"
+    );
+
+    // A `None` (no active session) never fires.
+    let mut none = SessionState::None(Queue::default());
+    assert!(!none.keep_key_fresh_receiving(aged));
+}
+
+/// FIX #4: when a session's transmit side has expired, `encrypt_or_queue` tears the session
+/// down — but it must FREE the receive session ids from the id map, not just drop the
+/// `ReceiveSession`s. Dropping them without freeing the ids leaks them for the endpoint's whole
+/// lifetime (a real concern for a long-lived NVC tunnel that rekeys repeatedly). This asserts
+/// the id-map session count returns to its baseline after the expiry-driven reset.
+#[test]
+fn encrypt_or_queue_frees_recv_ids_when_send_expired() {
+    let mut endpoint = bare_endpoint_state();
+    let now = Instant::now();
+    let old = expired_instant(now);
+    let peer = PeerId(1);
+
+    // Allocate two ids in the id map, exactly as a rotated active session would own (recv +
+    // recv_prev). Baseline is two live ids.
+    let recv_id = endpoint.ids.allocate_session(peer);
+    let prev_id = endpoint.ids.allocate_session(peer);
+    assert_eq!(endpoint.ids.sessions.len(), 2, "two ids allocated");
+
+    // An active session whose SEND side is expired (created `old`), holding both receive
+    // sessions under the allocated ids.
+    let mut state = SessionState::Active {
+        send: TransmitSession::new(random_session_key(), recv_id, old),
+        recv: Box::new(ReceiveSession::new(random_session_key(), recv_id, old)),
+        recv_prev: Some(Box::new(ReceiveSession::new(
+            random_session_key(),
+            prev_id,
+            old,
+        ))),
+        is_initiator: false,
+        last_minute_handshake_sent: false,
+    };
+
+    // encrypt_or_queue on the expired send must queue the packet (returns None) AND reclaim
+    // both receive ids — not leak them.
+    let queued = state.encrypt_or_queue(&mut endpoint, vec![PacketMut::from(&b"data"[..])]);
+    assert!(
+        queued.is_none(),
+        "an expired send session must queue (not encrypt) and signal a rehandshake is needed"
+    );
+    assert!(
+        matches!(state, SessionState::None(_)),
+        "the expired session must be reset to None (packets queued)"
+    );
+    assert_eq!(
+        endpoint.ids.sessions.len(),
+        0,
+        "both receive ids must be freed on the expiry-driven teardown — no leak"
+    );
+}
+
+/// Re-initiating a pending handshake (e.g. after an underlay route upgrade from an
+/// unreachable DERP region to direct UDP) frees the old initiation's session ID, emits a
+/// fresh initiation, keeps staged outbound packets queued so they flush once the new handshake
+/// completes, and becomes a no-op once the session is active.
+#[test]
+fn retry_pending_handshakes_reinitiates_pending_and_skips_active() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let mut a_ep = Endpoint::new(a_static.clone());
+    let mut b_ep = Endpoint::new(b_static.clone());
+    let a_peer = PeerId(1);
+    let b_peer = PeerId(1);
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk,
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    let payload = b"staged-tcp-syn";
+    let first_send = a_ep.send([(a_peer, vec![PacketMut::from(&payload[..])])]);
+    assert_eq!(first_send.to_peers.len(), 1);
+    let first_init_id = a_ep.peers[&a_peer].handshake.initiated_session_id();
+    assert!(first_init_id.is_some());
+    let sessions_before = a_ep.state.ids.sessions.len();
+
+    let retry = a_ep.retry_pending_handshakes([a_peer]);
+    let init2 = retry
+        .to_peers
+        .into_values()
+        .next()
+        .expect("retry should emit a fresh initiation");
+    let retry_init_id = a_ep.peers[&a_peer].handshake.initiated_session_id();
+    assert_ne!(retry_init_id, first_init_id);
+    assert_eq!(
+        a_ep.state.ids.sessions.len(),
+        sessions_before,
+        "old initiation session id must be reclaimed"
+    );
+
+    // Complete handshake #2 across B and verify staged data flushes and arrives cleanly.
+    let resp = b_ep
+        .recv(init2)
+        .to_peers
+        .remove(&b_peer)
+        .expect("B should answer retry initiation");
+    let flushed = a_ep
+        .recv(resp)
+        .to_peers
+        .remove(&a_peer)
+        .expect("A should flush staged data");
+    let received = b_ep
+        .recv(flushed)
+        .to_local
+        .remove(&b_peer)
+        .expect("B should decrypt staged data");
+    assert!(received[0].as_ref().starts_with(payload));
+
+    // Now active with no in-flight rekey: retry_pending_handshakes must be a no-op.
+    assert!(
+        a_ep.retry_pending_handshakes([a_peer]).to_peers.is_empty(),
+        "healthy active session without pending rekey must not be re-initiated"
+    );
+
+    // Simulate an in-flight rekey initiation on the active session (e.g. stranded on an
+    // unreachable DERP before direct discovery finishes) and verify retry_pending_handshakes
+    // re-emits it cleanly while keeping the existing session ID count bounded.
+    let mut rekey_ret = SendResult::default();
+    a_ep.peers
+        .get_mut(&a_peer)
+        .unwrap()
+        .start_handshake(&mut a_ep.state, &mut rekey_ret, false);
+    assert_eq!(rekey_ret.to_peers.len(), 1);
+    let rekey_init_id = a_ep.peers[&a_peer].handshake.initiated_session_id();
+    assert!(rekey_init_id.is_some());
+    let sessions_before_rekey_retry = a_ep.state.ids.sessions.len();
+
+    let rekey_retry = a_ep.retry_pending_handshakes([a_peer]);
+    let rekey_init2 = rekey_retry
+        .to_peers
+        .into_values()
+        .next()
+        .expect("retry must re-emit an in-flight rekey initiation on an active session");
+    assert_ne!(
+        a_ep.peers[&a_peer].handshake.initiated_session_id(),
+        rekey_init_id
+    );
+    assert_eq!(
+        a_ep.state.ids.sessions.len(),
+        sessions_before_rekey_retry,
+        "old rekey initiation session id must be reclaimed"
+    );
+
+    let rekey_resp = b_ep
+        .recv(rekey_init2)
+        .to_peers
+        .remove(&b_peer)
+        .expect("B should answer retried rekey initiation");
+    let rekey_confirm = a_ep
+        .recv(rekey_resp)
+        .to_peers
+        .remove(&a_peer)
+        .expect("A should send rekey keepalive/confirm");
+    assert!(
+        a_ep.retry_pending_handshakes([a_peer]).to_peers.is_empty(),
+        "completed rekey must leave active session untouched on subsequent retries"
+    );
+    drop(b_ep.recv(rekey_confirm));
+}
+
+#[test]
+fn test_one_peer() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+
+    let (mut a_ep, mut b_ep) = (
+        Endpoint::new(a_static.clone()),
+        Endpoint::new(b_static.clone()),
+    );
+
+    let a_peer = PeerId(1);
+    let b_peer = PeerId(1);
+
+    assert!(
+        a_ep.upsert_peer(
+            a_peer,
+            PeerConfig {
+                key: b_static.public,
+                psk: psk.clone(),
+                persistent_keepalive_interval: None,
+            },
+        )
+        .is_none()
+    );
+
+    assert!(
+        b_ep.upsert_peer(
+            b_peer,
+            PeerConfig {
+                key: a_static.public,
+                psk: psk.clone(),
+                persistent_keepalive_interval: None,
+            },
+        )
+        .is_none()
+    );
+
+    let a_to_b_packets = [
+        PacketMut::from(vec![1, 2, 3, 4]),
+        PacketMut::from(vec![5, 6, 7, 8]),
+    ];
+
+    // A sends to B. Results in a handshake initiation being transmitted, not the
+    // requested packet (which gets buffered internally by the endpoint).
+    let to_send = HashMap::from([(a_peer, Vec::from([a_to_b_packets[0].clone()]))]);
+    let a_acts = a_ep.send(to_send);
+    assert_eq!(
+        a_acts.to_peers.len(),
+        1,
+        "communicating with unexpected number of peers"
+    );
+    let packets = a_acts
+        .to_peers
+        .get(&a_peer)
+        .expect("should have packets for A's peer");
+    assert_eq!(packets.len(), 1, "unexpected number of packets for peer");
+
+    // A sends another packet. No further activity, but pkt2 gets queued as well.
+    let to_send = HashMap::from([(a_peer, Vec::from([a_to_b_packets[1].clone()]))]);
+    let a_acts2 = a_ep.send(to_send);
+    assert_eq!(a_acts2, SendResult::default());
+
+    // B processes the handshake and responds. No packets delivered to B.
+    let b_acts = b_ep.recv(packets.clone());
+    assert_eq!(b_acts.to_local.len(), 0, "unexpected received message");
+    assert_eq!(
+        b_acts.to_peers.len(),
+        1,
+        "unexpected number of sent messages"
+    );
+    let packets = b_acts
+        .to_peers
+        .get(&b_peer)
+        .expect("should have packets for B's peer");
+    assert_eq!(packets.len(), 1, "unexpected packet count for B's peer");
+
+    // A processes the response, and sends the two queued packets.
+    let a_acts3 = a_ep.recv(packets.clone());
+    assert_eq!(a_acts3.to_local.len(), 0, "unexpected received message");
+    assert_eq!(
+        a_acts3.to_peers.len(),
+        1,
+        "unexpected number of sent messages"
+    );
+    let packets = a_acts3
+        .to_peers
+        .get(&a_peer)
+        .expect("should have packets for A's peer");
+    assert_eq!(packets.len(), 2, "wrong number of packets for A's peer");
+
+    // B receives transport messages.
+    let b_acts = b_ep.recv(packets.clone());
+    assert_eq!(b_acts.to_local.len(), 1, "didn't receive message");
+    let packets = b_acts
+        .to_local
+        .get(&b_peer)
+        .expect("should have packets from B's peer");
+    // Each payload is zero-padded to a 16-byte boundary on the send path (wireguard-go parity).
+    assert_eq!(
+        packets,
+        &[pad16(&[1, 2, 3, 4]), pad16(&[5, 6, 7, 8])],
+        "wrong packets received from A",
+    );
+    assert_eq!(b_acts.to_peers.len(), 0, "unexpected sent message");
+
+    // B sends transport message
+    let b_to_a_packet = PacketMut::from(vec![9, 10, 11, 12]);
+    let to_send = HashMap::from([(b_peer, vec![b_to_a_packet.clone()])]);
+    let b_acts = b_ep.send(to_send);
+    assert_eq!(
+        b_acts.to_peers.len(),
+        1,
+        "unexpected number of sent messages"
+    );
+    let packets = b_acts
+        .to_peers
+        .get(&b_peer)
+        .expect("should have packets for B's peer");
+    assert_eq!(packets.len(), 1, "unexpected packet count for B's peer");
+
+    // A receives
+    let a_acts = a_ep.recv(packets.clone());
+    assert_eq!(a_acts.to_local.len(), 1, "didn't receive message");
+    let packets = a_acts
+        .to_local
+        .get(&a_peer)
+        .expect("should have packets from A's peer");
+    assert_eq!(
+        packets,
+        &[pad16(&[9, 10, 11, 12])],
+        "wrong packets received from A's peer"
+    );
+    assert_eq!(a_acts.to_peers.len(), 0, "unexpected sent message");
+}
+
+/// Establish a live session A→B by driving a full handshake, returning the two endpoints with A
+/// holding an active send session. `a_keepalive` is the persistent-keepalive interval configured
+/// on A's peer (B's is always `None`). A single data packet (`payload`) is sent through to prime
+/// the session. On return, A's persistent-keepalive timer (if configured) has just been armed.
+fn establish_session(
+    a_keepalive: Option<Duration>,
+    payload: &[u8],
+) -> (Endpoint, Endpoint, PeerId, PeerId) {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let (mut a_ep, mut b_ep) = (
+        Endpoint::new(a_static.clone()),
+        Endpoint::new(b_static.clone()),
+    );
+    let (a_peer, b_peer) = (PeerId(1), PeerId(1));
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: a_keepalive,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // A sends -> handshake init.
+    let init = a_ep.send(HashMap::from([(a_peer, vec![PacketMut::from(payload)])]));
+    let init = init.to_peers.get(&a_peer).expect("handshake init").clone();
+    // B responds.
+    let resp = b_ep.recv(init);
+    let resp = resp.to_peers.get(&b_peer).expect("handshake resp").clone();
+    // A completes the handshake (this arms A's persistent keepalive) and sends the queued data.
+    let data = a_ep.recv(resp);
+    let data = data.to_peers.get(&a_peer).expect("data to peer").clone();
+    // B confirms by receiving the first transport packet (delivers `payload` locally).
+    let delivered = b_ep.recv(data);
+    assert_eq!(
+        delivered.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(payload)].as_slice()),
+        "payload should be delivered to B after handshake"
+    );
+
+    (a_ep, b_ep, a_peer, b_peer)
+}
+
+fn send_test_data(ep: &mut Endpoint, id: PeerId, payload: &[u8]) -> Vec<PacketMut> {
+    ep.send([(id, vec![PacketMut::from(payload)])])
+        .to_peers
+        .remove(&id)
+        .unwrap()
+}
+
+fn complete_test_handshake(from: &mut Endpoint, to: &mut Endpoint, id: PeerId) {
+    let init = send_test_data(from, id, b"new identity");
+    let response = to.recv(init).to_peers.remove(&id).unwrap();
+    let data = from.recv(response).to_peers.remove(&id).unwrap();
+    let delivered = to.recv(data).to_local.remove(&id).unwrap();
+    assert_eq!(delivered, vec![pad16(b"new identity")]);
+}
+
+#[test]
+fn static_key_change_revokes_old_transport_and_accepts_new_peer() {
+    let (mut a, mut b, id, _) = establish_session(Some(Duration::from_secs(25)), b"old");
+    let c_key = NodeKeyPair::new();
+    let psk = a.peers[&id].config.psk.clone();
+    let old = a
+        .upsert_peer(
+            id,
+            PeerConfig {
+                key: c_key.public,
+                psk: psk.clone(),
+                persistent_keepalive_interval: Some(Duration::from_secs(25)),
+            },
+        )
+        .unwrap();
+    assert_eq!(old.key, b.state.my_key.public);
+    assert!(a.state.ids.sessions.is_empty());
+    assert!(a.next_event().is_none());
+    assert!(
+        a.recv(send_test_data(&mut b, id, b"old transport"))
+            .to_local
+            .is_empty()
+    );
+
+    // Old static key is no longer registered, even for a fresh initiation.
+    let mut old_peer = Endpoint::new(b.state.my_key.clone());
+    old_peer.upsert_peer(
+        id,
+        PeerConfig {
+            key: a.state.my_key.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(
+        a.recv(send_test_data(&mut old_peer, id, b"old handshake"))
+            .to_peers
+            .is_empty()
+    );
+
+    let mut c = Endpoint::new(c_key);
+    c.upsert_peer(
+        id,
+        PeerConfig {
+            key: a.state.my_key.public,
+            psk,
+            persistent_keepalive_interval: None,
+        },
+    );
+    // Also checks MAC1 is generated for C rather than the replaced peer B.
+    complete_test_handshake(&mut c, &mut a, id);
+}
+
+#[test]
+fn psk_change_revokes_old_transport_and_requires_new_handshake() {
+    let (mut a, mut b, id, _) = establish_session(None, b"old");
+    let key = b.state.my_key.public;
+    a.upsert_peer(
+        id,
+        PeerConfig {
+            key,
+            psk: [7; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(a.state.ids.sessions.is_empty());
+    assert!(
+        a.recv(send_test_data(&mut b, id, b"old PSK"))
+            .to_local
+            .is_empty()
+    );
+    b.upsert_peer(
+        id,
+        PeerConfig {
+            key: a.state.my_key.public,
+            psk: [7; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    complete_test_handshake(&mut b, &mut a, id);
+}
+
+#[test]
+fn identity_change_frees_previous_and_pending_ids_and_cancels_all_timers() {
+    let (mut a, mut b, id, _) = establish_session(Some(Duration::from_secs(25)), b"old");
+    let previous_id = a.state.ids.allocate_session(id);
+    let SessionState::Active { recv_prev, .. } = &mut a.peers.get_mut(&id).unwrap().session else {
+        panic!("expected active session");
+    };
+    *recv_prev = Some(Box::new(ReceiveSession::new(
+        random_session_key(),
+        previous_id,
+        Instant::now(),
+    )));
+    let mut out = EventResult::default();
+    a.peers
+        .get_mut(&id)
+        .unwrap()
+        .start_handshake(&mut a.state, &mut out, false);
+    let delayed_response = b
+        .recv(out.to_peers.remove(&id).unwrap())
+        .to_peers
+        .remove(&id)
+        .unwrap();
+    assert_eq!(a.state.ids.sessions.len(), 3, "current, previous, pending");
+    a.upsert_peer(
+        id,
+        PeerConfig {
+            key: b.state.my_key.public,
+            psk: [8; 32].into(),
+            persistent_keepalive_interval: Some(Duration::from_secs(25)),
+        },
+    );
+    assert!(a.state.ids.sessions.is_empty());
+    assert!(
+        a.next_event().is_none(),
+        "old retransmit timer must be cancelled too"
+    );
+    let received = a.recv(delayed_response);
+    assert!(received.to_peers.is_empty() && received.to_local.is_empty());
+    assert!(
+        a.dispatch_events(Instant::now() + Duration::from_secs(60))
+            .to_peers
+            .is_empty()
+    );
+    assert!(matches!(&a.peers[&id].session, SessionState::None(q) if q.0.is_empty()));
+}
+
+#[test]
+fn non_identity_update_preserves_live_session() {
+    let (mut a, mut b, id, _) = establish_session(None, b"old");
+    let ids = a.state.ids.sessions.clone();
+    a.upsert_peer(
+        id,
+        PeerConfig {
+            key: b.state.my_key.public,
+            psk: a.peers[&id].config.psk.clone(),
+            persistent_keepalive_interval: Some(Duration::from_secs(25)),
+        },
+    );
+    assert_eq!(a.state.ids.sessions, ids);
+    assert!(
+        !a.recv(send_test_data(&mut b, id, b"still authorized"))
+            .to_local
+            .is_empty()
+    );
+}
+
+#[test]
+fn identity_change_discards_staged_payload() {
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let id = PeerId(1);
+    let key = NodeKeyPair::new().public;
+    ep.upsert_peer(
+        id,
+        PeerConfig {
+            key,
+            psk: [0; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    send_test_data(&mut ep, id, b"belongs to old identity");
+    assert!(matches!(&ep.peers[&id].session, SessionState::None(q) if q.0.len() == 1));
+    ep.upsert_peer(
+        id,
+        PeerConfig {
+            key,
+            psk: [1; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(matches!(&ep.peers[&id].session, SessionState::None(q) if q.0.is_empty()));
+    assert!(ep.state.ids.sessions.is_empty());
+    assert!(ep.next_event().is_none());
+}
+
+#[test]
+fn colliding_key_update_panics_before_modifying_existing_peer() {
+    let (mut a, mut b, id, _) = establish_session(None, b"old");
+    let other = NodeKeyPair::new().public;
+    a.upsert_peer(
+        PeerId(2),
+        PeerConfig {
+            key: other,
+            psk: [0; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        a.upsert_peer(
+            id,
+            PeerConfig {
+                key: other,
+                psk: [0; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+    }));
+    assert!(result.is_err());
+    assert_eq!(a.peer_key(id), Some(b.state.my_key.public));
+    assert_eq!(a.state.ids.get_by_nodekey(&b.state.my_key.public), Some(id));
+    assert_eq!(a.state.ids.get_by_nodekey(&other), Some(PeerId(2)));
+    assert!(
+        !a.recv(send_test_data(&mut b, id, b"unchanged after collision"))
+            .to_local
+            .is_empty()
+    );
+}
+
+/// A marshalled TSMP disco-key advertisement (Go `packet.TSMPDiscoKeyAdvertisement.Marshal`) —
+/// the one message this fork sends as a WireGuard priority message. Built here so the tunnel
+/// tests carry the real payload rather than an arbitrary blob: its exact shape is what has to
+/// survive the encrypt/decrypt round trip.
+fn disco_key_advertisement(key: [u8; 32]) -> Vec<u8> {
+    ts_packet::tsmp::DiscoKeyAdvertisement {
+        src: std::net::IpAddr::from([100, 64, 0, 2]),
+        dst: std::net::IpAddr::from([100, 64, 0, 1]),
+        key,
+    }
+    .marshal()
+    .expect("a same-family advertisement marshals")
+}
+
+/// The priority message rides the keypair the handshake just established, on both sides.
+///
+/// wireguard-go calls `peer.SendPriorityMessage()` at exactly two points (`device/receive.go`):
+/// on the **initiator** when the handshake response completes the handshake, and on the
+/// **responder** when the first transport packet authenticates on the tentative keypair. This
+/// drives a real handshake and pins both — [`RecvResult::sessions_established`] must name the
+/// peer at those two moments and nowhere else — then sends a real disco-key advertisement on
+/// the fresh session and checks the far side decrypts the exact bytes.
+#[test]
+fn priority_message_rides_the_session_the_handshake_established() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let (mut a_ep, mut b_ep) = (
+        Endpoint::new(a_static.clone()),
+        Endpoint::new(b_static.clone()),
+    );
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // A sends -> handshake initiation.
+    let init = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"hello"[..])],
+    )]));
+    let init = init.to_peers.get(&a_peer).expect("handshake init").clone();
+
+    // B responds. B's keypair is only *tentative* until a transport packet authenticates on it,
+    // so nothing is established yet — Go's responder does not call SendPriorityMessage here.
+    let out = b_ep.recv(init);
+    assert!(
+        out.sessions_established.is_empty(),
+        "a handshake initiation must not establish a keypair on the responder"
+    );
+    let resp = out.to_peers.get(&b_peer).expect("handshake resp").clone();
+
+    // A completes the handshake: A's keypair is now current for forward transmission.
+    let out = a_ep.recv(resp);
+    assert_eq!(
+        out.sessions_established,
+        vec![a_peer],
+        "the initiator establishes on the handshake response"
+    );
+    let data = out.to_peers.get(&a_peer).expect("queued data").clone();
+
+    // A advertises its disco key on that fresh session.
+    let advert = disco_key_advertisement([0x5au8; 32]);
+    assert!(
+        advert.len() <= MAX_PRIORITY_MESSAGE_CONTENT_SIZE,
+        "an advertisement must fit in a priority message (Go asserts the same)"
+    );
+    let sent = a_ep.send_priority_message(a_peer, &advert);
+    let sent = sent
+        .to_peers
+        .get(&a_peer)
+        .expect("the priority message must be encrypted and queued")
+        .clone();
+    assert_eq!(sent.len(), 1, "exactly one packet per priority message");
+
+    // B receives A's queued data, which promotes B's tentative keypair to current.
+    let out = b_ep.recv(data);
+    assert_eq!(
+        out.sessions_established,
+        vec![b_peer],
+        "the responder establishes when a transport packet authenticates on the keypair"
+    );
+
+    // ...and then A's advertisement, which decrypts to the exact bytes A marshalled. (The
+    // transport path zero-pads the plaintext to a 16-byte boundary before sealing and delivers
+    // the pad intact — see `pad16`.)
+    let out = b_ep.recv(sent);
+    assert!(
+        out.sessions_established.is_empty(),
+        "a data packet on an already-current keypair establishes nothing new"
+    );
+    assert_eq!(
+        out.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(&advert)].as_slice()),
+        "the peer must receive the advertisement byte for byte"
+    );
+}
+
+/// The priority-message refusals, all silent drops in wireguard-go `Peer.SendPriorityMessage`:
+/// an empty message, one over `MaxPriorityMessageContentSize`, an unknown peer, and — the
+/// load-bearing one — a peer with no keypair, which must NOT be turned into a handshake. Go is
+/// explicit: a priority message "should never trigger a new session".
+#[test]
+fn priority_message_refusals_match_wireguard_go() {
+    let advert = disco_key_advertisement([0x5au8; 32]);
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(None, b"hello");
+
+    assert!(
+        a_ep.send_priority_message(a_peer, &[]).to_peers.is_empty(),
+        "an empty priority message sends nothing"
+    );
+    assert!(
+        a_ep.send_priority_message(a_peer, &vec![0u8; MAX_PRIORITY_MESSAGE_CONTENT_SIZE + 1])
+            .to_peers
+            .is_empty(),
+        "a message over the maximum content size is dropped, not truncated"
+    );
+    assert_eq!(
+        a_ep.send_priority_message(a_peer, &vec![0u8; MAX_PRIORITY_MESSAGE_CONTENT_SIZE])
+            .to_peers
+            .get(&a_peer)
+            .map(Vec::len),
+        Some(1),
+        "a message exactly at the maximum content size is still sent"
+    );
+    assert!(
+        a_ep.send_priority_message(PeerId(0xbad), &advert)
+            .to_peers
+            .is_empty(),
+        "an unknown peer sends nothing"
+    );
+
+    // A peer that has never handshaked: no keypair, so no priority message — and, unlike an
+    // ordinary `send`, no handshake initiation and no retransmit timer either.
+    let peer_static = NodeKeyPair::new();
+    let mut fresh = Endpoint::new(NodeKeyPair::new());
+    fresh.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: peer_static.public,
+            psk: rand::random::<crate::config::Psk>(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(
+        fresh
+            .send_priority_message(a_peer, &advert)
+            .to_peers
+            .is_empty(),
+        "a peer with no keypair sends nothing"
+    );
+    assert!(
+        fresh.next_event().is_none(),
+        "a priority message must never trigger a handshake (Go: it should never trigger a new session)"
+    );
+}
+
+/// The persistent keepalive fires on a fully idle tunnel and **re-arms unconditionally** — the
+/// load-bearing fix. After the configured interval of outbound silence, an idle endpoint emits
+/// exactly one empty keepalive to the peer; after another interval it emits another, with no
+/// inbound traffic in between (contrast the reactive §6.5 keepalive, which only re-arms on
+/// inbound traffic). This is what holds an idle DERP-relayed path warm.
+#[test]
+fn persistent_keepalive_fires_on_idle_and_rearms() {
+    let interval = Duration::from_millis(100);
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(Some(interval), b"hello");
+
+    // A timer is now scheduled (the dataplane would wake on it instead of blocking forever).
+    assert!(
+        a_ep.next_event().is_some(),
+        "an idle endpoint with persistent keepalive must schedule a wakeup"
+    );
+
+    // The persistent keepalive has no *upward* jitter: it fires within [deadline-lead, deadline]
+    // (lead = min(1s, interval/4)), i.e. at or before `arm+interval`, never after — staying under
+    // the NAT/relay floor. So the deadline is within [arm+3/4i, arm+i]. Dispatching at arm+2i is
+    // safely past the window; use `now` captured here (>= arm time).
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + interval * 2);
+    let pkts = out
+        .to_peers
+        .get(&a_peer)
+        .expect("idle endpoint must emit a persistent keepalive");
+    assert_eq!(pkts.len(), 1, "exactly one keepalive per interval");
+    // It's an empty (encrypted) data packet: header(16) + tag(16), no plaintext body.
+    assert_eq!(
+        pkts[0].len(),
+        16 + 16,
+        "keepalive must be an empty data packet"
+    );
+
+    // Re-armed unconditionally: a second interval elapses with zero inbound traffic, and another
+    // keepalive fires. (Without unconditional re-arm — the original bug — this would be empty.)
+    assert!(
+        a_ep.next_event().is_some(),
+        "persistent keepalive must re-arm after firing"
+    );
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + interval * 2);
+    assert_eq!(
+        out.to_peers.get(&a_peer).map(|p| p.len()),
+        Some(1),
+        "persistent keepalive must keep firing on a still-idle tunnel"
+    );
+}
+
+/// Outgoing authenticated traffic resets the persistent-keepalive timer: a keepalive only fires
+/// after a full interval of *outbound silence*, so a tunnel with steady outbound traffic never
+/// emits a redundant keepalive.
+#[test]
+fn outgoing_data_resets_persistent_keepalive() {
+    let interval = Duration::from_millis(200);
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(Some(interval), b"hello");
+
+    // Send outbound data partway through the interval — this re-arms the keepalive timer.
+    let sent = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"more"[..])],
+    )]));
+    assert_eq!(
+        sent.to_peers.get(&a_peer).map(|p| p.len()),
+        Some(1),
+        "data should be encrypted and sent to the peer"
+    );
+
+    // Just before a full interval *after the data send*: the timer was reset, so no keepalive yet.
+    let now = Instant::now();
+    let early = a_ep.dispatch_events(now + interval / 2);
+    assert!(
+        early.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
+        "keepalive must not fire before a full idle interval after outgoing data"
+    );
+
+    // After a full idle interval past the data send, the keepalive fires.
+    let now = Instant::now();
+    let late = a_ep.dispatch_events(now + interval * 2);
+    assert_eq!(
+        late.to_peers.get(&a_peer).map(|p| p.len()),
+        Some(1),
+        "keepalive must fire once the tunnel has been idle for the interval"
+    );
+}
+
+/// The "stopped hearing back" timer (Go `timersDataSent` → `newHandshake` → `expiredNewHandshake`):
+/// after A sends data and hears NOTHING authenticated back within `KEEPALIVE_TIMEOUT +
+/// REKEY_TIMEOUT` (~15s), A re-initiates a handshake — recovering a silently-broken path in ~15s
+/// instead of waiting out `REJECT_AFTER_TIME` (180s). We prove the re-init is a real, valid
+/// handshake initiation by feeding it to B and confirming B produces a handshake response.
+#[test]
+fn stopped_hearing_back_reinitiates_handshake() {
+    // No persistent keepalive, so the only timer that can fire here is the new-handshake one.
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"hello");
+
+    // A sends more data — this arms the new-handshake timer (Go `timersDataSent`). B receives
+    // NOTHING back to A afterward (the silent-path-break scenario).
+    let sent = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"more"[..])],
+    )]));
+    assert_eq!(
+        sent.to_peers.get(&a_peer).map(|p| p.len()),
+        Some(1),
+        "the data send must produce one transport packet (and arm the new-handshake timer)"
+    );
+
+    // Before ~15s: nothing fires (the timer hasn't elapsed). Dispatch at +10s.
+    let now = Instant::now();
+    let early = a_ep.dispatch_events(now + Duration::from_secs(10));
+    assert!(
+        early.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
+        "no re-initiation before KEEPALIVE_TIMEOUT + REKEY_TIMEOUT (~15s)"
+    );
+
+    // Past ~15s with no authenticated receive: A re-initiates a handshake.
+    let now = Instant::now();
+    let fired = a_ep.dispatch_events(now + Duration::from_secs(16));
+    let reinit = fired
+        .to_peers
+        .get(&a_peer)
+        .filter(|p| !p.is_empty())
+        .expect("A must re-initiate a handshake after hearing nothing back for ~15s")
+        .clone();
+
+    // Prove it is a genuine handshake initiation: B accepts it and emits a handshake response.
+    let resp = b_ep.recv(reinit);
+    assert!(
+        resp.to_peers.get(&b_peer).is_some_and(|p| !p.is_empty()),
+        "B must answer the re-initiated handshake with a response — proving it was a valid init"
+    );
+}
+
+/// The "stopped hearing back" timer is CANCELLED by an authenticated packet received (Go
+/// `timersAnyAuthenticatedPacketReceived`): if A sends data and then hears something back (here a
+/// keepalive from B), A must NOT re-initiate — the path is proven live.
+#[test]
+fn authenticated_receive_cancels_stopped_hearing_back() {
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"hello");
+
+    // A sends data → arms the new-handshake timer.
+    drop(a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"more"[..])],
+    )])));
+
+    // B sends a keepalive-bearing packet back to A (drive B to emit, then deliver to A). The
+    // simplest authenticated A-bound packet: have B send data to A over the established session.
+    let b_to_a = b_ep.send(HashMap::from([(b_peer, vec![PacketMut::from(&b"hi"[..])])]));
+    let b_to_a = b_to_a
+        .to_peers
+        .get(&b_peer)
+        .expect("B sends a transport packet to A")
+        .clone();
+    // A receives the authenticated DATA packet — this cancels the new-handshake timer (and, as a
+    // side effect, arms A's reactive §6.5 keepalive, since it was a data packet).
+    drop(a_ep.recv(b_to_a));
+
+    // Dispatch well past ~15s. Because the new-handshake timer was cancelled, A must NOT
+    // re-initiate. A reactive keepalive (a 32-byte empty data packet) IS expected from the data
+    // recv above — that is fine; what must NOT appear is a (larger) handshake initiation. Assert
+    // no emitted packet is a handshake init: every packet is at most keepalive-sized.
+    let now = Instant::now();
+    let after = a_ep.dispatch_events(now + Duration::from_secs(20));
+    if let Some(pkts) = after.to_peers.get(&a_peer) {
+        for p in pkts {
+            assert!(
+                p.len() <= KEEPALIVE_LEN,
+                "no handshake initiation may fire after the timer was cancelled; got a \
+                 {}-byte packet (keepalive is {KEEPALIVE_LEN})",
+                p.len()
+            );
+        }
+    }
+}
+
+/// Removing a peer cancels its pending "stopped hearing back" timer (and the other per-peer
+/// timers): a `Handle` holds only a `Weak`, so without an explicit cancel the scheduled event
+/// survives the dropped `Peer` and would later dispatch — a no-op for a gone id, but a spurious
+/// handshake if the id is reused. Here we re-add the SAME peer id after removal and confirm no
+/// stale re-initiation fires past the old deadline.
+#[test]
+fn removing_a_peer_cancels_its_pending_new_handshake() {
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(None, b"hello");
+
+    // A sends data → arms the new-handshake timer for a_peer.
+    drop(a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"more"[..])],
+    )])));
+
+    // Remove the peer (this must cancel the pending timer), then re-add the SAME id fresh with a
+    // brand-new key/config — modeling a remove-then-re-add that reuses the caller-chosen id.
+    assert!(a_ep.remove_peer(a_peer), "the peer existed and was removed");
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: NodeKeyPair::new().public,
+            psk: rand::random::<crate::config::Psk>(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Dispatch past the old ~15s deadline: the freshly re-added peer (which has sent nothing)
+    // must NOT see a stale re-initiation from the removed peer's timer.
+    let now = Instant::now();
+    let after = a_ep.dispatch_events(now + Duration::from_secs(20));
+    assert!(
+        after.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
+        "a removed peer's stale new-handshake timer must not fire on the re-added peer id"
+    );
+}
+
+/// With no persistent keepalive configured (`None`), the historical behavior is preserved: once
+/// the reactive §6.5 keepalive lapses, an idle endpoint schedules nothing and emits nothing — no
+/// persistent keepalive is ever sent.
+#[test]
+fn no_persistent_keepalive_when_unconfigured() {
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(None, b"hello");
+
+    // Dispatch far into the future: with no persistent keepalive and no inbound traffic to arm
+    // the reactive one, nothing should be emitted to the peer.
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + Duration::from_secs(60));
+    assert!(
+        out.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
+        "no keepalive should fire when persistent keepalive is disabled"
+    );
+}
+
+/// Reactive (§6.5) keepalive is armed by inbound DATA, never by an inbound keepalive — mirroring
+/// wireguard-go's `dataPacketReceived` gate. Receiving an empty keepalive must NOT cause this
+/// endpoint to schedule a keepalive in reply; receiving a data packet must. Without the gate, two
+/// peers settle into a perpetual idle keepalive ping-pong real WireGuard lets go silent.
+#[test]
+fn received_keepalive_does_not_arm_reactive_keepalive() {
+    // A has no persistent keepalive, so the ONLY thing that could schedule an outbound keepalive
+    // on A is the reactive §6.5 arming on inbound traffic.
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"hello");
+
+    // Get a genuine keepalive FROM B: send data A->B (which arms B's reactive keepalive), then
+    // dispatch B's timer past KEEPALIVE_TIMEOUT so B emits exactly one empty keepalive.
+    let a_data = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"ping"[..])],
+    )]));
+    let to_b = a_data.to_peers.get(&a_peer).expect("data to B").clone();
+    drop(b_ep.recv(to_b)); // B receives data -> arms B's reactive keepalive
+    let now = Instant::now();
+    let b_out = b_ep.dispatch_events(now + KEEPALIVE_TIMEOUT + Duration::from_secs(2));
+    let ka = b_out
+        .to_peers
+        .get(&b_peer)
+        .expect("B emits a reactive keepalive after receiving data")
+        .clone();
+    assert_eq!(ka.len(), 1);
+    assert_eq!(
+        ka[0].len(),
+        KEEPALIVE_LEN,
+        "B's packet is an empty keepalive"
+    );
+
+    // Receive B's keepalive. This both (a) is the inbound traffic under test, and (b) cancels
+    // A's "stopped hearing back" timer (armed by A's earlier data send) — an authenticated
+    // receive proves the path live (Go `timersAnyAuthenticatedPacketReceived`). We recv BEFORE
+    // any forward dispatch precisely so that timer is cancelled rather than firing a re-init that
+    // would muddy the reactive-keepalive assertion below.
+    let recv = a_ep.recv(ka);
+    // A keepalive carries no usable payload — any packet surfaced to local is empty (the
+    // dataplane's IP src-filter drops it; the endpoint layer does not special-case it).
+    assert!(
+        recv.to_local
+            .get(&a_peer)
+            .is_none_or(|pkts| pkts.iter().all(|p| p.as_ref().is_empty())),
+        "a keepalive delivers no usable (non-empty) local payload"
+    );
+    // ...and must NOT have armed a reactive keepalive: dispatched far forward, A emits nothing.
+    let now = Instant::now();
+    let after_ka = a_ep.dispatch_events(now + Duration::from_secs(60));
+    assert!(
+        after_ka.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
+        "receiving a keepalive must NOT arm a reactive keepalive (no idle ping-pong)"
+    );
+
+    // Contrast: a DATA packet from B DOES arm A's reactive keepalive, which then fires once.
+    let b_data = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b"data"[..])],
+    )]));
+    let data = b_data
+        .to_peers
+        .get(&b_peer)
+        .expect("B emits a data packet")
+        .clone();
+    let recv = a_ep.recv(data);
+    assert_eq!(
+        recv.to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(b"data")].as_slice()),
+        "the data payload is delivered to A"
+    );
+    let now = Instant::now();
+    let after_data = a_ep.dispatch_events(now + KEEPALIVE_TIMEOUT + Duration::from_secs(2));
+    assert_eq!(
+        after_data.to_peers.get(&a_peer).map(|p| p.len()),
+        Some(1),
+        "inbound DATA must arm the reactive keepalive, which then fires exactly once"
+    );
+    assert_eq!(
+        after_data.to_peers.get(&a_peer).unwrap()[0].len(),
+        KEEPALIVE_LEN,
+        "the reactive keepalive is an empty data packet"
+    );
+}
+
+/// An empty (encrypted) persistent keepalive on the wire: header(16) + auth tag(16), no body.
+const KEEPALIVE_LEN: usize = 16 + 16;
+
+/// Stand up one local endpoint `A` peered with two *independent* remotes (`B` and `C`), driving a
+/// full handshake with each so `A` holds a live, distinct send session per peer. Each peer can be
+/// given its own persistent-keepalive interval. Returns `A` plus the local [`PeerId`] of each peer
+/// (both timers, if configured, are armed on return).
+///
+/// Distinct from [`establish_session`] (single peer): this exists specifically to prove the
+/// keepalive timers are *per-peer*, not a single global one.
+fn establish_two_peers(
+    b_keepalive: Option<Duration>,
+    c_keepalive: Option<Duration>,
+) -> (Endpoint, PeerId, PeerId) {
+    let a_static = NodeKeyPair::new();
+    let mut a_ep = Endpoint::new(a_static.clone());
+    // A's two peers carry distinct PeerIds *and* distinct node keys (the id map rejects a key
+    // collision), so their sessions and timers can never alias.
+    let (a_b_peer, a_c_peer) = (PeerId(1), PeerId(2));
+
+    // Drive a full handshake between A and one fresh remote, priming a live A->peer session and
+    // arming A's persistent keepalive for that peer (if configured). `payload` distinguishes the
+    // two peers' delivered data.
+    let bring_up = |a_ep: &mut Endpoint, a_peer: PeerId, keepalive, payload: &[u8]| {
+        let remote_static = NodeKeyPair::new();
+        let mut remote = Endpoint::new(remote_static.clone());
+        let remote_peer = PeerId(1);
+        let psk = rand::random::<crate::config::Psk>();
+
+        a_ep.upsert_peer(
+            a_peer,
+            PeerConfig {
+                key: remote_static.public,
+                psk: psk.clone(),
+                persistent_keepalive_interval: keepalive,
+            },
+        );
+        remote.upsert_peer(
+            remote_peer,
+            PeerConfig {
+                key: a_static.public,
+                psk: psk.clone(),
+                persistent_keepalive_interval: None,
+            },
+        );
+
+        let init = a_ep.send(HashMap::from([(a_peer, vec![PacketMut::from(payload)])]));
+        let init = init.to_peers.get(&a_peer).expect("handshake init").clone();
+        let resp = remote.recv(init);
+        let resp = resp
+            .to_peers
+            .get(&remote_peer)
+            .expect("handshake resp")
+            .clone();
+        let data = a_ep.recv(resp);
+        let data = data.to_peers.get(&a_peer).expect("data to peer").clone();
+        let delivered = remote.recv(data);
+        assert_eq!(
+            delivered.to_local.get(&remote_peer).map(|p| p.as_slice()),
+            Some([pad16(payload)].as_slice()),
+            "payload should be delivered after handshake"
+        );
+    };
+
+    bring_up(&mut a_ep, a_b_peer, b_keepalive, b"to-b");
+    bring_up(&mut a_ep, a_c_peer, c_keepalive, b"to-c");
+
+    (a_ep, a_b_peer, a_c_peer)
+}
+
+/// Persistent-keepalive timers are **per-peer**, not a single global timer: each peer fires on its
+/// own configured cadence, and traffic on (or a firing of) one peer never resets or suppresses
+/// another peer's timer.
+///
+/// Two peers are deliberately given *different* intervals (B short, C long) so the independence is
+/// observable with a wide, deterministic margin. The timers are armed against the real monotonic
+/// clock (`Instant::now()` inside `arm_persistent_keepalive`) and dispatched by passing a synthetic
+/// future instant to `dispatch_events`; equal intervals would put both deadlines within microseconds
+/// of each other, leaving no robust window to distinguish them. With B=100ms and C=10s we can
+/// dispatch in `[B's deadline, C's deadline)` and see B alone fire while C stays silent — a single
+/// global timer (or a per-peer timer that B's activity wrongly reset) could not produce this.
+#[test]
+fn persistent_keepalive_is_per_peer_independent() {
+    let b_interval = Duration::from_millis(100);
+    let c_interval = Duration::from_secs(10);
+    let (mut a_ep, b_peer, c_peer) = establish_two_peers(Some(b_interval), Some(c_interval));
+
+    // Dispatch past B's interval but far short of C's: only B's keepalive may fire.
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + b_interval * 2);
+    assert_eq!(
+        out.to_peers.get(&b_peer).map(|p| p.len()),
+        Some(1),
+        "B (short interval) must fire its own keepalive"
+    );
+    assert!(
+        out.to_peers.get(&c_peer).is_none_or(|p| p.is_empty()),
+        "C (long interval) must NOT fire — its timer is independent of B's"
+    );
+
+    // Send real data to B only (re-arming *B's* timer). C must be wholly unaffected: it neither
+    // fires early nor has its long timer reset by anything happening on B.
+    let sent = a_ep.send(HashMap::from([(b_peer, vec![PacketMut::from(&b"x"[..])])]));
+    assert_eq!(
+        sent.to_peers.get(&b_peer).map(|p| p.len()),
+        Some(1),
+        "data to B should encrypt and send on B's live session"
+    );
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + b_interval * 2);
+    assert_eq!(
+        out.to_peers.get(&b_peer).map(|p| p.len()),
+        Some(1),
+        "B fires again on its re-armed timer"
+    );
+    assert!(
+        out.to_peers.get(&c_peer).is_none_or(|p| p.is_empty()),
+        "C still silent: repeated activity on B never touched C's timer"
+    );
+
+    // Finally advance past C's own interval: C fires on its own schedule, proving its timer was
+    // armed and tracked independently the whole time (never reset or starved by B).
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + c_interval * 2);
+    assert_eq!(
+        out.to_peers.get(&c_peer).map(|p| p.len()),
+        Some(1),
+        "C must fire on its own long interval, independent of B"
+    );
+}
+
+/// `upsert_peer` reconciles the persistent-keepalive timer on a *live* session when the configured
+/// interval changes: `Some(..) -> None` cancels the timer (no further keepalives), and
+/// `None -> Some(..)` (re)arms it (keepalives resume). This is the runtime reconfiguration path
+/// (e.g. control toggling a peer's `KeepAlive`), and getting it wrong either leaks a stale timer or
+/// lets an idle relayed path go cold.
+#[test]
+fn upsert_peer_reconciles_persistent_keepalive() {
+    let interval = Duration::from_millis(100);
+    // Start with a live session that has a persistent keepalive armed.
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(Some(interval), b"hello");
+    let peer_key = a_ep.peer_key(a_peer).expect("peer key");
+    // This is an interval-only update; changing the PSK must discard the live session.
+    let psk = a_ep.peers[&a_peer].config.psk.clone();
+
+    // Some -> None on the live peer must CANCEL the timer.
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: peer_key,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + interval * 2);
+    assert!(
+        out.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
+        "disabling the interval (Some->None) must cancel the keepalive timer"
+    );
+    // No timer should remain scheduled for this otherwise-idle endpoint.
+    assert!(
+        a_ep.next_event().is_none(),
+        "no persistent keepalive should remain scheduled after Some->None"
+    );
+
+    // None -> Some on the (still live) peer must ARM the timer again.
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: peer_key,
+            psk: psk.clone(),
+            persistent_keepalive_interval: Some(interval),
+        },
+    );
+    assert!(
+        a_ep.next_event().is_some(),
+        "re-enabling the interval (None->Some) on a live session must arm a timer"
+    );
+    let now = Instant::now();
+    let out = a_ep.dispatch_events(now + interval * 2);
+    assert_eq!(
+        out.to_peers.get(&a_peer).map(|p| p.len()),
+        Some(1),
+        "re-arming (None->Some) must make keepalives fire again"
+    );
+}
+
+/// Safety boundary (the load-bearing direction): persistent keepalives must keep a live session
+/// *usable* without masking it — emitting keepalives must neither tear the session down nor stop
+/// real data from flowing on that same session. After several idle keepalives fire, a real
+/// outbound packet must still encrypt and send as a full (non-empty) data frame on the unchanged
+/// session.
+///
+/// Note on scope: the complementary "session aged past `REKEY_AFTER_TIME` triggers a rehandshake"
+/// assertion cannot be driven deterministically from the `Endpoint` API, because session staleness
+/// is evaluated against the real monotonic clock read *internally* (`send`/`encrypt_or_queue` call
+/// `Instant::now()`; there is no injectable `now`), so forcing a >120s-old session would require a
+/// real ~120s sleep (flaky/slow). That age-based rotation is owned and unit-tested at the
+/// `TransmitSession::stale`/`expired` level (see `session.rs`: `session_timers` and
+/// `keepalive_does_not_advance_rotation_timers`, which together prove the rotation clock is keyed on
+/// `created` and is untouched by keepalive sends). This test covers the part that *is*
+/// deterministic here: keepalives don't disturb the live session.
+#[test]
+fn keepalives_do_not_mask_a_live_session() {
+    let interval = Duration::from_millis(100);
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(Some(interval), b"hello");
+
+    // Let several idle keepalives fire on the live session.
+    for _ in 0..3 {
+        let now = Instant::now();
+        let out = a_ep.dispatch_events(now + interval * 2);
+        assert_eq!(
+            out.to_peers.get(&a_peer).map(|p| p.len()),
+            Some(1),
+            "an idle keepalive must fire each interval"
+        );
+        assert_eq!(
+            out.to_peers.get(&a_peer).map(|p| p[0].len()),
+            Some(KEEPALIVE_LEN),
+            "each keepalive must be an empty data frame"
+        );
+    }
+
+    // The session is still fully usable: real data encrypts and sends as a *non-empty* frame on
+    // the same session (it was not torn down, expired, or wedged by the keepalives), and no
+    // handshake is forced (a fresh handshake would be a handshake-message packet, not data).
+    let payload = b"real-data-after-keepalives";
+    let sent = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&payload[..])],
+    )]));
+    let pkts = sent
+        .to_peers
+        .get(&a_peer)
+        .expect("real data must still be sent on the live session");
+    assert_eq!(pkts.len(), 1, "exactly one data frame for the one packet");
+    assert!(
+        pkts[0].len() > KEEPALIVE_LEN,
+        "real data must be a full (non-empty) data frame, not an empty keepalive — \
+         proving keepalives didn't tear down or rotate the live session"
+    );
+}
+
+/// Pull the (single peer's) packets out of a result's `to_peers`, asserting exactly one peer
+/// was addressed. Keeps the simultaneous-initiation test below readable.
+fn only_to_peer(map: &HashMap<PeerId, Vec<PacketMut>>, peer: PeerId, what: &str) -> Vec<PacketMut> {
+    assert_eq!(
+        map.len(),
+        1,
+        "expected packets for exactly one peer ({what})"
+    );
+    map.get(&peer).expect(what).clone()
+}
+
+/// A wire-shaped but unauthenticated handshake initiation. It parses as
+/// `MessageType::HandshakeInitiation` — so it reaches the responder's load counter — and its
+/// mac1 is zero, so it is dropped before any X25519 work. This is what a flood looks like.
+fn junk_initiation(sender_id: u32) -> PacketMut {
+    let init = crate::messages::HandshakeInitiation {
+        sender_id: SessionId::from(sender_id),
+        ..Default::default()
+    };
+    PacketMut::from(init.as_bytes())
+}
+
+/// Stand up two endpoints that know each other, with A holding B as `a_peer` and B holding A
+/// as `b_peer`.
+fn peered_endpoints(
+    a_static: &NodeKeyPair,
+    b_static: &NodeKeyPair,
+    a_peer: PeerId,
+    b_peer: PeerId,
+) -> (Endpoint, Endpoint) {
+    let psk = rand::random::<crate::config::Psk>();
+    let (mut a_ep, mut b_ep) = (
+        Endpoint::new(a_static.clone()),
+        Endpoint::new(b_static.clone()),
+    );
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk,
+            persistent_keepalive_interval: None,
+        },
+    );
+    (a_ep, b_ep)
+}
+
+/// A's first outbound packet to B, which comes out as a handshake initiation.
+fn first_initiation(a_ep: &mut Endpoint, a_peer: PeerId) -> Vec<PacketMut> {
+    let out = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"hello"[..])],
+    )]));
+    only_to_peer(&out.to_peers, a_peer, "A's handshake initiation")
+}
+
+/// GitHub issue #27: responder-side cookie issuance, the WireGuard under-load DoS mitigation
+/// (whitepaper §5.4.7 / wireguard-go `device/cookie.go`).
+///
+/// Drives the whole exchange through the public API: B is flooded with unauthenticated
+/// initiations until it considers itself under load, then A's genuine initiation is answered
+/// with a cookie reply instead of the two X25519 operations it asks for. A opens the cookie,
+/// its retransmit carries the derived mac2, and B — still under load — does the handshake.
+///
+/// The last step is the one that matters for a dialing client: the mitigation must not become
+/// a way to refuse service to a peer that answers the challenge correctly.
+#[test]
+fn responder_under_load_issues_a_cookie_and_accepts_the_answered_retransmit() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    let init = first_initiation(&mut a_ep, a_peer);
+
+    // Flood B. Every one of these fails mac1, so they cost B a keyed Blake2s each and are
+    // dropped — but they still count as arrivals, exactly as they would sit in wireguard-go's
+    // handshake queue.
+    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+    let dropped = b_ep.recv_from(Some(b_peer), flood);
+    assert!(
+        dropped.to_peers.is_empty() && dropped.to_local.is_empty(),
+        "unauthenticated initiations must be dropped without a reply"
+    );
+
+    // A's real initiation now gets challenged rather than answered.
+    let challenged = b_ep.recv_from(Some(b_peer), init);
+    let reply = only_to_peer(&challenged.to_peers, b_peer, "B's cookie reply");
+    assert_eq!(reply.len(), 1, "exactly one cookie reply");
+    assert!(
+        matches!(
+            Message::try_from(reply[0].as_ref()),
+            Ok(Message::CookieReply(_))
+        ),
+        "under load B must answer an initiation with no valid mac2 with a cookie reply"
+    );
+
+    // A opens the cookie and retransmits when the rekey timer fires.
+    a_ep.recv(reply);
+    let retransmitted =
+        a_ep.dispatch_events(Instant::now() + REKEY_TIMEOUT + Duration::from_secs(1));
+    let retransmit = only_to_peer(&retransmitted.to_peers, a_peer, "A's retransmit");
+    assert!(
+        matches!(
+            Message::try_from(retransmit[0].as_ref()),
+            Ok(Message::HandshakeInitiation(_))
+        ),
+        "the retransmit must be a fresh handshake initiation"
+    );
+    assert_ne!(
+        retransmit[0].as_ref()[132..],
+        [0u8; 16][..],
+        "the retransmit must carry the mac2 derived from the cookie B issued"
+    );
+
+    // B accepts the answered retransmit and completes the handshake.
+    let responded = b_ep.recv_from(Some(b_peer), retransmit);
+    let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
+    assert!(
+        matches!(
+            Message::try_from(response[0].as_ref()),
+            Ok(Message::HandshakeResponse(_))
+        ),
+        "an initiation carrying a valid mac2 must be answered, not challenged again"
+    );
+    let established = a_ep.recv(response);
+    assert_eq!(
+        established.sessions_established,
+        vec![a_peer],
+        "A must complete the handshake it was challenged for"
+    );
+}
+
+/// The mitigation is inert on a normally-loaded node: no cookie is issued, no extra round trip
+/// is imposed, and a peer's very first initiation is answered directly. This is the ordinary
+/// path against real Tailscale / wireguard-go peers, so it must stay byte-for-byte what it was.
+#[test]
+fn a_responder_that_is_not_under_load_never_issues_a_cookie() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    let init = first_initiation(&mut a_ep, a_peer);
+    let responded = b_ep.recv_from(Some(b_peer), init);
+    let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
+    assert_eq!(response.len(), 1, "exactly one reply");
+    assert!(
+        matches!(
+            Message::try_from(response[0].as_ref()),
+            Ok(Message::HandshakeResponse(_))
+        ),
+        "a responder that is not under load answers the first initiation directly"
+    );
+}
+
+/// With no attribution (`Endpoint::recv`), cookie issuance is off even under load: there is no
+/// return path for a challenge, so demanding a mac2 nobody can obtain would only deny service
+/// to ourselves. The handshake must go through as it always did.
+#[test]
+fn without_attribution_an_under_load_responder_still_completes_the_handshake() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    let init = first_initiation(&mut a_ep, a_peer);
+    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+    b_ep.recv(flood);
+
+    let responded = b_ep.recv(init);
+    let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
+    assert!(
+        matches!(
+            Message::try_from(response[0].as_ref()),
+            Ok(Message::HandshakeResponse(_))
+        ),
+        "an unattributed batch must be handled exactly as before this existed"
+    );
+}
+
+/// The under-load signal itself: it trips at the threshold, expires a window later, and a
+/// steady trickle of initiations never trips it however many arrive in total.
+#[test]
+fn under_load_trips_at_the_threshold_and_expires_after_the_window() {
+    let now = Instant::now();
+
+    let mut load = HandshakeLoad::default();
+    for i in 1..UNDER_LOAD_INITIATIONS {
+        assert!(
+            !load.record_initiation(now),
+            "{i} initiations in a window is not yet load"
+        );
+    }
+    assert!(
+        load.record_initiation(now),
+        "the {UNDER_LOAD_INITIATIONS}th initiation in the window trips under-load"
+    );
+    assert!(
+        load.under_load(now + UNDER_LOAD_WINDOW - Duration::from_millis(1)),
+        "under-load must stick for the whole window (Go's UnderLoadAfterTime)"
+    );
+    assert!(
+        !load.under_load(now + UNDER_LOAD_WINDOW),
+        "under-load must lapse once the window passes"
+    );
+
+    let mut trickle = HandshakeLoad::default();
+    for i in 1..=UNDER_LOAD_INITIATIONS * 4 {
+        assert!(
+            !trickle.record_initiation(now + UNDER_LOAD_WINDOW * i),
+            "one initiation per window is never load, whatever the total"
+        );
+    }
+}
+
+/// Regression test for issue #20: WireGuard *simultaneous initiation*.
+///
+/// Both peers initiate a handshake before either has seen the other's initiation. With the old
+/// single-slot `Handshake`, each peer's `respond()` clobbered its own in-flight `Initiated`
+/// state, so its later `finish()` failed ("handshake failed to complete") and every transport
+/// packet thereafter hit "session not found" — a permanent wedge. The two-slot `Handshake`
+/// retains BOTH roles (initiator + responder) simultaneously; both handshakes complete and the
+/// `SessionState` rotation converges them. This drives two real `Endpoint`s through that race
+/// and asserts: (a) data flows BOTH ways afterwards, (b) no wedge, and (c) no session ids leak
+/// (the id map returns to its baseline after both peers are torn down).
+#[test]
+fn simultaneous_initiation_converges_without_wedge() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let (mut a_ep, mut b_ep) = (
+        Endpoint::new(a_static.clone()),
+        Endpoint::new(b_static.clone()),
+    );
+    let (a_peer, b_peer) = (PeerId(1), PeerId(1));
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Baseline: no sessions allocated on either endpoint before any handshake.
+    assert_eq!(a_ep.session_id_count(), 0);
+    assert_eq!(b_ep.session_id_count(), 0);
+
+    // (1) BOTH peers send first — each produces its own initiation while still ignorant of the
+    // other's. Each endpoint now holds an in-flight initiator (and one allocated session id).
+    let init_a = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"a-first"[..])],
+    )]));
+    let init_a = only_to_peer(&init_a.to_peers, a_peer, "A's handshake init");
+    let init_b = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b"b-first"[..])],
+    )]));
+    let init_b = only_to_peer(&init_b.to_peers, b_peer, "B's handshake init");
+    assert_eq!(a_ep.session_id_count(), 1, "A allocated its initiator id");
+    assert_eq!(b_ep.session_id_count(), 1, "B allocated its initiator id");
+
+    // (2) Each initiation is delivered to the OPPOSITE endpoint. Each peer responds to the
+    // peer's msg1 (the interop-mandatory behavior) WITHOUT discarding its own in-flight
+    // initiation: it now holds both roles, and a second (responder) session id.
+    let resp_to_a = b_ep.recv(init_a);
+    assert!(resp_to_a.to_local.is_empty(), "no payload delivered yet");
+    let resp_to_a = only_to_peer(&resp_to_a.to_peers, b_peer, "B's response to A");
+    let resp_to_b = a_ep.recv(init_b);
+    assert!(resp_to_b.to_local.is_empty(), "no payload delivered yet");
+    let resp_to_b = only_to_peer(&resp_to_b.to_peers, a_peer, "A's response to B");
+    assert_eq!(
+        a_ep.session_id_count(),
+        2,
+        "A holds both an initiator and a responder session id"
+    );
+    assert_eq!(
+        b_ep.session_id_count(),
+        2,
+        "B holds both an initiator and a responder session id"
+    );
+
+    // (3) Each peer receives the response to ITS OWN initiation. Under the old code this
+    // `finish()` would fail (the initiation was clobbered by step 2); here it completes,
+    // activates the initiator session, and flushes the queued first-packet to confirm.
+    let data_from_a = a_ep.recv(resp_to_a);
+    let data_from_a = only_to_peer(&data_from_a.to_peers, a_peer, "A's first transport packet");
+    let data_from_b = b_ep.recv(resp_to_b);
+    let data_from_b = only_to_peer(&data_from_b.to_peers, b_peer, "B's first transport packet");
+
+    // (4) The confirming transport packets cross. Each side decrypts the peer's first packet,
+    // delivering the primed payload locally — proving the session converged (no wedge).
+    let delivered_to_b = b_ep.recv(data_from_a);
+    assert_eq!(
+        delivered_to_b.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(b"a-first")].as_slice()),
+        "A's primed payload must reach B (no 'session not found' wedge)"
+    );
+    let delivered_to_a = a_ep.recv(data_from_b);
+    assert_eq!(
+        delivered_to_a.to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(b"b-first")].as_slice()),
+        "B's primed payload must reach A (no 'session not found' wedge)"
+    );
+
+    // (5) The tunnel is fully bidirectional on fresh data, not just the handshake-priming
+    // packets: send new data each way and confirm it decrypts on the other end.
+    let a_payload = b"a->b-after-converge";
+    let to_b = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&a_payload[..])],
+    )]));
+    let to_b = only_to_peer(&to_b.to_peers, a_peer, "A's post-converge data");
+    let got_b = b_ep.recv(to_b);
+    assert_eq!(
+        got_b.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(a_payload)].as_slice()),
+        "fresh A->B data must flow on the converged session"
+    );
+
+    let b_payload = b"b->a-after-converge";
+    let to_a = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b_payload[..])],
+    )]));
+    let to_a = only_to_peer(&to_a.to_peers, b_peer, "B's post-converge data");
+    let got_a = a_ep.recv(to_a);
+    assert_eq!(
+        got_a.to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(b_payload)].as_slice()),
+        "fresh B->A data must flow on the converged session"
+    );
+
+    // (6) No leaked session ids: tearing each peer down must free everything it holds (both the
+    // active recv and the rotated recv_prev that the second completion produced). A leak or a
+    // double-free (the id map `remove_session` unwraps) would surface right here.
+    assert!(a_ep.remove_peer(a_peer), "A's peer should exist");
+    assert!(b_ep.remove_peer(b_peer), "B's peer should exist");
+    assert_eq!(
+        a_ep.session_id_count(),
+        0,
+        "A must free every session id on teardown — no leak"
+    );
+    assert_eq!(
+        b_ep.session_id_count(),
+        0,
+        "B must free every session id on teardown — no leak"
+    );
+}
+
+/// Build a raw, MAC'd [`HandshakeInitiation`] as if sent by `from` to `to`, using `session_id`
+/// as the sender's receive id and `timestamp` as the (replay-guarding) handshake timestamp.
+/// Returns a synthetic-peer [`Handshake`] in the initiator role (so it can later `finish()` the
+/// responder's reply and converge) alongside the wire packet to feed into the responder's
+/// `recv`. Each call uses a *fresh random ephemeral* (it's a distinct handshake), so two calls
+/// produce two genuinely different initiations. `scheduler` owns the (unused-in-this-path)
+/// `REKEY_TIMEOUT` handle, mirroring the existing handshake-module unit tests.
+fn build_initiation(
+    from: &NodeKeyPair,
+    to: &NodeKeyPair,
+    session_id: SessionId,
+    timestamp: TAI64N,
+    scheduler: &mut Scheduler<Event>,
+) -> (Handshake, PacketMut) {
+    let (sent, init) = initiate_handshake(from.private.clone(), to.public, session_id, timestamp);
+    let mut pkt = PacketMut::from(init.as_bytes());
+    // The initiation's mac1 must verify against the *recipient's* key (responder); the returned
+    // mac1 is what an initiator keeps to authenticate a cookie reply.
+    let mac1 = MACSender::new(&to.public).write_macs(pkt.as_mut());
+    let target = Instant::now() + rekey_retransmit_delay();
+    let timeout = scheduler.add(
+        TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE),
+        Event::HandshakeTimeout(PeerId(0)),
+    );
+    let mut handshake = Handshake::none();
+    handshake.set_initiated(sent, timeout, mac1);
+    (handshake, pkt)
+}
+
+/// Two TAI64N timestamps with a guaranteed strict ordering (`earlier < later`), built from fixed
+/// offsets past the Unix epoch so the ordering is independent of the wall clock — the second
+/// initiation must out-rank the first to pass the responder's replay guard deterministically.
+fn ordered_timestamps() -> (TAI64N, TAI64N) {
+    use std::time::{Duration, UNIX_EPOCH};
+    let earlier = TAI64N::from(UNIX_EPOCH + Duration::from_secs(1_000_000));
+    let later = TAI64N::from(UNIX_EPOCH + Duration::from_secs(1_000_100));
+    assert!(later > earlier, "fixed timestamps must be strictly ordered");
+    (earlier, later)
+}
+
+/// Regression test for issue #20 (displaced-responder id free path — reviewer R2).
+///
+/// This pins the EXACT line that fixes the old id leak: when a responder already holds a
+/// tentative `responded` session and a *fresh* initiation arrives from the same peer (newer
+/// timestamp, so it passes the replay guard), `Handshake::respond` replaces the old
+/// `SessionPair` and returns `Some(old_recv_id)`, which `respond_to_handshake` frees from the
+/// `IdMap` (`endpoint.rs`'s `remove_session(old_id)`). Before the fix the displaced id leaked;
+/// a naive fix that freed the wrong id (or double-freed) would panic in `remove_session`'s
+/// `unwrap`.
+///
+/// `A` is the responder. A synthetic peer `C` sends two initiations. We assert:
+/// (a) the old responder recv-id is freed — A's `session_id_count` is UNCHANGED across the
+///     replacement (one id in, one id out), proving no leak and no accumulation;
+/// (b) NO panic — the displaced id was the right one and was still present (no double-free);
+/// (c) A still converges afterward — C finishes A's reply to the *second* initiation, sends a
+///     confirming transport packet, and A delivers C's payload locally.
+///
+/// Deterministic: pure message passing plus fixed-offset timestamps (no real sleeps, no
+/// wall-clock-dependent ordering).
+#[test]
+fn fresh_initiation_frees_displaced_responder_id() {
+    let (a_static, c_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let mut a_ep = Endpoint::new(a_static.clone());
+    let a_peer = PeerId(1);
+
+    // A knows C as a peer (so A will respond to C's initiations rather than dropping them).
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: c_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert_eq!(a_ep.session_id_count(), 0, "no ids before any handshake");
+
+    let (t_first, t_second) = ordered_timestamps();
+    let mut c_scheduler = Scheduler::<Event>::default();
+
+    // (1) C's FIRST initiation. A responds and stores a tentative responder session, allocating
+    // exactly one receive id. Nothing is displaced on the first respond().
+    let (_c_first, init_first) = build_initiation(
+        &c_static,
+        &a_static,
+        SessionId::from(0x1111),
+        t_first,
+        &mut c_scheduler,
+    );
+    let resp_first = a_ep.recv([init_first]);
+    assert!(
+        resp_first.to_local.is_empty(),
+        "a bare initiation delivers no local payload"
+    );
+    only_to_peer(
+        &resp_first.to_peers,
+        a_peer,
+        "A's response to C's first init",
+    );
+    assert_eq!(
+        a_ep.session_id_count(),
+        1,
+        "A allocated one responder receive id for the first initiation"
+    );
+
+    // (2) C's SECOND, fresh initiation (new ephemeral, strictly-newer timestamp → passes the
+    // replay guard). A's respond() replaces the tentative SessionPair, returns the old recv-id,
+    // and respond_to_handshake frees it. If this path were buggy (freed the wrong id, or the
+    // id was already gone) the IdMap unwrap would PANIC here — reaching the assert proves it did
+    // not (assertion b).
+    let (mut c_second, init_second) = build_initiation(
+        &c_static,
+        &a_static,
+        SessionId::from(0x2222),
+        t_second,
+        &mut c_scheduler,
+    );
+    let resp_second = a_ep.recv([init_second]);
+    let resp_second = only_to_peer(
+        &resp_second.to_peers,
+        a_peer,
+        "A's response to C's second init",
+    );
+
+    // (a) The displaced id was freed: the count is UNCHANGED across the replacement (one fresh
+    // id allocated, one stale id removed) — no leak, no accumulation.
+    assert_eq!(
+        a_ep.session_id_count(),
+        1,
+        "displacing the tentative responder must free the old id (count unchanged, not 2)"
+    );
+
+    // (c) A still converges on the SECOND handshake: C finishes A's reply, sends a confirming
+    // transport packet under the new keys, and A confirms its (replacement) responder session
+    // and delivers C's payload locally — the tunnel works after the displacement.
+    let response_ref = HandshakeResponse::try_ref_from_bytes(
+        resp_second.first().expect("a response packet").as_ref(),
+    )
+    .expect("valid handshake response");
+    let c_mac_recv = MACReceiver::new(&c_static.public);
+    let c_session = c_second
+        .finish(response_ref, &psk, &c_mac_recv, Instant::now())
+        .expect("C finishes A's reply to the second initiation");
+
+    let payload = b"c-confirms-after-displacement";
+    let mut confirm = vec![PacketMut::from(&payload[..])];
+    c_session.send.encrypt(confirm.iter_mut());
+    let delivered = a_ep.recv(confirm);
+    assert_eq!(
+        delivered.to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(payload)].as_slice()),
+        "A must converge on the replacement responder session and deliver C's payload"
+    );
+
+    // Teardown frees the converged id — back to baseline, no residual leak.
+    assert!(a_ep.remove_peer(a_peer), "A's peer should exist");
+    assert_eq!(
+        a_ep.session_id_count(),
+        0,
+        "every id is freed on teardown — no leak from the displacement path"
+    );
+}
+
+/// Count the handshake-initiation packets in a per-peer emission map (a fired retransmit or a
+/// fresh initiation both emit exactly one msg1 to the peer).
+fn count_initiations(map: &HashMap<PeerId, Vec<PacketMut>>, peer: PeerId) -> usize {
+    map.get(&peer)
+        .map(|pkts| {
+            pkts.iter()
+                .filter(|p| {
+                    matches!(
+                        Message::try_from(p.as_ref()),
+                        Ok(Message::HandshakeInitiation(_))
+                    )
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Regression for the WG handshake give-up bound (Go wireguard-go `expiredRetransmitHandshake` /
+/// `MaxTimerHandshakes`): the initiator must stop retransmitting after [`MAX_TIMER_HANDSHAKES`]
+/// failed attempts instead of re-initiating every `REKEY_TIMEOUT` forever to an unreachable
+/// peer, and the next outbound packet must re-trigger exactly one fresh handshake.
+///
+/// A is the initiator; its peer B never answers (no `recv` is fed back). We `send` once to kick
+/// off the first initiation, then fire `HandshakeTimeout` past the cap and assert: (i) once at
+/// the cap a fired timeout emits NO further initiation (give-up), (ii) the give-up freed the
+/// in-flight id (no leak / no accumulation), and (iii) a subsequent `send` re-triggers exactly
+/// one fresh initiation. Deterministic: pure event dispatch, no real sleeps.
+#[test]
+fn handshake_retransmit_gives_up_after_max_attempts_then_retriggers() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let mut a_ep = Endpoint::new(a_static);
+    let b_peer = PeerId(1);
+    a_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: rand::random(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Kick off the first handshake by sending an outbound packet (no live session → initiation).
+    let first = a_ep.send([(b_peer, vec![PacketMut::new(32)])]);
+    let mut total_initiations = count_initiations(&first.to_peers, b_peer);
+    assert_eq!(
+        total_initiations, 1,
+        "the first outbound packet triggers exactly one handshake initiation"
+    );
+    assert_eq!(a_ep.session_id_count(), 1, "one in-flight handshake id");
+
+    // Fire HandshakeTimeout well past the cap. Each fire below the cap re-initiates (one new
+    // msg1); once attempts reach the cap the give-up fires and NO further initiation is emitted.
+    // Sum every initiation so the EXACT give-up count is pinned (catches an off-by-one in either
+    // direction — a regression that gave up too early or too late would change this total).
+    let mut now = Instant::now();
+    for _ in 0..(MAX_TIMER_HANDSHAKES + 5) {
+        now += REKEY_TIMEOUT * 2; // well past the (jittered) timeout window
+        total_initiations += count_initiations(&a_ep.dispatch_events(now).to_peers, b_peer);
+    }
+    assert_eq!(
+        total_initiations,
+        (MAX_TIMER_HANDSHAKES + 1) as usize,
+        "exactly the initial initiation + MAX_TIMER_HANDSHAKES retransmits, then give-up (no more)"
+    );
+    assert_eq!(
+        a_ep.session_id_count(),
+        0,
+        "give-up frees the in-flight handshake id (no leak / no accumulation)"
+    );
+
+    // A subsequent outbound packet re-triggers exactly one fresh handshake (the counter reset).
+    let again = a_ep.send([(b_peer, vec![PacketMut::new(32)])]);
+    assert_eq!(
+        count_initiations(&again.to_peers, b_peer),
+        1,
+        "a new outbound packet after give-up re-triggers exactly one fresh initiation"
+    );
+    assert_eq!(
+        a_ep.session_id_count(),
+        1,
+        "exactly one fresh in-flight id after re-trigger"
+    );
+}
+
+/// Regression: giving up on a rekey while the previous keypair is still **Active** must FREE that
+/// keypair's receive ids, not leak them. A receive-triggered rekey (`keep_key_fresh_receiving`)
+/// arms a fresh handshake while the converged session stays live; if that rekey goes unanswered
+/// and hits the give-up bound, the teardown must go through `deactivate` (frees recv ids), not a
+/// bare `take` (drops the keypair WITHOUT freeing its ids — a permanent leak). We establish a
+/// real session (A is initiator, so it owns the keypair's recv id), then simulate the rekey by
+/// arming a fresh handshake on A's peer and driving `HandshakeTimeout` past the cap with B
+/// unreachable. A's id count must return to the post-handshake baseline.
+#[test]
+fn giveup_on_rekey_of_active_session_frees_recv_ids() {
+    let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(None, b"hello");
+    let baseline = a_ep.session_id_count();
+    assert_eq!(
+        baseline, 1,
+        "A holds exactly its established keypair's recv id"
+    );
+
+    // Simulate the receive-triggered rekey: arm a fresh handshake on A's peer WHILE the keypair
+    // is still Active (this is exactly what `keep_key_fresh_receiving` does). `is_retry=false`
+    // resets the give-up counter, mirroring the live path. This allocates the rekey's id.
+    let peer = a_ep.peers.get_mut(&a_peer).expect("A's peer");
+    peer.start_handshake(&mut a_ep.state, &mut EventResult::default(), false);
+    assert_eq!(
+        a_ep.session_id_count(),
+        baseline + 1,
+        "rekey-while-active allocates a second (handshake) id atop the live keypair"
+    );
+
+    // B is unreachable: drive the rekey's HandshakeTimeout past the cap so it gives up.
+    let mut now = Instant::now();
+    for _ in 0..(MAX_TIMER_HANDSHAKES + 5) {
+        now += REKEY_TIMEOUT * 2;
+        a_ep.dispatch_events(now);
+    }
+
+    // The give-up must have torn the Active keypair down via `deactivate`, freeing BOTH the live
+    // keypair's recv id and the abandoned rekey id — back to zero. The old `take()` would have
+    // leaked the keypair's recv id here (count stuck at 1).
+    assert_eq!(
+        a_ep.session_id_count(),
+        0,
+        "give-up on an Active session frees the keypair's recv ids (no leak)"
+    );
+}
+
+/// Regression for the handshake-timestamp replay guard (`tsr-k5j`): an initiation whose TAI64N
+/// timestamp is **equal** to the last accepted one must be rejected as a replay, mirroring
+/// wireguard-go `consumeMessageInitiation` (`timestamp.After(lastTimestamp)`, strictly greater).
+///
+/// The guard in `respond_to_handshake` used `<` (strict less-than), so an equal-timestamp msg1
+/// slipped through: A re-processed it, allocating a *fresh* receive id and emitting a *second*
+/// response. The fix is `<=` (reject equal). A correct peer re-stamps every retransmit (its
+/// local TAI64N clock is strictly increasing), so a byte-identical-timestamp initiation only
+/// arises from a captured-and-duplicated packet.
+///
+/// `A` is the responder. Synthetic peer `C` sends two initiations carrying the **same**
+/// timestamp (distinct ephemerals/session-ids — a genuine byte-replay re-sends identical bytes,
+/// but using a fresh ephemeral here is strictly *more* permissive and still must be rejected on
+/// the timestamp alone). We assert the second produces **no response packet** and allocates **no
+/// new id** — proving the equal-timestamp initiation was dropped before `respond()`.
+///
+/// Deterministic: pure message passing plus a single fixed-offset timestamp (no real sleeps).
+#[test]
+fn equal_timestamp_initiation_is_rejected_as_replay() {
+    let (a_static, c_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let mut a_ep = Endpoint::new(a_static.clone());
+    let a_peer = PeerId(1);
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: c_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Both initiations carry the SAME timestamp — only the first may be accepted.
+    let (t_replay, _t_unused) = ordered_timestamps();
+    let mut c_scheduler = Scheduler::<Event>::default();
+
+    // (1) C's first initiation. A accepts it, allocates one responder receive id, and responds.
+    let (_c_first, init_first) = build_initiation(
+        &c_static,
+        &a_static,
+        SessionId::from(0x1111),
+        t_replay,
+        &mut c_scheduler,
+    );
+    let resp_first = a_ep.recv([init_first]);
+    only_to_peer(
+        &resp_first.to_peers,
+        a_peer,
+        "A's response to C's first init",
+    );
+    assert_eq!(
+        a_ep.session_id_count(),
+        1,
+        "A allocated one responder receive id for the first initiation"
+    );
+
+    // (2) C's second initiation with the SAME timestamp. The replay guard (`<=`) must drop it
+    // BEFORE `respond()`: no response packet, and the id count is unchanged (no fresh id). Under
+    // the old `<` guard this re-processed the initiation — emitting a second response and
+    // allocating/displacing an id.
+    let (_c_second, init_second) = build_initiation(
+        &c_static,
+        &a_static,
+        SessionId::from(0x2222),
+        t_replay,
+        &mut c_scheduler,
+    );
+    let resp_second = a_ep.recv([init_second]);
+    assert!(
+        resp_second.to_peers.is_empty(),
+        "an equal-timestamp initiation is a replay and must produce no response"
+    );
+    assert!(
+        resp_second.to_local.is_empty(),
+        "a replayed initiation delivers no local payload"
+    );
+    assert_eq!(
+        a_ep.session_id_count(),
+        1,
+        "a replayed initiation must not allocate a new receive id (still exactly one)"
+    );
+}
+
+/// Regression test for issue #20 (asymmetric convergence / orphaned-responder path — reviewer
+/// R1).
+///
+/// A simultaneous initiation can resolve *asymmetrically*: one peer's INITIATOR side completes
+/// and carries the live session, while that same peer's tentative RESPONDER session (created
+/// because it still had to answer the other peer's msg1) never receives a confirming transport
+/// packet — the peer's own initiator session won the race instead. That tentative responder is
+/// orphaned. This test reproduces exactly that, deterministically, by driving the simultaneous
+/// race and then *withholding* A's handshake response to B (so B's initiator never finishes and
+/// A's responder session is never confirmed). We assert:
+/// (a) the tunnel still works — data flows BOTH ways on the converged (A-initiator ↔
+///     B-responder) pair, i.e. no wedge despite A's orphaned responder;
+/// (b) the orphan is BOUNDED — A holds exactly two ids (one live + one orphan) and that count
+///     does NOT grow as more data flows (the `responded` slot is a single `Option`, so a later
+///     initiation/confirm/teardown can only ever *replace* the one orphan, never accumulate);
+/// (c) on teardown A's `session_id_count` returns to baseline — the orphaned responder id is
+///     reclaimed (`shutdown` → `remove_handshake_session` frees the lingering `responded` id),
+///     so the orphan is not a leak.
+///
+/// What is covered vs manual: the orphan being *reclaimed on teardown* (c) and *bounded to one*
+/// (b) are fully exercised here. The other reclaim triggers the bound relies on — a later
+/// `respond` displacing the orphan (the displaced-id free path) and a `handshake_timeout` firing
+/// `remove_handshake_session` — are exercised by `fresh_initiation_frees_displaced_responder_id`
+/// and the existing timeout handling respectively; this test deliberately holds the orphan
+/// *static* to prove it neither grows nor wedges the live session.
+///
+/// Deterministic: pure message passing, no timers dispatched, no real sleeps.
+#[test]
+fn asymmetric_simultaneous_initiation_orphans_responder_without_wedge() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let (mut a_ep, mut b_ep) = (
+        Endpoint::new(a_static.clone()),
+        Endpoint::new(b_static.clone()),
+    );
+    let (a_peer, b_peer) = (PeerId(1), PeerId(1));
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // (1) Simultaneous initiation: both peers send before seeing the other's msg1.
+    let init_a = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"a-first"[..])],
+    )]));
+    let init_a = only_to_peer(&init_a.to_peers, a_peer, "A's handshake init");
+    let init_b = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b"b-first"[..])],
+    )]));
+    let init_b = only_to_peer(&init_b.to_peers, b_peer, "B's handshake init");
+
+    // (2) Each delivers its initiation to the other. Both now hold BOTH roles (initiator +
+    // responder) and two ids each. We keep B's response to A but DROP A's response to B.
+    let resp_to_a = b_ep.recv(init_a);
+    let resp_to_a = only_to_peer(&resp_to_a.to_peers, b_peer, "B's response to A");
+    let resp_to_b = a_ep.recv(init_b);
+    only_to_peer(&resp_to_b.to_peers, a_peer, "A's response to B");
+    // ^ Deliberately NOT delivered to B: this is what orphans A's responder session.
+    assert_eq!(
+        a_ep.session_id_count(),
+        2,
+        "A holds an initiator id and a (soon-to-be-orphaned) responder id"
+    );
+
+    // (3) Only A's initiator completes (A receives B's response). A activates its initiator
+    // session and flushes its primed first packet. A's responder session stays tentative — it
+    // is now the orphan, since B will never confirm it.
+    let data_from_a = a_ep.recv(resp_to_a);
+    let data_from_a = only_to_peer(&data_from_a.to_peers, a_peer, "A's first transport packet");
+
+    // (4) B confirms its RESPONDER session with A's first transport packet → the (A-initiator ↔
+    // B-responder) session converges and A's primed payload reaches B.
+    let delivered_to_b = b_ep.recv(data_from_a);
+    assert_eq!(
+        delivered_to_b.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(b"a-first")].as_slice()),
+        "A's primed payload must reach B on the converged session"
+    );
+
+    // (a) The tunnel works BOTH ways on the converged pair, despite A's orphaned responder.
+    let a_payload = b"a->b-live";
+    let to_b = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&a_payload[..])],
+    )]));
+    let to_b = only_to_peer(&to_b.to_peers, a_peer, "A->B live data");
+    assert_eq!(
+        b_ep.recv(to_b).to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(a_payload)].as_slice()),
+        "fresh A->B data must flow even though A holds an orphaned responder session"
+    );
+    let b_payload = b"b->a-live";
+    let to_a = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b_payload[..])],
+    )]));
+    let to_a = only_to_peer(&to_a.to_peers, b_peer, "B->A live data");
+    assert_eq!(
+        a_ep.recv(to_a).to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(b_payload)].as_slice()),
+        "fresh B->A data must flow on the converged session (no wedge)"
+    );
+
+    // (b) The orphan is BOUNDED: A still holds exactly two ids (one live recv + one orphaned
+    // responder) — and crucially it did NOT grow while real data flowed above. A single
+    // `Option` responder slot means an orphan can only ever be replaced, never accumulated.
+    assert_eq!(
+        a_ep.session_id_count(),
+        2,
+        "A's orphaned responder id must be bounded (one live + one orphan), not accumulating"
+    );
+
+    // (c) Teardown reclaims everything, including the orphaned responder id — no leak. (A
+    // double-free of the orphan would panic in the id map's `remove_session` unwrap right here.)
+    assert!(a_ep.remove_peer(a_peer), "A's peer should exist");
+    assert_eq!(
+        a_ep.session_id_count(),
+        0,
+        "teardown must reclaim A's orphaned responder id — back to baseline, no leak"
+    );
+    // B, whose own initiator is still in flight (its response was dropped), likewise reclaims
+    // both its converged responder id and its in-flight initiator id on teardown.
+    assert!(b_ep.remove_peer(b_peer), "B's peer should exist");
+    assert_eq!(
+        b_ep.session_id_count(),
+        0,
+        "teardown must reclaim B's live and in-flight ids — no leak"
+    );
+}
+
+#[test]
+fn recv_from_ignores_malformed_and_zero_session_packets_without_load_accounting() {
+    for _ in 0..256 {
+        assert_ne!(u32::from(SessionId::random()), 0);
+    }
+
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let mut transport_zero = Vec::new();
+    let hdr = crate::messages::TransportDataHeader {
+        receiver_id: SessionId::from(0),
+        ..Default::default()
+    };
+    transport_zero.extend_from_slice(hdr.as_bytes());
+    transport_zero.extend_from_slice(&[0u8; 16]);
+
+    let out = ep.recv(vec![
+        PacketMut::from(&[0xffu8; 3][..]),
+        PacketMut::from(&[0x99u8; 64][..]),
+        PacketMut::from(transport_zero),
+    ]);
+    assert!(out.to_local.is_empty());
+    assert!(out.to_peers.is_empty());
+    assert!(out.sessions_established.is_empty());
+    assert!(
+        ep.state.load.window.is_none(),
+        "malformed and receiver_id=0 packets must not enter initiation load accounting"
+    );
+}
+
+#[test]
+fn set_node_key_rekeys_both_directions_and_reclaims_sessions() {
+    let a_key_v1 = NodeKeyPair::new();
+    let a_key_v2 = NodeKeyPair::new();
+    let b_key = NodeKeyPair::new();
+    let a_peer = PeerId(1);
+    let b_peer = PeerId(2);
+
+    let mut a_ep = Endpoint::new(a_key_v1.clone());
+    let mut b_ep = Endpoint::new(b_key.clone());
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_key.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_key_v1.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    assert!(
+        !a_ep.set_node_key(a_key_v1.clone()),
+        "setting an identical node key must be a no-op"
+    );
+
+    // Establish an initial session under `a_key_v1` and verify traffic flows.
+    let init1 = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"v1-msg"[..])],
+    )]));
+    let resp1 = b_ep.recv(only_to_peer(&init1.to_peers, a_peer, "v1 init"));
+    let data1 = a_ep.recv(only_to_peer(&resp1.to_peers, b_peer, "v1 resp"));
+    let recv1 = b_ep.recv(only_to_peer(&data1.to_peers, a_peer, "v1 data"));
+    assert_eq!(
+        recv1.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(b"v1-msg")].as_slice())
+    );
+    assert_eq!(a_ep.session_id_count(), 1);
+
+    // Capture a packet encrypted on the old v1 session before rotating.
+    let stale_pkt = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b"stale-v1"[..])],
+    )]));
+    let stale_pkt = only_to_peer(&stale_pkt.to_peers, b_peer, "stale v1 packet");
+
+    // Rotate A's static WireGuard key to `a_key_v2` and update B's netmap view of A.
+    assert!(a_ep.set_node_key(a_key_v2.clone()));
+    assert_eq!(a_ep.node_public_key(), a_key_v2.public);
+    assert_eq!(
+        a_ep.session_id_count(),
+        0,
+        "set_node_key must reclaim active session ids without leaking"
+    );
+    assert!(
+        a_ep.recv(stale_pkt).to_local.is_empty(),
+        "packets encrypted under the pre-rotation session must be rejected"
+    );
+
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_key_v2.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Direction 1: B initiates a handshake to A's rotated public key (`mac1` + Noise_IK responder).
+    let init_b = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b"b-to-a-v2"[..])],
+    )]));
+    let resp_a = a_ep.recv(only_to_peer(&init_b.to_peers, b_peer, "B->A v2 init"));
+    let data_b = b_ep.recv(only_to_peer(&resp_a.to_peers, a_peer, "A->B v2 resp"));
+    let recv_a = a_ep.recv(only_to_peer(&data_b.to_peers, b_peer, "B->A v2 data"));
+    assert_eq!(
+        recv_a.to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(b"b-to-a-v2")].as_slice())
+    );
+
+    // Direction 2: Rotate A once more and verify A -> B initiator handshake under `a_key_v3`.
+    let a_key_v3 = NodeKeyPair::new();
+    assert!(a_ep.set_node_key(a_key_v3.clone()));
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_key_v3.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    let init_a = a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"a-to-b-v3"[..])],
+    )]));
+    let resp_b = b_ep.recv(only_to_peer(&init_a.to_peers, a_peer, "A->B v3 init"));
+    let data_a = a_ep.recv(only_to_peer(&resp_b.to_peers, b_peer, "B->A v3 resp"));
+    let recv_b = b_ep.recv(only_to_peer(&data_a.to_peers, a_peer, "A->B v3 data"));
+    assert_eq!(
+        recv_b.to_local.get(&b_peer).map(|p| p.as_slice()),
+        Some([pad16(b"a-to-b-v3")].as_slice())
+    );
+}

@@ -1,0 +1,215 @@
+# Keelscale
+
+Pure-Rust, statically linked Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), and DERP v2 + STUN relay (`keel-derper`) engineered for Linux hosts, embedded routers (including OpenWrt ARM64 / x86_64 without kernel `kmod-wireguard`), and userspace networking deployments.
+
+## Key Capabilities
+
+- **Single Static BusyBox Binary (`keelscaled` / `keel` / `keel-derper`) & OpenWrt Packaging**:
+  - One statically linked `musl` binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon) and compiles cleanly for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
+  - Ships pure-Python deterministic OpenWrt 25.12+ `.apk` (`apk-tools v2`) and OpenWrt 24.10 `.ipk` packaging via [scripts/package-openwrt.sh](scripts/package-openwrt.sh) and [packaging/openwrt/keelscale/Makefile](packaging/openwrt/keelscale/Makefile) without requiring Go `tailscale`, `ip-full`, or `kmod-wireguard`.
+  - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
+- **Userspace WireGuard Data Plane & Low-Memory Architecture**:
+  - Tiered release profile (`lto = "fat"`, cold CLI/control/TLS/HTTP crates `opt-level = "z"`, hot packet/crypto crates `opt-level = 3`, musl `.eh_frame` stripping via [scripts/linker/discard-eh-frame.ld](scripts/linker/discard-eh-frame.ld)), single-threaded CLI runtime, `512 KiB` daemon worker stacks, `PR_SET_THP_DISABLE`, and lazy dual `smoltcp` netstack initialization.
+  - Pure-Rust/asm `ring::aead` paired with a lock-free `SeqCst` spin-wait multi-core AEAD worker pool (`crates/ts_tunnel`), Linux `IFF_VNET_HDR` TUN GSO/GRO offload, bounded LIFO packet pooling (`crates/ts_packet`), `128`-packet batching in `crates/ts_dataplane`, Linux `UDP_GRO`/`UDP_SEGMENT` + `recvmmsg`/`sendmmsg` batching with sticky `IP_PKTINFO`/`IPV6_PKTINFO` source selection (`crates/ts_magicsock`), and pure-Tokio actors (`crates/ts_runtime`).
+- **Direct NAT Traversal & Private DERP Relay (`keel-derper`)**:
+  - Dual-slot `inactive_disco` probing, TSMP hot switchover, and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
+  - Embedded pure-Rust Tailscale DERP v2 (`:8443` `rustls` HTTP/1.1 upgrade) + RFC 5389 STUN (`:3478/udp`) relay server with non-symlink TLS certificate/key reload (`SIGHUP` and 30s poll) and fail-closed client admission via `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`.
+- **Linux Policy Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
+  - Loop-prevention `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`) across control HTTP, DNS, STUN, outbound forwarder dials, and PeerAPI DoH.
+  - Pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`) policy routing (`table 5280`, RPDB priorities `5240..=5267`), sub-second `HostTamperSocket` self-healing, `--exit-node-allow-lan-access` (`rule 5260`), fail-closed IPv6 `blackhole ::/1` & `8000::/1` (plus `5267 unreachable` fallback when loopback IPv6 is disabled), and pure-Rust `keel cleanup-net`.
+  - Host Split-DNS for `systemd-resolved` (`resolvectl`) and OpenWrt `dnsmasq` (`--conf-dir`), TUN-bound Exit-Node PeerAPI DoH (`:53880`) with tailnet namespace isolation, control-pushed RFC 8484 encrypted DoH upstreams (`https://.../dns-query` + `SO_MARK` bootstrap lookup), and custom CA bundle support via `KEEL_EXTRA_CA_PEM`.
+
+## Architecture & Repository Layout
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data-plane pipeline, routing/fwmark invariants, DNS resolution paths, DERP admission model, and OpenWrt integration details.
+
+```text
+keelscale/
+├── src/                        # Unified BusyBox binary: main.rs, cli.rs, daemon.rs, derper/, ipc.rs, state.rs, resolv.rs
+├── crates/
+│   ├── keelscale-engine/       # High-level engine lifecycle, config, and status orchestration
+│   ├── ts_runtime/             # Pure-Tokio actor runtime, direct manager, multiderp, tun_actor, peerapi / DoH
+│   ├── ts_magicsock/           # UDP_GRO/UDP_SEGMENT, recvmmsg/sendmmsg batching, PKTINFO, Disco & STUN
+│   ├── ts_dataplane/           # WireGuard dataplane loop & 128-packet coalescing
+│   ├── ts_tunnel/              # Noise/WireGuard handshake, replay protection, ring-aead & multi-core AEAD
+│   ├── ts_host_net/            # Pure-Rust Linux RTNETLINK routes, table 5280 rules, IPv6 blackhole & Split-DNS
+│   ├── ts_router/              # Overlay & underlay packet routers (BART + peer map)
+│   ├── ts_forwarder/           # Marked outbound exit-node TCP/UDP forwarder
+│   ├── ts_transport/           # Async TUN (`tun` feature, Linux IFF_VNET_HDR) & batch transport
+│   └── ts_*                    # Packet pool, control-plane client, HTTP/TLS/DoH utilities, BART packetfilter, DERP
+├── packaging/
+│   ├── openwrt/keelscale/      # OpenWrt Makefile & uci-defaults for pure-keelscale .apk/.ipk packages
+│   └── headscale/              # Reference Headscale config.yaml, derp.yaml, and acl.example.hujson
+├── scripts/
+│   ├── e2e/                    # 15-step Docker end-to-end test suite against Headscale + real TUN devices
+│   ├── init/                   # systemd, OpenRC, and OpenWrt procd service definitions
+│   ├── linker/                 # Linker script for musl .eh_frame stripping
+│   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
+│   ├── ci-asan.sh              # AddressSanitizer test runner for FFI/syscall crates
+│   ├── ci-fuzz.sh              # libFuzzer + ASan runner for 14 fuzz targets
+│   ├── ci-miri.sh              # Miri UB/data-race runner for pure-Rust `unsafe` crates
+│   ├── fleet.env.example       # Template for external fleet inventory (`scripts/fleet.env` or `private/fleet.env`)
+│   ├── tailnet-smoke.sh        # Multi-host tailnet health, DERP/STUN, RSS & audit gate
+│   ├── deploy-fleet.sh         # Staged SHA-256-verified rollout (canary -> vps -> routers -> derp)
+│   ├── onboard-node.sh         # One-command onboarding across systemd, OpenRC, and OpenWrt apk
+│   ├── hs-failover.sh          # Control-plane failover/failback & DERP allowlist sync
+│   ├── verify-hs-backup.sh     # Air-gapped Docker Headscale cold-restore verifier
+│   ├── pre-commit-privacy.sh   # Pre-commit hook & repo scanner blocking secrets/private leaks
+│   ├── keelscale-switch.sh     # Coexistence switch / rollback helper with Go tailscaled
+│   └── package-openwrt.sh      # Pure-Python deterministic OpenWrt APK v2 & IPK builder
+├── docs/ARCHITECTURE.md        # Technical architecture & routing/DNS/DERP internals
+├── vendor/idna_adapter/        # Clean-room no_std ASCII/Punycode idna adapter without icu4x tables
+├── SECURITY.md                 # Vulnerability reporting policy and security boundaries
+└── CONTRIBUTING.md             # Build, lint, test, fuzz, and E2E contribution guidelines
+```
+
+## Build & Test
+
+```sh
+# Workspace unit and integration tests
+cargo test --locked -p keelscale --bins --tests
+cargo test --locked -p keelscale --bins --tests --features portmapper
+cargo test --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart --all-features
+cargo test --locked -p keelscale_router -p keelscale_control_serde -p keelscale_packet -p keelscale_derp -p keelscale_keys -p keelscale_disco_protocol -p keelscale_metrics
+cargo test --locked -p keelscale_netstack_smoltcp
+cargo test --locked -p keelscale_netstack_smoltcp --all-features
+cargo test --locked -p keelscale_dataplane -p keelscale_host_net -p keelscale_netmon -p keelscale_netcheck -p keelscale-engine --lib
+cargo test --locked -p keelscale-engine --features tun,portmapper,ring-aead,network-monitor
+cargo test --locked -p keelscale_forwarder
+cargo test --locked -p keelscale_http_util --all-features --lib --test pinned_handshake
+cargo test --locked -p keelscale_transport --all-features --lib --test tun_integration
+cargo test --locked -p keelscale_control --lib --test noise_ik_transcript_kat
+cargo test --locked -p keelscale_tunnel --features ring-aead
+cargo test --locked -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor --lib
+cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1
+cargo test --locked -p keelscale_portmapper
+
+# Cross-compile static Linux musl binaries (configured in .cargo/config.toml)
+cargo build --release --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+
+# Offline 15-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
+KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
+KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2e/run.sh
+
+# OpenWrt package build from a prebuilt static binary
+sh scripts/package-openwrt.sh \
+  --bin target/aarch64-unknown-linux-musl/release/keelscaled \
+  --arch aarch64_cortex-a53 \
+  --version 0.8.7 \
+  --release 1 \
+  --out-dir dist
+```
+
+## CLI Quick Reference
+
+### `keelscaled` (Daemon)
+
+```sh
+keelscaled \
+  --state-dir /var/lib/keelscale \
+  --socket /var/run/keelscale/keelscaled.sock \
+  --tun keel0 \
+  --port 41641
+# Optional: --mtu <1280..=1408> (default 1280), --userspace-networking, --preferred-derp <region_id>, --log-level info
+```
+
+**Environment Variables & Linux Notes:**
+
+- `KEEL_AUTHKEY` / `TS_AUTHKEY`: Auth key read by `keel up` (or `keelscaled` bootstrap; never pass secrets in CLI arguments).
+- `KEEL_EXTRA_CA_PEM`: Optional PEM CA bundle path (`<= 1 MiB`) additively trusted on top of `webpki-roots` for self-hosted control servers and private RFC 8484 DoH endpoints (`TS_RS_EXTRA_CA_PEM` is supported as a legacy fallback).
+- Linux routing & fwmark: `keelscaled` manages policy routing in routing table `5280` (RPDB rules `5240..=5267`) and marks exempt underlay control/STUN/DERP/DNS sockets with `SO_MARK = 0x90000` so underlay traffic does not loop through the tunnel.
+- Private DERP priority: Custom DERP regions with `region_id >= 900` are prioritized as Tier-1 relays when reachable.
+
+### `keel` (Control CLI)
+
+```sh
+# Defaults to https://controlplane.tailscale.com when --login-server is omitted
+KEEL_AUTHKEY="<auth-key>" keel up \
+  --login-server https://hs.example.com \
+  --hostname <node-name> \
+  --accept-routes \
+  --snat-subnet-routes=false \
+  --advertise-routes 192.168.10.0/24
+  # Exit-node flags: --advertise-exit-node, --exit-node <peer|none>, --exit-node-allow-lan-access[=true|false]
+  # DERP pin:        --preferred-derp <id|auto|none|0>
+  # Re-auth:         --force-reauth (rotates NodeKey using KEEL_AUTHKEY / TS_AUTHKEY)
+
+keel set [--hostname <name>] [--advertise-tags <tags|none>] [--advertise-routes <cidrs|none>] \
+  [--accept-routes[=true|false]] [--accept-dns[=true|false]] [--snat-subnet-routes[=true|false]] \
+  [--advertise-exit-node[=true|false]] [--exit-node <peer|none>] [--exit-node-allow-lan-access[=true|false]] \
+  [--preferred-derp <id|auto|none|0>] [--shields-up[=true|false]]
+
+keel down
+keel status [--json]
+keel ip [-4|--ipv4] [-6|--ipv6] [-1|--one] [--json] [peer]
+keel whois [--json] <ip[:port]>
+keel debug drops [--json] [--clear]
+keel netcheck [--json] [--cached]
+keel ping <target> [-c|--count 4] [--timeout 3]
+keel migrate-state --from /etc/tailscale/tailscaled.state --to /etc/keelscale [--hostname <name>] [--force]
+keel cleanup-net [--tun keel0]
+keel version
+```
+
+### `keelscaled derper` / `keel derper` / `keel-derper` (Built-In DERP v2 + STUN Server)
+
+Run an embedded pure-Rust Tailscale DERP v2 (`:8443` TLS + HTTP/1.1 `/derp` upgrade) and RFC 5389 STUN (`:3478/udp`) relay from the same static binary (or symlink `/usr/local/bin/keel-derper` for `argv[0]` dispatch):
+
+```sh
+sudo keel-derper \
+  --listen [::]:8443 \
+  --stun-listen [::]:3478 \
+  --cert-path /etc/derper/certs/derp.example.com.crt \
+  --key-path /etc/derper/certs/derp.example.com.key \
+  --server-key-path /etc/derper/derper.key \
+  --authorized-keys-file /etc/derper/authorized_keys
+# Reload TLS cert/key and authorized NodePublicKey allowlist via SIGHUP (plus 30s mtime/inode poll)
+sudo kill -HUP "$(pidof keel-derper)"
+```
+
+- `--cert-path` and `--key-path` require regular PEM files (symlinks are rejected).
+- When running an authenticated relay, always configure `--authorized-keys-file` (`nodekey:<hex>` allowlist) and/or `--verify-socket` (local `keelscaled` Unix socket). Leaving both unset runs an open relay and logs a startup warning.
+- Helper receivers under `scripts/control/` (`derp-recv-authorized-keys` and `derp-recv-cert`) provide stdin-validated atomic allowlist and TLS certificate/key installation with `SIGHUP` reloads for remote relays.
+- Reference Headscale control-plane and ACL examples are available under [packaging/headscale/config.yaml](packaging/headscale/config.yaml), [packaging/headscale/derp.yaml](packaging/headscale/derp.yaml), and [packaging/headscale/policies/acl.example.hujson](packaging/headscale/policies/acl.example.hujson).
+
+## Fleet Operations & Disaster Recovery
+
+Generic deployment, smoke-testing, failover, onboarding, and cold-restore scripts live under `scripts/` and keep private hostnames/IPs out of Git via a gitignored inventory file. Copy [scripts/fleet.env.example](scripts/fleet.env.example) to `scripts/fleet.env` (or `private/fleet.env`, or point `KEEL_FLEET_ENV` at an external file) with mode `0600`:
+
+```sh
+cp scripts/fleet.env.example scripts/fleet.env && chmod 0600 scripts/fleet.env
+# Install pre-commit + commit-msg leak guards (enforces private/leak-patterns.txt when private/ exists)
+sh scripts/pre-commit-privacy.sh --install-hook
+```
+
+| Script | Purpose |
+|---|---|
+| [scripts/tailnet-smoke.sh](scripts/tailnet-smoke.sh) | Multi-host health gate (`--quick`, `--verbose`, `--exclude n1,n2`): control `/health`, standby sync & off-host backup freshness, custom DERP HTTPS/STUN checks, TLS expiry, peer ping telemetry, `keelscaled` RSS/FD/UDP-drop audit, OpenWrt `apk` + split-DNS verification, and VPS SSH auth checks |
+| [scripts/deploy-fleet.sh](scripts/deploy-fleet.sh) | Idempotent SHA-256-verified staged rollout (`--stage canary\|vps\|routers\|derp\|all`, `--nodes`, `--exclude`, `--dry-run`, `--skip-smoke`) supporting OpenWrt native `.apk` upgrades and automatic health-gated rollback |
+| [scripts/onboard-node.sh](scripts/onboard-node.sh) | Single-command node provisioning (`--ssh <target> --name <host>`) across `systemd`, OpenRC, and OpenWrt `apk` using `SHA256SUMS` verification and stdin-only `KEEL_AUTHKEY` handoff |
+| [scripts/hs-failover.sh](scripts/hs-failover.sh) | Headscale DNS failover/failback automation (`status`, `failover`, `failback`, `sync-derp-keys`) with split-brain guards and remote DERP allowlist synchronization |
+| [scripts/verify-hs-backup.sh](scripts/verify-hs-backup.sh) | Air-gapped `--network none` Headscale backup verifier (`SHA-256`, SQLite integrity & foreign-key checks, archive traversal guards, `configtest`, live `serve` validation, and RTO timing) |
+| [scripts/pre-commit-privacy.sh](scripts/pre-commit-privacy.sh) | Pre-commit, pre-merge-commit & commit-msg secret/privacy guard (`--all` to audit tracked files & reachable commits, `--require-patterns` / `KEEL_PRIVACY_PATTERNS` for fail-closed external rule sets, `--install-hook` to install Git hooks) |
+
+## Scope, Non-Goals, and Control-Plane Direction
+
+- **Project Scope**: Pure-Rust, statically linked (`musl`) Linux and OpenWrt (`fw4`/`procd`/`dnsmasq`, Alpine `OpenRC`, `systemd`) Tailscale/Headscale-compatible data-plane daemon (`keelscaled`), CLI (`keel`), and authenticated DERP v2 + STUN relay (`keel-derper`) requiring zero kernel WireGuard modules or `ip-full`.
+- **Explicit Non-Goals**:
+  - Desktop or mobile client apps / GUIs (Windows, macOS, iOS, Android) and OpenWrt LuCI web UI plugins.
+  - Interactive browser OAuth/OIDC/SSO login flows and Tailscale SaaS-specific features (Taildrop, Funnel, Serve, built-in Tailscale SSH server, Tailnet Lock).
+  - Cloning a stateful, database-backed, multi-tenant Headscale server (SQLite/Postgres, gRPC/REST management APIs, user/account lifecycle).
+- **Control-Plane Direction**: Keelscale targets upstream Headscale for coordination today. Any future built-in coordination subcommand will follow a **zero-database declarative (GitOps) model**—serving a single static tailnet/ACL manifest with atomic `SIGHUP` reload—rather than imitating a stateful database-driven control server.
+- **Contributions**: Bug reports, security fixes, and focused patches within the scope above are welcome; please open an Issue to align on design before submitting large feature PRs.
+
+## Documentation
+
+- [Architecture Overview](docs/ARCHITECTURE.md)
+- [Changelog](CHANGELOG.md)
+- [Security Policy](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
+
+## License
+
+BSD-3-Clause. See [LICENSE](LICENSE) for the full license text and [NOTICE](NOTICE) for upstream lineage (`tailscale/tailscale-rs` → `GeiserX/tailscale-rs` → Keelscale), bundled component notices (`dudect-bencher`, `ring`, `gaissmai/bart`, `vendor/idna_adapter`), and trademark disclaimers.
+
+Keelscale is an independent BSD-3-Clause project and is not affiliated with, endorsed by, or sponsored by Tailscale Inc. "Tailscale" and "WireGuard" are trademarks of their respective owners (see [NOTICE](NOTICE)).

@@ -1,0 +1,584 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  clippy-and-doc:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config python3 file
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy-doc
+
+      - name: Shell script, HuJSON, and privacy check
+        run: |
+          for f in \
+            scripts/*.sh \
+            scripts/control/* \
+            scripts/e2e/run.sh \
+            scripts/init/keelscaled.openrc \
+            scripts/init/keelscaled.procd \
+            scripts/init/keel-derper.openrc \
+            packaging/openwrt/keelscale/files/99-keelscale.uci-defaults; do
+            [ -f "$f" ] || { echo "Missing expected shell script: $f" >&2; exit 1; }
+            sh -n "$f"
+          done
+          sh scripts/pre-commit-privacy.sh --all
+          python3 -c '
+          import glob, json, pathlib, re
+          comment_re = re.compile(r"(\"(?:\\.|[^\"\\])*\")|//[^\n]*|/\*[\s\S]*?\*/")
+          comma_re = re.compile(r"(\"(?:\\.|[^\"\\])*\")|,\s*(?=[}\]])")
+          for path in sorted(glob.glob("packaging/headscale/policies/*.hujson") + glob.glob("scripts/e2e/*.hujson")):
+              raw = pathlib.Path(path).read_text(encoding="utf-8")
+              no_comments = comment_re.sub(lambda m: m.group(1) or "", raw)
+              clean = comma_re.sub(lambda m: m.group(1) or "", no_comments)
+              json.loads(clean)
+          '
+
+      - name: Clippy checks
+        run: |
+          cargo clippy --no-deps --workspace --locked --all-targets -- -D warnings
+          cargo clippy --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_router -p keelscale_packetfilter -p keelscale_bart -p keelscale_host_net -p keelscale_netmon -p keelscale_tunnel -p keelscale_derp -p keelscale_portmapper -p keelscale_transport -p keelscale_http_util -p keelscale_netstack_smoltcp --all-features --all-targets -- -D warnings
+          KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo clippy --no-deps --locked -p keelscale_control --all-features --all-targets -- -D warnings
+          cargo clippy --no-deps --locked -p keelscale-engine --features tun,portmapper,ring-aead,network-monitor --lib --tests -- -D warnings
+          cargo clippy --no-deps --locked -p keelscale --features portmapper --bins --tests -- -D warnings
+          cargo clippy --no-deps --locked -p keelscale_runtime --features tun,ring-aead,network-monitor --lib --tests -- -D warnings
+          cargo clippy --no-deps --locked -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor --lib --tests -- -D warnings
+
+      - name: Rustdoc checks
+        run: |
+          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_router -p keelscale_packetfilter -p keelscale_bart -p keelscale_control_serde -p keelscale_control -p keelscale_packet -p keelscale_tunnel -p keelscale_transport -p keelscale_http_util -p keelscale_derp -p keelscale_keys -p keelscale_metrics -p keelscale_disco_protocol -p keelscale_netstack_smoltcp -p keelscale_dataplane -p keelscale_forwarder -p keelscale_host_net -p keelscale_netcheck -p keelscale_netmon -p keelscale_magicsock -p keelscale_portmapper -p keelscale-engine -p keelscale_runtime
+          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart -p keelscale_transport -p keelscale_http_util -p keelscale_netstack_smoltcp --all-features
+          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale-engine -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor
+
+  feature-matrix:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: feature-matrix
+
+      - name: Feature-matrix cargo check
+        run: |
+          cargo check --locked -p keelscale_runtime -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart -p keelscale-engine --no-default-features --tests
+          for feat in node peer serde peer,serde node,peer,serde; do
+            cargo check --locked -p keelscale_capability --no-default-features --features "$feat" --tests
+          done
+          cargo check --locked -p keelscale_packetfilter --no-default-features --features checking-filter,serde-state --tests
+          cargo check --locked -p keelscale_packetfilter --no-default-features --features bart,checking-filter,serde-state --tests
+          cargo check --locked -p keelscale_bart --no-default-features --features smallvec --tests
+          for feat in tun network-monitor portmapper tun,ring-aead,network-monitor; do
+            cargo check --locked -p keelscale_runtime --no-default-features --features "$feat" --tests
+          done
+          cargo check --locked -p keelscale-engine --no-default-features --features portmapper --tests
+          cargo check --locked -p keelscale-engine --no-default-features --features network-monitor --tests
+          cargo check --locked -p keelscale --features portmapper --tests
+          cargo check --locked -p keelscale_packet -p keelscale_transport -p keelscale_netstack_smoltcp --no-default-features
+          cargo check --locked -p keelscale_transport --no-default-features --features serde
+
+  unit-tests-core:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: unit-core
+
+      - name: Core crate unit tests
+        run: |
+          cargo test --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart -p keelscale_netstack_smoltcp --all-features
+          cargo test --locked -p keelscale_http_util --all-features --lib --test pinned_handshake
+          cargo test --locked -p keelscale_transport --all-features --lib --test tun_integration
+          cargo test --locked -p keelscale_router -p keelscale_control_serde -p keelscale_netstack_smoltcp -p keelscale_packet -p keelscale_derp -p keelscale_keys -p keelscale_disco_protocol -p keelscale_metrics -p keelscale_forwarder -p keelscale_portmapper
+          cargo test --locked -p keelscale_packet --features std
+          cargo test --locked -p keelscale_dataplane -p keelscale_host_net -p keelscale_netmon -p keelscale_netcheck --lib
+          cargo test --locked -p keelscale_control --lib --test noise_ik_transcript_kat
+          cargo test --locked -p keelscale_tunnel --features ring-aead
+          cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1
+
+  unit-tests-runtime:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: unit-runtime
+
+      - name: Runtime, engine, and CLI tests
+        run: |
+          cargo test --locked -p keelscale --bins --tests
+          cargo test --locked -p keelscale --bins --tests --features portmapper
+          cargo test --locked -p keelscale-engine --lib
+          cargo test --locked -p keelscale-engine --features tun,portmapper,ring-aead,network-monitor
+          cargo test --locked -p keelscale_runtime --no-default-features --lib
+          cargo test --locked -p keelscale_runtime --no-default-features --features tun,ring-aead,network-monitor --lib
+          cargo test --locked -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor --lib
+
+  build-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            arch_prefix: x86_64-linux-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            arch_prefix: aarch64-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools musl-dev file python3
+          sudo ln -sf /usr/bin/ar "/usr/local/bin/${{ matrix.arch_prefix }}-ar"
+          command -v "${{ matrix.arch_prefix }}-gcc" >/dev/null 2>&1 || \
+            sudo ln -sf /usr/bin/musl-gcc "/usr/local/bin/${{ matrix.arch_prefix }}-gcc"
+          command -v "${{ matrix.arch_prefix }}-gcc"
+          command -v "${{ matrix.arch_prefix }}-ar"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          shared-key: musl-${{ matrix.target }}
+
+      - name: Build static musl release binary
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Validate and stage static binary
+        run: |
+          set -eu
+          BIN="target/${{ matrix.target }}/release/keelscaled"
+          test -f "$BIN"
+          SZ=$(wc -c < "$BIN" | tr -d ' ')
+          echo "Size: ${SZ} bytes"
+          test "$SZ" -gt 0 && test "$SZ" -le 26214400
+          INFO=$(file -b "$BIN")
+          echo "File: $INFO"
+          echo "$INFO" | grep -q 'ELF 64-bit'
+          echo "$INFO" | grep -q 'static'
+          rm -rf dist
+          mkdir -p dist
+          cp -f "$BIN" "dist/keelscaled-${{ matrix.target }}"
+          chmod +x "dist/keelscaled-${{ matrix.target }}"
+          CARGO_VER=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+          test -n "$CARGO_VER"
+          case "${GITHUB_REF:-}" in
+            refs/tags/v*)
+              TAG_VER="${GITHUB_REF_NAME#v}"
+              if [ "$TAG_VER" != "$CARGO_VER" ]; then
+                echo "ERROR: tag version '$TAG_VER' ($GITHUB_REF_NAME) does not match Cargo.toml version '$CARGO_VER'" >&2
+                exit 1
+              fi
+              PKG_VER="$TAG_VER"
+              ;;
+            *)
+              PKG_VER="$CARGO_VER"
+              ;;
+          esac
+          OW_VER=$(printf '%s' "$PKG_VER" | sed -E 's/-([A-Za-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+          MAKE_VER=$(awk -F':=' '/^PKG_VERSION:=/{print $2; exit}' packaging/openwrt/keelscale/Makefile | sed -E 's/-([A-Za-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+          if [ "$MAKE_VER" != "$OW_VER" ]; then
+            echo "ERROR: OpenWrt Makefile PKG_VERSION '$MAKE_VER' does not match normalized version '$OW_VER'" >&2
+            exit 1
+          fi
+          case "${{ matrix.target }}" in
+            aarch64-unknown-linux-musl) OW_ARCH="aarch64_cortex-a53" ;;
+            x86_64-unknown-linux-musl)  OW_ARCH="x86_64" ;;
+          esac
+          sh scripts/package-openwrt.sh \
+            --bin "$BIN" \
+            --arch "$OW_ARCH" \
+            --version "$OW_VER" \
+            --release 1 \
+            --out-dir dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: bin-${{ matrix.target }}
+          path: |
+            dist/keelscaled-${{ matrix.target }}
+            dist/keelscale-*.apk
+            dist/keelscale_*.ipk
+          retention-days: 1
+          if-no-files-found: error
+
+  # Nightly-only soundness checks for the `unsafe` code. Deliberately NOT in `release.needs`: the nightly
+  # toolchain and Miri move faster than stable, so a toolchain-side false positive must not block a
+  # release. They still turn the run red on PRs and `main`. The nightly is pinned to a dated build so
+  # an upstream change cannot break CI unprompted; bump KEEL_NIGHTLY (miri, asan, and fuzz) deliberately.
+  miri:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      KEEL_NIGHTLY: nightly-2026-12-03
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.KEEL_NIGHTLY }}
+          components: miri, rust-src
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          toolchain: ${{ env.KEEL_NIGHTLY }}
+          shared-key: miri
+
+      - name: Miri (pure-Rust crates containing unsafe)
+        run: sh scripts/ci-miri.sh
+
+  asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KEEL_NIGHTLY: nightly-2026-12-03
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install sanitizer build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang llvm lld
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.KEEL_NIGHTLY }}
+          components: rust-src, llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          toolchain: ${{ env.KEEL_NIGHTLY }}
+          shared-key: asan
+
+      - name: AddressSanitizer (FFI-heavy crates)
+        run: sh scripts/ci-asan.sh
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KEEL_NIGHTLY: nightly-2026-12-03
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_DIR: target/fuzz
+      FUZZ_RUNS: "1000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install fuzz build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang llvm lld
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.KEEL_NIGHTLY }}
+          components: rust-src, llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          toolchain: ${{ env.KEEL_NIGHTLY }}
+          shared-key: fuzz
+          key: ${{ hashFiles('crates/*/fuzz/Cargo.lock') }}
+          cache-all-crates: true
+
+      - name: Build fuzz targets & replay seed corpora (libFuzzer + ASan)
+        run: sh scripts/ci-fuzz.sh
+
+  # Offline end-to-end test: a real Headscale + two real `keelscaled` nodes (kernel TUN mode, containers
+  # with NET_ADMIN + /dev/net/tun) on a private network (scripts/e2e/run.sh). Needs Docker and image
+  # pulls, so a registry hiccup can fail it; like miri/asan it is deliberately NOT in `release.needs`.
+  # The daemon here is built with the test-only `e2e-insecure` feature (plain-HTTP control plane); it is
+  # never uploaded as an artifact, so it can never be mistaken for a release binary.
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools musl-dev file python3
+          sudo ln -sf /usr/bin/ar /usr/local/bin/x86_64-linux-musl-ar
+          command -v x86_64-linux-musl-gcc >/dev/null 2>&1 || \
+            sudo ln -sf /usr/bin/musl-gcc /usr/local/bin/x86_64-linux-musl-gcc
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: musl-e2e
+
+      - name: Build static musl keelscaled with the test-only e2e-insecure feature
+        env:
+          KEELSCALE_ALLOW_INSECURE_BUILD: "1"
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
+          install -D "target/x86_64-unknown-linux-musl/release/keelscaled" "$RUNNER_TEMP/e2e/keelscaled"
+
+      - name: Offline end-to-end test (Headscale + TUN nodes, data plane, self-heal, DERP, force-reauth, MagicDNS, live ACL, NoSNAT subnet router)
+        run: KEELSCALED_BIN="$RUNNER_TEMP/e2e/keelscaled" sh scripts/e2e/run.sh
+
+  release:
+    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, build-musl]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Clean previous staged release files
+        run: rm -rf dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Bundle license notices & generate SHA256SUMS
+        run: |
+          set -eu
+          chmod +x dist/keelscaled-*
+          cp -f LICENSE NOTICE dist/
+          (cd dist && sha256sum keelscaled-* keelscale-*.apk keelscale_*.ipk LICENSE NOTICE > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          case "$TAG" in
+            v*-*) IS_PRERELEASE="true" ;;
+            v*)   IS_PRERELEASE="false" ;;
+            *)    echo "unexpected release tag '$TAG'" >&2; exit 1 ;;
+          esac
+          set -- \
+            dist/keelscaled-x86_64-unknown-linux-musl \
+            dist/keelscaled-aarch64-unknown-linux-musl \
+            dist/keelscale-*.apk \
+            dist/keelscale_*.ipk \
+            dist/LICENSE \
+            dist/NOTICE \
+            dist/SHA256SUMS
+          test "$#" -eq 9
+          for f in "$@"; do
+            test -f "$f"
+          done
+
+          retry_gh() {
+            attempt=1
+            while :; do
+              rc=0
+              "$@" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              if [ "$attempt" -ge 3 ]; then
+                return "$rc"
+              fi
+              sleep $((attempt * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+
+          ERR_FILE=$(mktemp)
+          trap 'rm -f "$ERR_FILE"' EXIT
+
+          view_attempt=1
+          while :; do
+            view_rc=0
+            VIEW_OUT=$(gh release view --json isDraft --jq .isDraft -- "$TAG" 2>"$ERR_FILE") || view_rc=$?
+            if [ "$view_rc" -eq 0 ]; then
+              case "$VIEW_OUT" in
+                true|false)
+                  DRAFT="$VIEW_OUT"
+                  break
+                  ;;
+                *)
+                  echo "unexpected isDraft output for '$TAG': '$VIEW_OUT'" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+            ERR_TEXT=$(cat "$ERR_FILE")
+            case "$ERR_TEXT" in
+              *"release not found"*)
+                DRAFT="not_found"
+                break
+                ;;
+            esac
+            if [ "$view_attempt" -ge 3 ]; then
+              printf '%s\n' "$ERR_TEXT" >&2
+              exit "$view_rc"
+            fi
+            sleep $((view_attempt * 2))
+            view_attempt=$((view_attempt + 1))
+          done
+
+          if [ "$DRAFT" = "not_found" ]; then
+            create_attempt=1
+            while :; do
+              create_rc=0
+              CREATE_OUT=$(gh release create --draft --title "$TAG" --prerelease="$IS_PRERELEASE" --verify-tag --generate-notes -- "$TAG" 2>&1) || create_rc=$?
+              if [ "$create_rc" -eq 0 ]; then
+                printf '%s\n' "$CREATE_OUT"
+                DRAFT="true"
+                break
+              fi
+              check_rc=0
+              DRAFT_AFTER=$(gh release view --json isDraft --jq .isDraft -- "$TAG" 2>/dev/null) || check_rc=$?
+              if [ "$check_rc" -eq 0 ]; then
+                case "$DRAFT_AFTER" in
+                  true|false)
+                    DRAFT="$DRAFT_AFTER"
+                    break
+                    ;;
+                esac
+              fi
+              if [ "$create_attempt" -ge 3 ]; then
+                printf '%s\n' "$CREATE_OUT" >&2
+                exit "$create_rc"
+              fi
+              sleep $((create_attempt * 2))
+              create_attempt=$((create_attempt + 1))
+            done
+          fi
+
+          for f in "$@"; do
+            retry_gh gh release upload --clobber -- "$TAG" "$f"
+          done
+
+          ASSET_COUNT=$(retry_gh gh release view --json assets --jq '.assets | length' -- "$TAG")
+          case "$ASSET_COUNT" in
+            ''|*[!0-9]*)
+              echo "unexpected asset count output for '$TAG': '$ASSET_COUNT'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$ASSET_COUNT" -lt 9 ]; then
+            echo "expected at least 9 uploaded release assets, got '$ASSET_COUNT'" >&2
+            exit 1
+          fi
+
+          if [ "$DRAFT" = "true" ]; then
+            retry_gh gh release edit --draft=false --prerelease="$IS_PRERELEASE" --verify-tag -- "$TAG"
+          fi

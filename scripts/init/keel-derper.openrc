@@ -1,0 +1,39 @@
+#!/sbin/openrc-run
+
+name="keel-derper"
+description="Keelscale pure-Rust DERP + STUN relay"
+command="/usr/local/bin/keel-derper"
+procname="keel-derper"
+command_args="--cert-path /etc/derper/certs/derp.example.com.crt --key-path /etc/derper/certs/derp.example.com.key --server-key-path /etc/derper/derper.key --authorized-keys-file /etc/derper/authorized_keys"
+command_background="yes"
+pidfile="/run/keel-derper.pid"
+output_log="/var/log/keel-derper.log"
+error_log="/var/log/keel-derper.err"
+extra_started_commands="reload"
+
+depend() {
+    need net
+}
+
+start_pre() {
+    checkpath --directory --mode 0700 /etc/derper
+    checkpath --file --mode 0600 /var/log/keel-derper.log
+    checkpath --file --mode 0600 /var/log/keel-derper.err
+    for logf in /var/log/keel-derper.log /var/log/keel-derper.err; do
+        if [ -f "$logf" ] && [ ! -L "$logf" ] && [ "$(wc -c < "$logf")" -gt 5242880 ]; then
+            (
+                umask 077
+                tmp=$(mktemp "${logf}.XXXXXX") && \
+                    tail -c 1048576 "$logf" > "$tmp" && \
+                    chmod 0600 "$tmp" && \
+                    mv -f "$tmp" "$logf" || rm -f "${tmp:-}"
+            )
+        fi
+    done
+}
+
+reload() {
+    ebegin "Reloading ${name} TLS certificate and authorized node keys"
+    start-stop-daemon --signal HUP --exec "${command}" --name "${procname}" --pidfile "${pidfile}"
+    eend $?
+}

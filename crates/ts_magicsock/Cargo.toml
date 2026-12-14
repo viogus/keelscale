@@ -1,0 +1,53 @@
+[package]
+name = "keelscale_magicsock"
+version.workspace = true
+description = "tailscale direct (disco) UDP underlay transport"
+categories = ["network-programming", "asynchronous"]
+keywords = ["tailscale", "disco", "magicsock", "nat", "transport"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_magicsock"
+[dependencies]
+# Our crates.
+ts_capability.workspace = true
+ts_disco_protocol.workspace = true
+ts_keys.workspace = true
+ts_metrics.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
+ts_transport.workspace = true
+
+# Unconditionally required dependencies.
+bytes.workspace = true
+# `if-addrs` enumerates the host's interface addresses (libc `getifaddrs` on POSIX, the
+# `windows-sys` IP-helper on Windows) so `self_endpoints` can advertise real global-unicast IPv6
+# interface addresses as local disco candidates when IPv6 is enabled. Pure syscall wrapper — pulls
+# only `libc`/`windows-sys`, no TLS stack (verified via `cargo tree`), keeping the egress path clean.
+if-addrs = "0.15"
+rand.workspace = true
+# Underlay socket buffers (`tune_socket_buffers`) and reuse-port binding for connected per-path
+# sockets (`connected.rs`). Already in the lockfile via tokio; "all" exposes `set_reuse_port`.
+socket2 = { version = "0.6", features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "rt", "time", "macros"] }
+tracing.workspace = true
+zerocopy = { workspace = true, features = ["std"] }
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
+# Darwin IP_DONTFRAG/recvmsg_x and Linux recvmmsg/recvfrom. Already in the lockfile.
+libc = "0.2"
+
+[dev-dependencies]
+# `test-util` provides the paused clock the receive-pump backoff tests run on.
+tokio = { workspace = true, features = ["full", "test-util"] }
+tracing-test.workspace = true
+
+[lints]
+workspace = true

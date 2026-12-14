@@ -1,0 +1,110 @@
+[package]
+name = "keelscale_control"
+version.workspace = true
+build = "build.rs"
+description = "tailscale control client"
+categories = ["api-bindings", "network-programming"]
+keywords = ["tailscale", "control"]
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_control"
+[dependencies]
+# Our crates.
+ts_bitset = { workspace = true, features = ["dynbitset"] }
+ts_capability = { workspace = true, features = ["node", "serde"] }
+ts_control_serde.workspace = true
+ts_http_util.workspace = true
+ts_keys.workspace = true
+ts_packet.workspace = true
+ts_packetfilter = { workspace = true, features = ["serde-state"] }
+ts_derp.workspace = true
+
+# Unconditionally required dependencies.
+base64.workspace = true
+blake2.workspace = true
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+noise-protocol = "0.2"
+x25519-dalek.workspace = true
+# SHA-256 over the canonical VIP-services JSON for `HostInfo.ServicesHash` (the c2n
+# `/vip-services` advertise signal). Already in the dep tree via `ts_http_util::tls` +
+# `tokio-rustls`'s `ring` provider, so this introduces NO new crypto backend
+# (ring-only — never aws-lc-rs / openssl).
+ring = "0.17"
+# Pure-Rust zstd decoder for the streaming map-poll responses. Go control answers every map poll
+# `Compress = "zstd"` framed (`direct.go`), so the map-poll frame reader decompresses each frame
+# before deserializing. Pure-Rust (no C zstd-sys / aws-lc / openssl / SIMD), preserving the
+# ring-only, musl-static posture. Decode-only: a reusable `DecompressContext` and frame header
+# parser from `zrip-decode` + `zrip-core` (with compression kept dev-only in `zrip`).
+zrip-core.workspace = true
+zrip-decode.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+ipnet = { workspace = true, features = ["serde"] }
+pin-project-lite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+static_assertions.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-util = { workspace = true, features = ["codec", "time"] }
+tracing.workspace = true
+url = { workspace = true, features = ["serde", "std"] }
+zerocopy.workspace = true
+zeroize.workspace = true
+
+# Required dependencies for the async_tokio feature.
+tokio-stream = { version = "0.1", optional = true, default-features = false, features = ["sync"] }
+# Jittered reconnect backoff for the map-poll loop (`ControlBackoff`, mirrors Go `util/backoff`);
+# only the `async_tokio` map-poll path uses it. `RngExt`/`rng()` is the same API the rest of the
+# stack uses (e.g. `ts_runtime`'s DERP backoff) — no new crypto/RNG backend.
+rand = { workspace = true, optional = true }
+
+# Unix-only: `uname(2)` for the `Hostinfo` OS-version + machine fields (Go fills these from
+# `unameMachine` / the kernel release). `std` does not expose `uname`, so it comes from `libc`.
+# Already in the dependency graph transitively, so declaring it directly adds no new crate.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Cross-implementation test reference in `noise::cipher::tests::nonce_is_big_endian`.
+chacha20poly1305.workspace = true
+# `test-util` provides the paused virtual clock (`#[tokio::test(start_paused = true)]`) the map-poll
+# read-watchdog tests use to fire the 120s timeout instantly.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "test-util"] }
+# The fake control server the send-site tests run against (`tokio::fake_control`): hyper's h2c
+# server half plus hyper-util's tokio glue and http-body-util to read the request bodies. All three
+# are already in the workspace graph (the root crate's SSH recording tests use the same server), and
+# none reaches a shipped build.
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+# `benches/netmap_decode.rs` and tests build zstd fixtures with `zrip::compress` (dev-only).
+divan.workspace = true
+proptest.workspace = true
+rand.workspace = true
+zrip.workspace = true
+
+[[bench]]
+name = "netmap_decode"
+harness = false
+required-features = ["async_tokio"]
+
+[features]
+default = ["async_tokio"]
+async_tokio = ["tokio/fs", "tokio/time", "dep:tokio-stream", "dep:rand"]
+
+# Allow derp connections to be made without verifying TLS certs. Only for use in tests.
+insecure-derp = ["ts_derp/insecure-for-tests"]
+# Allow control keys to be fetched over plain HTTP1 without TLS. Only for use in tests.
+insecure-keyfetch = []
+
+[lints]
+workspace = true

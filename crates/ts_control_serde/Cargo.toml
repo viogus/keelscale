@@ -1,0 +1,35 @@
+[package]
+name = "keelscale_control_serde"
+version.workspace = true
+description = "serde data types for tailscale control comms"
+categories = ["encoding", "api-bindings"]
+keywords = ["tailscale", "serde", "control"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_control_serde"
+[dependencies]
+# Our crates.
+ts_capability = { workspace = true, features = ["node", "serde"] }
+ts_keys = { workspace = true, features = ["serde"] }
+ts_packetfilter = { workspace = true, features = ["serde"] }
+
+# Unconditionally required dependencies.
+base64.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+ipnet = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_with.workspace = true
+serde_repr = "0.1"
+url = { workspace = true, features = ["serde"] }
+
+[lints]
+workspace = true

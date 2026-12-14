@@ -1,0 +1,36 @@
+[package]
+name = "keelscale_netmon"
+version.workspace = true
+description = "tailscale OS link-change monitor"
+categories = ["network-programming"]
+keywords = ["tailscale", "network", "netmon"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_netmon"
+[dependencies]
+# Deliberately minimal: ONLY tokio + tracing (plus `libc` on Linux). No external netlink/route/
+# netconfig crate. Keeps the OS-agnostic core (trait + debouncer + synthetic monitor) off the
+# ring-only egress graph while shipping the hand-rolled pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`)
+# monitor on Linux without adding any third-party crate to `Cargo.lock`.
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+# The debouncer tests drive a paused virtual clock (`tokio::time::pause`) so a 250 ms settle window
+# fires in virtual time, and `macros` supplies `#[tokio::test]`.
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+
+[lints]
+workspace = true

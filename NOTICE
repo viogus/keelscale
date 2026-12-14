@@ -1,0 +1,112 @@
+Keelscale
+=========
+
+Keelscale (`keelscaled` / `keel`) is licensed under the BSD 3-Clause License
+(see LICENSE).
+
+Upstream lineage
+----------------
+
+Keelscale is a derivative work. Its core protocol engine and the `ts_*`
+crates under `crates/` originate from:
+
+  tailscale/tailscale-rs        https://github.com/tailscale/tailscale-rs
+  (BSD-3-Clause, Copyright (c) 2026 Tailscale Inc & contributors)
+
+by way of the intermediate fork:
+
+  GeiserX/tailscale-rs          https://github.com/GeiserX/tailscale-rs
+  (BSD-3-Clause)
+
+The upstream copyright notice and license terms are preserved in LICENSE, as
+required by clause 1 and clause 2 of the BSD 3-Clause License.
+
+Modifications
+-------------
+
+Keelscale vendors and prunes the upstream crates and adds, among other things:
+the unified `keelscaled` / `keel` / `keel-derper` binary, a Headscale-oriented
+control-plane client, pure-Rust Linux RTNETLINK policy routing and TUN
+self-healing, Linux TUN GSO/GRO offload and UDP_GRO/UDP_SEGMENT batching,
+DNS/DoH split-DNS forwarding, a pure-Rust DERP v2 + STUN relay server, and
+OpenWrt APK/IPK packaging under `packaging/openwrt/`. The `keelscale*` package
+names are Keelscale's own renames of the upstream crates.
+
+Trademarks and non-affiliation
+------------------------------
+
+Keelscale is an independent, unofficial project. It is not associated with,
+endorsed by, or sponsored by Tailscale Inc.
+
+"Tailscale" is a trademark of Tailscale Inc. and is used here only to describe
+protocol interoperability and the upstream project this work builds upon.
+"WireGuard" is a registered trademark of Jason A. Donenfeld.
+
+Third-party dependencies and vendored notices
+---------------------------------------------
+
+Dependencies resolved through Cargo (see Cargo.lock) are distributed under
+their own licenses. `vendor/idna_adapter` is a clean-room replacement for the
+`idna_adapter` crate (BSD-3-Clause; see `vendor/idna_adapter/LICENSE`).
+
+1. dudect-bencher (MIT OR Apache-2.0)
+
+`crates/ts_tunnel/benches/dudect/mod.rs` derives its Welch's t-test benchmark
+harness from `dudect-bencher` 0.7.0 (Copyright (c) 2017-2023 Michael Rosenberg,
+dual-licensed under the MIT License or Apache License, Version 2.0):
+
+  Copyright (c) 2017-2023 Michael Rosenberg
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+2. ring cryptography notice (ISC / BoringSSL / OpenSSL)
+
+Release binaries statically link the `ring` cryptography crate, which incorporates
+code from BoringSSL and OpenSSL under ISC-style, BoringSSL, and OpenSSL
+licenses (see the `LICENSE` file in the upstream `ring` crate). This product
+includes software developed by the OpenSSL Project for use in the OpenSSL
+Toolkit (http://www.openssl.org/) and cryptographic software written by Eric
+Young (eay@cryptsoft.com).
+
+3. gaissmai/bart (MIT)
+
+`crates/ts_bart` and `crates/ts_bitset` include Rust ports of the balanced
+routing table (`bart`) and `bitset256` data structures from
+https://github.com/gaissmai/bart (Copyright (c) Karl Gaissmaier, licensed under
+the MIT License):
+
+  Copyright (c) Karl Gaissmaier
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.

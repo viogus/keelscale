@@ -1,0 +1,614 @@
+//! Bounded, panic-safe scoped worker pool for multi-core WireGuard transport AEAD.
+//!
+//! Spawns up to 3 helper threads lazily (for up to 4 total execution lanes including the caller)
+//! only when an actual batch meets [`PARALLEL_AEAD_THRESHOLD`]. All slice partitioning stays
+//! disjoint in memory and every worker is awaited cleanly via a stack RAII [`WaitGuard`] even if
+//! a task unwinds, preserving Rust's aliasing and lifetime invariants with zero external dependencies.
+
+use core::{cell::UnsafeCell, hint::spin_loop, marker::PhantomData, panic::AssertUnwindSafe};
+use std::{
+    any::Any,
+    panic::{catch_unwind, resume_unwind},
+    sync::{
+        Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread,
+};
+
+/// Minimum batch size before waking worker threads; smaller batches run faster inline on one core.
+pub(crate) const PARALLEL_AEAD_THRESHOLD: usize = 12;
+
+/// Maximum total execution lanes (1 caller + up to 3 helper threads). Keeps thread count/RSS lean
+/// on 2-core routers (MT7981B Cortex-A53) and 2-4 vCPU VPS nodes.
+const MAX_THREADS: usize = 4;
+const MAX_HELPER_THREADS: usize = MAX_THREADS - 1;
+const WORKER_STACK_BYTES: usize = 256 * 1024;
+/// Bounded spin iterations before parking on a `Condvar`. Short enough (~15-40 us on Cortex-A53)
+/// to leave idle CPU at 0.0% while eliminating `futex` sleep/wake latency during sustained bursts.
+const CALLER_SPIN_ITERS: u32 = 2048;
+const WORKER_SPIN_ITERS: u32 = 1024;
+
+#[derive(Clone, Copy)]
+struct Task {
+    run: unsafe fn(*const (), usize, *mut u8, usize, *mut u8),
+    env: *const (),
+    base_idx: usize,
+    a_ptr: *mut u8,
+    len: usize,
+    b_ptr: *mut u8,
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        unsafe fn noop(_: *const (), _: usize, _: *mut u8, _: usize, _: *mut u8) {}
+        Self {
+            run: noop,
+            env: core::ptr::null(),
+            base_idx: 0,
+            a_ptr: core::ptr::null_mut(),
+            len: 0,
+            b_ptr: core::ptr::null_mut(),
+        }
+    }
+}
+
+// SAFETY: `Task` is executed only while the dispatcher holds `&mut [A]`, `&mut [B]`, and `&F`
+// pinned on its stack under `WaitGuard`, with `A: Send`, `B: Send`, and `F: Sync`, across
+// pairwise disjoint sub-slices.
+unsafe impl Send for Task {}
+
+#[repr(align(64))]
+struct WorkerSlot {
+    generation: AtomicU64,
+    sleeping: AtomicBool,
+    shutdown: AtomicBool,
+    /// Written exclusively by the dispatcher before publishing a new `generation`, and read
+    /// exclusively by worker `idx` after observing that `generation` and before decrementing
+    /// `Shared::done.remaining` (which the dispatcher awaits before any subsequent write).
+    task: UnsafeCell<Task>,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+// SAFETY: `task` access is strictly single-writer/single-reader and non-overlapping, ordered by
+// `generation` (`Release`/`SeqCst` -> `Acquire`/`SeqCst`) on dispatch and `done.remaining`
+// (`SeqCst` -> `Acquire`) on completion. All other fields are `Sync`.
+unsafe impl Sync for WorkerSlot {}
+
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            sleeping: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            task: UnsafeCell::new(Task::default()),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct DoneState {
+    remaining: AtomicUsize,
+    caller_waiting: AtomicBool,
+    has_panic: AtomicBool,
+    mu: Mutex<Option<Box<dyn Any + Send>>>,
+    cv: Condvar,
+}
+
+impl DoneState {
+    fn new() -> Self {
+        Self {
+            remaining: AtomicUsize::new(0),
+            caller_waiting: AtomicBool::new(false),
+            has_panic: AtomicBool::new(false),
+            mu: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+struct Shared {
+    workers: [WorkerSlot; MAX_HELPER_THREADS],
+    done: DoneState,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            workers: core::array::from_fn(|_| WorkerSlot::new()),
+            done: DoneState::new(),
+        }
+    }
+
+    fn wait_until_done(&self) -> Option<Box<dyn Any + Send>> {
+        // Fast path: helpers run equal-sized chunks concurrently with the caller, so when the
+        // caller finishes chunk 0 the helpers are typically within tens of microseconds of done.
+        for _ in 0..CALLER_SPIN_ITERS {
+            if self.done.remaining.load(Ordering::Acquire) == 0 {
+                if !self.done.has_panic.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mut guard = self
+                    .done
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.done.has_panic.store(false, Ordering::Relaxed);
+                return guard.take();
+            }
+            spin_loop();
+        }
+        let mut guard = self
+            .done
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.done.caller_waiting.store(true, Ordering::SeqCst);
+        while self.done.remaining.load(Ordering::SeqCst) > 0 {
+            guard = self
+                .done
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        self.done.caller_waiting.store(false, Ordering::Relaxed);
+        self.done.has_panic.store(false, Ordering::Relaxed);
+        guard.take()
+    }
+}
+
+struct WaitGuard<'a> {
+    shared: &'a Shared,
+    waited: bool,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.waited {
+            drop(self.shared.wait_until_done());
+        }
+    }
+}
+
+fn worker_loop(shared: &'static Shared, idx: usize) {
+    let slot = &shared.workers[idx];
+    let mut last_seen_gen = 0u64;
+    loop {
+        let mut next_gen = slot.generation.load(Ordering::Acquire);
+        if next_gen == last_seen_gen {
+            for _ in 0..WORKER_SPIN_ITERS {
+                if slot.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                next_gen = slot.generation.load(Ordering::Acquire);
+                if next_gen != last_seen_gen {
+                    break;
+                }
+                spin_loop();
+            }
+        }
+        if next_gen == last_seen_gen {
+            let mut guard = slot
+                .mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.sleeping.store(true, Ordering::SeqCst);
+            loop {
+                if slot.shutdown.load(Ordering::SeqCst) {
+                    slot.sleeping.store(false, Ordering::Relaxed);
+                    return;
+                }
+                next_gen = slot.generation.load(Ordering::SeqCst);
+                if next_gen != last_seen_gen {
+                    break;
+                }
+                guard = slot
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            slot.sleeping.store(false, Ordering::Relaxed);
+            drop(guard);
+        }
+        last_seen_gen = next_gen;
+
+        // SAFETY: `generation` advanced with `SeqCst` after the dispatcher wrote `slot.task`,
+        // and the dispatcher will not overwrite `slot.task` until we decrement `done.remaining`.
+        let task = unsafe { *slot.task.get() };
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `task` points to a unique disjoint slice partition and live `Sync` closure
+            // guarded by the caller's `WaitGuard` until all workers decrement `remaining`.
+            unsafe { (task.run)(task.env, task.base_idx, task.a_ptr, task.len, task.b_ptr) };
+        }));
+
+        if let Err(payload) = result {
+            let mut guard = shared
+                .done
+                .mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(payload);
+            }
+            shared.done.has_panic.store(true, Ordering::Release);
+        }
+
+        if shared.done.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && shared.done.caller_waiting.load(Ordering::SeqCst)
+        {
+            // Acquire/release `done.mu` before notifying so `wait_until_done` can never miss the
+            // wakeup between observing `remaining > 0` and sleeping on `done.cv`.
+            let _guard = shared
+                .done
+                .mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(_guard);
+            shared.done.cv.notify_one();
+        }
+    }
+}
+
+struct DispatchGuard<'a>(&'a AtomicBool);
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) struct CryptoPool {
+    threads: usize,
+    dispatch_busy: AtomicBool,
+    shared: &'static Shared,
+}
+
+static POOL: OnceLock<Option<CryptoPool>> = OnceLock::new();
+
+impl CryptoPool {
+    /// Returns the process-wide AEAD worker pool, or `None` on single-core hosts or when
+    /// `KEEL_DISABLE_PARALLEL_AEAD=1`.
+    pub(crate) fn get() -> Option<&'static Self> {
+        POOL.get_or_init(|| {
+            if std::env::var("KEEL_DISABLE_PARALLEL_AEAD").as_deref() == Ok("1") {
+                return None;
+            }
+            let default_threads = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_THREADS);
+            let threads = std::env::var("KEEL_AEAD_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, MAX_THREADS))
+                .unwrap_or(default_threads);
+            Self::new(threads)
+        })
+        .as_ref()
+    }
+
+    fn new(threads: usize) -> Option<Self> {
+        let threads = threads.clamp(1, MAX_THREADS);
+        if threads <= 1 {
+            return None;
+        }
+        let helpers = threads - 1;
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        let mut spawned = 0usize;
+        for idx in 0..helpers {
+            match thread::Builder::new()
+                .name(format!("keel-aead-{idx}"))
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || worker_loop(shared, idx))
+            {
+                Ok(_) => spawned += 1,
+                Err(err) => {
+                    tracing::warn!(error = %err, worker = idx, "failed to spawn AEAD worker thread");
+                    break;
+                }
+            }
+        }
+        if spawned == 0 {
+            // Best-effort cleanup unreachable workers; `shared` was empty anyway.
+            return None;
+        }
+        Some(Self {
+            threads: spawned + 1,
+            dispatch_busy: AtomicBool::new(false),
+            shared,
+        })
+    }
+
+    /// Execute `f(index, &mut slice[index])` across up to `self.threads` lanes, preserving
+    /// completion barriers before returning.
+    pub(crate) fn for_each_mut<T, F>(&self, slice: &mut [T], f: F)
+    where
+        T: Send,
+        F: Fn(usize, &mut T) + Sync,
+    {
+        let mut dummy = vec![(); slice.len()];
+        self.for_each_zip_mut(slice, &mut dummy, |idx, item, ()| f(idx, item));
+    }
+
+    /// Execute `f(index, &mut a[index], &mut b[index])` in parallel on matching-length slices.
+    pub(crate) fn for_each_zip_mut<A, B, F>(&self, a: &mut [A], b: &mut [B], f: F)
+    where
+        A: Send,
+        B: Send,
+        F: Fn(usize, &mut A, &mut B) + Sync,
+    {
+        assert_eq!(a.len(), b.len(), "parallel slice lengths must match");
+        let len = a.len();
+        if len < 2 || self.threads <= 1 {
+            for (idx, (item_a, item_b)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+                f(idx, item_a, item_b);
+            }
+            return;
+        }
+
+        // Non-blocking atomic claim: cannot poison on panic, falls back inline when contended.
+        if self
+            .dispatch_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            for (idx, (item_a, item_b)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+                f(idx, item_a, item_b);
+            }
+            return;
+        }
+        let _dispatch_guard = DispatchGuard(&self.dispatch_busy);
+
+        // Adaptive lane count: waking 3 helpers for medium batches (< 48 packets) adds CFS
+        // wakeup jitter and preempts sibling RX/TUN tasks on 4-core routers without improving
+        // crypto latency. Scale lanes cleanly with batch size.
+        let active_lanes = if len < 48 {
+            self.threads.min(2)
+        } else if len < 96 {
+            self.threads.min(3)
+        } else {
+            self.threads
+        };
+        let chunk_size = len.div_ceil(active_lanes).max(1);
+        let first_len = chunk_size.min(len);
+        let (head_a, mut tail_a) = a.split_at_mut(first_len);
+        let (head_b, mut tail_b) = b.split_at_mut(first_len);
+        if tail_a.is_empty() {
+            for (idx, (item_a, item_b)) in head_a.iter_mut().zip(head_b.iter_mut()).enumerate() {
+                f(idx, item_a, item_b);
+            }
+            return;
+        }
+
+        unsafe fn invoke_zip<A, B, F: Fn(usize, &mut A, &mut B) + Sync>(
+            env: *const (),
+            base_idx: usize,
+            a_ptr: *mut u8,
+            len: usize,
+            b_ptr: *mut u8,
+        ) {
+            // SAFETY: caller ensures `env` points to live `F` and `(a_ptr, b_ptr)` point to
+            // unique disjoint `[A; len]` and `[B; len]` slices until `WaitGuard` completes.
+            let func = unsafe { &*env.cast::<F>() };
+            // SAFETY: `a_ptr` came from `ca.as_mut_ptr()` of a `&mut [A]` chunk of exactly `len`
+            // elements (see the task construction below), so it is non-null, aligned for `A`, and
+            // valid for `len` reads/writes; the chunk is disjoint from every other lane's chunk
+            // and from `slice_b`, so this `&mut` is unique until the caller's `WaitGuard` returns.
+            let slice_a = unsafe { core::slice::from_raw_parts_mut(a_ptr.cast::<A>(), len) };
+            // SAFETY: same argument as `slice_a`, for the `B` chunk (`b_ptr` from `cb.as_mut_ptr()`
+            // of a `&mut [B]` chunk with exactly `len` elements, disjoint from all other chunks).
+            let slice_b = unsafe { core::slice::from_raw_parts_mut(b_ptr.cast::<B>(), len) };
+            for (offset, (item_a, item_b)) in slice_a.iter_mut().zip(slice_b.iter_mut()).enumerate()
+            {
+                func(base_idx + offset, item_a, item_b);
+            }
+        }
+
+        let env_ptr = (&raw const f).cast::<()>();
+        let mut worker_tasks = [Task::default(); MAX_HELPER_THREADS];
+        let mut num_worker_tasks = 0usize;
+        let mut base_idx = first_len;
+
+        // Assign intermediate chunks to helper workers (`MAX_HELPER_THREADS` max), leaving the
+        // tail for chunk 0 or balanced chunks.
+        while !tail_a.is_empty() && num_worker_tasks < MAX_HELPER_THREADS {
+            let take = chunk_size.min(tail_a.len());
+            let (ca, next_a) = tail_a.split_at_mut(take);
+            let (cb, next_b) = tail_b.split_at_mut(take);
+            worker_tasks[num_worker_tasks] = Task {
+                run: invoke_zip::<A, B, F>,
+                env: env_ptr,
+                base_idx,
+                a_ptr: ca.as_mut_ptr().cast(),
+                len: take,
+                b_ptr: cb.as_mut_ptr().cast(),
+            };
+            num_worker_tasks += 1;
+            base_idx += take;
+            tail_a = next_a;
+            tail_b = next_b;
+        }
+
+        // `chunk_size = len.div_ceil(active_lanes)` and `active_lanes <= MAX_THREADS`, so
+        // `tail_a` and `tail_b` MUST be empty here.
+        debug_assert!(tail_a.is_empty() && tail_b.is_empty());
+
+        let _marker: PhantomData<(&mut [A], &mut [B], &F)> = PhantomData;
+        self.shared
+            .done
+            .remaining
+            .store(num_worker_tasks, Ordering::Release);
+
+        // Install WaitGuard BEFORE notifying workers so even a panic on chunk 0 waits for all
+        // started workers to finish accessing `slice_a` / `slice_b` / `f` before unwinding.
+        let mut wait_guard = WaitGuard {
+            shared: self.shared,
+            waited: false,
+        };
+        for (idx, task) in worker_tasks[..num_worker_tasks].iter().enumerate() {
+            let slot = &self.shared.workers[idx];
+            // SAFETY: exclusive writer — previous batch completed (`done.remaining == 0`), so
+            // worker `idx` will not read `slot.task` until `slot.generation` advances below.
+            unsafe {
+                *slot.task.get() = *task;
+            }
+            let next_gen = slot.generation.load(Ordering::Relaxed).wrapping_add(1);
+            slot.generation.store(next_gen, Ordering::SeqCst);
+            if slot.sleeping.load(Ordering::SeqCst) {
+                let _guard = slot
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                drop(_guard);
+                slot.cv.notify_one();
+            }
+        }
+
+        for (offset, (item_a, item_b)) in head_a.iter_mut().zip(head_b.iter_mut()).enumerate() {
+            f(offset, item_a, item_b);
+        }
+
+        wait_guard.waited = true;
+        if let Some(payload) = self.shared.wait_until_done() {
+            resume_unwind(payload);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn parallel_for_each_mut_updates_every_element_in_order() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        let mut items: Vec<usize> = (0..137).collect();
+        pool.for_each_mut(&mut items, |idx, val| {
+            *val = *val * 3 + idx;
+        });
+        for (idx, val) in items.iter().enumerate() {
+            assert_eq!(*val, idx * 4);
+        }
+    }
+
+    #[test]
+    fn parallel_for_each_zip_mut_processes_all_items_concurrently() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        let mut a = vec![10u64; 64];
+        let mut b = vec![20u64; 64];
+        let visited = AtomicUsize::new(0);
+        pool.for_each_zip_mut(&mut a, &mut b, |idx, x, y| {
+            *x += idx as u64;
+            *y += *x;
+            visited.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(visited.load(Ordering::Relaxed), 64);
+        for i in 0..64 {
+            assert_eq!(a[i], 10 + i as u64);
+            assert_eq!(b[i], 30 + i as u64);
+        }
+    }
+
+    #[test]
+    fn worker_panic_waits_for_all_lanes_and_propagates_cleanly() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        let completed = AtomicUsize::new(0);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let mut items = vec![0usize; 32];
+            pool.for_each_mut(&mut items, |idx, val| {
+                if idx == 18 {
+                    panic!("simulated worker panic");
+                }
+                *val = idx + 1;
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+        }));
+        assert!(res.is_err(), "worker panic must propagate to dispatcher");
+
+        // Subsequent dispatches on the same pool remain healthy and still run across multiple threads.
+        let caller_tid = std::thread::current().id();
+        let worker_hits = AtomicUsize::new(0);
+        let mut ok_items = vec![0usize; 16];
+        pool.for_each_mut(&mut ok_items, |idx, val| {
+            *val = idx + 7;
+            if std::thread::current().id() != caller_tid {
+                worker_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(ok_items[15], 22);
+        assert!(
+            worker_hits.load(Ordering::Relaxed) > 0,
+            "pool must continue dispatching across worker threads after a panic"
+        );
+    }
+
+    #[test]
+    fn dispatcher_panic_still_waits_for_workers_before_unwinding() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        let finished_workers = AtomicUsize::new(0);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let mut items = vec![0usize; 96];
+            pool.for_each_mut(&mut items, |idx, val| {
+                if idx == 2 {
+                    panic!("simulated chunk-0 panic");
+                }
+                if idx == 24 || idx == 48 || idx == 72 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                *val = idx + 1;
+                if idx >= 24 {
+                    finished_workers.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }));
+        assert!(res.is_err());
+        // Worker chunks (indices 24..96 = 72 items across all 3 helpers) all completed before
+        // WaitGuard allowed unwinding.
+        assert_eq!(finished_workers.load(Ordering::Relaxed), 72);
+    }
+
+    #[test]
+    fn spin_and_sleep_wake_transitions_never_lose_wakeup() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        for round in 0..80usize {
+            // Mix adaptive lane sizes (<48, 48..96, >=96) and insert periodic pauses to force
+            // workers through both the spin fast path and Condvar sleep/wake transitions.
+            let len = match round % 4 {
+                0 => 16,
+                1 => 48,
+                2 => 96,
+                _ => 128,
+            };
+            if round % 17 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let mut items = vec![0usize; len];
+            pool.for_each_mut(&mut items, |idx, val| {
+                *val = round * 1000 + idx;
+            });
+            for (idx, &val) in items.iter().enumerate() {
+                assert_eq!(val, round * 1000 + idx);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_worker_dispatch_only_wakes_needed_helpers() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        for len in [2usize, 3, 5] {
+            let mut items = vec![0usize; len];
+            pool.for_each_mut(&mut items, |idx, val| {
+                *val = idx + 11;
+            });
+            for (idx, &val) in items.iter().enumerate() {
+                assert_eq!(val, idx + 11);
+            }
+        }
+    }
+}

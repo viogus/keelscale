@@ -1,0 +1,1191 @@
+#!/bin/sh
+# One-command onboarding for a new Keelscale node (Linux systemd / Alpine OpenRC / OpenWrt apk).
+#
+# Automates:
+#   1. Remote arch / init / sudo capability preflight
+#   2. Artifact resolution & SHA256SUMS + ELF/APK verification (local cache or GitHub Release)
+#   3. Optional Headscale single-use preauth key minting (never printed or passed via argv)
+#   4. Atomic remote binary/init (or .apk) installation & service activation
+#   5. `keel up` registration with KEEL_AUTHKEY delivered strictly over stdin
+#   6. Immediate Headscale standby + DERP allowlist synchronization (`authorized_keys`)
+#
+# Usage:
+#   onboard-node.sh --ssh <target> --name <hostname> [options]
+set -eu
+umask 077
+
+REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+FLEET_ENV_EXPLICIT=0
+FLEET_ENV_DUAL_WARN=0
+if [ -n "${KEEL_FLEET_ENV:-}" ]; then
+  FLEET_ENV="$KEEL_FLEET_ENV"
+  FLEET_ENV_EXPLICIT=1
+elif [ -e "$REPO_ROOT/private/fleet.env" ] || [ -L "$REPO_ROOT/private/fleet.env" ]; then
+  FLEET_ENV="$REPO_ROOT/private/fleet.env"
+  if [ -e "$REPO_ROOT/scripts/fleet.env" ] || [ -L "$REPO_ROOT/scripts/fleet.env" ]; then
+    FLEET_ENV_DUAL_WARN=1
+  fi
+elif [ -e "$REPO_ROOT/scripts/fleet.env" ] || [ -L "$REPO_ROOT/scripts/fleet.env" ]; then
+  FLEET_ENV="$REPO_ROOT/scripts/fleet.env"
+else
+  FLEET_ENV="$REPO_ROOT/private/fleet.env"
+fi
+MAX_BYTES=26214400
+SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+
+TARGET_SSH_RAW=""
+NODE_NAME=""
+TAGS="tag:vps"
+ADV_TAGS=""
+HS_USER="1"
+EXPIRATION="1h"
+CONTROL_HOST=""
+LOGIN_SERVER=""
+AUTH_KEY_ENV=0
+REQ_VERSION=""
+BIN_OVERRIDE=""
+APK_OVERRIDE=""
+ACCEPT_ROUTES="true"
+ACCEPT_DNS="false"
+ADV_ROUTES=""
+SNAT_ROUTES=""
+ADV_EXIT=""
+PREF_DERP=""
+FORCE_REAUTH=0
+SKIP_DERP_SYNC=0
+DRY_RUN=0
+TMPD=""
+RESOLVED_ASSET=""
+
+log()  { printf '[onboard] %s\n' "$*"; }
+warn() { printf '[onboard] WARN: %s\n' "$*" >&2; }
+die()  { printf '[onboard] ERROR: %s\n' "$*" >&2; exit 1; }
+
+cleanup_tmp() {
+  if [ -n "$TMPD" ] && [ -d "$TMPD" ]; then
+    rm -rf "$TMPD"
+  fi
+}
+trap cleanup_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+
+usage() {
+  cat <<EOF
+Usage: $0 --ssh <target> --name <hostname> [options]
+  --ssh TARGET               SSH alias, user@host, or "-p PORT user@host"
+  --name HOSTNAME            Tailnet node hostname (RFC 1123 label, max 63 chars)
+  --tag TAGS                 Pre-auth key ACL tags for Headscale minting, or 'none' (default: tag:vps)
+  --advertise-tags TAGS      Explicit client RequestTags passed to 'keel up' (default: none; omit for Headscale tagged preauthkeys)
+  --user UINT                Headscale user ID for preauthkeys create (default: 1)
+  --expiration DUR           Pre-auth key TTL (default: 1h, e.g. 30m, 1h, 24h)
+  --control-host SSH         Control host to mint key / sync (default: HS_PRIMARY_HOST)
+  --login-server URL         Headscale HTTPS URL (default: https://\$HS_DOMAIN)
+  --auth-key-env             Use KEEL_AUTHKEY or TS_AUTHKEY from environment
+  --version TAG              Release tag (v0.8.7 | 0.8.7 | latest; default: Cargo.toml)
+  --bin PATH                 Prebuilt local static keelscaled binary (systemd/openrc)
+  --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk)
+  --accept-routes[=BOOL]     Accept peer subnet routes (default: true)
+  --accept-dns[=BOOL]        Enable MagicDNS / native Split-DNS (default: false)
+  --advertise-routes CIDRS   Comma-separated LAN CIDRs to advertise
+  --snat-subnet-routes[=B]   Configure SNAT on advertised subnet routes
+  --advertise-exit-node[=B]  Advertise this node as an exit node
+  --preferred-derp ID        Pin preferred DERP region id (or auto/0)
+  --force-reauth             Force NodeKey rotation / re-registration
+  --skip-derp-sync           Skip post-up Headscale/DERP authorized_keys sync
+  --dry-run                  Read-only preflight check (mints no key, edits nothing)
+  -h, --help                 Show this help
+EOF
+  exit "${1:-2}"
+}
+
+parse_bool() {
+  case "${2:-}" in
+    true|1)  printf 'true' ;;
+    false|0) printf 'false' ;;
+    *) die "Invalid boolean '${2:-}' for $1 (expected true or false)" ;;
+  esac
+}
+
+take_val() {
+  if [ "$5" = "1" ]; then
+    [ -n "$3" ] || die "Missing value for $1"
+    printf '%s' "$3"
+  elif [ "$2" -ge 2 ]; then
+    printf '%s' "$4"
+  else
+    die "Missing value for $1"
+  fi
+}
+
+shift_opt() {
+  if [ "$has_inline" = "1" ]; then
+    shift_count=1
+  else
+    shift_count=2
+  fi
+}
+
+while [ "$#" -gt 0 ]; do
+  opt="$1"
+  inline=""
+  has_inline=0
+  case "$opt" in
+    --*=*)
+      has_inline=1
+      inline="${opt#*=}"
+      opt="${opt%%=*}"
+      ;;
+  esac
+  shift_count=1
+  case "$opt" in
+    --ssh)
+      TARGET_SSH_RAW=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --name)
+      NODE_NAME=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --tag|--tags)
+      TAGS=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --advertise-tags)
+      ADV_TAGS=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --user)
+      HS_USER=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --expiration)
+      EXPIRATION=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --control-host)
+      CONTROL_HOST=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --login-server)
+      LOGIN_SERVER=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --auth-key-env)
+      [ "$has_inline" = "0" ] || die "--auth-key-env does not take a value"
+      AUTH_KEY_ENV=1
+      ;;
+    --version)
+      REQ_VERSION=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --bin)
+      BIN_OVERRIDE=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --apk)
+      APK_OVERRIDE=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --accept-routes)
+      if [ "$has_inline" = "1" ]; then
+        ACCEPT_ROUTES=$(parse_bool "$opt" "$inline")
+      else
+        ACCEPT_ROUTES="true"
+      fi
+      ;;
+    --accept-dns)
+      if [ "$has_inline" = "1" ]; then
+        ACCEPT_DNS=$(parse_bool "$opt" "$inline")
+      else
+        ACCEPT_DNS="true"
+      fi
+      ;;
+    --advertise-routes)
+      ADV_ROUTES=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --snat-subnet-routes)
+      if [ "$has_inline" = "1" ]; then
+        SNAT_ROUTES=$(parse_bool "$opt" "$inline")
+      else
+        SNAT_ROUTES="true"
+      fi
+      ;;
+    --advertise-exit-node)
+      if [ "$has_inline" = "1" ]; then
+        ADV_EXIT=$(parse_bool "$opt" "$inline")
+      else
+        ADV_EXIT="true"
+      fi
+      ;;
+    --preferred-derp)
+      PREF_DERP=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --force-reauth)
+      if [ "$has_inline" = "1" ]; then
+        _fr_bool=$(parse_bool "$opt" "$inline")
+        if [ "$_fr_bool" = "true" ]; then
+          FORCE_REAUTH=1
+        else
+          FORCE_REAUTH=0
+        fi
+      else
+        FORCE_REAUTH=1
+      fi
+      ;;
+    --skip-derp-sync)
+      [ "$has_inline" = "0" ] || die "--skip-derp-sync does not take a value"
+      SKIP_DERP_SYNC=1
+      ;;
+    --dry-run)
+      [ "$has_inline" = "0" ] || die "--dry-run does not take a value"
+      DRY_RUN=1
+      ;;
+    -h|--help)
+      usage 0
+      ;;
+    *)
+      die "Unknown option: $1 (try --help)"
+      ;;
+  esac
+  shift "$shift_count"
+done
+
+if [ "$FLEET_ENV_DUAL_WARN" = "1" ]; then
+  warn "both private/fleet.env and scripts/fleet.env exist; using private/fleet.env"
+fi
+case "$FLEET_ENV" in
+  */*) _fe_path="$FLEET_ENV" ;;
+  *)   _fe_path="./$FLEET_ENV" ;;
+esac
+if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; then
+  if [ -L "$_fe_path" ] && [ ! -e "$_fe_path" ]; then
+    echo "ERROR: Broken fleet.env symlink: ${FLEET_ENV}" >&2
+    exit 2
+  fi
+  if [ ! -f "$_fe_path" ]; then
+    echo "ERROR: Fleet inventory is not a regular file: ${FLEET_ENV}" >&2
+    exit 2
+  fi
+  if [ ! -r "$_fe_path" ]; then
+    echo "ERROR: Fleet inventory exists but is not readable: ${FLEET_ENV}" >&2
+    exit 2
+  fi
+  _fe_mode=$(ls -ldL "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
+  case "$_fe_mode" in
+    ""|????------*) ;;
+    *) warn "Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" ;;
+  esac
+  # shellcheck disable=SC1090
+  . "$_fe_path"
+fi
+
+if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
+  case "$FLEET_SSH_KNOWN_HOSTS" in
+    /*) ;;
+    *) die "FLEET_SSH_KNOWN_HOSTS must be an absolute path: $FLEET_SSH_KNOWN_HOSTS" ;;
+  esac
+  case "${FLEET_SSH_KNOWN_HOSTS}/" in
+    */../*|*/./*|*//*) die "Invalid FLEET_SSH_KNOWN_HOSTS path: $FLEET_SSH_KNOWN_HOSTS" ;;
+  esac
+  case "$FLEET_SSH_KNOWN_HOSTS" in
+    *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
+  esac
+  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+  SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+fi
+
+[ -n "$TARGET_SSH_RAW" ] || die "Missing required --ssh <target>"
+[ -n "$NODE_NAME" ] || die "Missing required --name <hostname>"
+[ -z "$BIN_OVERRIDE" ] || [ -z "$APK_OVERRIDE" ] || die "Pass either --bin or --apk, not both"
+[ -n "$CONTROL_HOST" ] || CONTROL_HOST="${HS_PRIMARY_HOST:-}"
+[ -n "$LOGIN_SERVER" ] || { [ -n "${HS_DOMAIN:-}" ] && LOGIN_SERVER="https://${HS_DOMAIN}"; }
+[ -n "$LOGIN_SERVER" ] || die "Missing --login-server and HS_DOMAIN is unset"
+
+# Validate inputs strictly against safe character sets.
+case "$NODE_NAME" in
+  -*|*-|*[![:alnum:]-]*)
+    die "Invalid --name '$NODE_NAME' (expected RFC 1123 hostname label)"
+    ;;
+esac
+[ "${#NODE_NAME}" -ge 1 ] && [ "${#NODE_NAME}" -le 63 ] || die "Invalid --name length: '$NODE_NAME'"
+
+validate_tags() {
+  case "$1" in
+    ""|,*|*,|*,,*) die "Malformed comma syntax in --tag '$1'" ;;
+  esac
+  # Subshell avoids mutating caller IFS (safe even when IFS was unset).
+  (
+    IFS=","
+    set -f
+    _vt_count=0
+    for _vt_t in $1; do
+      case "$_vt_t" in
+        tag:) die "Empty tag name in --tag '$1'" ;;
+        tag:[a-zA-Z]*)
+          _vt_name="${_vt_t#tag:}"
+          case "$_vt_name" in
+            *[!a-zA-Z0-9-]*) die "Invalid characters in tag '$_vt_t' (allowed: letters, digits, '-')" ;;
+          esac
+          _vt_count=$((_vt_count + 1))
+          ;;
+        *) die "Invalid --tag item '$_vt_t' (must match tag:<letter>[alnum|-]*)" ;;
+      esac
+    done
+    [ "$_vt_count" -ge 1 ] || die "Empty --tag value"
+  )
+}
+case "$TAGS" in
+  none|NONE) TAGS="" ;;
+esac
+[ -z "$TAGS" ] || validate_tags "$TAGS"
+[ -z "$ADV_TAGS" ] || validate_tags "$ADV_TAGS"
+
+case "$HS_USER" in
+  ""|0|*[!0-9]*) die "Invalid --user '$HS_USER' (expected positive integer)" ;;
+esac
+case "$EXPIRATION" in
+  *[!0-9smhd]*) die "Invalid --expiration '$EXPIRATION' (expected e.g. 30m, 1h, 24h)" ;;
+  *[smhd])
+    _exp_num="${EXPIRATION%[smhd]}"
+    case "$_exp_num" in
+      ""|0|*[!0-9]*) die "Invalid --expiration '$EXPIRATION'" ;;
+    esac
+    ;;
+  *) die "Invalid --expiration '$EXPIRATION' (must end in s|m|h|d)" ;;
+esac
+
+LOGIN_SERVER="${LOGIN_SERVER%/}"
+case "$LOGIN_SERVER" in
+  https://*[!a-zA-Z0-9.:_-]*)
+    die "Invalid --login-server '$LOGIN_SERVER'"
+    ;;
+  https://?*) ;;
+  *) die "Invalid --login-server '$LOGIN_SERVER' (must be https://...)" ;;
+esac
+
+if [ -n "$ADV_ROUTES" ]; then
+  case "$ADV_ROUTES" in
+    ,*|*,|*,,*) die "Malformed comma syntax in --advertise-routes '$ADV_ROUTES'" ;;
+  esac
+  (
+    IFS=","
+    set -f
+    for _cidr in $ADV_ROUTES; do
+      case "$_cidr" in
+        ""|*[!0-9a-fA-F:./]*) die "Invalid CIDR '$_cidr' in --advertise-routes" ;;
+        */*) ;;
+        *) die "Expected CIDR prefix length in --advertise-routes entry '$_cidr'" ;;
+      esac
+    done
+  )
+fi
+
+if [ -n "$PREF_DERP" ]; then
+  case "$PREF_DERP" in
+    auto|none|0) ;;
+    [1-9]*)
+      case "$PREF_DERP" in
+        *[!0-9]*) die "Invalid --preferred-derp '$PREF_DERP'" ;;
+      esac
+      ;;
+    *) die "Invalid --preferred-derp '$PREF_DERP'" ;;
+  esac
+fi
+
+if [ -z "$REQ_VERSION" ]; then
+  [ -r "$REPO_ROOT/Cargo.toml" ] || die "Cannot determine version: missing Cargo.toml (pass --version)"
+  REQ_VERSION=$(awk -F'"' '/^version =/{print "v" $2; exit}' "$REPO_ROOT/Cargo.toml")
+fi
+case "$REQ_VERSION" in
+  latest) ;;
+  v*)
+    case "${REQ_VERSION#v}" in
+      *[!0-9.a-zA-Z_-]*|"") die "Invalid --version '$REQ_VERSION'" ;;
+    esac
+    ;;
+  [0-9]*)
+    case "$REQ_VERSION" in
+      *[!0-9.a-zA-Z_-]*) die "Invalid --version '$REQ_VERSION'" ;;
+    esac
+    REQ_VERSION="v$REQ_VERSION"
+    ;;
+  *) die "Invalid --version '$REQ_VERSION'" ;;
+esac
+
+ssh_target_for() {
+  _st_node="$1"
+  _st_raw=""
+  while IFS= read -r _st_line || [ -n "$_st_line" ]; do
+    _st_line="${_st_line#"${_st_line%%[![:space:]]*}"}"
+    case "$_st_line" in
+      ""|\#*) continue ;;
+      "${_st_node}":*)
+        _st_raw="${_st_line#*:}"
+        _st_raw="${_st_raw#"${_st_raw%%[![:space:]]*}"}"
+        break
+        ;;
+    esac
+  done <<EOF
+${FLEET_SSH_OVERRIDES:-}
+EOF
+  printf '%s\n' "${_st_raw:-$_st_node}"
+}
+
+validate_ssh_target() {
+  _vs_raw="$1"
+  _vs_want=""
+  _vs_host_seen=0
+  _vs_glob=0
+  case "$_vs_raw" in
+    *[\'\"\\\;\|\&\$\`\<\>\(\)\*\?\[]*|*"]"*)
+      die "Unsafe characters in SSH target: '$_vs_raw'"
+      ;;
+  esac
+  case "$-" in *f*) _vs_glob=1 ;; esac
+  set -f
+  for _vs_tok in $_vs_raw; do
+    if [ -n "$_vs_want" ]; then
+      case "$_vs_want" in
+        port)
+          case "$_vs_tok" in
+            ""|0*|*[!0-9]*) [ "$_vs_glob" = "1" ] || set +f; die "Invalid SSH port '$_vs_tok' in '$_vs_raw'" ;;
+          esac
+          [ "${#_vs_tok}" -le 5 ] && [ "$_vs_tok" -le 65535 ] || { [ "$_vs_glob" = "1" ] || set +f; die "Out-of-range SSH port '$_vs_tok'"; }
+          ;;
+        user)
+          case "$_vs_tok" in
+            ""|-*|*[!a-zA-Z0-9._-]*) [ "$_vs_glob" = "1" ] || set +f; die "Invalid SSH user '$_vs_tok' in '$_vs_raw'" ;;
+          esac
+          ;;
+      esac
+      _vs_want=""
+      continue
+    fi
+    case "$_vs_tok" in
+      -p) _vs_want="port" ;;
+      -l) _vs_want="user" ;;
+      -4|-6) ;;
+      -*) [ "$_vs_glob" = "1" ] || set +f; die "Disallowed SSH option '$_vs_tok' in '$_vs_raw'" ;;
+      *)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "Unexpected extra SSH target token '$_vs_tok'"; }
+        case "$_vs_tok" in
+          *@*@*|*@|*:*|@*|*[!a-zA-Z0-9.@_:-]*)
+            [ "$_vs_glob" = "1" ] || set +f
+            die "Invalid SSH host specification '$_vs_tok'"
+            ;;
+        esac
+        _vs_host_seen=1
+        ;;
+    esac
+  done
+  [ "$_vs_glob" = "1" ] || set +f
+  [ -z "$_vs_want" ] || die "Missing value after SSH flag in '$_vs_raw'"
+  [ "$_vs_host_seen" = "1" ] || die "Missing SSH hostname in '$_vs_raw'"
+}
+
+ssh_resolved_n() {
+  _sr_target="$1"
+  shift
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $_sr_target "$@"
+  set +f
+  ssh -n "$@"
+}
+
+ssh_resolved_io() {
+  _sr_target="$1"
+  shift
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $_sr_target "$@"
+  set +f
+  ssh "$@"
+}
+
+sha256_local() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    die "Neither shasum nor sha256sum is available locally"
+  fi
+}
+
+is_hex64() {
+  case "$1" in
+    *[!0-9a-fA-F]*) return 1 ;;
+  esac
+  [ "${#1}" -eq 64 ]
+}
+
+TARGET_SSH=$(ssh_target_for "$TARGET_SSH_RAW")
+validate_ssh_target "$TARGET_SSH"
+
+if [ "$AUTH_KEY_ENV" = "1" ]; then
+  RAW_AUTHKEY="${KEEL_AUTHKEY:-${TS_AUTHKEY:-}}"
+  [ -n "$RAW_AUTHKEY" ] || die "--auth-key-env requires non-empty KEEL_AUTHKEY or TS_AUTHKEY"
+else
+  [ -n "$CONTROL_HOST" ] || die "Missing --control-host (or HS_PRIMARY_HOST in fleet.env)"
+  if [ "$DRY_RUN" = "0" ]; then
+    command -v python3 >/dev/null 2>&1 || die "python3 is required to parse Headscale preauthkey JSON output"
+  fi
+  CONTROL_SSH=$(ssh_target_for "$CONTROL_HOST")
+  validate_ssh_target "$CONTROL_SSH"
+fi
+
+log "Probing target '$TARGET_SSH_RAW' ($TARGET_SSH)..."
+# shellcheck disable=SC2016
+PROBE=$(ssh_resolved_n "$TARGET_SSH" '
+  arch=$(uname -m)
+  if [ -r /etc/openwrt_release ] && command -v apk >/dev/null 2>&1; then
+    init="procd+apk"
+  elif [ -d /run/systemd/system ]; then
+    init="systemd"
+  elif [ -x /sbin/openrc-run ]; then
+    init="openrc"
+  else
+    init="unknown"
+  fi
+  uid=$(id -u)
+  sudo_ok=1
+  keel_pfx=""
+  if [ "$uid" != "0" ]; then
+    if sudo -n true 2>/dev/null; then
+      keel_pfx="sudo -n "
+    else
+      sudo_ok=0
+    fi
+  fi
+  cur_state=$(${keel_pfx}/usr/local/bin/keel status --json 2>/dev/null | sed -n "s/.*\"backend_state\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1 || true)
+  echo "$arch $init $uid $sudo_ok ${cur_state:-none}"
+') || die "SSH probe failed for '$TARGET_SSH'"
+
+set -f
+# shellcheck disable=SC2086
+set -- $PROBE
+set +f
+[ "$#" -eq 5 ] || die "Unexpected probe output from '$TARGET_SSH': '$PROBE'"
+R_ARCH="$1"
+R_INIT="$2"
+R_UID="$3"
+R_SUDO_OK="$4"
+R_STATE="$5"
+
+[ "$R_SUDO_OK" = "1" ] || die "Target user uid=$R_UID lacks passwordless sudo -n"
+T_SUDO=""
+[ "$R_UID" = "0" ] || T_SUDO="sudo -n "
+
+case "$R_ARCH" in
+  x86_64)        MUSL_TRIPLE="x86_64-unknown-linux-musl";  OW_ARCH="x86_64" ;;
+  aarch64|arm64) MUSL_TRIPLE="aarch64-unknown-linux-musl"; OW_ARCH="aarch64_cortex-a53" ;;
+  *) die "Unsupported remote architecture '$R_ARCH' (expected x86_64 or aarch64)" ;;
+esac
+
+case "$R_INIT" in
+  systemd|openrc|procd+apk) ;;
+  *) die "Unsupported remote init system '$R_INIT' (expected systemd, openrc, or OpenWrt procd+apk)" ;;
+esac
+
+if [ "$R_INIT" = "procd+apk" ] && [ -n "$BIN_OVERRIDE" ]; then
+  die "--bin is for systemd/openrc targets; pass --apk (or omit --bin) for OpenWrt procd+apk"
+fi
+if [ "$R_INIT" != "procd+apk" ] && [ -n "$APK_OVERRIDE" ]; then
+  die "--apk is only valid for OpenWrt procd+apk targets (target init is '$R_INIT')"
+fi
+
+# Resolve effective release tag if --version latest was requested.
+REL_TAG="$REQ_VERSION"
+if [ "$REL_TAG" = "latest" ] && [ -z "$BIN_OVERRIDE" ] && [ -z "$APK_OVERRIDE" ]; then
+  if command -v gh >/dev/null 2>&1; then
+    _gh_tag=$(gh release view -R viogus/keelscale --json tagName --jq .tagName 2>/dev/null || true)
+    case "$_gh_tag" in
+      ""|-*|*/*|*..*|*[!0-9a-zA-Z._-]*) ;;
+      *) REL_TAG="$_gh_tag" ;;
+    esac
+  fi
+fi
+
+# Verify binary or APK artifact locally (fail-closed).
+verify_elf_bin() {
+  _ve_p="$1"
+  _ve_arch="$2"
+  [ -f "$_ve_p" ] && [ -r "$_ve_p" ] || die "Binary not found: $_ve_p"
+  _ve_sz=$(wc -c < "$_ve_p" | tr -d ' ')
+  [ "$_ve_sz" -gt 0 ] && [ "$_ve_sz" -le "$MAX_BYTES" ] || die "Binary size ${_ve_sz}B exceeds ${MAX_BYTES}B: $_ve_p"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$_ve_p" "$_ve_arch" <<'PY' || die "ELF check failed for $_ve_p"
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+arch = sys.argv[2]
+if len(b) < 64 or b[:6] != b"\x7fELF\x02\x01":
+    raise SystemExit("not ELF 64-bit little-endian")
+mach = struct.unpack_from("<H", b, 18)[0]
+want = 62 if arch == "x86_64" else 183
+if mach != want:
+    raise SystemExit(f"ELF machine {mach} != {want}")
+phoff, phent, phnum = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 54)[0], struct.unpack_from("<H", b, 56)[0]
+if phent < 4 or phoff + phent * phnum > len(b):
+    raise SystemExit("ELF program headers truncated")
+for i in range(phnum):
+    if struct.unpack_from("<I", b, phoff + i * phent)[0] == 3:
+        raise SystemExit("dynamically linked (PT_INTERP)")
+PY
+  elif command -v file >/dev/null 2>&1; then
+    _ve_finfo=$(file -b "$_ve_p")
+    printf '%s' "$_ve_finfo" | grep -q 'ELF 64-bit' || die "Not ELF 64-bit: $_ve_p"
+    printf '%s' "$_ve_finfo" | grep -q 'static' || die "Not statically linked: $_ve_p"
+  else
+    die "Neither python3 nor file is available to verify ELF binary $_ve_p"
+  fi
+}
+
+verify_apk_pkg() {
+  _va_p="$1"
+  _va_arch="$2"
+  [ -f "$_va_p" ] && [ -r "$_va_p" ] || die "APK not found: $_va_p"
+  _va_sz=$(wc -c < "$_va_p" | tr -d ' ')
+  [ "$_va_sz" -gt 0 ] && [ "$_va_sz" -le "$MAX_BYTES" ] || die "APK size ${_va_sz}B exceeds ${MAX_BYTES}B: $_va_p"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to verify OpenWrt .apk packages"
+  python3 - "$_va_p" "$_va_arch" "$MAX_BYTES" <<'PY' || die "APK verification failed for $_va_p"
+import hashlib, io, os, re, struct, sys, tarfile, zlib
+
+raw = open(sys.argv[1], "rb").read()
+want_arch = sys.argv[2]
+max_bytes = int(sys.argv[3])
+
+def gunzip_limited(buf, cap, label):
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = bytearray()
+    pos = 0
+    while pos < len(buf) and not dec.eof:
+        end = min(pos + 65536, len(buf))
+        chunk = dec.decompress(buf[pos:end], cap - len(out) + 1)
+        pos = end
+        out.extend(chunk)
+        if len(out) > cap or dec.unconsumed_tail:
+            raise SystemExit(f"APK {label} gzip stream exceeds {cap} byte limit")
+    tail = dec.flush(cap - len(out) + 1)
+    out.extend(tail)
+    if len(out) > cap or dec.unconsumed_tail:
+        raise SystemExit(f"APK {label} gzip stream exceeds {cap} byte limit")
+    if not dec.eof:
+        raise SystemExit(f"APK truncated {label} gzip stream")
+    return bytes(out), dec.unused_data + buf[pos:]
+
+ctrl, rem = gunzip_limited(raw, 1024 * 1024, "control")
+if not rem:
+    raise SystemExit("APK missing data.tar.gz stream")
+if len(ctrl) == 0 or len(ctrl) % 512 != 0 or ctrl[-512:] == b"\x00" * 512:
+    raise SystemExit("APK control tar must be non-empty 512B-aligned without trailing zero EOF blocks")
+
+data, trailing = gunzip_limited(rem, max_bytes + 4 * 1024 * 1024, "data")
+if trailing:
+    raise SystemExit("APK has trailing garbage after data.tar.gz")
+
+pkgname = pkgver = arch = datahash = ""
+with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
+    cnames = set()
+    for cm in ctf.getmembers():
+        cnorm = cm.name.rstrip("/")
+        if not cnorm or cnorm.startswith("/") or ".." in cnorm.split("/") or "/" in cnorm:
+            raise SystemExit(f"APK unsafe control member path: {cm.name}")
+        if not cm.isfile() or cm.size < 0 or cm.size > 262144:
+            raise SystemExit(f"APK disallowed/oversized control member: {cm.name}")
+        if cnorm in cnames:
+            raise SystemExit(f"APK duplicate control member: {cm.name}")
+        cnames.add(cnorm)
+    for req in (".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"):
+        if req not in cnames:
+            raise SystemExit(f"APK control missing required entry: {req}")
+    info = ctf.extractfile(".PKGINFO").read().decode("utf-8")
+    for line in info.splitlines():
+        if line.startswith("pkgname = "):
+            pkgname = line.split(" = ", 1)[1].strip()
+        elif line.startswith("pkgver = "):
+            pkgver = line.split(" = ", 1)[1].strip()
+        elif line.startswith("arch = "):
+            arch = line.split(" = ", 1)[1].strip()
+        elif line.startswith("datahash = "):
+            datahash = line.split(" = ", 1)[1].strip()
+
+if pkgname != "keelscale":
+    raise SystemExit(f"unexpected pkgname '{pkgname}'")
+if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:_[a-z]+[0-9]*)?-r[0-9]+", pkgver):
+    raise SystemExit(f"invalid APK pkgver '{pkgver}'")
+if arch != want_arch:
+    raise SystemExit(f"APK arch '{arch}' != '{want_arch}'")
+if hashlib.sha256(rem).hexdigest() != datahash:
+    raise SystemExit("APK datahash mismatch")
+
+required_files = {
+    "usr/local/bin/keelscaled",
+    "etc/init.d/keelscaled",
+    "usr/local/sbin/keelscale-switch.sh",
+}
+seen_files = set()
+seen_dirs = set()
+seen_all = set()
+found_keel_symlink = False
+bin_body = None
+
+with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
+    for m in dtf.getmembers():
+        norm = m.name.rstrip("/")
+        if not norm or norm.startswith("/") or ".." in norm.split("/"):
+            raise SystemExit(f"APK unsafe member path: {m.name}")
+        if norm in seen_all:
+            raise SystemExit(f"APK duplicate member: {norm}")
+        seen_all.add(norm)
+        parent = os.path.dirname(norm)
+        if parent and parent not in seen_dirs:
+            raise SystemExit(f"APK missing parent dir '{parent}' before '{m.name}'")
+        if m.isdir():
+            seen_dirs.add(norm)
+        elif m.isfile():
+            body = dtf.extractfile(m).read()
+            got_sha1 = m.pax_headers.get("APK-TOOLS.checksum.SHA1")
+            if got_sha1 != hashlib.sha1(body).hexdigest():
+                raise SystemExit(f"APK missing/mismatched PAX SHA1 for {norm}")
+            seen_files.add(norm)
+            if norm == "usr/local/bin/keelscaled":
+                bin_body = body
+        elif m.issym():
+            got_sha1 = m.pax_headers.get("APK-TOOLS.checksum.SHA1")
+            if got_sha1 != hashlib.sha1(m.linkname.encode("utf-8")).hexdigest():
+                raise SystemExit(f"APK missing/mismatched PAX SHA1 for symlink {norm}")
+            if (norm, m.linkname) not in {
+                ("usr/local/bin/keel", "keelscaled"),
+                ("usr/bin/keel", "../local/bin/keelscaled"),
+            }:
+                raise SystemExit(f"APK disallowed symlink '{norm}' -> '{m.linkname}'")
+            if norm == "usr/local/bin/keel" and m.linkname == "keelscaled":
+                found_keel_symlink = True
+        else:
+            raise SystemExit(f"APK disallowed non-regular member type for {norm}")
+
+missing_files = sorted(required_files - seen_files)
+if missing_files:
+    raise SystemExit(f"APK missing required files: {missing_files}")
+if not found_keel_symlink:
+    raise SystemExit("APK missing usr/local/bin/keel -> keelscaled symlink")
+
+if not (bin_body and 0 < len(bin_body) <= max_bytes):
+    raise SystemExit("APK keelscaled binary missing or exceeds size limit")
+if len(bin_body) < 64 or bin_body[:6] != b"\x7fELF\x02\x01":
+    raise SystemExit("APK keelscaled is not ELF 64-bit little-endian")
+want_mach = 62 if want_arch == "x86_64" else 183
+got_mach = struct.unpack_from("<H", bin_body, 18)[0]
+if got_mach != want_mach:
+    raise SystemExit(f"APK keelscaled ELF machine {got_mach} != {want_mach}")
+e_phoff = struct.unpack_from("<Q", bin_body, 32)[0]
+e_phent = struct.unpack_from("<H", bin_body, 54)[0]
+e_phnum = struct.unpack_from("<H", bin_body, 56)[0]
+if e_phent < 4 or e_phoff + e_phent * e_phnum > len(bin_body):
+    raise SystemExit("APK keelscaled ELF program headers truncated")
+for idx in range(e_phnum):
+    if struct.unpack_from("<I", bin_body, e_phoff + idx * e_phent)[0] == 3:
+        raise SystemExit("APK keelscaled is dynamically linked (PT_INTERP)")
+PY
+}
+
+download_release_asset() {
+  # $1 = release_dir, $2 = asset_pattern_or_exact, $3 = exact_flag (1|0)
+  _dr_dir="$1"
+  _dr_pat="$2"
+  _dr_exact="$3"
+  TMPD=$(mktemp -d)
+  _dr_dl="$TMPD/dl"
+  mkdir -p "$_dr_dl" "$_dr_dir"
+  if [ "$REL_TAG" = "latest" ]; then
+    _dr_base="https://github.com/viogus/keelscale/releases/latest/download"
+  else
+    _dr_base="https://github.com/viogus/keelscale/releases/download/$REL_TAG"
+  fi
+  log "Fetching SHA256SUMS from $REL_TAG..."
+  if [ "$REL_TAG" != "latest" ] && command -v gh >/dev/null 2>&1; then
+    gh release download "$REL_TAG" -R viogus/keelscale -p SHA256SUMS -D "$_dr_dl" --clobber >/dev/null 2>&1 \
+      || curl -fsSL "$_dr_base/SHA256SUMS" -o "$_dr_dl/SHA256SUMS"
+  else
+    curl -fsSL "$_dr_base/SHA256SUMS" -o "$_dr_dl/SHA256SUMS"
+  fi
+  if [ "$_dr_exact" = "1" ]; then
+    _dr_line=$(awk -v f="$_dr_pat" '$2 == f {print $1 " " $2; exit}' "$_dr_dl/SHA256SUMS")
+  else
+    _dr_line=$(awk -v p="$_dr_pat" '$2 ~ p {print $1 " " $2; exit}' "$_dr_dl/SHA256SUMS")
+  fi
+  [ -n "$_dr_line" ] || die "Asset matching '$_dr_pat' not found in $REL_TAG SHA256SUMS"
+  _dr_sha="${_dr_line%% *}"
+  _dr_name="${_dr_line#* }"
+  is_hex64 "$_dr_sha" || die "Malformed SHA-256 digest in $REL_TAG SHA256SUMS: '$_dr_sha'"
+  case "$_dr_name" in
+    ""|-*|*/*|*..*|*[!A-Za-z0-9._-]*)
+      die "Unsafe asset name '$_dr_name' in $REL_TAG SHA256SUMS"
+      ;;
+  esac
+  log "Downloading $_dr_name ($REL_TAG)..."
+  if [ "$REL_TAG" != "latest" ] && command -v gh >/dev/null 2>&1; then
+    gh release download "$REL_TAG" -R viogus/keelscale -p "$_dr_name" -D "$_dr_dl" --clobber >/dev/null 2>&1 \
+      || curl -fsSL "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
+  else
+    curl -fsSL "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
+  fi
+  _dr_got=$(sha256_local "$_dr_dl/$_dr_name")
+  [ "$_dr_got" = "$_dr_sha" ] || die "SHA-256 mismatch for $_dr_name: got $_dr_got, expected $_dr_sha"
+  mv -f "$_dr_dl/SHA256SUMS" "$_dr_dir/SHA256SUMS"
+  mv -f "$_dr_dl/$_dr_name" "$_dr_dir/$_dr_name"
+  rm -rf "$TMPD"
+  TMPD=""
+  RESOLVED_ASSET="$_dr_dir/$_dr_name"
+}
+
+REL_DIR="$REPO_ROOT/target/release-${REL_TAG}"
+ARTIFACT_KIND="bin"
+ARTIFACT_PATH=""
+if [ "$R_INIT" = "procd+apk" ]; then
+  ARTIFACT_KIND="apk"
+  if [ -n "$APK_OVERRIDE" ]; then
+    ARTIFACT_PATH="$APK_OVERRIDE"
+  else
+    apk_pat="^keelscale-[^/]*-${OW_ARCH}[.]apk$"
+    if [ "$REL_TAG" != "latest" ] && [ -r "$REL_DIR/SHA256SUMS" ]; then
+      cand=$(awk -v p="$apk_pat" '$2 ~ p {print $1 " " $2; exit}' "$REL_DIR/SHA256SUMS")
+      if [ -n "$cand" ]; then
+        _c_sha="${cand%% *}"
+        _c_name="${cand#* }"
+        case "$_c_name" in
+          ""|-*|*/*|*..*|*[!A-Za-z0-9._-]*) ;;
+          *)
+            if is_hex64 "$_c_sha" && [ -r "$REL_DIR/$_c_name" ]; then
+              _c_got=$(sha256_local "$REL_DIR/$_c_name")
+              if [ "$_c_got" = "$_c_sha" ]; then
+                ARTIFACT_PATH="$REL_DIR/$_c_name"
+              fi
+            fi
+            ;;
+        esac
+      fi
+    fi
+    if [ -z "$ARTIFACT_PATH" ] && [ "$DRY_RUN" = "0" ]; then
+      download_release_asset "$REL_DIR" "$apk_pat" 0
+      ARTIFACT_PATH="$RESOLVED_ASSET"
+    fi
+  fi
+  [ -z "$ARTIFACT_PATH" ] || verify_apk_pkg "$ARTIFACT_PATH" "$OW_ARCH"
+else
+  if [ -n "$BIN_OVERRIDE" ]; then
+    ARTIFACT_PATH="$BIN_OVERRIDE"
+  else
+    bin_name="keelscaled-${MUSL_TRIPLE}"
+    if [ "$REL_TAG" != "latest" ] && [ -r "$REL_DIR/$bin_name" ] && [ -r "$REL_DIR/SHA256SUMS" ]; then
+      want=$(awk -v f="$bin_name" '$2 == f {print $1; exit}' "$REL_DIR/SHA256SUMS")
+      if is_hex64 "$want"; then
+        _b_got=$(sha256_local "$REL_DIR/$bin_name")
+        if [ "$_b_got" = "$want" ]; then
+          ARTIFACT_PATH="$REL_DIR/$bin_name"
+        fi
+      fi
+    fi
+    if [ -z "$ARTIFACT_PATH" ] && [ "$DRY_RUN" = "0" ]; then
+      download_release_asset "$REL_DIR" "$bin_name" 1
+      ARTIFACT_PATH="$RESOLVED_ASSET"
+    fi
+  fi
+  [ -z "$ARTIFACT_PATH" ] || verify_elf_bin "$ARTIFACT_PATH" "$R_ARCH"
+fi
+
+WANT_SHA="will-fetch-${REL_TAG}"
+if [ -n "$ARTIFACT_PATH" ]; then
+  WANT_SHA=$(sha256_local "$ARTIFACT_PATH")
+  is_hex64 "$WANT_SHA" || die "Unexpected local SHA-256 '$WANT_SHA'"
+fi
+
+# Probe control host status (read-only) before any changes.
+CTRL_SUDO=""
+CTRL_HAS_SYNC=0
+if [ "$AUTH_KEY_ENV" = "0" ]; then
+  # shellcheck disable=SC2016
+  CTRL_PROBE=$(ssh_resolved_n "$CONTROL_SSH" '
+    uid=$(id -u)
+    sudo_ok=1
+    pfx=""
+    if [ "$uid" != "0" ]; then
+      if sudo -n true 2>/dev/null; then
+        pfx="sudo -n "
+      else
+        sudo_ok=0
+      fi
+    fi
+    if [ "$sudo_ok" = "1" ]; then
+      paused=0; ${pfx}test -e /etc/headscale/SYNC_PAUSED && paused=1
+      # Optional external standby/DERP sync helper deployed on the control host; falls back to hs-failover.sh when absent.
+      has_sync=0; ${pfx}test -x /usr/local/bin/headscale-sync-standby && has_sync=1
+    else
+      paused=0
+      has_sync=0
+    fi
+    echo "$uid $paused $has_sync $sudo_ok"
+  ') || die "SSH probe failed for control host '$CONTROL_HOST' ($CONTROL_SSH)"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $CTRL_PROBE
+  set +f
+  [ "$#" -eq 4 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
+  [ "$4" = "1" ] || die "Control host user uid=$1 lacks passwordless sudo -n"
+  [ "$1" = "0" ] || CTRL_SUDO="sudo -n "
+  [ "$2" = "0" ] || die "Control host '$CONTROL_HOST' has /etc/headscale/SYNC_PAUSED; refusing to mint key there (pass active standby via --control-host)"
+  CTRL_HAS_SYNC="$3"
+fi
+
+if [ "$DRY_RUN" = "1" ]; then
+  log "DRY-RUN summary:"
+  log "  target       : $TARGET_SSH_RAW ($TARGET_SSH)"
+  if [ "$R_UID" = "0" ]; then
+    log "  remote       : arch=$R_ARCH init=$R_INIT uid=$R_UID sudo=n/a keel_state=$R_STATE"
+  else
+    log "  remote       : arch=$R_ARCH init=$R_INIT uid=$R_UID sudo=ok keel_state=$R_STATE"
+  fi
+  log "  node         : name=$NODE_NAME key_tags=${TAGS:-none} advertise_tags=${ADV_TAGS:-none} server=$LOGIN_SERVER accept_routes=$ACCEPT_ROUTES accept_dns=$ACCEPT_DNS"
+  log "  artifact     : kind=$ARTIFACT_KIND version=$REL_TAG path=${ARTIFACT_PATH:-"(download on apply)"} sha256=${WANT_SHA}"
+  if [ "$AUTH_KEY_ENV" = "1" ]; then
+    log "  authkey      : from KEEL_AUTHKEY/TS_AUTHKEY env (read-only verified)"
+  else
+    log "  control-host : $CONTROL_HOST ($CONTROL_SSH) sync_paused=0 has_sync_standby=$CTRL_HAS_SYNC (no key minted in --dry-run)"
+  fi
+  RAW_AUTHKEY=""
+  exit 0
+fi
+
+if [ "$AUTH_KEY_ENV" = "1" ]; then
+  KEY="$RAW_AUTHKEY"
+  RAW_AUTHKEY=""
+else
+  if [ -n "$TAGS" ]; then
+    log "Minting single-use pre-auth key on '$CONTROL_HOST' (user=$HS_USER tags=$TAGS exp=$EXPIRATION)..."
+    KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --tags '$TAGS' --expiration '$EXPIRATION' -o json") \
+      || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+  else
+    log "Minting single-use pre-auth key on '$CONTROL_HOST' (user=$HS_USER tags=none exp=$EXPIRATION)..."
+    KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --expiration '$EXPIRATION' -o json") \
+      || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+  fi
+  KEY=$(printf '%s\n' "$KEY_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["key"] if isinstance(d,dict) else d)')
+  KEY_JSON=""
+  [ "${#KEY}" -ge 20 ] || die "Control host returned malformed pre-auth key"
+fi
+
+log "Installing ${ARTIFACT_KIND} (${WANT_SHA}) on '$TARGET_SSH_RAW'..."
+if [ "$ARTIFACT_KIND" = "apk" ]; then
+  ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+    want_sha=\"\$1\"
+    TMP_DIR=\$(mktemp -d /tmp/.keelscale-onboard.XXXXXX)
+    chmod 0700 \"\$TMP_DIR\"
+    TMP_APK=\"\$TMP_DIR/keelscale.apk\"
+    cleanup() { [ -z \"\${TMP_DIR:-}\" ] || rm -rf \"\$TMP_DIR\"; }
+    trap cleanup EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
+    cat > \"\$TMP_APK\"
+    set -- \$(sha256sum \"\$TMP_APK\")
+    [ \"\$1\" = \"\$want_sha\" ] || { echo \"Remote APK SHA-256 mismatch\" >&2; exit 1; }
+    if /etc/init.d/tailscale running 2>/dev/null; then
+      /etc/init.d/tailscale stop 2>/dev/null || true
+    fi
+    if [ -x /etc/init.d/tailscale ]; then
+      /etc/init.d/tailscale disable 2>/dev/null || true
+    fi
+    j=0
+    while pidof tailscaled >/dev/null 2>&1; do
+      [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
+      j=\$((j + 1))
+      sleep 1
+    done
+    apk add --no-network --allow-untrusted --force-overwrite \"\$TMP_APK\"
+    if [ -L /usr/bin/keel ]; then
+      rm -f /usr/bin/keel
+    fi
+    if [ ! -e /usr/bin/keel ] && [ ! -L /usr/bin/keel ]; then
+      mkdir -p /usr/bin
+      ln -s ../local/bin/keelscaled /usr/bin/keel
+    fi
+    [ -L /usr/bin/keel ] && [ -f /usr/bin/keel ] && [ -x /usr/bin/keel ]
+    rm -rf \"\$TMP_DIR\"
+    TMP_DIR=\"\"
+    /etc/init.d/keelscaled enable
+    if /etc/init.d/keelscaled running 2>/dev/null; then
+      /etc/init.d/keelscaled restart
+    else
+      /etc/init.d/keelscaled start
+    fi
+  ' _ '$WANT_SHA'" < "$ARTIFACT_PATH" || die "Failed to install .apk on '$TARGET_SSH_RAW'"
+else
+  case "$R_INIT" in
+    systemd) INIT_SRC="$REPO_ROOT/scripts/init/keelscaled.service"; INIT_DST="/etc/systemd/system/keelscaled.service"; INIT_MODE="0644" ;;
+    openrc)  INIT_SRC="$REPO_ROOT/scripts/init/keelscaled.openrc";  INIT_DST="/etc/init.d/keelscaled";                  INIT_MODE="0755" ;;
+  esac
+  SWITCH_SRC="$REPO_ROOT/scripts/keelscale-switch.sh"
+  [ -r "$INIT_SRC" ] || die "Missing init template: $INIT_SRC"
+  [ -r "$SWITCH_SRC" ] || die "Missing switch helper: $SWITCH_SRC"
+  INIT_SHA=$(sha256_local "$INIT_SRC")
+  SW_SHA=$(sha256_local "$SWITCH_SRC")
+  is_hex64 "$INIT_SHA" || die "Unexpected init SHA-256 '$INIT_SHA'"
+  is_hex64 "$SW_SHA" || die "Unexpected switch script SHA-256 '$SW_SHA'"
+
+  ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+    want_sha=\"\$1\"
+    mkdir -p /usr/local/bin
+    [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]
+    [ ! -d /usr/local/bin/keel ]
+    TMP_BIN=\$(mktemp /usr/local/bin/.keelscaled.XXXXXX)
+    cleanup() { [ -z \"\${TMP_BIN:-}\" ] || rm -f \"\$TMP_BIN\"; }
+    trap cleanup EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
+    cat > \"\$TMP_BIN\"
+    set -- \$(sha256sum \"\$TMP_BIN\")
+    [ \"\$1\" = \"\$want_sha\" ] || { echo \"Remote binary SHA-256 mismatch\" >&2; exit 1; }
+    chown 0:0 \"\$TMP_BIN\" 2>/dev/null || true
+    chmod 0755 \"\$TMP_BIN\"
+    mv -f \"\$TMP_BIN\" /usr/local/bin/keelscaled
+    TMP_BIN=\"\"
+    rm -f /usr/local/bin/keel
+    ln -s keelscaled /usr/local/bin/keel
+  ' _ '$WANT_SHA'" < "$ARTIFACT_PATH" || die "Failed to deploy keelscaled binary to '$TARGET_SSH_RAW'"
+
+  ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+    init_sha=\"\$1\" init_dst=\"\$2\" init_mode=\"\$3\"
+    mkdir -p \"\$(dirname \"\$init_dst\")\"
+    [ ! -L \"\$init_dst\" ] && [ ! -d \"\$init_dst\" ]
+    TMP_INIT=\$(mktemp \"\$(dirname \"\$init_dst\")/.keelscaled-init.XXXXXX\")
+    cleanup() { [ -z \"\${TMP_INIT:-}\" ] || rm -f \"\$TMP_INIT\"; }
+    trap cleanup EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
+    cat > \"\$TMP_INIT\"
+    set -- \$(sha256sum \"\$TMP_INIT\")
+    [ \"\$1\" = \"\$init_sha\" ] || { echo \"Remote init SHA-256 mismatch\" >&2; exit 1; }
+    chown 0:0 \"\$TMP_INIT\" 2>/dev/null || true
+    chmod \"\$init_mode\" \"\$TMP_INIT\"
+    mv -f \"\$TMP_INIT\" \"\$init_dst\"
+    TMP_INIT=\"\"
+  ' _ '$INIT_SHA' '$INIT_DST' '$INIT_MODE'" < "$INIT_SRC" || die "Failed to deploy init service to '$TARGET_SSH_RAW'"
+
+  ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+    sw_sha=\"\$1\"
+    mkdir -p /usr/local/sbin
+    [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]
+    TMP_SW=\$(mktemp /usr/local/sbin/.keelscale-switch.XXXXXX)
+    cleanup() { [ -z \"\${TMP_SW:-}\" ] || rm -f \"\$TMP_SW\"; }
+    trap cleanup EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
+    cat > \"\$TMP_SW\"
+    set -- \$(sha256sum \"\$TMP_SW\")
+    [ \"\$1\" = \"\$sw_sha\" ] || { echo \"Remote switch script SHA-256 mismatch\" >&2; exit 1; }
+    chown 0:0 \"\$TMP_SW\" 2>/dev/null || true
+    chmod 0755 \"\$TMP_SW\"
+    mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh
+    TMP_SW=\"\"
+  ' _ '$SW_SHA'" < "$SWITCH_SRC" || die "Failed to deploy keelscale-switch.sh to '$TARGET_SSH_RAW'"
+
+  ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+    if [ \"\$1\" = \"systemd\" ]; then
+      systemctl stop tailscaled.service 2>/dev/null || true
+      systemctl disable tailscaled.service 2>/dev/null || true
+      j=0
+      while pidof tailscaled >/dev/null 2>&1; do
+        [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
+        j=\$((j + 1))
+        sleep 1
+      done
+      systemctl daemon-reload
+      systemctl enable keelscaled.service
+      systemctl restart keelscaled.service
+    else
+      for ts_svc in tailscale tailscaled; do
+        if [ -x \"/etc/init.d/\$ts_svc\" ]; then
+          rc-service \"\$ts_svc\" stop 2>/dev/null || true
+          rc-update del \"\$ts_svc\" default 2>/dev/null || true
+        fi
+      done
+      j=0
+      while pidof tailscaled >/dev/null 2>&1; do
+        [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
+        j=\$((j + 1))
+        sleep 1
+      done
+      rc-update add keelscaled default >/dev/null 2>&1 || true
+      rc-service keelscaled restart || rc-service keelscaled start
+    fi
+  ' _ '$R_INIT'" || die "Failed to activate keelscaled service on '$TARGET_SSH_RAW'"
+fi
+
+log "Registering node '$NODE_NAME' against $LOGIN_SERVER (KEEL_AUTHKEY delivered over stdin)..."
+printf '%s\n' "$KEY" | ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+  login_server=\"\$1\" node_name=\"\$2\" adv_tags=\"\$3\"
+  accept_routes=\"\$4\" accept_dns=\"\$5\" adv_routes=\"\$6\"
+  snat_routes=\"\$7\" adv_exit=\"\$8\" pref_derp=\"\$9\"
+  shift 9
+  force_reauth=\"\${1:-0}\"
+  if ! IFS= read -r KEEL_AUTHKEY || [ -z \"\$KEEL_AUTHKEY\" ]; then
+    echo \"Missing KEEL_AUTHKEY on stdin\" >&2
+    exit 1
+  fi
+  export KEEL_AUTHKEY
+  i=0
+  while [ ! -S /var/run/keelscale/keelscaled.sock ]; do
+    [ \"\$i\" -lt 20 ] || { echo \"Timed out waiting for /var/run/keelscale/keelscaled.sock\" >&2; exit 1; }
+    i=\$((i + 1))
+    sleep 1
+  done
+  set -- /usr/local/bin/keel up \
+    --login-server \"\$login_server\" \
+    --hostname \"\$node_name\" \
+    --accept-routes=\"\$accept_routes\" \
+    --accept-dns=\"\$accept_dns\"
+  [ -z \"\$adv_tags\" ] || set -- \"\$@\" --advertise-tags \"\$adv_tags\"
+  [ -z \"\$adv_routes\" ] || set -- \"\$@\" --advertise-routes \"\$adv_routes\"
+  [ -z \"\$snat_routes\" ] || set -- \"\$@\" --snat-subnet-routes=\"\$snat_routes\"
+  [ -z \"\$adv_exit\" ] || set -- \"\$@\" --advertise-exit-node=\"\$adv_exit\"
+  [ -z \"\$pref_derp\" ] || set -- \"\$@\" --preferred-derp \"\$pref_derp\"
+  [ \"\$force_reauth\" != \"1\" ] || set -- \"\$@\" --force-reauth
+  exec \"\$@\"
+' _ '$LOGIN_SERVER' '$NODE_NAME' '$ADV_TAGS' '$ACCEPT_ROUTES' '$ACCEPT_DNS' '$ADV_ROUTES' '$SNAT_ROUTES' '$ADV_EXIT' '$PREF_DERP' '$FORCE_REAUTH'" \
+  || die "keel up failed on '$TARGET_SSH_RAW'"
+KEY=""
+
+if [ "$SKIP_DERP_SYNC" = "0" ]; then
+  if [ "$CTRL_HAS_SYNC" = "1" ]; then
+    log "Syncing standbys & private DERP authorized_keys via '$CONTROL_HOST'..."
+    ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}/usr/local/bin/headscale-sync-standby" \
+      || warn "headscale-sync-standby returned non-zero on '$CONTROL_HOST'; run ./scripts/hs-failover.sh sync-derp-keys"
+  elif [ "${FLEET_CONFIGURED:-0}" = "1" ]; then
+    log "Syncing private DERP authorized_keys via hs-failover.sh..."
+    if [ -n "$CONTROL_HOST" ]; then
+      KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys --from "$CONTROL_HOST" \
+        || warn "hs-failover.sh sync-derp-keys returned non-zero"
+    else
+      KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys \
+        || warn "hs-failover.sh sync-derp-keys returned non-zero"
+    fi
+  else
+    warn "No headscale-sync-standby or fleet.env configured; run ./scripts/hs-failover.sh sync-derp-keys to propagate DERP allowlists"
+  fi
+fi
+
+log "Verifying target '$TARGET_SSH_RAW'..."
+ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c '/usr/local/bin/keel version && /usr/local/bin/keel netcheck && /usr/local/bin/keel status'" \
+  || warn "Post-onboard verification returned non-zero"
+
+log "Onboarded '$NODE_NAME' ($TARGET_SSH_RAW)."
+log "Next: add '$TARGET_SSH_RAW' to FLEET_VPS_NODES (or FLEET_ROUTER_NODES) + its arch list in ${FLEET_ENV}, and increment FLEET_MIN_NODES_ONLINE."

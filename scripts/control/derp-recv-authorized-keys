@@ -1,0 +1,144 @@
+#!/bin/sh
+# Atomically install validated Headscale node public keys for `keel-derper --authorized-keys-file`
+# and SIGHUP-reload the DERP daemon if the file changed.
+# Usage: derp-recv-authorized-keys <dst_path> <systemd|openrc|none> <service_name>
+set -eu
+umask 077
+CDPATH=''
+unset CDPATH
+
+if [ "$#" -ne 3 ]; then
+    echo "Usage: $0 <dst_path> <systemd|openrc|none> <service_name>" >&2
+    exit 2
+fi
+
+DST_PATH="$1"
+INIT_SYS="$2"
+SERVICE="$3"
+
+case "$DST_PATH" in
+    /*) ;;
+    *) echo "Invalid dst_path (must be absolute): $DST_PATH" >&2; exit 2 ;;
+esac
+case "${DST_PATH}/" in
+    */../*|*/./*|*//*) echo "Invalid dst_path (unsafe traversal): $DST_PATH" >&2; exit 2 ;;
+esac
+case "$DST_PATH" in
+    ""|*[!A-Za-z0-9./_-]*) echo "Invalid dst_path characters: $DST_PATH" >&2; exit 2 ;;
+esac
+
+case "$INIT_SYS" in
+    systemd|openrc|none) ;;
+    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|none)" >&2; exit 2 ;;
+esac
+
+case "$SERVICE" in
+    ""|-*|*[!A-Za-z0-9._@-]*) echo "Invalid service name '$SERVICE'" >&2; exit 2 ;;
+esac
+
+DST_DIR=$(dirname "$DST_PATH")
+[ -d "$DST_DIR" ] && [ ! -L "$DST_DIR" ] || { echo "Missing or symlinked destination directory: $DST_DIR" >&2; exit 1; }
+[ ! -L "$DST_PATH" ] && [ ! -d "$DST_PATH" ] || { echo "Refusing symlink/directory destination: $DST_PATH" >&2; exit 1; }
+
+SAFE_SVC=$(printf '%s' "$SERVICE" | tr -c 'A-Za-z0-9._-' '_')
+HAS_LOCK=0
+if command -v flock >/dev/null 2>&1; then
+    exec 8>"/run/derp-authkeys-${SAFE_SVC}.lock"
+    _w=0
+    while ! flock -n 8; do
+        _w=$((_w + 1))
+        if [ "$_w" -ge 30 ]; then
+            echo "Timed out waiting for lock /run/derp-authkeys-${SAFE_SVC}.lock" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+    HAS_LOCK=1
+fi
+
+STAGE_DIR=""
+TMP_DST=""
+cleanup() {
+    [ -z "$TMP_DST" ] || rm -f "$TMP_DST"
+    [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' HUP TERM
+
+STAGE_DIR=$(mktemp -d /run/derp-authkeys.XXXXXX 2>/dev/null || mktemp -d /tmp/derp-authkeys.XXXXXX)
+chmod 0700 "$STAGE_DIR"
+
+TMP_RAW="$STAGE_DIR/raw"
+TMP_NORM="$STAGE_DIR/norm"
+head -c 65537 > "$TMP_RAW"
+RAW_BYTES=$(wc -c < "$TMP_RAW" | tr -d ' ')
+if [ "$RAW_BYTES" -gt 65536 ]; then
+    echo "Authorized keys payload exceeds 65536 byte limit" >&2
+    exit 1
+fi
+
+LC_ALL=C awk '
+    NR == 1 { sub(/^\357\273\277/, "") }
+    {
+        sub(/\r$/, "")
+        sub(/#.*/, "")
+        gsub(/^[ \t]+|[ \t]+$/, "")
+        if ($0 != "") print tolower($0)
+    }
+' "$TMP_RAW" | LC_ALL=C sort -u > "$TMP_NORM"
+
+if [ ! -s "$TMP_NORM" ]; then
+    echo "Refusing empty authorized keys payload" >&2
+    exit 1
+fi
+
+if ! LC_ALL=C awk '{
+    if ($0 !~ /^nodekey:[0-9a-f]+$/ || length($0) != 72 || $0 == "nodekey:0000000000000000000000000000000000000000000000000000000000000000") {
+        printf "Invalid authorized key line %d: %s\n", NR, $0 > "/dev/stderr"
+        exit 1
+    }
+}' "$TMP_NORM"; then
+    exit 1
+fi
+
+COUNT=$(wc -l < "$TMP_NORM" | tr -d ' ')
+NEW_SHA=$(sha256sum "$TMP_NORM" | awk '{print $1}')
+
+if [ -f "$DST_PATH" ]; then
+    OLD_SHA=$(sha256sum "$DST_PATH" | awk '{print $1}')
+    MODE_INFO=$(ls -ld "$DST_PATH" 2>/dev/null || true)
+    case "$OLD_SHA:$MODE_INFO" in
+        "${NEW_SHA}:-rw-------"*)
+            printf 'UNCHANGED count=%s\n' "$COUNT"
+            exit 0
+            ;;
+    esac
+fi
+
+TMP_DST=$(mktemp "${DST_DIR}/.$(basename "$DST_PATH").tmp.XXXXXX")
+cp "$TMP_NORM" "$TMP_DST"
+chown 0:0 "$TMP_DST" 2>/dev/null || true
+chmod 0600 "$TMP_DST"
+mv -f "$TMP_DST" "$DST_PATH"
+TMP_DST=""
+
+rm -rf "$STAGE_DIR"
+STAGE_DIR=""
+
+if [ "$HAS_LOCK" -eq 1 ]; then
+    case "$INIT_SYS" in
+        systemd) systemctl reload "$SERVICE" 8>&- || systemctl reload-or-restart "$SERVICE" 8>&- ;;
+        openrc)  rc-service "$SERVICE" reload 8>&- || rc-service "$SERVICE" restart 8>&- ;;
+        none)    exec 8>&- ;;
+    esac
+else
+    case "$INIT_SYS" in
+        systemd) systemctl reload "$SERVICE" || systemctl reload-or-restart "$SERVICE" ;;
+        openrc)  rc-service "$SERVICE" reload || rc-service "$SERVICE" restart ;;
+        none)    ;;
+    esac
+fi
+
+printf 'UPDATED count=%s\n' "$COUNT"

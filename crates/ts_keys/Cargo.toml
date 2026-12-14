@@ -1,0 +1,36 @@
+[package]
+name = "keelscale_keys"
+version.workspace = true
+description = "tailscale cryptographic key types"
+categories = ["cryptography"]
+keywords = ["tailscale", "keys"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_keys"
+[dependencies]
+thiserror.workspace = true
+zerocopy.workspace = true
+serde = { workspace = true, optional = true }
+# `#[derive(Zeroize, ZeroizeOnDrop)]` proc-macros wipe private keys in memory on drop.
+zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+x25519-dalek.workspace = true
+crypto_box.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+# Project Wycheproof X25519 adversarial vectors (dev-only KAT).
+wycheproof.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[lints]
+workspace = true

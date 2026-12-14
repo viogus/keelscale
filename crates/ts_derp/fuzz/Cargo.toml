@@ -1,0 +1,29 @@
+# cargo-fuzz crate for DERP frame codec and wire body parsers.
+[package]
+name = "ts_derp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keelscale_derp = { path = ".." }
+bytes = "1"
+serde_json = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
+url = "2"
+
+[workspace]
+
+[patch.crates-io]
+idna_adapter = { path = "../../../vendor/idna_adapter" }
+
+[[bin]]
+name = "parse_derp_frames"
+path = "fuzz_targets/parse_derp_frames.rs"
+test = false
+doc = false

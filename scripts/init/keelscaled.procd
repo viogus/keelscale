@@ -1,0 +1,67 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for keelscaled.
+# Binary upgrade note: always `mv -f /tmp/keelscaled.new /usr/local/bin/keelscaled` BEFORE
+# `/etc/init.d/keelscaled restart`; never run `stop && mv && start` (async term_timeout=10).
+
+USE_PROCD=1
+START=80
+STOP=20
+
+start_service() {
+  mkdir -p /etc/keelscale /var/run/keelscale
+  chmod 0700 /etc/keelscale /var/run/keelscale
+  procd_open_instance
+  procd_set_param command /usr/local/bin/keelscaled \
+    --state-dir /etc/keelscale \
+    --socket /var/run/keelscale/keelscaled.sock \
+    --tun tailscale0 \
+    --port 41641
+  procd_set_param term_timeout 10
+  procd_set_param respawn
+  procd_set_param stdout 1
+  procd_set_param stderr 1
+  procd_close_instance
+}
+
+stop_service() {
+  # Runs BEFORE procd_kill: the old daemon is still alive here, so do not touch its routes/rules
+  # (that would race its own graceful teardown). Crash-safety cleanup lives in service_stopped.
+  :
+}
+
+keelscaled_daemon_running() {
+  for p in $(pidof keelscaled 2>/dev/null); do
+    [ "$p" = "$$" ] && continue
+    cmdline=$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" || true)
+    case "$cmdline" in
+      /usr/local/bin/keelscaled\ --*|/usr/local/bin/keelscaled\ |/usr/local/bin/keelscaled) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+service_stopped() {
+  # procd_kill is asynchronous (term_timeout 10). Wait for the actual daemon binary
+  # (excluding this /etc/init.d/keelscaled script's own $$ whose comm is also keelscaled)
+  # to exit before crash-safety cleanup so it cannot race graceful teardown or a new start.
+  i=0
+  while keelscaled_daemon_running && [ "$i" -lt 12 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  if keelscaled_daemon_running; then
+    echo "keelscaled still running after stop timeout; skipping post-stop cleanup" >&2
+    return 0
+  fi
+  if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
+    /usr/local/bin/keelscaled cleanup-net --tun tailscale0 || true
+  elif command -v ip >/dev/null 2>&1; then
+    for p in 5267 5266 5265 5260 5245 5240; do
+      while ip -4 rule del pref "$p" 2>/dev/null; do :; done
+      while ip -6 rule del pref "$p" 2>/dev/null; do :; done
+    done
+    ip -4 route flush table 5280 2>/dev/null || true
+    ip -6 route flush table 5280 2>/dev/null || true
+    ip link del tailscale0 2>/dev/null || true
+  fi
+}

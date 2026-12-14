@@ -1,0 +1,23 @@
+regions:
+  900:
+    regionid: 900
+    regioncode: us-east
+    regionname: US East
+    nodes:
+      - name: 900a
+        regionid: 900
+        hostname: derp1.example.com
+        stunport: 3478
+        stunonly: false
+        derpport: 8443
+  901:
+    regionid: 901
+    regioncode: eu-west
+    regionname: EU West
+    nodes:
+      - name: 901a
+        regionid: 901
+        hostname: derp2.example.com
+        stunport: 3478
+        stunonly: false
+        derpport: 8443

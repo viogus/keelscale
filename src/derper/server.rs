@@ -1,0 +1,908 @@
+//! Pure-Rust DERP v2 server protocol loop, client registry, and packet forwarder.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{Read as _, Write as _},
+    net::SocketAddr,
+    path::Path,
+    str::FromStr as _,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use crypto_box::{
+    SalsaBox,
+    aead::{Aead, AeadCore, OsRng},
+};
+use futures::{SinkExt as _, StreamExt as _};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::codec::{FramedRead, FramedWrite};
+use ts_derp::frame::{
+    self, ClientInfo, ClientInfoPayload, Codec, FrameType, Magic, NotePreferred, PeerGone,
+    PeerGoneReason, Ping, Pong, PROTOCOL_VERSION, RawFrame, RecvPacket, SendPacket, ServerInfo,
+    ServerInfoPayload, ServerKey,
+};
+use ts_disco_protocol::is_disco_message;
+use ts_keys::{DerpServerKeyPair, DerpServerPrivateKey, NodePublicKey};
+use zeroize::Zeroizing;
+
+use super::{
+    DerperError, fallback_v4_addr,
+    http::{HttpAction, PrefixedIo, handle_http_connection},
+    should_fallback_ipv6_to_v4,
+    verify::PeerVerifier,
+};
+
+const MAX_TLS_HANDSHAKES: usize = 256;
+const MAX_ACTIVE_CLIENTS: usize = 512;
+const MAX_CONNS_PER_KEY: usize = 4;
+const MAX_SENT_TO_TRACKED: usize = 1024;
+const DATA_QUEUE_CAP: usize = 32;
+const DISCO_QUEUE_CAP: usize = 32;
+const CTRL_QUEUE_CAP: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CLIENT_INFO_CIPHERTEXT: usize = 4096;
+const MAX_KEY_FILE_BYTES: u64 = 1024;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked key directory {}",
+                    parent.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!("path {} is not a directory", parent.display()));
+            }
+            #[cfg(unix)]
+            if create_if_missing
+                && parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("keelscale"))
+            {
+                drop(fs::set_permissions(
+                    parent,
+                    fs::Permissions::from_mode(0o700),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
+            #[cfg(unix)]
+            drop(fs::set_permissions(
+                parent,
+                fs::Permissions::from_mode(0o700),
+            ));
+        }
+        Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),
+    }
+    Ok(())
+}
+
+pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure_safe_key_parent(path, false)?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked server key {}", path.display()));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "server key path {} is not a regular file",
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_KEY_FILE_BYTES {
+                return Err(format!(
+                    "server key file {} exceeds {} bytes",
+                    path.display(),
+                    MAX_KEY_FILE_BYTES
+                ));
+            }
+
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = opts
+                .open(path)
+                .map_err(|e| format!("open server key {}: {e}", path.display()))?;
+            let fd_meta = file
+                .metadata()
+                .map_err(|e| format!("stat open server key {}: {e}", path.display()))?;
+            if !fd_meta.is_file() {
+                return Err(format!(
+                    "open server key {} is not a regular file",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                if fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+                    return Err(format!(
+                        "server key {} changed while opening",
+                        path.display()
+                    ));
+                }
+                drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+            }
+
+            let mut raw = Zeroizing::new(String::new());
+            file.take(MAX_KEY_FILE_BYTES + 1)
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("read server key {}: {e}", path.display()))?;
+            if raw.len() as u64 > MAX_KEY_FILE_BYTES {
+                return Err(format!(
+                    "server key file {} exceeds {} bytes",
+                    path.display(),
+                    MAX_KEY_FILE_BYTES
+                ));
+            }
+            let priv_key = DerpServerPrivateKey::from_str(raw.trim())
+                .map_err(|e| format!("parse DERP server private key {}: {e}", path.display()))?;
+            return Ok(DerpServerKeyPair::from(priv_key));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat server key {}: {e}", path.display())),
+    }
+
+    ensure_safe_key_parent(path, true)?;
+
+    let keypair = DerpServerKeyPair::new();
+    let encoded = Zeroizing::new(format!("{}\n", keypair.private));
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("derper.key"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("open temp server key {}: {e}", tmp_path.display()))?;
+
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(encoded.as_bytes())
+            .map_err(|e| format!("write temp server key {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 temp server key {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync temp server key {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    drop(encoded);
+    if let Err(e) = write_res {
+        drop(fs::remove_file(&tmp_path));
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(format!("rename server key {}: {e}", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        drop(dir.sync_all());
+    }
+    Ok(keypair)
+}
+
+pub(crate) fn bind_tcp_listener(
+    addr: SocketAddr,
+    allow_v4_fallback: bool,
+) -> std::io::Result<(TcpListener, SocketAddr)> {
+    match bind_tcp_once(addr) {
+        Ok(ok) => Ok(ok),
+        Err(err) if should_fallback_ipv6_to_v4(addr, allow_v4_fallback, &err) => {
+            tracing::warn!(
+                requested = %addr,
+                error = %err,
+                "IPv6 unavailable for DERP TCP listener; falling back to 0.0.0.0"
+            );
+            bind_tcp_once(fallback_v4_addr(addr.port()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn bind_tcp_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let domain = Domain::for_address(addr);
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        drop(sock.set_only_v6(false));
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&SockAddr::from(addr))?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    let local = std_listener.local_addr()?;
+    let tokio_listener = TcpListener::from_std(std_listener)?;
+    Ok((tokio_listener, local))
+}
+
+struct OutboundPacket {
+    src: NodePublicKey,
+    data: Bytes,
+}
+
+enum ControlFrame {
+    Pong([u8; 8]),
+    PeerGone {
+        key: NodePublicKey,
+        reason: PeerGoneReason,
+    },
+}
+
+struct ClientHandle {
+    conn_id: u64,
+    is_preferred: bool,
+    send_tx: mpsc::Sender<OutboundPacket>,
+    disco_tx: mpsc::Sender<OutboundPacket>,
+    ctrl_tx: mpsc::Sender<ControlFrame>,
+    evict_tx: watch::Sender<Option<&'static str>>,
+}
+
+#[derive(Default)]
+struct NodeClients {
+    conns: Vec<ClientHandle>,
+    sent_to: HashSet<NodePublicKey>,
+}
+
+#[derive(Default)]
+struct ClientSet {
+    by_key: HashMap<NodePublicKey, NodeClients>,
+}
+
+impl ClientSet {
+    fn register(&mut self, key: NodePublicKey, handle: ClientHandle) {
+        let entry = self.by_key.entry(key).or_default();
+        if entry.conns.len() >= MAX_CONNS_PER_KEY {
+            let evicted = entry.conns.remove(0);
+            let _ = evicted
+                .evict_tx
+                .send(Some("evicted oldest connection after reaching per-key limit"));
+        }
+        entry.conns.push(handle);
+    }
+
+    fn set_preferred(&mut self, key: NodePublicKey, conn_id: u64, is_preferred: bool) {
+        let Some(entry) = self.by_key.get_mut(&key) else {
+            return;
+        };
+        if is_preferred {
+            for h in &mut entry.conns {
+                h.is_preferred = h.conn_id == conn_id;
+            }
+        } else {
+            for h in &mut entry.conns {
+                if h.conn_id == conn_id {
+                    h.is_preferred = false;
+                }
+            }
+        }
+    }
+
+    fn route_packet(&mut self, src: NodePublicKey, dst: NodePublicKey, data: Bytes) {
+        let is_disco = is_disco_message(&data);
+
+        let target_tx = {
+            if let Some(src_entry) = self.by_key.get_mut(&src)
+                && src_entry.sent_to.len() < MAX_SENT_TO_TRACKED
+            {
+                src_entry.sent_to.insert(dst);
+            }
+            self.by_key.get(&dst).and_then(|dst_entry| {
+                let chosen = dst_entry
+                    .conns
+                    .iter()
+                    .rev()
+                    .find(|c| c.is_preferred)
+                    .or_else(|| dst_entry.conns.last());
+                chosen.map(|c| {
+                    if is_disco {
+                        c.disco_tx.clone()
+                    } else {
+                        c.send_tx.clone()
+                    }
+                })
+            })
+        };
+
+        if let Some(tx) = target_tx {
+            drop(tx.try_send(OutboundPacket { src, data }));
+            return;
+        }
+
+        if let Some(src_entry) = self.by_key.get(&src)
+            && let Some(src_conn) = src_entry.conns.last()
+        {
+            drop(src_conn.ctrl_tx.try_send(ControlFrame::PeerGone {
+                key: dst,
+                reason: PeerGoneReason::NotHere,
+            }));
+        }
+    }
+
+    fn unregister(&mut self, key: NodePublicKey, conn_id: u64) {
+        let sent_to_notify = {
+            let Some(entry) = self.by_key.get_mut(&key) else {
+                return;
+            };
+            entry.conns.retain(|h| h.conn_id != conn_id);
+            if !entry.conns.is_empty() {
+                return;
+            }
+            self.by_key.remove(&key).map(|e| e.sent_to)
+        };
+
+        if let Some(peers) = sent_to_notify {
+            for peer_key in peers {
+                if peer_key == key {
+                    continue;
+                }
+                if let Some(peer_entry) = self.by_key.get(&peer_key) {
+                    for conn in &peer_entry.conns {
+                        drop(conn.ctrl_tx.try_send(ControlFrame::PeerGone {
+                            key,
+                            reason: PeerGoneReason::Disconnected,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    fn evict_where<F>(&mut self, reason: &'static str, mut should_evict: F) -> usize
+    where
+        F: FnMut(&NodePublicKey) -> bool,
+    {
+        let mut evicted = 0usize;
+        for (key, entry) in &self.by_key {
+            if should_evict(key) {
+                for handle in &entry.conns {
+                    if handle.evict_tx.send(Some(reason)).is_ok() {
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+}
+
+pub(crate) struct DerpServerState {
+    keypair: DerpServerKeyPair,
+    pub(crate) verifier: Arc<PeerVerifier>,
+    handshake_sem: Arc<Semaphore>,
+    client_sem: Arc<Semaphore>,
+    next_conn_id: AtomicU64,
+    clients: Mutex<ClientSet>,
+}
+
+impl DerpServerState {
+    pub(crate) fn new(keypair: DerpServerKeyPair, verifier: Arc<PeerVerifier>) -> Self {
+        Self {
+            keypair,
+            verifier,
+            handshake_sem: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES)),
+            client_sem: Arc::new(Semaphore::new(MAX_ACTIVE_CLIENTS)),
+            next_conn_id: AtomicU64::new(1),
+            clients: Mutex::new(ClientSet::default()),
+        }
+    }
+
+    fn alloc_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn evict_unauthorized(&self) -> usize {
+        let mut set = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.evict_where("revoked from authorized-keys-file", |k| {
+            !self.verifier.check_static(k)
+        })
+    }
+
+    pub(crate) fn connected_keys(&self) -> Vec<NodePublicKey> {
+        let set = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.by_key.keys().copied().collect()
+    }
+
+    pub(crate) fn evict_keys(&self, revoked: &[NodePublicKey], reason: &'static str) -> usize {
+        if revoked.is_empty() {
+            return 0;
+        }
+        let mut set = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.evict_where(reason, |k| revoked.contains(k))
+    }
+}
+
+pub(crate) async fn run_accept_loop(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    state: Arc<DerpServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let (tcp, peer_addr) = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = listener.accept() => match res {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::debug!(error = %err, "DERP TCP accept error");
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let Ok(hs_permit) = Arc::clone(&state.handshake_sem).try_acquire_owned() else {
+            tracing::debug!(%peer_addr, "DERP TLS handshake limit reached, dropping connection");
+            drop(tcp);
+            continue;
+        };
+
+        drop(tcp.set_nodelay(true));
+        let acceptor = tls_acceptor.clone();
+        let st = Arc::clone(&state);
+        let conn_shutdown = shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            handle_tcp_conn(tcp, peer_addr, acceptor, st, hs_permit, conn_shutdown).await;
+        });
+    }
+}
+
+async fn handle_tcp_conn(
+    tcp: TcpStream,
+    peer_addr: SocketAddr,
+    tls_acceptor: TlsAcceptor,
+    state: Arc<DerpServerState>,
+    hs_permit: OwnedSemaphorePermit,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let upgraded = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let tls = tls_acceptor
+            .accept(tcp)
+            .await
+            .map_err(|source| DerperError::Io {
+                context: "TLS accept",
+                source,
+            })?;
+        handle_http_connection(tls).await
+    })
+    .await
+    {
+        Ok(Ok(HttpAction::UpgradedDerp(stream))) => *stream,
+        Ok(Ok(HttpAction::Served)) => {
+            drop(hs_permit);
+            return;
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(%peer_addr, error = %err, "DERP TLS/HTTP connection closed");
+            drop(hs_permit);
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer_addr, "DERP TLS/HTTP handshake timed out");
+            drop(hs_permit);
+            return;
+        }
+    };
+
+    drop(hs_permit);
+    let Ok(client_permit) = Arc::clone(&state.client_sem).try_acquire_owned() else {
+        tracing::warn!(%peer_addr, "DERP max active clients reached, rejecting upgrade");
+        return;
+    };
+
+    run_derp_session(upgraded, peer_addr, state, client_permit, shutdown_rx).await;
+}
+
+async fn run_derp_session(
+    io: PrefixedIo<tokio_rustls::server::TlsStream<TcpStream>>,
+    peer_addr: SocketAddr,
+    state: Arc<DerpServerState>,
+    _client_permit: OwnedSemaphorePermit,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let (rd, wr) = tokio::io::split(io);
+    let mut fr = FramedRead::new(rd, Codec);
+    let mut fw = FramedWrite::new(wr, Codec);
+
+    let client_key = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        perform_derp_handshake(&mut fr, &mut fw, &state),
+    )
+    .await
+    {
+        Ok(Ok(key)) => key,
+        Ok(Err(err)) => {
+            tracing::debug!(%peer_addr, error = %err, "DERP handshake rejected");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer_addr, "DERP handshake timed out");
+            return;
+        }
+    };
+
+    let conn_id = state.alloc_conn_id();
+    let (send_tx, mut send_rx) = mpsc::channel::<OutboundPacket>(DATA_QUEUE_CAP);
+    let (disco_tx, mut disco_rx) = mpsc::channel::<OutboundPacket>(DISCO_QUEUE_CAP);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(CTRL_QUEUE_CAP);
+    let (evict_tx, mut evict_rx) = watch::channel::<Option<&'static str>>(None);
+
+    {
+        let mut set = state
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.verifier.check_static(&client_key) {
+            tracing::debug!(%peer_addr, %client_key, "DERP client revoked before session registration");
+            return;
+        }
+        set.register(
+            client_key,
+            ClientHandle {
+                conn_id,
+                is_preferred: false,
+                send_tx,
+                disco_tx,
+                ctrl_tx: ctrl_tx.clone(),
+                evict_tx,
+            },
+        );
+    }
+
+    tracing::debug!(%peer_addr, %client_key, conn_id, "DERP client connected");
+
+    let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
+    let write_handle = tokio::spawn(async move {
+        struct WriterExitGuard(watch::Sender<bool>);
+        impl Drop for WriterExitGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _exit_guard = WriterExitGuard(writer_done_tx);
+
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
+
+        loop {
+            enum NextWrite {
+                Ctrl(ControlFrame),
+                Disco(OutboundPacket),
+                Data(OutboundPacket),
+                KeepAlive,
+                Closed,
+            }
+
+            let next = tokio::select! {
+                biased;
+                maybe_ctrl = ctrl_rx.recv() => match maybe_ctrl {
+                    Some(c) => NextWrite::Ctrl(c),
+                    None => NextWrite::Closed,
+                },
+                maybe_disco = disco_rx.recv() => match maybe_disco {
+                    Some(p) => NextWrite::Disco(p),
+                    None => NextWrite::Closed,
+                },
+                maybe_data = send_rx.recv() => match maybe_data {
+                    Some(p) => NextWrite::Data(p),
+                    None => NextWrite::Closed,
+                },
+                _ = keepalive.tick() => NextWrite::KeepAlive,
+            };
+
+            let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
+                match next {
+                    NextWrite::Ctrl(ControlFrame::Pong(payload)) => {
+                        let body = Pong { payload };
+                        let raw = RawFrame::from_body(&body, 0).map_err(std::io::Error::other)?;
+                        fw.send((raw, &[][..])).await
+                    }
+                    NextWrite::Ctrl(ControlFrame::PeerGone { key, reason }) => {
+                        let body = PeerGone {
+                            key,
+                            raw_reason: reason.as_byte(),
+                        };
+                        let raw = RawFrame::from_body(&body, 0).map_err(std::io::Error::other)?;
+                        fw.send((raw, &[][..])).await
+                    }
+                    NextWrite::Disco(pkt) | NextWrite::Data(pkt) => {
+                        let body = RecvPacket { src: pkt.src };
+                        let raw = RawFrame::from_body(&body, pkt.data.len())
+                            .map_err(std::io::Error::other)?;
+                        fw.send((raw, &pkt.data[..])).await
+                    }
+                    NextWrite::KeepAlive => {
+                        #[allow(deprecated)]
+                        let body = frame::KeepAlive;
+                        let raw = RawFrame::from_body(&body, 0).map_err(std::io::Error::other)?;
+                        fw.send((raw, &[][..])).await
+                    }
+                    NextWrite::Closed => return Ok(false),
+                }
+                .map(|()| true)
+            })
+            .await;
+
+            match write_res {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return,
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    });
+
+    struct ClientSessionGuard {
+        state: Arc<DerpServerState>,
+        client_key: NodePublicKey,
+        conn_id: u64,
+        write_handle: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Drop for ClientSessionGuard {
+        fn drop(&mut self) {
+            {
+                let mut set = self
+                    .state
+                    .clients
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                set.unregister(self.client_key, self.conn_id);
+            }
+            if let Some(handle) = self.write_handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    let mut session_guard = ClientSessionGuard {
+        state: Arc::clone(&state),
+        client_key,
+        conn_id,
+        write_handle: Some(write_handle),
+    };
+
+    loop {
+        let frame_res = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            _ = evict_rx.changed() => {
+                let reason = (*evict_rx.borrow()).unwrap_or("session evicted");
+                tracing::debug!(%client_key, conn_id, reason, "DERP session evicted");
+                break;
+            }
+            _ = writer_done_rx.changed() => {
+                tracing::debug!(%client_key, conn_id, "DERP writer exited; closing session");
+                break;
+            }
+            res = tokio::time::timeout(CLIENT_IDLE_TIMEOUT, fr.next()) => res,
+        };
+
+        let owned = match frame_res {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(err))) => {
+                tracing::debug!(%client_key, error = %err, "DERP client read error");
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                tracing::debug!(%client_key, "DERP client idle timeout");
+                break;
+            }
+        };
+
+        let f = owned.get();
+        #[allow(deprecated)]
+        match f.header.typ {
+            FrameType::SendPacket => {
+                if let Some((hdr, _)) = f.as_type::<SendPacket>() {
+                    let payload = owned.raw_body.slice(32..);
+                    let mut set = state
+                        .clients
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    set.route_packet(client_key, hdr.dest, payload);
+                }
+            }
+            FrameType::NotePreferred => {
+                if let Some((np, _)) = f.as_type::<NotePreferred>() {
+                    let mut set = state
+                        .clients
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    set.set_preferred(client_key, conn_id, np.is_home != 0);
+                }
+            }
+            FrameType::Ping => {
+                if let Some((ping, _)) = f.as_type::<Ping>() {
+                    drop(ctrl_tx.try_send(ControlFrame::Pong(ping.payload)));
+                }
+            }
+            FrameType::Pong | FrameType::KeepAlive => {}
+            _ => {
+                tracing::trace!(%client_key, typ = ?f.header.typ, "ignoring client frame type");
+            }
+        }
+    }
+
+    drop(ctrl_tx);
+    if let Some(handle) = session_guard.write_handle.take() {
+        handle.abort();
+        drop(handle.await);
+    }
+    drop(session_guard);
+    tracing::debug!(%peer_addr, %client_key, conn_id, "DERP client disconnected");
+}
+
+async fn perform_derp_handshake<R, W>(
+    fr: &mut FramedRead<R, Codec>,
+    fw: &mut FramedWrite<W, Codec>,
+    state: &DerpServerState,
+) -> Result<NodePublicKey, DerperError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let server_key = ServerKey {
+        magic: Magic::MAGIC,
+        key: state.keypair.public,
+    };
+    let sk_raw = RawFrame::from_body(&server_key, 0)
+        .map_err(|e| DerperError::Protocol(format!("build ServerKey frame: {e}")))?;
+    fw.send((sk_raw, &[][..]))
+        .await
+        .map_err(|source| DerperError::Io {
+            context: "send ServerKey",
+            source,
+        })?;
+
+    let first_frame = fr
+        .next()
+        .await
+        .ok_or_else(|| DerperError::Protocol("EOF before ClientInfo".into()))?
+        .map_err(|source| DerperError::Io {
+            context: "read ClientInfo",
+            source,
+        })?;
+    let raw_ci = first_frame.get();
+    let (ci, ciphertext) = raw_ci
+        .as_type::<ClientInfo>()
+        .ok_or_else(|| DerperError::Protocol("expected ClientInfo frame".into()))?;
+    if ci.key.to_bytes() == [0u8; 32] {
+        return Err(DerperError::Protocol(
+            "rejecting all-zero client node key".into(),
+        ));
+    }
+    if ciphertext.len() > MAX_CLIENT_INFO_CIPHERTEXT {
+        return Err(DerperError::Protocol(format!(
+            "ClientInfo ciphertext exceeds {MAX_CLIENT_INFO_CIPHERTEXT} bytes"
+        )));
+    }
+    if !state.verifier.check_static(&ci.key) {
+        return Err(DerperError::Policy(format!(
+            "peer {} rejected by --authorized-keys-file",
+            ci.key
+        )));
+    }
+
+    let cbox = SalsaBox::new(&(&ci.key).into(), &(&state.keypair.private).into());
+    let plaintext = cbox
+        .decrypt(&ci.nonce.into(), ciphertext)
+        .map_err(|e| DerperError::Protocol(format!("decrypt ClientInfo: {e}")))?;
+    let info: ClientInfoPayload = serde_json::from_slice(&plaintext)
+        .map_err(|e| DerperError::Protocol(format!("decode ClientInfo JSON: {e}")))?;
+
+    if info.version != PROTOCOL_VERSION as i32 {
+        return Err(DerperError::Protocol(format!(
+            "unsupported client DERP protocol version {}",
+            info.version
+        )));
+    }
+    if info.mesh_key.as_deref().is_some_and(|k| !k.is_empty()) {
+        return Err(DerperError::Protocol(
+            "mesh connections are disabled on this DERP server".into(),
+        ));
+    }
+
+    if !state.verifier.is_admitted(ci.key).await {
+        return Err(DerperError::Policy(format!(
+            "peer {} rejected by --verify-socket",
+            ci.key
+        )));
+    }
+
+    let server_info_payload = serde_json::to_vec(&ServerInfoPayload {
+        version: PROTOCOL_VERSION as i32,
+        token_bucket_bytes_per_second: None,
+        token_bucket_bytes_burst: None,
+    })
+    .map_err(|e| DerperError::Protocol(format!("encode ServerInfo JSON: {e}")))?;
+    let nonce = SalsaBox::generate_nonce(&mut OsRng);
+    let encrypted_si = cbox
+        .encrypt(&nonce, &server_info_payload[..])
+        .map_err(|e| DerperError::Protocol(format!("encrypt ServerInfo: {e}")))?;
+    let si_header = ServerInfo {
+        nonce: nonce.into(),
+    };
+    let si_raw = RawFrame::from_body(&si_header, encrypted_si.len())
+        .map_err(|e| DerperError::Protocol(format!("build ServerInfo frame: {e}")))?;
+    fw.send((si_raw, &encrypted_si[..]))
+        .await
+        .map_err(|source| DerperError::Io {
+            context: "send ServerInfo",
+            source,
+        })?;
+
+    Ok(ci.key)
+}

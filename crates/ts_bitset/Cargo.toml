@@ -1,0 +1,44 @@
+[package]
+name = "keelscale_bitset"
+version.workspace = true
+description = "compact bitsets, growable bitsets, and sparse 256-element arrays"
+categories = ["data-structures", "no-std"]
+keywords = ["tailscale", "bitset", "sparse", "array"]
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_bitset"
+[dependencies]
+# Unconditionally required dependencies.
+cfg-if.workspace = true
+static_assertions.workspace = true
+
+# Optional dependencies for "dynbitset" and "array256" / "array256-smallvec".
+heapless = { workspace = true, optional = true }
+smallvec = { workspace = true, optional = true, features = ["const_generics", "const_new", "union"] }
+
+[dev-dependencies]
+divan.workspace = true
+proptest.workspace = true
+
+[features]
+default = ["lut"]
+lut = []
+alloc = []
+dynbitset = ["alloc", "dep:smallvec"]
+# Note: `"lut"` (enabled by default and propagated via `ts_bart/lut`) supplies the O(1) rank lookup table.
+array256 = ["alloc", "dep:heapless"]
+array256-smallvec = ["array256", "dep:smallvec"]
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "bitset256"
+harness = false

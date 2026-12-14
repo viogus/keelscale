@@ -1,0 +1,822 @@
+//! In-datapath MagicDNS (`100.100.100.100:53`) & service-IP classification, DNS-over-TCP
+//! responder startup, [`DnsView`] builders, and the TUN uplink pump (`up_pump`).
+
+use super::*;
+
+/// A MagicDNS query peeled off the TUN datapath: the inner DNS payload plus the original query's
+/// source endpoint (so the synthesized reply can be addressed back to it). Returned by
+/// [`classify_service_ip`] when (and only when) an inbound packet is IPv4/UDP destined to
+/// `100.100.100.100:53`.
+pub(super) struct MagicDnsQuery<'a> {
+    /// The original query's source `IP:port` (the host stub resolver). The reply's destination.
+    pub(super) src: SocketAddrV4,
+    /// The DNS wire-format query payload (UDP body), fed verbatim to [`decide`].
+    pub(super) dns_payload: &'a [u8],
+}
+
+/// What an inbound TUN packet is, relative to the MagicDNS service IP `100.100.100.100`. Produced
+/// by the pure [`classify_service_ip`].
+pub(super) enum ServiceIpPacket<'a> {
+    /// Not addressed to the service IP: none of our business, forwarded to the overlay unchanged.
+    Foreign,
+    /// A MagicDNS query: IPv4/UDP to `100.100.100.100:53`. Handed to the in-datapath responder.
+    DnsQuery(MagicDnsQuery<'a>),
+    /// A segment of a DNS-over-TCP connection: IPv4/TCP to `100.100.100.100:53`. Absorbed like
+    /// everything else addressed to the service IP, but *terminated* rather than dropped — it is
+    /// injected into the service netstack, which runs the TCP state machine and hands the framed
+    /// query to [`dns_over_tcp`](crate::dns_over_tcp). Mirrors upstream's
+    /// `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53`.
+    DnsStream,
+    /// Addressed to the service IP but NOT a MagicDNS query — some other port, some other IP
+    /// protocol. Absorbed here and never forwarded: the service IP is this node's own, no peer owns
+    /// it, and handing it to the overlay would encrypt it to a selected exit node.
+    Absorbed {
+        /// A synthesized TCP RST to write back into the TUN, for an inbound TCP segment to an
+        /// unserved quad-100 port. `None` for every non-TCP packet (and for a TCP RST, which is
+        /// never answered with another RST).
+        reset: Option<Vec<u8>>,
+    },
+}
+
+/// Classify an inbound TUN packet against the MagicDNS service IP `100.100.100.100`. Pure (no I/O);
+/// the parse mirrors `ts_dataplane`'s inbound classify.
+///
+/// A packet NOT addressed to the service IP is [`ServiceIpPacket::Foreign`] and is forwarded to the
+/// overlay unchanged. Everything addressed to the service IP is consumed here whatever its port or
+/// IP protocol — IPv4/UDP to `:53` as a [`ServiceIpPacket::DnsQuery`] for the in-datapath responder,
+/// IPv4/TCP to `:53` as a [`ServiceIpPacket::DnsStream`] for the service netstack to terminate,
+/// anything else as [`ServiceIpPacket::Absorbed`]. This is Go `wgengine/netstack`'s
+/// `handleLocalPackets`, which absorbs the service IP unconditionally rather than for an allow-list
+/// of ports, "so such traffic never reaches the conntrack / peer-routing layers". The absorb is what
+/// keeps a speculative host probe — a stub resolver trying DoT on `100.100.100.100:853` is
+/// upstream's own example — from being routed: `ts_router::overlay`'s outbound table carries a
+/// selected exit node's `0.0.0.0/0` as `RouteAction::Wireguard(peer)`, which matches quad-100, so a
+/// forwarded service-IP packet would be encrypted and sent to that peer.
+///
+/// IPv4-only by construction, matching the rest of this module's MagicDNS posture: only
+/// `100.100.100.100/32` is steered into the TUN ([`host_routes_from_node`]), the responder binds v4
+/// only, and the IPv6 service IP `fd7a:115c:a1e0::53` is neither served nor routed here — so there
+/// is no v6 service-IP packet for the host to emit. Any IPv4 packet whose destination bytes match
+/// `100.100.100.100` ([`is_ipv4_service_ip`]) is absorbed (`Absorbed { reset: None }`) even when
+/// malformed or truncated, because `Packet::get_dst_addr` in the outbound overlay router reads the
+/// same 4-byte slice and would otherwise encrypt a malformed quad-100 packet onto an exit node's
+/// `0.0.0.0/0` route. Non-IPv4 / `< 20 B` frames are `Foreign` (dropped by the router).
+#[cfg(test)]
+pub(super) fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
+    classify_service_ip_for(pkt, None)
+}
+
+/// Fast-path filter for IPv4 packets addressed to `100.100.100.100`.
+///
+/// Matches the exact IPv4 destination bytes `Packet::get_dst_addr` inspects (`pkt.len() >= 20`,
+/// `(pkt[0] >> 4) == 4`, `pkt[16..20] == MAGIC_DNS_IP.octets()`). Skipping `etherparse` and
+/// `dns_view_rx.borrow()` when this is `false` eliminates full IP/L4 header parsing and watch-lock
+/// churn on 99.99% of outbound TUN packets while guaranteeing zero quad-100 leakage.
+#[inline]
+pub(super) fn is_ipv4_service_ip(pkt: &[u8]) -> bool {
+    pkt.len() >= 20 && (pkt[0] >> 4) == 4 && pkt[16..20] == MAGIC_DNS_IP.octets()
+}
+
+pub(super) fn classify_service_ip_for<'a>(
+    pkt: &'a [u8],
+    allowed_src_v4: Option<&[Ipv4Addr]>,
+) -> ServiceIpPacket<'a> {
+    if !is_ipv4_service_ip(pkt) {
+        return ServiceIpPacket::Foreign;
+    }
+
+    // `is_ipv4_service_ip` already proved `Packet::get_dst_addr()` will extract `100.100.100.100`,
+    // so any L3/L4 parse failure (truncated TCP/UDP/ICMP header, bad IHL, short total_len) MUST
+    // absorb the packet rather than letting it fall through to an exit node's `0.0.0.0/0` route.
+    let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
+        return ServiceIpPacket::Absorbed { reset: None };
+    };
+
+    let (src_ip, dst_ip) = match sliced.net {
+        Some(etherparse::NetSlice::Ipv4(ipv4)) => (
+            ipv4.header().source_addr(),
+            ipv4.header().destination_addr(),
+        ),
+        _ => return ServiceIpPacket::Absorbed { reset: None },
+    };
+
+    if dst_ip != MAGIC_DNS_IP {
+        return ServiceIpPacket::Foreign;
+    }
+
+    if let Some(allowed) = allowed_src_v4
+        && !allowed.contains(&src_ip)
+        && !src_ip.is_loopback()
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
+
+    match sliced.transport {
+        Some(etherparse::TransportSlice::Udp(udp)) if udp.destination_port() == MAGIC_DNS_PORT => {
+            ServiceIpPacket::DnsQuery(MagicDnsQuery {
+                src: SocketAddrV4::new(src_ip, udp.source_port()),
+                // The UDP payload is the DNS wire message.
+                dns_payload: udp.payload(),
+            })
+        }
+        // TCP/53 is the transport a stub resolver retries on when a UDP answer came back truncated
+        // (RFC 1035 §4.2.1), and upstream serves it: `acceptTCP` computes
+        // `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53` and installs the DNS
+        // handler for it, reaching `r.Complete(true)` — the RST — only for a quad-100 port it does
+        // NOT serve. So the segment is terminated, not reset: it goes to the service netstack.
+        Some(etherparse::TransportSlice::Tcp(tcp)) if tcp.destination_port() == MAGIC_DNS_PORT => {
+            ServiceIpPacket::DnsStream
+        }
+        // Any OTHER quad-100 TCP port is RST rather than dropped: nothing in this tree listens on
+        // one, so a silent drop would leave the host retransmitting a SYN until its connect
+        // timeout. This is upstream's `r.Complete(true)` fallthrough, and it matches what the
+        // netstack transport of this fork already does — there quad-100 is a netstack interface
+        // address, and smoltcp answers a segment no socket accepts with `rst_reply`.
+        Some(etherparse::TransportSlice::Tcp(tcp)) => ServiceIpPacket::Absorbed {
+            reset: build_tcp_reset(src_ip, &tcp),
+        },
+        // Every other IP protocol (and a fragment whose transport header we cannot read) is
+        // absorbed silently.
+        _ => ServiceIpPacket::Absorbed { reset: None },
+    }
+}
+
+/// Build the TCP RST answering an inbound segment to an unserved quad-100 port, addressed back to
+/// `dst_ip` (the segment's source). Returns the IP packet bytes ready to write into the TUN, or
+/// `None` when no RST may be sent.
+///
+/// Sequence-number rules are the reset generation in RFC 9293 §3.10.7, CLOSED state (the same ones
+/// smoltcp's `rst_reply` implements): an inbound RST is never answered with another RST; a segment
+/// carrying ACK is answered with a bare
+/// RST whose sequence number is that ACK; a segment without ACK is answered with RST|ACK carrying
+/// `SEG.SEQ + SEG.LEN` (the payload plus one for each of SYN and FIN, which occupy sequence space).
+/// A window of 0 is correct for a RST — the sender is being told to give up, not to send more.
+pub(super) fn build_tcp_reset(dst_ip: Ipv4Addr, tcp: &etherparse::TcpSlice<'_>) -> Option<Vec<u8>> {
+    // Never reply to a RST with a RST: that is how two ends ping-pong resets forever.
+    if tcp.rst() {
+        return None;
+    }
+
+    let builder = etherparse::PacketBuilder::ipv4(
+        MAGIC_DNS_IP.octets(),
+        dst_ip.octets(),
+        SERVICE_IP_REPLY_TTL,
+    )
+    .tcp(
+        tcp.destination_port(),
+        tcp.source_port(),
+        // Acknowledged data is where the peer already believes our send sequence is; an
+        // unacknowledged segment gets a reply at sequence 0.
+        if tcp.ack() {
+            tcp.acknowledgment_number()
+        } else {
+            0
+        },
+        0,
+    )
+    .rst();
+    // Only the un-ACKed case carries an ACK of its own (SYN and FIN each consume one sequence
+    // number on top of the payload).
+    let builder = if tcp.ack() {
+        builder
+    } else {
+        let seg_len = tcp.payload().len() as u32 + u32::from(tcp.syn()) + u32::from(tcp.fin());
+        builder.ack(tcp.sequence_number().wrapping_add(seg_len))
+    };
+
+    let mut out = Vec::with_capacity(builder.size(0));
+    // Writing into a `Vec<u8>` is infallible; `PacketBuilder::write` only errors on I/O write
+    // failures, which a `Vec` never produces.
+    builder
+        .write(&mut out, &[])
+        .expect("writing an IPv4+TCP packet into a Vec is infallible");
+    Some(out)
+}
+
+/// Build the IPv4+UDP response packet carrying `dns_response` from `100.100.100.100:53` back to the
+/// original query's source `dst` (the host stub resolver), recomputing IPv4 + UDP checksums.
+/// Pure: the src/dst are swapped relative to the query (we answer FROM the service IP TO the
+/// querier). The returned bytes are an IP packet ready to write into the TUN.
+pub(super) fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
+    let builder = etherparse::PacketBuilder::ipv4(
+        MAGIC_DNS_IP.octets(),
+        dst.ip().octets(),
+        SERVICE_IP_REPLY_TTL,
+    )
+    .udp(MAGIC_DNS_PORT, dst.port());
+
+    let mut out = Vec::with_capacity(builder.size(dns_response.len()));
+    if let Err(e) = builder.write(&mut out, dns_response) {
+        tracing::warn!(error = %e, len = dns_response.len(), "magic dns response exceeds IPv4 UDP packet size");
+        return None;
+    }
+    Some(out)
+}
+
+/// Build a fresh [`DnsView`] from the latest control `StateUpdate` and (optional) peer database,
+/// mirroring [`MagicDnsActor`](crate::magic_dns)'s view construction
+/// (`magic_dns::MagicDnsActor`'s `StateUpdate`/`PeerState` handlers). `enable_ipv6` comes from the
+/// runtime `Env`.
+///
+/// `exit_doh` is populated from the active exit peer's peerAPI DoH endpoint so recursive resolution
+/// egresses from the exit node (not this host) — same source as the netstack
+/// `MagicDnsActor`'s `ActiveExitNode` handler (`magic_dns.rs:751`:
+/// `active_exit_peer.and_then(|n| n.peerapi_doh_addr())`). The netstack path receives the
+/// already-resolved peer from the route updater's `ActiveExitNode` publication; the TunActor has no
+/// such subscription, so it resolves the exit peer locally — exactly as the route updater does
+/// (`route_updater.rs:191-272`): resolve [`Env::exit_node`](crate::env::Env::exit_node) against the
+/// live peer set to a [`StableId`](ts_control::StableId), then find that peer in the db. No exit
+/// node configured, an unmatched selector, or a peer that can't proxy DNS ⇒ `None` (recursion stays
+/// local — fail-closed, no leak).
+/// Update [`DnsView::tun_overlay_bind_v4`] when the active primary TUN IPv4 address changes.
+pub(super) fn set_tun_overlay_bind_v4(dns_view: &watch::Sender<Arc<DnsView>>, bind_v4: Option<Ipv4Addr>) {
+    dns_view.send_if_modified(|view| {
+        if view.tun_overlay_bind_v4 == bind_v4 {
+            false
+        } else {
+            let mut next = (**view).clone();
+            next.tun_overlay_bind_v4 = bind_v4;
+            *view = Arc::new(next);
+            true
+        }
+    });
+}
+
+pub(super) fn build_dns_view(
+    env: &Env,
+    update: &ts_control::StateUpdate,
+    peers: Option<Arc<crate::peer_tracker::PeerDb>>,
+    enable_ipv6: bool,
+) -> DnsView {
+    // Resolve the configured exit node to its peerAPI DoH address, mirroring the netstack path's
+    // `active_exit_peer.and_then(|n| n.peerapi_doh_addr())` (`magic_dns.rs:751`). The two-line peer
+    // resolution mirrors `route_updater.rs:191-272` (selector -> stable id -> peer); replicated
+    // locally (no shared-fn extraction) to keep S3 inside `tun_actor.rs`.
+    let accept_routes = env.accept_routes();
+    let exit_node_configured = env.exit_node().is_some();
+    let (exit_doh, exit_node_unsatisfied) = if exit_node_configured {
+        let resolved_peer = env.exit_node().as_ref().and_then(|sel| {
+            let peers = peers.as_ref()?;
+            let id = sel.resolve(peers.peers().values())?;
+            peers.peers().values().find(|peer| {
+                peer.stable_id == id
+                    && crate::magic_dns::peer_satisfies_exit_v4(peer, accept_routes, &id)
+            })
+        });
+        (
+            resolved_peer.and_then(|n| n.peerapi_doh_addr()),
+            resolved_peer.is_none(),
+        )
+    } else {
+        (None, false)
+    };
+
+    DnsView {
+        cfg: update.dns_config.clone().unwrap_or_default(),
+        peers,
+        self_node: update.node.clone(),
+        exit_doh,
+        enable_ipv6,
+        accept_dns: env.accept_dns(),
+        serve_tailnet_when_unaccepted: true,
+        host_fallback_resolvers: (*env.host_fallback_resolvers()).clone(),
+        accept_routes,
+        exit_node_configured,
+        exit_node_unsatisfied,
+        tun_overlay_bind_v4: None,
+        local_subnets_v4: local_throw_subnets_v4(&env.advertised_routes()),
+    }
+}
+
+/// Rebuild the [`DnsView`] for a control `StateUpdate`, keeping the peer db and IPv6 gate from
+/// `prev`, and also its DNS config and self node when the update leaves them out.
+///
+/// Most responses are deltas that carry neither; absent means "no change". Go keeps both in its
+/// netmap until a response replaces them (`ms.lastDNSConfig`, `ms.lastNode`), and the netstack
+/// `MagicDnsActor` does the same. Taking them from the update alone reset the view on every delta,
+/// so MagicDNS in TUN mode stopped answering after the first one.
+pub(super) fn rebuild_dns_view(env: &Env, update: &ts_control::StateUpdate, prev: &DnsView) -> DnsView {
+    let mut next = build_dns_view(env, update, prev.peers.clone(), prev.enable_ipv6);
+    next.tun_overlay_bind_v4 = prev.tun_overlay_bind_v4;
+    if update.dns_config.is_none() {
+        next.cfg = prev.cfg.clone();
+    }
+    if update.node.is_none() {
+        next.self_node = prev.self_node.clone();
+    }
+    next
+}
+
+/// Outcome of classifying an inbound TUN packet against the in-datapath MagicDNS responder.
+/// Produced by the PURE [`plan_intercept`] (no I/O, unit-testable without a TUN device) and acted on
+/// by the UP pump: the slow [`Decision::Forward`] path is handed back as [`Self::Forward`] for the
+/// pump to SPAWN, never awaited inline — so one slow upstream cannot head-of-line-block the uplink.
+pub(super) enum Intercept {
+    /// Not addressed to the MagicDNS service IP; the pump should forward the original packet to the
+    /// overlay unchanged.
+    NotIntercepted,
+    /// A malformed MagicDNS query — consumed (it was quad-100/UDP/53) but dropped silently with no
+    /// reply. The pump must NOT forward it to the overlay.
+    Dropped,
+    /// A quad-100 packet that is not a MagicDNS query at all: absorbed by the service IP whatever
+    /// its port or IP protocol, so it never reaches the overlay router (where a selected exit
+    /// node's `0.0.0.0/0` would match it). `reset` carries a synthesized TCP RST for the pump to
+    /// write back into the TUN when the packet was a TCP segment to an unserved port; `None` means
+    /// drop silently. Distinct from [`Self::Dropped`], which is the DNS responder refusing a query
+    /// it did parse as its own.
+    Absorbed {
+        /// The RST reply packet, if one is owed.
+        reset: Option<Vec<u8>>,
+    },
+    /// A segment of a DNS-over-TCP connection to `100.100.100.100:53`. The pump injects the packet
+    /// into the service netstack, which terminates the connection and answers through
+    /// [`dns_over_tcp`](crate::dns_over_tcp); the reply segments come back out of that netstack and
+    /// are written into the TUN. Never forwarded to the overlay — quad-100 is ours.
+    DnsStream,
+    /// An authoritative [`Decision::Reply`] (cache / in-tailnet name): the synthesized reply bytes
+    /// are carried out for the pump to write back into the TUN INLINE (the fast path — no overlay
+    /// round-trip). The pump must NOT forward the packet to the overlay.
+    Reply {
+        /// The DNS wire response to wrap in an IPv4+UDP packet and write back into the TUN.
+        response: Vec<u8>,
+        /// The reply's destination (the host stub resolver) — the query's source endpoint.
+        src: SocketAddrV4,
+    },
+    /// A [`Decision::Forward`] (recursive / split-DNS). The slow overlay round-trip must be SPAWNED
+    /// by the pump rather than awaited inline (anti-HOL-blocking). Carries the already-resolved
+    /// [`RecursivePlan`] (computed while the view borrow was held), the original query bytes, the
+    /// `servfail` fallback, and the reply destination `src`. The pump must NOT forward the packet to
+    /// the overlay.
+    Forward {
+        /// The resolved forwarding plan (host underlay `SO_MARK` hops, overlay hops, or exit-node DoH).
+        plan: TunForwardPlan,
+        /// Ground-truth TUN self IPv4 used to bind unmarked overlay/exit-node DNS sockets.
+        overlay_bind_v4: Option<Ipv4Addr>,
+        /// The original query bytes to forward verbatim.
+        query: Vec<u8>,
+        /// SERVFAIL response written back if every upstream fails — an off-tailnet name the
+        /// forwarder couldn't reach is a soft failure, not a cacheable non-existence (carried over
+        /// from [`Decision::Forward`]; matches Go forwarder.go:1297-1307).
+        servfail: Vec<u8>,
+        /// Whether a truncated upstream answer may be re-asked over TCP
+        /// ([`DnsView::upstream_tcp_retry`]). Read here, while the view borrow is held, for the
+        /// same reason the plan is: the spawned forward no longer has the view.
+        retry: TcpRetry,
+        /// The reply's destination (the host stub resolver) — the query's source endpoint.
+        src: SocketAddrV4,
+    },
+}
+
+/// In-datapath MagicDNS classify+decide for the UP pump (Go's `handleLocalPackets`). PURE: no I/O,
+/// factored out of the pump loop so the branch behavior — crucially, that a [`Decision::Forward`] is
+/// handed back to be SPAWNED rather than awaited inline — is unit-testable without a TUN device
+/// (mirrors `magic_dns::decide`'s "factored out of the socket loop" rationale).
+///
+/// Fast paths resolve synchronously: a packet not addressed to the service IP ⇒
+/// [`Intercept::NotIntercepted`]; a quad-100 packet that is not a DNS query ⇒
+/// [`Intercept::Absorbed`] (consumed, with a RST for TCP — see [`classify_service_ip`]); a
+/// malformed query ⇒ [`Intercept::Dropped`]; an authoritative [`Decision::Reply`] ⇒
+/// [`Intercept::Reply`] carrying the response bytes for the pump to write back into the TUN INLINE
+/// (no overlay round-trip — no host loopback socket, anti-leak).
+///
+/// The SLOW path — [`Decision::Forward`] (recursive / split-DNS forwarding, a full overlay DNS
+/// round-trip bounded only by a ~5s timeout) — is NOT awaited here. It is returned as
+/// [`Intercept::Forward`] carrying the already-resolved [`RecursivePlan`] so the pump can SPAWN it
+/// onto a [`JoinSet`] (see the UP pump in the StateUpdate handler), mirroring the netstack serve
+/// loop (`magic_dns.rs:598-632`): "a slow upstream never blocks other queries". Awaiting the forward
+/// inline (as this did historically) stalls the ENTIRE TUN uplink — all application traffic, not
+/// just DNS — for up to the forward timeout while the pump cannot pull the next packet.
+///
+/// The plan (UDP upstreams vs exit-node DoH) is computed here from the current view; both branches
+/// route through `recursive_plan`/the `decide`-built upstreams, so the IPv4-only filter at
+/// `magic_dns.rs:385,429` is inherited (we never build a `SocketAddr` here). The `servfail` fallback
+/// is carried into the spawned task and written on forward failure — same as before, just from the
+/// spawned task rather than inline.
+pub(super) fn plan_intercept_for(
+    view: &DnsView,
+    pkt: &[u8],
+    allowed_src_v4: Option<&[Ipv4Addr]>,
+) -> Intercept {
+    let query = match classify_service_ip_for(pkt, allowed_src_v4) {
+        ServiceIpPacket::Foreign => return Intercept::NotIntercepted,
+        // Addressed to the service IP but not DNS: absorbed without ever consulting the responder.
+        ServiceIpPacket::Absorbed { reset } => return Intercept::Absorbed { reset },
+        // DNS over TCP: the connection is terminated by the service netstack, which owns the TCP
+        // state machine; the responder is consulted per framed query from there, not here.
+        ServiceIpPacket::DnsStream => return Intercept::DnsStream,
+        ServiceIpPacket::DnsQuery(query) => query,
+    };
+    // The reply destination (the query's source endpoint). Bound before the `Decision::Forward`
+    // arm shadows `query` with the forward's own owned query bytes.
+    let src = query.src;
+
+    match decide_for_tun(view, query.dns_payload) {
+        // Malformed query: drop silently. We still consumed it (it was quad-100/UDP/53) so it must
+        // NOT be forwarded to the overlay.
+        None => Intercept::Dropped,
+        // The size check upstream runs on a locally-composed answer too (Go `Resolver.Query`
+        // calls `checkResponseSizeAndSetTC` right after `respond`): a quad-100 UDP client that
+        // advertised an EDNS buffer smaller than the answer we built is owed the `TC` bit.
+        Some(Decision::Reply(response)) => Intercept::Reply {
+            response: check_response_size_and_set_tc(
+                query.dns_payload,
+                response,
+                ClientTransport::Udp,
+            ),
+            src,
+        },
+        // Forward via host underlay `SO_MARK` socket (or overlay / exit-node DoH), mirroring the
+        // netstack serve loop. The round-trip is NOT awaited here — it is handed back for the
+        // pump to SPAWN (anti-HOL).
+        Some(Decision::Forward {
+            upstreams,
+            query,
+            servfail,
+            recursive,
+        }) => {
+            let plan = tun_forward_plan(view, upstreams, recursive);
+            Intercept::Forward {
+                plan,
+                overlay_bind_v4: view.tun_overlay_bind_v4,
+                query,
+                servfail,
+                retry: view.upstream_tcp_retry(),
+                src,
+            }
+        }
+    }
+}
+
+/// Write an authoritative MagicDNS reply (the fast path) back into the TUN inline. The synthesized
+/// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
+/// overlay egress for the DNS itself (anti-leak).
+pub(super) async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddrV4, response: &[u8]) {
+    if let Some(pkt) = build_dns_response(src, response) {
+        send_local_reply(device, pkt, "magic dns tun reply").await;
+    }
+}
+
+/// Write one locally-synthesized IP packet — a MagicDNS reply, or the RST answering an unserved
+/// quad-100 TCP port — back into the TUN. `what` names the packet in the failure log.
+pub(super) async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &str) {
+    if let Err(e) = device
+        .send(core::iter::once(ts_packet::PacketMut::from(pkt)))
+        .await
+    {
+        tracing::warn!(error = %e, what, "tun local reply send failed");
+    }
+}
+
+/// Run the SLOW [`Decision::Forward`] overlay round-trip and write the synthesized DNS reply back
+/// into the TUN. Spawned onto the pump's `JoinSet` so it never blocks the uplink (see
+/// [`plan_intercept`] / the UP pump). Mirrors the spawned forward in the netstack serve loop
+/// (`magic_dns.rs:614-627`): forward over the overlay (anti-leak: never a host socket), falling back
+/// to the pre-built `servfail` on failure (a soft failure for an off-tailnet name we couldn't
+/// forward), then write the reply packet into the TUN.
+/// The upstreams are carried in `plan` (from `decide`/`recursive_plan`, already v4-only filtered);
+/// this fn never constructs an upstream `SocketAddr`, so the IPv4-only egress invariant is inherited.
+/// The TUN uplink pump: the highest-traffic datapath, run as a task spawned onto the actor's
+/// [`JoinSet`] when the device is built (see the StateUpdate handler). It moves application
+/// packets `device -> {in-datapath MagicDNS responder | dataplane}`:
+///
+/// - For every received packet it runs the PURE [`plan_intercept`] against the latest MagicDNS
+///   [`DnsView`] (read fresh per packet; the borrow guard is never held across an `await`):
+///   - [`Intercept::NotIntercepted`] — forward the original packet to the overlay (`up`) unchanged.
+///   - [`Intercept::Absorbed`] — a quad-100 packet that is not a DNS query: consumed by the service
+///     IP whatever its port or protocol, never forwarded; a TCP segment gets a RST written back.
+///   - [`Intercept::DnsStream`] — a quad-100 TCP/53 segment: injected into the service netstack
+///     (`dns_tcp_tx`), which terminates the connection and answers it over DNS-over-TCP.
+///   - [`Intercept::Dropped`] — a malformed quad-100 query: consumed, never forwarded.
+///   - [`Intercept::Reply`] — an authoritative reply written straight back into the TUN INLINE
+///     (the fast path — no overlay round-trip, no host socket; anti-leak).
+///   - [`Intercept::Forward`] — the SLOW recursive / split-DNS overlay round-trip is SPAWNED onto
+///     a local `JoinSet` ([`run_forward`]) so one slow upstream never head-of-line-blocks the
+///     ENTIRE TUN uplink (all application traffic, not just DNS).
+///
+/// BACKPRESSURE: in-flight forwards are capped at `MAX_INFLIGHT_FORWARDS` to avoid trading
+/// HOL-blocking for unbounded task growth under a DNS flood; at the cap one completed forward is
+/// reaped synchronously (`join_next`) before spawning the next. This back-pressures *new DNS
+/// forwards only* — the non-DNS uplink and the inline fast paths are never blocked. Returns when
+/// the overlay send half (`up`) is closed (the dataplane went away).
+pub(super) async fn up_pump(
+    dev_up: Arc<AsyncTunTransport>,
+    up: OverlayToDataplane,
+    dns_view_rx: watch::Receiver<Arc<DnsView>>,
+    dns_channel: LazyForwarderChannel,
+    mtu: u16,
+    self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
+) {
+    // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
+    // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
+    // slow/hung upstream never head-of-line-blocks the ENTIRE TUN uplink (all application
+    // traffic, not just DNS). Mirrors the netstack serve loop's `JoinSet`
+    // (`magic_dns.rs:577,614-632`): spawn each forward, reap with `try_join_next`.
+    //
+    // CONCURRENCY BOUND: a `JoinSet` reaped with `try_join_next` matches `magic_dns.rs`
+    // for consistency (the pump owns the set across loop iterations, so no separate
+    // semaphore is needed). To avoid trading HOL-blocking for unbounded task growth under a
+    // DNS flood, in-flight forwards are capped at `MAX_INFLIGHT_FORWARDS`: at the cap we
+    // synchronously reap one completed forward (`join_next`) before spawning the next.
+    // Worst case is one forward's latency of back-pressure on *new DNS forwards only* — the
+    // non-DNS uplink and the authoritative/no-intercept fast paths are never blocked.
+    const MAX_INFLIGHT_FORWARDS: usize = 256;
+    let mut forwards: JoinSet<()> = JoinSet::new();
+    // Lazy DNS-over-TCP service netstack: started only upon receiving the first quad-100 TCP/53
+    // segment, keeping idle TUN nodes free of an extra `smoltcp` stack, TCP socket buffers, and
+    // three background tasks. Owned here so tasks abort automatically if `up_pump` exits.
+    let mut dns_tcp_tasks: JoinSet<()> = JoinSet::new();
+    let mut dns_tcp_tx: Option<netstack::WakingPipeSender> = None;
+    let flush_outbound = |outbound: &mut Vec<ts_packet::PacketMut>| -> bool {
+        if outbound.is_empty() {
+            return true;
+        }
+        up.send(core::mem::take(outbound)).is_ok()
+    };
+    loop {
+        // Fast path: drain the non-`Send` recv iterator directly into `outbound` while no packet in
+        // the batch targets `100.100.100.100`, avoiding a second `Vec` allocation, `dns_view_rx`
+        // borrow churn, and `etherparse` on 99.99% of outbound TUN packets. Once any service-IP
+        // packet appears, buffer it and all remaining packets into `slow_batch` to preserve exact
+        // ordering across inline replies/intercepts.
+        let mut outbound: Vec<ts_packet::PacketMut> = Vec::new();
+        let mut slow_batch: Vec<ts_packet::PacketMut> = Vec::new();
+        {
+            let recv_iter = dev_up.recv().await.into_iter();
+            let (lower, _) = recv_iter.size_hint();
+            outbound.reserve(lower);
+            for pkt in recv_iter {
+                match pkt {
+                    Ok(p) => {
+                        if slow_batch.is_empty() && !is_ipv4_service_ip(p.as_ref()) {
+                            outbound.push(p);
+                        } else {
+                            slow_batch.push(p);
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "tun recv error"),
+                }
+            }
+        }
+        for p in slow_batch {
+            if !is_ipv4_service_ip(p.as_ref()) {
+                outbound.push(p);
+                continue;
+            }
+            // Peel off quad-100/UDP/53 DNS queries and answer them in-process: an
+            // authoritative reply is written straight back into the TUN via `dev_up`
+            // (no overlay egress, no host socket) INLINE; a Forward (recursive /
+            // split-DNS) is SPAWNED so its overlay round-trip never blocks the pump.
+            // Everything else batches into `outbound` and flushes once to the dataplane.
+            let plan = {
+                let allowed_src_v4 = self_v4_rx.borrow();
+                plan_intercept_for(
+                    &dns_view_rx.borrow(),
+                    p.as_ref(),
+                    Some(allowed_src_v4.as_slice()),
+                )
+            };
+            match plan {
+                Intercept::NotIntercepted => {
+                    outbound.push(p);
+                }
+                // Malformed query: consumed but dropped silently; never forward to
+                // the overlay.
+                Intercept::Dropped => {}
+                // Quad-100, but not DNS. The service IP is ours; absorb it here so
+                // it never reaches the overlay router, where a selected exit node's
+                // `0.0.0.0/0` would match it and encrypt it to that peer. A TCP
+                // segment to an unserved port is answered with a RST inline so the
+                // host fails fast instead of retransmitting its SYN.
+                Intercept::Absorbed { reset } => {
+                    if let Some(reset) = reset {
+                        if !flush_outbound(&mut outbound) {
+                            return;
+                        }
+                        send_local_reply(&dev_up, reset, "service ip tcp reset").await;
+                    }
+                }
+                // DNS over TCP: hand the segment to the lazily-started service netstack, which
+                // owns the TCP state machine for `100.100.100.100:53`. Its replies come back out
+                // of that netstack's downlink and are written into the TUN there, so nothing is
+                // written back here. Never forwarded to the overlay.
+                Intercept::DnsStream => {
+                    if !flush_outbound(&mut outbound) {
+                        return;
+                    }
+                    let tx = match &dns_tcp_tx {
+                        Some(tx) => tx,
+                        None => dns_tcp_tx.insert(
+                            spawn_dns_tcp_service(
+                                &mut dns_tcp_tasks,
+                                dev_up.clone(),
+                                mtu,
+                                dns_view_rx.clone(),
+                                dns_channel.clone(),
+                            )
+                            .await,
+                        ),
+                    };
+                    tx.send_async(p.as_ref()).await;
+                }
+                // Authoritative reply (fast path): write it back into the TUN inline.
+                Intercept::Reply { response, src } => {
+                    if !flush_outbound(&mut outbound) {
+                        return;
+                    }
+                    send_dns_reply(&dev_up, src, &response).await;
+                }
+                // Spawn the slow overlay round-trip; it writes the reply (or the
+                // servfail fallback) back into the TUN when it completes.
+                Intercept::Forward {
+                    plan,
+                    overlay_bind_v4,
+                    query,
+                    servfail,
+                    retry,
+                    src,
+                } => {
+                    if !flush_outbound(&mut outbound) {
+                        return;
+                    }
+                    // Non-blockingly reap completed forwards before enforcing MAX_INFLIGHT_FORWARDS.
+                    // Never `.await` inside `up_pump`: dropping excess queries fails open for the
+                    // rest of `keel0` traffic without HOL blocking the interface.
+                    while forwards.try_join_next().is_some() {}
+                    if forwards.len() >= MAX_INFLIGHT_FORWARDS {
+                        tracing::debug!(
+                            max = MAX_INFLIGHT_FORWARDS,
+                            "magic dns tun drop: at max in-flight forwards"
+                        );
+                        continue;
+                    }
+                    forwards.spawn(run_forward(
+                        dev_up.clone(),
+                        overlay_bind_v4,
+                        plan,
+                        query,
+                        servfail,
+                        retry,
+                        src,
+                    ));
+                }
+            }
+        }
+        if !flush_outbound(&mut outbound) {
+            return;
+        }
+        // Reap finished forward tasks without blocking (mirrors `magic_dns.rs:632`).
+        while forwards.try_join_next().is_some() {}
+    }
+}
+
+pub(super) async fn run_forward(
+    device: Arc<AsyncTunTransport>,
+    overlay_bind_v4: Option<Ipv4Addr>,
+    plan: TunForwardPlan,
+    query: Vec<u8>,
+    servfail: Vec<u8>,
+    retry: TcpRetry,
+    src: SocketAddrV4,
+) {
+    let response = match plan {
+        TunForwardPlan::Upstreams(hops) => {
+            forward_query_tun(overlay_bind_v4, &hops, &query, servfail, ClientTransport::Udp, retry)
+                .await
+        }
+        TunForwardPlan::Doh(addr) => {
+            crate::peerapi_doh::forward_doh_tun_host(
+                overlay_bind_v4,
+                addr,
+                &query,
+                servfail,
+                ClientTransport::Udp,
+            )
+            .await
+        }
+    };
+    if let Some(pkt) = build_dns_response(src, &response) {
+        send_local_reply(&device, pkt, "magic dns tun forwarded reply").await;
+    }
+}
+
+/// Per-direction TCP buffer for the service netstack's sockets.
+///
+/// The netstack allocates one buffer of this size for rx and another for tx on **every** TCP socket
+/// it creates, eagerly (there is no window auto-tuning — see
+/// [`Config::tcp_buffer_size`](netstack::netcore::Config::tcp_buffer_size)). The workspace default
+/// is 256 KiB, sized for bulk application flows; the only thing this netstack ever carries is a DNS
+/// message, which a `u16` length prefix caps at 64 KiB and which is in practice a few hundred bytes.
+/// 16 KiB keeps a stalled connection's footprint at ~32 KiB instead of ~512 KiB, and cannot throttle
+/// anything: a DNS exchange is one round trip, not a bandwidth-delay product.
+const DNS_TCP_BUFFER: usize = 16 * 1024;
+
+/// Accept-backlog for the service netstack's DNS listener.
+///
+/// Each queued half-open connection still pins two [`DNS_TCP_BUFFER`]-sized buffers, so the bound
+/// is what stops
+/// a SYN flood aimed at `100.100.100.100:53` — a *local* one, since only this host can reach the
+/// service IP — from growing the socket set. The clients are this host's own stub resolvers, so
+/// the queue never needs to be deep; the workspace default of 128 is sized for a public listener.
+const DNS_TCP_BACKLOG: usize = 16;
+
+/// Stand up the netstack that terminates quad-100 TCP, and start the DNS-over-TCP server on it.
+///
+/// TUN mode has no application netstack — that is the whole point of the mode — so a TCP connection
+/// to `100.100.100.100:53` has nothing to terminate it, and before this every such segment was
+/// answered with a RST. Upstream has a netstack in both modes and serves that port from it
+/// (`acceptTCP`'s `hittingDNS` case, wgengine/netstack/netstack.go @
+/// `9ea7cba44591e0cd840c6c94d23274dd222059bf`), so this puts one back — a small, dedicated stack
+/// that owns exactly one address and one listener:
+///
+/// - packets in: the UP pump injects quad-100 TCP/53 segments into the returned pipe sender;
+/// - packets out: this stack's downlink is written straight back into the TUN, never to the overlay;
+/// - queries: [`dns_over_tcp::serve`] answers them through the same [`DnsView`] the UDP responder
+///   uses, forwarding (when it must) over `forward_channel`, the OVERLAY netstack — anti-leak, a
+///   host socket is never involved.
+///
+/// It is deliberately not the forwarder netstack: that one has any-IP acceptance on and its
+/// downlink goes to the dataplane, which would put the node's own service-IP traffic on the wire.
+///
+/// Fail-safe rather than fail-closed, because there is nothing here to leak: if the listener cannot
+/// be bound the server is not started, and the stack — which still owns `100.100.100.100` — resets
+/// the connection exactly as the old code did.
+pub(super) async fn spawn_dns_tcp_service(
+    joinset: &mut JoinSet<()>,
+    device: Arc<AsyncTunTransport>,
+    mtu: u16,
+    dns_view_rx: watch::Receiver<Arc<DnsView>>,
+    forward_channel: LazyForwarderChannel,
+) -> netstack::WakingPipeSender {
+    let (up_tx, mut down_rx) =
+        spawn_dns_tcp_netstack(joinset, mtu, dns_view_rx, forward_channel).await;
+
+    // Everything this stack emits is addressed to the host that opened the connection, one hop away
+    // across the TUN. Write it there — never to the overlay.
+    joinset.spawn(async move {
+        while let Some(buf) = down_rx.recv_async().await {
+            send_local_reply(&device, buf.to_vec(), "magic dns tcp reply").await;
+        }
+    });
+
+    up_tx
+}
+
+/// The half of [`spawn_dns_tcp_service`] that has no TUN in it: build the stack, give it the
+/// service IP, start the server, and hand both ends of its packet pipe back.
+///
+/// Split out so the whole thing — address assignment, listener, TCP termination, the DNS-over-TCP
+/// framing and the responder behind it — is exercisable by feeding raw IP packets in one end and
+/// reading raw IP packets out the other, which is exactly what the UP pump and the TUN do to it.
+pub(super) async fn spawn_dns_tcp_netstack(
+    joinset: &mut JoinSet<()>,
+    mtu: u16,
+    dns_view_rx: watch::Receiver<Arc<DnsView>>,
+    forward_channel: LazyForwarderChannel,
+) -> (netstack::WakingPipeSender, netstack::WakingPipeReceiver) {
+    let config = netstack::netcore::Config {
+        // Match the TUN's MTU so the MSS this stack advertises fits the interface the segments
+        // actually traverse.
+        mtu: usize::from(mtu),
+        tcp_buffer_size: DNS_TCP_BUFFER,
+        tcp_listen_backlog: DNS_TCP_BACKLOG,
+        ..Default::default()
+    };
+    let (
+        mut netstack,
+        netstack::WakingPipe {
+            rx: down_rx,
+            tx: up_tx,
+        },
+    ) = netstack::piped(config);
+    let channel = netstack.command_channel();
+
+    joinset.spawn(async move {
+        netstack.run_tokio().await;
+        tracing::warn!("magic dns tcp netstack stopped!");
+    });
+
+    // Assign the service IP before any segment is pumped in: a stack with no address drops what it
+    // cannot claim, and the run loop is already up so this round-trips.
+    if let Err(e) = channel.set_ips([core::net::IpAddr::V4(MAGIC_DNS_IP)]).await {
+        tracing::error!(error = %e, "magic dns tcp netstack address assignment failed; dns over tcp inert");
+        return (up_tx, down_rx);
+    }
+
+    // Bind here rather than inside the server task so the listener exists before the pump can hand
+    // this stack its first SYN.
+    let addr = SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT));
+    match channel.tcp_listen(addr).await {
+        Ok(listener) => {
+            joinset.spawn(crate::dns_over_tcp::serve(
+                listener,
+                dns_view_rx,
+                forward_channel,
+            ));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, %addr, "magic dns tcp listen failed; dns over tcp inert");
+        }
+    }
+
+    (up_tx, down_rx)
+}

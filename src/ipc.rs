@@ -1,0 +1,576 @@
+//! Unix domain socket JSON-line IPC protocol shared by `keelscaled` and `keel`.
+
+use std::{fmt, path::Path};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+use zeroize::Zeroize as _;
+
+pub const DEFAULT_SOCKET_PATH: &str = "/var/run/keelscale/keelscaled.sock";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum IpcRequest {
+    Version,
+    Status,
+    Netcheck { refresh: bool },
+    PingOnce { target: String, timeout_ms: u64 },
+    VerifyPeerKey { node_key: [u8; 32] },
+    Up(UpParams),
+    Set(SetParams),
+    WhoIs { target: String },
+    AclDrops { clear: bool },
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DerpPinUpdate {
+    #[default]
+    Keep,
+    Auto,
+    Pin(u16),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExitNodeUpdate {
+    #[default]
+    Keep,
+    Clear,
+    Set(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetParams {
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub advertise_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub advertise_routes: Option<Vec<String>>,
+    #[serde(default)]
+    pub advertise_exit_node: Option<bool>,
+    #[serde(default)]
+    pub accept_routes: Option<bool>,
+    #[serde(default)]
+    pub accept_dns: Option<bool>,
+    #[serde(default)]
+    pub snat_subnet_routes: Option<bool>,
+    #[serde(default)]
+    pub exit_node: ExitNodeUpdate,
+    #[serde(default)]
+    pub exit_node_allow_lan_access: Option<bool>,
+    #[serde(default)]
+    pub preferred_derp: DerpPinUpdate,
+    #[serde(default)]
+    pub shields_up: Option<bool>,
+}
+
+impl SetParams {
+    /// Returns `true` when no preference fields were supplied.
+    pub fn is_empty(&self) -> bool {
+        self.hostname.is_none()
+            && self.advertise_tags.is_none()
+            && self.advertise_routes.is_none()
+            && self.advertise_exit_node.is_none()
+            && self.accept_routes.is_none()
+            && self.accept_dns.is_none()
+            && self.snat_subnet_routes.is_none()
+            && self.exit_node == ExitNodeUpdate::Keep
+            && self.exit_node_allow_lan_access.is_none()
+            && self.preferred_derp == DerpPinUpdate::Keep
+            && self.shields_up.is_none()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct UpParams {
+    pub control_url: Option<String>,
+    pub hostname: Option<String>,
+    pub advertise_tags: Option<Vec<String>>,
+    pub advertise_routes: Option<Vec<String>>,
+    pub advertise_exit_node: Option<bool>,
+    pub accept_routes: Option<bool>,
+    pub accept_dns: Option<bool>,
+    pub snat_subnet_routes: Option<bool>,
+    /// Unambiguous exit-node selection update (`Keep` / `Clear` / `Set(selector)`).
+    #[serde(default)]
+    pub exit_node: ExitNodeUpdate,
+    /// Allow direct access to local LAN subnets while routing internet traffic via exit node.
+    #[serde(default)]
+    pub exit_node_allow_lan_access: Option<bool>,
+    /// Unambiguous DERP pin update across JSON (avoids `Option<Option<u16>>` null collapse).
+    #[serde(default)]
+    pub preferred_derp: DerpPinUpdate,
+    /// Explicit `--force-reauth` override (`Some(true)` forces node-key rotation + re-auth;
+    /// `Some(false)` suppresses ambient `KEEL_AUTHKEY` re-auth on an already-logged-in node;
+    /// `None` preserves default behavior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_reauth: Option<bool>,
+    /// One-time pre-auth key passed from CLI env (`KEEL_AUTHKEY` / `TS_AUTHKEY`). Zeroized on drop.
+    pub auth_key: Option<String>,
+}
+
+impl Drop for UpParams {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.auth_key {
+            key.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for UpParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpParams")
+            .field("control_url", &self.control_url)
+            .field("hostname", &self.hostname)
+            .field("advertise_tags", &self.advertise_tags)
+            .field("advertise_routes", &self.advertise_routes)
+            .field("advertise_exit_node", &self.advertise_exit_node)
+            .field("accept_routes", &self.accept_routes)
+            .field("accept_dns", &self.accept_dns)
+            .field("snat_subnet_routes", &self.snat_subnet_routes)
+            .field("exit_node", &self.exit_node)
+            .field(
+                "exit_node_allow_lan_access",
+                &self.exit_node_allow_lan_access,
+            )
+            .field("preferred_derp", &self.preferred_derp)
+            .field("force_reauth", &self.force_reauth)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum IpcResponse {
+    Ok(Box<ResponsePayload>),
+    Error { message: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ResponsePayload {
+    Version {
+        version: String,
+        pid: u32,
+        uptime_secs: u64,
+    },
+    Message {
+        message: String,
+    },
+    Status(Box<StatusPayload>),
+    Netcheck(NetcheckPayload),
+    PingOnce(PingPayload),
+    VerifyPeerKey {
+        admitted: bool,
+    },
+    WhoIs(WhoIsPayload),
+    AclDrops(AclDropsPayload),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoIsPayload {
+    pub node_id: String,
+    pub name: String,
+    pub tailscale_ips: Vec<String>,
+    pub tags: Vec<String>,
+    pub is_self: bool,
+    pub user_profile: Option<WhoIsUserPayload>,
+    pub capabilities: Vec<WhoIsCapPayload>,
+    pub cap_map: Vec<WhoIsCapPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoIsUserPayload {
+    pub id: i64,
+    pub login_name: String,
+    pub display_name: Option<String>,
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoIsCapPayload {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclDropsPayload {
+    pub total_drops: u64,
+    pub retained: usize,
+    pub capacity: usize,
+    pub cleared: bool,
+    pub entries: Vec<AclDropEntryPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclDropEntryPayload {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub peer_id: u32,
+    pub src: String,
+    pub dst: String,
+    pub ip_proto: u8,
+    pub shields_up: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusPayload {
+    pub backend_state: String,
+    pub control_url: String,
+    pub tun_name: String,
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
+    pub self_node: Option<StatusNodePayload>,
+    pub peers: Vec<StatusNodePayload>,
+    pub magic_dns_suffix: Option<String>,
+    pub preferred_derp: Option<u32>,
+    pub reflexive_addrs: Vec<String>,
+    pub acl_drops: u64,
+    pub health: Vec<String>,
+    pub accept_routes: bool,
+    pub accept_dns: bool,
+    pub snat_subnet_routes: bool,
+    pub advertise_routes: Vec<String>,
+    #[serde(default)]
+    pub advertise_exit_node: bool,
+    #[serde(default)]
+    pub exit_node: Option<String>,
+    #[serde(default)]
+    pub active_exit_node_id: Option<String>,
+    #[serde(default)]
+    pub exit_node_allow_lan_access: bool,
+}
+
+fn default_tun_mtu() -> u16 {
+    crate::state::DEFAULT_TUN_MTU
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusNodePayload {
+    pub id: String,
+    pub dns_name: String,
+    pub tailscale_ips: Vec<String>,
+    pub online: Option<bool>,
+    pub cur_addr: Option<String>,
+    pub relay: Option<String>,
+    pub allowed_routes: Vec<String>,
+    pub is_exit_node: bool,
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetcheckPayload {
+    pub preferred_derp: Option<u32>,
+    pub region_latencies: Vec<RegionLatencyPayload>,
+    pub reflexive_addrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionLatencyPayload {
+    pub region_id: u32,
+    pub latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingPayload {
+    pub target_ip: String,
+    pub target_name: String,
+    pub direct: Option<String>,
+    pub relay: Option<String>,
+    pub rtt_ms: f64,
+    pub method: String,
+}
+
+pub fn request_timeout(req: &IpcRequest) -> std::time::Duration {
+    match req {
+        IpcRequest::Up(_) | IpcRequest::Set(_) => std::time::Duration::from_secs(165),
+        _ => std::time::Duration::from_secs(60),
+    }
+}
+
+pub async fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
+    send_request_with_timeout(socket_path, req, request_timeout(req)).await
+}
+
+pub async fn send_request_with_timeout(
+    socket_path: &Path,
+    req: &IpcRequest,
+    timeout: std::time::Duration,
+) -> Result<IpcResponse, String> {
+    use tokio::io::AsyncReadExt as _;
+
+    const MAX_IPC_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+    let socket_path_buf = socket_path.to_path_buf();
+    let mut encoded = zeroize::Zeroizing::new(
+        serde_json::to_string(req).map_err(|e| format!("encode IPC request: {e}"))?,
+    );
+    encoded.push('\n');
+
+    tokio::time::timeout(timeout, async move {
+        let stream = UnixStream::connect(&socket_path_buf).await.map_err(|e| {
+            format!(
+                "failed to connect to keelscaled socket {}: {e} (is keelscaled running?)",
+                socket_path_buf.display()
+            )
+        })?;
+
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(encoded.as_bytes())
+            .await
+            .map_err(|e| format!("write IPC request: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("flush IPC request: {e}"))?;
+
+        let mut lines = BufReader::new(reader.take(MAX_IPC_RESPONSE_BYTES));
+        let mut line = String::new();
+        let n = lines
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("read IPC response: {e}"))?;
+        if n == 0 {
+            return Err("keelscaled closed IPC connection without a response".to_string());
+        }
+        if n as u64 >= MAX_IPC_RESPONSE_BYTES && !line.ends_with('\n') {
+            return Err(format!(
+                "IPC response exceeded {} byte limit",
+                MAX_IPC_RESPONSE_BYTES
+            ));
+        }
+        serde_json::from_str::<IpcResponse>(line.trim_end())
+            .map_err(|e| format!("decode IPC response: {e}"))
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "timed out after {}ms waiting for keelscaled IPC response",
+            timeout.as_millis()
+        )
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derp_pin_and_exit_node_update_roundtrip_unambiguously() {
+        for variant in [
+            DerpPinUpdate::Keep,
+            DerpPinUpdate::Auto,
+            DerpPinUpdate::Pin(901),
+        ] {
+            let mut params = UpParams::default();
+            params.preferred_derp = variant;
+            let json = serde_json::to_string(&params).unwrap();
+            let decoded: UpParams = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.preferred_derp, variant);
+        }
+
+        for exit_upd in [
+            ExitNodeUpdate::Keep,
+            ExitNodeUpdate::Clear,
+            ExitNodeUpdate::Set("exit-a".to_string()),
+        ] {
+            let mut params = UpParams::default();
+            params.exit_node = exit_upd.clone();
+            params.exit_node_allow_lan_access = Some(true);
+            let json = serde_json::to_string(&params).unwrap();
+            let decoded: UpParams = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.exit_node, exit_upd);
+            assert_eq!(decoded.exit_node_allow_lan_access, Some(true));
+        }
+
+        for force_opt in [None, Some(false), Some(true)] {
+            let mut params = UpParams::default();
+            params.force_reauth = force_opt;
+            let json = serde_json::to_string(&params).unwrap();
+            if force_opt.is_none() {
+                assert!(!json.contains("force_reauth"));
+            }
+            let decoded: UpParams = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.force_reauth, force_opt);
+        }
+    }
+
+    #[test]
+    fn status_payload_defaults_tun_mtu_for_legacy_daemon_json() {
+        let legacy_json = r#"{
+            "backend_state": "Running",
+            "control_url": "https://hs.example.com",
+            "tun_name": "keel0",
+            "self_node": null,
+            "peers": [],
+            "magic_dns_suffix": null,
+            "preferred_derp": 901,
+            "reflexive_addrs": [],
+            "acl_drops": 0,
+            "health": [],
+            "accept_routes": true,
+            "accept_dns": false,
+            "snat_subnet_routes": true,
+            "advertise_routes": []
+        }"#;
+        let parsed: StatusPayload = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.tun_mtu, crate::state::DEFAULT_TUN_MTU);
+    }
+
+    #[test]
+    fn up_params_debug_redacts_auth_key() {
+        let mut params = UpParams::default();
+        params.hostname = Some("edge-node-1".to_string());
+        params.auth_key = Some("tskey-auth-super-secret-value".to_string());
+        let rendered = format!("{params:?}");
+        assert!(!rendered.contains("tskey-auth-super-secret-value"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn ipc_round_trip_over_unix_socket() {
+        let dir = std::env::temp_dir().join(format!("keel_ipc_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("test.sock");
+        drop(std::fs::remove_file(&sock));
+
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut br = BufReader::new(r);
+            let mut buf = String::new();
+            br.read_line(&mut buf).await.unwrap();
+            let req: IpcRequest = serde_json::from_str(buf.trim()).unwrap();
+            assert!(matches!(req, IpcRequest::Version));
+            let resp = IpcResponse::Ok(Box::new(ResponsePayload::Version {
+                version: "0.1.0".to_string(),
+                pid: 42,
+                uptime_secs: 1,
+            }));
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            w.write_all(out.as_bytes()).await.unwrap();
+        });
+
+        let resp = send_request(&sock, &IpcRequest::Version).await.unwrap();
+        assert!(matches!(
+            resp,
+            IpcResponse::Ok(payload) if matches!(&*payload, ResponsePayload::Version { pid: 42, .. })
+        ));
+        srv.await.unwrap();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn verify_peer_key_ipc_serde_roundtrip() {
+        let key = [0x5Au8; 32];
+        let req = IpcRequest::VerifyPeerKey { node_key: key };
+        let req_json = serde_json::to_string(&req).unwrap();
+        let req_decoded: IpcRequest = serde_json::from_str(&req_json).unwrap();
+        assert!(matches!(
+            req_decoded,
+            IpcRequest::VerifyPeerKey { node_key } if node_key == key
+        ));
+
+        let resp = IpcResponse::Ok(Box::new(ResponsePayload::VerifyPeerKey { admitted: true }));
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let resp_decoded: IpcResponse = serde_json::from_str(&resp_json).unwrap();
+        assert!(matches!(
+            resp_decoded,
+            IpcResponse::Ok(payload) if matches!(*payload, ResponsePayload::VerifyPeerKey { admitted: true })
+        ));
+    }
+
+    #[test]
+    fn set_whois_and_acl_drops_ipc_serde_roundtrip() {
+        let mut set_params = SetParams::default();
+        assert!(set_params.is_empty());
+        set_params.accept_dns = Some(true);
+        set_params.shields_up = Some(true);
+        set_params.exit_node = ExitNodeUpdate::Clear;
+        set_params.preferred_derp = DerpPinUpdate::Pin(901);
+        assert!(!set_params.is_empty());
+
+        let set_req = IpcRequest::Set(set_params.clone());
+        let set_decoded: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&set_req).unwrap()).unwrap();
+        assert!(matches!(set_decoded, IpcRequest::Set(p) if p == set_params));
+
+        let whois_req = IpcRequest::WhoIs {
+            target: "100.64.0.1:443".into(),
+        };
+        let whois_req_dec: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&whois_req).unwrap()).unwrap();
+        assert!(matches!(
+            whois_req_dec,
+            IpcRequest::WhoIs { target } if target == "100.64.0.1:443"
+        ));
+
+        let whois_payload = WhoIsPayload {
+            node_id: "n1".into(),
+            name: "alpha.tailnet.internal".into(),
+            tailscale_ips: vec!["100.64.0.1".into()],
+            tags: vec!["tag:vps".into()],
+            is_self: false,
+            user_profile: Some(WhoIsUserPayload {
+                id: 7,
+                login_name: "alice@example.com".into(),
+                display_name: Some("Alice".into()),
+                groups: vec!["group:ops".into()],
+            }),
+            capabilities: vec![WhoIsCapPayload {
+                name: "can-funnel".into(),
+                values: vec!["true".into()],
+            }],
+            cap_map: vec![WhoIsCapPayload {
+                name: "example.com/cap".into(),
+                values: vec![r#"{"role":"admin"}"#.into()],
+            }],
+        };
+        let whois_resp = IpcResponse::Ok(Box::new(ResponsePayload::WhoIs(whois_payload.clone())));
+        let whois_resp_dec: IpcResponse =
+            serde_json::from_str(&serde_json::to_string(&whois_resp).unwrap()).unwrap();
+        assert!(matches!(
+            whois_resp_dec,
+            IpcResponse::Ok(payload)
+                if matches!(*payload, ResponsePayload::WhoIs(ref p) if *p == whois_payload)
+        ));
+
+        let drops_req = IpcRequest::AclDrops { clear: true };
+        let drops_req_dec: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&drops_req).unwrap()).unwrap();
+        assert!(matches!(
+            drops_req_dec,
+            IpcRequest::AclDrops { clear: true }
+        ));
+
+        let drops_payload = AclDropsPayload {
+            total_drops: 2,
+            retained: 1,
+            capacity: 64,
+            cleared: true,
+            entries: vec![AclDropEntryPayload {
+                seq: 2,
+                timestamp_ms: 1_700_000_000_000,
+                peer_id: 3,
+                src: "100.64.0.2:12345".into(),
+                dst: "100.64.0.1:22".into(),
+                ip_proto: 6,
+                shields_up: true,
+            }],
+        };
+        let drops_resp =
+            IpcResponse::Ok(Box::new(ResponsePayload::AclDrops(drops_payload.clone())));
+        let drops_resp_dec: IpcResponse =
+            serde_json::from_str(&serde_json::to_string(&drops_resp).unwrap()).unwrap();
+        assert!(matches!(
+            drops_resp_dec,
+            IpcResponse::Ok(payload)
+                if matches!(*payload, ResponsePayload::AclDrops(ref p) if *p == drops_payload)
+        ));
+    }
+}

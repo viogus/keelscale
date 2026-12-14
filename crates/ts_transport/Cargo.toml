@@ -1,0 +1,53 @@
+[package]
+name = "keelscale_transport"
+version.workspace = true
+description = "packet transport traits and types for tailscale"
+categories = ["network-programming", "asynchronous"]
+keywords = ["tailscale", "packet", "network", "transport"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_transport"
+[dependencies]
+# Our crates.
+ts_packet.workspace = true
+
+# Optional dependencies for the "tun" feature.
+bytes = { workspace = true, optional = true }
+ipnet = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "io-util", "sync"] }
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[features]
+tun = [
+    "ts_packet/std",
+    "dep:bytes",
+    "dep:ipnet",
+    "dep:libc",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tracing",
+]
+serde = ["dep:serde", "ipnet?/serde"]
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "tun_integration"
+required-features = ["tun"]

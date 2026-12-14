@@ -1,0 +1,47 @@
+[package]
+name = "keelscale_dataplane"
+version.workspace = true
+description = "tailscale packet processing data plane"
+categories = ["network-programming"]
+keywords = ["tailscale", "dataplane", "network", "packet", "router"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_dataplane"
+[features]
+default = ["async_tokio"]
+async_tokio = ["dep:tokio"]
+
+[dependencies]
+# Our crates.
+ts_bart.workspace = true
+ts_metrics.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
+ts_packetfilter.workspace = true
+ts_router.workspace = true
+ts_transport.workspace = true
+ts_tunnel.workspace = true
+
+# Unconditionally required dependencies.
+etherparse = "0.19"
+tracing.workspace = true
+
+# Required dependencies for the async_tokio feature.
+tokio = { workspace = true, optional = true, features = ["time", "sync"] }
+
+[dev-dependencies]
+# Prefixes for the source-attribution table an end-to-end inbound test has to populate.
+ipnet.workspace = true
+# Captures emitted tracing events so a test can assert which *level* a peer-driven message lands
+# on, not just that it happened.
+tracing-test.workspace = true
+
+[lints]
+workspace = true

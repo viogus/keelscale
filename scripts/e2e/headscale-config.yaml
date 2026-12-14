@@ -1,0 +1,51 @@
+# Throwaway Headscale for the offline end-to-end harness (scripts/e2e/). NOT a production config:
+# plain HTTP, no TLS, an embedded DERP + STUN, no external DERP map, DB-backed policy, sqlite DB.
+# The fixed 172.28.0.0/24 addressing is coordinated with scripts/e2e/run.sh.
+server_url: http://172.28.0.2:8080
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: true
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: false
+  # Offline: load only the runtime-generated local DERP map (with `certname: "sha256-raw:..."`),
+  # never fetch Tailscale's public DERP map.
+  urls: []
+  paths:
+    - /var/lib/headscale/derp.yaml
+  auto_update_enabled: false
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: false
+dns:
+  magic_dns: true
+  base_domain: e2e.test
+  override_local_dns: false
+  nameservers:
+    global: []
+    split:
+      doh-split.test:
+        - https://doh.upstream.test:8453/dns-query
+policy:
+  mode: database
+node:
+  expiry: 24h
+log:
+  level: info
+logtail:
+  enabled: false
+auto_update:
+  enabled: false
+taildrop:
+  enabled: false
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"

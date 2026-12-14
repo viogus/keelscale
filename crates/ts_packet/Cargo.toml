@@ -1,0 +1,27 @@
+[package]
+name = "keelscale_packet"
+version.workspace = true
+description = "tailscale packet types"
+categories = ["no-std", "network-programming"]
+keywords = ["tailscale", "packet", "network"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_packet"
+[dependencies]
+bytes.workspace = true
+crypto_box.workspace = true
+heapless.workspace = true
+
+[features]
+std = []
+
+[lints]
+workspace = true

@@ -1,0 +1,75 @@
+[package]
+name = "keelscale_tunnel"
+version.workspace = true
+description = "secure packet tunnel over udp"
+categories = ["cryptography", "network-programming", "encoding"]
+keywords = ["tailscale", "wireguard", "tunnel", "udp", "sans-io"]
+
+publish.workspace = true
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+
+[lib]
+name = "ts_tunnel"
+[dependencies]
+# Our crates.
+ts_keys.workspace = true
+ts_packet.workspace = true
+
+# Unconditionally required dependencies.
+aead.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+# Already used by the workspace TLS stack. Accelerates transport AEAD with ring's
+# existing assembly backends; no additional crypto provider or production version.
+ring = { workspace = true, optional = true }
+tracing.workspace = true
+x25519-dalek.workspace = true
+zerocopy.workspace = true
+# Wipes WireGuard symmetric key material (the pre-shared `Psk` and the handshake `chaining_key`/
+# `hash` intermediates) from memory on drop. RustCrypto session AEAD keys wipe on drop;
+# ring's opaque keys cannot be wiped through its API (see README.md). Raw derived keys
+# are wiped with either backend. This also covers the raw `[u8; 32]` secrets
+# that never become a `ts_keys` newtype. Mirrors the redact+zeroize hygiene `ts_keys` already applies
+# to the long-lived private keys.
+zeroize.workspace = true
+
+[features]
+default = []
+# Transport data only. Handshake and cookie AEAD remain RustCrypto.
+ring-aead = ["dep:ring"]
+
+[dev-dependencies]
+# Dependencies required for examples.
+base64.workspace = true
+bytes.workspace = true
+hex = "0.4"
+tokio = { workspace = true, features = ["full", "macros"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+proptest.workspace = true
+# Project Wycheproof ChaCha20Poly1305 adversarial vectors (dev-only KAT).
+wycheproof.workspace = true
+
+# Statistical constant-time leakage *detection* (Reparaz dudect t-test) for the AEAD-decrypt /
+# tag-compare path. Detects leaks (|max_t| > 5), never *proves* constant-timeness.
+# Informational, not part of the default test gate; run on demand with:
+#   cargo bench -p keelscale_tunnel --bench constant_time
+# The t-test itself lives in `benches/dudect/mod.rs`, vendored from the `dudect-bencher` crate
+# rather than depended on: that crate's newest release still pins `clap` 2, which drags in the
+# unmaintained, never-patched `atty` (RUSTSEC-2021-0145). See NOTICE.
+[[bench]]
+name = "constant_time"
+harness = false
+
+[[bench]]
+name = "transport_data"
+harness = false
+
+[lints]
+workspace = true

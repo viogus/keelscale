@@ -1,0 +1,140 @@
+{
+  "tagOwners": {
+    "tag:home": [
+      "admin@example.com"
+    ],
+    "tag:office": [
+      "admin@example.com"
+    ],
+    "tag:vps": [
+      "admin@example.com"
+    ],
+    "tag:mobile": [
+      "admin@example.com"
+    ],
+    "tag:recovery": [
+      "admin@example.com"
+    ]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": [
+        "tag:home",
+        "tag:office",
+        "tag:mobile",
+        "10.10.0.0/24",
+        "10.20.0.0/24"
+      ],
+      "dst": [
+        "tag:home:*",
+        "tag:office:*",
+        "tag:mobile:*"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "tag:home",
+        "tag:office",
+        "tag:mobile",
+        "10.10.0.0/24",
+        "10.20.0.0/24"
+      ],
+      "dst": [
+        "10.10.0.0/24:*",
+        "10.20.0.0/24:*"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "tag:home",
+        "tag:office",
+        "tag:mobile",
+        "10.10.0.0/24",
+        "10.20.0.0/24"
+      ],
+      "dst": [
+        "tag:vps:22,53880"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "tag:home",
+        "tag:office",
+        "tag:mobile",
+        "10.10.0.0/24",
+        "10.20.0.0/24"
+      ],
+      "dst": [
+        "autogroup:internet:*"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "tag:recovery"
+      ],
+      "dst": [
+        "tag:vps:22"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "tag:home",
+      "accept": [
+        "tag:office:22",
+        "tag:mobile:443",
+        "10.20.0.1:80",
+        "tag:vps:22",
+        "tag:vps:53880",
+        "1.1.1.1:443"
+      ],
+      "deny": [
+        "tag:vps:80",
+        "tag:vps:5201"
+      ]
+    },
+    {
+      "src": "tag:office",
+      "accept": [
+        "tag:home:22",
+        "10.10.0.1:80",
+        "tag:mobile:443",
+        "tag:vps:22"
+      ],
+      "deny": [
+        "tag:vps:80"
+      ]
+    },
+    {
+      "src": "tag:mobile",
+      "accept": [
+        "tag:home:80",
+        "tag:office:22",
+        "10.10.0.1:80",
+        "10.20.0.1:80",
+        "tag:vps:22",
+        "1.1.1.1:443"
+      ],
+      "deny": [
+        "tag:vps:80"
+      ]
+    },
+    {
+      "src": "tag:vps",
+      "deny": [
+        "tag:home:22",
+        "tag:office:22",
+        "tag:mobile:22",
+        "10.10.0.1:80",
+        "10.20.0.1:80",
+        "tag:vps:22",
+        "1.1.1.1:443"
+      ]
+    }
+  ]
+}

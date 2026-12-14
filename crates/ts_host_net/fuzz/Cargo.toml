@@ -1,0 +1,22 @@
+# cargo-fuzz crate for the pure-Rust Linux RTNETLINK wire parsers.
+[package]
+name = "ts_host_net-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keelscale_host_net = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "parse_netlink"
+path = "fuzz_targets/parse_netlink.rs"
+test = false
+doc = false

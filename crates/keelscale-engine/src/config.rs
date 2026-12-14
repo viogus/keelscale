@@ -1,0 +1,1381 @@
+//! Types and utilities for configuring a Tailscale [`Device`](crate::Device).
+
+use std::path::Path;
+
+use serde::Serializer;
+use ts_control::ExitProxyConfig;
+use ts_keys::PersistState;
+
+use crate::keys::NodeState;
+
+/// The port mapper's options (see [`Config::port_mapper`]).
+pub use ts_control::PortMapperOptions;
+
+const CONTROL_URL_VAR: &str = "TS_CONTROL_URL";
+const HOSTNAME_VAR: &str = "TS_HOSTNAME";
+const AUTHKEY_VAR: &str = "TS_AUTH_KEY";
+
+/// Config for connecting to Tailscale.
+pub struct Config {
+    /// The cryptographic keys representing this node's identity.
+    pub key_state: PersistState,
+
+    // TODO(npry): let clients also define an app name once the sdk-level name moves
+    //  to a dedicated field
+    /// The name of this client.
+    ///
+    /// This is reported to control in the `Hostinfo.App` field.
+    pub client_name: Option<String>,
+
+    /// The URL of the control server to connect to.
+    pub control_server_url: url::Url,
+
+    /// Allow fetching the control server's machine public key (`GET /key`) over plain **http** when
+    /// [`control_server_url`](Config::control_server_url) is `http://`.
+    ///
+    /// By default (`false`) the key bootstrap is always upgraded to `https`, even for an `http://`
+    /// control URL — so registration **fails** against a control plane that only serves plain http
+    /// (e.g. a self-hosted Headscale on a `http://host:port` LAN endpoint / NodePort with no TLS).
+    /// Set `true` for such a deployment. Only safe when you control both ends over a trusted network
+    /// path; no effect when the control URL is `https://`. Fail-closed default is `false`.
+    pub allow_http_key_fetch: bool,
+
+    /// The hostname this node will request.
+    ///
+    /// If left blank, uses the hostname reported by the OS.
+    pub requested_hostname: Option<String>,
+
+    /// Tags this node will request.
+    pub requested_tags: Vec<String>,
+
+    /// Whether this node registers as *ephemeral*.
+    ///
+    /// This is the equivalent of `tailscale up --ephemeral`. An ephemeral node is
+    /// garbage-collected by the control server shortly after it disconnects, which is the right
+    /// default for short-lived clients. A long-lived node that must survive brief disconnects —
+    /// such as a persistent exit node or subnet router — should set this to `false`, or control
+    /// will GC it out of the tailnet while it is momentarily offline. Defaults to `true`.
+    pub ephemeral: bool,
+
+    /// Whether to automatically re-authenticate when this node's node key expires (rotate the node
+    /// key + re-register with the stored auth key, Go `doLogin`) instead of going terminally offline.
+    ///
+    /// Defaults to `true`: an auth-key-registered node whose key expires recovers itself
+    /// automatically — the common reusable-auth-key deployment (a persistent exit node / subnet
+    /// router) self-heals rather than requiring manual re-pairing. Set to `false` for the historical,
+    /// most conservative behavior (an expired key surfaces
+    /// [`DeviceState::Expired`](ts_runtime::DeviceState::Expired) and the node stays offline until
+    /// re-paired). Even when `true`, auto-reauth is gated on a usable auth key being retained and
+    /// Tailnet Lock NOT being enforced; a one-shot auth key that was already consumed cannot
+    /// re-register and degrades to the terminal state.
+    pub reauth_on_expiry: bool,
+
+    /// Force an explicit startup node-key rotation and re-registration with the supplied auth key
+    /// (`keel up --force-reauth`), resolving any unconfirmed pre-crash rotation anchor first.
+    pub force_reauth: bool,
+
+    /// Whether to accept (and route traffic to) subnet routes advertised by peers.
+    ///
+    /// This is the equivalent of `tailscale up --accept-routes`. Defaults to `false`: only each
+    /// peer's own tailnet address is reachable. Set to `true` to use peers that act as subnet
+    /// routers, so traffic destined for an advertised subnet egresses via the advertising peer.
+    pub accept_routes: bool,
+
+    /// Whether to accept the tailnet's DNS configuration (MagicDNS + pushed resolvers/search
+    /// domains).
+    ///
+    /// This is the equivalent of `tailscale up --accept-dns` (the `CorpDNS` pref). **Defaults to
+    /// `true`**, matching Go's `NewPrefs()`. When `true`, the MagicDNS responder serves the
+    /// control-pushed DNS config. When `false`, the node ignores the pushed DNS config and the
+    /// responder answers every query `REFUSED` — so a node can join the tailnet for connectivity
+    /// without taking over its DNS. Runtime-settable via
+    /// [`Device::set_accept_dns`](crate::Device::set_accept_dns).
+    pub accept_dns: bool,
+
+    /// The peer to route internet-bound traffic through (exit node).
+    ///
+    /// This is the equivalent of `tailscale up --exit-node`. The peer may be named by stable node
+    /// ID, tailnet IP, or MagicDNS name via [`ExitNodeSelector`](crate::ExitNodeSelector) (a bare
+    /// IP or name can be parsed with `selector.parse()`). Defaults to `None`: internet-bound
+    /// traffic has no overlay route and is dropped (fail-closed). When set to a peer that
+    /// advertises a default route, all traffic not matching a more-specific route egresses through
+    /// that peer. The selection is re-resolved as the netmap changes.
+    pub exit_node: Option<ts_control::ExitNodeSelector>,
+
+    /// Subnet routes to advertise as a subnet router.
+    ///
+    /// This is the equivalent of `tailscale up --advertise-routes`. Defaults to empty: this node
+    /// advertises no routes. Each prefix is sent to the control server in `HostInfo.RoutableIPs`;
+    /// once the route is approved, peers with `accept_routes` may send traffic for that subnet
+    /// through this node. Only IPv4 prefixes are advertised — IPv6 prefixes are dropped to uphold
+    /// the IPv6-off posture (we never forward IPv6, so advertising it would be a black hole).
+    pub advertise_routes: Vec<ipnet::IpNet>,
+
+    /// Whether to advertise this node as an exit node.
+    ///
+    /// This is the equivalent of `tailscale up --advertise-exit-node`. Defaults to `false`. When
+    /// `true`, the default routes `0.0.0.0/0` and `::/0` are advertised (official clients only offer
+    /// an exit node that advertises both) so that, once approved, other peers may route their
+    /// internet-bound traffic out through this node's real origin IP. Because that means *other*
+    /// peers' traffic egresses via our IP, it is strictly opt-in. IPv6 exit traffic is never
+    /// forwarded: the forwarder rejects it (TCP RST / ICMPv6 prohibited) so clients fall back to
+    /// IPv4 immediately.
+    pub advertise_exit_node: bool,
+
+    /// TCP ports the inbound forwarder accepts and splices to real OS sockets, for every advertised
+    /// route ([`advertise_routes`](Config::advertise_routes) / [`advertise_exit_node`](Config::advertise_exit_node)).
+    ///
+    /// Acting as a subnet router or exit node means inbound overlay flows to advertised
+    /// destinations are dialed out as real OS connections (mirroring Go `tsnet`'s forwarders). The
+    /// underlying netstack has no all-port accept mode, so the set of forwarded ports is explicit
+    /// rather than the full 1–65535 range. Defaults to empty: a node may advertise routes but
+    /// forward nothing until ports are configured (fail-closed — nothing is dialed).
+    pub forward_tcp_ports: Vec<u16>,
+
+    /// UDP ports the inbound forwarder accepts and splices to real OS sockets, for every advertised
+    /// route. See [`forward_tcp_ports`](Config::forward_tcp_ports); defaults to empty.
+    pub forward_udp_ports: Vec<u16>,
+
+    /// Forward **all** TCP/UDP ports (1–65535) on every advertised route, like a Go subnet router.
+    ///
+    /// This is the equivalent of a `tailscale up --advertise-routes` node forwarding every port,
+    /// instead of the explicit [`forward_tcp_ports`](Config::forward_tcp_ports) /
+    /// [`forward_udp_ports`](Config::forward_udp_ports) sets. When `true`, those explicit sets are
+    /// ignored and the forwarder runs an on-demand per-port listener manager. Anti-leak is
+    /// unchanged: every flow still routes through the same dialer chokepoint, so
+    /// [`forward_exit_egress`](Config::forward_exit_egress) still governs exit-node egress. Defaults
+    /// to `false`.
+    pub forward_all_ports: bool,
+
+    /// Whether exit-node (`0.0.0.0/0`) inbound flows are actually egressed via **this host's real
+    /// origin IP**.
+    ///
+    /// Anti-leak opt-in, separate from [`advertise_exit_node`](Config::advertise_exit_node):
+    /// advertising the default route only offers this node as an exit to control; it does not by
+    /// itself egress a peer's internet-bound traffic. Defaults to `false` (fail-closed): the
+    /// forwarder structurally refuses exit-node egress, dropping `0.0.0.0/0` flows at dial time
+    /// rather than leaking them out our real IP. Set to `true` only on a node whose real IP *is* the
+    /// intended egress (e.g. a residential exit), never on a host whose IP must stay hidden (e.g. a
+    /// cloud VPS). Subnet routes are dialed identically regardless of this flag.
+    pub forward_exit_egress: bool,
+
+    /// Whether to masquerade (SNAT) inbound subnet-router traffic behind this node's own
+    /// tailnet/LAN IP. Defaults to `true` (`--snat-subnet-routes`).
+    pub snat_subnet_routes: bool,
+
+    /// Shields-up (Go `tailscale set --shields-up` / `ipn` `ShieldsUp`): when `true`, refuse all
+    /// **inbound** connections from peers that terminate on this node. The packet filter drops
+    /// inbound packets destined to this node's own addresses; forwarded subnet/exit transit and
+    /// replies to connections this node itself initiated are unaffected. Defaults to `false`.
+    pub block_incoming: bool,
+
+    /// Optional upstream proxy that exit-node egress is routed through, so the node egresses via
+    /// the proxy's IP rather than its own origin IP.
+    ///
+    /// This is a **product capability beyond strict Go `tsnet` parity**: it lets a cloud exit node
+    /// route the traffic it egresses through a residential proxy provider configured by the
+    /// deployer, so the cloud host's real IP never appears upstream. Only consulted when
+    /// [`forward_exit_egress`](Config::forward_exit_egress) is `true`. When `Some`, the forwarder is
+    /// wired with a SOCKS5 / HTTP `CONNECT` proxy dialer that **fails closed** — any proxy connect
+    /// or handshake failure drops the flow rather than dialing direct, so the real IP never leaks.
+    /// When `None` (the default) and exit egress is enabled, egress uses this host's real IP.
+    pub exit_proxy: Option<ExitProxyConfig>,
+
+    /// Resolver that answers exit-node DNS a client aims at a resolver this node can't reach (its
+    /// LAN or hotspot resolver), typically this host's own resolver. Go exit nodes resolve their
+    /// users' DNS themselves (peerAPI DoH); this gives plain DNS the same result. `None` (default)
+    /// leaves such queries refused. Only used with [`forward_exit_egress`](Config::forward_exit_egress)
+    /// and no [`exit_proxy`](Config::exit_proxy).
+    pub exit_node_dns: Option<core::net::SocketAddr>,
+
+    /// Port of this node's peerAPI on its tailnet IPv4 address, or `None` (default) for none.
+    ///
+    /// With a port set, the node advertises the `peerapi4` and `peerapi-dns-proxy` services. Go
+    /// clients using this node as their exit node then send all their DNS to its peerAPI DoH
+    /// endpoint (`/dns-query`); they assume any node of this capability version can do that, so an
+    /// exit node needs it for its users' DNS to work. Recursive answers require
+    /// [`forward_exit_egress`](Config::forward_exit_egress) and go to
+    /// [`exit_node_dns`](Config::exit_node_dns) when set.
+    pub peerapi_port: Option<u16>,
+
+    /// Per-direction TCP send/receive buffer size (bytes) for the userspace netstack, or `None` to
+    /// use the netstack default (256 KiB per direction, ~512 KiB per socket).
+    ///
+    /// The underlying smoltcp stack has no TCP window auto-tuning, so this value is the hard cap on
+    /// a single flow's bandwidth-delay product: at an 80 ms RTT a 16 KiB window throttles a flow to
+    /// ~1.6 Mbps, which visibly slows large model-API responses even at 1x. Each socket allocates
+    /// this size for both its rx and tx buffer, so a socket consumes ~2× this value. The default
+    /// (256 KiB) suits high-RTT links carrying a few large flows; lower it on memory-constrained
+    /// deployments running many concurrent sockets. Applies to both the application and forwarder
+    /// netstacks.
+    pub tcp_buffer_size: Option<usize>,
+
+    /// WireGuard persistent-keepalive interval applied to every peer, or `None` to disable
+    /// (`PersistentKeepalive`; this is the equivalent of Tailscale setting `PersistentKeepalive=25`
+    /// on a peer when control marks it `KeepAlive=true`).
+    ///
+    /// When `Some(interval)` (the default, `Some(25s)`), each peer emits an empty authenticated
+    /// keepalive after `interval` of outbound silence, holding the path/NAT mapping warm. This is the
+    /// load-bearing fix for **idle DERP-relayed sessions wedging**: on a userspace-netstack node whose
+    /// only path to a peer is the relay, an idle session otherwise ages past expiry with no traffic to
+    /// keep it warm and no timer to refresh it, so the next dial rehandshakes over a cold path and
+    /// loops forever. The persistent keepalive re-arms unconditionally (unlike the reactive WireGuard
+    /// §6.5 keepalive, which is armed only by inbound traffic and dies ~10s after the last inbound
+    /// packet) and the empty packet deliberately does **not** advance the session's rotation/expiry
+    /// timers, so a genuinely dead peer is still detected and rekey still fires on schedule.
+    ///
+    /// Set to `None` to opt out (e.g. an embedder that has its own keepalive strategy or only ever
+    /// runs over a direct, always-warm path). The default is on because this fork's primary
+    /// deployment is the relayed case the wedge bites.
+    pub persistent_keepalive_interval: Option<std::time::Duration>,
+
+    /// Whether to enable IPv6 **on the tailnet overlay** (peer-to-peer reachability over the node's
+    /// Tailscale IPv6 address). Defaults to `false`: the node is IPv4-only on the overlay.
+    ///
+    /// This is an opt-in for general embedders that want Go `tsnet`-style dual-stack overlay
+    /// reachability. It is deliberately **off by default** to preserve this fork's sacred anti-leak
+    /// posture: its primary deployment is a privacy proxy / cloud exit node where IPv6 is disabled
+    /// everywhere to prevent tunnel-bypass IP leakage. When `false`, behavior is byte-for-byte the
+    /// historical IPv4-only path: the underlay binds `0.0.0.0:0`, IPv6 candidates/STUN are refused,
+    /// the netstack is handed no IPv6 overlay address, and MagicDNS answers AAAA as NODATA.
+    ///
+    /// **This flag governs only the overlay.** It has NO effect on the exit-node / forwarder egress
+    /// path: exit and subnet egress to the public internet stays hardcoded IPv4 in `ts_forwarder`
+    /// regardless of this flag, so the residential-proxy / real-origin-IP isolation invariant can
+    /// never be weakened by enabling overlay IPv6. On a host with IPv6 disabled at the kernel, the
+    /// dual-stack overlay bind simply fails and the node stays inert on IPv6 rather than panicking.
+    pub enable_ipv6: bool,
+
+    /// Whether to run an internal OS network-link monitor that automatically re-binds the underlay
+    /// socket and re-probes connectivity (re-ping, re-STUN, re-netcheck) on a link change — a Wi-Fi
+    /// switch, sleep/wake, or default-route change. Defaults to `false`.
+    ///
+    /// Off by default to preserve the engine's separation of concerns (this crate is a pure
+    /// engine, not a daemon): the embedder normally owns OS network-monitoring and calls
+    /// [`Device::rebind`](crate::Device::rebind) itself. When `false`, the runtime starts **zero**
+    /// extra monitor threads or sockets and behaves byte-for-byte as before; the manual
+    /// `Device::rebind` path is always available regardless of this flag.
+    ///
+    /// Enabling it requires the crate to be built with the `network-monitor` feature; setting this
+    /// `true` without that feature is a hard error at device startup (never a silent no-op). In this
+    /// slice the monitor has no OS backend wired yet, so enabling it spawns the supervisor against a
+    /// no-op event source (the Linux/macOS backends land in later slices).
+    pub network_monitor: bool,
+
+    /// The fixed UDP port magicsock binds for WireGuard + disco, or `None` for an OS-chosen
+    /// ephemeral port (Go `tailscaled --port`; Go's `ListenPort`). Defaults to `None`.
+    ///
+    /// `None` (the default) preserves the historical behavior: the underlay socket binds `0.0.0.0:0`
+    /// and the OS picks an ephemeral port (Go's port `0`). `Some(p)` pins the bind to port `p` so the
+    /// node's UDP endpoint is stable across restarts — what an operator behind a fixed-pinhole
+    /// firewall needs (Go's daemon defaults this to `41641`, but the engine default stays `None` to
+    /// keep today's behavior). If `p` is already taken at startup the bind **falls back to an
+    /// ephemeral port** rather than failing bring-up (mirroring magicsock's rebind fallback): a port
+    /// collision must not take the node down. A later [`Device::rebind`](crate::Device::rebind)
+    /// re-prefers whatever port is currently bound, so a successful pin carries across rebinds.
+    ///
+    /// Governs **only** the bound port — never the bind family: the IPv4-only-by-default,
+    /// fail-closed underlay posture (`enable_ipv6` alone widens the family) is unchanged.
+    pub wireguard_listen_port: Option<u16>,
+
+    /// Turn the NAT port mapper off (Go `magicsock.Options.DisablePortMapper`). Defaults to
+    /// `false`: like Go, the node asks the LAN gateway for an inbound UDP mapping with NAT-PMP or
+    /// PCP, so peers behind a hard NAT can reach it directly. With `true` (or
+    /// `TS_DISABLE_PORTMAPPER` set in the environment) no client, driver or socket exists and no
+    /// port-mapping NetInfo is sent. Builds without the `portmapper` feature never map.
+    ///
+    /// A port-mapped endpoint exposes the host's public address to tailnet peers, as STUN
+    /// endpoints do; a proxy-egress (`exit_proxy`) deployment may want it off.
+    pub disable_port_mapper: bool,
+
+    /// The port mapper's options: a validated gateway override, whether to advertise a non-public
+    /// external address (default yes, Go), and whether to renew while idle (default no, Go).
+    pub port_mapper: PortMapperOptions,
+
+    /// How this node's **application** overlay data path is realized.
+    ///
+    /// Defaults to [`TransportMode::Netstack`](ts_control::TransportMode::Netstack), the userspace
+    /// smoltcp netstack used by the fork's primary unprivileged proxy / exit-node deployment.
+    /// [`TransportMode::Tun`](ts_control::TransportMode::Tun) instead routes the node's overlay
+    /// packets through a real kernel TUN interface (for embedders that want the host OS networking
+    /// stack to see the tailnet directly); it requires privileges (root / `CAP_NET_ADMIN`) and a
+    /// platform with TUN support. This governs only the application data path — never the
+    /// exit-node / forwarder egress path, which keeps its own IPv4-only userspace netstack.
+    pub transport_mode: ts_control::TransportMode,
+
+    /// VIP services this node advertises that it **hosts** (`svc:<dns-label>` names), the advertise
+    /// side of Tailscale VIP services (Go `tsnet`'s `Hostinfo.ServicesHash` + c2n
+    /// `GET /vip-services`).
+    ///
+    /// Each entry is a full `svc:`-prefixed name. The valid names (each validated as a well-formed
+    /// `svc:<dns-label>`; malformed names are dropped and logged) are hashed into
+    /// `HostInfo.ServicesHash` on registration and every map request, and reported when control
+    /// fetches the hosted-service list via the c2n `/vip-services` endpoint. Defaults to empty:
+    /// advertise nothing (the hash is `""`, behavior unchanged). Actually *hosting* a service still
+    /// requires control to assign it a VIP and the node to be tagged.
+    pub advertise_services: Vec<String>,
+
+    /// Whether to advertise this node as an **app connector** (`tailscale set --advertise-connector`,
+    /// Go `Prefs.AppConnector.Advertise`). Defaults to `false`.
+    ///
+    /// When `true`, registration and every map request set `HostInfo.AppConnector = Some(true)`,
+    /// mirroring Go's `applyPrefsToHostinfoLocked` (`hi.AppConnector.Set(prefs.AppConnector().Advertise)`).
+    /// This advertises only the *capability* to control — the faithful engine minimum, exactly the
+    /// boundary Go draws between advertising and the data path. The app-connector data path itself
+    /// (control-pushed connector domain routes, the 4via6 domain→route mapping, the per-domain DNS
+    /// observation that learns target IPs) is a separate subsystem this fork does not implement, so a
+    /// node advertising this serves no connector traffic until that layer exists — identical in effect
+    /// to Go advertising the bool before control has assigned any domains.
+    pub advertise_app_connector: bool,
+
+    /// Whether this node opts in to admin-console-triggered auto-updates
+    /// (`tailscale set --auto-update`, Go `Prefs.AutoUpdate.Apply`). Defaults to `None`.
+    ///
+    /// When `Some(true)`, registration and every map request set `HostInfo.AllowsUpdate = true`,
+    /// mirroring Go's `applyPrefsToHostinfoLocked`
+    /// (`hi.AllowsUpdate = … || prefs.AutoUpdate().Apply.EqualBool(true)`), so the admin console knows
+    /// the node accepts remote update triggers. This advertises the bool only: **this fork runs no
+    /// updater** (it is an embeddable engine, not a packaged daemon), so it never *applies* an update —
+    /// the self-update machinery is a daemon / OS-package concern. `Some(false)` and `None` both leave
+    /// `AllowsUpdate` unset (advertise that the node does not accept remote updates); the tri-state
+    /// mirrors Go's `opt.Bool` (unset vs explicitly-off vs on).
+    pub auto_update_apply: Option<bool>,
+
+    /// Whether a background updater should *check* for available updates (Go `Prefs.AutoUpdate.Check`).
+    /// Defaults to `false`.
+    ///
+    /// **Carried pref only — the engine never acts on it and it is never sent to control.** In Go this
+    /// gates a purely local background update-check loop in the daemon; it is not part of `Hostinfo`
+    /// and never crosses the control wire. This fork has no updater (engine, not daemon), so the value
+    /// is stored and threaded through to [`ts_control::Config`] solely so a downstream daemon can carry
+    /// the pref. Storing it (rather than dropping it) is the faithful mirror of tsnet's pref state.
+    pub auto_update_check: bool,
+
+    /// The OS username permitted to operate this node over a local management API
+    /// (`tailscale set --operator`, Go `Prefs.OperatorUser`). Defaults to `None`.
+    ///
+    /// **Carried pref only — the engine never acts on it and it is never sent to control.** In Go this
+    /// is purely a daemon-side LocalAPI authorization check (which Unix uid may drive the daemon
+    /// without root); it never touches the control protocol. This fork is a pure engine with no local
+    /// API to gate, so the value is stored and threaded through to [`ts_control::Config`] solely for a
+    /// downstream daemon that exposes a local API to consult. Faithful mirror of tsnet pref state.
+    pub operator_user: Option<String>,
+
+    /// A local display label for this node's login profile (Go `Prefs.ProfileName`, set via
+    /// `tailscale switch` / profile management). Defaults to `None`.
+    ///
+    /// **Carried pref only — the engine never acts on it and it is never sent to control.** In Go this
+    /// is a client-local cosmetic name for the login profile; it is never advertised in `Hostinfo`
+    /// (distinct from the [`requested_hostname`](Config::requested_hostname) the node requests). The
+    /// value is stored and threaded through to [`ts_control::Config`] solely for a downstream daemon's
+    /// profile UI. Faithful mirror of tsnet pref state.
+    pub node_nickname: Option<String>,
+
+    /// Whether device-posture identity collection is enabled (`tailscale set --posture-checking`,
+    /// Go `Prefs.PostureChecking`). Defaults to `false`.
+    ///
+    /// **Carried pref only — the engine never acts on it and it is never sent to control.** There is
+    /// deliberately **no `Hostinfo.PostureChecking` field** to wire it to: posture is a
+    /// control-to-node (c2n) *pull* mechanism — control requests posture attributes (serial numbers,
+    /// etc.) from the node on demand — which this fork does not implement. With no c2n posture
+    /// responder, control simply never pulls posture identity, byte-for-byte identical to the
+    /// posture-disabled case, so storing the pref is the faithful mirror. The value is threaded through
+    /// to [`ts_control::Config`] for a downstream daemon that implements the c2n posture endpoint.
+    pub posture_checking: bool,
+
+    /// Whether this node runs a local web client (`tailscale set --webclient`,
+    /// Go `Prefs.RunWebClient`). Defaults to `false`.
+    ///
+    /// **Carried pref only — the engine never acts on it and it is never sent to control.** In Go this
+    /// gates a daemon-hosted local web-client HTTP server (the device-management web UI on
+    /// `100.x:5252`); it is a separate subsystem, not advertised in `Hostinfo`. This fork has no
+    /// web-client server, so the value is stored and threaded through to [`ts_control::Config`] solely
+    /// for a downstream daemon that does. Faithful mirror of tsnet pref state.
+    pub run_web_client: bool,
+
+    /// Whether a peer using this node as an exit node may also reach this node's **local LAN**
+    /// (`tailscale set --exit-node-allow-lan-access`, Go `Prefs.ExitNodeAllowLANAccess`). Defaults to
+    /// `false`.
+    ///
+    /// **Carried pref only for now — the engine does not yet act on it and it is never sent to
+    /// control.** In Go this is an **OS-router route-shaping** flag: when acting as an exit node it
+    /// controls whether the host router excludes the local LAN ranges from the routes pulled through
+    /// the tunnel. On a platform with no host router it has "no effect" — and this fork's default data
+    /// path is the userspace netstack, which has no host-route layer to shape. The value is stored and
+    /// threaded through to [`ts_control::Config`] so a downstream daemon (or a future host-route layer
+    /// in this engine) can consume it; until such a layer exists it is inert. Never advertised.
+    pub exit_node_allow_lan_access: bool,
+
+    /// Whether the control plane may invoke this node's LocalAPI through the c2n
+    /// `/remoteapi/localapi/*` proxy (Go `Prefs.RemoteConfig`, `feature/remoteconfig`). Defaults to
+    /// `false`.
+    ///
+    /// Tailscale's default posture is per-feature *double* opt-in: the tailnet admin can ask for
+    /// something server-side, but the local machine owner still consents to each individual setting.
+    /// This pref is upstream's one deliberate exception — a single client-side "I trust the tailnet
+    /// admin" switch. While it is `true`, control may invoke any LocalAPI endpoint this node serves
+    /// with no further local consent. Appropriate when the tailnet admin owns the machine (a
+    /// corporate fleet device); **not** appropriate on a personal or BYOD device.
+    ///
+    /// Only meaningful when this node actually serves a LocalAPI — in this fork that is the
+    /// `tsnet` facade, which installs its in-process LocalAPI as the proxy target
+    /// when it builds the device. A bare [`Device`](crate::Device) has no LocalAPI, so the c2n prefix
+    /// route does not exist for it and the path takes the responder's `unknown c2n path` `400`
+    /// regardless of this pref (matching an upstream build with the `remoteconfig` feature omitted).
+    pub remote_config: bool,
+
+    /// This node's LocalAPI, for control's c2n `/remoteapi/localapi/*` proxy to dispatch into
+    /// (Go `localapi.NewHandler(...)` inside `handleC2NRemoteAPI`).
+    ///
+    /// `None` — the default — leaves the c2n prefix route unregistered, so `/remoteapi/localapi/*`
+    /// takes the `unknown c2n path` `400`. The `tsnet` facade sets this to its
+    /// in-process LocalAPI when it builds the device; set it directly only to expose a LocalAPI of
+    /// your own. Requests reaching it are gated solely by
+    /// [`remote_config`](Config::remote_config).
+    pub c2n_local_api: Option<std::sync::Arc<dyn ts_control::LocalApi>>,
+
+    /// Directory the last full network map is cached in, or `None` (the default) to never persist
+    /// one — the cold-start netmap cache (Go `nodecap.CacheNetworkMaps`, capability version 135).
+    ///
+    /// A configured directory only makes caching *possible*. Nothing is written unless control also
+    /// grants this node the `cache-network-maps` node attribute and withholds
+    /// `disable-cache-network-maps`, and a later netmap that withdraws the grant deletes what was
+    /// cached. When a cache is present at start-up it is replayed onto the netmap bus before control
+    /// answers the first map poll, so peer connectivity can start coming up sooner; control's own
+    /// netmap replaces it moments later.
+    ///
+    /// The cached frame carries the tailnet's peer list (with public keys and endpoints), the DNS
+    /// configuration and the packet filter, so the directory is created `0700` and the file `0600`
+    /// on Unix. `Server::dir` fills this in as `<dir>/netmap-cache`.
+    pub netmap_cache_dir: Option<std::path::PathBuf>,
+
+    /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
+    /// the registration auth key. Falls back to the `TS_AUTH_KEY` env var (see
+    /// [`auth_key_from_env`]). Defaults to `None`.
+    pub auth_key: Option<String>,
+
+    /// Preferred DERP region ID override (`keel up --preferred-derp <id>`).
+    /// When set and reachable, home DERP selection favors this region while still failing open if
+    /// it becomes unreachable.
+    pub preferred_derp: Option<u16>,
+
+    /// Host IPv4 recursive resolvers captured from `/etc/resolv.conf` before Keelscale takes
+    /// over DNS, consulted in TUN mode when control pushes no catch-all resolvers.
+    pub host_fallback_resolvers: Vec<core::net::SocketAddr>,
+}
+
+impl Config {
+    /// Create a new config with its [`key_state`](Config::key_state) populated from the specified key file and using
+    /// default options for other configuration.
+    ///
+    /// See [`load_key_file`] for more details and an alternative with more options for reading
+    /// the key file.
+    pub async fn default_with_key_file(p: impl AsRef<Path>) -> Result<Self, crate::Error> {
+        Ok(Config {
+            key_state: load_key_file(p, Default::default()).await?,
+            ..Default::default()
+        })
+    }
+
+    /// Run the application overlay over a real kernel **TUN** interface instead of the default
+    /// userspace netstack — a builder shortcut for setting
+    /// [`transport_mode`](Config::transport_mode) to
+    /// [`TransportMode::Tun`](ts_control::TransportMode::Tun).
+    ///
+    /// `name` is the desired interface name (`None` lets the OS pick, e.g. `utunN` on macOS); `mtu`
+    /// is the interface MTU (`None` uses the transport default; Tailscale's overlay MTU is 1280).
+    /// TUN mode requires root / `CAP_NET_ADMIN` and the engine's `tun` feature to be enabled.
+    /// Chainable: `Config::default().use_tun(Some("tailscale0".into()), None)`.
+    #[must_use]
+    pub fn use_tun(mut self, name: Option<String>, mtu: Option<u16>) -> Self {
+        self.transport_mode = ts_control::TransportMode::Tun(ts_control::TunConfig { name, mtu });
+        self
+    }
+
+    /// Construct a default config, setting certain fields from environment variables.
+    ///
+    /// The fields are only set if the corresponding environment variable is present, using
+    /// the default value otherwise.
+    ///
+    /// Loads:
+    ///
+    /// - `control_server_url` from `TS_CONTROL_URL`
+    /// - `requested_hostname` from `TS_HOSTNAME`
+    /// - `auth_key` from `TS_AUTH_KEY`
+    pub fn default_from_env() -> Config {
+        let mut config = Config::default();
+
+        if let Ok(u) = std::env::var(CONTROL_URL_VAR) {
+            match u.parse() {
+                Ok(u) => config.control_server_url = u,
+                Err(e) => {
+                    tracing::error!(error = %e, "parsing {CONTROL_URL_VAR} (fall back to default value)");
+                }
+            }
+        };
+
+        config.requested_hostname = std::env::var(HOSTNAME_VAR).ok();
+
+        if let Some(auth_key) = auth_key_from_env() {
+            config.auth_key = Some(auth_key);
+        }
+
+        config
+    }
+
+    /// Rotate this config's node key in place for an embedder-driven re-registration, mirroring Go's
+    /// `regen` flow: the current node key is recorded as the old key and a fresh node key is
+    /// generated. Re-create the [`Device`](crate::Device) from this config to perform the rotation;
+    /// the next registration sends the prior key as `OldNodeKey` for key continuity.
+    ///
+    /// Reactive and embedder-driven by design (you decide when to rotate, e.g. after observing
+    /// [`Device::self_key_expired`](crate::Device::self_key_expired) flip, or on a policy of your
+    /// own). This fork does not auto-rotate before expiry — neither does Go, which treats key expiry
+    /// as a deliberate periodic re-authentication checkpoint. Rotation still requires a valid auth
+    /// key, exactly like a fresh registration.
+    pub fn rotate_node_key(&mut self) {
+        self.key_state.rotate_node_key();
+    }
+}
+
+/// Load an auth key from the `TS_AUTH_KEY` environment variable.
+pub fn auth_key_from_env() -> Option<String> {
+    std::env::var(AUTHKEY_VAR).ok()
+}
+
+/// Load key state from a path on the filesystem, or create a file with a new key state if
+/// one doesn't exist.
+///
+/// The `bad_format` argument allows you to specify whether an existing file should be
+/// overwritten if the contents can't be parsed.
+pub async fn load_key_file(
+    p: impl AsRef<Path>,
+    bad_format: BadFormatBehavior,
+) -> Result<PersistState, crate::Error> {
+    let p = p.as_ref();
+
+    tracing::trace!(key_file = %p.display(), "loading key file");
+
+    let key_file = load_or_init::<KeyFile>(
+        &p,
+        Default::default,
+        |x| match x {
+            #[allow(deprecated)]
+            KeyFile::Old(old) => Some(KeyFile::New(KeyFileNew {
+                key_state: PersistState::from(&old.key_state),
+            })),
+            _ => None,
+        },
+        bad_format,
+    )
+    .await?;
+    Ok(key_file.key_state())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum KeyFile {
+    #[deprecated]
+    Old(KeyFileOld),
+    New(KeyFileNew),
+}
+
+impl KeyFile {
+    #[allow(deprecated)]
+    pub fn key_state(&self) -> PersistState {
+        match self {
+            Self::Old(old) => (&old.key_state).into(),
+            Self::New(new) => new.key_state.clone(),
+        }
+    }
+}
+
+impl Default for KeyFile {
+    fn default() -> Self {
+        KeyFile::New(KeyFileNew::default())
+    }
+}
+
+impl serde::Serialize for KeyFile {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        KeyFileNew {
+            key_state: self.key_state(),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+struct KeyFileNew {
+    key_state: PersistState,
+}
+
+#[derive(serde::Deserialize)]
+struct KeyFileOld {
+    key_state: NodeState,
+}
+
+impl From<&Config> for ts_control::Config {
+    fn from(value: &Config) -> ts_control::Config {
+        let hostname = value
+            .requested_hostname
+            .clone()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .or_else(|| {
+                ts_control::system_hostname()
+                    .map(|h| h.split('.').next().unwrap_or(&h).trim().to_string())
+                    .filter(|h| !h.is_empty())
+            });
+        ts_control::Config {
+            client_name: value.client_name.clone(),
+            hostname,
+            server_url: value.control_server_url.clone(),
+            tags: value.requested_tags.clone(),
+            ephemeral: value.ephemeral,
+            reauth_on_expiry: value.reauth_on_expiry,
+            force_reauth: value.force_reauth,
+            accept_routes: value.accept_routes,
+            accept_dns: value.accept_dns,
+            snat_subnet_routes: value.snat_subnet_routes,
+            exit_node: value.exit_node.clone(),
+            advertise_routes: value.advertise_routes.clone(),
+            advertise_exit_node: value.advertise_exit_node,
+            forward_tcp_ports: value.forward_tcp_ports.clone(),
+            forward_udp_ports: value.forward_udp_ports.clone(),
+            forward_all_ports: value.forward_all_ports,
+            forward_exit_egress: value.forward_exit_egress,
+            block_incoming: value.block_incoming,
+            exit_proxy: value.exit_proxy.clone(),
+            exit_node_dns: value.exit_node_dns,
+            tcp_buffer_size: value.tcp_buffer_size,
+            persistent_keepalive_interval: value.persistent_keepalive_interval,
+            peerapi_port: value.peerapi_port,
+            netmap_cache_dir: value.netmap_cache_dir.clone(),
+            enable_ipv6: value.enable_ipv6,
+            network_monitor: value.network_monitor,
+            wireguard_listen_port: value.wireguard_listen_port,
+            disable_port_mapper: value.disable_port_mapper,
+            port_mapper: value.port_mapper.clone(),
+            transport_mode: value.transport_mode.clone(),
+            advertise_services: value.advertise_services.clone(),
+            advertise_app_connector: value.advertise_app_connector,
+            auto_update_apply: value.auto_update_apply,
+            auto_update_check: value.auto_update_check,
+            operator_user: value.operator_user.clone(),
+            node_nickname: value.node_nickname.clone(),
+            posture_checking: value.posture_checking,
+            run_web_client: value.run_web_client,
+            exit_node_allow_lan_access: value.exit_node_allow_lan_access,
+            allow_http_key_fetch: value.allow_http_key_fetch,
+            remote_config: value.remote_config,
+            local_api: value.c2n_local_api.clone(),
+            preferred_derp: value.preferred_derp,
+            host_fallback_resolvers: value.host_fallback_resolvers.clone(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            key_state: Default::default(),
+            client_name: None,
+            control_server_url: ts_control::DEFAULT_CONTROL_SERVER.clone(),
+            allow_http_key_fetch: false,
+            requested_hostname: None,
+            requested_tags: vec![],
+            ephemeral: true,
+            reauth_on_expiry: true,
+            force_reauth: false,
+            accept_routes: false,
+            accept_dns: true,
+            exit_node: None,
+            advertise_routes: vec![],
+            advertise_exit_node: false,
+            snat_subnet_routes: true,
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            tcp_buffer_size: None,
+            persistent_keepalive_interval: Some(ts_control::DEFAULT_PERSISTENT_KEEPALIVE),
+            enable_ipv6: false,
+            network_monitor: false,
+            wireguard_listen_port: None,
+            disable_port_mapper: false,
+            port_mapper: ts_control::PortMapperOptions::default(),
+            transport_mode: ts_control::TransportMode::default(),
+            advertise_services: vec![],
+            advertise_app_connector: false,
+            auto_update_apply: None,
+            auto_update_check: false,
+            operator_user: None,
+            node_nickname: None,
+            posture_checking: false,
+            run_web_client: false,
+            exit_node_allow_lan_access: false,
+            remote_config: false,
+            c2n_local_api: None,
+            netmap_cache_dir: None,
+            auth_key: None,
+            preferred_derp: None,
+            host_fallback_resolvers: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The `From<&Config> for ts_control::Config` impl hand-copies every field, so it silently
+    // drops any field a future edit forgets to add. These tests assert each dataplane field
+    // crosses the boundary, with special attention to the anti-leak ones (`forward_exit_egress`,
+    // `exit_proxy`) whose loss would change egress behavior.
+    #[tokio::test]
+    async fn from_config_threads_all_dataplane_fields() {
+        let cfg = Config {
+            accept_routes: true,
+            // Set to the non-default (`false`) so its crossing is observable (default is `true`).
+            accept_dns: false,
+            advertise_exit_node: true,
+            forward_all_ports: true,
+            forward_exit_egress: true,
+            forward_tcp_ports: vec![80, 443],
+            forward_udp_ports: vec![53],
+            tcp_buffer_size: Some(1024 * 128),
+            persistent_keepalive_interval: Some(std::time::Duration::from_secs(17)),
+            enable_ipv6: true,
+            network_monitor: true,
+            wireguard_listen_port: Some(41641),
+            disable_port_mapper: true,
+            port_mapper: ts_control::PortMapperOptions {
+                gateway_override: Some(("192.168.1.1".parse().unwrap(), None)),
+                advertise_nonpublic_external: false,
+                renew_while_idle: true,
+            },
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: Some("tailscale0".to_owned()),
+                mtu: Some(1280),
+            }),
+            advertise_routes: vec!["10.0.0.0/24".parse().unwrap()],
+            requested_tags: vec!["tag:exit".to_owned()],
+            advertise_services: vec!["svc:samba".to_owned()],
+            advertise_app_connector: true,
+            auto_update_apply: Some(true),
+            auto_update_check: true,
+            operator_user: Some("alice".to_owned()),
+            node_nickname: Some("laptop".to_owned()),
+            posture_checking: true,
+            run_web_client: true,
+            exit_node_allow_lan_access: true,
+            remote_config: true,
+            force_reauth: true,
+            c2n_local_api: Some(std::sync::Arc::new(NoRoutesLocalApi)),
+            ephemeral: false,
+            exit_proxy: Some(ExitProxyConfig {
+                addr: "198.51.100.9:8080".parse().unwrap(),
+                scheme: ts_control::ExitProxyScheme::Socks5,
+                auth: Some(("u".to_owned(), "p".to_owned())),
+            }),
+            ..Default::default()
+        };
+
+        let control: ts_control::Config = (&cfg).into();
+
+        assert!(control.accept_routes);
+        assert!(
+            !control.accept_dns,
+            "accept_dns crosses the boundary (set false)"
+        );
+        assert!(control.advertise_exit_node);
+        assert!(control.forward_all_ports);
+        assert!(control.forward_exit_egress);
+        assert!(!control.ephemeral);
+        assert_eq!(control.forward_tcp_ports, vec![80, 443]);
+        assert_eq!(control.forward_udp_ports, vec![53]);
+        assert_eq!(control.tcp_buffer_size, Some(1024 * 128));
+        assert_eq!(
+            control.persistent_keepalive_interval,
+            Some(std::time::Duration::from_secs(17))
+        );
+        assert_eq!(control.tags, vec!["tag:exit".to_owned()]);
+        let proxy = control.exit_proxy.expect("exit_proxy crosses the boundary");
+        assert_eq!(proxy.addr, "198.51.100.9:8080".parse().unwrap());
+        assert_eq!(proxy.scheme, ts_control::ExitProxyScheme::Socks5);
+        assert_eq!(proxy.auth, Some(("u".to_owned(), "p".to_owned())));
+        assert!(control.enable_ipv6);
+        assert!(
+            control.network_monitor,
+            "network_monitor crosses the boundary (set true)"
+        );
+        assert_eq!(
+            control.wireguard_listen_port,
+            Some(41641),
+            "wireguard_listen_port crosses the boundary"
+        );
+        assert!(control.disable_port_mapper, "disable_port_mapper crosses");
+        assert!(control.port_mapper.renew_while_idle);
+        assert!(!control.port_mapper.advertise_nonpublic_external);
+        assert!(control.port_mapper.gateway_override.is_some());
+        assert_eq!(control.advertise_services, vec!["svc:samba".to_owned()]);
+        assert_eq!(
+            control.transport_mode,
+            ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: Some("tailscale0".to_owned()),
+                mtu: Some(1280),
+            })
+        );
+        // up/set pref fields cross the boundary: two advertise-side, six store-only carried prefs.
+        assert!(control.advertise_app_connector);
+        assert_eq!(control.auto_update_apply, Some(true));
+        assert!(control.auto_update_check);
+        assert_eq!(control.operator_user.as_deref(), Some("alice"));
+        assert_eq!(control.node_nickname.as_deref(), Some("laptop"));
+        assert!(control.posture_checking);
+        assert!(control.run_web_client);
+        assert!(control.exit_node_allow_lan_access);
+        assert!(
+            control.remote_config,
+            "remote_config crosses the boundary (set true)"
+        );
+        assert!(
+            control.force_reauth,
+            "force_reauth crosses the boundary (set true)"
+        );
+        // The LocalAPI hook is the c2n `/remoteapi/localapi/*` proxy's target: losing it in the
+        // hand-copy would silently unregister the prefix route rather than fail to compile.
+        let local_api = control
+            .local_api
+            .as_ref()
+            .expect("c2n_local_api crosses the boundary");
+        assert_eq!(
+            local_api.serve("GET", "/localapi/v0/status", "").await,
+            NO_ROUTES_RESPONSE,
+            "the installed LocalAPI is the one that crossed, not a stand-in"
+        );
+    }
+
+    /// A [`ts_control::LocalApi`] that serves nothing, used to prove the hook itself crosses the
+    /// `From<&Config>` boundary without standing up the facade's real LocalAPI server.
+    struct NoRoutesLocalApi;
+
+    /// What [`NoRoutesLocalApi`] answers with, whatever it is asked.
+    const NO_ROUTES_RESPONSE: &str = "HTTP/1.1 404 Not Found\r\n\r\nnot found";
+
+    impl ts_control::LocalApi for NoRoutesLocalApi {
+        fn serve<'a>(
+            &'a self,
+            _method: &'a str,
+            _target: &'a str,
+            _body: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+            Box::pin(async { NO_ROUTES_RESPONSE.to_owned() })
+        }
+    }
+
+    /// All eight up/set pref fields default off/None on a fresh top-level `Config`, and the defaults
+    /// cross the `From<&Config>` boundary unchanged. Fail-closed: a default node advertises no
+    /// app-connector / auto-update and carries no operator/nickname/posture/webclient/LAN-access pref.
+    #[test]
+    fn from_config_default_up_set_pref_fields_off() {
+        let cfg = Config::default();
+        // Defaults on the top-level config.
+        assert!(!cfg.advertise_app_connector);
+        assert_eq!(cfg.auto_update_apply, None);
+        assert!(!cfg.auto_update_check);
+        assert_eq!(cfg.operator_user, None);
+        assert_eq!(cfg.node_nickname, None);
+        assert!(!cfg.posture_checking);
+        assert!(!cfg.run_web_client);
+        assert!(!cfg.exit_node_allow_lan_access);
+        assert!(!cfg.remote_config);
+        assert!(cfg.c2n_local_api.is_none());
+
+        // And they cross the boundary defaulted off.
+        let control: ts_control::Config = (&cfg).into();
+        assert!(!control.advertise_app_connector);
+        assert_eq!(control.auto_update_apply, None);
+        assert!(!control.auto_update_check);
+        assert_eq!(control.operator_user, None);
+        assert_eq!(control.node_nickname, None);
+        assert!(!control.posture_checking);
+        assert!(!control.run_web_client);
+        assert!(!control.exit_node_allow_lan_access);
+        assert!(
+            !control.remote_config,
+            "fail-closed: control cannot drive the LocalAPI of a default node"
+        );
+        assert!(
+            control.local_api.is_none(),
+            "a default node registers no c2n LocalAPI proxy route"
+        );
+    }
+
+    #[test]
+    fn from_config_default_is_netstack_transport() {
+        // The unprivileged userspace netstack is the safe default; opting into a kernel TUN
+        // interface (which needs root) must be explicit.
+        let control: ts_control::Config = (&Config::default()).into();
+        assert_eq!(control.transport_mode, ts_control::TransportMode::Netstack);
+    }
+
+    /// The WireGuard listen port defaults to `None` (OS-chosen ephemeral, today's behavior) and
+    /// crosses the control boundary unchanged. A daemon that wants Go's `--port 41641` sets it
+    /// explicitly; the engine never pins a port by default.
+    /// The library default is Go's: the port mapper is on, advertises everything and renews
+    /// lazily.
+    #[test]
+    fn port_mapper_defaults_are_go_like() {
+        let cfg = Config::default();
+        assert!(!cfg.disable_port_mapper);
+        assert!(cfg.port_mapper.advertise_nonpublic_external);
+        assert!(!cfg.port_mapper.renew_while_idle);
+        assert!(cfg.port_mapper.gateway_override.is_none());
+        let control: ts_control::Config = (&cfg).into();
+        assert!(!control.disable_port_mapper);
+        assert_eq!(control.port_mapper, cfg.port_mapper);
+    }
+
+    #[test]
+    fn from_config_default_wireguard_listen_port_is_none() {
+        let cfg = Config::default();
+        assert_eq!(cfg.wireguard_listen_port, None);
+        let control: ts_control::Config = (&cfg).into();
+        assert_eq!(control.wireguard_listen_port, None);
+    }
+
+    #[test]
+    fn from_config_default_has_no_exit_proxy() {
+        let control: ts_control::Config = (&Config::default()).into();
+        assert!(control.exit_proxy.is_none());
+        assert!(!control.forward_exit_egress);
+    }
+
+    /// Persistent keepalive is **on by default at 25s** — this is the idle-wedge fix's safe default
+    /// for the relayed case (an idle DERP-relayed session would otherwise age out and wedge). The
+    /// default mirrors `ts_control::DEFAULT_PERSISTENT_KEEPALIVE` and crosses the control boundary.
+    #[test]
+    fn from_config_default_enables_persistent_keepalive_25s() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.persistent_keepalive_interval,
+            Some(std::time::Duration::from_secs(25))
+        );
+        let control: ts_control::Config = (&cfg).into();
+        assert_eq!(
+            control.persistent_keepalive_interval,
+            Some(ts_control::DEFAULT_PERSISTENT_KEEPALIVE)
+        );
+    }
+
+    #[test]
+    fn from_config_default_is_ipv4_only() {
+        // The IPv6-off posture is the safe default: enabling overlay IPv6 must be an explicit opt-in.
+        let control: ts_control::Config = (&Config::default()).into();
+        assert!(!control.enable_ipv6);
+    }
+
+    /// `use_tun` is a chainable builder that sets `transport_mode` to `Tun(TunConfig { name, mtu })`,
+    /// and the selection threads through to the control config. Also exercises the facade re-exports
+    /// `tailscale::TransportMode` / `tailscale::TunConfig` by naming them without the `ts_control::`
+    /// path (the whole point of the re-export — a downstream crate can use only the facade).
+    #[test]
+    fn use_tun_builder_sets_transport_mode() {
+        use crate::{TransportMode, TunConfig};
+
+        // Default is netstack.
+        assert_eq!(Config::default().transport_mode, TransportMode::Netstack);
+
+        let cfg = Config::default().use_tun(Some("tailscale0".to_string()), Some(1280));
+        assert_eq!(
+            cfg.transport_mode,
+            TransportMode::Tun(TunConfig {
+                name: Some("tailscale0".to_string()),
+                mtu: Some(1280),
+            })
+        );
+
+        // The selection crosses the From<&Config> boundary into the control config.
+        let control: ts_control::Config = (&cfg).into();
+        assert_eq!(
+            control.transport_mode,
+            TransportMode::Tun(TunConfig {
+                name: Some("tailscale0".to_string()),
+                mtu: Some(1280),
+            })
+        );
+    }
+}
+
+/// What to do if the key file can't be parsed.
+///
+/// Default behavior: return an error.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum BadFormatBehavior {
+    /// Return an error.
+    #[default]
+    Error,
+
+    /// Overwrite the file with a newly-generated set of keys.
+    Overwrite,
+}
+
+/// Older versions wrote the key file with the process umask, so an existing one may be readable by
+/// other local users: atomically open without following symlinks (`O_NOFOLLOW`), verify regular-file
+/// identity, tighten permissions on the open descriptor, and read bounded contents.
+fn read_and_restrict_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::{
+            io::Read as _,
+            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        };
+
+        const MAX_KEY_BYTES: usize = 4 * 1024 * 1024;
+        let lmeta = std::fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+            return Err(std::io::Error::other(format!(
+                "refusing non-regular key file {}",
+                path.display()
+            )));
+        }
+
+        let flags: i32 = {
+            #[cfg(target_os = "macos")]
+            {
+                0x0100 | 0x0004
+            }
+            #[cfg(all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "riscv64",
+                    target_arch = "loongarch64"
+                )
+            ))]
+            {
+                0x20000 | 0x800
+            }
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            {
+                0x8000 | 0x800
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "riscv64",
+                        target_arch = "loongarch64",
+                        target_arch = "aarch64",
+                        target_arch = "arm"
+                    )
+                )
+            )))]
+            {
+                0
+            }
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        let file = opts.open(path)?;
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file() || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino())
+        {
+            return Err(std::io::Error::other(format!(
+                "key file {} changed type or inode during open",
+                path.display()
+            )));
+        }
+        if fmeta.permissions().mode() & 0o077 != 0 {
+            match file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {
+                    tracing::warn!(
+                        "key file was readable by other users; restricted it to owner-only"
+                    )
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "key file is readable by other users and could not be restricted")
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_KEY_BYTES as u64 + 1).read_to_end(&mut buf)?;
+        if buf.len() > MAX_KEY_BYTES {
+            return Err(std::io::Error::other(format!(
+                "key file {} exceeds size limit",
+                path.display()
+            )));
+        }
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read(path)
+    }
+}
+
+fn key_file_parent_dir(path: &Path) -> Result<&Path, crate::Error> {
+    if path.file_name().is_none() {
+        tracing::error!("key file path has no file name");
+        return Err(crate::Error::KeyFileWrite);
+    }
+    Ok(path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new(".")))
+}
+
+/// Attempt to load a file from a path. If it doesn't exist, create it with the
+/// specified default value.
+#[tracing::instrument(skip_all, fields(?bad_format_behavior, path = %path.as_ref().display()))]
+async fn load_or_init<KeyState>(
+    path: impl AsRef<Path>,
+    default: impl FnOnce() -> KeyState,
+    migrate: impl FnOnce(&KeyState) -> Option<KeyState>,
+    bad_format_behavior: BadFormatBehavior,
+) -> Result<KeyState, crate::Error>
+where
+    KeyState: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let path = path.as_ref();
+
+    // Go `paths.MkStateDir`: the directory holding the key file is created owner-only.
+    let dir = key_file_parent_dir(path)?.to_owned();
+    blocking(move || crate::state_file::mk_state_dir(&dir))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "creating parent dirs for key file");
+            crate::Error::KeyFileWrite
+        })?;
+
+    let read_path = path.to_owned();
+    match blocking(move || read_and_restrict_key_file(&read_path)).await {
+        Ok(contents) => match serde_json::from_slice::<KeyState>(&contents) {
+            Ok(state) => {
+                if let Some(migrated) = migrate(&state) {
+                    match try_write(path, &migrated).await {
+                        Ok(_) => {
+                            tracing::info!("migrated key file to new disco-less format");
+                            return Ok(migrated);
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "unable to migrate key file");
+                        }
+                    }
+                }
+
+                return Ok(state);
+            }
+            Err(e) => match bad_format_behavior {
+                BadFormatBehavior::Error => {
+                    tracing::error!(error = %e, "parsing key file");
+                    return Err(crate::Error::KeyFileRead);
+                }
+                BadFormatBehavior::Overwrite => {
+                    tracing::warn!(
+                        error = %e,
+                        config_file_contents_len = contents.len(),
+                        "failed loading version from key file, overwriting",
+                    );
+                }
+            },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::error!(error = %e, path = %path.display(), "reading key file");
+            return Err(crate::Error::KeyFileRead);
+        }
+    }
+
+    let value = default();
+    try_write(path, &value).await?;
+    Ok(value)
+}
+
+async fn try_write(
+    path: impl AsRef<Path>,
+    value: &impl serde::Serialize,
+) -> Result<(), crate::Error> {
+    let path = path.as_ref().to_owned();
+    let bytes = serde_json::to_vec(value).map_err(|e| {
+        tracing::error!(error = %e, "serializing key state");
+        crate::Error::KeyFileWrite
+    })?;
+
+    // The file holds private keys. Write it the way Go's `atomicfile.WriteFile` does: owner-only,
+    // into a temporary file that is renamed over the old one, so a crash mid-write leaves the old
+    // keys intact instead of a truncated file that forces a re-registration. The rename also
+    // replaces an older file written with the process umask by an owner-only one.
+    blocking(move || crate::state_file::write_atomic(&path, &bytes))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "saving key state");
+            crate::Error::KeyFileWrite
+        })
+}
+
+/// Run a blocking filesystem call off the async runtime, as `tokio::fs` does.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+#[cfg(all(test, unix))]
+mod key_file_permission_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// The key file holds private keys, so it must be owner-only regardless of the umask, and an
+    /// existing world-readable file from an older version must be tightened on load and on write.
+    #[tokio::test]
+    async fn key_file_is_written_owner_only() {
+        let dir = std::env::temp_dir().join(format!("ts-keyfile-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new key file must be owner-only, got {mode:o}");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "load must tighten an existing key file, got {mode:o}"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        try_write(&path, &KeyFile::default()).await.unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "rewrite must tighten an existing key file, got {mode:o}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Go creates the state directory owner-only (`paths.MkStateDir`), so the key file's directory
+    /// must be `0700` whatever the umask, including every parent the load had to create.
+    #[tokio::test]
+    async fn fresh_key_file_dir_is_owner_only() {
+        let root = std::env::temp_dir().join(format!("ts-keydir-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let dir = root.join("state");
+
+        load_key_file(dir.join("keys.json"), BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        for d in [&root, &dir] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "{} must be owner-only, got {mode:o}",
+                d.display()
+            );
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A rewrite must never be observable half-done: the new keys land in a separate file that
+    /// replaces the old one in one rename, so a reader holding the old file still sees the whole
+    /// old contents, and nothing but the key file is left in the directory.
+    #[tokio::test]
+    async fn key_file_rewrite_replaces_the_file_in_one_step() {
+        use std::{io::Read as _, os::unix::fs::MetadataExt as _};
+
+        let dir = std::env::temp_dir().join(format!("ts-keyswap-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        let old_bytes = std::fs::read(&path).unwrap();
+        let mut old_file = std::fs::File::open(&path).unwrap();
+        let old_inode = old_file.metadata().unwrap().ino();
+
+        try_write(&path, &KeyFile::default()).await.unwrap();
+
+        let new_bytes = std::fs::read(&path).unwrap();
+        assert_ne!(new_bytes, old_bytes, "fresh keys were written");
+        let mut seen = Vec::new();
+        old_file.read_to_end(&mut seen).unwrap();
+        assert_eq!(
+            seen, old_bytes,
+            "the old file was rewritten in place, not replaced"
+        );
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().ino(),
+            old_inode,
+            "the key file must be a new file renamed into place"
+        );
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["keys.json"], "no temporary file may be left behind");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_dir_symlink_key_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ts-custom-keydir-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.json");
+        std::fs::write(&real, b"{}").unwrap();
+        let sym = dir.join("keys.json");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+
+        let err = load_key_file(&sym, BadFormatBehavior::Error).await;
+        assert!(matches!(err, Err(crate::Error::KeyFileRead)));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn root_and_empty_key_file_paths_return_error_without_panicking() {
+        assert!(matches!(
+            Config::default_with_key_file("/").await,
+            Err(crate::Error::KeyFileWrite)
+        ));
+        assert!(matches!(
+            Config::default_with_key_file("").await,
+            Err(crate::Error::KeyFileWrite)
+        ));
+        assert_eq!(
+            key_file_parent_dir(Path::new("state.json")).unwrap(),
+            Path::new(".")
+        );
+        assert_eq!(
+            key_file_parent_dir(Path::new("/var/lib/keelscale/state.json")).unwrap(),
+            Path::new("/var/lib/keelscale")
+        );
+    }
+}
