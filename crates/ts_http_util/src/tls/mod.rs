@@ -100,6 +100,7 @@ fn load_pem_certs(
     usize,
 )> {
     use std::io::Read as _;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
     // Verify regular file type before open() so FIFOs/sockets/devices cannot block LazyLock init.
     let pre_meta = std::fs::metadata(path)?;
@@ -138,10 +139,9 @@ fn load_pem_certs(
             format!("extra CA PEM '{path}' exceeds {MAX_EXTRA_CA_PEM_BYTES} byte limit"),
         ));
     }
-    let mut reader = std::io::BufReader::new(&pem[..]);
     let mut certs = Vec::new();
     let mut pem_errors = 0usize;
-    for item in rustls_pemfile::certs(&mut reader) {
+    for item in CertificateDer::pem_slice_iter(&pem) {
         match item {
             Ok(cert) => certs.push(cert),
             Err(_) => pem_errors += 1,

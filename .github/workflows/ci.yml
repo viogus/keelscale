@@ -151,6 +151,18 @@ jobs:
         with:
           shared-key: unit-core
 
+      - name: Supply-chain & license policy check (cargo-deny)
+        run: |
+          set -eu
+          DENY_VER="0.22.3"
+          DENY_SHA256="f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+          DENY_TGZ="$RUNNER_TEMP/cargo-deny.tar.gz"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VER}/cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl.tar.gz" -o "$DENY_TGZ"
+          printf '%s  %s\n' "$DENY_SHA256" "$DENY_TGZ" | sha256sum -c -
+          tar -xzf "$DENY_TGZ" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl/cargo-deny" \
+            --locked --workspace --all-features check advisories licenses bans sources
+
       - name: Core crate unit tests
         run: |
           cargo test --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart -p keelscale_netstack_smoltcp --all-features
@@ -244,7 +256,7 @@ jobs:
           test -f "$BIN"
           SZ=$(wc -c < "$BIN" | tr -d ' ')
           echo "Size: ${SZ} bytes"
-          test "$SZ" -gt 0 && test "$SZ" -le 26214400
+          test "$SZ" -gt 0 && test "$SZ" -le 8388608
           INFO=$(file -b "$BIN")
           echo "File: $INFO"
           echo "$INFO" | grep -q 'ELF 64-bit'
@@ -322,7 +334,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: ${{ env.KEEL_NIGHTLY }}
           shared-key: miri
 
       - name: Miri (pure-Rust crates containing unsafe)
@@ -352,7 +363,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: ${{ env.KEEL_NIGHTLY }}
           shared-key: asan
 
       - name: AddressSanitizer (FFI-heavy crates)
@@ -383,7 +393,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: ${{ env.KEEL_NIGHTLY }}
           shared-key: fuzz
           key: ${{ hashFiles('crates/*/fuzz/Cargo.lock') }}
           cache-all-crates: true

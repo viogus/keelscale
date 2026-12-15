@@ -76,3 +76,18 @@ Any future built-in coordination mode in Keelscale is intentionally bounded as a
 
 - **No Database or Account State**: No SQLite/Postgres store, pre-auth key tables, OIDC/OAuth flows, multi-tenant user lifecycle, or gRPC/REST admin APIs.
 - **Single Static Manifest (`SIGHUP` Reload)**: Node public keys, fixed tailnet IPs, tags, approved routes, `DERPMap`, `DNSConfig`, and HuJSON ACLs + tests live in a single declarative manifest validated in-memory before streaming zstd-framed `MapResponse` diffs to connected sessions without dropping long-polls.
+
+## 8. Crate Lineage & Clean-Room Provenance
+
+Because the public repository was imported from a clean single root commit (see [NOTICE](../NOTICE)), this table records the provenance boundary between clean-room Keelscale subsystems and derived upstream crates to aid external code and security audits:
+
+| Tier | Scope | Origin & Major Keelscale Additions |
+|---|---|---|
+| Clean-room Keelscale | `src/` (`main.rs`, `daemon.rs`, `cli.rs`, `ipc.rs`, `state.rs`, `resolv.rs`, `derper/*`) | Unified `keelscaled` / `keel` / `keel-derper` static binary, `0600` Unix IPC, Go `tailscaled.state` migration, safe `/etc/resolv.conf` lifecycle manager, and `#![forbid(unsafe_code)]` DERP v2 + STUN relay server with `NodePublicKey` admission and `SIGHUP` TLS/allowlist reload |
+| Clean-room Keelscale | `crates/ts_host_net` | Pure-Rust Linux `AF_NETLINK` policy routing (`table 5280`, RPDB `5240..=5267`), sub-second `HostTamperSocket` self-healing, `systemd-resolved` and OpenWrt `dnsmasq` `--conf-dir` split-DNS reconcilers, and macOS/Darwin host helpers |
+| Clean-room Keelscale | `crates/ts_http_util::doh`, `vendor/idna_adapter`, `packaging/`, `scripts/` | RFC 8484 HTTP/2 & HTTP/1.1 TLS DoH client with `SO_MARK` bootstrap cache, clean-room IDNA adapter, deterministic OpenWrt `.apk`/`.ipk` packager, 15-step Docker TUN E2E suite, generic fleet ops scripts, and fail-closed privacy hook |
+| Ported data structures | `crates/ts_bart`, `crates/ts_bitset` | Rust ports of `gaissmai/bart` (`MIT`; see [NOTICE](../NOTICE)) balanced routing table LPM trie and `bitset256` primitives, extended with Miri verification and libFuzzer differential testing |
+| Derived & re-architected | `keelscale-engine`, `ts_runtime` | Derived from `tailscale/tailscale-rs` via `GeiserX/tailscale-rs` (`BSD-3-Clause`); re-architected for Headscale `v0.29.6` streaming deltas, bounded multi-DERP Tier-1 (`>= 900`) selection, cold-start passive handshake probing, TUN/overlay split-DNS & encrypted DoH, namespace-isolated PeerAPI DoH (`:53880`), and ~20.7k LOC SaaS/TKA/Taildrop/Serve/Funnel/WIF/ACME pruning |
+| Derived & extended | `ts_dataplane`, `ts_tunnel`, `ts_packetfilter`, `ts_router`, `ts_packet` | Derived from `tailscale-rs`; extended with 128-packet coalesced dataplane loops, lock-free multi-core `ring::aead` pool, LIFO buffer pool trimming, `dudect` timing harness, and fuzzer-hardened ACL parser/LPM rules |
+| Derived & extended | `ts_magicsock`, `ts_transport`, `ts_forwarder`, `ts_netstack_smoltcp`, `ts_netmon`, `ts_portmapper` | Derived from `tailscale-rs`; extended with Linux `IFF_VNET_HDR` TUN GRO/GSO, `UDP_GRO`/`UDP_SEGMENT`, `recvmmsg`/`sendmmsg`, `IP_PKTINFO` sticky replies, and lazy dual `smoltcp` initialization (`ts_portmapper` gated off by default) |
+| Derived protocol/control | `ts_control`, `ts_control_serde`, `ts_derp`, `ts_disco_protocol`, `ts_http_util` (base TLS/HTTP), `ts_netcheck`, `ts_keys`, `ts_capability`, `ts_metrics` | Derived from `tailscale-rs`; hardened against Headscale `v0.29.6`, with compile-time guards on test-only insecure features (`build.rs`), bounded DERP probes, and pure-Rust `rustls_pki_types::pem::PemObject` + `ring` TLS plumbing |

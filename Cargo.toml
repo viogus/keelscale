@@ -36,7 +36,7 @@ license = "BSD-3-Clause"
 publish = false
 version = "0.8.7"
 repository = "https://github.com/viogus/keelscale"
-rust-version = "1.94.1"
+rust-version = "1.100"
 
 [workspace.dependencies]
 aead = { version = "0.5", features = ["std"] }
@@ -215,7 +215,6 @@ futures.workspace = true
 http.workspace = true
 httparse.workspace = true
 ipnet.workspace = true
-rustls-pemfile = "2"
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

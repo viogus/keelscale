@@ -25,7 +25,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 ring = "0.17"
-rustls-pemfile = "2"
 subtle = "2"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time"] }

@@ -1,0 +1,44 @@
+# Supply-chain, vulnerability, and license policy enforced in CI via `cargo-deny`.
+
+[graph]
+all-features = true
+targets = [
+  { triple = "x86_64-unknown-linux-musl" },
+  { triple = "aarch64-unknown-linux-musl" },
+  { triple = "x86_64-unknown-linux-gnu" },
+  { triple = "aarch64-unknown-linux-gnu" },
+  { triple = "aarch64-apple-darwin" },
+]
+
+[advisories]
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0620", reason = "Keelscale only uses X25519 Montgomery x-only DH via x25519-dalek/crypto_box (unaffected per advisory; ed25519/Ristretto are unused) and builds releases on stable rustc where the nightly AVX-512 backend is disabled; upstream crypto_box 0.9 / x25519-dalek 2.0 still pin curve25519-dalek ^4" },
+  { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained notice affecting all chrono versions; used only for control-plane RFC 3339 timestamp serialization" },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

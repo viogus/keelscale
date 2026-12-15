@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{BufReader, Read as _},
+    io::Read as _,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, RwLock},
     time::{Duration, SystemTime},
@@ -14,7 +14,10 @@ use tokio_rustls::{
     rustls::{
         ServerConfig,
         crypto::ring,
-        pki_types::{CertificateDer, PrivateKeyDer},
+        pki_types::{
+            CertificateDer, PrivateKeyDer,
+            pem::{self, PemObject as _},
+        },
         server::{ClientHello, ResolvesServerCert},
         sign::CertifiedKey,
     },
@@ -153,8 +156,7 @@ pub(crate) fn certified_key_from_pem(
     cert_chain_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<Arc<CertifiedKey>, DerperError> {
-    let mut cert_reader = BufReader::new(cert_chain_pem);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_chain_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| DerperError::Tls(format!("parse PEM certificate chain: {e}")))?;
     if certs.is_empty() {
@@ -163,12 +165,17 @@ pub(crate) fn certified_key_from_pem(
         ));
     }
 
-    let mut key_reader = BufReader::new(key_pem);
-    let key_der: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| DerperError::Tls(format!("parse PEM private key: {e}")))?
-        .ok_or_else(|| {
-            DerperError::Tls("PEM key file contains no supported private key".to_string())
-        })?;
+    let key_der: PrivateKeyDer<'static> = match PrivateKeyDer::from_pem_slice(key_pem) {
+        Ok(k) => k,
+        Err(pem::Error::NoItemsFound) => {
+            return Err(DerperError::Tls(
+                "PEM key file contains no supported private key".to_string(),
+            ));
+        }
+        Err(e) => {
+            return Err(DerperError::Tls(format!("parse PEM private key: {e}")));
+        }
+    };
 
     let signing_key = ring::sign::any_supported_type(&key_der)
         .map_err(|e| DerperError::Tls(format!("load private key into ring signer: {e}")))?;

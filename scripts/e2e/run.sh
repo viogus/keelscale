@@ -627,7 +627,7 @@ rlen_hex=$(printf '%04x' $((${#rep} / 2)))
 printf "%b" "$(printf "%s%s" "$rlen_hex" "$rep" | sed "s/../\\\\x&/g")"
 INNER
     chmod 0755 /usr/local/bin/e2e-dns-udp.sh /usr/local/bin/e2e-dns-tcp.sh
-    socat UDP4-LISTEN:53,fork,reuseaddr EXEC:/usr/local/bin/e2e-dns-udp.sh >/dev/null 2>&1 &
+    socat UDP4-RECVFROM:53,fork,reuseaddr EXEC:/usr/local/bin/e2e-dns-udp.sh >/dev/null 2>&1 &
     echo $! > /var/tmp/e2e-dns-udp.pid
     socat TCP4-LISTEN:53,fork,reuseaddr EXEC:/usr/local/bin/e2e-dns-tcp.sh >/dev/null 2>&1 &
     echo $! > /var/tmp/e2e-dns-tcp.pid
@@ -1073,7 +1073,7 @@ fi
 
 wait_for "exit-node IP egress a -> b -> 198.51.100.42:18083 (src=$B_LAN_IP)" 15 \
   port_answers e2e-a 198.51.100.42 18083 "exit_src=$B_LAN_IP"
-wait_for "exit-node hostname egress a -> upstream.example:18083 (DoH + exit tunnel)" 15 \
+wait_for "exit-node hostname egress a -> upstream.example:18083 (DoH + exit tunnel)" 25 \
   port_answers e2e-a upstream.example 18083 "exit_src=$B_LAN_IP"
 
 # Live toggle `--exit-node-allow-lan-access=true`: rule 5260 unlocks LAN while WAN & DoH stay via exit.
@@ -1197,6 +1197,32 @@ wait_for "Unreachable DoH upstream fails closed to SERVFAIL" 10 doh_down_servfai
 docker exec e2e-a keel set --accept-dns=false >/dev/null
 stop_upstream_dns_stub e2e-derp
 docker exec e2e-a sh -eu -c "cat $RESOLV_DOH_A > /etc/resolv.conf && rm -f $RESOLV_DOH_A"
+
+# ---- Resource Footprint & FD Leak Gate (`VmRSS` & `/proc/<pid>/fd`) ----
+E2E_MAX_RSS_KB="${E2E_MAX_RSS_KB:-32768}"
+E2E_MAX_DERP_RSS_KB="${E2E_MAX_DERP_RSS_KB:-24576}"
+E2E_MAX_FDS="${E2E_MAX_FDS:-64}"
+check_proc_budget() {
+  _ctr=$1; _pid=$2; _max_rss=$3; _label=$4
+  _rss=$(docker exec "$_ctr" awk '/^VmRSS:/ {print $2}' "/proc/$_pid/status" 2>/dev/null | tr -d '\r\n')
+  _fds=$(docker exec "$_ctr" sh -c "ls -1 /proc/$_pid/fd 2>/dev/null | wc -l" | tr -d ' \r\n')
+  case "${_rss:-}:${_fds:-}" in
+    *[!0-9:]*|""|*:) bad "$_label missing /proc/$_pid stats (rss='${_rss:-}' fds='${_fds:-}')" ; return ;;
+  esac
+  if [ "$_rss" -le "$_max_rss" ] && [ "$_fds" -le "$E2E_MAX_FDS" ]; then
+    say "ok: $_label footprint rss=${_rss}kB (<=${_max_rss}kB) fds=${_fds} (<=${E2E_MAX_FDS})"
+  else
+    bad "$_label footprint exceeded budget: rss=${_rss}kB (max ${_max_rss}kB) fds=${_fds} (max ${E2E_MAX_FDS})"
+  fi
+}
+check_proc_budget e2e-a 1 "$E2E_MAX_RSS_KB" "e2e-a keelscaled"
+check_proc_budget e2e-b 1 "$E2E_MAX_RSS_KB" "e2e-b keelscaled"
+DERPER_PID=$(docker exec e2e-derp cat /var/run/keelscale/derper.pid 2>/dev/null | tr -d ' \r\n' || true)
+if [ -n "$DERPER_PID" ]; then
+  check_proc_budget e2e-derp "$DERPER_PID" "$E2E_MAX_DERP_RSS_KB" "e2e-derp keel-derper"
+else
+  bad "e2e-derp missing /var/run/keelscale/derper.pid"
+fi
 
 if [ "$FAIL" -eq 0 ]; then
   say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream"

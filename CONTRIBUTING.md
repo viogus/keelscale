@@ -4,15 +4,16 @@ Thank you for contributing to Keelscale!
 
 ## Development Prerequisites
 
-- Rust `1.94.1` or newer (edition `2024`; see `Cargo.toml`)
+- Rust `1.100` or newer (edition `2024`; MSRV tracks latest stable Rust — see `Cargo.toml`)
 - `musl-tools` / cross compiler (`x86_64-linux-musl-gcc`, `aarch64-linux-musl-gcc`) when building static Linux musl binaries
 - Docker (with `NET_ADMIN` and `/dev/net/tun` support) for running the 15-step offline E2E suite
 
 ## Code Style & Checks
 
 1. **Formatting**: Run `rustfmt --edition 2024` only on the `.rs` files you modified. Avoid reformatting unrelated crates in the same PR.
-2. **Clippy & Rustdoc**: Zero warnings are enforced in CI:
+2. **Clippy, Rustdoc & Supply-Chain Policy**: Zero warnings and `deny.toml` compliance are enforced in CI:
    ```sh
+   cargo deny --locked --workspace --all-features check advisories licenses bans sources
    cargo clippy --no-deps --workspace --locked --all-targets -- -D warnings
    cargo clippy --no-deps --locked -p keelscale --features portmapper --bins --tests -- -D warnings
    RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked --workspace
