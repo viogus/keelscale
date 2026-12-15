@@ -118,6 +118,8 @@ keelscaled \
 - `KEEL_AUTHKEY` / `TS_AUTHKEY`: Auth key read by `keel up` (or `keelscaled` bootstrap; never pass secrets in CLI arguments).
 - `KEEL_EXTRA_CA_PEM`: Optional PEM CA bundle path (`<= 1 MiB`) additively trusted on top of `webpki-roots` for self-hosted control servers and private RFC 8484 DoH endpoints (`TS_RS_EXTRA_CA_PEM` is supported as a legacy fallback).
 - Linux routing & fwmark: `keelscaled` manages policy routing in routing table `5280` (RPDB rules `5240..=5267`) and marks exempt underlay control/STUN/DERP/DNS sockets with `SO_MARK = 0x90000` so underlay traffic does not loop through the tunnel.
+- Exit-node LAN exemptions (`--exit-node-allow-lan-access=true`): While an exit node is active, RPDB rule `5260` is never installed (preventing TunnelVision / DHCP Option 121 `main`-table bypasses). Setting `--exit-node-allow-lan-access=true` instead installs `RTN_THROW` routes in table `5280` for RFC1918/link-local ranges and oper-up non-tailnet attached interface prefixes (`8 <= prefixlen < 32`, including directly attached public `/24` segments).
+- State directory permissions (`--state-dir`, `keel migrate-state --to`): Shared system directories (`/etc`, `/var/lib`, `/tmp`, etc.) are refused; newly created directories and existing directories whose name contains `keelscale` or `tailscale` are tightened to `0700` (`fchmod`), whereas pre-existing custom-named directories keep their existing mode (`state.json` itself is always written `0600`).
 - Private DERP priority: Custom DERP regions with `region_id >= 900` are prioritized as Tier-1 relays when reachable.
 
 ### `keel` (Control CLI)

@@ -44,7 +44,14 @@ use super::{
 };
 
 const MAX_TLS_HANDSHAKES: usize = 256;
+/// Maximum concurrent pre-auth handshakes (TLS + HTTP `/derp` upgrade + `ClientInfo` verification)
+/// permitted from a single client source IP. Permits are released immediately once `ClientInfo`
+/// completes (`< 1 RTT` in normal operation), preventing one source IP from starving the global
+/// `MAX_TLS_HANDSHAKES` pool while accommodating normal tailnet NAT gateways. Synchronous mass
+/// reconnects behind a single large CGNAT/corporate NAT exceeding 16 simultaneous in-flight
+/// handshakes emit a rate-limited `WARN` log with cumulative drop count for operator visibility.
 pub(crate) const MAX_HANDSHAKES_PER_IP: usize = 16;
+const IP_HANDSHAKE_WARN_INTERVAL_SECS: u64 = 10;
 const MAX_ACTIVE_CLIENTS: usize = 512;
 const MAX_CONNS_PER_KEY: usize = 4;
 const MAX_SENT_TO_TRACKED: usize = 1024;
@@ -439,6 +446,8 @@ pub(crate) struct DerpServerState {
     pub(crate) verifier: Arc<PeerVerifier>,
     handshake_sem: Arc<Semaphore>,
     ip_handshakes: Mutex<HashMap<IpAddr, usize>>,
+    pub(crate) ip_handshake_drops: AtomicU64,
+    last_ip_drop_warn_secs: AtomicU64,
     pub(crate) client_sem: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     clients: Mutex<ClientSet>,
@@ -451,9 +460,40 @@ impl DerpServerState {
             verifier,
             handshake_sem: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES)),
             ip_handshakes: Mutex::new(HashMap::new()),
+            ip_handshake_drops: AtomicU64::new(0),
+            last_ip_drop_warn_secs: AtomicU64::new(0),
             client_sem: Arc::new(Semaphore::new(MAX_ACTIVE_CLIENTS)),
             next_conn_id: AtomicU64::new(1),
             clients: Mutex::new(ClientSet::default()),
+        }
+    }
+
+    fn note_ip_handshake_drop(&self, peer_addr: SocketAddr) {
+        let total_drops = self.ip_handshake_drops.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev_secs = self.last_ip_drop_warn_secs.load(Ordering::Relaxed);
+        if now_secs >= prev_secs.saturating_add(IP_HANDSHAKE_WARN_INTERVAL_SECS)
+            && self
+                .last_ip_drop_warn_secs
+                .compare_exchange(prev_secs, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                client_ip = %peer_addr.ip(),
+                limit = MAX_HANDSHAKES_PER_IP,
+                total_drops,
+                "DERP per-IP concurrent handshake cap reached (possible shared-NAT reconnect burst or flood)"
+            );
+        } else {
+            tracing::debug!(
+                %peer_addr,
+                limit = MAX_HANDSHAKES_PER_IP,
+                total_drops,
+                "DERP per-IP handshake limit reached, dropping connection"
+            );
         }
     }
 
@@ -544,7 +584,7 @@ pub(crate) async fn run_accept_loop(
             continue;
         };
         let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
-            tracing::debug!(%peer_addr, "DERP per-IP handshake limit reached, dropping connection");
+            state.note_ip_handshake_drop(peer_addr);
             drop(hs_permit);
             drop(tcp);
             continue;

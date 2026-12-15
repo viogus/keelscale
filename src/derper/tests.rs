@@ -1373,6 +1373,7 @@ async fn per_ip_concurrent_handshake_cap_rejects_excess_without_exhausting_globa
         .await
         .expect("excess connection from same IP must close immediately");
     assert!(matches!(closed_immediately, Ok(0) | Err(_)));
+    assert_eq!(state.ip_handshake_drops.load(Ordering::Relaxed), 1);
 
     drop(stalled_tcp);
     let _ = shutdown_tx.send(true);
