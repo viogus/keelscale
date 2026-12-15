@@ -81,8 +81,7 @@ bytes/rt for IPv6.
 
 ## Implementation status
 
-The current implementation should be usable as a routing table, though it hasn't been tested
-in anger yet. Some of the more involved functionality provided by bart is lacking, however:
+Within Keelscale (Cargo package `keelscale_bart`, ported from [`gaissmai/bart`](https://github.com/gaissmai/bart)), this crate backs production `ts_packetfilter` (`BartFilter`) ACL LPM evaluation and is continuously tested under Miri (including `ip_octets_matches_std_octets`) and differential `libFuzzer` fuzzing (`diff_filter_match` against `BTreeFilter`). A few upstream `go-bart` helper features remain intentionally omitted:
 
 - Table inspection (sorted prefix walk primarily, we do provide a DFS node iterator)
 - Table merging and intersection

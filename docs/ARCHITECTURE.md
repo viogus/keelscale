@@ -1,25 +1,62 @@
 # Keelscale Architecture
 
-This document summarizes Keelscale's runtime architecture, packet path, Linux routing and firewall interaction, DNS/DoH resolution, DERP relay design, and OpenWrt integration.
+This document describes Keelscale's workspace layout, runtime actor topology, data-plane memory pipeline, Linux routing/DNS integration, key lifecycle, DERP v2 + STUN relay server, threat model, `unsafe` boundary inventory, and OpenWrt integration.
 
-## 1. Binary & Workspace Structure
+## 1. Binary, Workspace Layout & Naming Convention
 
 Keelscale ships a single statically linked executable (`keelscaled`) whose `argv[0]` dispatches across three roles:
 
-- `keelscaled`: Asynchronous Tokio node daemon, TUN/netstack pump, control-plane client, and Unix domain socket IPC server (`0600`).
+- `keelscaled`: Asynchronous Tokio node daemon, TUN/netstack pump, control-plane client, and `0600` Unix domain socket IPC server.
 - `keel`: Single-threaded CLI client talking over `--socket` (plus offline `migrate-state` and `cleanup-net` utilities).
 - `keel-derper` (or `keelscaled derper`): Built-in DERP v2 (`HTTP/1.1 Upgrade` over TLS) + UDP RFC 5389 STUN relay server.
 
 The Rust workspace under `crates/` separates low-level protocol crates from platform orchestration:
 
-| Layer | Crates | Responsibility |
+| Layer | Directory / Cargo Package | Responsibility |
 |---|---|---|
-| Engine & Runtime | `keelscale-engine`, `ts_runtime` | Actor coordination (`ControlRunner`, `DirectManager`, `MagicDnsActor`, `TunActor`), peer state, multi-DERP probing, PeerAPI DoH (`:53880`) |
-| Data Plane & Crypto | `ts_dataplane`, `ts_tunnel`, `ts_router`, `ts_packet`, `ts_packetfilter`, `ts_bart` | 128-packet coalesced WireGuard loop, `ring::aead` + lock-free multi-core AEAD pool, BART ACL packet filtering, LIFO buffer pool |
-| Underlay & Host Net | `ts_magicsock`, `ts_transport`, `ts_host_net`, `ts_netmon`, `ts_forwarder`, `ts_portmapper` | `UDP_GRO`/`UDP_SEGMENT`, `recvmmsg`/`sendmmsg`, `IP_PKTINFO`, `IFF_VNET_HDR` TUN, pure-Rust `AF_NETLINK` routing/tamper heal, netstack forwarder |
-| Control, DERP & HTTP | `ts_control`, `ts_control_serde`, `ts_derp`, `ts_disco_protocol`, `ts_http_util`, `ts_netcheck`, `ts_keys` | Noise IK + HTTP/2 control stream, DERP v2 framing, Disco/TSMP probes, `SO_MARK` TLS/HTTP/DoH client |
+| Engine & Runtime | `crates/keelscale-engine` (`keelscale-engine`), `crates/ts_runtime` (`keelscale_runtime`) | Actor coordination (`ControlRunner`, `PeerTracker`, `DirectManager`, `Multiderp`, `DataplaneActor`, `TunActor`, `MagicDnsActor`, `ForwarderActor`), PeerAPI DoH (`:53880`) |
+| Data Plane & Crypto | `ts_dataplane`, `ts_tunnel`, `ts_router`, `ts_packet`, `ts_packetfilter`, `ts_bart`, `ts_bitset` (`keelscale_*`) | 128-packet coalesced WireGuard loop, `ring::aead` + lock-free multi-core AEAD pool, BART ACL packet filtering, LIFO buffer pool |
+| Underlay & Host Net | `ts_magicsock`, `ts_transport`, `ts_host_net`, `ts_netmon`, `ts_forwarder`, `ts_netstack_smoltcp`, `ts_portmapper` (`keelscale_*`) | `UDP_GRO`/`UDP_SEGMENT`, `recvmmsg`/`sendmmsg`, `IP_PKTINFO`, `IFF_VNET_HDR` TUN, pure-Rust `AF_NETLINK` routing/tamper heal, lazy netstack forwarder |
+| Control, DERP & Keys | `ts_control`, `ts_control_serde`, `ts_derp`, `ts_disco_protocol`, `ts_http_util`, `ts_netcheck`, `ts_keys`, `ts_capability`, `ts_metrics` (`keelscale_*`) | Noise IK + HTTP/2 control stream, DERP v2 framing, Disco/TSMP probes, `SO_MARK` TLS/HTTP/DoH client, zeroizing keys |
 
-## 2. Data-Plane & Memory Pipeline
+**Naming convention (`crates/ts_*` vs `keelscale_*`)**: directories and `[lib]` names preserve `ts_*` to maintain a 1:1 path correspondence with upstream `tailscale/tailscale-rs` when auditing protocol changes or porting fixes, while Cargo `[package].name` uses `keelscale_*` (`publish = false`) to avoid Cargo namespace ambiguity.
+
+## 2. Runtime Actor Concurrency & Recovery State Machines
+
+Inside `keelscaled`, `keelscale-engine::Device` boots the Tokio multi-thread runtime (`512 KiB` release worker stacks in [src/main.rs](../src/main.rs), `PR_SET_THP_DISABLE` on Linux) and wires `ts_runtime` actors over bounded channels and `tokio::sync::watch` snapshots:
+
+```text
+                ┌──────────────────────────────┐
+                │   ControlRunner (ts2021/H2)  │
+                └──────────────┬───────────────┘
+                               │ MapResponse deltas
+                               ▼
+ ┌───────────────┐   watch   ┌──────────────────────┐   PeerByNodeKey   ┌───────────────────┐
+ │  MagicDnsActor│◀──────────┤     PeerTracker      │◀──────────────────┤ keel-derper (IPC) │
+ │  & PeerAPI    │           │  (BartFilter / Keys) │                   └───────────────────┘
+ └──────┬────────┘           └──────┬───────┬───────┘
+        │ DoH :53880                │ watch │ direct/relay paths
+        ▼                           ▼       ▼
+ ┌───────────────┐           ┌──────────────────────┐   UDP / Disco     ┌───────────────────┐
+ │ ForwarderActor│◀─────────▶│    DataplaneActor    │◀─────────────────▶│  DirectManager &  │
+ │(lazy smoltcp) │  Netstack │   (ts_dataplane +    │   probe hook      │ Multiderp / Magic │
+ └───────────────┘           │    ts_tunnel AEAD)   │                   │  Sock / Netcheck  │
+                             └──────────┬───────────┘                   └───────────────────┘
+                                        │ coalesced TUN frames
+                                        ▼
+                             ┌──────────────────────┐
+                             │       TunActor       │◀── HostTamperSocket (AF_NETLINK)
+                             │  (table 5280 / DNS)  │
+                             └──────────────────────┘
+```
+
+- **`ControlRunner`**: maintains the `Noise_IK` + HTTP/2 long-poll stream to Headscale with exponential-backoff reconnects, verifies and incrementally applies zstd-framed `MapResponse` deltas (`PeersChanged`, `PeersRemoved`, `PacketFilter`, `DERPMap`, `DNSConfig`, `HomeDERP`), and triggers startup or control-driven key rotation checks.
+- **`PeerTracker`**: single source of truth for active netmap peers. Compiles live inbound `BartFilter` rules (`watch`ed by the dataplane and PeerAPI), arms exact timers for the next node-key expiry, and serves lock-free/non-queuing `PeerByNodeKey` queries so co-located `keel-derper` relays can verify peers immediately.
+- **`DirectManager` & `Multiderp`**: drives STUN reflexive endpoint discovery (`ts_netcheck`, capping public HTTPS DERP probes at `max_public_probes = 2` while never queueing custom regions `>= 900`), `CallMeMaybe` exchange over DERP, lowest-latency disco path selection with trust expiry, immediate re-probing upon peer `DiscoKey` rotation, and hitless DERP <-> direct promotion/demotion.
+- **`DataplaneActor` & `TunActor`**: wraps synchronous Sans-I/O `ts_dataplane` 128-packet batching across TUN (`keel0`) and underlay sockets, including `probe_after_handshake_response`: when a cold passive peer responds with a 92-byte WireGuard `HandshakeResponse` without an active underlay route, the pre-route hook immediately triggers a one-shot disco probe to unblock the initiator without DERP involvement.
+- **`ForwarderActor` & `PeerAPI`**: manages subnet/exit-node forwarding (`:53880` DoH and flow splicing). Dual `smoltcp` userspace stacks initialize lazily on first use and are structurally split between `DirectDialer` (refuses `0.0.0.0/0` exit destinations at the type level) and opt-in `HostExitDialer` (`--advertise-exit-node=true`).
+
+## 3. Data-Plane & Memory Pipeline
 
 ```text
   TUN / Netstack RX ──▶ ts_transport (IFF_VNET_HDR GRO/GSO) ──▶ ts_packet::pool (LIFO)
@@ -32,43 +69,79 @@ The Rust workspace under `crates/` separates low-level protocol crates from plat
 Key design choices for low RSS and high throughput:
 
 - **Tiered Optimization**: `Cargo.toml` enables `lto = "fat"` and `codegen-units = 1` in release builds, compiling CLI/control/TLS crates with `opt-level = "z"` while pinning crypto, routing, transport, and magicsock crates at `opt-level = 3`. Musl `.eh_frame` unwind tables are stripped in release musl builds via [scripts/linker/discard-eh-frame.ld](../scripts/linker/discard-eh-frame.ld).
-- **Zero-Unneeded-Netstack Initialization**: Both IPv4 and IPv6 userspace `smoltcp` stacks initialize lazily only when an application hits userspace networking or non-native proxy paths; standard kernel-TUN routing and NoSNAT subnet routing bypass userspace TCP/IP stacks completely.
-- **Lock-Free Crypto Pool & Buffer Reclamation**: Multi-core AEAD uses cache-line-isolated slots (`ts_tunnel`) with zero idle CPU burn, and `ts_packet::pool` trims pooled packet buffers back after idle periods to keep RSS bounded after traffic bursts.
+- **Zero-Unneeded-Netstack Initialization**: Both IPv4 and IPv6 userspace `smoltcp` stacks initialize lazily only when traffic hits userspace networking or non-native proxy paths; standard kernel-TUN routing and NoSNAT subnet routing bypass userspace TCP/IP stacks completely.
+- **Lock-Free Crypto Pool & Buffer Reclamation**: Multi-core AEAD (`ts_tunnel::parallel_aead`) uses cache-line-isolated worker slots with zero idle CPU burn, and `ts_packet::pool` trims pooled packet buffers back after idle periods to keep RSS bounded after traffic bursts (observed E2E node `VmRSS` ~`8.5 MiB`).
 
-## 3. Linux Policy Routing (`table 5280`) & Self-Healing
+## 4. Linux Policy Routing (`table 5280`) & Self-Healing
 
 Keelscale manages Linux routes natively via `AF_NETLINK` (`NETLINK_ROUTE`) sockets in `crates/ts_host_net` without shelling out to `ip(8)`:
 
 - **Routing Table & Priorities**: Tailnet routes, subnet routes, LAN throw routes, and IPv6 exit blackholes live in table `5280`, selected by RPDB rules across priorities `5240..=5267` (with rule `5260` dynamically inserted/removed for `--exit-node-allow-lan-access`, and `5267` enforcing fail-closed IPv6 unreachable/blackhole behavior when an exit node is active).
 - **Loop Prevention (`SO_MARK = 0x90000`)**: Underlay sockets created for control-plane connections, DERP TLS connections, STUN/DNS probes, forwarder dialers, and `SO_MARK`ed DoH bootstraps set `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`), bypassed cleanly by RPDB before reaching table `5280`.
-- **`HostTamperSocket`**: Subscribes to netlink `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV4_ROUTE`, `RTMGRP_IPV6_IFADDR`, and `RTMGRP_IPV6_ROUTE` notifications to detect external interface/route/address flushes (for example, WAN reconnects or `netifd`/`NetworkManager` reloads) and atomically re-applies table `5280` state sub-second.
+- **`HostTamperSocket`**: Subscribes to netlink `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV4_ROUTE`, `RTMGRP_IPV6_IFADDR`, and `RTMGRP_IPV6_ROUTE` notifications to detect external interface/route/address flushes (for example, WAN reconnects or `netifd`/`NetworkManager` reloads) and atomically reconciles table `5280` state sub-second without daemon restart.
 - **Standalone Cleanup**: `keel cleanup-net [--tun keel0]` removes leftover Keelscale RPDB rules, table `5280` routes, and crash-orphaned OpenWrt `dnsmasq` split-DNS drop-in files cleanly.
 
-## 4. DNS, Split-DNS & Encrypted DoH Resolution
+## 5. DNS, Split-DNS & Encrypted DoH Resolution
 
-Keelscale handles DNS across netstack, kernel TUN (`tun_actor`), and host resolvers (`ts_host_net` / `src/resolv.rs`):
+Keelscale handles DNS across netstack, kernel TUN (`TunActor`), and host resolvers (`ts_host_net` / [src/resolv.rs](../src/resolv.rs)):
 
 - **Host Split-DNS (`systemd-resolved` & OpenWrt `dnsmasq`)**: When Tailscale pushes split-DNS domains without hijacking default DNS, Keelscale programs `resolvectl` domain scoping on `systemd-resolved` hosts or atomic drop-in `keelscale-<if>.conf` files in OpenWrt `dnsmasq`'s `--conf-dir` (preserving `/etc/resolv.conf` and LAN DNS forwarding).
+- **`/etc/resolv.conf` Backup & Restore**: When `--accept-dns=false`, `/etc/resolv.conf` is untouched; when `--accept-dns=true` on non-split-DNS hosts, existing resolvers are backed up once to `resolv.conf.keel-backup` and restored atomically on teardown.
 - **RFC 8484 Encrypted DoH Upstreams**: Control-pushed `https://.../dns-query` resolvers use `crates/ts_http_util/src/doh.rs` over TLS (`ring` + `webpki-roots`, plus optional `KEEL_EXTRA_CA_PEM` trust anchors), bootstrapping resolver hostnames via `SO_MARK = 0x90000` sockets to avoid recursive `100.100.100.100` loops.
-- **Exit-Node PeerAPI DoH (`:53880`)**: When delegating recursive DNS to an exit node (`--exit-node`), traffic routes over the WireGuard overlay to the exit node's TUN-bound PeerAPI DoH endpoint. Exit-node PeerAPI enforces namespace isolation so exit hosts never disclose their own `PeerDb`, `self_node`, or tailnet PTR names across ACL boundaries.
+- **Exit-Node PeerAPI DoH (`:53880`)**: When delegating recursive DNS to an exit node (`--exit-node`), traffic routes over the WireGuard overlay to the exit node's TUN-bound PeerAPI DoH endpoint. Exit-node PeerAPI evaluates `decide_for_peerapi` so `--accept-dns=false` exit hosts still answer routed clients while refusing to disclose the exit host's `PeerDb`, `self_node`, or tailnet PTR names across ACL boundaries.
 
-## 5. Built-In DERP v2 + STUN Relay (`keel-derper`)
+## 6. Key Lifecycle, Persistence & Local IPC Security
+
+- **Key Isolation & Zeroization**: `MachineKey`, `NodeKey`, `DiscoKey`, and `DerpServerKeyPair` wrappers in `ts_keys` implement `Zeroize` / `ZeroizeOnDrop`. `KEEL_AUTHKEY` (or legacy `TS_AUTHKEY`) is read solely from environment variables or stdin — never passed via CLI `argv` or emitted in logs. In transport data mode (`ring-aead`), session keys live in `ring::aead::LessSafeKey` (whose opaque buffer lacks a public zeroize-on-drop API; see `crates/ts_tunnel/README.md`), while key derivation buffers stay zeroized.
+- **Atomic `0600` State & Symlink Rejection**: Daemon `state.json` ([src/state.rs](../src/state.rs)) and relay `derper.key` ([src/derper/server.rs](../src/derper/server.rs)) use `O_NOFOLLOW` symlink rejection, staged temp writes with mode `0600`, `file.sync_all()`, atomic `rename`, and parent directory `sync_all()`. Key rotation coordinates `PersistAckGuard` / `PersistSyncedReceiver` so `RegisterRequest.OldNodeKey` transitions confirm durable `fsync` before discarding the previous key. `keel migrate-state` reads Go `tailscaled.state` via `O_NOFOLLOW | O_NONBLOCK` without modifying the source file.
+- **Local IPC Authorization**: `/var/run/keelscale/keelscaled.sock` is staged with `0600` directory/socket permissions, and [src/daemon.rs](../src/daemon.rs) verifies kernel `peer_cred()` (`SO_PEERCRED`: `is_authorized_ipc_uid` accepts only `uid == 0` or `uid == daemon_uid`) with a `64 KiB` request limit before handling control commands.
+
+## 7. Built-In DERP v2 + STUN Relay (`keel-derper`)
 
 `keelscaled derper` (or symlinked `keel-derper`) eliminates the need to deploy a separate Go `derper` binary:
 
-- **Transport & Security**: Pure-Rust `tokio-rustls` server (`#![forbid(unsafe_code)]`) speaking Tailscale's `/derp` HTTP/1.1 upgrade framing plus optional UDP STUN (`--stun-listen`). TLS certificates and private keys must be regular non-symlink files and reload automatically on `SIGHUP` or 30s mtime/inode polling.
-- **Admission Control**: Supports fail-closed admission via `--authorized-keys-file` (line-delimited `nodekey:<hex>` file, typically kept in sync with Headscale via `scripts/control/derp-recv-authorized-keys`) and/or `--verify-socket` (live check against a co-located `keelscaled`). Unconfigured relays emit a startup warning and accept unauthenticated clients.
-- **Certificate Distribution**: Remote relays receive atomic TLS certificate and key updates via stdin-verified `scripts/control/derp-recv-cert` archives (`fullchain.pem`, `privkey.pem`, `SHA256SUMS`), enforcing regular non-symlink targets, X.509/key match checks, and `SIGHUP` reloads.
-- **Tier-1 Relay Selection**: When Keelscale receives a DERP map containing custom private regions (`region_id >= 900`), `multiderp` prioritizes reachable custom regions over public fallback relays while retaining automatic failover.
+- **Transport & Security**: Pure-Rust `tokio-rustls` server (`#![forbid(unsafe_code)]`) speaking Tailscale's `/derp` HTTP/1.1 upgrade framing (rejecting upgrade body smuggling) plus optional UDP STUN (`--stun-listen`). TLS certificates and private keys (`rustls_pki_types::pem::PemObject` + `ring` verification) must be regular non-symlink files and reload automatically on `SIGHUP` or 30s `(mtime, len, dev, ino)` polling, retaining the previous valid cert if a reload fails.
+- **Admission Control & Revocation**: Supports fail-closed admission via `--authorized-keys-file` (line-delimited `nodekey:<hex>`, typically pushed from Headscale via [scripts/control/derp-recv-authorized-keys](../scripts/control/derp-recv-authorized-keys)) and/or `--verify-socket` (5s positive cache against co-located `keelscaled`). Reloads or revocations immediately evict unauthorized active sessions (`evict_unauthorized`). Unconfigured relays emit a startup warning and accept unauthenticated clients.
+- **Certificate Distribution**: Remote relays receive atomic TLS updates via stdin-verified [scripts/control/derp-recv-cert](../scripts/control/derp-recv-cert) archives (`fullchain.pem`, `privkey.pem`, `SHA256SUMS`) enforcing regular non-symlink targets, cert/key match verification, and `SIGHUP` reloads.
+- **Tier-1 Relay Selection**: When Keelscale receives a DERP map with custom private regions (`region_id >= 900`), `Multiderp` prioritizes reachable custom regions over public fallback relays while retaining automatic failover.
 
-## 6. OpenWrt 25.12+ Integration
+## 8. Threat Model & Trust Boundaries
+
+Keelscale assumes four distinct trust boundaries and enforces fail-closed behavior at each:
+
+1. **Untrusted Internet / Underlay (`:41641/udp`, `:3478/udp`, `:8443/tcp`)**: Incoming datagrams face WireGuard stateless MAC1/cookie validation, `crypto_box` disco/DERP key authentication, `1 MiB` frame size caps, per-client token-bucket rate limits, and continuous `libFuzzer` + ASan testing (`14` active targets across wire codecs).
+2. **Authenticated Tailnet Peers**: All inbound overlay packets hit `BartFilter` (defaulting to fail-closed `LockdownFilter` at boot before the first netmap arrives). PeerAPI `:53880` verifies both `PeerDb` membership and L7 TCP:53 internet ACL admission (`dns_source_allowed`). `DirectDialer` structurally rejects `FlowClass::ExitNode` flows unless `--advertise-exit-node=true` explicitly swaps in `HostExitDialer`; IPv4 exit nodes also install fail-closed IPv6 blackhole/rule `5267` guards.
+3. **Coordination Server (`https://.../ts2021`) & Remote DoH Upstreams**: Control sessions run over `Noise_IK` inside TLS (`webpki-roots`, plus optional `KEEL_EXTRA_CA_PEM` validated as `<= 1 MiB` non-FIFO regular files via pre/post-open `dev`/`ino` checks). `NetmapFrameDecoder` bounds zstd decompression ratios against zip-bombs. Test-only `e2e-insecure` / `insecure-keyfetch` / `insecure-derp` features are refused at compile time by `build.rs` unless `KEELSCALE_ALLOW_INSECURE_BUILD=1` is set.
+4. **Local Multi-User Hosts**: `0600` state files (`O_NOFOLLOW`), `0600` IPC socket + `SO_PEERCRED` UID authorization, and `100.100.100.100:53` source checks refusing off-tailnet recursive queries.
+
+## 9. `unsafe` Code Inventory & Verification Matrix
+
+- **Cryptographic audit posture**: As stated in [crates/ts_tunnel/README.md](../crates/ts_tunnel/README.md), `ts_tunnel` has **not** yet undergone a formal external audit by cryptography engineers.
+- **Lint enforcement**: `[workspace.lints.clippy]` sets `undocumented_unsafe_blocks = "deny"` across all crates, and **26/26** workspace crate roots (`src/main.rs` + all `crates/*/src/lib.rs`) enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` (placed at crate roots rather than `[workspace.lints.clippy]` so unit/integration tests remain free to `.unwrap()`).
+- **Pure-safe vs `unsafe` surface**: **14 of the 25** workspace crates contain **zero production `unsafe`**, and `src/derper`, `ts_bitset`, `ts_capability`, `ts_forwarder`, `ts_packetfilter`, `ts_control::noise`, `ts_netmon::linux_parse`, and core `ts_packet`/`ts_runtime`/`ts_tunnel` modules enforce `#![forbid(unsafe_code)]` / `#[forbid(unsafe_code)]`. All remaining production `unsafe` blocks are isolated in 11 packages:
+
+| Package | Production Files Using `unsafe` | Purpose & Safeguards | Verification Gates |
+|---|---|---|---|
+| `keelscale_magicsock` | `pktinfo.rs`, `receive_batch.rs`, `batch.rs`, `local_addrs.rs` | `recvmmsg`/`sendmmsg`, `IP_PKTINFO`/`IPV6_PKTINFO` `cmsg` parsing, `getifaddrs` | ASan (`scripts/ci-asan.sh`), TUN Docker E2E |
+| `keelscale_transport` | `tun/sys.rs` | Linux `IFF_TUN`/`IFF_VNET_HDR` & Darwin `utun` `ioctl` + `sockaddr` FFI | Compile-time `const` size/align/`offset_of!`/`_IOC` assertions, ASan, E2E |
+| `keelscale_host_net` | `netlink/sys.rs`, `linux/dns.rs` | Raw `AF_NETLINK` socket `setsockopt`/`recv`/`cmsg` helpers & Linux `open` flags | ASan, `parse_netlink` fuzzer, E2E self-heal |
+| `keelscale_netmon` | `linux.rs` (parser in `#![forbid(unsafe_code)]` `linux_parse.rs`) | Netlink route/link monitor socket lifecycle | ASan |
+| `keelscale_tunnel` | `parallel_aead.rs` (protocol core `#[forbid(unsafe_code)]`) | Lock-free cache-line-padded multi-core AEAD worker slots | **Miri**, ASan, `wireguard_handshake` fuzzer, Wycheproof + KATs |
+| `keelscale-engine` | `state_file.rs` | Unix/Windows file permission (`chmod`/ACL) and `O_NOFOLLOW` helpers | ASan, symlink/permission unit tests |
+| `keelscale_packet` | `lib.rs` (packet parsers `#[forbid(unsafe_code)]`) | `bytes::BufMut` forwarding wrapper for `PacketMut` | **Miri**, `proptest` |
+| `keelscale_control` | `config.rs`, `hostinfo.rs`, `tokio/netmap_cache.rs` (`noise` safe) | Host environment queries (`uname`/`os`) and cache file flags | ASan, `noise_ik_transcript_kat` |
+| `keelscale_portmapper` | `gateway/darwin.rs`, `probe_tool.rs` (off-by-default feature) | Darwin default-gateway lookup and raw probe helper | ASan, 5 `libFuzzer` targets |
+| `keelscale_bart` | `iptrie/util.rs` | Zero-copy byte-slice view of `Ipv4Addr`/`Ipv6Addr` | **Miri**, `diff_filter_match` fuzzer, `ip_octets_matches_std_octets` |
+| `keelscale` (root bin) | `src/main.rs`, `src/daemon.rs` (`src/derper` `#![forbid(unsafe_code)]`) | CLI `SIGPIPE = SIG_DFL`, Linux `PR_SET_THP_DISABLE`, `libc::geteuid()` | ASan, `cli_sigpipe` integration tests |
+
+## 10. OpenWrt 25.12+ Integration
 
 Keelscale supports pure-`keelscale` OpenWrt images (`packaging/openwrt/keelscale/`) without installing Go `tailscale`, `ip-full`, or `kmod-wireguard`:
 
 - Installs static `/usr/local/bin/keelscaled` with `keel` symlink, `procd` init script ([scripts/init/keelscaled.procd](../scripts/init/keelscaled.procd)), `uci-defaults` setup, and `/lib/upgrade/keep.d/keelscale` to preserve `/etc/keelscale/` across `sysupgrade`.
 - Includes [packaging/headscale/config.yaml](../packaging/headscale/config.yaml), [packaging/headscale/derp.yaml](../packaging/headscale/derp.yaml), and [packaging/headscale/policies/acl.example.hujson](../packaging/headscale/policies/acl.example.hujson) as reference starting points for self-hosted Headscale coordination servers.
 
-## 7. Control-Plane Boundary & Declarative GitOps Direction
+## 11. Control-Plane Boundary & Declarative GitOps Direction
 
 Today `keelscaled` acts strictly as a control-plane client: `ts_control` and `ts_control_serde` perform the `ts2021` Noise IK handshake and HTTP/2 transport to consume upstream Headscale's streaming `MapResponse` deltas (`Peers`, `PacketFilter`, `DNSConfig`, `DERPMap`, and subnet/exit-node route updates).
 
@@ -77,14 +150,14 @@ Any future built-in coordination mode in Keelscale is intentionally bounded as a
 - **No Database or Account State**: No SQLite/Postgres store, pre-auth key tables, OIDC/OAuth flows, multi-tenant user lifecycle, or gRPC/REST admin APIs.
 - **Single Static Manifest (`SIGHUP` Reload)**: Node public keys, fixed tailnet IPs, tags, approved routes, `DERPMap`, `DNSConfig`, and HuJSON ACLs + tests live in a single declarative manifest validated in-memory before streaming zstd-framed `MapResponse` diffs to connected sessions without dropping long-polls.
 
-## 8. Crate Lineage & Clean-Room Provenance
+## 12. Crate Lineage & Clean-Room Provenance
 
 Because the public repository was imported from a clean single root commit (see [NOTICE](../NOTICE)), this table records the provenance boundary between clean-room Keelscale subsystems and derived upstream crates to aid external code and security audits:
 
 | Tier | Scope | Origin & Major Keelscale Additions |
 |---|---|---|
-| Clean-room Keelscale | `src/` (`main.rs`, `daemon.rs`, `cli.rs`, `ipc.rs`, `state.rs`, `resolv.rs`, `derper/*`) | Unified `keelscaled` / `keel` / `keel-derper` static binary, `0600` Unix IPC, Go `tailscaled.state` migration, safe `/etc/resolv.conf` lifecycle manager, and `#![forbid(unsafe_code)]` DERP v2 + STUN relay server with `NodePublicKey` admission and `SIGHUP` TLS/allowlist reload |
-| Clean-room Keelscale | `crates/ts_host_net` | Pure-Rust Linux `AF_NETLINK` policy routing (`table 5280`, RPDB `5240..=5267`), sub-second `HostTamperSocket` self-healing, `systemd-resolved` and OpenWrt `dnsmasq` `--conf-dir` split-DNS reconcilers, and macOS/Darwin host helpers |
+| Clean-room Keelscale | `src/` (`main.rs`, `daemon.rs`, `cli.rs`, `ipc.rs`, `state.rs`, `resolv.rs`, `derper/*`) | Unified `keelscaled` / `keel` / `keel-derper` static binary, `0600` Unix IPC (`SO_PEERCRED`), Go `tailscaled.state` migration, safe `/etc/resolv.conf` lifecycle manager, and `#![forbid(unsafe_code)]` DERP v2 + STUN relay server with `NodePublicKey` admission and `SIGHUP` TLS/allowlist reload |
+| Clean-room Keelscale | `crates/ts_host_net` | Pure-Rust Linux `AF_NETLINK` policy routing (`table 5280`, RPDB `5240..=5267`), sub-second `HostTamperSocket` self-healing, `systemd-resolved` and OpenWrt `dnsmasq` `--conf-dir` split-DNS reconcilers, and macOS/Darwin dev/test host helpers |
 | Clean-room Keelscale | `crates/ts_http_util::doh`, `vendor/idna_adapter`, `packaging/`, `scripts/` | RFC 8484 HTTP/2 & HTTP/1.1 TLS DoH client with `SO_MARK` bootstrap cache, clean-room IDNA adapter, deterministic OpenWrt `.apk`/`.ipk` packager, 15-step Docker TUN E2E suite, generic fleet ops scripts, and fail-closed privacy hook |
 | Ported data structures | `crates/ts_bart`, `crates/ts_bitset` | Rust ports of `gaissmai/bart` (`MIT`; see [NOTICE](../NOTICE)) balanced routing table LPM trie and `bitset256` primitives, extended with Miri verification and libFuzzer differential testing |
 | Derived & re-architected | `keelscale-engine`, `ts_runtime` | Derived from `tailscale/tailscale-rs` via `GeiserX/tailscale-rs` (`BSD-3-Clause`); re-architected for Headscale `v0.29.6` streaming deltas, bounded multi-DERP Tier-1 (`>= 900`) selection, cold-start passive handshake probing, TUN/overlay split-DNS & encrypted DoH, namespace-isolated PeerAPI DoH (`:53880`), and ~20.7k LOC SaaS/TKA/Taildrop/Serve/Funnel/WIF/ACME pruning |

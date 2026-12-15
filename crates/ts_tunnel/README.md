@@ -1,9 +1,17 @@
-A secure packet tunnel over UDP.
+# ts_tunnel
+
+A Sans-I/O WireGuard session and handshake packet engine (Cargo package `keelscale_tunnel`).
+
+## Role in Keelscale
+
+Within Keelscale, `ts_tunnel` handles encrypted session framing, Noise handshakes, replay counters, and cookie/MAC1 verification. Cryptokey routing, inbound ACL enforcement (`ts_packetfilter`), peer endpoint tracking, and underlay roaming are provided by `ts_router`, `ts_dataplane`, and `ts_magicsock`. Keelscale adds the lock-free cache-line-isolated multi-core `ring::aead` pool (`parallel_aead`, verified under Miri and AddressSanitizer) and the `wireguard_handshake` libFuzzer target.
+
+## Upstream scope notes
 
 This crate implements _part_ of [WireGuard](https://www.wireguard.com/), specifically the handshake cryptography and
 general session lifecycle of an endpoint communicating to multiple peers.
 
-DO NOT USE THIS CRATE if you are looking for a complete WireGuard implementation. This is a building block that lacks
+DO NOT USE THIS CRATE standalone if you are looking for a complete WireGuard implementation. This is a building block that lacks
 several of WireGuard's security properties and features, which _you_ must provide. If you're looking for a
 complete implementation, please consult [the WireGuard website](https://www.wireguard.com) for up-to-date documentation
 on available implementations and how to use them.
