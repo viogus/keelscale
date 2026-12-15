@@ -6,6 +6,9 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly supply-chain advisory (`cargo-deny`) & 20x deeper 14-target libFuzzer soak (Mondays 03:17 UTC).
+    - cron: '17 3 * * 1'
   workflow_dispatch:
 
 concurrency:
@@ -370,12 +373,12 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       KEEL_NIGHTLY: nightly-2026-12-03
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_DIR: target/fuzz
-      FUZZ_RUNS: "1000"
+      FUZZ_RUNS: ${{ github.event_name == 'schedule' && '20000' || '1000' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
