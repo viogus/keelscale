@@ -26,6 +26,7 @@ pub fn apply_dns_with_tun_split_dns(
     accept_dns: bool,
     magic_dns_suffix: Option<&str>,
     tun_split_dns_active: bool,
+    exit_node_active: bool,
 ) -> io::Result<()> {
     apply_dns_at_with_options(
         Path::new(DEFAULT_RESOLV_CONF),
@@ -34,6 +35,7 @@ pub fn apply_dns_with_tun_split_dns(
         accept_dns,
         magic_dns_suffix,
         tun_split_dns_active,
+        exit_node_active,
     )
 }
 
@@ -77,6 +79,7 @@ pub fn apply_dns_at(
         accept_dns,
         magic_dns_suffix,
         false,
+        false,
     )
 }
 
@@ -87,6 +90,7 @@ pub fn apply_dns_at_with_options(
     accept_dns: bool,
     magic_dns_suffix: Option<&str>,
     tun_split_dns_active: bool,
+    exit_node_active: bool,
 ) -> io::Result<()> {
     if !accept_dns {
         // Hard invariant: never touch `/etc/resolv.conf` unless we previously wrote it.
@@ -151,10 +155,12 @@ pub fn apply_dns_at_with_options(
     next.push_str(MARKER_LINE);
     next.push('\n');
     next.push_str("nameserver 100.100.100.100\n");
-    for ns in extract_fallback_nameservers(&fallback_source) {
-        next.push_str("nameserver ");
-        next.push_str(&ns);
-        next.push('\n');
+    if !exit_node_active {
+        for ns in extract_fallback_nameservers(&fallback_source) {
+            next.push_str("nameserver ");
+            next.push_str(&ns);
+            next.push('\n');
+        }
     }
 
     if let Some(raw_suffix) = magic_dns_suffix {
@@ -261,6 +267,16 @@ fn write_atomic_or_direct(target: &Path, contents: &[u8], mode: u32) -> io::Resu
     match write_atomic_mode(target, contents, mode) {
         Ok(()) => Ok(()),
         Err(err) => {
+            #[cfg(unix)]
+            let is_mount_rename_err = matches!(
+                err.raw_os_error(),
+                Some(code) if code == libc::EBUSY || code == libc::EXDEV
+            );
+            #[cfg(not(unix))]
+            let is_mount_rename_err = false;
+            if !is_mount_rename_err {
+                return Err(err);
+            }
             // Container bind-mounts can fail rename with EBUSY/EXDEV; still refuse symlinks.
             if matches!(
                 fs::symlink_metadata(target),
@@ -492,6 +508,7 @@ mod tests {
             true,
             Some("tailnet.example.net"),
             true,
+            false,
         )
         .expect("TUN split-DNS should defer cleanly on systemd-resolved symlink");
         assert!(!backup.exists());
@@ -511,6 +528,7 @@ mod tests {
                 true,
                 Some("tailnet.example.net"),
                 true,
+                false,
             )
             .is_err(),
             "arbitrary unmanaged symlink must still fail without openwrt_release"
@@ -525,6 +543,7 @@ mod tests {
             true,
             Some("tailnet.example.net"),
             true,
+            false,
         )
         .expect("TUN split-DNS should defer cleanly on OpenWrt symlink");
         assert_eq!(
@@ -544,6 +563,7 @@ mod tests {
             true,
             Some("tailnet.example.net"),
             true,
+            false,
         )
         .expect("TUN split-DNS should defer on direct OpenWrt resolv file too");
         assert_eq!(
@@ -551,6 +571,90 @@ mod tests {
             "nameserver 127.0.0.1\n"
         );
         assert!(!backup.exists());
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn exit_node_active_omits_fallback_nameservers_and_restores_on_exit_clear() {
+        let dir = tempfile_dir("resolv_exit_no_fallback");
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join(BACKUP_FILENAME);
+        let no_openwrt = dir.join("missing_openwrt_release");
+        let original = "nameserver 192.168.1.1\nnameserver 100.100.2.136\n";
+        fs::write(&resolv, original).unwrap();
+
+        apply_dns_at_with_options(
+            &resolv,
+            &backup,
+            &no_openwrt,
+            true,
+            Some("tailnet.example.net"),
+            false,
+            true,
+        )
+        .unwrap();
+        let while_exit = fs::read_to_string(&resolv).unwrap();
+        assert_eq!(
+            while_exit.lines().collect::<Vec<_>>(),
+            vec![
+                MARKER_LINE,
+                "nameserver 100.100.100.100",
+                "search tailnet.example.net",
+            ]
+        );
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+
+        // Clearing exit node restores fallback nameservers while keeping MagicDNS enabled.
+        apply_dns_at_with_options(
+            &resolv,
+            &backup,
+            &no_openwrt,
+            true,
+            Some("tailnet.example.net"),
+            false,
+            false,
+        )
+        .unwrap();
+        let after_exit = fs::read_to_string(&resolv).unwrap();
+        assert_eq!(
+            after_exit.lines().collect::<Vec<_>>(),
+            vec![
+                MARKER_LINE,
+                "nameserver 100.100.100.100",
+                "nameserver 192.168.1.1",
+                "nameserver 100.100.2.136",
+                "search tailnet.example.net",
+            ]
+        );
+
+        // Turning accept_dns off restores original resolv.conf completely.
+        apply_dns_at(&resolv, &backup, false, None).unwrap();
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), original);
+        assert!(!backup.exists());
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn write_atomic_or_direct_does_not_truncate_target_on_non_ebusy_exdev_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile_dir("resolv_no_truncate");
+        let target = dir.join("resolv.conf");
+        let original = "nameserver 9.9.9.9\n";
+        fs::write(&target, original).unwrap();
+
+        if crate::ipc::current_euid() != 0 {
+            // Make parent dir read-only so atomic temp creation fails with EACCES/EPERM,
+            // while `target` itself remains mode 0644. Non-EBUSY/EXDEV must fail without truncating.
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = write_atomic_or_direct(&target, b"nameserver 1.2.3.4\n", 0o644).unwrap_err();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        }
 
         drop(fs::remove_dir_all(&dir));
     }

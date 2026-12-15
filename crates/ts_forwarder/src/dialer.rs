@@ -180,9 +180,11 @@ impl RealDialer for DirectDialer {
 /// route classifies *every* destination as `ExitNode`, so without this an exit-node user could reach
 /// this host's loopback services, its LAN, or other tailnet nodes via this host's sockets. Go
 /// likewise carves those ranges out of the exit node's default route. Exit flows into a subnet this
-/// host is attached to are refused too, even when it is a public range (a cloud LAN), except to the
-/// host's own addresses; see `AttachedSubnets`. Ranges a peer should reach are advertised as subnet
-/// routes, which are classified `Subnet` and dialed unchanged.
+/// host is attached to are refused too, even when it is a public range (a cloud LAN), and direct
+/// host exit flows also refuse the host's own non-Tailscale addresses (including `/32` interface
+/// VIPs) so peers cannot reach wildcard-bound (`0.0.0.0`) local services over loopback; see
+/// `AttachedSubnets`. Ranges a peer should reach are advertised as subnet routes, which are
+/// classified `Subnet` and dialed unchanged.
 ///
 /// Subnet routes are dialed identically to [`DirectDialer`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -195,13 +197,14 @@ impl RealDialer for HostExitDialer {
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
         // Both Subnet and ExitNode egress via the host's IPv4 socket; the *decision* to permit exit
-        // egress was made by choosing this dialer. Exit flows are still confined to the internet.
-        refuse_forbidden_exit_dst(class, dst)?;
+        // egress was made by choosing this dialer. Exit flows are still confined to the internet and
+        // may not target this host's own interface addresses.
+        refuse_direct_host_exit_dst(class, dst)?;
         connect_underlay_tcp(dst).await
     }
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
-        refuse_forbidden_exit_dst(class, dst)?;
+        refuse_direct_host_exit_dst(class, dst)?;
         let sock = connect_underlay_udp(dst).await?;
         Ok(DialedUdp {
             sock,
@@ -287,21 +290,41 @@ fn is_unicast(ip: IpAddr) -> bool {
     }
 }
 
-/// Refuse an exit-node flow aimed at a non-internet destination (see [`exit_dst_is_forbidden`]) or
-/// at a subnet this host is attached to (see [`AttachedSubnets`]), read from the host right now.
-fn refuse_forbidden_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), DialError> {
-    refuse_exit_dst_with(class, dst, AttachedSubnets::current)
+/// Refuse a direct-host exit-node flow aimed at a non-internet destination, an attached subnet,
+/// or one of this host's own non-Tailscale interface addresses (including `/32` VIPs).
+fn refuse_direct_host_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), DialError> {
+    refuse_direct_host_exit_dst_with(class, dst, AttachedSubnets::current)
 }
 
-/// [`refuse_forbidden_exit_dst`] with the attached-subnet source passed in, so [`ProxyExitDialer`]
+/// [`refuse_exit_dst_with`] with the attached-subnet source passed in, so [`ProxyExitDialer`]
 /// and tests can supply it. Both exit dialers refuse through here, so a peer gets the same answer
-/// whichever way its exit traffic leaves this host. `attached` is only called for an exit flow that passed the fixed ranges, so subnet flows and
-/// already-refused exit flows never enumerate interfaces. If the interfaces cannot be read the flow
-/// is refused: Go also drops its whole default route when `interfaceRoutes` fails.
+/// whichever way its exit traffic leaves this host. `attached` is only called for an exit flow
+/// that passed the fixed ranges, so subnet flows and already-refused exit flows never enumerate
+/// interfaces. If the interfaces cannot be read the flow is refused: Go also drops its whole
+/// default route when `interfaceRoutes` fails.
 fn refuse_exit_dst_with(
     class: FlowClass,
     dst: SocketAddr,
     attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
+) -> Result<(), DialError> {
+    refuse_exit_dst_inner(class, dst, attached, false)
+}
+
+/// Variant of [`refuse_exit_dst_with`] used by [`HostExitDialer`] that also refuses this host's
+/// own non-Tailscale interface addresses (`all_self_ips`).
+fn refuse_direct_host_exit_dst_with(
+    class: FlowClass,
+    dst: SocketAddr,
+    attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
+) -> Result<(), DialError> {
+    refuse_exit_dst_inner(class, dst, attached, true)
+}
+
+fn refuse_exit_dst_inner(
+    class: FlowClass,
+    dst: SocketAddr,
+    attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
+    refuse_self_ips: bool,
 ) -> Result<(), DialError> {
     if class != FlowClass::ExitNode {
         return Ok(());
@@ -315,11 +338,19 @@ fn refuse_exit_dst_with(
         return Err(DialError::ForbiddenDestination(dst));
     };
     match attached() {
-        Ok(attached) if attached.forbids(ip) => {
-            tracing::debug!(%dst, "exit dial refused: on a subnet this host is attached to");
-            Err(DialError::ForbiddenDestination(dst))
+        Ok(attached) => {
+            let blocked = if refuse_self_ips {
+                attached.forbids_direct_host_dial(ip)
+            } else {
+                attached.forbids(ip)
+            };
+            if blocked {
+                tracing::debug!(%dst, refuse_self_ips, "exit dial refused: attached subnet or host self address");
+                Err(DialError::ForbiddenDestination(dst))
+            } else {
+                Ok(())
+            }
         }
-        Ok(_) => Ok(()),
         Err(e) => {
             tracing::warn!(%dst, error = %e, "exit dial refused: cannot read this host's interfaces (fail closed)");
             Err(DialError::Io(e))
@@ -332,16 +363,21 @@ fn refuse_exit_dst_with(
 /// Ports Go's exit-node default route (`interfaceRoutes` and `shrinkDefaultRoute` in
 /// `ipn/ipnlocal/local.go`): the exit route is `0.0.0.0/0` minus every interface prefix, plus the
 /// host's own addresses, minus the fixed non-internet ranges. So an exit user gets the internet and
-/// may reach the exit host's own public address, but not the rest of the LAN it sits on, even when
-/// that LAN is a public range. A LAN peers should reach is advertised as a subnet route. Like Go,
-/// every interface counts whatever its state, and Tailscale addresses and single-address prefixes
-/// (`/32`) are skipped. Only IPv4 is kept: exit egress is IPv4-only.
+/// may reach the exit host's own public address via an external proxy, but not the rest of the LAN
+/// it sits on, even when that LAN is a public range. Direct [`HostExitDialer`] flows additionally
+/// refuse `all_self_ips` (including `/32` VIPs) so peers cannot target local `0.0.0.0`-bound
+/// services over loopback as `uid 0`. A LAN peers should reach is advertised as a subnet route.
+/// Like Go, every interface counts whatever its state, and Tailscale addresses are skipped for
+/// subnet carving; `all_self_ips` also records `/32` addresses. Only IPv4 is kept: exit egress is
+/// IPv4-only.
 #[derive(Debug, Default)]
 struct AttachedSubnets {
     /// Each attached prefix, truncated to its network.
     nets: Vec<Ipv4Net>,
-    /// This host's own address on each of those prefixes; exit flows may still reach these.
+    /// This host's own address on each of those prefixes; proxied exit flows may still reach these.
     host_ips: Vec<Ipv4Addr>,
+    /// All non-Tailscale IPv4 addresses bound to local interfaces (including `/32` VIPs).
+    all_self_ips: Vec<Ipv4Addr>,
 }
 
 impl AttachedSubnets {
@@ -357,7 +393,11 @@ impl AttachedSubnets {
             let if_addrs::IfAddr::V4(v4) = &iface.addr else {
                 continue;
             };
-            if is_tailscale_v4(v4.ip) || v4.prefixlen >= 32 {
+            if is_tailscale_v4(v4.ip) {
+                continue;
+            }
+            out.all_self_ips.push(v4.ip);
+            if v4.prefixlen >= 32 {
                 continue;
             }
             let Ok(net) = Ipv4Net::new(v4.ip, v4.prefixlen) else {
@@ -372,6 +412,12 @@ impl AttachedSubnets {
     /// Whether `ip` lies on an attached subnet without being one of this host's own addresses.
     fn forbids(&self, ip: Ipv4Addr) -> bool {
         self.nets.iter().any(|net| net.contains(&ip)) && !self.host_ips.contains(&ip)
+    }
+
+    /// Whether a direct host exit dial (`HostExitDialer`) must refuse `ip`: either on an attached
+    /// subnet or matching any of this host's own non-Tailscale interface addresses (incl. `/32`).
+    fn forbids_direct_host_dial(&self, ip: Ipv4Addr) -> bool {
+        self.forbids(ip) || self.all_self_ips.contains(&ip)
     }
 }
 
@@ -502,6 +548,11 @@ impl ProxyExitDialer {
 /// - **CGNAT / shared `100.64.0.0/10` (RFC 6598)** — this is the Tailscale address range itself.
 ///   Without this, a malicious peer could aim an exit CONNECT at another tailnet node's `100.x`
 ///   address and reach internal tailnet hosts via the residential proxy.
+/// - **Azure WireServer `168.63.129.16`** — Azure's non-link-local platform metadata/host agent
+///   endpoint (e.g. `:80`, `:32526`).
+/// - **IETF Protocol Assignments `192.0.0.0/24` (RFC 6890)** and **Benchmarking `198.18.0.0/15`
+///   (RFC 2544)** — reserved non-internet ranges (distinct from RFC 5737 TEST-NET documentation
+///   blocks).
 /// - **Broadcast `255.255.255.255`** — never a legitimate egress target.
 /// - **"This network" `0.0.0.0/8` (RFC 791)** — covers `0.0.0.0/8`, of which `0.0.0.0` (the
 ///   unspecified address) is one; the explicit `is_unspecified` check above is kept for clarity.
@@ -511,6 +562,12 @@ fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
             let o = v4.octets();
             // CGNAT / shared 100.64.0.0/10 (RFC 6598): the Tailscale range itself.
             let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 0x40;
+            // Azure WireServer / host agent virtual IP (outside 169.254/16).
+            let is_azure_wireserver = v4 == Ipv4Addr::new(168, 63, 129, 16);
+            // IETF Protocol Assignments 192.0.0.0/24 (RFC 6890).
+            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            // Benchmarking 198.18.0.0/15 (RFC 2544).
+            let is_benchmark = o[0] == 198 && (o[1] & 0xfe) == 18;
             // "This network" 0.0.0.0/8 (RFC 791); includes the unspecified address.
             let is_this_network = o[0] == 0;
             // Class-E reserved 240.0.0.0/4 (RFC 1112). `Ipv4Addr::is_reserved` is nightly-only, so
@@ -525,6 +582,9 @@ fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
                 // 239.255.255.250; never a valid unicast exit destination.
                 || v4.is_multicast()
                 || is_cgnat
+                || is_azure_wireserver
+                || is_ietf_protocol
+                || is_benchmark
                 || is_this_network
                 || is_class_e
         }
@@ -1014,6 +1074,33 @@ mod tests {
         assert!(check(FlowClass::ExitNode, "198.51.100.5:443").is_ok());
         assert!(check(FlowClass::ExitNode, "8.8.8.8:443").is_ok());
         assert!(check(FlowClass::Subnet, "198.51.100.7:443").is_ok());
+    }
+
+    /// Regression (L6): direct `HostExitDialer` must also refuse the exit host's own `/24` and `/32`
+    /// non-Tailscale interface addresses on `FlowClass::ExitNode` so peers cannot target local
+    /// `0.0.0.0`-bound services via loopback (`uid 0`), while `FlowClass::Subnet` and external WAN
+    /// targets stay allowed.
+    #[test]
+    fn direct_host_exit_refuses_own_interface_and_slash32_addresses() {
+        let check = |class, dst: &str| {
+            let dst: SocketAddr = dst.parse().unwrap();
+            refuse_direct_host_exit_dst_with(class, dst, || Ok(exit_host_on_public_lan()))
+        };
+        assert!(matches!(
+            check(FlowClass::ExitNode, "198.51.100.5:443"),
+            Err(DialError::ForbiddenDestination(_))
+        ));
+        assert!(matches!(
+            check(FlowClass::ExitNode, "203.0.113.9:443"),
+            Err(DialError::ForbiddenDestination(_))
+        ));
+        assert!(matches!(
+            check(FlowClass::ExitNode, "198.51.100.7:443"),
+            Err(DialError::ForbiddenDestination(_))
+        ));
+        assert!(check(FlowClass::ExitNode, "8.8.8.8:443").is_ok());
+        assert!(check(FlowClass::Subnet, "198.51.100.5:443").is_ok());
+        assert!(check(FlowClass::Subnet, "203.0.113.9:443").is_ok());
     }
 
     /// Not knowing the host's subnets refuses the exit flow instead of dialing it; subnet flows and
@@ -1602,6 +1689,40 @@ mod tests {
             !exit_dst_is_forbidden(below_multicast),
             "223.255.255.255 is below the 224/4 multicast block and must remain allowed"
         );
+    }
+
+    #[test]
+    fn exit_ssrf_guard_rejects_azure_wireserver_ietf_and_benchmark_ranges() {
+        for forbidden in [
+            "168.63.129.16:80",
+            "168.63.129.16:32526",
+            "192.0.0.1:80",
+            "192.0.0.255:443",
+            "198.18.0.1:80",
+            "198.19.255.254:80",
+        ] {
+            let dst: SocketAddr = forbidden.parse().unwrap();
+            assert!(
+                exit_dst_is_forbidden(dst),
+                "exit dst {forbidden} must be forbidden (SSRF guard)"
+            );
+        }
+
+        for allowed in [
+            "168.63.129.15:80",
+            "168.63.129.17:80",
+            "192.0.2.1:80",
+            "198.17.255.255:80",
+            "198.20.0.1:80",
+            "198.51.100.42:443",
+            "203.0.113.1:443",
+        ] {
+            let dst: SocketAddr = allowed.parse().unwrap();
+            assert!(
+                !exit_dst_is_forbidden(dst),
+                "boundary / public / TEST-NET dst {allowed} must stay allowed"
+            );
+        }
     }
 
     /// The SSRF guard applies only to exit-node flows: a subnet route legitimately targets a

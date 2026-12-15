@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bitset"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "cfg-if",
  "smallvec",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_capability"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_control"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_control_serde"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_derp"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_http_util"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bytes",
  "futures",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "crypto_box",
  "serde",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packetfilter"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "hashbrown 0.17.2",
  "ipnet",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_transport"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "keelscale_packet",
 ]

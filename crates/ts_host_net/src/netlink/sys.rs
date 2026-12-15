@@ -540,6 +540,14 @@ pub(crate) struct LinuxNetlinkBackend {
     own_pids: std::sync::Arc<super::OwnNetlinkPids>,
 }
 
+impl Drop for LinuxNetlinkBackend {
+    fn drop(&mut self) {
+        if let Some(old) = self.sock.take() {
+            self.own_pids.remove(old.local_pid);
+        }
+    }
+}
+
 impl LinuxNetlinkBackend {
     pub(crate) fn new() -> Self {
         Self {
@@ -567,10 +575,14 @@ impl LinuxNetlinkBackend {
             };
             f(sock)
         };
-        if res.is_err() {
+        if res.is_err()
+            && let Some(old) = self.sock.take()
+        {
             // Always reset after any socket/framing/desync/limit error so stale receive-queue
-            // packets or unfinished `nlk->cb_running` kernel dumps can never wedge future calls.
-            self.sock = None;
+            // packets or unfinished `nlk->cb_running` kernel dumps can never wedge future calls,
+            // and evict the released port ID so another process reusing `nl_pid` cannot spoof
+            // our tamper-suppression filter.
+            self.own_pids.remove(old.local_pid);
         }
         res
     }

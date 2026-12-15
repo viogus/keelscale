@@ -1120,7 +1120,7 @@ fn tamper_filter_detects_only_tun_and_keel_removals_without_self_trigger() {
     assert!(!self_aware.ingest_packet(&self_del_route));
     assert!(!self_aware.ingest_packet(&self_del_addr));
 
-    let mut combined_pkt = self_del_route;
+    let mut combined_pkt = self_del_route.clone();
     let ext_del_route = build_route_del_msg(
         21,
         999999,
@@ -1133,4 +1133,9 @@ fn tamper_filter_detects_only_tun_and_keel_removals_without_self_trigger() {
 
     let kernel_del_addr = build_addr_del_v4_msg(22, 0, 7, v4);
     assert!(self_aware.ingest_packet(&kernel_del_addr));
+
+    // Removing a closed socket's port id must immediately stop suppressing events from that pid.
+    own_pids.remove(424242);
+    assert!(!own_pids.contains(424242));
+    assert!(self_aware.ingest_packet(&self_del_route));
 }

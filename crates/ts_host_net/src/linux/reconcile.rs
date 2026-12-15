@@ -270,9 +270,37 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             }),
         };
 
-        let desired_throws: Vec<Ipv4Net> = if has_exit_v4 && !routes.exit_node_allow_lan_access {
+        const LAN_ALLOW_V4: [Ipv4Net; 4] = [
+            Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
+            Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
+            Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 0, 0), 16),
+            Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
+        ];
+        const LAN_ALLOW_V6: [Ipv6Net; 1] = [Ipv6Net::new_assert(
+            core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+            10,
+        )];
+
+        let desired_throws: Vec<Ipv4Net> = if has_exit_v4 {
             let mut out = Vec::new();
-            for raw in &routes.local_subnets {
+            let attached_v4 = if routes.exit_node_allow_lan_access {
+                self.probe.attached_lan_v4(&routes.if_name)
+            } else {
+                Vec::new()
+            };
+            let lan_v4_iter = routes.local_subnets.iter().copied().chain(
+                routes
+                    .exit_node_allow_lan_access
+                    .then(|| {
+                        LAN_ALLOW_V4
+                            .iter()
+                            .copied()
+                            .chain(attached_v4.iter().copied())
+                    })
+                    .into_iter()
+                    .flatten(),
+            );
+            for raw in lan_v4_iter {
                 let net = raw.trunc();
                 if net.prefix_len() > 1 && !desired.contains(&net) && !out.contains(&net) {
                     out.push(net);
@@ -286,10 +314,26 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             && lo_has_ipv6
             && !self.v6_rules_unsupported
             && (effective_exit_v6 || need_v6_blackhole)
-            && !routes.exit_node_allow_lan_access
         {
             let mut out = Vec::new();
-            for raw in &routes.local_subnets_v6 {
+            let attached_v6 = if routes.exit_node_allow_lan_access {
+                self.probe.attached_lan_v6(&routes.if_name)
+            } else {
+                Vec::new()
+            };
+            let lan_v6_iter = routes.local_subnets_v6.iter().copied().chain(
+                routes
+                    .exit_node_allow_lan_access
+                    .then(|| {
+                        LAN_ALLOW_V6
+                            .iter()
+                            .copied()
+                            .chain(attached_v6.iter().copied())
+                    })
+                    .into_iter()
+                    .flatten(),
+            );
+            for raw in lan_v6_iter {
                 let net = raw.trunc();
                 if net.prefix_len() > 1 && !desired_v6.contains(&net) && !out.contains(&net) {
                     out.push(net);

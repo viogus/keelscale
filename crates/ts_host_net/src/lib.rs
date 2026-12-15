@@ -70,6 +70,10 @@ pub struct HostDns {
     /// suffixes (from `DnsConfig::routes`, not `search_domains`) so `systemd-resolved` can prefix
     /// them with `~` instead of adding them to the search path.
     pub route_only_domains: Vec<String>,
+    /// Route ALL non-tailnet DNS queries through `nameservers` (active exit-node anti-leak DNS
+    /// capture: `~.` + `default-route true` on `systemd-resolved`, `no-resolv` + `server=` on
+    /// OpenWrt `dnsmasq`).
+    pub exit_global_dns: bool,
 }
 
 /// Errors that may be encountered during host networking operations.

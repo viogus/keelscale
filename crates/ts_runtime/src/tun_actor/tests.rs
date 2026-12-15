@@ -1211,6 +1211,20 @@ fn host_dns_nameservers_point_at_magic_dns_when_enabled() {
         "accept_dns off must program no search domains"
     );
 
+    // Active exit node with accept_dns=true turns on global quad-100 capture even when magic_dns
+    // is false, and keeps global capture off when accept_dns=false.
+    let exit_dns = super::host_dns_from_dns_config_with_exit(None, "keel0".to_owned(), true, true);
+    assert_eq!(
+        exit_dns.nameservers,
+        vec![Ipv4Addr::new(100, 100, 100, 100)]
+    );
+    assert!(exit_dns.exit_global_dns);
+
+    let exit_dns_disabled =
+        super::host_dns_from_dns_config_with_exit(Some(&on), "keel0".to_owned(), false, true);
+    assert!(exit_dns_disabled.nameservers.is_empty());
+    assert!(!exit_dns_disabled.exit_global_dns);
+
     // MagicDNS off ⇒ empty nameservers (no dead address) AND no search domains.
     let off = ts_control::DnsConfig {
         magic_dns: false,

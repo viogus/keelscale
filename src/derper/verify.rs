@@ -4,10 +4,14 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     str::FromStr as _,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use tokio::sync::Semaphore;
 use ts_keys::NodePublicKey;
 
 use super::{
@@ -18,9 +22,17 @@ use crate::ipc::{IpcRequest, IpcResponse, ResponsePayload, send_request_with_tim
 
 const DEFAULT_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_CACHE_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_VERIFY_IPC: usize = 16;
 const VERIFY_IPC_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1024 * 1024;
 const MAX_AUTHORIZED_KEYS_COUNT: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyOutcome {
+    Admitted,
+    Denied,
+    TransientError,
+}
 
 pub(crate) fn parse_authorized_keys(
     raw: &[u8],
@@ -161,7 +173,9 @@ pub(crate) struct PeerVerifier {
     authorized_keys: Option<Arc<ReloadableAuthorizedKeys>>,
     socket_path: Option<PathBuf>,
     positive_ttl: Duration,
-    cache: Mutex<HashMap<NodePublicKey, Instant>>,
+    ipc_sem: Semaphore,
+    generation: AtomicU64,
+    cache: Mutex<HashMap<NodePublicKey, (Instant, u64)>>,
 }
 
 impl PeerVerifier {
@@ -181,6 +195,8 @@ impl PeerVerifier {
             authorized_keys,
             socket_path,
             positive_ttl,
+            ipc_sem: Semaphore::new(MAX_CONCURRENT_VERIFY_IPC),
+            generation: AtomicU64::new(0),
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -190,10 +206,12 @@ impl PeerVerifier {
     }
 
     pub(crate) fn clear_cache(&self) {
-        self.cache
+        let mut guard = self
+            .cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard.clear();
     }
 
     /// Synchronous allowlist check used before `SalsaBox` allocation and on post-reload eviction.
@@ -204,39 +222,60 @@ impl PeerVerifier {
         }
     }
 
-    /// Admit or reject `key`, enforcing `--authorized-keys-file` first and then `--verify-socket`
-    /// IPC (caching positive IPC answers briefly while failing closed on any error/timeout).
-    pub(crate) async fn is_admitted(&self, key: NodePublicKey) -> bool {
+    /// Admit or reject `key` with explicit distinction between policy denial and transient IPC
+    /// errors so live-session rechecks avoid mass-eviction on transient IPC hiccups.
+    pub(crate) async fn verify_peer(
+        &self,
+        key: NodePublicKey,
+        bypass_cache: bool,
+    ) -> VerifyOutcome {
         if !self.check_static(&key) {
-            return false;
+            return VerifyOutcome::Denied;
         }
 
         let Some(ref socket_path) = self.socket_path else {
-            return true;
+            return VerifyOutcome::Admitted;
         };
 
-        let now = Instant::now();
-        {
+        let gen_before = self.generation.load(Ordering::Acquire);
+        if !bypass_cache {
+            let now = Instant::now();
             let mut guard = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(&cached_at) = guard.get(&key) {
-                if now.saturating_duration_since(cached_at) < self.positive_ttl {
-                    return true;
+            if let Some(&(cached_at, cached_gen)) = guard.get(&key) {
+                if cached_gen == gen_before
+                    && now.saturating_duration_since(cached_at) < self.positive_ttl
+                {
+                    return VerifyOutcome::Admitted;
                 }
                 guard.remove(&key);
             }
         }
 
+        let Ok(_permit) = tokio::time::timeout(VERIFY_IPC_TIMEOUT, self.ipc_sem.acquire()).await
+        else {
+            tracing::warn!(
+                peer = %key,
+                socket = %socket_path.display(),
+                "verify-socket IPC concurrency queue timed out"
+            );
+            return VerifyOutcome::TransientError;
+        };
+        let Ok(permit) = _permit else {
+            return VerifyOutcome::TransientError;
+        };
+        let _permit = permit;
+
         let req = IpcRequest::VerifyPeerKey {
             node_key: key.to_bytes(),
         };
-        let admitted = match send_request_with_timeout(socket_path, &req, VERIFY_IPC_TIMEOUT).await
-        {
-            Ok(IpcResponse::Ok(payload)) => {
-                matches!(*payload, ResponsePayload::VerifyPeerKey { admitted: true })
-            }
+        let outcome = match send_request_with_timeout(socket_path, &req, VERIFY_IPC_TIMEOUT).await {
+            Ok(IpcResponse::Ok(payload)) => match *payload {
+                ResponsePayload::VerifyPeerKey { admitted: true } => VerifyOutcome::Admitted,
+                _ => VerifyOutcome::Denied,
+            },
             Ok(IpcResponse::Error { message }) => {
                 tracing::warn!(
                     peer = %key,
@@ -244,7 +283,7 @@ impl PeerVerifier {
                     error = %message,
                     "verify-socket returned IPC error"
                 );
-                false
+                VerifyOutcome::TransientError
             }
             Err(err) => {
                 tracing::warn!(
@@ -253,26 +292,46 @@ impl PeerVerifier {
                     error = %err,
                     "verify-socket IPC failed"
                 );
-                false
+                VerifyOutcome::TransientError
             }
         };
 
-        if admitted && !self.positive_ttl.is_zero() {
-            let now = Instant::now();
-            let mut guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= MAX_CACHE_ENTRIES {
-                let ttl = self.positive_ttl;
-                guard.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
-                if guard.len() >= MAX_CACHE_ENTRIES {
-                    guard.clear();
+        match outcome {
+            VerifyOutcome::Admitted if !self.positive_ttl.is_zero() => {
+                let now = Instant::now();
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.generation.load(Ordering::Acquire) == gen_before {
+                    if guard.len() >= MAX_CACHE_ENTRIES {
+                        let ttl = self.positive_ttl;
+                        guard.retain(|_, (ts, g)| {
+                            *g == gen_before && now.saturating_duration_since(*ts) < ttl
+                        });
+                        if guard.len() >= MAX_CACHE_ENTRIES {
+                            guard.clear();
+                        }
+                    }
+                    guard.insert(key, (now, gen_before));
                 }
             }
-            guard.insert(key, now);
+            VerifyOutcome::Denied => {
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(&key);
+            }
+            VerifyOutcome::Admitted | VerifyOutcome::TransientError => {}
         }
 
-        admitted
+        outcome
+    }
+
+    /// Admit or reject `key`, enforcing `--authorized-keys-file` first and then `--verify-socket`
+    /// IPC (caching positive IPC answers briefly while failing closed on any error/timeout).
+    pub(crate) async fn is_admitted(&self, key: NodePublicKey) -> bool {
+        self.verify_peer(key, false).await == VerifyOutcome::Admitted
     }
 }

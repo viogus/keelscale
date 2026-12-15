@@ -202,8 +202,12 @@ impl ReloadableCertResolver {
         let cert_stamp = read_stamp(&cert_path, "TLS")?;
         let key_stamp = read_stamp(&key_path, "TLS")?;
         let cert_pem = read_regular_limited(&cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
-        let key_pem =
-            Zeroizing::new(read_regular_limited(&key_path, key_stamp, MAX_PEM_BYTES, "TLS")?);
+        let key_pem = Zeroizing::new(read_regular_limited(
+            &key_path,
+            key_stamp,
+            MAX_PEM_BYTES,
+            "TLS",
+        )?);
         let ck = certified_key_from_pem(&cert_pem, &key_pem)?;
 
         Ok(Self {
@@ -236,8 +240,12 @@ impl ReloadableCertResolver {
         }
 
         let cert_pem = read_regular_limited(&self.cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
-        let key_pem =
-            Zeroizing::new(read_regular_limited(&self.key_path, key_stamp, MAX_PEM_BYTES, "TLS")?);
+        let key_pem = Zeroizing::new(read_regular_limited(
+            &self.key_path,
+            key_stamp,
+            MAX_PEM_BYTES,
+            "TLS",
+        )?);
         let next = certified_key_from_pem(&cert_pem, &key_pem)?;
 
         {
@@ -421,7 +429,7 @@ pub(crate) async fn recheck_verify_socket(state: &super::server::DerpServerState
     }
     let mut revoked = Vec::new();
     for key in keys {
-        if !state.verifier.is_admitted(key).await {
+        if state.verifier.verify_peer(key, true).await == super::verify::VerifyOutcome::Denied {
             revoked.push(key);
         }
     }

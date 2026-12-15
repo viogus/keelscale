@@ -252,18 +252,23 @@ impl SessionState {
         }
     }
 
-    /// Get the receive session matching the given ID, if any.
+    /// Get the receive session matching the given ID, if any (checked at `now`).
+    #[cfg(test)]
     fn get_recv(&mut self, id: SessionId) -> Option<&mut ReceiveSession> {
+        self.get_recv_at(id, Instant::now())
+    }
+
+    fn get_recv_at(&mut self, id: SessionId, now: Instant) -> Option<&mut ReceiveSession> {
         match self {
             SessionState::None(_) => None,
             SessionState::Active {
                 recv, recv_prev, ..
             } => {
-                if recv.id() == id && !recv.expired(Instant::now()) {
+                if recv.id() == id && !recv.expired(now) {
                     Some(recv)
                 } else if let Some(recv_prev) = recv_prev.as_mut()
                     && recv_prev.id() == id
-                    && !recv_prev.expired(Instant::now())
+                    && !recv_prev.expired(now)
                 {
                     Some(recv_prev)
                 } else {
@@ -624,7 +629,7 @@ impl Peer {
             &endpoint.my_cookie,
             Instant::now(),
         ) else {
-            tracing::error!("handshake failed to complete");
+            tracing::debug!("handshake response failed to complete");
             return;
         };
 
@@ -670,10 +675,21 @@ impl Peer {
         &mut self,
         endpoint: &mut EndpointState,
         session_id: SessionId,
-        mut packets: Vec<PacketMut>,
+        packets: Vec<PacketMut>,
         out: &mut RecvResult,
     ) {
-        if let Some(session) = self.session.get_recv(session_id) {
+        self.recv_transport_data_at(endpoint, session_id, packets, Instant::now(), out);
+    }
+
+    fn recv_transport_data_at(
+        &mut self,
+        endpoint: &mut EndpointState,
+        session_id: SessionId,
+        mut packets: Vec<PacketMut>,
+        now: Instant,
+        out: &mut RecvResult,
+    ) {
+        if let Some(session) = self.session.get_recv_at(session_id, now) {
             packets = session.decrypt(packets);
             if !packets.is_empty() {
                 // Any authenticated packet (data OR keepalive — both decrypt non-empty here, a
@@ -707,10 +723,9 @@ impl Peer {
                 // this keypair — a keepalive counts, since it proves the peer is live on this keypair
                 // — so this is gated on any authenticated packet, NOT on `data_received`. If we
                 // initiated the session and it is past the receive rekey threshold, enqueue a fresh
-                // handshake so the keys refresh before they hard-expire at REJECT_AFTER_TIME, keeping
-                // a mostly-inbound, send-idle session alive. One-shot per keypair (the guard lives in
-                // `keep_key_fresh_receiving`); initiator-only.
-                if self.session.keep_key_fresh_receiving(Instant::now()) {
+                // handshake (unless one is already in flight) so the keys refresh before they
+                // hard-expire at REJECT_AFTER_TIME, keeping a mostly-inbound, send-idle session alive.
+                if !self.handshake.is_active() && self.session.keep_key_fresh_receiving(now) {
                     // Receive-triggered rekey is a fresh handshake (resets the give-up counter).
                     self.start_handshake(endpoint, out, false);
                 }
@@ -718,9 +733,7 @@ impl Peer {
             return;
         }
 
-        let Some((session, mut packets)) =
-            self.handshake.confirm(session_id, packets, Instant::now())
-        else {
+        let Some((session, mut packets)) = self.handshake.confirm(session_id, packets, now) else {
             // TODO: log
             return;
         };
@@ -820,10 +833,11 @@ impl Peer {
             return;
         }
 
-        // The in-flight initiation went unanswered. Free its session id and clear the initiator slot
-        // regardless of whether we retry or give up.
-        endpoint.ids.remove_handshake_session(&self.handshake);
-        self.handshake = Handshake::none();
+        // The in-flight initiation went unanswered. Free ONLY its initiator session id and clear
+        // the initiator slot, leaving any simultaneous-initiation tentative responder session intact.
+        if let Some(id) = self.handshake.clear_initiated() {
+            endpoint.ids.remove_session(id);
+        }
 
         // Give-up bound (Go wireguard-go `expiredRetransmitHandshake`): after
         // `MAX_TIMER_HANDSHAKES` consecutive failed retransmits stop retransmitting rather than
@@ -861,13 +875,15 @@ impl Peer {
     }
 
     fn send_keepalive(&mut self, scheduler: &mut Scheduler<Event>, out: &mut EventResult) {
+        // This timer has fired; clear the spent handle before deciding whether to re-arm.
+        self.keepalive = None;
+
         let Some(packet) = self.session.encrypt_keepalive() else {
+            self.send_another_keepalive = false;
             tracing::trace!("send keepalive: session expired, skipping");
             return;
         };
         out.queue_to_peer(self.id).push(packet);
-
-        self.keepalive = None;
 
         if self.send_another_keepalive {
             self.schedule_keepalive(scheduler);
@@ -948,6 +964,17 @@ impl Peer {
         out: &mut impl QueueToPeer,
         is_retry: bool,
     ) {
+        if !x25519_dalek::StaticSecret::from(&endpoint.my_key.private)
+            .diffie_hellman(&self.config.key.into())
+            .was_contributory()
+        {
+            tracing::warn!(
+                peer_id = ?self.id,
+                "refusing WireGuard handshake initiation to non-contributory peer public key"
+            );
+            return;
+        }
+
         if !is_retry {
             self.handshake_attempts = 0;
         }
@@ -980,7 +1007,9 @@ impl Peer {
         let timeout = endpoint.scheduler.add(tr, Event::HandshakeTimeout(self.id));
         // Set (not replace) the initiator slot: a tentative responder session from a simultaneous
         // initiation may coexist and must be preserved (it owns an allocated id).
-        self.handshake.set_initiated(handshake, timeout, mac);
+        if let Some(displaced_id) = self.handshake.set_initiated(handshake, timeout, mac) {
+            endpoint.ids.remove_session(displaced_id);
+        }
     }
 }
 

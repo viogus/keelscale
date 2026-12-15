@@ -4,8 +4,8 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read as _, Write as _},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
-    path::{Path, PathBuf},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    path::{Component, Path, PathBuf},
     str::FromStr as _,
 };
 
@@ -161,9 +161,107 @@ pub fn state_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_FILENAME)
 }
 
-/// Ensure `dir` exists with strict `0700` permissions on Unix.
+fn normalized_lexical_path(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::RootDir => {
+                has_root = true;
+                parts.clear();
+            }
+            Component::ParentDir => {
+                if !parts.is_empty() {
+                    parts.pop();
+                }
+            }
+            Component::Normal(_) | Component::Prefix(_) => parts.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    if has_root {
+        out.push(Component::RootDir.as_os_str());
+    }
+    for p in parts {
+        out.push(p.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
+    const FORBIDDEN_SHARED_DIRS: &[&str] = &[
+        "/",
+        "/etc",
+        "/var",
+        "/var/lib",
+        "/usr",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/run",
+        "/var/run",
+        "/tmp",
+        "/var/tmp",
+        "/home",
+        "/root",
+        "/opt",
+        "/srv",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/private/etc",
+        "/private/var",
+        "/private/tmp",
+    ];
+    let norm = normalized_lexical_path(dir);
+    FORBIDDEN_SHARED_DIRS
+        .iter()
+        .any(|p| dir == Path::new(p) || norm == Path::new(p))
+}
+
+fn is_keel_owned_dir_name(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("keelscale") || lower.contains("tailscale")
+        })
+}
+
+fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let handle = opts
+        .open(dir)
+        .map_err(|e| format!("open directory {} for fchmod 0700: {e}", dir.display()))?;
+    handle
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))
+}
+
+/// Ensure `dir` exists, refusing shared system directories and symlinks. Newly created
+/// directories and existing directories named `keelscale`/`tailscale` are tightened to `0700`
+/// via `fchmod`; pre-existing operator-chosen directories keep their permissions.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(dir) {
+    if dir.as_os_str().is_empty() {
+        return Err("refusing empty state directory path".to_string());
+    }
+    if is_forbidden_shared_state_dir(dir) {
+        return Err(format!(
+            "refusing shared system directory {} as private state directory",
+            dir.display()
+        ));
+    }
+    let created = match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!("refusing symlinked directory {}", dir.display()));
@@ -171,15 +269,21 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             if !meta.is_dir() {
                 return Err(format!("path {} is not a directory", dir.display()));
             }
+            false
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(dir)
                 .map_err(|e| format!("create directory {}: {e}", dir.display()))?;
+            true
         }
         Err(e) => return Err(format!("stat directory {}: {e}", dir.display())),
+    };
+    if created || is_keel_owned_dir_name(dir) {
+        fchmod_private_dir(dir)?;
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
     Ok(())
 }
 
@@ -209,16 +313,26 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
             path.display()
         ));
     }
-    // Tighten permissions proactively if an operator copied state manually.
-    drop(fs::set_permissions(path, fs::Permissions::from_mode(0o600)));
 
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = opts
         .open(path)
         .map_err(|e| format!("read state file {}: {e}", path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("stat opened state file {}: {e}", path.display()))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "state path {} is not a regular file",
+            path.display()
+        ));
+    }
+    // Tighten permissions via the opened fd (`fchmod`) to avoid path-based TOCTOU races.
+    drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+
     let mut raw = zeroize::Zeroizing::new(String::new());
     std::io::Read::read_to_string(&mut file, &mut raw)
         .map_err(|e| format!("read state file {}: {e}", path.display()))?;
@@ -843,6 +957,49 @@ mod tests {
         let sym_dst = dir.join("keelscale").join("state_sym.json");
         let err = migrate_from_tailscaled_state(&sym_go, &sym_dst, false).unwrap_err();
         assert!(err.contains("symlink"), "got: {err}");
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_shared_system_dirs_and_preserves_unowned_dir_mode() {
+        for forbidden in ["/", "/etc", "/etc/", "/var/lib", "/var/lib/.", "/tmp"] {
+            let err = ensure_private_dir(Path::new(forbidden)).unwrap_err();
+            assert!(
+                err.contains("shared system directory"),
+                "{forbidden}: {err}"
+            );
+        }
+
+        let dir = temp_dir("private_dir_policy");
+
+        let custom_existing = dir.join("custom_parent");
+        fs::create_dir_all(&custom_existing).unwrap();
+        fs::set_permissions(&custom_existing, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&custom_existing).unwrap();
+        assert_eq!(
+            fs::metadata(&custom_existing).unwrap().mode() & 0o777,
+            0o755,
+            "existing custom-named directory mode must not be clobbered"
+        );
+
+        let newly_created = dir.join("new_sub");
+        ensure_private_dir(&newly_created).unwrap();
+        assert_eq!(
+            fs::metadata(&newly_created).unwrap().mode() & 0o777,
+            0o700,
+            "newly created directory must get mode 0700"
+        );
+
+        let keel_existing = dir.join("keelscale");
+        fs::create_dir_all(&keel_existing).unwrap();
+        fs::set_permissions(&keel_existing, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&keel_existing).unwrap();
+        assert_eq!(
+            fs::metadata(&keel_existing).unwrap().mode() & 0o777,
+            0o700,
+            "existing directory named keelscale must be tightened to 0700"
+        );
 
         drop(fs::remove_dir_all(&dir));
     }

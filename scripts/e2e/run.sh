@@ -1054,6 +1054,12 @@ wait_for "e2e-a IPv4 rule 5265 present" 10 has_rule e2e-a
 wait_for "e2e-a IPv4 rule 5260 absent when allow-lan=false" 10 no_rule_5260 e2e-a
 wait_for "e2e-a IPv6 blackhole/5267 fail-closed guard active" 10 has_exit_v6_guard e2e-a
 
+if ! docker exec e2e-a cat /etc/resolv.conf | grep -qE "^nameserver[[:space:]]+$DERP_IP([[:space:]]|\$)"; then
+  say "ok: /etc/resolv.conf omits local fallback $DERP_IP while exit node active"
+else
+  bad "/etc/resolv.conf still lists local fallback $DERP_IP while exit node active"
+fi
+
 if [ -z "$(tcp_probe e2e-a "$DERP_IP" 18084 || true)" ]; then
   say "ok: LAN neighbor $DERP_IP:18084 blocked when --exit-node-allow-lan-access=false"
 else
@@ -1076,13 +1082,25 @@ wait_for "exit-node IP egress a -> b -> 198.51.100.42:18083 (src=$B_LAN_IP)" 15 
 wait_for "exit-node hostname egress a -> upstream.example:18083 (DoH + exit tunnel)" 25 \
   port_answers e2e-a upstream.example 18083 "exit_src=$B_LAN_IP"
 
-# Live toggle `--exit-node-allow-lan-access=true`: rule 5260 unlocks LAN while WAN & DoH stay via exit.
+# Live toggle `--exit-node-allow-lan-access=true`: rule 5260 stays ABSENT (TunnelVision defense)
+# while table 5280 LAN `throw` routes unlock LAN via pref 5266 and WAN & DoH stay via exit.
 docker exec e2e-a keel set --exit-node-allow-lan-access=true >/dev/null
-wait_for "e2e-a IPv4 rule 5260 restored when allow-lan=true" 10 has_rule_5260 e2e-a
+has_lan_throw_route() { docker exec "$1" ip -4 route show table 5280 | grep -qE '^throw 172\.16\.0\.0/12( |$)'; }
+wait_for "e2e-a table 5280 installs LAN throw route when allow-lan=true" 10 has_lan_throw_route e2e-a
+if no_rule_5260 e2e-a; then
+  say "ok: e2e-a IPv4 rule 5260 remains absent when allow-lan=true (TunnelVision blocked)"
+else
+  bad "e2e-a unexpectedly installed pre-table rule 5260 when allow-lan=true"
+fi
 wait_for "LAN neighbor $DERP_IP:18084 unlocked when --exit-node-allow-lan-access=true" 10 \
   port_answers e2e-a "$DERP_IP" 18084 "allow-lan-ok"
-wait_for "exit-node WAN egress persists when allow-lan=true" 10 \
+# TunnelVision check: injecting rogue 0.0.0.0/1 + 128.0.0.0/1 into `main` must NOT bypass exit tunnel.
+docker exec e2e-a ip -4 route replace 0.0.0.0/1 via "$DERP_IP"
+docker exec e2e-a ip -4 route replace 128.0.0.0/1 via "$DERP_IP"
+wait_for "exit-node WAN egress immune to rogue main 0/1+128/1 (TunnelVision)" 10 \
   port_answers e2e-a 198.51.100.42 18083 "exit_src=$B_LAN_IP"
+docker exec e2e-a ip -4 route del 0.0.0.0/1 via "$DERP_IP"
+docker exec e2e-a ip -4 route del 128.0.0.0/1 via "$DERP_IP"
 if [ "$(docker exec e2e-a dig @100.100.100.100 +time=2 +tries=1 +short upstream.example A | tr -d '\r\n')" = "198.51.100.42" ]; then
   say "ok: PeerAPI DoH delegation persists when allow-lan=true"
 else

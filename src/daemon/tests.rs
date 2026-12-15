@@ -1016,6 +1016,32 @@ async fn ensure_socket_available_rejects_world_writable_non_sticky_parent() {
     drop(std::fs::remove_dir_all(&dir));
 }
 
+#[tokio::test]
+async fn ensure_socket_available_allows_owner_0775_parent_and_rejects_untrusted_uid() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ks_uid_{}_{}", std::process::id(), nanos % 10_000));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let sock = dir.join("k.sock");
+
+    // Group-writable (0o775, non-world-writable) parent owned by euid must remain valid (CI umask 0002).
+    ensure_socket_available(&sock).await.unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    assert!(is_trusted_existing_ipc_socket(&sock).unwrap());
+    drop(listener);
+    assert!(!is_trusted_existing_ipc_socket(&dir).unwrap());
+    assert!(!is_authorized_ipc_uid(
+        current_euid().saturating_add(1).max(1),
+        current_euid()
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
 #[test]
 fn ipc_request_timeout_gives_up_and_set_165s_budget() {
     assert_eq!(

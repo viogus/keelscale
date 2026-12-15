@@ -689,12 +689,24 @@ pub(crate) fn populate_v6_routes(
 /// control state), the host layer installs **no** resolver rather than a global one (matching Go
 /// `manager_darwin.go`, which writes zero `/etc/resolver/*` files and never a primary resolver). See
 /// the `match_domains.is_empty()` guard in `ts_host_net`'s macOS `apply_dns`.
+#[cfg(test)]
 pub(crate) fn host_dns_from_dns_config(
     dns: Option<&ts_control::DnsConfig>,
     if_name: String,
     accept_dns: bool,
 ) -> ts_host_net::HostDns {
+    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, false)
+}
+
+pub(crate) fn host_dns_from_dns_config_with_exit(
+    dns: Option<&ts_control::DnsConfig>,
+    if_name: String,
+    accept_dns: bool,
+    exit_node_configured: bool,
+) -> ts_host_net::HostDns {
+    let exit_global_dns = accept_dns && exit_node_configured;
     let magic_dns = accept_dns && matches!(dns, Some(d) if d.magic_dns);
+    let quad100_enabled = exit_global_dns || magic_dns;
     let (match_domains, route_only_domains) = if let Some(d) = dns.filter(|_| magic_dns) {
         // Search domains first, then any split-DNS route suffix not already covered, deduped while
         // preserving order (Go `MatchDomains` = SearchDomains ∪ Routes keys). The route keys are
@@ -732,16 +744,17 @@ pub(crate) fn host_dns_from_dns_config(
 
     ts_host_net::HostDns {
         if_name,
-        // Point the host resolver at the MagicDNS service IP when MagicDNS is enabled; the UP pump
-        // intercepts quad-100/UDP/53 in the datapath and answers in-process. Empty (no-op) when
-        // MagicDNS is off — never point at a dead address.
-        nameservers: if magic_dns {
+        // Point the host resolver at the MagicDNS service IP when MagicDNS OR active exit-node
+        // global DNS capture is enabled; the UP pump intercepts quad-100 in the datapath and
+        // delegates/answers in-process. Empty (no-op) when disabled.
+        nameservers: if quad100_enabled {
             vec![MAGIC_DNS_IP]
         } else {
             vec![]
         },
         match_domains,
         route_only_domains,
+        exit_global_dns,
     }
 }
 
@@ -862,7 +875,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             *view = Arc::new(rebuild_dns_view(env, &msg, view));
         });
         let effective_dns_cfg = self.dns_view.borrow().cfg.clone();
-        let magic_dns_route = effective_dns_cfg.magic_dns;
+        let magic_dns_route = effective_dns_cfg.magic_dns
+            || (self.env.accept_dns() && self.env.exit_node().is_some());
 
         // Before the TUN device is built we need a self-node; do not consume the overlay channels
         // on a node-less delta.
@@ -998,9 +1012,14 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // fresh `StateUpdate`: the self node, the (stable) interface name, and the MagicDNS bool.
         self.self_node = Some(Arc::new(self_node.clone()));
         self.if_name = Some(if_name.clone());
-        let desired_dns = host_dns_from_dns_config(Some(&effective_dns_cfg), if_name, accept_dns);
-        let disabling_dns =
-            desired_dns.nameservers.is_empty() || desired_dns.match_domains.is_empty();
+        let desired_dns = host_dns_from_dns_config_with_exit(
+            Some(&effective_dns_cfg),
+            if_name,
+            accept_dns,
+            self.env.exit_node().is_some(),
+        );
+        let disabling_dns = desired_dns.nameservers.is_empty()
+            || (!desired_dns.exit_global_dns && desired_dns.match_domains.is_empty());
         if !disabling_dns {
             self.dns_may_point_at_quad100 = true;
         }
@@ -1421,10 +1440,14 @@ impl TunActor {
             self.self_node.as_ref(),
             self.if_name.as_ref(),
         ) {
-            let desired_dns =
-                host_dns_from_dns_config(Some(effective_dns_cfg), if_name.clone(), accept_dns);
-            let disabling_dns =
-                desired_dns.nameservers.is_empty() || desired_dns.match_domains.is_empty();
+            let desired_dns = host_dns_from_dns_config_with_exit(
+                Some(effective_dns_cfg),
+                if_name.clone(),
+                accept_dns,
+                self.env.exit_node().is_some(),
+            );
+            let disabling_dns = desired_dns.nameservers.is_empty()
+                || (!desired_dns.exit_global_dns && desired_dns.match_domains.is_empty());
             if disabling_dns && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns)) {
                 match guard.0.apply_dns(&desired_dns) {
                     Ok(()) => {
@@ -1445,7 +1468,9 @@ impl TunActor {
                 }
             }
 
-            let route_magic_dns = effective_dns_cfg.magic_dns || self.dns_may_point_at_quad100;
+            let route_magic_dns = effective_dns_cfg.magic_dns
+                || (accept_dns && self.env.exit_node().is_some())
+                || self.dns_may_point_at_quad100;
             let one_cgnat_route = one_cgnat_route_for(self_node, if_name);
             let accept_routes = self.env.accept_routes();
             let mut routes = host_routes_from_node(

@@ -11,6 +11,18 @@ use zeroize::Zeroize as _;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/keelscale/keelscaled.sock";
 
+/// Effective UID of the current process.
+pub(crate) fn current_euid() -> u32 {
+    // SAFETY: `libc::geteuid()` takes no arguments, has no pointer preconditions,
+    // and reads the calling process's effective UID from the kernel.
+    unsafe { libc::geteuid() }
+}
+
+/// Whether an IPC peer or socket/parent owner UID is trusted (root or our own effective UID).
+pub(crate) fn is_authorized_ipc_uid(peer_uid: u32, caller_uid: u32) -> bool {
+    peer_uid == 0 || peer_uid == caller_uid
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum IpcRequest {
     Version,
@@ -316,6 +328,22 @@ pub async fn send_request_with_timeout(
                 socket_path_buf.display()
             )
         })?;
+
+        #[cfg(unix)]
+        {
+            let cred = stream
+                .peer_cred()
+                .map_err(|e| format!("inspect keelscaled socket peer credentials: {e}"))?;
+            let caller_euid = current_euid();
+            if !is_authorized_ipc_uid(cred.uid(), caller_euid) {
+                return Err(format!(
+                    "refusing IPC connection to {}: peer uid {} is neither root (0) nor caller uid {}",
+                    socket_path_buf.display(),
+                    cred.uid(),
+                    caller_euid
+                ));
+            }
+        }
 
         let (reader, mut writer) = stream.into_split();
         writer

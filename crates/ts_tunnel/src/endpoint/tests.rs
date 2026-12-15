@@ -2514,3 +2514,173 @@ fn set_node_key_rekeys_both_directions_and_reclaims_sessions() {
         Some([pad16(b"a-to-b-v3")].as_slice())
     );
 }
+
+#[test]
+fn receive_rekey_does_not_clobber_in_flight_initiation() {
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"init");
+
+    // Start an in-flight handshake initiation from A while the session is active.
+    let before_ids = a_ep.session_id_count();
+    let peer_a = a_ep.peers.get_mut(&a_peer).unwrap();
+    peer_a.start_handshake(&mut a_ep.state, &mut EventResult::default(), false);
+    let in_flight_id = peer_a
+        .handshake
+        .initiated_session_id()
+        .expect("initiation should be in flight");
+    assert_eq!(a_ep.session_id_count(), before_ids + 1);
+
+    // B sends an authenticated packet on the established keypair, delivered to A at +170s
+    // (past REKEY_AFTER_TIME_RECEIVING = 165s, still before REJECT_AFTER_TIME = 180s).
+    let b_sent = b_ep.send(HashMap::from([(
+        b_peer,
+        vec![PacketMut::from(&b"late-inbound"[..])],
+    )]));
+    let mut b_pkt = only_to_peer(&b_sent.to_peers, b_peer, "B inbound data");
+    let hdr_sid = match crate::messages::Message::try_from(b_pkt[0].as_ref()).unwrap() {
+        crate::messages::Message::TransportDataHeader(h) => h.receiver_id,
+        _ => panic!("expected transport data"),
+    };
+
+    let mut out = RecvResult::default();
+    let peer_a = a_ep.peers.get_mut(&a_peer).unwrap();
+    peer_a.recv_transport_data_at(
+        &mut a_ep.state,
+        hdr_sid,
+        std::mem::take(&mut b_pkt),
+        Instant::now() + crate::session::REKEY_AFTER_TIME_RECEIVING + StdDuration::from_secs(5),
+        &mut out,
+    );
+    assert!(
+        !out.to_local.is_empty(),
+        "packet past 165s must still decrypt locally"
+    );
+    assert!(
+        out.to_peers.is_empty(),
+        "receive-path rekey must not start a duplicate initiation while one is in flight"
+    );
+    assert_eq!(peer_a.handshake.initiated_session_id(), Some(in_flight_id));
+    assert_eq!(a_ep.session_id_count(), before_ids + 1);
+}
+
+#[test]
+fn handshake_timeout_during_simultaneous_initiation_preserves_responder_slot() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    // Simultaneous initiation: both A and B send msg1.
+    let init_a = only_to_peer(
+        &a_ep
+            .send(HashMap::from([(
+                a_peer,
+                vec![PacketMut::from(&b"a-msg"[..])],
+            )]))
+            .to_peers,
+        a_peer,
+        "A init",
+    );
+    let init_b = only_to_peer(
+        &b_ep
+            .send(HashMap::from([(
+                b_peer,
+                vec![PacketMut::from(&b"b-msg"[..])],
+            )]))
+            .to_peers,
+        b_peer,
+        "B init",
+    );
+
+    // Both respond; A holds both initiator and tentative responder ids (2 ids total).
+    let _resp_to_a = b_ep.recv(init_a);
+    let resp_to_b = only_to_peer(&a_ep.recv(init_b).to_peers, a_peer, "A response to B");
+    assert_eq!(a_ep.session_id_count(), 2);
+
+    // Drop resp_to_a so A's initiator times out and retries. Even after HandshakeTimeout fires,
+    // A's tentative responder slot MUST stay intact so B's confirming transport packet converges!
+    drop(a_ep.dispatch_events(Instant::now() + REKEY_TIMEOUT * 2));
+    assert!(
+        a_ep.peers
+            .get(&a_peer)
+            .unwrap()
+            .handshake
+            .responded_session_id()
+            .is_some(),
+        "initiator timeout must leave tentative responder slot intact"
+    );
+    assert_eq!(
+        a_ep.session_id_count(),
+        2,
+        "A should hold 1 fresh retry initiator id + 1 preserved responder id"
+    );
+
+    let b_confirm = only_to_peer(&b_ep.recv(resp_to_b).to_peers, b_peer, "B confirm");
+    let a_got = a_ep.recv(b_confirm);
+    assert_eq!(
+        a_got.to_local.get(&a_peer).map(|p| p.as_slice()),
+        Some([pad16(b"b-msg")].as_slice()),
+        "B's confirming transport packet must converge through A's preserved responder session"
+    );
+}
+
+#[test]
+fn expired_keepalive_clears_handle_so_future_sessions_rearm_keepalives() {
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"init");
+
+    // B sends real data -> A arms reactive keepalive.
+    let inbound1 = only_to_peer(
+        &b_ep
+            .send(HashMap::from([(b_peer, vec![PacketMut::from(&b"p1"[..])])]))
+            .to_peers,
+        b_peer,
+        "B -> A data 1",
+    );
+    drop(a_ep.recv(inbound1));
+    {
+        let peer_a = a_ep.peers.get(&a_peer).unwrap();
+        assert!(peer_a.keepalive.is_some());
+        if let SessionState::Active { send, .. } = &peer_a.session {
+            send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES);
+        } else {
+            panic!("expected Active session");
+        }
+    }
+
+    // Fire the keepalive while send session is expired: it skips sending AND must clear keepalive.
+    let ka_res =
+        a_ep.dispatch_events(Instant::now() + KEEPALIVE_TIMEOUT + StdDuration::from_secs(2));
+    assert!(ka_res.to_peers.is_empty());
+    assert!(
+        a_ep.peers.get(&a_peer).unwrap().keepalive.is_none(),
+        "spent keepalive handle must be cleared even when session is expired"
+    );
+
+    // Force a fresh rekey via outbound send so A has a healthy session again, then confirm
+    // subsequent inbound traffic re-arms reactive keepalives cleanly.
+    let init2 = only_to_peer(
+        &a_ep
+            .send(HashMap::from([(
+                a_peer,
+                vec![PacketMut::from(&b"rekey"[..])],
+            )]))
+            .to_peers,
+        a_peer,
+        "A rekey init",
+    );
+    let resp2 = only_to_peer(&b_ep.recv(init2).to_peers, b_peer, "B rekey resp");
+    let confirm2 = only_to_peer(&a_ep.recv(resp2).to_peers, a_peer, "A rekey confirm");
+    drop(b_ep.recv(confirm2));
+
+    let inbound2 = only_to_peer(
+        &b_ep
+            .send(HashMap::from([(b_peer, vec![PacketMut::from(&b"p2"[..])])]))
+            .to_peers,
+        b_peer,
+        "B -> A data 2",
+    );
+    let got2 = a_ep.recv(inbound2);
+    assert!(!got2.to_local.is_empty());
+    assert!(
+        a_ep.peers.get(&a_peer).unwrap().keepalive.is_some(),
+        "reactive keepalive must re-arm cleanly after a prior expired keepalive skip"
+    );
+}

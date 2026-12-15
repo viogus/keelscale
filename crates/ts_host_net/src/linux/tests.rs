@@ -62,7 +62,7 @@ fn exit_node_lan_suppression_policy_matrix() {
     assert!(should_suppress_main_non_default(false, false));
     assert!(should_suppress_main_non_default(false, true));
     assert!(!should_suppress_main_non_default(true, false));
-    assert!(should_suppress_main_non_default(true, true));
+    assert!(!should_suppress_main_non_default(true, true));
 }
 
 #[cfg(target_os = "linux")]
@@ -911,20 +911,55 @@ fn exit_node_lan_throw_blackhole_and_allow_lan_toggle() {
         );
     }
 
-    // Now toggle allow_lan_access = true -> installs 5260, removes 5266/5267 and throws.
+    // Now toggle allow_lan_access = true -> rule 5260 stays ABSENT (TunnelVision protection),
+    // post-table 5266/5267 stay active, and table 5280 gains RFC 1918 + link-local + local_subnets
+    // `throw` routes (falling through to 5266). Leaving exit mode completely removes throws/5266/5267
+    // and restores non-exit rule 5260.
     let mut exit_allow_lan = exit_no_lan;
     exit_allow_lan.exit_node_allow_lan_access = true;
     core.apply_routes(&exit_allow_lan).unwrap();
     let rules2 = backend.rules();
     for fam in [IpFamily::V4, IpFamily::V6] {
-        assert!(rules2.iter().any(|r| r.matches(&rule_suppress_main(fam))));
+        assert!(!rules2.iter().any(|r| r.matches(&rule_suppress_main(fam))));
         assert!(
-            !rules2
+            rules2
                 .iter()
                 .any(|r| r.matches(&rule_post_table_suppress_main(fam)))
         );
         assert!(
-            !rules2
+            rules2
+                .iter()
+                .any(|r| r.matches(&rule_post_table_unreachable(fam)))
+        );
+    }
+    let routes2 = backend.routes_in_table(5280);
+    for expected_throw in [
+        IpPrefix::V4("10.0.0.0/8".parse().unwrap()),
+        IpPrefix::V4("172.16.0.0/12".parse().unwrap()),
+        IpPrefix::V4("192.168.0.0/16".parse().unwrap()),
+        IpPrefix::V4("169.254.0.0/16".parse().unwrap()),
+        IpPrefix::V4("192.168.10.0/24".parse().unwrap()),
+        IpPrefix::V6("fe80::/10".parse().unwrap()),
+        IpPrefix::V6("fd00:10::/64".parse().unwrap()),
+    ] {
+        assert!(
+            routes2.contains(&(expected_throw, RouteAction::Throw)),
+            "missing allow-LAN throw route {expected_throw:?} in {routes2:?}"
+        );
+    }
+
+    // Leaving exit mode completely clears all throw/blackhole routes and restores non-exit 5260.
+    core.apply_routes(&base_routes()).unwrap();
+    let rules3 = backend.rules();
+    for fam in [IpFamily::V4, IpFamily::V6] {
+        assert!(rules3.iter().any(|r| r.matches(&rule_suppress_main(fam))));
+        assert!(
+            !rules3
+                .iter()
+                .any(|r| r.matches(&rule_post_table_suppress_main(fam)))
+        );
+        assert!(
+            !rules3
                 .iter()
                 .any(|r| r.matches(&rule_post_table_unreachable(fam)))
         );
@@ -1427,9 +1462,11 @@ fn ensure_policy_rules_midway_rule_del_failure_restores_5267_before_removing_526
         }));
     }
 
-    let mut exit_allow_lan = exit_no_lan;
-    exit_allow_lan.exit_node_allow_lan_access = true;
-    assert!(core.apply_routes(&exit_allow_lan).is_err());
+    let non_exit = HostRoutes {
+        routed_v6: Vec::new(),
+        ..base_routes()
+    };
+    assert!(core.apply_routes(&non_exit).is_err());
 
     let rules = backend.rules();
     assert!(
@@ -1776,9 +1813,9 @@ fn preflight_conflict_on_add_prevents_wildcard_rollback_and_undeletable_5267() {
         }));
         st.fail_rule_del = Some(Box::new(|_, spec| spec.priority == 5267));
     }
-    let mut exit_allow_lan = exit_no_lan;
-    exit_allow_lan.exit_node_allow_lan_access = true;
-    assert!(c3.apply_routes(&exit_allow_lan).is_err());
+    let mut non_exit = base_routes();
+    non_exit.routed_v6.clear();
+    assert!(c3.apply_routes(&non_exit).is_err());
     assert!(
         b3.rules()
             .iter()
@@ -2800,9 +2837,6 @@ fn shadowed_5266_and_v6_preflight_conflict_detach_orphans_without_wedging() {
     )));
 
     c1.apply_routes(&base_routes()).unwrap();
-    let mut exit_allow_lan = exit_no_lan;
-    exit_allow_lan.exit_node_allow_lan_access = true;
-    c1.apply_routes(&exit_allow_lan).unwrap();
     assert_eq!(
         b1.rules()
             .iter()
@@ -2810,6 +2844,9 @@ fn shadowed_5266_and_v6_preflight_conflict_detach_orphans_without_wedging() {
             .count(),
         2
     );
+    let mut exit_allow_lan = exit_no_lan;
+    exit_allow_lan.exit_node_allow_lan_access = true;
+    assert!(c1.apply_routes(&exit_allow_lan).is_err());
 
     // 2. Crash-leftover V6 `5265` + stale V6 route + admin selector conflict at V6 `5260`:
     //    non-exit dual-stack `apply_routes` clears `desired_v6`, detaches orphaned V6 `5265`,
@@ -3462,7 +3499,7 @@ fn exit_allow_lan_v6_recovery_prunes_blackholes_behind_blocked_5265_and_fails_on
     exit_allow_lan.exit_node_allow_lan_access = true;
     exit_allow_lan.routed_v6.clear();
     c2.apply_routes(&exit_allow_lan).unwrap();
-    assert_eq!(c2.rules_v6_suppress_main, Some(true));
+    assert_eq!(c2.rules_v6_suppress_main, Some(false));
     assert_eq!(c2.installed_v6_blackholes, vec![v6_low, v6_high]);
 
     b2.0.lock().unwrap().fail_list_rules_if = Some(Box::new(|_, fam| fam == IpFamily::V6));
@@ -3506,11 +3543,9 @@ fn rollback_refuses_5267_when_critical_bypass_was_missing_and_dns_update_disappe
         s.family == IpFamily::V4 && s.priority == 5260
     }));
     let mut c1 = LinuxHostNetCore::new(b1.clone(), probe);
-    let mut exit_allow_lan = base_routes();
-    exit_allow_lan.exit_node_configured = true;
-    exit_allow_lan.exit_node_allow_lan_access = true;
-    exit_allow_lan.routed_v6.clear();
-    assert!(c1.apply_routes(&exit_allow_lan).is_err());
+    let mut non_exit = base_routes();
+    non_exit.routed_v6.clear();
+    assert!(c1.apply_routes(&non_exit).is_err());
     assert!(
         !b1.rules()
             .iter()
@@ -3591,9 +3626,11 @@ fn rollback_removes_added_5260_when_5267_unrestored_and_fails_closed_on_list_err
     b1.0.lock().unwrap().fail_rule_add = Some(Box::new(|_, s| {
         s.family == IpFamily::V4 && s.priority == 5260
     }));
-    let mut exit_allow_lan = exit_no_lan.clone();
-    exit_allow_lan.exit_node_allow_lan_access = true;
-    assert!(c1.apply_routes(&exit_allow_lan).is_err());
+    let non_exit = HostRoutes {
+        routed_v6: Vec::new(),
+        ..base_routes()
+    };
+    assert!(c1.apply_routes(&non_exit).is_err());
     assert!(
         !b1.rules()
             .iter()
@@ -3760,7 +3797,7 @@ fn ack_failed_route_del_reinstalls_missing_routes_from_live_dump_and_rolls_back_
     // If re-entering exit mode now fails midway (before rule commit), `!table_init` rollback
     // deletes the newly-installed `0.0.0.0/1` and `::/1` rather than keeping phantoms.
     b1.0.lock().unwrap().fail_rule_add = Some(Box::new(|_, s| {
-        s.family == IpFamily::V6 && s.priority == 5260
+        s.family == IpFamily::V6 && s.priority == 5267
     }));
     assert!(c1.apply_routes(&exit_v4).is_err());
     assert!(
@@ -4010,9 +4047,7 @@ fn rule_del_ack_failures_restore_deleted_bypasses_and_killswitch_on_rollback() {
     b3.0.lock().unwrap().fail_rule_del_ack = Some(Box::new(|_, s| {
         s.family == IpFamily::V4 && s.priority == 5266
     }));
-    let mut allow_lan = strict_lan;
-    allow_lan.exit_node_allow_lan_access = true;
-    assert!(c3.apply_routes(&allow_lan).is_err());
+    assert!(c3.apply_routes(&non_exit_v4).is_err());
     let r3 = b3.rules();
     assert!(
         r3.iter()
@@ -4695,9 +4730,9 @@ fn crash_recovery_allow_lan_5265_and_stuck_added_5266_or_5260_and_v6_v4_double_f
     b4.0.lock().unwrap().fail_rule_del = Some(Box::new(|_, s| {
         s.family == IpFamily::V4 && (s.priority == 5267 || s.priority == 5260)
     }));
-    let mut allow_lan = strict_v4;
-    allow_lan.exit_node_allow_lan_access = true;
-    assert!(c4.apply_routes(&allow_lan).is_err());
+    let mut non_exit = base_routes();
+    non_exit.routed_v6.clear();
+    assert!(c4.apply_routes(&non_exit).is_err());
     assert!(
         b4.rules()
             .iter()
@@ -5473,6 +5508,7 @@ fn resolvectl_domain_argv_scoped_prefixes_route_only_domains() {
         nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
         match_domains: vec!["tailnet.example.net".to_owned()],
         route_only_domains: vec!["~.".to_owned()],
+        exit_global_dns: false,
     };
     assert!(matches!(
         super::dns::apply_dns_with(&mut dns_if, &bad_dns, |_| Ok(true)),
@@ -5647,6 +5683,7 @@ fn openwrt_dnsmasq_discovery_render_apply_skip_and_rollback() {
             "corp.example.com".to_owned(),
         ],
         route_only_domains: vec!["corp.example.com".to_owned()],
+        exit_global_dns: false,
     };
     let rendered = super::dns::render_dnsmasq_split_dns_conf(&dns, true).unwrap();
     assert_eq!(
@@ -5686,6 +5723,7 @@ fn openwrt_dnsmasq_discovery_render_apply_skip_and_rollback() {
             "10.168.192.in-addr.arpa".to_owned(),
             "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".to_owned(),
         ],
+        exit_global_dns: false,
     };
     let rev_with_cgnat = super::dns::render_dnsmasq_split_dns_conf(&rev_dns, true).unwrap();
     assert_eq!(
@@ -5823,6 +5861,7 @@ fn sanitize_systemd_resolved_dns_strips_cgnat_rev_when_wan_uses_cgnat() {
             "100.100.in-addr.arpa".to_owned(),
             "corp.internal".to_owned(),
         ],
+        exit_global_dns: false,
     };
     let kept = super::dns::sanitize_systemd_resolved_dns(&dns, false);
     assert_eq!(kept.match_domains.len(), 4);
@@ -5890,4 +5929,83 @@ fn run_command_with_timeout_kills_stalled_child_promptly() {
     .unwrap_err();
     assert!(matches!(err, HostNetError::Dns(msg) if msg.contains("timed out")));
     assert!(started.elapsed() < std::time::Duration::from_millis(800));
+}
+
+#[test]
+fn attached_public_lan_creates_throw_routes_without_rule_5260_when_allow_lan_enabled() {
+    struct PublicLanProbe;
+    impl SysProbe for PublicLanProbe {
+        fn kernel_ipv6_enabled(&self) -> bool {
+            false
+        }
+        fn iface_ipv6_enabled(&self, _if_name: &str) -> bool {
+            false
+        }
+        fn attached_lan_v4(&self, _exclude_if_name: &str) -> Vec<Ipv4Net> {
+            vec!["198.51.100.0/24".parse().unwrap()]
+        }
+    }
+
+    let backend = FakeBackend::with_iface("keel0", 5);
+    let mut core = LinuxHostNetCore::new(backend.clone(), PublicLanProbe);
+    let mut exit_allow_lan = base_routes();
+    exit_allow_lan.exit_node_configured = true;
+    exit_allow_lan.exit_node_allow_lan_access = true;
+    exit_allow_lan.routed_v6.clear();
+    core.apply_routes(&exit_allow_lan).unwrap();
+
+    assert!(
+        !backend
+            .rules()
+            .iter()
+            .any(|r| r.matches(&rule_suppress_main(IpFamily::V4))),
+        "rule 5260 must remain absent in exit allow-LAN mode (TunnelVision defense)"
+    );
+    assert!(backend.routes_in_table(5280).contains(&(
+        IpPrefix::V4("198.51.100.0/24".parse().unwrap()),
+        RouteAction::Throw
+    )));
+}
+
+#[test]
+fn exit_global_dns_programs_default_route_tilde_dot_and_dnsmasq_no_resolv() {
+    let mut cmds = Vec::new();
+    let mut dns_if = None;
+    let global_dns = HostDns {
+        if_name: "keel0".to_owned(),
+        nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+        match_domains: vec!["tailnet.example.net".to_owned()],
+        route_only_domains: Vec::new(),
+        exit_global_dns: true,
+    };
+    super::dns::apply_dns_with(&mut dns_if, &global_dns, |argv| {
+        cmds.push(argv.to_vec());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        cmds,
+        vec![
+            vec!["--no-ask-password", "default-route", "keel0", "true"],
+            vec![
+                "--no-ask-password",
+                "domain",
+                "keel0",
+                "tailnet.example.net",
+                "~.",
+            ],
+            vec!["--no-ask-password", "dns", "keel0", "100.100.100.100"],
+        ]
+    );
+
+    let rendered = super::dns::render_dnsmasq_split_dns_conf(&global_dns, false).unwrap();
+    assert!(rendered.contains("no-resolv\n"));
+    assert!(rendered.contains("server=100.100.100.100\n"));
+
+    let split_only = HostDns {
+        exit_global_dns: false,
+        ..global_dns
+    };
+    let rendered_split = super::dns::render_dnsmasq_split_dns_conf(&split_only, false).unwrap();
+    assert!(!rendered_split.contains("no-resolv\n"));
 }

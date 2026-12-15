@@ -17,7 +17,7 @@ pub use body::{
     PeerGoneReason, PeerPresent, Ping, Pong, RecvPacket, Restarting, SendPacket, ServerInfo,
     ServerInfoPayload, ServerKey, WatchConns,
 };
-pub use codec::Codec;
+pub use codec::{Codec, ServerCodec};
 pub use error::Error;
 pub use frame_type::FrameType;
 pub use header::{Header, RawHeader};

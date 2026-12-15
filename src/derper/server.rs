@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{Read as _, Write as _},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     str::FromStr as _,
     sync::{
@@ -28,9 +28,9 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{FramedRead, FramedWrite};
 use ts_derp::frame::{
-    self, ClientInfo, ClientInfoPayload, Codec, FrameType, Magic, NotePreferred, PeerGone,
-    PeerGoneReason, Ping, Pong, PROTOCOL_VERSION, RawFrame, RecvPacket, SendPacket, ServerInfo,
-    ServerInfoPayload, ServerKey,
+    self, ClientInfo, ClientInfoPayload, Codec, FrameType, Magic, NotePreferred, PROTOCOL_VERSION,
+    PeerGone, PeerGoneReason, Ping, Pong, RawFrame, RecvPacket, SendPacket, ServerCodec,
+    ServerInfo, ServerInfoPayload, ServerKey,
 };
 use ts_disco_protocol::is_disco_message;
 use ts_keys::{DerpServerKeyPair, DerpServerPrivateKey, NodePublicKey};
@@ -44,6 +44,7 @@ use super::{
 };
 
 const MAX_TLS_HANDSHAKES: usize = 256;
+pub(crate) const MAX_HANDSHAKES_PER_IP: usize = 16;
 const MAX_ACTIVE_CLIENTS: usize = 512;
 const MAX_CONNS_PER_KEY: usize = 4;
 const MAX_SENT_TO_TRACKED: usize = 1024;
@@ -299,9 +300,9 @@ impl ClientSet {
         let entry = self.by_key.entry(key).or_default();
         if entry.conns.len() >= MAX_CONNS_PER_KEY {
             let evicted = entry.conns.remove(0);
-            let _ = evicted
-                .evict_tx
-                .send(Some("evicted oldest connection after reaching per-key limit"));
+            let _ = evicted.evict_tx.send(Some(
+                "evicted oldest connection after reaching per-key limit",
+            ));
         }
         entry.conns.push(handle);
     }
@@ -411,11 +412,34 @@ impl ClientSet {
     }
 }
 
+struct IpHandshakeGuard {
+    state: Arc<DerpServerState>,
+    ip: IpAddr,
+}
+
+impl Drop for IpHandshakeGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .state
+            .ip_handshakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 pub(crate) struct DerpServerState {
     keypair: DerpServerKeyPair,
     pub(crate) verifier: Arc<PeerVerifier>,
     handshake_sem: Arc<Semaphore>,
-    client_sem: Arc<Semaphore>,
+    ip_handshakes: Mutex<HashMap<IpAddr, usize>>,
+    pub(crate) client_sem: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     clients: Mutex<ClientSet>,
 }
@@ -426,10 +450,27 @@ impl DerpServerState {
             keypair,
             verifier,
             handshake_sem: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES)),
+            ip_handshakes: Mutex::new(HashMap::new()),
             client_sem: Arc::new(Semaphore::new(MAX_ACTIVE_CLIENTS)),
             next_conn_id: AtomicU64::new(1),
             clients: Mutex::new(ClientSet::default()),
         }
+    }
+
+    fn try_acquire_ip_handshake(self: &Arc<Self>, ip: IpAddr) -> Option<IpHandshakeGuard> {
+        let mut map = self
+            .ip_handshakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = map.entry(ip).or_insert(0);
+        if *count >= MAX_HANDSHAKES_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(IpHandshakeGuard {
+            state: Arc::clone(self),
+            ip,
+        })
     }
 
     fn alloc_conn_id(&self) -> u64 {
@@ -502,6 +543,12 @@ pub(crate) async fn run_accept_loop(
             drop(tcp);
             continue;
         };
+        let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
+            tracing::debug!(%peer_addr, "DERP per-IP handshake limit reached, dropping connection");
+            drop(hs_permit);
+            drop(tcp);
+            continue;
+        };
 
         drop(tcp.set_nodelay(true));
         let acceptor = tls_acceptor.clone();
@@ -509,7 +556,16 @@ pub(crate) async fn run_accept_loop(
         let conn_shutdown = shutdown_rx.clone();
 
         tokio::spawn(async move {
-            handle_tcp_conn(tcp, peer_addr, acceptor, st, hs_permit, conn_shutdown).await;
+            handle_tcp_conn(
+                tcp,
+                peer_addr,
+                acceptor,
+                st,
+                hs_permit,
+                ip_permit,
+                conn_shutdown,
+            )
+            .await;
         });
     }
 }
@@ -520,6 +576,7 @@ async fn handle_tcp_conn(
     tls_acceptor: TlsAcceptor,
     state: Arc<DerpServerState>,
     hs_permit: OwnedSemaphorePermit,
+    ip_permit: IpHandshakeGuard,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let upgraded = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -536,41 +593,30 @@ async fn handle_tcp_conn(
     {
         Ok(Ok(HttpAction::UpgradedDerp(stream))) => *stream,
         Ok(Ok(HttpAction::Served)) => {
-            drop(hs_permit);
+            drop((hs_permit, ip_permit));
             return;
         }
         Ok(Err(err)) => {
             tracing::debug!(%peer_addr, error = %err, "DERP TLS/HTTP connection closed");
-            drop(hs_permit);
+            drop((hs_permit, ip_permit));
             return;
         }
         Err(_) => {
             tracing::debug!(%peer_addr, "DERP TLS/HTTP handshake timed out");
-            drop(hs_permit);
+            drop((hs_permit, ip_permit));
             return;
         }
     };
 
-    drop(hs_permit);
-    let Ok(client_permit) = Arc::clone(&state.client_sem).try_acquire_owned() else {
-        tracing::warn!(%peer_addr, "DERP max active clients reached, rejecting upgrade");
-        return;
-    };
-
-    run_derp_session(upgraded, peer_addr, state, client_permit, shutdown_rx).await;
-}
-
-async fn run_derp_session(
-    io: PrefixedIo<tokio_rustls::server::TlsStream<TcpStream>>,
-    peer_addr: SocketAddr,
-    state: Arc<DerpServerState>,
-    _client_permit: OwnedSemaphorePermit,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let (rd, wr) = tokio::io::split(io);
-    let mut fr = FramedRead::new(rd, Codec);
+    let (rd, wr) = tokio::io::split(upgraded);
+    let mut fr = FramedRead::new(
+        rd,
+        ServerCodec::pre_auth(32 + 24 + MAX_CLIENT_INFO_CIPHERTEXT),
+    );
     let mut fw = FramedWrite::new(wr, Codec);
 
+    // Keep pre-auth permits held through ClientInfo authentication so unauthenticated clients
+    // stalled after `101 Switching Protocols` cannot consume `client_sem` active slots.
     let client_key = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         perform_derp_handshake(&mut fr, &mut fw, &state),
@@ -580,14 +626,51 @@ async fn run_derp_session(
         Ok(Ok(key)) => key,
         Ok(Err(err)) => {
             tracing::debug!(%peer_addr, error = %err, "DERP handshake rejected");
+            drop((hs_permit, ip_permit));
             return;
         }
         Err(_) => {
             tracing::debug!(%peer_addr, "DERP handshake timed out");
+            drop((hs_permit, ip_permit));
             return;
         }
     };
 
+    fr.decoder_mut().enter_established();
+    drop((hs_permit, ip_permit));
+
+    let Ok(client_permit) = Arc::clone(&state.client_sem).try_acquire_owned() else {
+        tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
+        return;
+    };
+
+    run_derp_session(
+        fr,
+        fw,
+        client_key,
+        peer_addr,
+        state,
+        client_permit,
+        shutdown_rx,
+    )
+    .await;
+}
+
+async fn run_derp_session(
+    mut fr: FramedRead<
+        tokio::io::ReadHalf<PrefixedIo<tokio_rustls::server::TlsStream<TcpStream>>>,
+        ServerCodec,
+    >,
+    mut fw: FramedWrite<
+        tokio::io::WriteHalf<PrefixedIo<tokio_rustls::server::TlsStream<TcpStream>>>,
+        Codec,
+    >,
+    client_key: NodePublicKey,
+    peer_addr: SocketAddr,
+    state: Arc<DerpServerState>,
+    _client_permit: OwnedSemaphorePermit,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let conn_id = state.alloc_conn_id();
     let (send_tx, mut send_rx) = mpsc::channel::<OutboundPacket>(DATA_QUEUE_CAP);
     let (disco_tx, mut disco_rx) = mpsc::channel::<OutboundPacket>(DISCO_QUEUE_CAP);
@@ -767,7 +850,9 @@ async fn run_derp_session(
         match f.header.typ {
             FrameType::SendPacket => {
                 if let Some((hdr, _)) = f.as_type::<SendPacket>() {
-                    let payload = owned.raw_body.slice(32..);
+                    // Detached exact-sized copy avoids pinning an oversized `BytesMut` slab
+                    // inside stalled receivers' queues.
+                    let payload = Bytes::copy_from_slice(&owned.raw_body[32..]);
                     let mut set = state
                         .clients
                         .lock()
@@ -806,7 +891,7 @@ async fn run_derp_session(
 }
 
 async fn perform_derp_handshake<R, W>(
-    fr: &mut FramedRead<R, Codec>,
+    fr: &mut FramedRead<R, ServerCodec>,
     fw: &mut FramedWrite<W, Codec>,
     state: &DerpServerState,
 ) -> Result<NodePublicKey, DerperError>

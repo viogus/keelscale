@@ -169,7 +169,12 @@ pub(crate) fn discover_openwrt_dnsmasq_conf_dirs_at(
                 let Some(rest) = code.strip_prefix("conf-dir=") else {
                     continue;
                 };
-                let dir_part = rest.split(',').next().unwrap_or("").trim().trim_end_matches('/');
+                let dir_part = rest
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('/');
                 if !dir_part.is_empty() {
                     push_if_safe(&mut out, Path::new(dir_part));
                 }
@@ -193,6 +198,14 @@ fn is_reverse_arpa_domain(dom: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+pub(crate) fn dns_is_disabled(dns: &HostDns) -> bool {
+    dns.nameservers.is_empty()
+        || (!dns.exit_global_dns
+            && dns.match_domains.is_empty()
+            && dns.route_only_domains.is_empty())
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn sanitize_systemd_resolved_dns(dns: &HostDns, has_other_cgnat: bool) -> HostDns {
     if !has_other_cgnat {
         return dns.clone();
@@ -212,6 +225,7 @@ pub(crate) fn sanitize_systemd_resolved_dns(dns: &HostDns, has_other_cgnat: bool
             .filter(|d| !crate::is_cgnat_rev_arpa_domain(d))
             .cloned()
             .collect(),
+        exit_global_dns: dns.exit_global_dns,
     }
 }
 
@@ -314,6 +328,12 @@ pub(crate) fn render_dnsmasq_split_dns_conf(
     if include_cgnat_rev {
         for ns in &dns.nameservers {
             let _ = writeln!(out, "rev-server=100.64.0.0/10,{ns}");
+        }
+    }
+    if dns.exit_global_dns {
+        out.push_str("no-resolv\n");
+        for ns in &dns.nameservers {
+            let _ = writeln!(out, "server={ns}");
         }
     }
     Ok(out)
@@ -441,10 +461,7 @@ pub(crate) fn apply_openwrt_dnsmasq_at<F>(
 where
     F: FnMut() -> Result<(), HostNetError>,
 {
-    if dns.nameservers.is_empty()
-        || (dns.match_domains.is_empty() && dns.route_only_domains.is_empty())
-        || conf_dirs.is_empty()
-    {
+    if dns_is_disabled(dns) || conf_dirs.is_empty() {
         return remove_openwrt_dnsmasq_files_with(dnsmasq_files, reload);
     }
 
@@ -483,32 +500,29 @@ where
     }
 
     let mut undo_log: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    let rollback_and_prune =
-        |undo_log: Vec<(PathBuf, Option<Vec<u8>>)>,
-         tracked: &mut Vec<PathBuf>,
-         reload_fn: &mut F| {
-            let mut rolled = false;
-            for (path, prev) in undo_log.into_iter().rev() {
-                match prev {
-                    Some(bytes) => {
-                        if write_atomic_0644_nofollow(&path, &bytes).is_ok() {
-                            rolled = true;
-                        }
+    let rollback_and_prune = |undo_log: Vec<(PathBuf, Option<Vec<u8>>)>,
+                              tracked: &mut Vec<PathBuf>,
+                              reload_fn: &mut F| {
+        let mut rolled = false;
+        for (path, prev) in undo_log.into_iter().rev() {
+            match prev {
+                Some(bytes) => {
+                    if write_atomic_0644_nofollow(&path, &bytes).is_ok() {
+                        rolled = true;
                     }
-                    None => {
-                        if remove_non_symlink_file(&path).unwrap_or(false) {
-                            rolled = true;
-                        }
+                }
+                None => {
+                    if remove_non_symlink_file(&path).unwrap_or(false) {
+                        rolled = true;
                     }
                 }
             }
-            if rolled {
-                drop(reload_fn());
-            }
-            tracked.retain(|p| {
-                std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())
-            });
-        };
+        }
+        if rolled {
+            drop(reload_fn());
+        }
+        tracked.retain(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()));
+    };
 
     for target in &desired_paths {
         let prev = match std::fs::symlink_metadata(target) {
@@ -613,12 +627,10 @@ where
     F: FnMut(&[String]) -> Result<bool, HostNetError>,
 {
     // Fail-closed: revert any prior scoped DNS config and return cleanly when MagicDNS /
-    // `--accept-dns` is disabled OR when there are no match domains to scope to (never
-    // install a domain-less global DNS route that captures non-tailnet lookups).
-    if dns.nameservers.is_empty()
-        || (dns.match_domains.is_empty() && dns.route_only_domains.is_empty())
-    {
-        if dns.match_domains.is_empty()
+    // `--accept-dns` is disabled OR when neither split match domains nor exit global DNS is enabled.
+    if dns_is_disabled(dns) {
+        if !dns.exit_global_dns
+            && dns.match_domains.is_empty()
             && dns.route_only_domains.is_empty()
             && !dns.nameservers.is_empty()
         {
@@ -646,13 +658,12 @@ where
     if dns_if.as_deref().is_some_and(|prev| prev != dns.if_name) {
         revert_dns_if(dns_if, &mut run)?;
     }
-    // Configure split-DNS scoping BEFORE registering nameservers so systemd-resolved
-    // never briefly treats the interface as a default route for non-tailnet queries.
-    // A missing `resolvectl` in trusted admin paths is a graceful no-op + warn-once on hosts
-    // without systemd-resolved (OpenWrt, Alpine, etc.): if this interface already has active
-    // split-DNS, failing to update must surface an error so stale domains/nameservers are never
-    // silently retained.
-    if !run(&resolvectl_default_route_argv(&dns.if_name, false))? {
+    // Configure default-route scoping BEFORE registering nameservers so systemd-resolved matches
+    // the active non-exit (split-only) vs exit (global capture) policy cleanly.
+    if !run(&resolvectl_default_route_argv(
+        &dns.if_name,
+        dns.exit_global_dns,
+    ))? {
         if let Some(active_if) = dns_if.as_deref() {
             return Err(HostNetError::Dns(format!(
                 "resolvectl disappeared while updating split-DNS on {active_if}"
@@ -675,11 +686,15 @@ where
     *warned_missing_resolvectl = false;
     *dns_if = Some(dns.if_name.clone());
     let mut apply_rest = || -> Result<(), HostNetError> {
-        if !run(&resolvectl_domain_argv_scoped(
+        let mut domain_argv = resolvectl_domain_argv_scoped(
             &dns.if_name,
             &dns.match_domains,
             &dns.route_only_domains,
-        ))? {
+        );
+        if dns.exit_global_dns {
+            domain_argv.push("~.".to_owned());
+        }
+        if !run(&domain_argv)? {
             return Err(HostNetError::Dns(
                 "resolvectl disappeared before split-DNS domain step".to_owned(),
             ));
@@ -757,6 +772,18 @@ pub(super) mod imp {
 
         fn lo_ipv6_enabled(&self) -> bool {
             lo_ipv6_enabled()
+        }
+
+        fn attached_lan_v4(&self, exclude_if_name: &str) -> Vec<ipnet::Ipv4Net> {
+            if_addrs::get_if_addrs()
+                .map(|ifaces| super::super::attached_lan_v4_from_ifaces(&ifaces, exclude_if_name))
+                .unwrap_or_default()
+        }
+
+        fn attached_lan_v6(&self, exclude_if_name: &str) -> Vec<ipnet::Ipv6Net> {
+            if_addrs::get_if_addrs()
+                .map(|ifaces| super::super::attached_lan_v6_from_ifaces(&ifaces, exclude_if_name))
+                .unwrap_or_default()
         }
     }
 
@@ -879,8 +906,7 @@ pub(super) mod imp {
         }
 
         fn apply_dns_inner(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
-            let disabled = dns.nameservers.is_empty()
-                || (dns.match_domains.is_empty() && dns.route_only_domains.is_empty());
+            let disabled = super::dns_is_disabled(dns);
             let first_disabled_cleanup = disabled && !self.reconciled_initial_dns_cleanup;
 
             if self.dns_if.is_some()
@@ -930,8 +956,8 @@ pub(super) mod imp {
                 );
             }
             if !conf_dirs.is_empty() || !self.dnsmasq_files.is_empty() {
-                let include_cgnat_rev = !disabled
-                    && !crate::has_cgnat_interface(&dns.if_name).unwrap_or(true);
+                let include_cgnat_rev =
+                    !disabled && !crate::has_cgnat_interface(&dns.if_name).unwrap_or(true);
                 apply_openwrt_dnsmasq_at(
                     &conf_dirs,
                     &mut self.dnsmasq_files,
@@ -1008,8 +1034,10 @@ pub(super) mod imp {
             && !conf_dirs.is_empty()
         {
             let filename = format!("keelscale-{if_name}.conf");
-            let mut stale: Vec<std::path::PathBuf> =
-                conf_dirs.into_iter().map(|dir| dir.join(&filename)).collect();
+            let mut stale: Vec<std::path::PathBuf> = conf_dirs
+                .into_iter()
+                .map(|dir| dir.join(&filename))
+                .collect();
             teardown_openwrt_dnsmasq_at(&mut stale, reload_openwrt_dnsmasq);
         }
     }

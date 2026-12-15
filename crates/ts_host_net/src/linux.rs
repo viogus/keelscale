@@ -213,13 +213,18 @@ pub(crate) fn resolvectl_revert_argv(if_name: &str) -> Vec<String> {
     ]
 }
 
-/// Keep `pref 5260 (table main suppress_prefixlength 0)` active when either no exit-node
-/// default route is active OR the user explicitly allows LAN access while using an exit node.
+/// Keep `pref 5260 (table main suppress_prefixlength 0)` active ONLY in non-exit mode.
+///
+/// In exit mode (`has_exit_default == true`), even when `--exit-node-allow-lan-access=true`,
+/// rule `5265 (lookup 5280)` always takes precedence over `main` so rogue DHCP Option 121 routes
+/// (`0.0.0.0/1`, `128.0.0.0/1`, `100.64.0.0/10`, etc.) in `main` cannot bypass the exit tunnel
+/// (`CVE-2024-3661` / TunnelVision). Local LAN exceptions are expressed as explicit `RTN_THROW`
+/// routes in `table 5280` that fall through to `pref 5266`.
 pub(crate) fn should_suppress_main_non_default(
     has_exit_default: bool,
-    exit_node_allow_lan_access: bool,
+    _exit_node_allow_lan_access: bool,
 ) -> bool {
-    !has_exit_default || exit_node_allow_lan_access
+    !has_exit_default
 }
 
 /// Compute how many leading rules matching `spec` exactly (`FibRule::matches`) can be deleted via
@@ -258,6 +263,97 @@ pub(crate) trait SysProbe: Send + Sync {
     fn lo_ipv6_enabled(&self) -> bool {
         self.kernel_ipv6_enabled()
     }
+    /// Non-tailnet attached IPv4 interface prefixes for `--exit-node-allow-lan-access=true`
+    /// `RTN_THROW` carve-outs inside `table 5280`.
+    fn attached_lan_v4(&self, _exclude_if_name: &str) -> Vec<Ipv4Net> {
+        Vec::new()
+    }
+    /// Non-tailnet attached IPv6 interface prefixes for `--exit-node-allow-lan-access=true`
+    /// `RTN_THROW` carve-outs inside `table 5280`.
+    fn attached_lan_v6(&self, _exclude_if_name: &str) -> Vec<Ipv6Net> {
+        Vec::new()
+    }
+}
+
+/// Extract safe locally attached IPv4 LAN interface prefixes (`8 <= plen < 32`, excluding
+/// loopback, CGNAT overlapping `100.64.0.0/10`, `0/8`, multicast, and `240/4`) for `RTN_THROW`
+/// rules when `--exit-node-allow-lan-access=true`.
+pub(crate) fn attached_lan_v4_from_ifaces(
+    ifaces: &[if_addrs::Interface],
+    exclude_if_name: &str,
+) -> Vec<Ipv4Net> {
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.name == exclude_if_name || !iface.is_oper_up() {
+            continue;
+        }
+        let if_addrs::IfAddr::V4(v4) = &iface.addr else {
+            continue;
+        };
+        if v4.prefixlen < 8 || v4.prefixlen >= 32 {
+            continue;
+        }
+        let Ok(raw) = Ipv4Net::new(v4.ip, v4.prefixlen) else {
+            continue;
+        };
+        let net = raw.trunc();
+        let addr = net.network();
+        let o0 = addr.octets()[0];
+        if addr.is_loopback()
+            || addr.is_unspecified()
+            || addr.is_multicast()
+            || o0 == 0
+            || o0 >= 240
+            || crate::CGNAT_RANGE.contains(&addr)
+            || net.contains(&crate::CGNAT_RANGE.network())
+        {
+            continue;
+        }
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
+}
+
+/// Extract safe locally attached IPv6 LAN interface prefixes (`16 <= plen < 128`, excluding
+/// loopback, unspecified, multicast, and Tailscale `fd7a:115c:a1e0::/48`) for `RTN_THROW`
+/// rules when `--exit-node-allow-lan-access=true`.
+pub(crate) fn attached_lan_v6_from_ifaces(
+    ifaces: &[if_addrs::Interface],
+    exclude_if_name: &str,
+) -> Vec<Ipv6Net> {
+    const TAILSCALE_ULA: Ipv6Net =
+        Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.name == exclude_if_name || !iface.is_oper_up() {
+            continue;
+        }
+        let if_addrs::IfAddr::V6(v6) = &iface.addr else {
+            continue;
+        };
+        if v6.prefixlen < 16 || v6.prefixlen >= 128 {
+            continue;
+        }
+        let Ok(raw) = Ipv6Net::new(v6.ip, v6.prefixlen) else {
+            continue;
+        };
+        let net = raw.trunc();
+        let addr = net.network();
+        if addr.is_loopback()
+            || addr.is_unspecified()
+            || addr.is_multicast()
+            || TAILSCALE_ULA.contains(&addr)
+            || net.contains(&TAILSCALE_ULA.network())
+        {
+            continue;
+        }
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
 }
 
 /// Platform-independent Linux host routing & RPDB state machine driven over [`NetlinkBackend`].

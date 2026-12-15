@@ -1,12 +1,12 @@
 use std::time::Instant;
 
+use crate::scheduler::Handle;
 use aead::AeadInPlace;
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::SimpleHkdf;
 use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 use ts_packet::PacketMut;
-use crate::scheduler::Handle;
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::{
@@ -239,18 +239,23 @@ impl ReceivedHandshake {
         // by this point the X25519 work below has already been judged worth doing.
         let peer_ephemeral = x25519_dalek::PublicKey::from(pkt.ephemeral_pub);
         let my_static_dalek = x25519_dalek::StaticSecret::from(&my_static.private);
+        let es = my_static_dalek.diffie_hellman(&peer_ephemeral);
+        if !es.was_contributory() {
+            return None;
+        }
         let mut peer_static_bytes = [0; 32];
         let mut timestamp = TAI64N::new_zeroed();
         let handshake = HandshakeState::new(my_static.public)
             .mix_hash(&pkt.ephemeral_pub) // e
             .mix_key(&pkt.ephemeral_pub) // e (extra mixing required by psk variant)
-            .mix_key(my_static_dalek.diffie_hellman(&peer_ephemeral).as_bytes()) // es (reversed because this is the responder)
-            .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)? // s
-            .mix_key(
-                my_static_dalek
-                    .diffie_hellman(&x25519_dalek::PublicKey::from(peer_static_bytes))
-                    .as_bytes(),
-            ) // ss
+            .mix_key(es.as_bytes()) // es (reversed because this is the responder)
+            .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)?; // s
+        let ss = my_static_dalek.diffie_hellman(&x25519_dalek::PublicKey::from(peer_static_bytes));
+        if !ss.was_contributory() {
+            return None;
+        }
+        let handshake = handshake
+            .mix_key(ss.as_bytes()) // ss
             .decrypt(&pkt.timestamp_sealed, timestamp.as_mut_bytes())?; // payload
 
         Some(ReceivedHandshake {
@@ -415,12 +420,22 @@ impl Handshake {
     /// id — clobbering it here would both drop a convergeable session and leak that id. The
     /// caller (`start_handshake`) guarantees no initiator is already in flight, so this never
     /// overwrites a live initiation (which would orphan its timeout handle).
-    pub(crate) fn set_initiated(&mut self, sent: SentHandshake, timeout: Handle<Event>, mac1: Mac) {
+    pub(crate) fn set_initiated(
+        &mut self,
+        sent: SentHandshake,
+        timeout: Handle<Event>,
+        mac1: Mac,
+    ) -> Option<SessionId> {
         debug_assert!(
             self.initiated.is_none(),
             "start_handshake should only run with no initiation already in flight"
         );
-        self.initiated = Some((sent, timeout, mac1));
+        self.initiated
+            .replace((sent, timeout, mac1))
+            .map(|(old_sent, old_timeout, _)| {
+                old_timeout.cancel();
+                old_sent.id
+            })
     }
 
     /// Whether an *initiation* of ours is in flight (awaiting a response).
@@ -488,27 +503,28 @@ impl Handshake {
         now: Instant,
     ) -> Option<SessionPair> {
         let (sent_handshake, ..) = self.initiated.as_ref()?;
+        if packet.receiver_id != sent_handshake.id {
+            return None;
+        }
 
         if !cookies.verify_macs(packet.as_bytes()) {
             return None;
         };
 
         let peer_ephemeral = x25519_dalek::PublicKey::from(packet.ephemeral_pub);
+        let ee = sent_handshake.my_ephemeral.diffie_hellman(&peer_ephemeral);
+        let se = x25519_dalek::StaticSecret::from(&sent_handshake.my_static)
+            .diffie_hellman(&peer_ephemeral);
+        if !ee.was_contributory() || !se.was_contributory() {
+            return None;
+        }
+
         let handshake = sent_handshake.handshake.clone();
         let session_keys = handshake
             .mix_hash(&packet.ephemeral_pub) // e
             .mix_key(&packet.ephemeral_pub) // e (extra mixing required by psk variant)
-            .mix_key(
-                sent_handshake
-                    .my_ephemeral
-                    .diffie_hellman(&peer_ephemeral)
-                    .as_bytes(),
-            ) // ee
-            .mix_key(
-                x25519_dalek::StaticSecret::from(&sent_handshake.my_static)
-                    .diffie_hellman(&peer_ephemeral)
-                    .as_bytes(),
-            ) // se
+            .mix_key(ee.as_bytes()) // ee
+            .mix_key(se.as_bytes()) // se
             .mix_psk(psk) // psk
             .decrypt(&packet.auth_tag, &mut []) // payload (empty, but must decrypt to verify auth tag)
             .map(|handshake| handshake.finish())?;
@@ -576,8 +592,8 @@ impl Handshake {
 
 #[cfg(test)]
 mod tests {
-    use ts_keys::{NodeKeyPair, NodePrivateKey};
     use crate::scheduler::Scheduler;
+    use ts_keys::{NodeKeyPair, NodePrivateKey};
     use zerocopy::TryFromBytes;
 
     use super::*;
@@ -826,7 +842,10 @@ mod tests {
 
         let mut scheduler = Scheduler::default();
         let timeout = scheduler.add(
-            crate::scheduler::TimeRange::new_around(Instant::now(), std::time::Duration::from_secs(1000)),
+            crate::scheduler::TimeRange::new_around(
+                Instant::now(),
+                std::time::Duration::from_secs(1000),
+            ),
             crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
         );
         let mut a_handshake = Handshake {
@@ -927,7 +946,10 @@ mod tests {
         let mut init_pkt = PacketMut::from(init_pkt.as_bytes());
         let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
         let timeout = scheduler.add(
-            crate::scheduler::TimeRange::new_around(Instant::now(), std::time::Duration::from_secs(1000)),
+            crate::scheduler::TimeRange::new_around(
+                Instant::now(),
+                std::time::Duration::from_secs(1000),
+            ),
             crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
         );
         let mut a_handshake = Handshake {
@@ -1030,7 +1052,10 @@ mod tests {
 
         let mut scheduler = Scheduler::default();
         let timeout = scheduler.add(
-            crate::scheduler::TimeRange::new_around(Instant::now(), std::time::Duration::from_secs(1000)),
+            crate::scheduler::TimeRange::new_around(
+                Instant::now(),
+                std::time::Duration::from_secs(1000),
+            ),
             crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
         );
         let mut a_handshake = Handshake {
@@ -1070,5 +1095,100 @@ mod tests {
         b_session.send.encrypt(&mut packets);
         let a_received = a_session.recv.decrypt(packets);
         assert_eq!(a_received, pad16(b"plover"));
+    }
+
+    #[test]
+    fn finish_rejects_mismatched_receiver_id_and_low_order_ephemeral() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let psk: Psk = rand::random();
+        let a_mac_send = MACSender::new(&b_static.public);
+        let a_mac_recv = MACReceiver::new(&a_static.public);
+        let a_session = SessionId::random();
+        let (sent, init_pkt) = initiate_handshake(
+            a_static.private.clone(),
+            b_static.public,
+            a_session,
+            TAI64N::now(),
+        );
+        let mut init_pkt = PacketMut::from(init_pkt.as_bytes());
+        let mac1 = a_mac_send.write_macs(init_pkt.as_mut());
+
+        let mut scheduler = Scheduler::default();
+        let timeout = scheduler.add(
+            crate::scheduler::TimeRange::new_around(
+                Instant::now(),
+                std::time::Duration::from_secs(1000),
+            ),
+            crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
+        );
+        let mut a_handshake = Handshake {
+            initiated: Some((sent, timeout, mac1)),
+            responded: None,
+        };
+
+        let init_ref = HandshakeInitiation::try_ref_from_bytes(init_pkt.as_ref()).unwrap();
+        let b_mac_send = MACSender::new(&a_static.public);
+        let b_mac_recv = MACReceiver::new(&b_static.public);
+        let b_handshake = ReceivedHandshake::new(init_ref, &b_static, &b_mac_recv).unwrap();
+        let (_, response_pkt) =
+            b_handshake.respond(SessionId::random(), &psk, &b_mac_send, Instant::now());
+
+        // Spoof receiver_id != a_session with valid mac1: must fail before DH without consuming state.
+        let mut wrong_id_pkt = response_pkt.clone();
+        let orig_hdr = HandshakeResponse::try_ref_from_bytes(wrong_id_pkt.as_ref()).unwrap();
+        let wrong_hdr = HandshakeResponse {
+            msg_type: crate::messages::MessageType::HandshakeResponse,
+            _reserved: orig_hdr._reserved,
+            sender_id: orig_hdr.sender_id,
+            receiver_id: SessionId::from(u32::from(a_session).wrapping_add(1)),
+            ephemeral_pub: orig_hdr.ephemeral_pub,
+            auth_tag: orig_hdr.auth_tag,
+            mac1: orig_hdr.mac1,
+            mac2: orig_hdr.mac2,
+        };
+        wrong_id_pkt.as_mut().copy_from_slice(wrong_hdr.as_bytes());
+        b_mac_send.write_macs(wrong_id_pkt.as_mut());
+        let wrong_ref = HandshakeResponse::try_ref_from_bytes(wrong_id_pkt.as_ref()).unwrap();
+        assert!(
+            a_handshake
+                .finish(wrong_ref, &psk, &a_mac_recv, Instant::now())
+                .is_none()
+        );
+        assert!(a_handshake.is_active());
+
+        // Low-order all-zero ephemeral_pub in HandshakeResponse must also be rejected.
+        let mut low_order_resp = response_pkt;
+        let orig_low = HandshakeResponse::try_ref_from_bytes(low_order_resp.as_ref()).unwrap();
+        let resp_hdr = HandshakeResponse {
+            msg_type: crate::messages::MessageType::HandshakeResponse,
+            _reserved: orig_low._reserved,
+            sender_id: orig_low.sender_id,
+            receiver_id: orig_low.receiver_id,
+            ephemeral_pub: [0u8; 32],
+            auth_tag: orig_low.auth_tag,
+            mac1: orig_low.mac1,
+            mac2: orig_low.mac2,
+        };
+        low_order_resp.as_mut().copy_from_slice(resp_hdr.as_bytes());
+        b_mac_send.write_macs(low_order_resp.as_mut());
+        let low_ref = HandshakeResponse::try_ref_from_bytes(low_order_resp.as_ref()).unwrap();
+        assert!(
+            a_handshake
+                .finish(low_ref, &psk, &a_mac_recv, Instant::now())
+                .is_none()
+        );
+
+        // Low-order all-zero ephemeral_pub in HandshakeInitiation must be rejected before decrypt.
+        let mut bad_init = PacketMut::from(
+            HandshakeInitiation {
+                sender_id: SessionId::random(),
+                ephemeral_pub: [0u8; 32],
+                ..Default::default()
+            }
+            .as_bytes(),
+        );
+        a_mac_send.write_macs(bad_init.as_mut());
+        let bad_init_ref = HandshakeInitiation::try_ref_from_bytes(bad_init.as_ref()).unwrap();
+        assert!(ReceivedHandshake::new(bad_init_ref, &b_static, &b_mac_recv).is_none());
     }
 }

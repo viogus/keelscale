@@ -26,7 +26,7 @@ use zeroize::Zeroize as _;
 use crate::{
     ipc::{
         DerpPinUpdate, ExitNodeUpdate, IpcRequest, IpcResponse, ResponsePayload, SetParams,
-        StatusPayload, UpParams, send_request_with_timeout,
+        StatusPayload, UpParams, current_euid, is_authorized_ipc_uid, send_request_with_timeout,
     },
     resolv,
     state::{
@@ -213,6 +213,15 @@ async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
                         mode & 0o7777
                     ));
                 }
+                let euid = current_euid();
+                if !is_authorized_ipc_uid(meta.uid(), euid) {
+                    return Err(format!(
+                        "refusing untrusted socket parent {} owned by uid {} (expected root or uid {})",
+                        parent.display(),
+                        meta.uid(),
+                        euid
+                    ));
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(parent)
@@ -238,6 +247,15 @@ async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
                 return Err(format!(
                     "refusing to replace non-socket path {}",
                     socket_path.display()
+                ));
+            }
+            let euid = current_euid();
+            if !is_authorized_ipc_uid(meta.uid(), euid) {
+                return Err(format!(
+                    "refusing existing socket {} owned by untrusted uid {} (expected root or uid {})",
+                    socket_path.display(),
+                    meta.uid(),
+                    euid
                 ));
             }
             match send_request_with_timeout(
@@ -312,14 +330,14 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
     bind_res
 }
 
-fn current_euid() -> u32 {
-    // SAFETY: `libc::geteuid()` takes no arguments, has no pointer preconditions,
-    // and reads the calling process's effective UID from the kernel.
-    unsafe { libc::geteuid() }
-}
-
-fn is_authorized_ipc_uid(peer_uid: u32, daemon_uid: u32) -> bool {
-    peer_uid == 0 || peer_uid == daemon_uid
+#[cfg(test)]
+fn is_trusted_existing_ipc_socket(socket_path: &Path) -> Result<bool, String> {
+    let meta = std::fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("stat socket {}: {e}", socket_path.display()))?;
+    if !meta.file_type().is_socket() {
+        return Ok(false);
+    }
+    Ok(is_authorized_ipc_uid(meta.uid(), current_euid()))
 }
 
 async fn handle_client(ctx: Arc<DaemonCtx>, stream: UnixStream) -> Result<(), String> {
@@ -870,6 +888,7 @@ async fn apply_live_update_with_commit(
         next_prefs.accept_dns,
         magic_suffix.as_deref(),
         ctx.args.tun_name.is_some(),
+        next_prefs.exit_node.is_some(),
     ) {
         tracing::warn!(error = %err, "applying resolv.conf policy failed");
     }
@@ -1387,6 +1406,7 @@ async fn start_or_replace_device_with_prefs(
         prefs.accept_dns,
         magic_suffix.as_deref(),
         ctx.args.tun_name.is_some(),
+        prefs.exit_node.is_some(),
     ) {
         tracing::warn!(error = %err, "updating resolv.conf failed");
     }

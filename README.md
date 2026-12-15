@@ -95,7 +95,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.8.7 \
+  --version 0.8.8 \
   --release 1 \
   --out-dir dist
 ```

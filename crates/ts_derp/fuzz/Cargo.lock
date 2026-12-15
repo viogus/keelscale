@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_derp"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_http_util"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bytes",
  "futures",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "crypto_box",
  "thiserror",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_transport"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "keelscale_packet",
 ]

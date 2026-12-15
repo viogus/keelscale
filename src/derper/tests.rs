@@ -223,9 +223,12 @@ async fn connect_raw_derp_client(
         key: kp.public,
         nonce: nonce.into(),
     };
-    fw.send((RawFrame::from_body(&ci_hdr, ci_enc.len()).unwrap(), &ci_enc[..]))
-        .await
-        .unwrap();
+    fw.send((
+        RawFrame::from_body(&ci_hdr, ci_enc.len()).unwrap(),
+        &ci_enc[..],
+    ))
+    .await
+    .unwrap();
 
     let si_frame = fr.next().await.unwrap().unwrap();
     let (si, si_ct) = si_frame.get().as_type::<ServerInfo>().unwrap();
@@ -245,7 +248,11 @@ fn server_key_persistence_and_symlink_rejection() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::symlink_metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::symlink_metadata(&key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
 
@@ -432,13 +439,18 @@ async fn http_endpoints_and_surge_get_derp_upgrade() {
         }
 
         br.get_mut()
-            .write_all(b"GET /derp/latency-check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"GET /derp/latency-check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
             .await
             .unwrap();
         br.get_mut().flush().await.unwrap();
         line.clear();
         br.read_line(&mut line).await.unwrap();
-        assert!(line.starts_with("HTTP/1.1 200 OK"), "req 2 keep-alive: {line}");
+        assert!(
+            line.starts_with("HTTP/1.1 200 OK"),
+            "req 2 keep-alive: {line}"
+        );
     }
 
     let root = String::from_utf8(
@@ -573,9 +585,12 @@ async fn derp_v2_handshake_relay_ping_roaming_and_peer_gone() {
     // WireGuard payload A -> B.
     let wg_payload = vec![4u8, 0, 0, 0, 1, 2, 3, 4, 5, 6];
     let sp_a = SendPacket { dest: kp_b.public };
-    fw_a.send((RawFrame::from_body(&sp_a, wg_payload.len()).unwrap(), &wg_payload[..]))
-        .await
-        .unwrap();
+    fw_a.send((
+        RawFrame::from_body(&sp_a, wg_payload.len()).unwrap(),
+        &wg_payload[..],
+    ))
+    .await
+    .unwrap();
     let (src_seen, got_wg) = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
         .await
         .unwrap()
@@ -589,9 +604,12 @@ async fn derp_v2_handshake_relay_ping_roaming_and_peer_gone() {
     disco_payload.extend_from_slice(&disco_kp.public.to_bytes());
     disco_payload.extend_from_slice(&[0u8; 24]);
     disco_payload.push(DiscoMessageType::Ping as u8);
-    fw_a.send((RawFrame::from_body(&sp_a, disco_payload.len()).unwrap(), &disco_payload[..]))
-        .await
-        .unwrap();
+    fw_a.send((
+        RawFrame::from_body(&sp_a, disco_payload.len()).unwrap(),
+        &disco_payload[..],
+    ))
+    .await
+    .unwrap();
     let (src_disco, got_disco) = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
         .await
         .unwrap()
@@ -763,8 +781,7 @@ async fn verify_socket_admission_cache_and_fail_closed() {
                 continue;
             }
             let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
-            let admitted =
-                matches!(req, IpcRequest::VerifyPeerKey { node_key } if node_key == allowed.to_bytes());
+            let admitted = matches!(req, IpcRequest::VerifyPeerKey { node_key } if node_key == allowed.to_bytes());
             let resp = IpcResponse::Ok(Box::new(ResponsePayload::VerifyPeerKey { admitted }));
             let mut encoded = serde_json::to_string(&resp).unwrap();
             encoded.push('\n');
@@ -929,9 +946,12 @@ async fn fifth_connection_evicts_oldest_session_and_zero_key_rejected() {
     // Opening 5 connections under the same key must evict connection 1 and close its read loop.
     let kp = NodeKeyPair::new();
     let info = server_info_for(addr, sha);
-    let c1 = DefaultClient::handshake(connect(std::slice::from_ref(&info)).await.unwrap().unwrap(), &kp)
-        .await
-        .unwrap();
+    let c1 = DefaultClient::handshake(
+        connect(std::slice::from_ref(&info)).await.unwrap().unwrap(),
+        &kp,
+    )
+    .await
+    .unwrap();
     let mut extras = Vec::new();
     for _ in 0..4 {
         let c = DefaultClient::handshake(
@@ -988,7 +1008,11 @@ fn authorized_keys_parsing_and_reload_preserving_previous_on_error() {
     let kp2 = NodeKeyPair::new();
     let kp_other = NodeKeyPair::new();
 
-    let upper_kp2 = kp2.public.to_string().to_ascii_uppercase().replacen("NODEKEY:", "nodekey:", 1);
+    let upper_kp2 = kp2
+        .public
+        .to_string()
+        .to_ascii_uppercase()
+        .replacen("NODEKEY:", "nodekey:", 1);
     let initial = format!(
         "\u{feff}# Fleet allowlist\n\n{}\n  {}  # trailing comment\n{}\n",
         kp1.public, upper_kp2, kp1.public
@@ -1152,8 +1176,8 @@ async fn verify_socket_recheck_evicts_revoked_live_session() {
                     return;
                 }
                 let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
-                let admitted = matches!(req, IpcRequest::VerifyPeerKey { .. })
-                    && flag.load(Ordering::Relaxed);
+                let admitted =
+                    matches!(req, IpcRequest::VerifyPeerKey { .. }) && flag.load(Ordering::Relaxed);
                 let resp = IpcResponse::Ok(Box::new(ResponsePayload::VerifyPeerKey { admitted }));
                 let mut encoded = serde_json::to_string(&resp).unwrap();
                 encoded.push('\n');
@@ -1239,6 +1263,213 @@ async fn http10_upgrade_derp_does_not_upgrade() {
         "expected 426 for HTTP/1.0 Upgrade: DERP, got: {status}"
     );
 
+    let _ = shutdown_tx.send(true);
+    drop(accept_task.await);
+}
+
+#[tokio::test]
+async fn stalled_pre_auth_upgrades_do_not_consume_client_slots() {
+    let tmp = TempDirGuard::new("keel_derper_preauth_dos_test");
+    let (crt, key, sha, _der) = generate_cert_pair(&tmp.path, "preauth");
+    let resolver = Arc::new(ReloadableCertResolver::load(crt, key).unwrap());
+    let acceptor = build_tls_acceptor(resolver).unwrap();
+    let (listener, addr) = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_kp = load_or_init_server_key(&tmp.path.join("derper.key")).unwrap();
+    let state = Arc::new(DerpServerState::new(
+        server_kp,
+        Arc::new(PeerVerifier::new(None, None)),
+    ));
+    let accept_task = tokio::spawn(run_accept_loop(
+        listener,
+        acceptor,
+        Arc::clone(&state),
+        shutdown_rx,
+    ));
+
+    // Hold 511 of 512 active-client permits, leaving only 1 slot.
+    let held = Arc::clone(&state.client_sem)
+        .acquire_many_owned(511)
+        .await
+        .unwrap();
+    assert_eq!(state.client_sem.available_permits(), 1);
+
+    // Open 4 TLS+Upgrade connections that read ServerKey (guaranteeing the server has passed
+    // 101 Switching Protocols and entered perform_derp_handshake) and then stall before ClientInfo.
+    let connector = insecure_test_tls_connector();
+    let mut stalled_preauth = Vec::new();
+    for _ in 0..4 {
+        let mut tls = connector
+            .connect(
+                ServerName::try_from("localhost").unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        tls.write_all(
+            b"GET /derp HTTP/1.1\r\nHost: localhost\r\nUpgrade: derp\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        tls.flush().await.unwrap();
+        let mut reader = BufReader::new(tls);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut server_key_frame = [0u8; 45];
+        reader.read_exact(&mut server_key_frame).await.unwrap();
+        stalled_preauth.push(reader);
+    }
+
+    // All 4 stalled pre-auth connections must leave the 1 remaining client slot free.
+    assert_eq!(state.client_sem.available_permits(), 1);
+    let kp = NodeKeyPair::new();
+    let info = server_info_for(addr, sha);
+    let authed_stream = connect(std::slice::from_ref(&info)).await.unwrap().unwrap();
+    let authed_client = DefaultClient::handshake(authed_stream, &kp)
+        .await
+        .expect("authenticated client must still claim the 1 free client_sem slot");
+    assert_eq!(state.client_sem.available_permits(), 0);
+
+    drop(authed_client);
+    drop(held);
+    drop(stalled_preauth);
+    let _ = shutdown_tx.send(true);
+    drop(accept_task.await);
+}
+
+#[tokio::test]
+async fn per_ip_concurrent_handshake_cap_rejects_excess_without_exhausting_global_pool() {
+    let tmp = TempDirGuard::new("keel_derper_per_ip_hs_test");
+    let (crt, key, _sha, _der) = generate_cert_pair(&tmp.path, "perip");
+    let resolver = Arc::new(ReloadableCertResolver::load(crt, key).unwrap());
+    let acceptor = build_tls_acceptor(resolver).unwrap();
+    let (listener, addr) = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_kp = load_or_init_server_key(&tmp.path.join("derper.key")).unwrap();
+    let state = Arc::new(DerpServerState::new(
+        server_kp,
+        Arc::new(PeerVerifier::new(None, None)),
+    ));
+    let accept_task = tokio::spawn(run_accept_loop(
+        listener,
+        acceptor,
+        Arc::clone(&state),
+        shutdown_rx,
+    ));
+
+    let mut stalled_tcp = Vec::new();
+    for _ in 0..super::server::MAX_HANDSHAKES_PER_IP {
+        stalled_tcp.push(TcpStream::connect(addr).await.unwrap());
+    }
+    let mut extra = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 8];
+    let closed_immediately = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+        .await
+        .expect("excess connection from same IP must close immediately");
+    assert!(matches!(closed_immediately, Ok(0) | Err(_)));
+
+    drop(stalled_tcp);
+    let _ = shutdown_tx.send(true);
+    drop(accept_task.await);
+}
+
+#[tokio::test]
+async fn verify_socket_recheck_bypasses_cache_for_deny_and_preserves_session_on_transient_err() {
+    let tmp = TempDirGuard::new("kd_rc");
+    let sock_path = tmp.path.join("v.sock");
+    let kp_a = NodeKeyPair::new();
+    let kp_b = NodeKeyPair::new();
+    let a_pub = kp_a.public;
+    let deny_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deny_a_srv = Arc::clone(&deny_a);
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let ipc_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let deny_a_flag = Arc::clone(&deny_a_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut br = BufReader::new(r);
+                let mut line = String::new();
+                if br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
+                    let admitted = match req {
+                        IpcRequest::VerifyPeerKey { node_key } => {
+                            !(node_key == a_pub.to_bytes() && deny_a_flag.load(Ordering::Relaxed))
+                        }
+                        _ => false,
+                    };
+                    let resp =
+                        IpcResponse::Ok(Box::new(ResponsePayload::VerifyPeerKey { admitted }));
+                    let mut encoded = serde_json::to_string(&resp).unwrap();
+                    encoded.push('\n');
+                    drop(w.write_all(encoded.as_bytes()).await);
+                }
+            });
+        }
+    });
+
+    let (crt, key, sha, _der) = generate_cert_pair(&tmp.path, "recheck_transient");
+    let resolver = Arc::new(ReloadableCertResolver::load(crt, key).unwrap());
+    let acceptor = build_tls_acceptor(resolver).unwrap();
+    let (tcp_listener, addr) = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_kp = load_or_init_server_key(&tmp.path.join("derper.key")).unwrap();
+    let state = Arc::new(DerpServerState::new(
+        server_kp,
+        Arc::new(PeerVerifier::with_ttl(
+            Some(sock_path.clone()),
+            None,
+            Duration::from_secs(60),
+        )),
+    ));
+    let accept_task = tokio::spawn(run_accept_loop(
+        tcp_listener,
+        acceptor,
+        Arc::clone(&state),
+        shutdown_rx,
+    ));
+
+    let info = server_info_for(addr, sha);
+    let client_a = DefaultClient::handshake(
+        connect(std::slice::from_ref(&info)).await.unwrap().unwrap(),
+        &kp_a,
+    )
+    .await
+    .unwrap();
+    let client_b = DefaultClient::handshake(
+        connect(std::slice::from_ref(&info)).await.unwrap().unwrap(),
+        &kp_b,
+    )
+    .await
+    .unwrap();
+
+    // Flip kp_a to denied WITHOUT clearing the 60s positive cache: recheck must bypass cache and
+    // evict kp_a while keeping kp_b alive.
+    deny_a.store(true, Ordering::Relaxed);
+    assert_eq!(super::tls::recheck_verify_socket(&state).await, 1);
+    let a_evicted = tokio::time::timeout(Duration::from_secs(3), client_a.recv_one())
+        .await
+        .expect("explicitly denied client_a must close promptly");
+    assert!(a_evicted.is_err());
+
+    // Now stop the verify-socket listener: recheck hits TransientError and must keep client_b alive.
+    ipc_task.abort();
+    drop(ipc_task.await);
+    drop(fs::remove_file(&sock_path));
+    assert_eq!(super::tls::recheck_verify_socket(&state).await, 0);
+    assert_eq!(state.connected_keys(), vec![kp_b.public]);
+
+    drop(client_b);
     let _ = shutdown_tx.send(true);
     drop(accept_task.await);
 }

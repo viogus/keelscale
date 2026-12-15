@@ -98,6 +98,13 @@ where
         let max_data_chunk = MAX_MESSAGE_SIZE - (size_of::<Header>() + C::tag_len());
 
         for chunk in b.chunks(max_data_chunk) {
+            // Refuse to encrypt under counter `u64::MAX` (Go `errCipherExhausted`) BEFORE touching
+            // `dst`, so plaintext bytes are never stranded in FramedWrite's buffer on error.
+            if self.cipher_state.get_next_n() > MAX_USABLE_NONCE {
+                tracing::error!("control noise send cipher exhausted (nonce counter at u64::MAX)");
+                return Err(ErrorKind::InvalidData.into());
+            }
+
             let hdr = Header {
                 typ: MessageType::Record,
                 len: U16::new(chunk.len() as u16 + C::tag_len() as u16),
@@ -109,15 +116,6 @@ where
 
             dst.put(chunk);
             dst.put_bytes(0, C::tag_len());
-
-            // Refuse to encrypt under counter `u64::MAX` (Go `errCipherExhausted`): the next op would
-            // otherwise be the last valid record and the one after it would panic in
-            // `CipherState`'s `checked_add(1).unwrap()`. Return a clean error instead. Unreachable in
-            // practice; this is robustness + Go parity, not a live path.
-            if self.cipher_state.get_next_n() > MAX_USABLE_NONCE {
-                tracing::error!("control noise send cipher exhausted (nonce counter at u64::MAX)");
-                return Err(ErrorKind::InvalidData.into());
-            }
 
             self.cipher_state
                 .encrypt_in_place(&mut dst[data_start..], chunk.len());
@@ -201,15 +199,19 @@ where
                 Ok(Some(body))
             }
             MessageType::Error => {
-                let error_message =
-                    core::str::from_utf8(&body).unwrap_or("<invalid utf-8 in error body>");
+                let truncated = &body[..body.len().min(256)];
+                let error_message: String = core::str::from_utf8(truncated)
+                    .unwrap_or("<invalid utf-8 in error body>")
+                    .chars()
+                    .map(|c| if c.is_control() { '?' } else { c })
+                    .collect();
 
-                tracing::error!(
-                    error_message,
+                tracing::warn!(
+                    error_message = %error_message,
                     error_body_len = body.len(),
-                    "error received from control"
+                    "unexpected plaintext error frame after control noise handshake"
                 );
-                Ok(None)
+                Err(ErrorKind::InvalidData.into())
             }
             typ => {
                 tracing::error!(message_type = ?typ, "unexpected message type from control");
@@ -417,6 +419,33 @@ mod test {
             matches!(&got, Err(e) if e.kind() == ErrorKind::InvalidData),
             "a decode once the recv counter reaches u64::MAX must be refused, got {got:?}"
         );
+    }
+
+    #[test]
+    fn encode_at_nonce_exhaustion_leaves_dst_empty() {
+        let (mut encrypt_codec, _dec) = init_codec_pair(rand::random(), u64::MAX);
+        let mut buf = BytesMut::new();
+        let got = encrypt_codec.encode(b"super-secret-plaintext", &mut buf);
+        assert!(matches!(&got, Err(e) if e.kind() == ErrorKind::InvalidData));
+        assert!(
+            buf.is_empty(),
+            "plaintext must never be written into dst when cipher is exhausted"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_post_handshake_plaintext_error_frame() {
+        let (_enc, mut dec) = init_codec_pair(rand::random(), 0);
+        let mut buf = BytesMut::new();
+        let msg = b"injected control error";
+        let hdr = Header {
+            typ: MessageType::Error,
+            len: U16::new(msg.len() as u16),
+        };
+        buf.put_slice(hdr.as_bytes());
+        buf.put_slice(msg);
+        let got = dec.decode(&mut buf);
+        assert!(matches!(&got, Err(e) if e.kind() == ErrorKind::InvalidData));
     }
 
     static RUNTIME: LazyLock<tokio::runtime::Runtime> =

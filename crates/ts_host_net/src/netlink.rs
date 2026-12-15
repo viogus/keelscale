@@ -1373,6 +1373,15 @@ impl OwnNetlinkPids {
     pub(crate) fn contains(&self, pid: u32) -> bool {
         pid != 0 && self.slots.iter().any(|s| s.load(Ordering::Acquire) == pid)
     }
+
+    pub(crate) fn remove(&self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        for slot in &self.slots {
+            let _ = slot.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
 }
 
 /// Pure-Rust classifier for RTNETLINK multicast tamper/loss notifications affecting the managed

@@ -380,6 +380,11 @@ impl TransmitSession {
     pub fn needs_receive_rekey(&self, now: Instant) -> bool {
         now.duration_since(self.created) > REKEY_AFTER_TIME_RECEIVING
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_nonce_for_test(&self, value: u64) {
+        self.nonce.set_count(value);
+    }
 }
 
 /// Established session that can only receive.
@@ -1063,7 +1068,10 @@ mod tests {
         };
         for (i, pkt) in decrypted.iter().enumerate() {
             let tag = u32::from_be_bytes(pkt.as_ref()[4..8].try_into().unwrap());
-            assert_eq!(tag, i as u32, "batch decrypt must preserve exact packet order");
+            assert_eq!(
+                tag, i as u32,
+                "batch decrypt must preserve exact packet order"
+            );
         }
 
         // Fresh batch containing intra-batch clone + corrupted mid-batch frames.
@@ -1090,10 +1098,7 @@ mod tests {
             .iter()
             .map(|p| u32::from_be_bytes(p.as_ref()[4..8].try_into().unwrap()))
             .collect();
-        let expected: Vec<u32> = (0..16u32)
-            .filter(|&i| i != 5)
-            .map(|i| 100 + i)
-            .collect();
+        let expected: Vec<u32> = (0..16u32).filter(|&i| i != 5).map(|i| 100 + i).collect();
         assert_eq!(tags, expected);
 
         // Next clean batch with counter 64+5=69 must not have had window polluted by failures.

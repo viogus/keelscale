@@ -2,11 +2,127 @@ use bytes::{Buf, BufMut, BytesMut};
 use ts_packet::hexdump::{AsHexExt, Case};
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::frame::{Header, OwnedFrame, RawFrame, RawHeader};
+use crate::frame::{FrameType, Header, OwnedFrame, RawFrame, RawHeader};
+
+enum HeaderResolution {
+    Known(Header),
+    Unknown(u8),
+}
+
+fn decode_with_policy(
+    src: &mut BytesMut,
+    max_body_len: usize,
+    allow_unknown: bool,
+    required_type: Option<FrameType>,
+) -> Result<Option<OwnedFrame>, std::io::Error> {
+    // Loop so an UNKNOWN frame type is skipped (Go `derp_client.go` `recvTimeout` `default:
+    // continue`) and the next frame is then attempted in the same call, rather than tearing down
+    // the connection. DERP is forward-extensible — a newer peer may emit frame types this enum
+    // does not list — so established sessions tolerate (skip) them within `max_body_len`.
+    loop {
+        if src.len() < Header::LEN_BYTES {
+            return Ok(None);
+        }
+
+        // Parse the raw TLV header first. Its `len` is always readable regardless of whether the
+        // type byte is a known `FrameType`, which is what lets us bound and validate it immediately
+        // on the 5-byte header BEFORE waiting to buffer body bytes.
+        let (raw_header, post_header_len) = {
+            let (raw_header, rest) = RawHeader::ref_from_prefix(src).map_err(|e| {
+                tracing::error!(err = %e);
+                std::io::Error::other("invalid raw header")
+            })?;
+            (*raw_header, rest.len())
+        };
+
+        let header_len = src.len() - post_header_len;
+        let body_len = raw_header.len();
+
+        if body_len > max_body_len {
+            return Err(std::io::Error::other(
+                crate::frame::Error::InvalidPacketLength(body_len),
+            ));
+        }
+
+        let resolution = match raw_header.typ() {
+            Ok(typ) => {
+                if let Some(expected) = required_type
+                    && typ != expected
+                {
+                    return Err(std::io::Error::other(format!(
+                        "expected {expected:?} frame, got {typ:?}"
+                    )));
+                }
+                HeaderResolution::Known(
+                    Header::new(typ, body_len as u32).map_err(std::io::Error::other)?,
+                )
+            }
+            Err(crate::frame::Error::InvalidFrameType(t)) if allow_unknown => {
+                HeaderResolution::Unknown(t)
+            }
+            Err(e) => return Err(std::io::Error::other(e)),
+        };
+
+        let full_packet_len = header_len + body_len;
+
+        if full_packet_len > src.len() {
+            tracing::trace!("incomplete packet, bail out");
+            return Ok(None);
+        }
+
+        let header = match resolution {
+            HeaderResolution::Known(header) => header,
+            HeaderResolution::Unknown(t) => {
+                tracing::debug!(frame_type = t, body_len, "skipping unknown DERP frame type");
+                src.advance(full_packet_len);
+                continue;
+            }
+        };
+
+        tracing::trace!(header_len, post_header_len, full_packet_len, ?header);
+
+        src.advance(header_len);
+        let raw_body = src.split_to(body_len).freeze();
+
+        return Ok(Some(OwnedFrame { header, raw_body }));
+    }
+}
 
 /// Implements [`tokio_util::codec::Encoder`] and [`tokio_util::codec::Decoder`] for
-/// the derp protocol.
+/// the derp protocol (client side, allowing 1 MiB unknown forward-compat frames to be skipped).
 pub struct Codec;
+
+/// Server-side DERP frame codec with strict pre-auth and established-session bounds.
+///
+/// Pre-auth accepts only [`FrameType::ClientInfo`] up to `max_client_info_body` bytes and
+/// rejects invalid frame types or oversized lengths immediately on the 5-byte header. Once
+/// authenticated, [`ServerCodec::enter_established`] caps all frames (including unknown ones) to
+/// [`crate::frame::MAX_PACKET_SIZE`] (64 KiB) rather than buffering up to 1 MiB.
+pub struct ServerCodec {
+    max_body_len: usize,
+    pre_auth: bool,
+}
+
+impl ServerCodec {
+    /// Construct a pre-auth server decoder allowing only `ClientInfo` up to `max_client_info_body`.
+    pub const fn pre_auth(max_client_info_body: usize) -> Self {
+        let bounded = if max_client_info_body > crate::frame::MAX_PACKET_SIZE {
+            crate::frame::MAX_PACKET_SIZE
+        } else {
+            max_client_info_body
+        };
+        Self {
+            max_body_len: bounded,
+            pre_auth: true,
+        }
+    }
+
+    /// Transition the decoder to post-auth established session mode (`MAX_PACKET_SIZE` cap).
+    pub fn enter_established(&mut self) {
+        self.pre_auth = false;
+        self.max_body_len = crate::frame::MAX_PACKET_SIZE;
+    }
+}
 
 impl<'a, 'b> tokio_util::codec::Encoder<(RawFrame<'a>, &'b [u8])> for Codec {
     type Error = std::io::Error;
@@ -56,70 +172,42 @@ impl tokio_util::codec::Decoder for Codec {
 
     #[tracing::instrument(skip_all, fields(src_len = src.len(), src_cap = src.capacity()), err, level = "trace")]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        // Loop so an UNKNOWN frame type is skipped (Go `derp_client.go` `recvTimeout` `default:
-        // continue`) and the next frame is then attempted in the same call, rather than tearing down
-        // the connection. DERP is forward-extensible — a newer server may emit frame types this enum
-        // does not list — so a client must tolerate (skip) them. A genuinely malformed header (bad
-        // length) is still a hard error.
-        loop {
-            if src.len() < Header::LEN_BYTES {
-                return Ok(None);
-            }
+        // The client read ceiling is Go `recvTimeout`'s `1<<20` (`MAX_RECV_FRAME_SIZE`) for
+        // skipping unknown forward-extension frames; known frames are still held to `MAX_PACKET_SIZE`
+        // immediately on the 5-byte header by `Header::new` inside `decode_with_policy`.
+        decode_with_policy(src, crate::frame::MAX_RECV_FRAME_SIZE, true, None)
+    }
+}
 
-            // Parse the raw TLV header first. Its `len` is always readable regardless of whether the
-            // type byte is a known `FrameType`, which is what lets us measure (and skip) an unknown
-            // frame. `RawHeader::len()` enforces nothing on its own; the `MAX_PACKET_SIZE` bound is
-            // applied below for both the known and unknown paths.
-            let (raw_header, post_header_len) = {
-                let (raw_header, rest) = RawHeader::ref_from_prefix(src).map_err(|e| {
-                    tracing::error!(err = %e);
-                    std::io::Error::other("invalid raw header")
-                })?;
-                (*raw_header, rest.len())
-            };
+impl<'a, 'b> tokio_util::codec::Encoder<(RawFrame<'a>, &'b [u8])> for ServerCodec {
+    type Error = std::io::Error;
 
-            let header_len = src.len() - post_header_len;
-            let body_len = raw_header.len();
+    fn encode(
+        &mut self,
+        item: (RawFrame<'a>, &'b [u8]),
+        dst: &mut BytesMut,
+    ) -> Result<(), Self::Error> {
+        Codec.encode(item, dst)
+    }
+}
 
-            // Bound the body length BEFORE trusting it to compute the full packet length — applied
-            // even for an unknown type so a bogus length can never drive an oversized skip. The read
-            // ceiling is Go `recvTimeout`'s `1<<20` (`MAX_RECV_FRAME_SIZE`), NOT the tighter
-            // `MAX_PACKET_SIZE`: a forward-extended server may emit a large unknown frame up to 1 MiB,
-            // and Go skips it rather than disconnecting, so we must read it to skip it. Known frames
-            // are still held to `MAX_PACKET_SIZE` below — `Header::new` re-applies that tighter bound
-            // when the type is recognized, so this wider ceiling only ever permits SKIPPING a large
-            // unknown frame, never ACCEPTING an over-`MAX_PACKET_SIZE` known one.
-            if body_len > crate::frame::MAX_RECV_FRAME_SIZE {
-                return Err(std::io::Error::other(
-                    crate::frame::Error::InvalidPacketLength(body_len),
-                ));
-            }
+impl<'a> tokio_util::codec::Encoder<RawFrame<'a>> for ServerCodec {
+    type Error = std::io::Error;
 
-            let full_packet_len = header_len + body_len;
+    fn encode(&mut self, frame: RawFrame<'a>, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        Codec.encode(frame, dst)
+    }
+}
 
-            if full_packet_len > src.len() {
-                tracing::trace!("incomplete packet, bail out");
-                return Ok(None);
-            }
+impl tokio_util::codec::Decoder for ServerCodec {
+    type Item = OwnedFrame;
+    type Error = std::io::Error;
 
-            // Resolve the frame type. An unknown type is skipped (advance past the whole frame and
-            // try the next one); any other conversion error is fatal.
-            let header: Header = match raw_header.typ() {
-                Ok(typ) => Header::new(typ, body_len as u32).map_err(std::io::Error::other)?,
-                Err(crate::frame::Error::InvalidFrameType(t)) => {
-                    tracing::debug!(frame_type = t, body_len, "skipping unknown DERP frame type");
-                    src.advance(full_packet_len);
-                    continue;
-                }
-                Err(e) => return Err(std::io::Error::other(e)),
-            };
-
-            tracing::trace!(header_len, post_header_len, full_packet_len, ?header);
-
-            src.advance(header_len);
-            let raw_body = src.split_to(body_len).freeze();
-
-            return Ok(Some(OwnedFrame { header, raw_body }));
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if self.pre_auth {
+            decode_with_policy(src, self.max_body_len, false, Some(FrameType::ClientInfo))
+        } else {
+            decode_with_policy(src, self.max_body_len, true, None)
         }
     }
 }
@@ -270,5 +358,59 @@ mod tests {
             9,
             "the partial unknown frame is retained, not skipped"
         );
+    }
+
+    #[test]
+    fn codec_rejects_known_oversized_frame_on_5byte_header() {
+        let mut buf = BytesMut::new();
+        buf.put_u8(FrameType::RecvPacket as u8);
+        buf.put_u32(100_000);
+        // Only the 5-byte header is buffered: must reject immediately rather than returning None.
+        let mut codec = Codec;
+        assert!(codec.decode(&mut buf).is_err());
+
+        // Unknown frame up to MAX_RECV_FRAME_SIZE still buffers & skips on the client Codec.
+        let mut unknown = BytesMut::new();
+        put_frame(&mut unknown, 0x7f, &vec![0u8; 100_000]);
+        put_frame(&mut unknown, FrameType::Ping as u8, &[0x03; 8]);
+        let next = codec.decode(&mut unknown).unwrap().unwrap();
+        assert_eq!(next.get().header.typ, FrameType::Ping);
+    }
+
+    #[test]
+    fn server_codec_enforces_pre_auth_and_established_bounds_on_5byte_header() {
+        use super::ServerCodec;
+
+        // Pre-auth rejects non-ClientInfo (known or unknown) immediately on 5 bytes.
+        let mut buf = BytesMut::new();
+        buf.put_u8(FrameType::SendPacket as u8);
+        buf.put_u32(64);
+        let mut sc = ServerCodec::pre_auth(4152);
+        assert!(sc.decode(&mut buf).is_err());
+
+        let mut unknown_pre = BytesMut::new();
+        unknown_pre.put_u8(0x7f);
+        unknown_pre.put_u32(64);
+        assert!(sc.decode(&mut unknown_pre).is_err());
+
+        // Pre-auth rejects ClientInfo declaring > 4152 bytes immediately on 5 bytes.
+        let mut oversized_ci = BytesMut::new();
+        oversized_ci.put_u8(FrameType::ClientInfo as u8);
+        oversized_ci.put_u32(5000);
+        assert!(sc.decode(&mut oversized_ci).is_err());
+
+        // Established mode rejects unknown frames > MAX_PACKET_SIZE immediately on 5 bytes,
+        // while still skipping small unknown frames <= MAX_PACKET_SIZE.
+        sc.enter_established();
+        let mut big_unknown = BytesMut::new();
+        big_unknown.put_u8(0x7f);
+        big_unknown.put_u32(100_000);
+        assert!(sc.decode(&mut big_unknown).is_err());
+
+        let mut small_unknown = BytesMut::new();
+        put_frame(&mut small_unknown, 0x7f, &[0x11; 8]);
+        put_frame(&mut small_unknown, FrameType::Ping as u8, &[0x22; 8]);
+        let next = sc.decode(&mut small_unknown).unwrap().unwrap();
+        assert_eq!(next.get().header.typ, FrameType::Ping);
     }
 }
