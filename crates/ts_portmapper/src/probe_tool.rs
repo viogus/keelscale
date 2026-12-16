@@ -231,10 +231,29 @@ fn os_version() -> String {
             key("ProductBuildVersion").unwrap_or_default()
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        if release.trim().is_empty() {
+            // FreeBSD / BSD fallback via POSIX `uname(2)`.
+            // SAFETY: zero-initialized `utsname` filled by `libc::uname` when return code is 0.
+            unsafe {
+                let mut uts: libc::utsname = core::mem::zeroed();
+                if libc::uname(&mut uts) == 0 {
+                    let bytes: &[u8] = core::slice::from_raw_parts(
+                        uts.release.as_ptr().cast::<u8>(),
+                        uts.release.len(),
+                    );
+                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    release = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                }
+            }
+        }
         format!("{}-{}", std::env::consts::OS, release.trim())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}-", std::env::consts::OS)
     }
 }
 

@@ -29,8 +29,8 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-socket2 = "0.6"
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

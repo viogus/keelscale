@@ -177,7 +177,10 @@ pub(super) fn parse_whois_socket_addr(target: &str) -> Result<SocketAddr, String
     ))
 }
 
-pub(super) async fn handle_whois(ctx: &Arc<DaemonCtx>, target: &str) -> Result<WhoIsPayload, String> {
+pub(super) async fn handle_whois(
+    ctx: &Arc<DaemonCtx>,
+    target: &str,
+) -> Result<WhoIsPayload, String> {
     let sock_addr = parse_whois_socket_addr(target)?;
     let qh = {
         let guard = ctx.device.read().await;
@@ -340,12 +343,17 @@ fn find_ping_binary() -> Option<&'static Path> {
         .find(|p| p.is_file())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 fn find_ping6_binary() -> Option<&'static Path> {
-    ["/sbin/ping6", "/usr/sbin/ping6", "/bin/ping6", "/usr/bin/ping6"]
-        .into_iter()
-        .map(Path::new)
-        .find(|p| p.is_file())
+    [
+        "/sbin/ping6",
+        "/usr/sbin/ping6",
+        "/bin/ping6",
+        "/usr/bin/ping6",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|p| p.is_file())
 }
 
 fn find_icmp_ping_binary(peer_ip: IpAddr) -> Option<&'static Path> {
@@ -357,7 +365,15 @@ fn find_icmp_ping_binary(peer_ip: IpAddr) -> Option<&'static Path> {
             find_ping_binary()
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "freebsd")]
+    {
+        if peer_ip.is_ipv6() {
+            find_ping6_binary().or_else(find_ping_binary)
+        } else {
+            find_ping_binary()
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
     {
         let _ = peer_ip;
         find_ping_binary()
@@ -428,9 +444,7 @@ pub(super) async fn handle_ping_once(
     let mut cur_addr = peer.cur_addr;
     let mut relay_code = peer.relay.clone();
 
-    let icmp_bin = tun_if
-        .as_ref()
-        .and_then(|_| find_icmp_ping_binary(peer_ip));
+    let icmp_bin = tun_if.as_ref().and_then(|_| find_icmp_ping_binary(peer_ip));
     let disco_budget = if icmp_bin.is_some() {
         timeout.min(Duration::from_millis(1500))
     } else {
@@ -475,7 +489,20 @@ pub(super) async fn handle_ping_once(
                 cmd.args(["-W", &millis.to_string()]);
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "freebsd")]
+        {
+            let _ = tun_name;
+            let is_ping6 = ping_bin
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "ping6");
+            if peer_ip.is_ipv6() && !is_ping6 {
+                cmd.arg("-6");
+            }
+            let millis = remaining.as_millis().max(500);
+            cmd.args(["-W", &millis.to_string()]);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
         {
             let _ = tun_name;
             if peer_ip.is_ipv6() {

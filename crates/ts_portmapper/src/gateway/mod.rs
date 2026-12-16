@@ -11,15 +11,18 @@ use std::{
 };
 
 pub mod darwin;
+pub mod freebsd;
 pub mod linux;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 mod other;
 
 #[cfg(target_os = "macos")]
 use darwin as os;
+#[cfg(target_os = "freebsd")]
+use freebsd as os;
 #[cfg(target_os = "linux")]
 use linux as os;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 use other as os;
 
 /// A validated LAN gateway: where PMP/PCP requests go, and the host address and interface they
@@ -376,7 +379,11 @@ impl SystemLookup {
 
 impl GatewayLookup for SystemLookup {
     fn lookup(&self) -> Result<Option<Gateway>, LookupError> {
-        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        if cfg!(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd"
+        ))) {
             return Err(LookupError::Unsupported);
         }
         match &self.gateway_override {
@@ -743,7 +750,11 @@ mod tests {
     fn system_lookup_no_mocks() {
         let got = SystemLookup::new(None).lookup();
         println!("SystemLookup: {got:?}");
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd"
+        )) {
             assert!(!matches!(got, Err(LookupError::Unsupported)));
         }
     }

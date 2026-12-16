@@ -20,9 +20,10 @@ use ipnet::{Ipv4Net, Ipv6Net};
 
 #[cfg(target_os = "macos")]
 mod macos;
-// The Linux and RTNETLINK modules are compiled everywhere so their pure wire codec,
-// rule specs, routing state machine, and `resolvectl` argv builders are exercised on
-// the (macOS) dev box and in CI; only live socket/Command glue is `target_os = "linux"`-gated.
+// The FreeBSD, Linux, and RTNETLINK modules are compiled everywhere so their pure wire codec,
+// rule specs, routing state machines, and resolver argv/stdin builders are exercised on
+// every dev box and in CI; only live socket/Command dispatch is OS-gated.
+mod freebsd;
 mod linux;
 mod netlink;
 #[doc(hidden)]
@@ -230,7 +231,7 @@ pub(crate) fn any_cgnat_interface(ifaces: &[if_addrs::Interface], exclude_if_nam
 // Compiled unconditionally because `mod linux` shares these pure route helpers across
 // platforms; unit tests also exercise them on every target.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", test)),
+    not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", test)),
     allow(dead_code)
 )]
 pub(crate) fn expand_routes(routed: &[Ipv4Net]) -> Vec<Ipv4Net> {
@@ -252,7 +253,10 @@ pub(crate) fn expand_routes(routed: &[Ipv4Net]) -> Vec<Ipv4Net> {
     out
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", test)),
+    allow(dead_code)
+)]
 pub(crate) fn expand_routes_v6(routed: &[Ipv6Net]) -> Vec<Ipv6Net> {
     let mut out = Vec::with_capacity(routed.len() + 1);
     let mut push_unique = |net: Ipv6Net| {
@@ -287,7 +291,7 @@ pub(crate) fn expand_routes_v6(routed: &[Ipv6Net]) -> Vec<Ipv6Net> {
 // Only the macOS and Linux implementations program routes and DNS, so on any other target
 // (Windows) this would be dead code. The unit tests below still run on every target.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", test)),
+    not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", test)),
     allow(dead_code)
 )]
 pub(crate) fn valid_dns_name(s: &str) -> bool {
@@ -356,7 +360,7 @@ pub fn is_cgnat_rev_arpa_domain(dom: &str) -> bool {
 // Compiled unconditionally because `mod linux` imports `valid_if_name`; unit tests also
 // exercise it on every target.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", test)),
+    not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", test)),
     allow(dead_code)
 )]
 pub(crate) fn valid_if_name(s: &str) -> bool {
@@ -387,7 +391,11 @@ pub fn cleanup_host_net(if_name: &str) -> Result<(), HostNetError> {
     {
         linux::cleanup_crash_net(if_name)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd::cleanup_crash_net(if_name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         Ok(())
     }
@@ -409,7 +417,11 @@ pub fn host_net() -> Result<Box<dyn HostNet>, HostNetError> {
     {
         Ok(Box::new(linux::LinuxHostNet::new()))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "freebsd")]
+    {
+        Ok(Box::new(freebsd::FreeBsdHostNet::new()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
     {
         Err(HostNetError::Unsupported)
     }
@@ -462,10 +474,16 @@ mod tests {
         assert!(host_net().is_ok());
     }
 
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn host_net_is_supported_on_freebsd() {
+        assert!(host_net().is_ok());
+    }
+
     /// On platforms still without an implementation (e.g. Windows — a future
     /// bead), `host_net()` returns a typed `Unsupported` error, never a silent
     /// success.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
     #[test]
     fn host_net_is_unsupported_for_now() {
         assert!(matches!(host_net().err(), Some(HostNetError::Unsupported)));

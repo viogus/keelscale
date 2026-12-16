@@ -1050,7 +1050,7 @@ fn read_and_restrict_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
         }
 
         let flags: i32 = {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             {
                 0x0100 | 0x0004
             }
@@ -1079,6 +1079,7 @@ fn read_and_restrict_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
             }
             #[cfg(not(any(
                 target_os = "macos",
+                target_os = "freebsd",
                 all(
                     target_os = "linux",
                     any(

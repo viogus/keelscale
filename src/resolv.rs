@@ -99,7 +99,7 @@ pub fn apply_dns_at_with_options(
         }
         return Ok(());
     }
-    if tun_split_dns_active && openwrt_release_path.is_file() {
+    if tun_split_dns_active && (openwrt_release_path.is_file() || cfg!(target_os = "freebsd")) {
         if is_managed_file(resolv_path)? {
             return restore_dns_at(resolv_path, backup_path);
         }

@@ -61,7 +61,7 @@ pub(crate) fn system_interface_addrs() -> io::Result<Vec<InterfaceAddr>> {
 
 /// `(IFF_UP, IFF_LOOPBACK)` for each interface name, from `getifaddrs`. Empty if the call fails;
 /// the caller then falls back to the `if_addrs` view.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 fn interface_flags() -> HashMap<String, (bool, bool)> {
     let mut out = HashMap::new();
     let mut head: *mut libc::ifaddrs = core::ptr::null_mut();
@@ -89,7 +89,7 @@ fn interface_flags() -> HashMap<String, (bool, bool)> {
     out
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
 fn interface_flags() -> HashMap<String, (bool, bool)> {
     HashMap::new()
 }
@@ -122,6 +122,9 @@ pub(crate) fn is_problematic_interface(name: &str) -> bool {
         || name.starts_with("cali")
         || name.starts_with("cilium")
         || name.starts_with("lxcbr")
+        || name.starts_with("pflog")
+        || name.starts_with("pfsync")
+        || name.starts_with("enc")
         || (cfg!(windows) && name.contains("ZeroTier"))
 }
 

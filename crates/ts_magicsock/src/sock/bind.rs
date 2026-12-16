@@ -41,12 +41,20 @@ pub(super) struct ReceiveState {
     pub(super) last_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>, Instant)>,
     /// Bounds consecutive `connected` channel drains so a flooding connected-socket peer cannot
     /// starve the shared UDP socket (STUN, Disco, and non-connected peers).
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(super) connected_streak: u8,
     pub(super) udp_gro: bool,
     pub(super) ordinary_buffer: Vec<u8>,
 }
 
 pub(super) const SILENT_DISCO_ACTIVITY_THROTTLE: Duration = Duration::from_millis(250);
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux")),
+    allow(dead_code)
+)]
 pub(super) const MAX_CONNECTED_STREAK: u8 = 4;
 
 #[derive(Clone, Copy, Default)]
@@ -232,7 +240,42 @@ pub(crate) fn try_set_so_mark(s: &socket2::Socket) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Apply `SO_USER_COOKIE = 0x90000` (for `pf`/`ipfw` `sockarg` matching) and optional
+/// `KEEL_UNDERLAY_FIB` (`SO_SETFIB`) on FreeBSD underlay sockets.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn try_set_so_mark(s: &socket2::Socket) {
+    use std::os::fd::AsRawFd as _;
+
+    let cookie: u32 = 0x90000;
+    // SAFETY: `s` is a valid open socket fd and `cookie` is a stack `uint32_t`.
+    let rc = unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_USER_COOKIE,
+            (&raw const cookie).cast(),
+            core::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::debug!(error = %err, cookie, "magicsock: SO_USER_COOKIE skipped");
+    }
+
+    static UNDERLAY_FIB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let fib = *UNDERLAY_FIB.get_or_init(|| {
+        std::env::var("KEEL_UNDERLAY_FIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    });
+    if let Some(fib) = fib
+        && let Err(err) = s.set_fib(fib)
+    {
+        tracing::debug!(error = %err, fib, "magicsock: SO_SETFIB skipped");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn try_set_so_mark(_s: &socket2::Socket) {}
 
 /// Bind an underlay socket; with `reuse_port` (connected sockets enabled) it is created

@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-command onboarding for a new Keelscale node (Linux systemd / Alpine OpenRC / OpenWrt apk).
+# One-command onboarding for a new Keelscale node (Linux systemd / Alpine OpenRC / OpenWrt apk / FreeBSD & OPNsense rc.d).
 #
 # Automates:
 #   1. Remote arch / init / sudo capability preflight
@@ -85,7 +85,7 @@ Usage: $0 --ssh <target> --name <hostname> [options]
   --login-server URL         Headscale HTTPS URL (default: https://\$HS_DOMAIN)
   --auth-key-env             Use KEEL_AUTHKEY or TS_AUTHKEY from environment
   --version TAG              Release tag (v0.8.7 | 0.8.7 | latest; default: Cargo.toml)
-  --bin PATH                 Prebuilt local static keelscaled binary (systemd/openrc)
+  --bin PATH                 Prebuilt local keelscaled binary (systemd/openrc/freebsd-rc)
   --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk)
   --accept-routes[=BOOL]     Accept peer subnet routes (default: true)
   --accept-dns[=BOOL]        Enable MagicDNS / native Split-DNS (default: false)
@@ -543,8 +543,11 @@ fi
 log "Probing target '$TARGET_SSH_RAW' ($TARGET_SSH)..."
 # shellcheck disable=SC2016
 PROBE=$(ssh_resolved_n "$TARGET_SSH" '
+  os=$(uname -s)
   arch=$(uname -m)
-  if [ -r /etc/openwrt_release ] && command -v apk >/dev/null 2>&1; then
+  if [ "$os" = "FreeBSD" ]; then
+    init="freebsd-rc"
+  elif [ -r /etc/openwrt_release ] && command -v apk >/dev/null 2>&1; then
     init="procd+apk"
   elif [ -d /run/systemd/system ]; then
     init="systemd"
@@ -582,22 +585,31 @@ R_STATE="$5"
 T_SUDO=""
 [ "$R_UID" = "0" ] || T_SUDO="sudo -n "
 
-case "$R_ARCH" in
-  x86_64)        MUSL_TRIPLE="x86_64-unknown-linux-musl";        OW_ARCH="x86_64" ;;
-  aarch64|arm64) MUSL_TRIPLE="aarch64-unknown-linux-musl";       OW_ARCH="aarch64_cortex-a53" ;;
-  armv7l|armv7*) MUSL_TRIPLE="armv7-unknown-linux-musleabihf";   OW_ARCH="arm_cortex-a7_neon-vfpv4" ;;
-  riscv64)       MUSL_TRIPLE="riscv64gc-unknown-linux-musl";     OW_ARCH="riscv64_riscv64" ;;
-  i686|i386)     MUSL_TRIPLE="i686-unknown-linux-musl";          OW_ARCH="i386_pentium4" ;;
-  *) die "Unsupported remote architecture '$R_ARCH' (expected x86_64, aarch64, armv7l, riscv64, or i686)" ;;
-esac
+if [ "$R_INIT" = "freebsd-rc" ]; then
+  OW_ARCH=""
+  case "$R_ARCH" in
+    x86_64|amd64)  MUSL_TRIPLE="x86_64-unknown-freebsd" ;;
+    aarch64|arm64) MUSL_TRIPLE="aarch64-unknown-freebsd" ;;
+    *) die "Unsupported FreeBSD architecture '$R_ARCH' (expected amd64/x86_64 or arm64/aarch64)" ;;
+  esac
+else
+  case "$R_ARCH" in
+    x86_64|amd64)  MUSL_TRIPLE="x86_64-unknown-linux-musl";        OW_ARCH="x86_64" ;;
+    aarch64|arm64) MUSL_TRIPLE="aarch64-unknown-linux-musl";       OW_ARCH="aarch64_cortex-a53" ;;
+    armv7l|armv7*) MUSL_TRIPLE="armv7-unknown-linux-musleabihf";   OW_ARCH="arm_cortex-a7_neon-vfpv4" ;;
+    riscv64)       MUSL_TRIPLE="riscv64gc-unknown-linux-musl";     OW_ARCH="riscv64_riscv64" ;;
+    i686|i386)     MUSL_TRIPLE="i686-unknown-linux-musl";          OW_ARCH="i386_pentium4" ;;
+    *) die "Unsupported remote architecture '$R_ARCH' (expected x86_64, aarch64, armv7l, riscv64, or i686)" ;;
+  esac
+fi
 
 case "$R_INIT" in
-  systemd|openrc|procd+apk) ;;
-  *) die "Unsupported remote init system '$R_INIT' (expected systemd, openrc, or OpenWrt procd+apk)" ;;
+  systemd|openrc|procd+apk|freebsd-rc) ;;
+  *) die "Unsupported remote init system '$R_INIT' (expected systemd, openrc, OpenWrt procd+apk, or FreeBSD rc.d)" ;;
 esac
 
 if [ "$R_INIT" = "procd+apk" ] && [ -n "$BIN_OVERRIDE" ]; then
-  die "--bin is for systemd/openrc targets; pass --apk (or omit --bin) for OpenWrt procd+apk"
+  die "--bin is for systemd/openrc/freebsd-rc targets; pass --apk (or omit --bin) for OpenWrt procd+apk"
 fi
 if [ "$R_INIT" != "procd+apk" ] && [ -n "$APK_OVERRIDE" ]; then
   die "--apk is only valid for OpenWrt procd+apk targets (target init is '$R_INIT')"
@@ -619,16 +631,19 @@ fi
 verify_elf_bin() {
   _ve_p="$1"
   _ve_arch="$2"
+  _ve_init="${3:-}"
   [ -f "$_ve_p" ] && [ -r "$_ve_p" ] || die "Binary not found: $_ve_p"
   _ve_sz=$(wc -c < "$_ve_p" | tr -d ' ')
   [ "$_ve_sz" -gt 0 ] && [ "$_ve_sz" -le "$MAX_BYTES" ] || die "Binary size ${_ve_sz}B exceeds ${MAX_BYTES}B: $_ve_p"
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$_ve_p" "$_ve_arch" <<'PY' || die "ELF check failed for $_ve_p"
+    python3 - "$_ve_p" "$_ve_arch" "$_ve_init" <<'PY' || die "ELF check failed for $_ve_p"
 import struct, sys
 b = open(sys.argv[1], "rb").read()
 arch = sys.argv[2]
+init_kind = sys.argv[3]
 specs = {
     "x86_64": (2, 62),
+    "amd64": (2, 62),
     "aarch64": (2, 183),
     "arm64": (2, 183),
     "riscv64": (2, 243),
@@ -651,14 +666,22 @@ else:
     phoff, phent, phnum = struct.unpack_from("<I", b, 28)[0], struct.unpack_from("<H", b, 42)[0], struct.unpack_from("<H", b, 44)[0]
 if phent < 4 or phoff + phent * phnum > len(b):
     raise SystemExit("ELF program headers truncated")
-for i in range(phnum):
-    if struct.unpack_from("<I", b, phoff + i * phent)[0] == 3:
-        raise SystemExit("dynamically linked (PT_INTERP)")
+if init_kind == "freebsd-rc":
+    if b[7] != 9:
+        raise SystemExit(f"expected ELFOSABI_FREEBSD (9), got {b[7]}")
+else:
+    for i in range(phnum):
+        if struct.unpack_from("<I", b, phoff + i * phent)[0] == 3:
+            raise SystemExit("dynamically linked (PT_INTERP)")
 PY
   elif command -v file >/dev/null 2>&1; then
     _ve_finfo=$(file -b "$_ve_p")
     printf '%s' "$_ve_finfo" | grep -qE 'ELF (32|64)-bit' || die "Not ELF executable: $_ve_p"
-    printf '%s' "$_ve_finfo" | grep -q 'static' || die "Not statically linked: $_ve_p"
+    if [ "$_ve_init" = "freebsd-rc" ]; then
+      printf '%s' "$_ve_finfo" | grep -q 'FreeBSD' || die "Not FreeBSD ELF binary: $_ve_p"
+    else
+      printf '%s' "$_ve_finfo" | grep -q 'static' || die "Not statically linked: $_ve_p"
+    fi
   else
     die "Neither python3 nor file is available to verify ELF binary $_ve_p"
   fi
@@ -932,7 +955,7 @@ else
       ARTIFACT_PATH="$RESOLVED_ASSET"
     fi
   fi
-  [ -z "$ARTIFACT_PATH" ] || verify_elf_bin "$ARTIFACT_PATH" "$R_ARCH"
+  [ -z "$ARTIFACT_PATH" ] || verify_elf_bin "$ARTIFACT_PATH" "$R_ARCH" "$R_INIT"
 fi
 
 WANT_SHA="will-fetch-${REL_TAG}"
@@ -1062,8 +1085,9 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
   ' _ '$WANT_SHA'" < "$ARTIFACT_PATH" || die "Failed to install .apk on '$TARGET_SSH_RAW'"
 else
   case "$R_INIT" in
-    systemd) INIT_SRC="$REPO_ROOT/scripts/init/keelscaled.service"; INIT_DST="/etc/systemd/system/keelscaled.service"; INIT_MODE="0644" ;;
-    openrc)  INIT_SRC="$REPO_ROOT/scripts/init/keelscaled.openrc";  INIT_DST="/etc/init.d/keelscaled";                  INIT_MODE="0755" ;;
+    systemd)    INIT_SRC="$REPO_ROOT/scripts/init/keelscaled.service"; INIT_DST="/etc/systemd/system/keelscaled.service"; INIT_MODE="0644" ;;
+    openrc)     INIT_SRC="$REPO_ROOT/scripts/init/keelscaled.openrc";  INIT_DST="/etc/init.d/keelscaled";                  INIT_MODE="0755" ;;
+    freebsd-rc) INIT_SRC="$REPO_ROOT/packaging/freebsd/keelscaled";    INIT_DST="/usr/local/etc/rc.d/keelscaled";          INIT_MODE="0755" ;;
   esac
   SWITCH_SRC="$REPO_ROOT/scripts/keelscale-switch.sh"
   [ -r "$INIT_SRC" ] || die "Missing init template: $INIT_SRC"
@@ -1075,6 +1099,7 @@ else
 
   ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
     want_sha=\"\$1\"
+    sha256_f() { if command -v sha256sum >/dev/null 2>&1; then set -- \$(sha256sum \"\$1\"); echo \"\$1\"; else /sbin/sha256 -q \"\$1\"; fi; }
     mkdir -p /usr/local/bin
     [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]
     [ ! -d /usr/local/bin/keel ]
@@ -1085,8 +1110,7 @@ else
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
     cat > \"\$TMP_BIN\"
-    set -- \$(sha256sum \"\$TMP_BIN\")
-    [ \"\$1\" = \"\$want_sha\" ] || { echo \"Remote binary SHA-256 mismatch\" >&2; exit 1; }
+    [ \"\$(sha256_f \"\$TMP_BIN\")\" = \"\$want_sha\" ] || { echo \"Remote binary SHA-256 mismatch\" >&2; exit 1; }
     chown 0:0 \"\$TMP_BIN\" 2>/dev/null || true
     chmod 0755 \"\$TMP_BIN\"
     mv -f \"\$TMP_BIN\" /usr/local/bin/keelscaled
@@ -1097,6 +1121,7 @@ else
 
   ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
     init_sha=\"\$1\" init_dst=\"\$2\" init_mode=\"\$3\"
+    sha256_f() { if command -v sha256sum >/dev/null 2>&1; then set -- \$(sha256sum \"\$1\"); echo \"\$1\"; else /sbin/sha256 -q \"\$1\"; fi; }
     mkdir -p \"\$(dirname \"\$init_dst\")\"
     [ ! -L \"\$init_dst\" ] && [ ! -d \"\$init_dst\" ]
     TMP_INIT=\$(mktemp \"\$(dirname \"\$init_dst\")/.keelscaled-init.XXXXXX\")
@@ -1106,8 +1131,7 @@ else
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
     cat > \"\$TMP_INIT\"
-    set -- \$(sha256sum \"\$TMP_INIT\")
-    [ \"\$1\" = \"\$init_sha\" ] || { echo \"Remote init SHA-256 mismatch\" >&2; exit 1; }
+    [ \"\$(sha256_f \"\$TMP_INIT\")\" = \"\$init_sha\" ] || { echo \"Remote init SHA-256 mismatch\" >&2; exit 1; }
     chown 0:0 \"\$TMP_INIT\" 2>/dev/null || true
     chmod \"\$init_mode\" \"\$TMP_INIT\"
     mv -f \"\$TMP_INIT\" \"\$init_dst\"
@@ -1116,6 +1140,7 @@ else
 
   ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
     sw_sha=\"\$1\"
+    sha256_f() { if command -v sha256sum >/dev/null 2>&1; then set -- \$(sha256sum \"\$1\"); echo \"\$1\"; else /sbin/sha256 -q \"\$1\"; fi; }
     mkdir -p /usr/local/sbin
     [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]
     TMP_SW=\$(mktemp /usr/local/sbin/.keelscale-switch.XXXXXX)
@@ -1125,8 +1150,7 @@ else
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
     cat > \"\$TMP_SW\"
-    set -- \$(sha256sum \"\$TMP_SW\")
-    [ \"\$1\" = \"\$sw_sha\" ] || { echo \"Remote switch script SHA-256 mismatch\" >&2; exit 1; }
+    [ \"\$(sha256_f \"\$TMP_SW\")\" = \"\$sw_sha\" ] || { echo \"Remote switch script SHA-256 mismatch\" >&2; exit 1; }
     chown 0:0 \"\$TMP_SW\" 2>/dev/null || true
     chmod 0755 \"\$TMP_SW\"
     mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh
@@ -1146,6 +1170,26 @@ else
       systemctl daemon-reload
       systemctl enable keelscaled.service
       systemctl restart keelscaled.service
+    elif [ \"\$1\" = \"freebsd-rc\" ]; then
+      service tailscaled onestop 2>/dev/null || true
+      if command -v sysrc >/dev/null 2>&1 && [ ! -f /conf/config.xml ]; then
+        sysrc tailscaled_enable=\"NO\" >/dev/null 2>&1 || true
+      fi
+      j=0
+      while pgrep -x tailscaled >/dev/null 2>&1; do
+        [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
+        j=\$((j + 1))
+        sleep 1
+      done
+      if [ -f /conf/config.xml ] && [ -d /usr/local/etc/rc.syshook.d/start ]; then
+        mkdir -p /usr/local/etc/rc.conf.d
+        printf \"keelscaled_enable=\\\"YES\\\"\\n\" > /usr/local/etc/rc.conf.d/keelscaled
+        printf \"#!/bin/sh\\n/usr/local/etc/rc.d/keelscaled start\\n\" > /usr/local/etc/rc.syshook.d/start/90-keelscale
+        chmod 0755 /usr/local/etc/rc.syshook.d/start/90-keelscale
+      else
+        sysrc keelscaled_enable=\"YES\" >/dev/null
+      fi
+      /usr/local/etc/rc.d/keelscaled restart || /usr/local/etc/rc.d/keelscaled start
     else
       for ts_svc in tailscale tailscaled; do
         if [ -x \"/etc/init.d/\$ts_svc\" ]; then

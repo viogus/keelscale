@@ -63,7 +63,7 @@ pub(crate) const UDP_GRO: libc::c_int = 104;
 
 /// Ancillary metadata parsed from a single `recvmsg` / `recvmmsg` control buffer.
 #[cfg_attr(
-    not(any(target_vendor = "apple", target_os = "linux")),
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")),
     allow(dead_code)
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,7 +122,7 @@ pub(crate) fn enable_udp_gro(_sock: &UdpSocket) -> bool {
 
 /// Control-message buffer aligned for both `libc::cmsghdr` (which has 4-byte alignment on
 /// 64-bit musl) and kernel word alignment (`usize`), used by `recvmsg`, `recvmmsg`, and `sendmsg`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct AlignedCmsgBuf {
@@ -131,7 +131,7 @@ pub(crate) struct AlignedCmsgBuf {
     pub(crate) buf: [u8; CMSG_BUF_LEN],
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 impl Default for AlignedCmsgBuf {
     fn default() -> Self {
         Self {
@@ -161,9 +161,9 @@ pub(crate) fn usable_local_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Best-effort enable `IP_PKTINFO` / `IPV6_RECVPKTINFO` on `sock` so received datagrams expose the
-/// local interface IP they arrived on. Never fails bind.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+/// Best-effort enable `IP_PKTINFO` / `IP_RECVDSTADDR` / `IPV6_RECVPKTINFO` on `sock` so received
+/// datagrams expose the local interface IP they arrived on. Never fails bind.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn enable_pktinfo(sock: &UdpSocket, is_ipv6: bool) {
     use std::os::fd::AsRawFd;
 
@@ -186,7 +186,10 @@ pub(crate) fn enable_pktinfo(sock: &UdpSocket, is_ipv6: bool) {
     };
 
     if !is_ipv6 {
+        #[cfg(not(target_os = "freebsd"))]
         set_one(libc::IPPROTO_IP, libc::IP_PKTINFO, "IP_PKTINFO");
+        #[cfg(target_os = "freebsd")]
+        set_one(libc::IPPROTO_IP, libc::IP_RECVDSTADDR, "IP_RECVDSTADDR");
     } else {
         set_one(
             libc::IPPROTO_IPV6,
@@ -198,11 +201,11 @@ pub(crate) fn enable_pktinfo(sock: &UdpSocket, is_ipv6: bool) {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn enable_pktinfo(_sock: &UdpSocket, _is_ipv6: bool) {}
 
 /// Convert a raw kernel `sockaddr_storage` + `socklen_t` into a canonical [`SocketAddr`].
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn sockaddr_to_socket_addr(
     storage: libc::sockaddr_storage,
     len: libc::socklen_t,
@@ -253,7 +256,7 @@ pub(crate) fn sockaddr_to_socket_addr(
 ///
 /// `hdr.msg_control` must either be null or point to a valid, initialized control buffer of at least
 /// `hdr.msg_controllen` bytes aligned for `libc::cmsghdr` as returned by `recvmsg` / `recvmmsg`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) unsafe fn parse_cmsg_info(hdr: &libc::msghdr) -> CmsgInfo {
     let mut info_out = CmsgInfo::default();
     if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
@@ -297,27 +300,49 @@ pub(crate) unsafe fn parse_cmsg_info(hdr: &libc::msghdr) -> CmsgInfo {
             break;
         }
 
-        if chdr.cmsg_level == libc::IPPROTO_IP && chdr.cmsg_type == libc::IP_PKTINFO {
-            let need = core::mem::size_of::<libc::in_pktinfo>();
-            if payload_end - data_addr >= need && info_out.local_ip.is_none() {
-                // SAFETY: `payload_end <= ctrl_end` and `payload_end - data_addr >= sizeof(in_pktinfo)`.
-                let info: libc::in_pktinfo =
-                    unsafe { core::ptr::read_unaligned(data_ptr.cast::<libc::in_pktinfo>()) };
-                let header_dst = IpAddr::V4(Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes()));
-                #[cfg(target_os = "linux")]
-                let ip = {
-                    let routed_dst =
-                        IpAddr::V4(Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()));
-                    if usable_local_ip(routed_dst) {
-                        routed_dst
-                    } else {
-                        header_dst
+        #[cfg(not(target_os = "freebsd"))]
+        let matched_v4 = chdr.cmsg_level == libc::IPPROTO_IP && chdr.cmsg_type == libc::IP_PKTINFO;
+        #[cfg(target_os = "freebsd")]
+        let matched_v4 =
+            chdr.cmsg_level == libc::IPPROTO_IP && chdr.cmsg_type == libc::IP_RECVDSTADDR;
+
+        if matched_v4 {
+            #[cfg(not(target_os = "freebsd"))]
+            {
+                let need = core::mem::size_of::<libc::in_pktinfo>();
+                if payload_end - data_addr >= need && info_out.local_ip.is_none() {
+                    // SAFETY: `payload_end <= ctrl_end` and `payload_end - data_addr >= sizeof(in_pktinfo)`.
+                    let info: libc::in_pktinfo =
+                        unsafe { core::ptr::read_unaligned(data_ptr.cast::<libc::in_pktinfo>()) };
+                    let header_dst = IpAddr::V4(Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes()));
+                    #[cfg(target_os = "linux")]
+                    let ip = {
+                        let routed_dst =
+                            IpAddr::V4(Ipv4Addr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()));
+                        if usable_local_ip(routed_dst) {
+                            routed_dst
+                        } else {
+                            header_dst
+                        }
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let ip = header_dst;
+                    if usable_local_ip(ip) {
+                        info_out.local_ip = Some(ip);
                     }
-                };
-                #[cfg(not(target_os = "linux"))]
-                let ip = header_dst;
-                if usable_local_ip(ip) {
-                    info_out.local_ip = Some(ip);
+                }
+            }
+            #[cfg(target_os = "freebsd")]
+            {
+                let need = core::mem::size_of::<libc::in_addr>();
+                if payload_end - data_addr >= need && info_out.local_ip.is_none() {
+                    // SAFETY: `payload_end <= ctrl_end` and `payload_end - data_addr >= sizeof(in_addr)`.
+                    let addr: libc::in_addr =
+                        unsafe { core::ptr::read_unaligned(data_ptr.cast::<libc::in_addr>()) };
+                    let ip = IpAddr::V4(Ipv4Addr::from(addr.s_addr.to_ne_bytes()));
+                    if usable_local_ip(ip) {
+                        info_out.local_ip = Some(ip);
+                    }
                 }
             }
         } else if chdr.cmsg_level == libc::IPPROTO_IPV6 && chdr.cmsg_type == libc::IPV6_PKTINFO {
@@ -370,7 +395,7 @@ pub(crate) unsafe fn parse_cmsg_info(hdr: &libc::msghdr) -> CmsgInfo {
 ///
 /// `hdr.msg_control` must either be null or point to a valid, initialized control buffer of at least
 /// `hdr.msg_controllen` bytes aligned for `libc::cmsghdr` as returned by `recvmsg` / `recvmmsg`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 #[allow(dead_code)]
 pub(crate) unsafe fn parse_cmsg(hdr: &libc::msghdr) -> Option<IpAddr> {
     // SAFETY: same preconditions forwarded verbatim to `parse_cmsg_info`.
@@ -378,7 +403,7 @@ pub(crate) unsafe fn parse_cmsg(hdr: &libc::msghdr) -> Option<IpAddr> {
 }
 
 /// Nonblocking single-datagram `recvmsg` returning `(bytes_read, remote_from, cmsg_info)`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn try_recv_from_info(
     sock: &UdpSocket,
     buf: &mut [u8],
@@ -413,7 +438,7 @@ pub(crate) fn try_recv_from_info(
 }
 
 /// Nonblocking single-datagram `recvmsg` returning `(bytes_read, remote_from, optional_local_ip)`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 #[allow(dead_code)]
 pub(crate) fn try_recv_from(
     sock: &UdpSocket,
@@ -428,14 +453,14 @@ pub(crate) async fn recv_from_info(
     sock: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, CmsgInfo)> {
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     {
         sock.async_io(tokio::io::Interest::READABLE, || {
             try_recv_from_info(sock, buf)
         })
         .await
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
     {
         let (n, from) = sock.recv_from(buf).await?;
         Ok((
@@ -496,9 +521,9 @@ pub(crate) async fn send_to_dual_stack(
     sock.send_to(buf, wire_dst).await
 }
 
-/// Populate `cmsg_buf` with optional `IP_PKTINFO`/`IPV6_PKTINFO` and optional `SOL_UDP`/`UDP_SEGMENT`
-/// control messages, returning `msg_controllen` for `msghdr`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+/// Populate `cmsg_buf` with optional `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` and optional
+/// `SOL_UDP`/`UDP_SEGMENT` control messages, returning `msg_controllen` for `msghdr`.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn encode_tx_cmsgs(
     cmsg_buf: &mut AlignedCmsgBuf,
     src_ip: Option<IpAddr>,
@@ -515,7 +540,11 @@ pub(crate) fn encode_tx_cmsgs(
         let space_pktinfo = match src_ip {
             None => 0usize,
             Some(IpAddr::V4(_)) => {
-                libc::CMSG_SPACE(core::mem::size_of::<libc::in_pktinfo>() as _) as usize
+                #[cfg(not(target_os = "freebsd"))]
+                let v4_size = core::mem::size_of::<libc::in_pktinfo>();
+                #[cfg(target_os = "freebsd")]
+                let v4_size = core::mem::size_of::<libc::in_addr>();
+                libc::CMSG_SPACE(v4_size as _) as usize
             }
             Some(IpAddr::V6(_)) => {
                 libc::CMSG_SPACE(core::mem::size_of::<libc::in6_pktinfo>() as _) as usize
@@ -543,19 +572,37 @@ pub(crate) fn encode_tx_cmsgs(
             assert!(!cmsg.is_null());
             match ip {
                 IpAddr::V4(src_v4) => {
-                    let len =
-                        libc::CMSG_LEN(core::mem::size_of::<libc::in_pktinfo>() as _) as usize;
-                    (*cmsg).cmsg_level = libc::IPPROTO_IP;
-                    (*cmsg).cmsg_type = libc::IP_PKTINFO;
-                    (*cmsg).cmsg_len = len as _;
-                    let mut info: libc::in_pktinfo = core::mem::zeroed();
-                    info.ipi_ifindex = 0;
-                    info.ipi_spec_dst.s_addr = u32::from_ne_bytes(src_v4.octets());
-                    info.ipi_addr.s_addr = 0;
-                    core::ptr::write_unaligned(
-                        libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>(),
-                        info,
-                    );
+                    #[cfg(not(target_os = "freebsd"))]
+                    {
+                        let len =
+                            libc::CMSG_LEN(core::mem::size_of::<libc::in_pktinfo>() as _) as usize;
+                        (*cmsg).cmsg_level = libc::IPPROTO_IP;
+                        (*cmsg).cmsg_type = libc::IP_PKTINFO;
+                        (*cmsg).cmsg_len = len as _;
+                        let mut info: libc::in_pktinfo = core::mem::zeroed();
+                        info.ipi_ifindex = 0;
+                        info.ipi_spec_dst.s_addr = u32::from_ne_bytes(src_v4.octets());
+                        info.ipi_addr.s_addr = 0;
+                        core::ptr::write_unaligned(
+                            libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>(),
+                            info,
+                        );
+                    }
+                    #[cfg(target_os = "freebsd")]
+                    {
+                        let len =
+                            libc::CMSG_LEN(core::mem::size_of::<libc::in_addr>() as _) as usize;
+                        (*cmsg).cmsg_level = libc::IPPROTO_IP;
+                        (*cmsg).cmsg_type = libc::IP_SENDSRCADDR;
+                        (*cmsg).cmsg_len = len as _;
+                        let addr = libc::in_addr {
+                            s_addr: u32::from_ne_bytes(src_v4.octets()),
+                        };
+                        core::ptr::write_unaligned(
+                            libc::CMSG_DATA(cmsg).cast::<libc::in_addr>(),
+                            addr,
+                        );
+                    }
                 }
                 IpAddr::V6(src_v6) => {
                     let len =
@@ -592,9 +639,9 @@ pub(crate) fn encode_tx_cmsgs(
     }
 }
 
-/// Populate `cmsg_buf` with an `IP_PKTINFO` or `IPV6_PKTINFO` control message for `src_ip` and
-/// return the `msg_controllen` byte count to install on `msghdr`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+/// Populate `cmsg_buf` with an `IP_PKTINFO` / `IP_SENDSRCADDR` / `IPV6_PKTINFO` control message
+/// for `src_ip` and return the `msg_controllen` byte count to install on `msghdr`.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn encode_pktinfo_cmsg(cmsg_buf: &mut AlignedCmsgBuf, src_ip: IpAddr) -> usize {
     encode_tx_cmsgs(cmsg_buf, Some(src_ip), None)
@@ -602,7 +649,7 @@ pub(crate) fn encode_pktinfo_cmsg(cmsg_buf: &mut AlignedCmsgBuf, src_ip: IpAddr)
 
 /// Whether `PKTINFO` source pinning may be used on a wildcard socket bound at `bound_addr` for
 /// destination `dst` and canonical source `local_ip`.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn can_use_pktinfo(
     dst: SocketAddr,
     local_ip: Option<IpAddr>,
@@ -613,11 +660,13 @@ pub(crate) fn can_use_pktinfo(
         && usable_local_ip(src_ip)
         && src_ip.is_ipv4() == dst.is_ipv4()
         && (!bound_addr.is_ipv4() || dst.is_ipv4())
-        && !(cfg!(target_vendor = "apple") && bound_addr.is_ipv6() && dst.is_ipv4());
+        && !(cfg!(any(target_vendor = "apple", target_os = "freebsd"))
+            && bound_addr.is_ipv6()
+            && dst.is_ipv4());
     allowed.then_some(src_ip)
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 fn try_sendmsg_with_pktinfo(
     sock: &UdpSocket,
     buf: &[u8],
@@ -656,7 +705,7 @@ fn try_sendmsg_with_pktinfo(
     Err(io::Error::from_raw_os_error(libc::EINTR))
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn should_fallback_from_pktinfo_error(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
@@ -695,7 +744,7 @@ pub(crate) async fn send_to_from(
         return Err(emsgsize_error());
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     {
         if let Some(src_ip) = can_use_pktinfo(dst, local_ip, bound_addr) {
             let wire_dst = map_dst_for_socket(dst, bound_addr.is_ipv6());
@@ -721,7 +770,7 @@ pub(crate) async fn send_to_from(
         }
     }
 
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
     let _ = local_ip;
 
     send_to_dual_stack(sock, buf, dst, bound_addr).await?;

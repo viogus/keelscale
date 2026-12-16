@@ -1,7 +1,8 @@
-//! Native Unix (`Linux` / `macOS`) TUN device file descriptor & async Tokio wrapper.
+//! Native Unix (`Linux`, `macOS`, `FreeBSD`) TUN device file descriptor & async Tokio wrapper.
 //!
-//! Opens `/dev/net/tun` (Linux) or `PF_SYSTEM` `utun` sockets (macOS) directly via `libc` and
-//! `tokio::io::unix::AsyncFd` with zero `tun-rs` / `netconfig-rs` / `nix` dependencies.
+//! Opens `/dev/net/tun` (Linux), `PF_SYSTEM` `utun` sockets (macOS), or cloning `/dev/tun` with
+//! `TUNSIFHEAD` + `SIOCSIFNAME` (FreeBSD) directly via `libc` and `tokio::io::unix::AsyncFd` with
+//! zero `tun-rs` / `netconfig-rs` / `nix` dependencies.
 
 use alloc::string::String;
 use core::{
@@ -56,11 +57,23 @@ fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
 
 /// Synchronous Unix TUN device handle backed by a kernel file descriptor.
 pub struct SyncTunDevice {
-    fd: OwnedFd,
+    fd: mem::ManuallyDrop<OwnedFd>,
     name: String,
     mtu: u16,
     vnet_hdr: bool,
     udp_gso: bool,
+}
+
+impl Drop for SyncTunDevice {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is initialized at construction and dropped once here. Closing the TUN
+        // descriptor BEFORE `platform::destroy_on_drop` is required on FreeBSD, where
+        // `SIOCIFDESTROY` on a still-open `if_tun` clone fails with `EBUSY`.
+        unsafe {
+            mem::ManuallyDrop::drop(&mut self.fd);
+        }
+        platform::destroy_on_drop(&self.name);
+    }
 }
 
 impl SyncTunDevice {
@@ -254,8 +267,9 @@ mod platform {
     };
 
     fn copy_ifname(name: &str) -> Result<([libc::c_char; libc::IFNAMSIZ], CString), Error> {
-        let cname = CString::new(name)
-            .map_err(|_| Error::IoError(io::Error::new(ErrorKind::InvalidInput, "NUL in TUN name")))?;
+        let cname = CString::new(name).map_err(|_| {
+            Error::IoError(io::Error::new(ErrorKind::InvalidInput, "NUL in TUN name"))
+        })?;
         let bytes = cname.as_bytes_with_nul();
         if bytes.len() > libc::IFNAMSIZ {
             return Err(Error::IoError(io::Error::new(
@@ -293,12 +307,19 @@ mod platform {
 
     fn ioctl_ifreq(ctl: RawFd, code: libc::c_ulong, req: &mut libc::ifreq) -> io::Result<()> {
         // SAFETY: `ctl` is an open socket fd and `req` is a valid initialized `libc::ifreq`.
-        check_ret(unsafe { libc::ioctl(ctl, code as libc::Ioctl, (&raw mut *req).cast::<libc::c_void>()) })
+        check_ret(unsafe {
+            libc::ioctl(
+                ctl,
+                code as libc::Ioctl,
+                (&raw mut *req).cast::<libc::c_void>(),
+            )
+        })
     }
 
     fn configure_v6(if_cname: &CStr, v6: ipnet::Ipv6Net) -> Result<(), Error> {
         // SAFETY: opening an `AF_INET6` datagram socket for `SIOCSIFADDR`.
-        let raw_ctl = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        let raw_ctl =
+            unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if raw_ctl < 0 {
             return Err(map_open_err(io::Error::last_os_error()));
         }
@@ -379,8 +400,7 @@ mod platform {
             req.ifr_name = buf;
         }
         let vnet_flag = if offload { libc::IFF_VNET_HDR } else { 0 };
-        req.ifr_ifru.ifru_flags =
-            (libc::IFF_TUN | libc::IFF_NO_PI | vnet_flag) as libc::c_short;
+        req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | vnet_flag) as libc::c_short;
 
         // SAFETY: `fd` is `/dev/net/tun` and `req` points to an initialized `ifreq`.
         check_ret(unsafe {
@@ -436,7 +456,8 @@ mod platform {
         // Configure MTU, IP addresses, and bring link up via AF_INET control socket.
         // SAFETY: `socket(2)` takes only integer arguments; a negative return is checked below
         // before the descriptor is used.
-        let raw_ctl = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        let raw_ctl =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if raw_ctl < 0 {
             return Err(map_open_err(io::Error::last_os_error()));
         }
@@ -487,13 +508,15 @@ mod platform {
         ioctl_ifreq(ctl.as_raw_fd(), libc::SIOCSIFFLAGS, &mut flags_req).map_err(map_open_err)?;
 
         Ok(SyncTunDevice {
-            fd,
+            fd: mem::ManuallyDrop::new(fd),
             name: assigned_name,
             mtu,
             vnet_hdr,
             udp_gso,
         })
     }
+
+    pub(super) fn destroy_on_drop(_name: &str) {}
 
     pub(super) fn try_recv_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: `fd` is an open nonblocking TUN descriptor and `buf` is valid for writes.
@@ -666,7 +689,10 @@ mod platform {
         Ok(0)
     }
 
-    fn configure_v6(ifname: [libc::c_char; libc::IFNAMSIZ], v6: ipnet::Ipv6Net) -> Result<(), Error> {
+    fn configure_v6(
+        ifname: [libc::c_char; libc::IFNAMSIZ],
+        v6: ipnet::Ipv6Net,
+    ) -> Result<(), Error> {
         // SAFETY: `socket(2)` takes only integer arguments; a negative return is checked below
         // before the descriptor is used.
         let raw_ctl = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
@@ -714,13 +740,8 @@ mod platform {
 
         // SAFETY: `socket(2)` takes only integer arguments; a negative return is checked below
         // before the descriptor is used.
-        let raw_fd = unsafe {
-            libc::socket(
-                libc::PF_SYSTEM,
-                libc::SOCK_DGRAM,
-                libc::SYSPROTO_CONTROL,
-            )
-        };
+        let raw_fd =
+            unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
         if raw_fd < 0 {
             return Err(map_open_err(io::Error::last_os_error()));
         }
@@ -883,13 +904,15 @@ mod platform {
         .map_err(map_open_err)?;
 
         Ok(SyncTunDevice {
-            fd,
+            fd: mem::ManuallyDrop::new(fd),
             name: assigned_name,
             mtu,
             vnet_hdr: false,
             udp_gso: false,
         })
     }
+
+    pub(super) fn destroy_on_drop(_name: &str) {}
 
     pub(super) fn try_recv_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         let mut pi = [0u8; 4];
@@ -947,7 +970,482 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "freebsd")]
+mod platform {
+    use alloc::format;
+    use core::ffi::CStr;
+    use std::ffi::CString;
+
+    use super::*;
+
+    const IN6_IFF_NODAD: libc::c_int = 0x0020;
+    const ND6_INFINITE_LIFETIME: u32 = 0xffff_ffff;
+
+    const IOCPARM_MASK: u32 = 0x1fff;
+    const IOC_OUT: u32 = 0x4000_0000;
+    const IOC_IN: u32 = 0x8000_0000;
+    const IOC_INOUT: u32 = IOC_IN | IOC_OUT;
+
+    const fn bsd_ioc<T>(inout: u32, group: u8, num: u8) -> libc::c_ulong {
+        let len = (mem::size_of::<T>() as u32) & IOCPARM_MASK;
+        (inout | (len << 16) | ((group as u32) << 8) | (num as u32)) as libc::c_ulong
+    }
+
+    #[repr(C)]
+    struct FiodgnameArg {
+        len: libc::c_int,
+        buf: *mut libc::c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct In6AddrLifetime {
+        ia6t_expire: libc::time_t,
+        ia6t_preferred: libc::time_t,
+        ia6t_vltime: u32,
+        ia6t_pltime: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct In6AliasReq {
+        ifra_name: [libc::c_char; libc::IFNAMSIZ],
+        ifra_addr: libc::sockaddr_in6,
+        ifra_dstaddr: libc::sockaddr_in6,
+        ifra_prefixmask: libc::sockaddr_in6,
+        ifra_flags: libc::c_int,
+        ifra_lifetime: In6AddrLifetime,
+        ifra_vhid: libc::c_int,
+    }
+
+    const _: () = {
+        assert!(mem::size_of::<libc::sockaddr_in>() == mem::size_of::<libc::sockaddr>());
+        assert!(mem::size_of::<libc::sockaddr_in6>() == 28);
+        assert!(bsd_ioc::<FiodgnameArg>(IOC_IN, b'f', 120) == libc::FIODGNAME);
+        assert!(bsd_ioc::<libc::ifreq>(IOC_INOUT, b'i', 33) == libc::SIOCGIFADDR);
+        assert!(mem::size_of::<libc::ifaliasreq>() == 68);
+        assert!(bsd_ioc::<libc::ifaliasreq>(IOC_IN, b'i', 43) == 0x8044_692b); // SIOCAIFADDR
+        assert!(bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 40) == 0x8020_6928); // SIOCSIFNAME
+        assert!(bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 121) == 0x8020_6979); // SIOCIFDESTROY
+    };
+
+    fn copy_ifname(name: &str) -> Result<([libc::c_char; libc::IFNAMSIZ], CString), Error> {
+        let cname = CString::new(name).map_err(|_| {
+            Error::IoError(io::Error::new(
+                ErrorKind::InvalidInput,
+                "NUL in FreeBSD TUN interface name",
+            ))
+        })?;
+        let bytes = cname.as_bytes_with_nul();
+        if bytes.len() <= 1 || bytes.len() > libc::IFNAMSIZ {
+            return Err(Error::IoError(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid FreeBSD TUN interface name length",
+            )));
+        }
+        let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
+        for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        Ok((buf, cname))
+    }
+
+    fn sockaddr_v4(ip: core::net::Ipv4Addr) -> libc::sockaddr {
+        // SAFETY: `sockaddr_in` and `sockaddr` are both 16 bytes on FreeBSD.
+        unsafe {
+            let mut out: libc::sockaddr = mem::zeroed();
+            let sin = (&raw mut out).cast::<libc::sockaddr_in>();
+            ptr::write_unaligned(
+                sin,
+                libc::sockaddr_in {
+                    sin_len: mem::size_of::<libc::sockaddr_in>() as u8,
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 0,
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from(ip).to_be(),
+                    },
+                    sin_zero: [0; 8],
+                },
+            );
+            out
+        }
+    }
+
+    fn sockaddr_v6(ip: core::net::Ipv6Addr) -> libc::sockaddr_in6 {
+        // SAFETY: zeroed `sockaddr_in6` with FreeBSD `sin6_len` & `AF_INET6`.
+        let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+        sa.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
+        sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        sa.sin6_addr = libc::in6_addr {
+            s6_addr: ip.octets(),
+        };
+        sa
+    }
+
+    fn ipv6_prefix_mask(prefix_len: u8) -> core::net::Ipv6Addr {
+        let mask: u128 = if prefix_len == 0 {
+            0
+        } else {
+            u128::MAX << (128 - u32::from(prefix_len.min(128)))
+        };
+        core::net::Ipv6Addr::from(mask)
+    }
+
+    fn destroy_clone_if(name: &str) {
+        let Ok((ifname, _)) = copy_ifname(name) else {
+            return;
+        };
+        // SAFETY: `socket(2)` takes integer constants; negative return is checked immediately.
+        let raw_ctl =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if raw_ctl < 0 {
+            return;
+        }
+        // SAFETY: `raw_ctl` was just opened by `socket(2)`.
+        let ctl = unsafe { OwnedFd::from_raw_fd(raw_ctl) };
+        // SAFETY: all-zero is a valid `ifreq`.
+        let mut req: libc::ifreq = unsafe { mem::zeroed() };
+        req.ifr_name = ifname;
+        // SAFETY: `SIOCIFDESTROY` reads `ifr_name` from `req` on an open `AF_INET` control socket.
+        let _ = unsafe {
+            libc::ioctl(
+                ctl.as_raw_fd(),
+                bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 121),
+                (&raw mut req).cast::<libc::c_void>(),
+            )
+        };
+    }
+
+    struct CloneCleanupGuard {
+        fd: Option<OwnedFd>,
+        name: String,
+    }
+
+    impl Drop for CloneCleanupGuard {
+        fn drop(&mut self) {
+            // Close `/dev/tun` fd before issuing `SIOCIFDESTROY` so FreeBSD `tun_destroy` never
+            // rejects teardown with `EBUSY`.
+            drop(self.fd.take());
+            if !self.name.is_empty() {
+                destroy_clone_if(&self.name);
+            }
+        }
+    }
+
+    fn configure_v6(
+        ifname: [libc::c_char; libc::IFNAMSIZ],
+        v6: ipnet::Ipv6Net,
+    ) -> Result<(), Error> {
+        // SAFETY: `socket(2)` takes integer constants; negative return is checked below.
+        let raw_ctl =
+            unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if raw_ctl < 0 {
+            return Err(map_open_err(io::Error::last_os_error()));
+        }
+        // SAFETY: `raw_ctl` was just opened by `socket(2)`.
+        let ctl6 = unsafe { OwnedFd::from_raw_fd(raw_ctl) };
+
+        let mut req = In6AliasReq {
+            ifra_name: ifname,
+            ifra_addr: sockaddr_v6(v6.addr()),
+            // SAFETY: all-zero `sockaddr_in6` is valid for an unspecified point-to-point dst.
+            ifra_dstaddr: unsafe { mem::zeroed() },
+            ifra_prefixmask: sockaddr_v6(ipv6_prefix_mask(v6.prefix_len())),
+            ifra_flags: IN6_IFF_NODAD,
+            ifra_lifetime: In6AddrLifetime {
+                ia6t_expire: 0,
+                ia6t_preferred: 0,
+                ia6t_vltime: ND6_INFINITE_LIFETIME,
+                ia6t_pltime: ND6_INFINITE_LIFETIME,
+            },
+            ifra_vhid: 0,
+        };
+        let cmd = bsd_ioc::<In6AliasReq>(IOC_IN, b'i', 27); // SIOCAIFADDR_IN6 on FreeBSD
+        // SAFETY: `ctl6` is an open `AF_INET6` socket and `req` matches FreeBSD's `in6_aliasreq`.
+        check_ret(unsafe {
+            libc::ioctl(ctl6.as_raw_fd(), cmd, (&raw mut req).cast::<libc::c_void>())
+        })
+        .map_err(map_open_err)
+    }
+
+    pub(super) fn open_tun(
+        name: Option<&str>,
+        mtu: u16,
+        _offload: bool,
+        prefix: Option<ipnet::IpNet>,
+        prefix_v6: Option<ipnet::Ipv6Net>,
+    ) -> Result<SyncTunDevice, Error> {
+        // SAFETY: NUL-terminated literal path, no `O_CREAT` so variadic mode argument is unused.
+        let mut raw_fd =
+            unsafe { libc::open(c"/dev/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if raw_fd < 0 && io::Error::last_os_error().kind() == ErrorKind::NotFound {
+            drop(
+                std::process::Command::new("/sbin/kldload")
+                    .args(["-n", "if_tun"])
+                    .status(),
+            );
+            // SAFETY: retry `/dev/tun` open after best-effort `if_tun` kernel module load.
+            raw_fd = unsafe { libc::open(c"/dev/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        }
+        if raw_fd < 0 {
+            return Err(map_open_err(io::Error::last_os_error()));
+        }
+        // SAFETY: `raw_fd` is a non-negative descriptor just returned by `open(2)`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut guard = CloneCleanupGuard {
+            fd: Some(fd),
+            name: String::new(),
+        };
+        let tun_fd = guard.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+
+        let mut dev_buf = [0u8; 64];
+        let mut fgn = FiodgnameArg {
+            len: dev_buf.len() as libc::c_int,
+            buf: dev_buf.as_mut_ptr().cast::<libc::c_void>(),
+        };
+        // SAFETY: `tun_fd` is the open `/dev/tun` clone and `fgn` points to `dev_buf` (64 bytes).
+        check_ret(unsafe {
+            libc::ioctl(
+                tun_fd,
+                libc::FIODGNAME,
+                (&raw mut fgn).cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+
+        let mut assigned_name = match CStr::from_bytes_until_nul(&dev_buf) {
+            Ok(cstr) => cstr.to_string_lossy().into_owned(),
+            Err(_) => {
+                return Err(Error::IoError(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "FreeBSD FIODGNAME returned unterminated device name",
+                )));
+            }
+        };
+        guard.name.clone_from(&assigned_name);
+
+        set_fd_nonblocking(tun_fd, true).map_err(map_open_err)?;
+
+        let zero: libc::c_int = 0;
+        let p2p: libc::c_int = libc::IFF_POINTOPOINT;
+        let one: libc::c_int = 1;
+        // SAFETY: `TUNSLMODE` (`_IOW('t', 93, int)`) disables link-layer `sockaddr` prepending.
+        check_ret(unsafe {
+            libc::ioctl(
+                tun_fd,
+                bsd_ioc::<libc::c_int>(IOC_IN, b't', 93),
+                (&raw const zero).cast_mut().cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+        // SAFETY: `TUNSIFMODE` (`_IOW('t', 94, int)`) pins point-to-point L3 mode.
+        check_ret(unsafe {
+            libc::ioctl(
+                tun_fd,
+                bsd_ioc::<libc::c_int>(IOC_IN, b't', 94),
+                (&raw const p2p).cast_mut().cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+        // SAFETY: `TUNSIFHEAD` (`_IOW('t', 96, int)`) enables the 4-byte network-order AF header.
+        check_ret(unsafe {
+            libc::ioctl(
+                tun_fd,
+                bsd_ioc::<libc::c_int>(IOC_IN, b't', 96),
+                (&raw const one).cast_mut().cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+
+        // SAFETY: `socket(2)` takes integer constants; negative return is checked below.
+        let raw_ctl =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if raw_ctl < 0 {
+            return Err(map_open_err(io::Error::last_os_error()));
+        }
+        // SAFETY: `raw_ctl` was just opened by `socket(2)`.
+        let ctl = unsafe { OwnedFd::from_raw_fd(raw_ctl) };
+
+        if let Some(req_name) = name.filter(|s| !s.is_empty() && *s != "tun" && *s != assigned_name)
+        {
+            let (cur_ifname, _) = copy_ifname(&assigned_name)?;
+            let (_, new_cname) = copy_ifname(req_name)?;
+            let try_rename = || -> io::Result<()> {
+                // SAFETY: all-zero is a valid `ifreq`; `ifru_data` points to `new_cname` for the call.
+                let mut rename_req: libc::ifreq = unsafe { mem::zeroed() };
+                rename_req.ifr_name = cur_ifname;
+                rename_req.ifr_ifru.ifru_data = new_cname.as_ptr().cast_mut();
+                // SAFETY: `SIOCSIFNAME` (`_IOW('i', 40, ifreq)`) reads `new_cname` synchronously.
+                check_ret(unsafe {
+                    libc::ioctl(
+                        ctl.as_raw_fd(),
+                        bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 40),
+                        (&raw mut rename_req).cast::<libc::c_void>(),
+                    )
+                })
+            };
+            if let Err(err) = try_rename() {
+                if err.raw_os_error() == Some(libc::EEXIST)
+                    && (req_name.starts_with("keel") || req_name.starts_with("tailscale"))
+                {
+                    // Reclaim a closed crash-orphan `if_tun` clone; FreeBSD `tun_destroy` returns
+                    // `EBUSY` if any live process still holds that device open.
+                    destroy_clone_if(req_name);
+                    try_rename().map_err(map_open_err)?;
+                } else {
+                    return Err(map_open_err(err));
+                }
+            }
+            assigned_name = String::from(req_name);
+            guard.name.clone_from(&assigned_name);
+        }
+
+        let (ifname, _) = copy_ifname(&assigned_name)?;
+
+        // SAFETY: all-zero is a valid `ifreq`.
+        let mut mtu_req: libc::ifreq = unsafe { mem::zeroed() };
+        mtu_req.ifr_name = ifname;
+        mtu_req.ifr_ifru.ifru_mtu = libc::c_int::from(mtu);
+        // SAFETY: `SIOCSIFMTU` (`_IOW('i', 52, ifreq)`) sets interface MTU on `ctl`.
+        check_ret(unsafe {
+            libc::ioctl(
+                ctl.as_raw_fd(),
+                bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 52),
+                (&raw mut mtu_req).cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+
+        match prefix {
+            Some(ipnet::IpNet::V4(v4)) => {
+                // SAFETY: all-zero is a valid `ifaliasreq`.
+                let mut alias: libc::ifaliasreq = unsafe { mem::zeroed() };
+                alias.ifra_name = ifname;
+                alias.ifra_addr = sockaddr_v4(v4.addr());
+                alias.ifra_broadaddr = sockaddr_v4(v4.addr());
+                alias.ifra_mask = sockaddr_v4(v4.netmask());
+                // SAFETY: `SIOCAIFADDR` (`_IOW('i', 43, ifaliasreq)`) configures IPv4 on FreeBSD.
+                check_ret(unsafe {
+                    libc::ioctl(
+                        ctl.as_raw_fd(),
+                        bsd_ioc::<libc::ifaliasreq>(IOC_IN, b'i', 43),
+                        (&raw mut alias).cast::<libc::c_void>(),
+                    )
+                })
+                .map_err(map_open_err)?;
+            }
+            Some(ipnet::IpNet::V6(v6)) => {
+                configure_v6(ifname, v6)?;
+            }
+            None => {}
+        }
+        if let Some(v6) = prefix_v6 {
+            configure_v6(ifname, v6)?;
+        }
+
+        // SAFETY: all-zero is a valid `ifreq`.
+        let mut flags_req: libc::ifreq = unsafe { mem::zeroed() };
+        flags_req.ifr_name = ifname;
+        // SAFETY: `SIOCGIFFLAGS` (`_IOWR('i', 17, ifreq)`) populates `ifru_flags`.
+        check_ret(unsafe {
+            libc::ioctl(
+                ctl.as_raw_fd(),
+                bsd_ioc::<libc::ifreq>(IOC_INOUT, b'i', 17),
+                (&raw mut flags_req).cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+        // SAFETY: `SIOCGIFFLAGS` above initialized `ifru_flags` (`[c_short; 2]` on FreeBSD).
+        unsafe {
+            flags_req.ifr_ifru.ifru_flags[0] |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        }
+        // SAFETY: `SIOCSIFFLAGS` (`_IOW('i', 16, ifreq)`) brings the interface administratively up.
+        check_ret(unsafe {
+            libc::ioctl(
+                ctl.as_raw_fd(),
+                bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 16),
+                (&raw mut flags_req).cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+
+        let Some(owned_fd) = guard.fd.take() else {
+            return Err(Error::IoError(io::Error::other(
+                "missing FreeBSD TUN file descriptor",
+            )));
+        };
+        guard.name.clear();
+
+        Ok(SyncTunDevice {
+            fd: mem::ManuallyDrop::new(owned_fd),
+            name: assigned_name,
+            mtu,
+            vnet_hdr: false,
+            udp_gso: false,
+        })
+    }
+
+    pub(super) fn destroy_on_drop(name: &str) {
+        destroy_clone_if(name);
+    }
+
+    pub(super) fn try_recv_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+        let mut pi = [0u8; 4];
+        let mut iovs = [
+            libc::iovec {
+                iov_base: pi.as_mut_ptr().cast(),
+                iov_len: pi.len(),
+            },
+            libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            },
+        ];
+        // SAFETY: `fd` is an open nonblocking FreeBSD `TUNSIFHEAD` descriptor; `iovs` are valid.
+        let n = unsafe { libc::readv(fd, iovs.as_mut_ptr(), 2) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok((n as usize).saturating_sub(4))
+        }
+    }
+
+    pub(super) fn try_send_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+        let Some(&first) = buf.first() else {
+            return Ok(0);
+        };
+        let af: u32 = match first >> 4 {
+            4 => libc::AF_INET as u32,
+            6 => libc::AF_INET6 as u32,
+            ver => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("unsupported IP version {ver} for FreeBSD tun write"),
+                ));
+            }
+        };
+        let pi = af.to_be_bytes();
+        let iovs = [
+            libc::iovec {
+                iov_base: pi.as_ptr().cast_mut().cast(),
+                iov_len: pi.len(),
+            },
+            libc::iovec {
+                iov_base: buf.as_ptr().cast_mut().cast(),
+                iov_len: buf.len(),
+            },
+        ];
+        // SAFETY: `fd` is an open nonblocking FreeBSD `TUNSIFHEAD` descriptor; `iovs` are valid.
+        let n = unsafe { libc::writev(fd, iovs.as_ptr(), 2) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok((n as usize).saturating_sub(4))
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 mod platform {
     use super::*;
 
@@ -960,9 +1458,11 @@ mod platform {
     ) -> Result<SyncTunDevice, Error> {
         Err(Error::IoError(io::Error::new(
             ErrorKind::Unsupported,
-            "native TUN is only supported on Linux and macOS",
+            "native TUN is only supported on Linux, macOS, and FreeBSD",
         )))
     }
+
+    pub(super) fn destroy_on_drop(_name: &str) {}
 
     pub(super) fn try_recv_fd(_fd: RawFd, _buf: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::from(ErrorKind::Unsupported))

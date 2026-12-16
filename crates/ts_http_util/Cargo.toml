@@ -38,8 +38,8 @@ webpki-roots = "1.0"
 # Enable the `tls::connect_insecure` helper, which skips certificate verification.
 insecure = []
 
-[target.'cfg(target_os = "linux")'.dependencies]
-socket2 = "0.6"
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

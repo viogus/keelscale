@@ -198,6 +198,7 @@ fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
         "/",
         "/etc",
         "/var",
+        "/var/db",
         "/var/lib",
         "/usr",
         "/usr/local",

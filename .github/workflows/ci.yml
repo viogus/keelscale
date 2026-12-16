@@ -57,6 +57,7 @@ jobs:
             scripts/init/keelscaled.openrc \
             scripts/init/keelscaled.procd \
             scripts/init/keel-derper.openrc \
+            packaging/freebsd/keelscaled \
             packaging/openwrt/keelscale/files/99-keelscale.uci-defaults; do
             [ -f "$f" ] || { echo "Missing expected shell script: $f" >&2; exit 1; }
             sh -n "$f"
@@ -344,6 +345,123 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  build-freebsd:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-freebsd
+            os: ubuntu-24.04
+            fbsd_arch: amd64
+            clang_target: x86_64-unknown-freebsd14
+            cargo_upper: X86_64_UNKNOWN_FREEBSD
+            cargo_snake: x86_64_unknown_freebsd
+            elf_mach: "62"
+            base_sha256: d16b68fe0e9e136ce67ab1084042c848bbffecd1eb295f206bd1c6785deb45a4
+          - target: aarch64-unknown-freebsd
+            os: ubuntu-24.04-arm
+            fbsd_arch: arm64
+            clang_target: aarch64-unknown-freebsd14
+            cargo_upper: AARCH64_UNKNOWN_FREEBSD
+            cargo_snake: aarch64_unknown_freebsd
+            elf_mach: "183"
+            base_sha256: 4b7a61ed4ddbd598b5048d5800898ba0d43dcba4cdb12ba58302e0202eaa26aa
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install clang/lld and SHA-256-verified FreeBSD 14.5 sysroot
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld xz-utils file python3 curl
+          FBSD_REL="14.5-RELEASE"
+          FBSD_ARCH="${{ matrix.fbsd_arch }}"
+          BASE_TXZ="$RUNNER_TEMP/freebsd-base.txz"
+          SYSROOT="$RUNNER_TEMP/freebsd-sysroot"
+          curl -fsSL "https://download.freebsd.org/releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ" \
+            || curl -fsSL "http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ"
+          printf '%s  %s\n' "${{ matrix.base_sha256 }}" "$BASE_TXZ" | sha256sum -c -
+          mkdir -p "$SYSROOT"
+          tar -xJf "$BASE_TXZ" -C "$SYSROOT" ./lib ./usr/lib ./usr/include
+          rm -f "$BASE_TXZ"
+          SYSROOT="$SYSROOT" python3 -c '
+          import os, pathlib
+          root = pathlib.Path(os.environ["SYSROOT"])
+          for p in root.rglob("*"):
+              if p.is_symlink():
+                  tgt = os.readlink(p)
+                  if tgt.startswith("/"):
+                      rel = os.path.relpath(root / tgt.lstrip("/"), p.parent)
+                      p.unlink()
+                      p.symlink_to(rel)
+          '
+          CC_WRAP="/usr/local/bin/${{ matrix.target }}-cc"
+          LD_WRAP="/usr/local/bin/${{ matrix.target }}-ld"
+          printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
+            | sudo tee "$CC_WRAP" >/dev/null
+          printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s -fuse-ld=lld "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
+            | sudo tee "$LD_WRAP" >/dev/null
+          sudo chmod +x "$CC_WRAP" "$LD_WRAP"
+          {
+            echo "CC_${{ matrix.cargo_snake }}=$CC_WRAP"
+            echo "AR_${{ matrix.cargo_snake }}=/usr/bin/llvm-ar"
+            echo "CARGO_TARGET_${{ matrix.cargo_upper }}_LINKER=$LD_WRAP"
+          } >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          shared-key: freebsd-${{ matrix.target }}
+
+      - name: FreeBSD workspace clippy
+        run: |
+          cargo clippy --no-deps --locked --target ${{ matrix.target }} --workspace --features portmapper -- -D warnings
+
+      - name: Build FreeBSD release binary
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Validate and stage FreeBSD binary
+        run: |
+          set -eu
+          BIN="target/${{ matrix.target }}/release/keelscaled"
+          test -f "$BIN"
+          SZ=$(wc -c < "$BIN" | tr -d ' ')
+          echo "Size: ${SZ} bytes"
+          test "$SZ" -gt 0 && test "$SZ" -le 8388608
+          INFO=$(file -b "$BIN")
+          echo "File: $INFO"
+          echo "$INFO" | grep -q "ELF 64-bit"
+          echo "$INFO" | grep -q "FreeBSD"
+          python3 - "$BIN" "${{ matrix.elf_mach }}" <<'PY'
+          import struct, sys
+          b = open(sys.argv[1], "rb").read(64)
+          assert b[:4] == b"\x7fELF" and b[4] == 2 and b[5] == 1 and b[7] == 9, f"unexpected ELF ident: {b[:16]!r}"
+          mach = struct.unpack_from("<H", b, 18)[0]
+          assert mach == int(sys.argv[2]), f"ELF machine {mach} != {sys.argv[2]}"
+          PY
+          rm -rf dist
+          mkdir -p dist
+          cp -f "$BIN" "dist/keelscaled-${{ matrix.target }}"
+          chmod +x "dist/keelscaled-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/keelscaled-${{ matrix.target }}
+          retention-days: 1
+          if-no-files-found: error
+
   # Nightly-only soundness checks for the `unsafe` code. Deliberately NOT in `release.needs`: the nightly
   # toolchain and Miri move faster than stable, so a toolchain-side false positive must not block a
   # release. They still turn the run red on PRs and `main`. The nightly is pinned to a dated build so
@@ -479,7 +597,7 @@ jobs:
         run: KEELSCALED_BIN="$RUNNER_TEMP/e2e/keelscaled" sh scripts/e2e/run.sh
 
   release:
-    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, build-musl]
+    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, build-musl, build-freebsd]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -522,12 +640,14 @@ jobs:
             dist/keelscaled-armv7-unknown-linux-musleabihf \
             dist/keelscaled-riscv64gc-unknown-linux-musl \
             dist/keelscaled-i686-unknown-linux-musl \
+            dist/keelscaled-x86_64-unknown-freebsd \
+            dist/keelscaled-aarch64-unknown-freebsd \
             dist/keelscale-*.apk \
             dist/keelscale_*.ipk \
             dist/LICENSE \
             dist/NOTICE \
             dist/SHA256SUMS
-          test "$#" -eq 18
+          test "$#" -eq 20
           for f in "$@"; do
             test -f "$f"
           done
@@ -622,8 +742,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$ASSET_COUNT" -lt 18 ]; then
-            echo "expected at least 18 uploaded release assets, got '$ASSET_COUNT'" >&2
+          if [ "$ASSET_COUNT" -lt 20 ]; then
+            echo "expected at least 20 uploaded release assets, got '$ASSET_COUNT'" >&2
             exit 1
           fi
 

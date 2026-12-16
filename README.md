@@ -1,12 +1,12 @@
 # Keelscale
 
-Pure-Rust, statically linked Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), and DERP v2 + STUN relay (`keel-derper`) engineered for Linux hosts, embedded routers (including OpenWrt ARM64 / ARMv7 / x86_64 / RISC-V / x86 without kernel `kmod-wireguard`), and userspace networking deployments.
+Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), and DERP v2 + STUN relay (`keel-derper`) engineered for Linux hosts, FreeBSD / OPNsense / pfSense routers, embedded OpenWrt routers (ARM64 / ARMv7 / x86_64 / RISC-V / x86 without kernel `kmod-wireguard`), and userspace networking deployments.
 
 ## Key Capabilities
 
-- **Single Static BusyBox Binary (`keelscaled` / `keel` / `keel-derper`) & OpenWrt Packaging**:
-  - One statically linked `musl` binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon) and compiles cleanly across `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, and `i686-unknown-linux-musl`.
-  - Ships pure-Python deterministic OpenWrt 25.12+ `.apk` (`apk-tools v2`) and OpenWrt 24.10 `.ipk` packaging via [scripts/package-openwrt.sh](scripts/package-openwrt.sh) and [packaging/openwrt/keelscale/Makefile](packaging/openwrt/keelscale/Makefile) without requiring Go `tailscale`, `ip-full`, or `kmod-wireguard`.
+- **Single BusyBox Binary (`keelscaled` / `keel` / `keel-derper`) Across Linux & FreeBSD**:
+  - One unified binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon) and builds across static Linux `musl` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, `i686-unknown-linux-musl`) and FreeBSD 14/15 (`x86_64-unknown-freebsd`, `aarch64-unknown-freebsd`).
+  - Ships pure-Python deterministic OpenWrt 25.12+ `.apk` (`apk-tools v2`) and OpenWrt 24.10 `.ipk` packaging via [scripts/package-openwrt.sh](scripts/package-openwrt.sh) and [packaging/openwrt/keelscale/Makefile](packaging/openwrt/keelscale/Makefile), plus FreeBSD / OPNsense `rc.d` service integration via [packaging/freebsd/keelscaled](packaging/freebsd/keelscaled).
   - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
   - Tiered release profile (`lto = "fat"`, cold CLI/control/TLS/HTTP crates `opt-level = "z"`, hot packet/crypto crates `opt-level = 3`, musl `.eh_frame` stripping via [scripts/linker/discard-eh-frame.ld](scripts/linker/discard-eh-frame.ld)), single-threaded CLI runtime, `512 KiB` daemon worker stacks, `PR_SET_THP_DISABLE`, and lazy dual `smoltcp` netstack initialization.
@@ -38,6 +38,7 @@ keelscale/
 │   ├── ts_transport/           # Async TUN (`tun` feature, Linux IFF_VNET_HDR) & batch transport
 │   └── ts_*                    # Packet pool, control-plane client, HTTP/TLS/DoH utilities, BART packetfilter, DERP
 ├── packaging/
+│   ├── freebsd/keelscaled      # FreeBSD 14/15 & OPNsense rc.d service definition
 │   ├── openwrt/keelscale/      # OpenWrt Makefile & uci-defaults for pure-keelscale .apk/.ipk packages
 │   └── headscale/              # Reference Headscale config.yaml, derp.yaml, and acl.example.hujson
 ├── scripts/
@@ -51,7 +52,7 @@ keelscale/
 │   ├── fleet.env.example       # Template for external fleet inventory (`scripts/fleet.env` or `private/fleet.env`)
 │   ├── tailnet-smoke.sh        # Multi-host tailnet health, DERP/STUN, RSS & audit gate
 │   ├── deploy-fleet.sh         # Staged SHA-256-verified rollout (canary -> vps -> routers -> derp)
-│   ├── onboard-node.sh         # One-command onboarding across systemd, OpenRC, and OpenWrt apk
+│   ├── onboard-node.sh         # One-command onboarding across systemd, OpenRC, OpenWrt apk, and FreeBSD rc.d
 │   ├── hs-failover.sh          # Control-plane failover/failback & DERP allowlist sync
 │   ├── verify-hs-backup.sh     # Air-gapped Docker Headscale cold-restore verifier
 │   ├── pre-commit-privacy.sh   # Pre-commit hook & repo scanner blocking secrets/private leaks
@@ -123,6 +124,7 @@ keelscaled \
 - `KEEL_AUTHKEY` / `TS_AUTHKEY`: Auth key read by `keel up` (or `keelscaled` bootstrap; never pass secrets in CLI arguments).
 - `KEEL_EXTRA_CA_PEM`: Optional PEM CA bundle path (`<= 1 MiB`) additively trusted on top of `webpki-roots` for self-hosted control servers and private RFC 8484 DoH endpoints (`TS_RS_EXTRA_CA_PEM` is supported as a legacy fallback).
 - Linux routing & fwmark: `keelscaled` manages policy routing in routing table `5280` (RPDB rules `5240..=5267`) and marks exempt underlay control/STUN/DERP/DNS sockets with `SO_MARK = 0x90000` so underlay traffic does not loop through the tunnel.
+- FreeBSD & OPNsense / pfSense: Clones `/dev/tun` (`TUNSIFHEAD` + `SIOCSIFNAME` -> `keel0` with automatic `SIOCIFDESTROY` teardown), manages routes via `/sbin/ifconfig` and `/sbin/route`, integrates with `openresolv` (`/sbin/resolvconf`) with `/etc/resolv.conf` backup fallback, preserves multi-WAN source IPs via `IP_RECVDSTADDR`/`IP_SENDSRCADDR` + `IPV6_PKTINFO`, tags underlay UDP sockets with `SO_USER_COOKIE = 0x90000`, and supports multi-FIB underlay pinning via `KEEL_UNDERLAY_FIB=<fib>` (`SO_SETFIB`).
 - Exit-node LAN exemptions (`--exit-node-allow-lan-access=true`): While an exit node is active, RPDB rule `5260` is never installed (preventing TunnelVision / DHCP Option 121 `main`-table bypasses). Setting `--exit-node-allow-lan-access=true` instead installs `RTN_THROW` routes in table `5280` for RFC1918/link-local ranges and oper-up non-tailnet attached interface prefixes (`8 <= prefixlen < 32`, including directly attached public `/24` segments).
 - State directory permissions (`--state-dir`, `keel migrate-state --to`): Shared system directories (`/etc`, `/var/lib`, `/tmp`, etc.) are refused; newly created directories and existing directories whose name contains `keelscale` or `tailscale` are tightened to `0700` (`fchmod`), whereas pre-existing custom-named directories keep their existing mode (`state.json` itself is always written `0600`).
 - Private DERP priority: Custom DERP regions with `region_id >= 900` are prioritized as Tier-1 relays when reachable.

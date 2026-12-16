@@ -10,7 +10,10 @@ use tokio::net::UdpSocket;
 
 pub(crate) const MAX_BATCH: usize = 64;
 pub(crate) const BUFFER_LEN: usize = 1600;
-#[cfg_attr(not(any(target_vendor = "apple", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux")),
+    allow(dead_code)
+)]
 pub(crate) const GRO_MAX_BATCH: usize = 16;
 pub(crate) const GRO_BUFFER_LEN: usize = 65536;
 
@@ -34,7 +37,10 @@ impl Datagram {
         }
     }
 
-    #[cfg_attr(not(any(test, not(any(target_vendor = "apple", target_os = "linux")))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, not(any(target_vendor = "apple", target_os = "linux")))),
+        allow(dead_code)
+    )]
     pub(crate) fn plain(data: ts_packet::PacketMut, from: SocketAddr) -> Self {
         Self::new(data, from, None)
     }
@@ -279,7 +285,10 @@ pub(crate) struct Receiver {
     linux_scratch: LinuxBatchScratch,
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     slot_len: usize,
-    #[cfg_attr(not(any(target_vendor = "apple", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     gro: bool,
     fallback_buf: Vec<u8>,
     /// Whether the kernel batch syscall is still worth trying; cleared on the first unsupported
@@ -317,7 +326,10 @@ impl Receiver {
         }
     }
 
-    #[cfg_attr(not(any(target_vendor = "apple", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn set_gro(&mut self, gro: bool) {
         if self.gro == gro {
             return;
@@ -356,10 +368,16 @@ impl Receiver {
             if self.fallback_buf.len() < BUFFER_LEN {
                 self.fallback_buf.resize(BUFFER_LEN, 0);
             }
-            let (n, from) = socket.recv_from(&mut self.fallback_buf).await?;
-            Ok(vec![Datagram::plain(
+            let (n, peer, info) =
+                crate::pktinfo::recv_from_info(socket, &mut self.fallback_buf).await?;
+            let (from, local_ip) = match remote {
+                Some(r) => (r, None),
+                None => (peer, info.local_ip),
+            };
+            Ok(vec![Datagram::new(
                 ts_packet::PacketMut::from(&self.fallback_buf[..n]),
-                remote.unwrap_or(from),
+                from,
+                local_ip,
             )])
         }
     }
@@ -415,7 +433,13 @@ impl Receiver {
         if self.fallback_buf.len() < need {
             self.fallback_buf.resize(need, 0);
         }
-        sys::single_into(socket, &mut self.fallback_buf, &mut self.scratch_bufs, remote, out)?;
+        sys::single_into(
+            socket,
+            &mut self.fallback_buf,
+            &mut self.scratch_bufs,
+            remote,
+            out,
+        )?;
         Ok(out.len() - before)
     }
 
@@ -464,7 +488,13 @@ impl Receiver {
             self.fallback_buf.resize(need, 0);
         }
         let mut out = Vec::with_capacity(1);
-        sys::single_into(socket, &mut self.fallback_buf, &mut self.scratch_bufs, remote, &mut out)?;
+        sys::single_into(
+            socket,
+            &mut self.fallback_buf,
+            &mut self.scratch_bufs,
+            remote,
+            &mut out,
+        )?;
         Ok(out)
     }
 }
@@ -487,7 +517,14 @@ mod sys {
             Some(r) => (r, None),
             None => (peer, info.local_ip),
         };
-        push_received_slice(&buffer[..n], info.gro_stride, from, local_ip, scratch_bufs, out);
+        push_received_slice(
+            &buffer[..n],
+            info.gro_stride,
+            from,
+            local_ip,
+            scratch_bufs,
+            out,
+        );
         Ok(())
     }
 
@@ -535,9 +572,7 @@ mod sys {
             {
                 let n_segs = (len - 1) / stride + 1;
                 total_dgrams += n_segs;
-                if stride > INPLACE_COPY_THRESHOLD
-                    && stride <= ts_packet::pool::DEFAULT_BUF_CAP
-                {
+                if stride > INPLACE_COPY_THRESHOLD && stride <= ts_packet::pool::DEFAULT_BUF_CAP {
                     total_pooled += n_segs;
                     max_pooled_len = max_pooled_len.max(stride);
                 }
@@ -704,7 +739,8 @@ mod sys {
                 None => {
                     // SAFETY: `recvmmsg` initialized `namelen` bytes of `addrs_ptr[i]`.
                     let addr_storage = unsafe { *addrs_ptr.add(i) };
-                    let from = match crate::pktinfo::sockaddr_to_socket_addr(addr_storage, namelen) {
+                    let from = match crate::pktinfo::sockaddr_to_socket_addr(addr_storage, namelen)
+                    {
                         Ok(addr) => addr,
                         Err(err) => {
                             tracing::debug!(slot = i, error = %err, "magicsock: skipping batch datagram with invalid source address");
@@ -712,12 +748,16 @@ mod sys {
                         }
                     };
                     let (local_ip, gro_stride) = if flags & libc::MSG_CTRUNC != 0 {
-                        tracing::debug!(slot = i, "magicsock: ancillary cmsg truncated (MSG_CTRUNC); skipping cmsgs");
+                        tracing::debug!(
+                            slot = i,
+                            "magicsock: ancillary cmsg truncated (MSG_CTRUNC); skipping cmsgs"
+                        );
                         (None, None)
                     } else {
                         // SAFETY: `recvmmsg` populated `headers_ptr[i].msg_hdr` and `cmsgs_ptr[i]`.
-                        let info =
-                            unsafe { crate::pktinfo::parse_cmsg_info(&(*headers_ptr.add(i)).msg_hdr) };
+                        let info = unsafe {
+                            crate::pktinfo::parse_cmsg_info(&(*headers_ptr.add(i)).msg_hdr)
+                        };
                         (info.local_ip, info.gro_stride)
                     };
                     (from, local_ip, gro_stride)
@@ -768,7 +808,10 @@ mod sys {
             iov_base: core::ptr::null_mut(),
             iov_len: 0,
         }; CAP];
-        for (buf, iov) in buffers[..batch_cap].iter_mut().zip(iovs[..batch_cap].iter_mut()) {
+        for (buf, iov) in buffers[..batch_cap]
+            .iter_mut()
+            .zip(iovs[..batch_cap].iter_mut())
+        {
             buf.clear();
             if buf.capacity() < slot_len {
                 buf.reserve(slot_len);
@@ -980,7 +1023,10 @@ mod tests {
         assert_eq!(
             got,
             (0..4u8)
-                .map(|i| Datagram::plain(ts_packet::PacketMut::from(&[i]), tx.local_addr().unwrap()))
+                .map(|i| Datagram::plain(
+                    ts_packet::PacketMut::from(&[i]),
+                    tx.local_addr().unwrap()
+                ))
                 .collect::<Vec<_>>()
         );
     }
@@ -990,7 +1036,11 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut receiver = Receiver::new();
         let error = receiver
-            .try_recv_with(&rx, None, |_, _, _, _| Err(io::ErrorKind::WouldBlock.into()))
+            .try_recv_with(
+                &rx,
+                None,
+                |_, _, _, _| Err(io::ErrorKind::WouldBlock.into()),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(receiver.kernel);
@@ -1029,7 +1079,8 @@ mod tests {
                 // above initialised the first 1200 bytes of spare capacity, so `set_len(1200)` only
                 // exposes initialised bytes.
                 unsafe { buffers[1].set_len(1200) };
-                let owned = core::mem::replace(&mut buffers[1], BytesMut::with_capacity(BUFFER_LEN));
+                let owned =
+                    core::mem::replace(&mut buffers[1], BytesMut::with_capacity(BUFFER_LEN));
                 let large_pkt = ts_packet::PacketMut::from_bytes_mut(owned);
 
                 Ok(vec![
@@ -1079,7 +1130,10 @@ mod tests {
         // allocation (256 bytes remain), and the pointer is only compared, never dereferenced.
         assert_eq!(out[2].data.as_ref().as_ptr(), unsafe { base_ptr.add(2912) });
         assert!(out[2].data.iter().all(|&b| b == 0x33));
-        assert!(out.iter().all(|d| d.from == peer && d.local_ip == Some(local_ip)));
+        assert!(
+            out.iter()
+                .all(|d| d.from == peer && d.local_ip == Some(local_ip))
+        );
     }
 
     #[tokio::test]
@@ -1088,7 +1142,9 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let payload = vec![0x7Au8; 1456];
-        tx.send_to(&payload, rx.local_addr().unwrap()).await.unwrap();
+        tx.send_to(&payload, rx.local_addr().unwrap())
+            .await
+            .unwrap();
 
         let slot0_ptr = receiver.buffers[0].as_ptr();
         let got = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&rx, None))
@@ -1198,7 +1254,11 @@ mod tests {
         );
 
         assert_eq!(receiver.buffers[0].as_ptr(), slot0_ptr);
-        assert_eq!(scratch.capacity(), 0, "small-stride GRO must not touch scratch_bufs/pool");
+        assert_eq!(
+            scratch.capacity(),
+            0,
+            "small-stride GRO must not touch scratch_bufs/pool"
+        );
         assert_eq!(out.len(), 128);
         for (i, d) in out.into_iter().enumerate() {
             assert_eq!(d.data.len(), 16);
@@ -1268,7 +1328,11 @@ mod tests {
         } = &mut receiver;
         sys::materialize_batch(buffers, &metas, scratch_bufs, &mut out);
 
-        assert_eq!(out.len(), 6, "1 small + 3 GRO + 1 pool + 1 oversized = 6 datagrams");
+        assert_eq!(
+            out.len(),
+            6,
+            "1 small + 3 GRO + 1 pool + 1 oversized = 6 datagrams"
+        );
         assert_eq!(out[0].from, peer_a);
         assert_eq!(out[0].data.len(), 64);
         assert!(out[0].data.iter().all(|&b| b == 0x11));

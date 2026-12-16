@@ -185,7 +185,8 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
 /// rules (`fwmark 0x90000/0xff0000`) bypass `table 5280` and avoid routing loops.
 pub const UNDERLAY_FWMARK: u32 = 0x90000;
 
-/// Apply `UNDERLAY_FWMARK` to a Linux socket descriptor (best-effort; ignores `EPERM`).
+/// Apply `UNDERLAY_FWMARK` to a Linux socket descriptor (`SO_MARK`) or optional FreeBSD underlay
+/// FIB (`KEEL_UNDERLAY_FIB` -> `SO_SETFIB`) so policy/multi-FIB routing avoids tunnel loops.
 #[cfg(target_os = "linux")]
 pub fn try_set_so_mark<'a, S>(sock: &'a S)
 where
@@ -196,7 +197,25 @@ where
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "freebsd")]
+pub fn try_set_so_mark<'a, S>(sock: &'a S)
+where
+    socket2::SockRef<'a>: From<&'a S>,
+{
+    static UNDERLAY_FIB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let fib = *UNDERLAY_FIB.get_or_init(|| {
+        std::env::var("KEEL_UNDERLAY_FIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    });
+    if let Some(fib) = fib
+        && let Err(err) = socket2::SockRef::from(sock).set_fib(fib)
+    {
+        tracing::debug!(error = %err, fib, "SO_SETFIB skipped on socket");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn try_set_so_mark<S>(_sock: &S) {}
 
 /// Connect a TCP socket to a concrete `SocketAddr`, applying `SO_MARK` on Linux
@@ -558,7 +577,7 @@ async fn query_dns_marked(
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
 fn trusted_open_flags() -> i32 {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
         0x0100 | 0x0004
     }
@@ -587,6 +606,7 @@ fn trusted_open_flags() -> i32 {
     }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "freebsd",
         all(
             target_os = "linux",
             any(
