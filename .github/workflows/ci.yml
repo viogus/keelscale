@@ -381,8 +381,17 @@ jobs:
           FBSD_ARCH="${{ matrix.fbsd_arch }}"
           BASE_TXZ="$RUNNER_TEMP/freebsd-base.txz"
           SYSROOT="$RUNNER_TEMP/freebsd-sysroot"
-          curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "https://download.freebsd.org/releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ" \
-            || curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "https://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ"
+          FBSD_URL="https://download.freebsd.org/releases/${FBSD_ARCH}/${FBSD_REL}/base.txz"
+          dl_ok=0
+          for attempt in 1 2 3 4 5; do
+            if curl -fSL -C - --proto '=https' --tlsv1.2 --connect-timeout 20 --speed-time 30 --speed-limit 131072 --max-time 240 "$FBSD_URL" -o "$BASE_TXZ"; then
+              dl_ok=1
+              break
+            fi
+            echo "WARN: FreeBSD base.txz download attempt ${attempt}/5 interrupted; resuming in $((attempt * 2))s..." >&2
+            sleep $((attempt * 2))
+          done
+          test "$dl_ok" -eq 1
           printf '%s  %s\n' "${{ matrix.base_sha256 }}" "$BASE_TXZ" | sha256sum -c -
           mkdir -p "$SYSROOT"
           tar --no-same-owner -xJf "$BASE_TXZ" -C "$SYSROOT" ./lib ./usr/lib ./usr/include
