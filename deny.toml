@@ -5,10 +5,14 @@ all-features = true
 targets = [
   { triple = "x86_64-unknown-linux-musl" },
   { triple = "aarch64-unknown-linux-musl" },
+  { triple = "armv7-unknown-linux-musleabihf" },
+  { triple = "riscv64gc-unknown-linux-musl" },
+  { triple = "i686-unknown-linux-musl" },
+  { triple = "x86_64-unknown-freebsd" },
+  { triple = "aarch64-unknown-freebsd" },
   { triple = "x86_64-unknown-linux-gnu" },
   { triple = "aarch64-unknown-linux-gnu" },
-  # Audits #[cfg(target_os = "macos")] dev/test dependencies on macOS developer hosts;
-  # Keelscale only ships production binaries for Linux and OpenWrt.
+  # Audits #[cfg(target_os = "macos")] dev/test dependencies alongside all 7 Linux/OpenWrt/FreeBSD release targets.
   { triple = "aarch64-apple-darwin" },
 ]
 

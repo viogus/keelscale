@@ -32,5 +32,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "tim
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+ts_host_net = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

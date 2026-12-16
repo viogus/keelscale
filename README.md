@@ -42,7 +42,7 @@ keelscale/
 │   ├── openwrt/keelscale/      # OpenWrt Makefile & uci-defaults for pure-keelscale .apk/.ipk packages
 │   └── headscale/              # Reference Headscale config.yaml, derp.yaml, and acl.example.hujson
 ├── scripts/
-│   ├── e2e/                    # 15-step Docker end-to-end test suite against Headscale + real TUN devices
+│   ├── e2e/                    # 16-step Docker end-to-end test suite against Headscale + real TUN devices
 │   ├── init/                   # systemd, OpenRC, and OpenWrt procd service definitions
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
@@ -101,7 +101,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.8.8 \
+  --version 0.8.9 \
   --release 1 \
   --out-dir dist
 ```
@@ -195,14 +195,14 @@ sh scripts/pre-commit-privacy.sh --install-hook
 |---|---|
 | [scripts/tailnet-smoke.sh](scripts/tailnet-smoke.sh) | Multi-host health gate (`--quick`, `--verbose`, `--exclude n1,n2`): control `/health`, standby sync & off-host backup freshness, custom DERP HTTPS/STUN checks, TLS expiry, peer ping telemetry, `keelscaled` RSS/FD/UDP-drop audit, OpenWrt `apk` + split-DNS verification, and VPS SSH auth checks |
 | [scripts/deploy-fleet.sh](scripts/deploy-fleet.sh) | Idempotent SHA-256-verified staged rollout (`--stage canary\|vps\|routers\|derp\|all`, `--nodes`, `--exclude`, `--dry-run`, `--skip-smoke`) supporting OpenWrt native `.apk` upgrades and automatic health-gated rollback |
-| [scripts/onboard-node.sh](scripts/onboard-node.sh) | Single-command node provisioning (`--ssh <target> --name <host>`) across `systemd`, OpenRC, and OpenWrt `apk` using `SHA256SUMS` verification and stdin-only `KEEL_AUTHKEY` handoff |
+| [scripts/onboard-node.sh](scripts/onboard-node.sh) | Single-command node provisioning (`--ssh <target> --name <host>`) across `systemd`, OpenRC, OpenWrt `apk`, and FreeBSD / OPNsense `rc.d` using `SHA256SUMS` verification and stdin-only `KEEL_AUTHKEY` handoff |
 | [scripts/hs-failover.sh](scripts/hs-failover.sh) | Headscale DNS failover/failback automation (`status`, `failover`, `failback`, `sync-derp-keys`) with split-brain guards and remote DERP allowlist synchronization |
 | [scripts/verify-hs-backup.sh](scripts/verify-hs-backup.sh) | Air-gapped `--network none` Headscale backup verifier (`SHA-256`, SQLite integrity & foreign-key checks, archive traversal guards, `configtest`, live `serve` validation, and RTO timing) |
 | [scripts/pre-commit-privacy.sh](scripts/pre-commit-privacy.sh) | Pre-commit, pre-merge-commit & commit-msg secret/privacy guard (`--all` to audit tracked files & reachable commits, `--require-patterns` / `KEEL_PRIVACY_PATTERNS` for fail-closed external rule sets, `--install-hook` to install Git hooks) |
 
 ## Scope, Non-Goals, and Control-Plane Direction
 
-- **Project Scope**: Pure-Rust, statically linked (`musl`) Linux and OpenWrt (`fw4`/`procd`/`dnsmasq`, Alpine `OpenRC`, `systemd`) Tailscale/Headscale-compatible data-plane daemon (`keelscaled`), CLI (`keel`), and authenticated DERP v2 + STUN relay (`keel-derper`) requiring zero kernel WireGuard modules or `ip-full`.
+- **Project Scope**: Pure-Rust Linux (`musl` static: `x86_64`, `aarch64`, `armv7hf`, `riscv64gc`, `i686`), OpenWrt (`fw4`/`procd`/`dnsmasq`, `.apk` & `.ipk`), and FreeBSD 14/15 / OPNsense / pfSense (`x86_64`, `aarch64`, `rc.d`) Tailscale/Headscale-compatible data-plane daemon (`keelscaled`), CLI (`keel`), and authenticated DERP v2 + STUN relay (`keel-derper`) requiring zero kernel WireGuard modules or `ip-full`.
 - **Explicit Non-Goals**:
   - Desktop or mobile client apps / GUIs (Windows, macOS, iOS, Android) and OpenWrt LuCI web UI plugins.
   - Interactive browser OAuth/OIDC/SSO login flows and Tailscale SaaS-specific features (Taildrop, Funnel, Serve, built-in Tailscale SSH server, Tailnet Lock).

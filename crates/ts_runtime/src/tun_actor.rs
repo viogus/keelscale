@@ -159,6 +159,10 @@ pub struct TunActor {
     tun_error_tx: watch::Sender<Option<String>>,
     /// Reports non-fatal host split-DNS deferral warnings to `Status::health` without aborting startup.
     tun_dns_warning_tx: watch::Sender<Option<String>>,
+    /// Reports whether TUN host DNS is currently handled (either actively owned by an OS split-DNS
+    /// backend such as `systemd-resolved`, OpenWrt `dnsmasq`, macOS `scutil`, or FreeBSD
+    /// `openresolv`, or cleanly disabled) vs. deferred (`Some(false)`) to `/etc/resolv.conf`.
+    tun_dns_handled_tx: watch::Sender<Option<bool>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -772,6 +776,7 @@ impl Actor for TunActor {
         LazyForwarderChannel,
         watch::Sender<Option<String>>,
         watch::Sender<Option<String>>,
+        watch::Sender<Option<bool>>,
         crate::packetfilter::LiveFilterRx,
     );
     type Error = Error;
@@ -785,6 +790,7 @@ impl Actor for TunActor {
             channel,
             tun_error_tx,
             tun_dns_warning_tx,
+            tun_dns_handled_tx,
             live_filter_rx,
         ): Self::Args,
         slf: ActorRef<Self>,
@@ -835,6 +841,7 @@ impl Actor for TunActor {
             peerapi_bind_lock: Arc::new(tokio::sync::Mutex::new(())),
             tun_error_tx,
             tun_dns_warning_tx,
+            tun_dns_handled_tx,
         })
     }
 }
@@ -1030,6 +1037,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                     &mut self.dns_may_point_at_quad100,
                     &mut self.last_host_dns,
                     &self.tun_dns_warning_tx,
+                    &self.tun_dns_handled_tx,
                     desired_dns,
                     disabling_dns,
                     active,
@@ -1040,6 +1048,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 // `100.100.100.100` (intercepted in the UP pump below); with it off, nameservers are
                 // empty (no-op).
                 self.last_host_dns = None;
+                self.tun_dns_handled_tx.send_replace(Some(disabling_dns));
                 tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
             }
         }
@@ -1398,6 +1407,7 @@ impl TunActor {
         dns_may_point_at_quad100: &mut bool,
         last_host_dns: &mut Option<ts_host_net::HostDns>,
         tun_dns_warning_tx: &watch::Sender<Option<String>>,
+        tun_dns_handled_tx: &watch::Sender<Option<bool>>,
         desired_dns: ts_host_net::HostDns,
         disabling_dns: bool,
         backend_active: bool,
@@ -1406,15 +1416,18 @@ impl TunActor {
             *dns_may_point_at_quad100 = false;
             *last_host_dns = Some(desired_dns);
             tun_dns_warning_tx.send_replace(None);
+            tun_dns_handled_tx.send_replace(Some(true));
         } else if backend_active {
             *last_host_dns = Some(desired_dns);
             tun_dns_warning_tx.send_replace(None);
+            tun_dns_handled_tx.send_replace(Some(true));
         } else {
             *last_host_dns = None;
             tun_dns_warning_tx.send_replace(Some(
-                "Host split-DNS backend (systemd-resolved / OpenWrt dnsmasq) not detected; MagicDNS host programming deferred"
+                "Host split-DNS backend (systemd-resolved / OpenWrt dnsmasq / FreeBSD openresolv) not detected; MagicDNS host programming deferred"
                     .to_owned(),
             ));
+            tun_dns_handled_tx.send_replace(Some(false));
         }
     }
 
@@ -1456,6 +1469,7 @@ impl TunActor {
                             &mut self.dns_may_point_at_quad100,
                             &mut self.last_host_dns,
                             &self.tun_dns_warning_tx,
+                            &self.tun_dns_handled_tx,
                             desired_dns.clone(),
                             true,
                             active,
@@ -1463,6 +1477,7 @@ impl TunActor {
                     }
                     Err(e) => {
                         self.last_host_dns = None;
+                        self.tun_dns_handled_tx.send_replace(Some(true));
                         tracing::warn!(error = %e, "host dns revert failed; retaining 100.100.100.100/32 absorb route");
                     }
                 }
@@ -1530,6 +1545,7 @@ impl TunActor {
                             &mut self.dns_may_point_at_quad100,
                             &mut self.last_host_dns,
                             &self.tun_dns_warning_tx,
+                            &self.tun_dns_handled_tx,
                             desired_dns,
                             false,
                             active,
@@ -1537,6 +1553,7 @@ impl TunActor {
                     }
                     Err(e) => {
                         self.last_host_dns = None;
+                        self.tun_dns_handled_tx.send_replace(Some(false));
                         tracing::warn!(error = %e, "host dns re-apply failed");
                     }
                 }

@@ -406,6 +406,16 @@ name = "idna_adapter"
 version = "1.2.2"
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -425,6 +435,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnet"
+version = "2.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -442,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_derp"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -463,8 +479,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "keelscale_host_net"
+version = "0.8.9"
+dependencies = [
+ "if-addrs",
+ "ipnet",
+ "libc",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "keelscale_http_util"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "bytes",
  "futures",
@@ -473,6 +500,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "keelscale_host_net",
  "ring",
  "socket2",
  "subtle",
@@ -487,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "crypto_box",
  "thiserror",
@@ -498,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -507,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_transport"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "keelscale_packet",
 ]

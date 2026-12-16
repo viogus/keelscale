@@ -21,10 +21,17 @@ const RECENT_PING_URLS_CAP: usize = 32;
 /// Maximum concurrent off-Noise HTTP/TLS `HEAD` ping callbacks per `/machine/map` session.
 pub(super) const MAX_INFLIGHT_HEAD_PINGS: usize = 4;
 
-/// TCP connect timeout for off-origin `https://` `HEAD` ping callbacks.
+/// Maximum `PingRequest.types` entries accepted per control frame.
+const MAX_PING_TYPES: usize = 8;
+
+/// DNS lookup deadline for external `HEAD` ping callbacks.
 const HEAD_PING_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// End-to-end deadline for answering a URL-only `HEAD` `PingRequest`.
+/// Per-address TCP connect timeout for external `HEAD` ping callbacks so unreachable dual-stack
+/// entries cannot consume the entire [`HEAD_PING_TIMEOUT`] before fallback families are tried.
+const HEAD_PING_PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// End-to-end deadline for answering a URL-only `HEAD` or `c2n` `PingRequest`.
 const HEAD_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Path requested via a Control-to-Node (C2N) [`ts_control_serde::PingRequest`] to invoke the C2N
@@ -311,13 +318,17 @@ pub(super) struct RecentPingUrls {
 }
 
 impl RecentPingUrls {
+    /// Returns `true` if `url` is a valid non-duplicate candidate without recording it yet.
+    pub(super) fn is_fresh_valid(&self, url: &str) -> bool {
+        !url.is_empty()
+            && url.len() <= MAX_PING_URL_LEN
+            && !self.seen.iter().any(|existing| existing == url)
+    }
+
     /// Records `url` if it is non-empty, within [`MAX_PING_URL_LEN`], and not currently in the
     /// deduplication window. Returns `true` when the caller should handle this ping.
     pub(super) fn insert(&mut self, url: &str) -> bool {
-        if url.is_empty() || url.len() > MAX_PING_URL_LEN {
-            return false;
-        }
-        if self.seen.iter().any(|existing| existing == url) {
+        if !self.is_fresh_valid(url) {
             return false;
         }
         if self.seen.len() >= RECENT_PING_URLS_CAP {
@@ -387,15 +398,32 @@ fn validate_external_head_url(
     target: &Url,
     control_url: &Url,
     allow_http_key_fetch: bool,
+    exit_node_configured: bool,
 ) -> Result<ExternalHeadMode, PingError> {
     validate_ping_url_basics(target)?;
-    if target.host_str().is_none() || target.port_or_known_default().is_none() {
+    let Some(port) = target.port_or_known_default() else {
+        return Err(PingError::Url);
+    };
+    if target.host_str().is_none() {
         return Err(PingError::Url);
     }
     match target.scheme() {
         "https" => {
             if is_same_origin(target, control_url) {
                 Ok(ExternalHeadMode::SameOriginHttps)
+            } else if exit_node_configured {
+                tracing::warn!(
+                    url = %target,
+                    "refusing off-origin PingRequest callback while exit node is configured (anti-leak)"
+                );
+                Err(PingError::Url)
+            } else if port != 443 {
+                tracing::warn!(
+                    url = %target,
+                    port,
+                    "refusing off-origin HTTPS PingRequest callback on non-443 port"
+                );
+                Err(PingError::Url)
             } else {
                 Ok(ExternalHeadMode::OffOriginHttps)
             }
@@ -419,9 +447,36 @@ fn validate_external_head_url(
     }
 }
 
+/// Returns `true` if `ip` is forbidden on a DNS-resolved **same-origin** `PingRequest` callback
+/// when `control_url` was configured as a hostname (blocking DNS rebinding to loopback, cloud IMDS,
+/// Azure WireServer, Tailscale/CGNAT `100.64.0.0/10`, multicast, or unspecified addresses while
+/// still allowing RFC 1918 self-hosted LAN / Docker Headscale instances).
+fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 0
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+                || v4 == Ipv4Addr::new(168, 63, 129, 16)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || (seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0)
+        }
+    }
+}
+
 /// Returns `true` if `ip` must never be dialed for an **off-origin** `PingRequest` callback
 /// (loopback, RFC 1918, CGNAT/Tailscale `100.64.0.0/10`, link-local/IMDS, cloud WireServer,
-/// multicast, documentation/benchmark/reserved, ULA, NAT64, Teredo, or non-global IPv6).
+/// multicast, documentation/benchmark/reserved, ULA, NAT64, Teredo, 6to4, ORCHID, or non-global IPv6).
 fn is_forbidden_off_origin_ping_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -441,26 +496,122 @@ fn is_forbidden_off_origin_ping_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
-            if v6.is_unspecified()
+            v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || (seg[0] & 0xe000) != 0x2000 // outside IANA global unicast 2000::/3 (blocks ::/96, 64:ff9b::/96 NAT64, 100::/64)
+                || seg[0] == 0x2002 // 2002::/16 deprecated 6to4 (RFC 7526)
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0) // 3fff::/20 documentation (RFC 9637)
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
                 || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
-                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000)
-            // 2001:2::/48 benchmarking
-            {
-                return true;
-            }
-            if seg[0] == 0x2002 {
-                // 6to4 (2002::/16) embeds an IPv4 address in seg[1..=2].
-                let embedded = Ipv4Addr::from((u32::from(seg[1]) << 16) | u32::from(seg[2]));
-                return is_forbidden_off_origin_ping_ip(IpAddr::V4(embedded));
-            }
-            false
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000) // 2001:2::/48 benchmarking
+                || (seg[0] == 0x2001
+                    && (seg[1] & 0xfff0) >= 0x0010
+                    && (seg[1] & 0xfff0) <= 0x0030) // ORCHID / ORCHIDv2 / Drone Remote ID
         }
+    }
+}
+
+fn strip_ipv6_brackets(host_raw: &str) -> &str {
+    host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw)
+}
+
+fn interleave_address_families(
+    addrs: alloc::vec::Vec<core::net::SocketAddr>,
+) -> alloc::vec::Vec<core::net::SocketAddr> {
+    let mut v4s = alloc::vec::Vec::new();
+    let mut v6s = alloc::vec::Vec::new();
+    let first_is_v6 = addrs.first().is_some_and(|a| a.is_ipv6());
+    for a in addrs {
+        if a.is_ipv6() {
+            v6s.push(a);
+        } else {
+            v4s.push(a);
+        }
+    }
+    let mut out = alloc::vec::Vec::with_capacity(v4s.len() + v6s.len());
+    let mut i4 = v4s.into_iter();
+    let mut i6 = v6s.into_iter();
+    loop {
+        let (a, b) = if first_is_v6 {
+            (i6.next(), i4.next())
+        } else {
+            (i4.next(), i6.next())
+        };
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(x) = a {
+            out.push(x);
+        }
+        if let Some(y) = b {
+            out.push(y);
+        }
+    }
+    out
+}
+
+async fn connect_validated_same_origin(
+    target: &Url,
+    tls_enabled: bool,
+) -> Result<ts_http_util::Http1<EmptyBody>, PingError> {
+    let host_raw = target.host_str().ok_or(PingError::Url)?;
+    let host = strip_ipv6_brackets(host_raw);
+    let port = target.port_or_known_default().ok_or(PingError::Url)?;
+    let is_ip_literal = host.parse::<IpAddr>().is_ok();
+
+    let addrs = tokio::time::timeout(
+        HEAD_PING_CONNECT_TIMEOUT,
+        ts_http_util::lookup_host_marked(host, port),
+    )
+    .await
+    .map_err(|_| PingError::NetworkError)?
+    .map_err(|e| {
+        tracing::warn!(error = %e, host, "resolving same-origin HEAD ping host failed");
+        PingError::NetworkError
+    })?;
+
+    if addrs.is_empty()
+        || (!is_ip_literal
+            && addrs
+                .iter()
+                .any(|addr| is_forbidden_same_origin_rebind_ip(addr.ip())))
+    {
+        tracing::warn!(
+            host,
+            "refusing same-origin HEAD ping resolving to forbidden loopback/IMDS/CGNAT IP"
+        );
+        return Err(PingError::Url);
+    }
+
+    let mut tcp = None;
+    for addr in interleave_address_families(addrs) {
+        if let Ok(stream) =
+            ts_http_util::connect_tcp_marked(addr, Some(HEAD_PING_PER_ADDR_CONNECT_TIMEOUT)).await
+        {
+            tcp = Some(stream);
+            break;
+        }
+    }
+    let tcp = tcp.ok_or(PingError::NetworkError)?;
+    if tls_enabled {
+        let server_name = ts_http_util::tls::server_name(target)
+            .ok_or(PingError::Url)?
+            .to_owned();
+        let tls = ts_http_util::tls::connect_alpn(server_name, tcp, [b"http/1.1".to_vec()])
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "TLS handshake for same-origin HEAD ping failed");
+                PingError::NetworkError
+            })?;
+        Ok(ts_http_util::http1::connect(tls).await?)
+    } else {
+        Ok(ts_http_util::http1::connect(tcp).await?)
     }
 }
 
@@ -470,14 +621,8 @@ fn is_forbidden_off_origin_ping_ip(ip: IpAddr) -> bool {
 async fn connect_validated_off_origin_https(
     target: &Url,
 ) -> Result<ts_http_util::Http1<EmptyBody>, PingError> {
-    let server_name = ts_http_util::tls::server_name(target)
-        .ok_or(PingError::Url)?
-        .to_owned();
     let host_raw = target.host_str().ok_or(PingError::Url)?;
-    let host = host_raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host_raw);
+    let host = strip_ipv6_brackets(host_raw);
     let port = target.port_or_known_default().ok_or(PingError::Url)?;
 
     if let Ok(ip) = host.parse::<IpAddr>()
@@ -486,6 +631,9 @@ async fn connect_validated_off_origin_https(
         tracing::warn!(%ip, "refusing off-origin HEAD ping to non-public IP literal");
         return Err(PingError::Url);
     }
+    let server_name = ts_http_util::tls::server_name(target)
+        .ok_or(PingError::Url)?
+        .to_owned();
 
     let addrs = tokio::time::timeout(
         HEAD_PING_CONNECT_TIMEOUT,
@@ -511,9 +659,9 @@ async fn connect_validated_off_origin_https(
     }
 
     let mut tcp = None;
-    for addr in addrs {
+    for addr in interleave_address_families(addrs) {
         if let Ok(stream) =
-            ts_http_util::connect_tcp_marked(addr, Some(HEAD_PING_CONNECT_TIMEOUT)).await
+            ts_http_util::connect_tcp_marked(addr, Some(HEAD_PING_PER_ADDR_CONNECT_TIMEOUT)).await
         {
             tcp = Some(stream);
             break;
@@ -539,10 +687,10 @@ async fn send_external_head_ping(
     let outcome = tokio::time::timeout(HEAD_PING_TIMEOUT, async {
         let client = match mode {
             ExternalHeadMode::SameOriginHttp => {
-                ts_http_util::http1::connect_tcp::<EmptyBody>(target).await?
+                connect_validated_same_origin(target, false).await?
             }
             ExternalHeadMode::SameOriginHttps => {
-                ts_http_util::http1::connect_tls::<EmptyBody>(target).await?
+                connect_validated_same_origin(target, true).await?
             }
             ExternalHeadMode::OffOriginHttps => connect_validated_off_origin_https(target).await?,
         };
@@ -608,11 +756,24 @@ async fn handle_typed_ping(
     http2_client: &Http2<BytesBody>,
     config: &crate::Config,
 ) -> Result<(), PingError> {
+    if ping_request.types.len() > MAX_PING_TYPES {
+        tracing::warn!(
+            count = ping_request.types.len(),
+            max = MAX_PING_TYPES,
+            "rejecting PingRequest with excessive types count"
+        );
+        return Err(PingError::MessageFormat);
+    }
+    let mut handled_c2n = false;
     for typ in &ping_request.types {
         if typ != &PingType::C2N {
             tracing::warn!(ping_type = ?typ, "ignoring unsupported ping type");
             continue;
         }
+        if handled_c2n {
+            continue;
+        }
+        handled_c2n = true;
 
         let ping_request_body = ping_request.payload.as_ref().ok_or_else(|| {
             tracing::error!("message format error in ping request: missing payload");
@@ -633,9 +794,15 @@ async fn handle_typed_ping(
 
         let ping_response_url = noise_callback_url(control_url, &ping_request.url)?;
         tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
-        let response = http2_client
-            .post(&ping_response_url, None, c2n_response.into())
-            .await?;
+        let response = tokio::time::timeout(
+            HEAD_PING_TIMEOUT,
+            http2_client.post(&ping_response_url, None, c2n_response.into()),
+        )
+        .await
+        .map_err(|_| {
+            tracing::warn!("c2n ping response POST timed out");
+            PingError::NetworkError
+        })??;
         if !response.status().is_success() {
             tracing::error!(status = %response.status(), "responding to c2n ping");
         } else {
@@ -666,7 +833,7 @@ pub(super) async fn dispatch_map_ping(
     let Some(ping_request) = &state.ping else {
         return Ok(());
     };
-    if !recent_urls.insert(ping_request.url.as_str()) {
+    if !recent_urls.is_fresh_valid(ping_request.url.as_str()) {
         tracing::debug!(url = %ping_request.url, "ignoring duplicate or oversized PingRequest URL");
         return Ok(());
     }
@@ -674,12 +841,14 @@ pub(super) async fn dispatch_map_ping(
     tracing::trace!(request = ?ping_request, "handling ping request");
     if ping_request.types.is_empty() {
         if ping_request.url_is_noise {
+            recent_urls.insert(ping_request.url.as_str());
             return send_noise_head_ping(ping_request, control_url, http2_client).await;
         }
         let mode = validate_external_head_url(
             &ping_request.url,
             control_url,
             config.allow_http_key_fetch,
+            config.exit_node.is_some(),
         )?;
         while head_tasks.try_join_next().is_some() {}
         let Ok(permit) = Arc::clone(head_sem).try_acquire_owned() else {
@@ -689,6 +858,7 @@ pub(super) async fn dispatch_map_ping(
             );
             return Ok(());
         };
+        recent_urls.insert(ping_request.url.as_str());
         let target = ping_request.url.clone();
         let log_success = ping_request.log;
         head_tasks.spawn(async move {
@@ -698,6 +868,7 @@ pub(super) async fn dispatch_map_ping(
         return Ok(());
     }
 
+    recent_urls.insert(ping_request.url.as_str());
     handle_typed_ping(ping_request, control_url, http2_client, config).await
 }
 
@@ -732,6 +903,7 @@ pub async fn handle_ping(
             &ping_request.url,
             control_url,
             config.allow_http_key_fetch,
+            config.exit_node.is_some(),
         )?;
         return send_external_head_ping(&ping_request.url, mode, ping_request.log).await;
     }
@@ -1252,15 +1424,17 @@ mod tests {
                 &Url::parse("https://hs.example:8443/machine/ping-response?id=1").unwrap(),
                 &https_ctl,
                 false,
+                false,
             ),
             Ok(ExternalHeadMode::SameOriginHttps)
         );
 
-        // Off-origin HTTPS -> OffOriginHttps (subject to global-IP validation at dial time).
+        // Off-origin HTTPS -> OffOriginHttps (port 443 only, no active exit, subject to global-IP validation).
         assert_eq!(
             validate_external_head_url(
                 &Url::parse("https://probe.example/ping/1").unwrap(),
                 &https_ctl,
+                false,
                 false,
             ),
             Ok(ExternalHeadMode::OffOriginHttps)
@@ -1273,6 +1447,7 @@ mod tests {
                 &Url::parse("http://hs.example:8443/machine/ping-response?id=1").unwrap(),
                 &https_ctl,
                 true,
+                false,
             ),
             Err(PingError::Url)
         );
@@ -1283,6 +1458,7 @@ mod tests {
                 &Url::parse("http://127.0.0.1:9090/machine/ping-response?id=1").unwrap(),
                 &http_ctl,
                 true,
+                false,
             ),
             Err(PingError::Url)
         );
@@ -1293,6 +1469,7 @@ mod tests {
                 &Url::parse("http://127.0.0.1:8080/machine/ping-response?id=1").unwrap(),
                 &http_ctl,
                 true,
+                false,
             ),
             Ok(ExternalHeadMode::SameOriginHttp)
         );
@@ -1301,6 +1478,7 @@ mod tests {
                 validate_external_head_url(
                     &Url::parse("http://127.0.0.1:8080/machine/ping-response?id=1").unwrap(),
                     &http_ctl,
+                    false,
                     false,
                 ),
                 Err(PingError::Url)
@@ -1340,8 +1518,13 @@ mod tests {
             "2001:db8::1",
             "2001::1",
             "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
             "2002:7f00:1::1",
             "2002:a9fe:a9fe::1",
+            "2002:0101:0101::1",
+            "3fff::1",
+            "3fff:0fff::1",
         ] {
             let ip: IpAddr = forbidden.parse().unwrap();
             assert!(
@@ -1350,12 +1533,7 @@ mod tests {
             );
         }
 
-        for allowed in [
-            "1.1.1.1",
-            "8.8.8.8",
-            "2606:4700:4700::1111",
-            "2002:0101:0101::1",
-        ] {
+        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "3fff:1000::1"] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(
                 !is_forbidden_off_origin_ping_ip(ip),
@@ -1551,16 +1729,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_ping_rejects_off_origin_https_to_private_ip_without_dialing() {
+    async fn handle_ping_rejects_off_origin_https_to_private_ip_exit_or_non443_without_dialing() {
         let control_url = Url::parse("https://control.example").unwrap();
         let config = crate::Config::default();
         let (h2, _h2_rx) = dummy_h2_pair().await;
 
         for bad_url in [
-            "https://127.0.0.1:8443/ping?id=1",
+            "https://127.0.0.1/ping?id=1",
             "https://169.254.169.254/latest/meta-data/",
             "https://100.100.100.100/dns-query",
-            "https://[::1]:8443/ping?id=1",
+            "https://[::1]/ping?id=1",
+            "https://[2002:cb00:7101::1]/ping?id=1",
+            "https://[3fff::1]/ping?id=1",
+            "https://[2001:20::1]/ping?id=1",
+            "https://203.0.113.10/ping?id=1",
+            "https://8.8.8.8:8443/ping?id=1",
         ] {
             let state = StateUpdate {
                 ping: Some(serde_json::from_str(&format!(r#"{{"URL":"{bad_url}"}}"#)).unwrap()),
@@ -1572,5 +1755,52 @@ mod tests {
                 "{bad_url} must be rejected before dialing"
             );
         }
+
+        // Off-origin `url_is_noise == false` must also be rejected when an exit node is configured.
+        let off_origin =
+            Url::parse("https://probe.example.com/machine/ping-response?id=9").unwrap();
+        assert_eq!(
+            validate_external_head_url(&off_origin, &control_url, false, true),
+            Err(PingError::Url)
+        );
+        let same_origin = Url::parse("https://control.example/machine/ping-response?id=9").unwrap();
+        assert_eq!(
+            validate_external_head_url(&same_origin, &control_url, false, true),
+            Ok(ExternalHeadMode::SameOriginHttps)
+        );
+
+        // Saturated semaphore must not poison `RecentPingUrls` before permit acquisition.
+        let mut recent = RecentPingUrls::default();
+        let mut tasks = JoinSet::new();
+        let zero_sem = Arc::new(Semaphore::new(0));
+        let same_http_ctrl = Url::parse("http://127.0.0.1:18080").unwrap();
+        let http_cfg = crate::Config {
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let state_retry = StateUpdate {
+            ping: Some(
+                serde_json::from_str(
+                    r#"{"URL":"http://127.0.0.1:18080/machine/ping-response?id=retry-1"}"#,
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        dispatch_map_ping(
+            &state_retry,
+            &same_http_ctrl,
+            &h2,
+            &http_cfg,
+            &mut recent,
+            &mut tasks,
+            &zero_sem,
+        )
+        .await
+        .unwrap();
+        assert!(
+            recent.is_fresh_valid("http://127.0.0.1:18080/machine/ping-response?id=retry-1"),
+            "dropped external ping must remain eligible for retry"
+        );
     }
 }

@@ -35,13 +35,14 @@ fn mark_underlay_socket<S: std::os::fd::AsFd>(sock: &S) {
 
 #[cfg(target_os = "freebsd")]
 fn mark_underlay_socket<S: std::os::fd::AsFd>(sock: &S) {
-    static UNDERLAY_FIB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let fib = *UNDERLAY_FIB.get_or_init(|| {
-        std::env::var("KEEL_UNDERLAY_FIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-    });
-    if let Some(fib) = fib
+    if let Err(err) = ts_host_net::set_freebsd_user_cookie(sock.as_fd(), 0x90000) {
+        tracing::debug!(
+            error = %err,
+            cookie = 0x90000u32,
+            "SO_USER_COOKIE skipped on forwarder socket"
+        );
+    }
+    if let Some(fib) = ts_host_net::configured_freebsd_underlay_fib()
         && let Err(err) = socket2::SockRef::from(sock).set_fib(fib)
     {
         tracing::debug!(error = %err, fib, "SO_SETFIB skipped on forwarder socket");

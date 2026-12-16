@@ -84,7 +84,7 @@ Usage: $0 --ssh <target> --name <hostname> [options]
   --control-host SSH         Control host to mint key / sync (default: HS_PRIMARY_HOST)
   --login-server URL         Headscale HTTPS URL (default: https://\$HS_DOMAIN)
   --auth-key-env             Use KEEL_AUTHKEY or TS_AUTHKEY from environment
-  --version TAG              Release tag (v0.8.7 | 0.8.7 | latest; default: Cargo.toml)
+  --version TAG              Release tag (v0.8.9 | 0.8.9 | latest; default: Cargo.toml)
   --bin PATH                 Prebuilt local keelscaled binary (systemd/openrc/freebsd-rc)
   --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk)
   --accept-routes[=BOOL]     Accept peer subnet routes (default: true)
@@ -531,6 +531,9 @@ validate_ssh_target "$TARGET_SSH"
 if [ "$AUTH_KEY_ENV" = "1" ]; then
   RAW_AUTHKEY="${KEEL_AUTHKEY:-${TS_AUTHKEY:-}}"
   [ -n "$RAW_AUTHKEY" ] || die "--auth-key-env requires non-empty KEEL_AUTHKEY or TS_AUTHKEY"
+  case "$RAW_AUTHKEY" in
+    *[[:space:]]*) die "--auth-key-env key contains forbidden whitespace or newline characters" ;;
+  esac
 else
   [ -n "$CONTROL_HOST" ] || die "Missing --control-host (or HS_PRIMARY_HOST in fleet.env)"
   if [ "$DRY_RUN" = "0" ]; then
@@ -731,20 +734,26 @@ if trailing:
     raise SystemExit("APK has trailing garbage after data.tar.gz")
 
 pkgname = pkgver = arch = datahash = ""
+allowed_ctrl = {".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"}
 with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
     cnames = set()
     for cm in ctf.getmembers():
         cnorm = cm.name.rstrip("/")
         if not cnorm or cnorm.startswith("/") or ".." in cnorm.split("/") or "/" in cnorm:
             raise SystemExit(f"APK unsafe control member path: {cm.name}")
-        if not cm.isfile() or cm.size < 0 or cm.size > 262144:
+        if (
+            not cm.isfile()
+            or cm.issparse()
+            or any(k.startswith("GNU.sparse.") for k in cm.pax_headers)
+            or cm.size < 0
+            or cm.size > 262144
+        ):
             raise SystemExit(f"APK disallowed/oversized control member: {cm.name}")
         if cnorm in cnames:
             raise SystemExit(f"APK duplicate control member: {cm.name}")
         cnames.add(cnorm)
-    for req in (".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"):
-        if req not in cnames:
-            raise SystemExit(f"APK control missing required entry: {req}")
+    if cnames != allowed_ctrl:
+        raise SystemExit(f"APK control tar members {sorted(cnames)} != expected {sorted(allowed_ctrl)}")
     info = ctf.extractfile(".PKGINFO").read().decode("utf-8")
     for line in info.splitlines():
         if line.startswith("pkgname = "):
@@ -770,17 +779,44 @@ required_files = {
     "etc/init.d/keelscaled",
     "usr/local/sbin/keelscale-switch.sh",
 }
+allowed_files = required_files | {
+    "etc/uci-defaults/99-keelscale",
+    "lib/upgrade/keep.d/keelscale",
+    "usr/share/licenses/keelscale/LICENSE",
+    "usr/share/licenses/keelscale/NOTICE",
+}
+allowed_dirs = {
+    "etc",
+    "etc/init.d",
+    "etc/keelscale",
+    "etc/uci-defaults",
+    "lib",
+    "lib/upgrade",
+    "lib/upgrade/keep.d",
+    "usr",
+    "usr/bin",
+    "usr/local",
+    "usr/local/bin",
+    "usr/local/sbin",
+    "usr/share",
+    "usr/share/licenses",
+    "usr/share/licenses/keelscale",
+}
 seen_files = set()
 seen_dirs = set()
 seen_all = set()
 found_keel_symlink = False
 bin_body = None
+total_extracted = 0
+max_total_extracted = max_bytes + 4 * 1024 * 1024
 
 with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
     for m in dtf.getmembers():
         norm = m.name.rstrip("/")
         if not norm or norm.startswith("/") or ".." in norm.split("/"):
             raise SystemExit(f"APK unsafe member path: {m.name}")
+        if m.issparse() or any(k.startswith("GNU.sparse.") for k in m.pax_headers):
+            raise SystemExit(f"APK sparse tar member refused: {m.name}")
         if norm in seen_all:
             raise SystemExit(f"APK duplicate member: {norm}")
         seen_all.add(norm)
@@ -788,9 +824,18 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
         if parent and parent not in seen_dirs:
             raise SystemExit(f"APK missing parent dir '{parent}' before '{m.name}'")
         if m.isdir():
+            if norm not in allowed_dirs:
+                raise SystemExit(f"APK disallowed directory entry: {norm}")
             seen_dirs.add(norm)
         elif m.isfile():
-            body = dtf.extractfile(m).read()
+            if norm not in allowed_files:
+                raise SystemExit(f"APK disallowed file entry: {norm}")
+            if m.size < 0 or m.size > max_bytes or (total_extracted + m.size) > max_total_extracted:
+                raise SystemExit(f"APK file exceeds size budget: {norm} ({m.size} B)")
+            body = dtf.extractfile(m).read(max_bytes + 1)
+            if len(body) != m.size:
+                raise SystemExit(f"APK file size mismatch for {norm}")
+            total_extracted += len(body)
             got_sha1 = m.pax_headers.get("APK-TOOLS.checksum.SHA1")
             if got_sha1 != hashlib.sha1(body).hexdigest():
                 raise SystemExit(f"APK missing/mismatched PAX SHA1 for {norm}")
@@ -869,9 +914,9 @@ download_release_asset() {
   log "Fetching SHA256SUMS from $REL_TAG..."
   if [ "$REL_TAG" != "latest" ] && command -v gh >/dev/null 2>&1; then
     gh release download "$REL_TAG" -R viogus/keelscale -p SHA256SUMS -D "$_dr_dl" --clobber >/dev/null 2>&1 \
-      || curl -fsSL "$_dr_base/SHA256SUMS" -o "$_dr_dl/SHA256SUMS"
+      || curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 --max-filesize 1048576 "$_dr_base/SHA256SUMS" -o "$_dr_dl/SHA256SUMS"
   else
-    curl -fsSL "$_dr_base/SHA256SUMS" -o "$_dr_dl/SHA256SUMS"
+    curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 --max-filesize 1048576 "$_dr_base/SHA256SUMS" -o "$_dr_dl/SHA256SUMS"
   fi
   if [ "$_dr_exact" = "1" ]; then
     _dr_line=$(awk -v f="$_dr_pat" '$2 == f {print $1 " " $2; exit}' "$_dr_dl/SHA256SUMS")
@@ -890,9 +935,9 @@ download_release_asset() {
   log "Downloading $_dr_name ($REL_TAG)..."
   if [ "$REL_TAG" != "latest" ] && command -v gh >/dev/null 2>&1; then
     gh release download "$REL_TAG" -R viogus/keelscale -p "$_dr_name" -D "$_dr_dl" --clobber >/dev/null 2>&1 \
-      || curl -fsSL "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
+      || curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 --max-filesize 26214400 "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
   else
-    curl -fsSL "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
+    curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 --max-filesize 26214400 "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
   fi
   _dr_got=$(sha256_local "$_dr_dl/$_dr_name")
   [ "$_dr_got" = "$_dr_sha" ] || die "SHA-256 mismatch for $_dr_name: got $_dr_got, expected $_dr_sha"
@@ -1172,8 +1217,12 @@ else
       systemctl restart keelscaled.service
     elif [ \"\$1\" = \"freebsd-rc\" ]; then
       service tailscaled onestop 2>/dev/null || true
-      if command -v sysrc >/dev/null 2>&1 && [ ! -f /conf/config.xml ]; then
-        sysrc tailscaled_enable=\"NO\" >/dev/null 2>&1 || true
+      if command -v sysrc >/dev/null 2>&1; then
+        if [ ! -f /conf/config.xml ]; then
+          sysrc tailscaled_enable=\"NO\" >/dev/null 2>&1 || true
+        elif [ -f /usr/local/etc/rc.conf.d/tailscaled ] && [ ! -L /usr/local/etc/rc.conf.d/tailscaled ]; then
+          sysrc -f /usr/local/etc/rc.conf.d/tailscaled tailscaled_enable=\"NO\" >/dev/null 2>&1 || true
+        fi
       fi
       j=0
       while pgrep -x tailscaled >/dev/null 2>&1; do
@@ -1183,9 +1232,14 @@ else
       done
       if [ -f /conf/config.xml ] && [ -d /usr/local/etc/rc.syshook.d/start ]; then
         mkdir -p /usr/local/etc/rc.conf.d
-        printf \"keelscaled_enable=\\\"YES\\\"\\n\" > /usr/local/etc/rc.conf.d/keelscaled
-        printf \"#!/bin/sh\\n/usr/local/etc/rc.d/keelscaled start\\n\" > /usr/local/etc/rc.syshook.d/start/90-keelscale
-        chmod 0755 /usr/local/etc/rc.syshook.d/start/90-keelscale
+        [ ! -L /usr/local/etc/rc.conf.d/keelscaled ] && [ ! -d /usr/local/etc/rc.conf.d/keelscaled ]
+        sysrc -f /usr/local/etc/rc.conf.d/keelscaled keelscaled_enable=\"YES\" >/dev/null
+        HOOK_DST=/usr/local/etc/rc.syshook.d/start/90-keelscale
+        [ ! -L \"\$HOOK_DST\" ] && [ ! -d \"\$HOOK_DST\" ]
+        TMP_HOOK=\$(mktemp /usr/local/etc/rc.syshook.d/start/.90-keelscale.XXXXXX)
+        printf \"#!/bin/sh\\n/usr/local/etc/rc.d/keelscaled start\\n\" > \"\$TMP_HOOK\"
+        chmod 0755 \"\$TMP_HOOK\"
+        mv -f \"\$TMP_HOOK\" \"\$HOOK_DST\"
       else
         sysrc keelscaled_enable=\"YES\" >/dev/null
       fi

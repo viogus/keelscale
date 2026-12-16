@@ -202,14 +202,14 @@ pub fn try_set_so_mark<'a, S>(sock: &'a S)
 where
     socket2::SockRef<'a>: From<&'a S>,
 {
-    static UNDERLAY_FIB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let fib = *UNDERLAY_FIB.get_or_init(|| {
-        std::env::var("KEEL_UNDERLAY_FIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-    });
-    if let Some(fib) = fib
-        && let Err(err) = socket2::SockRef::from(sock).set_fib(fib)
+    use std::os::fd::AsFd as _;
+
+    let sock_ref = socket2::SockRef::from(sock);
+    if let Err(err) = ts_host_net::set_freebsd_user_cookie(sock_ref.as_fd(), UNDERLAY_FWMARK) {
+        tracing::debug!(error = %err, cookie = UNDERLAY_FWMARK, "SO_USER_COOKIE skipped on socket");
+    }
+    if let Some(fib) = ts_host_net::configured_freebsd_underlay_fib()
+        && let Err(err) = sock_ref.set_fib(fib)
     {
         tracing::debug!(error = %err, fib, "SO_SETFIB skipped on socket");
     }
@@ -260,7 +260,7 @@ pub async fn lookup_host_marked(
             .collect());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         if let Ok(addrs) = lookup_resolv_marked(host, port).await
             && !addrs.is_empty()
@@ -314,7 +314,7 @@ fn lookup_hosts_in_text(raw: &str, host: &str) -> Vec<core::net::IpAddr> {
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -342,7 +342,7 @@ fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn encode_dns_query(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
     let trimmed = host.trim().trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -368,7 +368,7 @@ fn encode_dns_query(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn skip_dns_name(msg: &[u8], mut offset: usize) -> Option<usize> {
     let mut jumped = false;
     let mut end_offset = offset;
@@ -400,14 +400,14 @@ fn skip_dns_name(msg: &[u8], mut offset: usize) -> Option<usize> {
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum DnsWireErr {
     Invalid,
     Truncated,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn decode_dns_response(
     resp: &[u8],
     expected_id: u16,
@@ -477,7 +477,7 @@ fn decode_dns_ips(resp: &[u8], expected_id: u16, want_qtype: u16) -> Vec<core::n
     decode_dns_response(resp, expected_id, want_qtype).unwrap_or_default()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn random_dns_tx_id() -> u16 {
     use std::hash::{BuildHasher as _, Hasher as _};
     std::collections::hash_map::RandomState::new()
@@ -485,7 +485,7 @@ fn random_dns_tx_id() -> u16 {
         .finish() as u16
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 async fn query_dns_tcp_marked(
     ns: core::net::IpAddr,
     host: &str,
@@ -526,7 +526,7 @@ async fn query_dns_tcp_marked(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "marked tcp dns timed out"))?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 async fn query_dns_marked(
     ns: core::net::IpAddr,
     host: &str,
@@ -575,8 +575,8 @@ async fn query_dns_marked(
     Err(last_err)
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
-fn trusted_open_flags() -> i32 {
+#[cfg(unix)]
+pub(crate) fn trusted_open_flags() -> i32 {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
         0x0100 | 0x0004
@@ -628,7 +628,7 @@ fn trusted_open_flags() -> i32 {
 /// Verify `/run/systemd/resolve` is a real directory under root-owned non-writable `/run` and
 /// `/run/systemd`, returning its `(dev, ino, uid)` so `systemd-resolve`-owned resolv files can
 /// be trusted alongside `root`.
-#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", all(unix, test)))]
 fn trusted_systemd_resolve_dir() -> Option<(u64, u64, u32)> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -652,7 +652,7 @@ fn trusted_systemd_resolve_dir() -> Option<(u64, u64, u32)> {
     Some((meta.dev(), meta.ino(), meta.uid()))
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", all(unix, test)))]
 fn read_trusted_resolv_file_with_uid(
     path: &std::path::Path,
     allowed_uid: u32,
@@ -759,7 +759,7 @@ fn read_trusted_resolv_file_with_uid(
     String::from_utf8(buf).ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -781,10 +781,28 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     for (path, allow_sticky) in [
         ("/etc/resolv.conf", true),
         ("/var/lib/keelscale/resolv.conf.keel-backup", false),
+        ("/var/db/keelscale/resolv.conf.keel-backup", false),
         ("/etc/keelscale/resolv.conf.keel-backup", false),
         ("/run/systemd/resolve/resolv.conf", false),
     ] {
         collect(&mut servers, path, allow_sticky);
+    }
+    #[cfg(target_os = "freebsd")]
+    if servers.is_empty()
+        && let Ok(entries) = std::fs::read_dir("/var/run/resolvconf/interfaces")
+    {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.starts_with("keel") || name.starts_with("tailscale") {
+                continue;
+            }
+            if let Some(path_str) = entry.path().to_str() {
+                collect(&mut servers, path_str, false);
+            }
+        }
     }
     if servers.is_empty()
         && read_trusted_resolv_file_with_uid(
@@ -800,7 +818,7 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     servers
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) async fn lookup_marked_v4_no_system(
     host: &str,
     extra_servers_v4: &[core::net::Ipv4Addr],
@@ -841,7 +859,7 @@ pub(crate) async fn lookup_marked_v4_no_system(
     Vec::new()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) async fn lookup_marked_v4_no_system(
     _host: &str,
     _extra_servers_v4: &[core::net::Ipv4Addr],
@@ -849,7 +867,7 @@ pub(crate) async fn lookup_marked_v4_no_system(
     Vec::new()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 async fn lookup_resolv_marked(
     host: &str,
     port: u16,
@@ -940,7 +958,11 @@ pub async fn connect_host_marked(
 }
 
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let host = url.host_str().ok_or(Error::InvalidInput)?;
+    let host_raw = url.host_str().ok_or(Error::InvalidInput)?;
+    let host = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
     let port = url
         .port_or_known_default()
         .ok_or(Error::InvalidInput)

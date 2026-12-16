@@ -26,6 +26,8 @@ mod macos;
 mod freebsd;
 mod linux;
 mod netlink;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::{configured_freebsd_underlay_fib, set_freebsd_user_cookie};
 #[doc(hidden)]
 pub use netlink::fuzz;
 // Windows route/DNS programming is a future bead: `host_net()` returns

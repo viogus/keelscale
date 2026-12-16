@@ -20,14 +20,118 @@ use std::{
 use ipnet::{Ipv4Net, Ipv6Net};
 
 use crate::{
-    HostDns, HostNet, HostNetError, HostRoutes, expand_routes, expand_routes_v6,
-    is_cgnat_rev_arpa_domain, valid_dns_name, valid_if_name,
+    HostDns, HostNet, HostNetError, HostRoutes, IPV4_HIGH_HALF, IPV4_LOW_HALF, IPV6_HIGH_HALF,
+    IPV6_LOW_HALF, expand_routes, expand_routes_v6, is_cgnat_rev_arpa_domain, valid_dns_name,
+    valid_if_name,
 };
 
 const IFCONFIG_BIN: &str = "/sbin/ifconfig";
 const ROUTE_BIN: &str = "/sbin/route";
 const RESOLVCONF_BIN: &str = "/sbin/resolvconf";
 const RESOLVCONF_CONF: &str = "/etc/resolvconf.conf";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteTarget {
+    Interface,
+    Blackhole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedRouteV4 {
+    pub(crate) net: Ipv4Net,
+    pub(crate) target: RouteTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedRouteV6 {
+    pub(crate) net: Ipv6Net,
+    pub(crate) target: RouteTarget,
+}
+
+/// Parse a `KEEL_UNDERLAY_FIB` value, accepting only non-zero FIB indices (`>= 1`) because FIB 0
+/// is the default tunnel FIB where exit-node split-default routes live.
+pub(crate) fn parse_freebsd_underlay_fib(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|&fib| fib > 0)
+}
+
+/// Configured non-zero FreeBSD underlay FIB (`KEEL_UNDERLAY_FIB`), if valid.
+pub fn configured_freebsd_underlay_fib() -> Option<u32> {
+    static UNDERLAY_FIB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UNDERLAY_FIB.get_or_init(|| {
+        std::env::var("KEEL_UNDERLAY_FIB")
+            .ok()
+            .and_then(|v| parse_freebsd_underlay_fib(&v))
+    })
+}
+
+/// Set FreeBSD `SO_USER_COOKIE` (`sockarg` in `ipfw` / `pf`) on an underlay socket descriptor.
+#[cfg(target_os = "freebsd")]
+pub fn set_freebsd_user_cookie(
+    fd: std::os::fd::BorrowedFd<'_>,
+    cookie: u32,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: `fd` is a valid borrowed descriptor and `cookie` is a stack `u32` matching `SO_USER_COOKIE`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_USER_COOKIE,
+            (&raw const cookie).cast::<libc::c_void>(),
+            core::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn verify_freebsd_underlay_fib_usable(fib: u32) -> Result<(), HostNetError> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    // SAFETY: `socket(2)` takes integer constants; negative return is checked immediately.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(HostNetError::Route(format!(
+            "probe socket for KEEL_UNDERLAY_FIB={fib} failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `raw` was just returned >= 0 by `socket(2)`.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fib_int = libc::c_int::try_from(fib).map_err(|_| {
+        HostNetError::Route(format!(
+            "KEEL_UNDERLAY_FIB={fib} exceeds valid FreeBSD FIB range"
+        ))
+    })?;
+    // SAFETY: `sock` is a live `AF_INET` socket and `fib_int` is a valid `c_int` for `SO_SETFIB`.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SETFIB,
+            (&raw const fib_int).cast::<libc::c_void>(),
+            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(HostNetError::Route(format!(
+            "KEEL_UNDERLAY_FIB={fib} rejected by kernel SO_SETFIB ({}): configure net.fibs > {fib}",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn verify_freebsd_underlay_fib_usable(_fib: u32) -> Result<(), HostNetError> {
+    Ok(())
+}
 
 /// FreeBSD host-networking state machine.
 ///
@@ -36,8 +140,8 @@ const RESOLVCONF_CONF: &str = "/etc/resolvconf.conf";
 pub(crate) struct FreeBsdHostNet {
     installed_self_v4: Option<Ipv4Net>,
     installed_self_v6: Option<Ipv6Net>,
-    installed_routes_v4: Vec<Ipv4Net>,
-    installed_routes_v6: Vec<Ipv6Net>,
+    installed_routes_v4: Vec<TrackedRouteV4>,
+    installed_routes_v6: Vec<TrackedRouteV6>,
     resolvconf_if: Option<String>,
     if_name: String,
 }
@@ -134,13 +238,141 @@ pub(crate) fn route_v6_argv(verb: &str, if_name: &str, net: &Ipv6Net) -> Vec<Str
     ]
 }
 
+/// Build `/sbin/route` argv adding or deleting an IPv4 route (`Interface` into `if_name` or
+/// `Blackhole` via `127.0.0.1 -blackhole` for fail-closed exit-node kill-switch protection).
+pub(crate) fn route_v4_target_argv(
+    verb: &str,
+    if_name: &str,
+    route: TrackedRouteV4,
+) -> Vec<String> {
+    match route.target {
+        RouteTarget::Interface => route_v4_argv(verb, if_name, &route.net),
+        RouteTarget::Blackhole => vec![
+            "-n".to_owned(),
+            "-q".to_owned(),
+            verb.to_owned(),
+            "-inet".to_owned(),
+            route.net.to_string(),
+            "127.0.0.1".to_owned(),
+            "-blackhole".to_owned(),
+        ],
+    }
+}
+
+/// Build `/sbin/route` argv adding or deleting an IPv6 route (`Interface` into `if_name` or
+/// `Blackhole` via `::1 -blackhole` for IPv6 leak & exit kill-switch protection).
+pub(crate) fn route_v6_target_argv(
+    verb: &str,
+    if_name: &str,
+    route: TrackedRouteV6,
+) -> Vec<String> {
+    match route.target {
+        RouteTarget::Interface => route_v6_argv(verb, if_name, &route.net),
+        RouteTarget::Blackhole => vec![
+            "-n".to_owned(),
+            "-q".to_owned(),
+            verb.to_owned(),
+            "-inet6".to_owned(),
+            route.net.to_string(),
+            "::1".to_owned(),
+            "-blackhole".to_owned(),
+        ],
+    }
+}
+
+/// Compute desired IPv4 & IPv6 FreeBSD FIB routes and validate exit-node isolation preconditions.
+///
+/// - Filters out `local_subnets` / `local_subnets_v6` so peer-advertised prefixes matching the
+///   host's own advertised LANs never collide with connected routes.
+/// - Refuses exit-node default routing (`exit_node_configured` or split-default `/1`) unless
+///   `underlay_fib` is `Some(fib >= 1)` (preventing FIB-0 tunnel loops) and
+///   `exit_node_allow_lan_access` is `true` (never falsely claiming FIB-0 connected LAN blocking).
+/// - When `exit_node_configured` is `true`, fills missing IPv4 or IPv6 split-default `/1` halves
+///   with kernel `-blackhole` routes so exit-peer disconnects and IPv4-only exits fail closed.
+pub(crate) fn plan_freebsd_routes(
+    routes: &HostRoutes,
+    underlay_fib: Option<u32>,
+) -> Result<(Vec<TrackedRouteV4>, Vec<TrackedRouteV6>), HostNetError> {
+    let local_v4: Vec<Ipv4Net> = routes.local_subnets.iter().map(|n| n.trunc()).collect();
+    let local_v6: Vec<Ipv6Net> = routes.local_subnets_v6.iter().map(|n| n.trunc()).collect();
+
+    let expanded_v4 = expand_routes(&routes.routed);
+    let expanded_v6 = expand_routes_v6(&routes.routed_v6);
+
+    let has_split_default_v4 = expanded_v4
+        .iter()
+        .any(|n| *n == IPV4_LOW_HALF || *n == IPV4_HIGH_HALF);
+    let has_split_default_v6 = expanded_v6
+        .iter()
+        .any(|n| *n == IPV6_LOW_HALF || *n == IPV6_HIGH_HALF);
+    let wants_exit = routes.exit_node_configured || has_split_default_v4 || has_split_default_v6;
+
+    if wants_exit {
+        let Some(fib) = underlay_fib.filter(|&f| f > 0) else {
+            return Err(HostNetError::Route(
+                "FreeBSD exit-node client requires multi-FIB underlay isolation to prevent routing loops: configure net.fibs>=2 and set KEEL_UNDERLAY_FIB=<fib> (>=1)"
+                    .to_owned(),
+            ));
+        };
+        let _ = fib;
+        if !routes.exit_node_allow_lan_access {
+            return Err(HostNetError::Route(
+                "FreeBSD exit-node client leaves FIB-0 connected LAN routes reachable; pass --exit-node-allow-lan-access=true (or block LAN subnets in pf/ipfw)"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let mut out_v4: Vec<TrackedRouteV4> = expanded_v4
+        .into_iter()
+        .filter(|n| !local_v4.contains(n))
+        .map(|net| TrackedRouteV4 {
+            net,
+            target: RouteTarget::Interface,
+        })
+        .collect();
+
+    let mut out_v6: Vec<TrackedRouteV6> = expanded_v6
+        .into_iter()
+        .filter(|n| !local_v6.contains(n))
+        .map(|net| TrackedRouteV6 {
+            net,
+            target: RouteTarget::Interface,
+        })
+        .collect();
+
+    if wants_exit {
+        for half in [IPV4_LOW_HALF, IPV4_HIGH_HALF] {
+            if !out_v4.iter().any(|r| r.net == half) {
+                out_v4.push(TrackedRouteV4 {
+                    net: half,
+                    target: RouteTarget::Blackhole,
+                });
+            }
+        }
+        for half6 in [IPV6_LOW_HALF, IPV6_HIGH_HALF] {
+            if !out_v6.iter().any(|r| r.net == half6) {
+                out_v6.push(TrackedRouteV6 {
+                    net: half6,
+                    target: RouteTarget::Blackhole,
+                });
+            }
+        }
+    }
+
+    Ok((out_v4, out_v6))
+}
+
 /// Build `/sbin/resolvconf` argv registering (`exclusive == true` adds `-x` for active exit-node
-/// global DNS capture) `if_name`'s `resolv.conf` fragment.
+/// global DNS capture, and `-m 0` places `if_name` ahead of un-metriced DHCP NIC entries such as
+/// `em0`/`igb0`/`ix0`/`bge0`/`ena0`/`hn0`) `if_name`'s `resolv.conf` fragment.
 pub(crate) fn resolvconf_add_argv(if_name: &str, exclusive: bool) -> Vec<String> {
-    let mut argv = Vec::with_capacity(3);
+    let mut argv = Vec::with_capacity(5);
     if exclusive {
         argv.push("-x".to_owned());
     }
+    argv.push("-m".to_owned());
+    argv.push("0".to_owned());
     argv.push("-a".to_owned());
     argv.push(if_name.to_owned());
     argv
@@ -231,32 +463,24 @@ fn run_ifconfig_ignore(argv: &[String]) {
     }
 }
 
-fn run_route_add_or_change_v4(if_name: &str, net: &Ipv4Net) -> Result<(), HostNetError> {
-    let add = route_v4_argv("add", if_name, net);
-    if run_cmd(ROUTE_BIN, &add).is_ok() {
-        return Ok(());
-    }
-    let change = route_v4_argv("change", if_name, net);
-    run_cmd(ROUTE_BIN, &change).map_err(HostNetError::Route)
+fn run_route_add_v4(if_name: &str, route: TrackedRouteV4) -> Result<(), HostNetError> {
+    // Never issue `route change` on `EEXIST` for untracked prefixes: overwriting a pre-existing
+    // host/WAN/LAN route would hijack it into `keel0` and later delete it on withdrawal/teardown.
+    run_cmd(ROUTE_BIN, &route_v4_target_argv("add", if_name, route)).map_err(HostNetError::Route)
 }
 
-fn run_route_add_or_change_v6(if_name: &str, net: &Ipv6Net) -> Result<(), HostNetError> {
-    let add = route_v6_argv("add", if_name, net);
-    if run_cmd(ROUTE_BIN, &add).is_ok() {
-        return Ok(());
-    }
-    let change = route_v6_argv("change", if_name, net);
-    run_cmd(ROUTE_BIN, &change).map_err(HostNetError::Route)
+fn run_route_add_v6(if_name: &str, route: TrackedRouteV6) -> Result<(), HostNetError> {
+    run_cmd(ROUTE_BIN, &route_v6_target_argv("add", if_name, route)).map_err(HostNetError::Route)
 }
 
-fn run_route_del_v4_ignore(if_name: &str, net: &Ipv4Net) {
-    if let Err(e) = run_cmd(ROUTE_BIN, &route_v4_argv("delete", if_name, net)) {
+fn run_route_del_v4_ignore(if_name: &str, route: TrackedRouteV4) {
+    if let Err(e) = run_cmd(ROUTE_BIN, &route_v4_target_argv("delete", if_name, route)) {
         tracing::debug!(error = %e, "ignoring FreeBSD IPv4 route delete failure");
     }
 }
 
-fn run_route_del_v6_ignore(if_name: &str, net: &Ipv6Net) {
-    if let Err(e) = run_cmd(ROUTE_BIN, &route_v6_argv("delete", if_name, net)) {
+fn run_route_del_v6_ignore(if_name: &str, route: TrackedRouteV6) {
+    if let Err(e) = run_cmd(ROUTE_BIN, &route_v6_target_argv("delete", if_name, route)) {
         tracing::debug!(error = %e, "ignoring FreeBSD IPv6 route delete failure");
     }
 }
@@ -265,17 +489,13 @@ fn resolvconf_available() -> bool {
     if !Path::new(RESOLVCONF_BIN).is_file() {
         return false;
     }
-    // OPNsense / pfSense manage DNS via `unbound` / `dnsmasq` without `openresolv` even if
-    // `/sbin/resolvconf` exists on the base image; also honor `resolvconf=NO` in `/etc/resolvconf.conf`.
-    if Path::new("/usr/local/sbin/configctl").is_file() || Path::new("/etc/pf.os").is_file() {
-        if let Ok(cfg) = std::fs::read_to_string(RESOLVCONF_CONF)
-            && resolvconf_disabled_in_config(&cfg)
-        {
-            return false;
-        }
-        if Path::new("/conf/config.xml").is_file() {
-            return false;
-        }
+    // OPNsense / pfSense manage DNS via `unbound` / `dnsmasq` with `/conf/config.xml` without
+    // `openresolv` even if `/sbin/resolvconf` exists on the base image; also honor `resolvconf=NO`
+    // in `/etc/resolvconf.conf`.
+    if Path::new("/conf/config.xml").is_file()
+        && (Path::new("/usr/local/sbin/configctl").is_file() || Path::new("/etc/pf.os").is_file())
+    {
+        return false;
     }
     if let Ok(cfg) = std::fs::read_to_string(RESOLVCONF_CONF)
         && resolvconf_disabled_in_config(&cfg)
@@ -330,6 +550,57 @@ pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
     Ok(())
 }
 
+impl FreeBsdHostNet {
+    fn restore_addresses_on_error(
+        &mut self,
+        if_name: &str,
+        prev_self_v4: Option<Ipv4Net>,
+        changed_v4: bool,
+        prev_self_v6: Option<Ipv6Net>,
+        changed_v6: bool,
+    ) {
+        if changed_v6 {
+            if let Some(cur_v6) = self.installed_self_v6
+                && Some(cur_v6.addr()) != prev_self_v6.map(|n| n.addr())
+            {
+                run_ifconfig_ignore(&ifconfig_v6_del_argv(if_name, cur_v6.addr()));
+            }
+            if let Some(old_v6) = prev_self_v6 {
+                if run_ifconfig(&ifconfig_v6_set_argv(if_name, &old_v6)).is_ok() {
+                    self.installed_self_v6 = Some(old_v6);
+                } else {
+                    self.installed_self_v6 = None;
+                }
+            } else {
+                self.installed_self_v6 = None;
+            }
+        }
+        if changed_v4 {
+            if let Some(cur_v4) = self.installed_self_v4
+                && Some(cur_v4.addr()) != prev_self_v4.map(|n| n.addr())
+            {
+                run_ifconfig_ignore(&ifconfig_v4_del_argv(if_name, cur_v4.addr()));
+            }
+            if let Some(old_v4) = prev_self_v4 {
+                if run_ifconfig(&ifconfig_v4_set_argv(if_name, &old_v4)).is_ok() {
+                    self.installed_self_v4 = Some(old_v4);
+                } else {
+                    self.installed_self_v4 = None;
+                }
+            } else {
+                self.installed_self_v4 = None;
+            }
+        }
+        if self.installed_self_v4.is_some()
+            || self.installed_self_v6.is_some()
+            || !self.installed_routes_v4.is_empty()
+            || !self.installed_routes_v6.is_empty()
+        {
+            self.if_name.clone_from(&if_name.to_owned());
+        }
+    }
+}
+
 impl HostNet for FreeBsdHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
         if !valid_if_name(&routes.if_name) {
@@ -345,7 +616,22 @@ impl HostNet for FreeBsdHostNet {
             routes.if_name
         );
 
+        let underlay_fib = configured_freebsd_underlay_fib();
+        let (desired_v4, desired_v6) = plan_freebsd_routes(routes, underlay_fib)?;
+        if (routes.exit_node_configured
+            || desired_v4
+                .iter()
+                .any(|r| r.net == IPV4_LOW_HALF || r.net == IPV4_HIGH_HALF)
+            || desired_v6
+                .iter()
+                .any(|r| r.net == IPV6_LOW_HALF || r.net == IPV6_HIGH_HALF))
+            && let Some(fib) = underlay_fib
+        {
+            verify_freebsd_underlay_fib_usable(fib)?;
+        }
+
         let prev_self_v4 = self.installed_self_v4;
+        let mut changed_v4 = false;
         if !routes.self_v4.addr().is_unspecified() && prev_self_v4 != Some(routes.self_v4) {
             run_ifconfig(&ifconfig_v4_set_argv(&routes.if_name, &routes.self_v4))?;
             if let Some(old_v4) = prev_self_v4
@@ -354,12 +640,23 @@ impl HostNet for FreeBsdHostNet {
                 run_ifconfig_ignore(&ifconfig_v4_del_argv(&routes.if_name, old_v4.addr()));
             }
             self.installed_self_v4 = Some(routes.self_v4);
+            changed_v4 = true;
         }
 
         let prev_self_v6 = self.installed_self_v6;
+        let mut changed_v6 = false;
         if prev_self_v6 != routes.self_v6 {
-            if let Some(new_v6) = routes.self_v6 {
-                run_ifconfig(&ifconfig_v6_set_argv(&routes.if_name, &new_v6))?;
+            if let Some(new_v6) = routes.self_v6
+                && let Err(e) = run_ifconfig(&ifconfig_v6_set_argv(&routes.if_name, &new_v6))
+            {
+                self.restore_addresses_on_error(
+                    &routes.if_name,
+                    prev_self_v4,
+                    changed_v4,
+                    prev_self_v6,
+                    false,
+                );
+                return Err(e);
             }
             if let Some(old_v6) = prev_self_v6
                 && Some(old_v6.addr()) != routes.self_v6.map(|n| n.addr())
@@ -367,75 +664,96 @@ impl HostNet for FreeBsdHostNet {
                 run_ifconfig_ignore(&ifconfig_v6_del_argv(&routes.if_name, old_v6.addr()));
             }
             self.installed_self_v6 = routes.self_v6;
+            changed_v6 = true;
         }
-
-        let desired_v4 = expand_routes(&routes.routed);
-        let desired_v6 = expand_routes_v6(&routes.routed_v6);
 
         let rm_if = if self.if_name.is_empty() {
-            &routes.if_name
+            routes.if_name.clone()
         } else {
-            &self.if_name
+            self.if_name.clone()
         };
-        for net in &self.installed_routes_v4 {
-            if !desired_v4.contains(net) {
-                run_route_del_v4_ignore(rm_if, net);
+        let mut removed_v4: Vec<TrackedRouteV4> = Vec::new();
+        for &entry in &self.installed_routes_v4 {
+            if !desired_v4.contains(&entry) {
+                run_route_del_v4_ignore(&rm_if, entry);
+                removed_v4.push(entry);
             }
         }
-        for net in &self.installed_routes_v6 {
-            if !desired_v6.contains(net) {
-                run_route_del_v6_ignore(rm_if, net);
+        let mut removed_v6: Vec<TrackedRouteV6> = Vec::new();
+        for &entry in &self.installed_routes_v6 {
+            if !desired_v6.contains(&entry) {
+                run_route_del_v6_ignore(&rm_if, entry);
+                removed_v6.push(entry);
             }
         }
 
-        let mut kept_v4: Vec<Ipv4Net> = self
+        let mut kept_v4: Vec<TrackedRouteV4> = self
             .installed_routes_v4
             .iter()
             .copied()
             .filter(|n| desired_v4.contains(n))
             .collect();
-        let mut kept_v6: Vec<Ipv6Net> = self
+        let mut kept_v6: Vec<TrackedRouteV6> = self
             .installed_routes_v6
             .iter()
             .copied()
             .filter(|n| desired_v6.contains(n))
             .collect();
 
-        let mut added_v4: Vec<Ipv4Net> = Vec::new();
-        for net in &desired_v4 {
-            if kept_v4.contains(net) {
+        let rollback_routes = |this: &mut Self,
+                               added4: &[TrackedRouteV4],
+                               added6: &[TrackedRouteV6],
+                               mut kept4: Vec<TrackedRouteV4>,
+                               mut kept6: Vec<TrackedRouteV6>| {
+            for &done6 in added6 {
+                run_route_del_v6_ignore(&routes.if_name, done6);
+            }
+            for &done4 in added4 {
+                run_route_del_v4_ignore(&routes.if_name, done4);
+            }
+            for &old4 in &removed_v4 {
+                if run_route_add_v4(&rm_if, old4).is_ok() {
+                    kept4.push(old4);
+                }
+            }
+            for &old6 in &removed_v6 {
+                if run_route_add_v6(&rm_if, old6).is_ok() {
+                    kept6.push(old6);
+                }
+            }
+            this.installed_routes_v4 = kept4;
+            this.installed_routes_v6 = kept6;
+            this.restore_addresses_on_error(
+                &routes.if_name,
+                prev_self_v4,
+                changed_v4,
+                prev_self_v6,
+                changed_v6,
+            );
+        };
+
+        let mut added_v4: Vec<TrackedRouteV4> = Vec::new();
+        for &entry in &desired_v4 {
+            if kept_v4.contains(&entry) {
                 continue;
             }
-            if let Err(e) = run_route_add_or_change_v4(&routes.if_name, net) {
-                for done in &added_v4 {
-                    run_route_del_v4_ignore(&routes.if_name, done);
-                }
-                self.installed_routes_v4 = kept_v4;
-                self.installed_routes_v6 = kept_v6;
-                self.if_name.clone_from(&routes.if_name);
+            if let Err(e) = run_route_add_v4(&routes.if_name, entry) {
+                rollback_routes(self, &added_v4, &[], kept_v4, kept_v6);
                 return Err(e);
             }
-            added_v4.push(*net);
+            added_v4.push(entry);
         }
 
-        let mut added_v6: Vec<Ipv6Net> = Vec::new();
-        for net in &desired_v6 {
-            if kept_v6.contains(net) {
+        let mut added_v6: Vec<TrackedRouteV6> = Vec::new();
+        for &entry in &desired_v6 {
+            if kept_v6.contains(&entry) {
                 continue;
             }
-            if let Err(e) = run_route_add_or_change_v6(&routes.if_name, net) {
-                for done6 in &added_v6 {
-                    run_route_del_v6_ignore(&routes.if_name, done6);
-                }
-                for done4 in &added_v4 {
-                    run_route_del_v4_ignore(&routes.if_name, done4);
-                }
-                self.installed_routes_v4 = kept_v4;
-                self.installed_routes_v6 = kept_v6;
-                self.if_name.clone_from(&routes.if_name);
+            if let Err(e) = run_route_add_v6(&routes.if_name, entry) {
+                rollback_routes(self, &added_v4, &added_v6, kept_v4, kept_v6);
                 return Err(e);
             }
-            added_v6.push(*net);
+            added_v6.push(entry);
         }
 
         kept_v4.extend(added_v4);
@@ -471,6 +789,13 @@ impl HostNet for FreeBsdHostNet {
                 run_resolvconf_del_ignore(&prev_if);
             }
             return Ok(());
+        }
+
+        if !valid_if_name(&dns.if_name) {
+            return Err(HostNetError::Dns(format!(
+                "invalid DNS interface name: {:?}",
+                dns.if_name
+            )));
         }
 
         // Validate every domain fail-closed even when `openresolv` is inactive so malformed input
@@ -519,12 +844,12 @@ impl HostNet for FreeBsdHostNet {
         if let Some(prev_if) = self.resolvconf_if.take() {
             run_resolvconf_del_ignore(&prev_if);
         }
-        for net in &self.installed_routes_v6 {
-            run_route_del_v6_ignore(&self.if_name, net);
+        for &entry in &self.installed_routes_v6 {
+            run_route_del_v6_ignore(&self.if_name, entry);
         }
         self.installed_routes_v6.clear();
-        for net in &self.installed_routes_v4 {
-            run_route_del_v4_ignore(&self.if_name, net);
+        for &entry in &self.installed_routes_v4 {
+            run_route_del_v4_ignore(&self.if_name, entry);
         }
         self.installed_routes_v4.clear();
         self.installed_self_v4 = None;
@@ -632,10 +957,13 @@ mod tests {
 
     #[test]
     fn resolvconf_builders_validate_domains_and_exclusive_flag() {
-        assert_eq!(resolvconf_add_argv("keel0", false), vec!["-a", "keel0"]);
+        assert_eq!(
+            resolvconf_add_argv("keel0", false),
+            vec!["-m", "0", "-a", "keel0"]
+        );
         assert_eq!(
             resolvconf_add_argv("keel0", true),
-            vec!["-x", "-a", "keel0"]
+            vec!["-x", "-m", "0", "-a", "keel0"]
         );
         assert_eq!(resolvconf_del_argv("keel0"), vec!["-d", "keel0", "-f"]);
 
@@ -690,5 +1018,109 @@ mod tests {
             ..Default::default()
         };
         assert!(host.apply_dns(&bad_if).is_err());
+
+        let empty_if = HostDns {
+            if_name: String::new(),
+            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            exit_global_dns: true,
+            ..Default::default()
+        };
+        assert!(
+            host.apply_dns(&empty_if).is_err(),
+            "empty if_name must be rejected when wants_dns is true"
+        );
+    }
+
+    #[test]
+    fn exit_route_planner_enforces_multi_fib_lan_ack_and_blackhole_killswitch() {
+        assert_eq!(parse_freebsd_underlay_fib("0"), None);
+        assert_eq!(parse_freebsd_underlay_fib(" 1 "), Some(1));
+
+        let mut exit_routes = HostRoutes {
+            if_name: "keel0".to_owned(),
+            self_v4: "100.64.0.2/32".parse().unwrap(),
+            routed: vec![
+                "100.64.0.0/10".parse().unwrap(),
+                "0.0.0.0/0".parse().unwrap(),
+            ],
+            local_subnets: vec!["192.168.10.0/24".parse().unwrap()],
+            exit_node_configured: true,
+            exit_node_allow_lan_access: true,
+            ..Default::default()
+        };
+
+        // Missing or zero underlay FIB must fail closed before touching FIB 0.
+        assert!(plan_freebsd_routes(&exit_routes, None).is_err());
+        assert!(plan_freebsd_routes(&exit_routes, Some(0)).is_err());
+
+        // Requesting LAN blocking on single-table FIB 0 must fail closed rather than silently leaking LAN.
+        exit_routes.exit_node_allow_lan_access = false;
+        assert!(plan_freebsd_routes(&exit_routes, Some(1)).is_err());
+        exit_routes.exit_node_allow_lan_access = true;
+
+        // IPv4-only active exit installs IPv4 `/1` interface routes + IPv6 `/1` blackhole routes.
+        let (v4, v6) = plan_freebsd_routes(&exit_routes, Some(1)).unwrap();
+        assert!(v4.contains(&TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Interface,
+        }));
+        assert!(v4.contains(&TrackedRouteV4 {
+            net: IPV4_HIGH_HALF,
+            target: RouteTarget::Interface,
+        }));
+        assert_eq!(
+            v6,
+            vec![
+                TrackedRouteV6 {
+                    net: IPV6_LOW_HALF,
+                    target: RouteTarget::Blackhole,
+                },
+                TrackedRouteV6 {
+                    net: IPV6_HIGH_HALF,
+                    target: RouteTarget::Blackhole,
+                },
+            ]
+        );
+        assert_eq!(
+            route_v6_target_argv("add", "keel0", v6[0]),
+            vec!["-n", "-q", "add", "-inet6", "::/1", "::1", "-blackhole"]
+        );
+
+        // If exit peer disconnects (`0.0.0.0/0` withdrawn while `exit_node_configured == true`),
+        // planner switches IPv4 `/1` halves to fail-closed `-blackhole` kill-switch routes.
+        exit_routes.routed = vec![
+            "100.64.0.0/10".parse().unwrap(),
+            "192.168.10.0/24".parse().unwrap(),
+        ];
+        let (v4_kill, _) = plan_freebsd_routes(&exit_routes, Some(1)).unwrap();
+        assert!(
+            !v4_kill
+                .iter()
+                .any(|r| r.net == "192.168.10.0/24".parse().unwrap()),
+            "local_subnets must never be hijacked into keel0"
+        );
+        assert!(v4_kill.contains(&TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        }));
+        assert_eq!(
+            route_v4_target_argv(
+                "add",
+                "keel0",
+                TrackedRouteV4 {
+                    net: IPV4_LOW_HALF,
+                    target: RouteTarget::Blackhole,
+                }
+            ),
+            vec![
+                "-n",
+                "-q",
+                "add",
+                "-inet",
+                "0.0.0.0/1",
+                "127.0.0.1",
+                "-blackhole",
+            ]
+        );
     }
 }

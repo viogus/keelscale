@@ -194,6 +194,10 @@ pub fn fetch_rt_dump() -> Result<Vec<u8>, LookupError> {
         Some(libc::EPERM | libc::EACCES) => LookupError::Permission(e),
         _ => LookupError::Os(e),
     };
+    let underlay_fib = std::env::var("KEEL_UNDERLAY_FIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<libc::c_int>().ok())
+        .filter(|&f| f > 0);
     let mut mib = [
         libc::CTL_NET,
         libc::PF_ROUTE,
@@ -201,12 +205,13 @@ pub fn fetch_rt_dump() -> Result<Vec<u8>, LookupError> {
         libc::AF_UNSPEC,
         libc::NET_RT_DUMP,
         0,
+        underlay_fib.unwrap_or(0),
     ];
-    let miblen = mib.len() as libc::c_uint;
+    let mut miblen: libc::c_uint = if underlay_fib.is_some() { 7 } else { 6 };
     for _ in 0..3 {
         let mut need: libc::size_t = 0;
         // SAFETY: size query on `CTL_NET.PF_ROUTE.NET_RT_DUMP` with null output buffer.
-        let r = unsafe {
+        let mut r = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
                 miblen,
@@ -216,6 +221,20 @@ pub fn fetch_rt_dump() -> Result<Vec<u8>, LookupError> {
                 0,
             )
         };
+        if r != 0 && miblen == 7 {
+            miblen = 6;
+            // SAFETY: fallback to 6-element default-FIB `NET_RT_DUMP` if kernel rejects 7th FIB element.
+            r = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    miblen,
+                    ptr::null_mut(),
+                    &mut need,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+        }
         if r != 0 {
             return Err(os_err(io::Error::last_os_error()));
         }

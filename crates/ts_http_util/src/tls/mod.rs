@@ -102,32 +102,37 @@ fn load_pem_certs(
     use std::io::Read as _;
     use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
-    // Verify regular file type before open() so FIFOs/sockets/devices cannot block LazyLock init.
-    let pre_meta = std::fs::metadata(path)?;
-    if !pre_meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("extra CA PEM '{path}' is not a regular file"),
-        ));
-    }
+    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and verify `fstat` regular-file identity so
+    // a symlink/FIFO swap at `KEEL_EXTRA_CA_PEM` can never block `LazyLock` initialization.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
 
-    let file = std::fs::File::open(path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let flags = crate::trusted_open_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        opts.open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let pre_meta = std::fs::metadata(path)?;
+        if !pre_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("extra CA PEM '{path}' is not a regular file"),
+            ));
+        }
+        std::fs::File::open(path)?
+    };
     let post_meta = file.metadata()?;
     if !post_meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("extra CA PEM '{path}' is not a regular file"),
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (pre_meta.dev(), pre_meta.ino()) != (post_meta.dev(), post_meta.ino()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("extra CA PEM '{path}' changed identity during open"),
-            ));
-        }
     }
 
     let mut pem = Vec::new();
@@ -215,7 +220,12 @@ where
 /// If possible, converts the host portion of the given [`Url`] to a [`ServerName`] for establishing
 /// TLS streams.
 pub fn server_name(url: &Url) -> Option<ServerName<'_>> {
-    ServerName::try_from(url.host_str()?).ok()
+    let host = url.host_str()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ServerName::try_from(host).ok()
 }
 
 #[cfg(test)]
@@ -290,5 +300,20 @@ mod tests {
             .expect_err("oversized file must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         drop(std::fs::remove_file(&big_path));
+    }
+
+    #[test]
+    fn server_name_accepts_dns_ipv4_and_bracketed_ipv6_literals() {
+        let dns = Url::parse("https://control.example.com:8443/path").expect("dns url");
+        assert!(server_name(&dns).is_some());
+
+        let v4 = Url::parse("https://203.0.113.10:8443/path").expect("v4 url");
+        assert!(server_name(&v4).is_some());
+
+        let v6 = Url::parse("https://[2001:db8::1]:8443/path").expect("v6 url");
+        assert!(
+            server_name(&v6).is_some(),
+            "bracketed IPv6 literal URL must parse to a rustls IpAddr ServerName"
+        );
     }
 }

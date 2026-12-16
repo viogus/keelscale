@@ -612,7 +612,7 @@ fn advance_session(session: &mut MapSession, update: &StateUpdate) {
 /// control server escalates the backoff in both Go and this fork rather than pinning it at the
 /// bottom.
 fn frame_resets_backoff(update: &StateUpdate) -> bool {
-    !update.keep_alive
+    !update.keep_alive && !is_ping_only_frame(update)
 }
 
 /// Returns `true` when a frame carries *only* a `PingRequest` (plus optional `ControlTime`), with

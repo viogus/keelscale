@@ -87,26 +87,53 @@ fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), St
                 return Err(format!("path {} is not a directory", parent.display()));
             }
             #[cfg(unix)]
-            if create_if_missing
-                && parent
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains("keelscale"))
             {
-                drop(fs::set_permissions(
-                    parent,
-                    fs::Permissions::from_mode(0o700),
-                ));
+                use std::os::unix::fs::MetadataExt as _;
+
+                let mode = meta.permissions().mode();
+                if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                    return Err(format!(
+                        "refusing world-writable non-sticky key directory {} (mode {:o})",
+                        parent.display(),
+                        mode & 0o7777
+                    ));
+                }
+                let euid = crate::ipc::current_euid();
+                if meta.uid() != 0 && meta.uid() != euid {
+                    return Err(format!(
+                        "refusing key directory {} owned by untrusted uid {} (expected root or uid {})",
+                        parent.display(),
+                        meta.uid(),
+                        euid
+                    ));
+                }
+                if create_if_missing
+                    && !crate::state::is_forbidden_shared_state_dir(parent)
+                    && crate::state::is_keel_owned_dir_name(parent)
+                {
+                    drop(crate::state::fchmod_private_dir(parent));
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
-            fs::create_dir_all(parent)
+            if crate::state::is_forbidden_shared_state_dir(parent) {
+                return Err(format!(
+                    "refusing shared system directory {} as server key parent",
+                    parent.display()
+                ));
+            }
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(parent)
                 .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
             #[cfg(unix)]
-            drop(fs::set_permissions(
-                parent,
-                fs::Permissions::from_mode(0o700),
-            ));
+            crate::state::fchmod_private_dir(parent)?;
         }
         Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),
     }
@@ -498,18 +525,19 @@ impl DerpServerState {
     }
 
     fn try_acquire_ip_handshake(self: &Arc<Self>, ip: IpAddr) -> Option<IpHandshakeGuard> {
+        let bucket = handshake_rate_bucket(ip);
         let mut map = self
             .ip_handshakes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = map.entry(ip).or_insert(0);
+        let count = map.entry(bucket).or_insert(0);
         if *count >= MAX_HANDSHAKES_PER_IP {
             return None;
         }
         *count += 1;
         Some(IpHandshakeGuard {
             state: Arc::clone(self),
-            ip,
+            ip: bucket,
         })
     }
 
@@ -619,7 +647,8 @@ async fn handle_tcp_conn(
     ip_permit: IpHandshakeGuard,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let upgraded = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let upgraded = match tokio::time::timeout_at(handshake_deadline, async {
         let tls = tls_acceptor
             .accept(tcp)
             .await
@@ -655,10 +684,10 @@ async fn handle_tcp_conn(
     );
     let mut fw = FramedWrite::new(wr, Codec);
 
-    // Keep pre-auth permits held through ClientInfo authentication so unauthenticated clients
-    // stalled after `101 Switching Protocols` cannot consume `client_sem` active slots.
-    let client_key = match tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
+    // Keep pre-auth permits held through ClientInfo authentication under the same total
+    // `handshake_deadline` so stalled clients cannot double-hold slots across two 10s timers.
+    let client_key = match tokio::time::timeout_at(
+        handshake_deadline,
         perform_derp_handshake(&mut fr, &mut fw, &state),
     )
     .await
@@ -1030,4 +1059,41 @@ where
         })?;
 
     Ok(ci.key)
+}
+
+/// Canonicalize `ip` and group non-loopback IPv6 addresses by `/64` subnet so an attacker holding
+/// a single `/64` allocation cannot rotate host bits to bypass [`MAX_HANDSHAKES_PER_IP`].
+pub(crate) fn handshake_rate_bucket(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(v6) & !0xffff_ffff_ffff_ffff,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod rate_bucket_tests {
+    use super::handshake_rate_bucket;
+
+    #[test]
+    fn handshake_rate_bucket_canonicalizes_v4_mapped_and_groups_ipv6_by_slash64() {
+        assert_eq!(
+            handshake_rate_bucket("::ffff:198.51.100.7".parse().unwrap()),
+            "198.51.100.7".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            handshake_rate_bucket("2001:db8:abcd:1234::1".parse().unwrap()),
+            handshake_rate_bucket("2001:db8:abcd:1234:ffff:eeee:dddd:cccc".parse().unwrap())
+        );
+        assert_ne!(
+            handshake_rate_bucket("2001:db8:abcd:1234::1".parse().unwrap()),
+            handshake_rate_bucket("2001:db8:abcd:1235::1".parse().unwrap())
+        );
+        assert_eq!(
+            handshake_rate_bucket("::1".parse().unwrap()),
+            "::1".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
 }

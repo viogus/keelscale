@@ -1,10 +1,10 @@
 use core::fmt;
+use std::{io::ErrorKind, string::String, sync::Mutex};
 #[cfg(target_os = "linux")]
 use std::{
     time::{Duration, Instant},
     vec::Vec,
 };
-use std::{io::ErrorKind, string::String, sync::Mutex};
 
 #[cfg(target_os = "linux")]
 use bytes::BytesMut;
@@ -85,8 +85,8 @@ fn take_expired_warm_heads(heads: &mut WarmHeads, now: Instant) -> WarmHeads {
     if now.saturating_duration_since(heads[heads.len() - 1].1) >= WARM_GRO_IDLE_TRIM {
         return core::mem::take(heads);
     }
-    let cutoff = heads
-        .partition_point(|(_, ts)| now.saturating_duration_since(*ts) >= WARM_GRO_IDLE_TRIM);
+    let cutoff =
+        heads.partition_point(|(_, ts)| now.saturating_duration_since(*ts) >= WARM_GRO_IDLE_TRIM);
     heads.drain(..cutoff).collect()
 }
 
@@ -94,7 +94,11 @@ fn take_expired_warm_heads(heads: &mut WarmHeads, now: Instant) -> WarmHeads {
 fn next_warm_head_expiry(heads: &[(BytesMut, Instant)], now: Instant) -> Option<Duration> {
     let (_, oldest) = heads.first()?;
     let age = now.saturating_duration_since(*oldest);
-    Some(WARM_GRO_IDLE_TRIM.saturating_sub(age).max(Duration::from_millis(1)))
+    Some(
+        WARM_GRO_IDLE_TRIM
+            .saturating_sub(age)
+            .max(Duration::from_millis(1)),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -238,8 +242,11 @@ impl LinuxRxOffload {
                 );
             }
             while self.slots.len() < needed {
-                self.slots
-                    .push(PacketMut::with_space(TUN_HEADROOM, SMALL_GSO_SLOT_LEN, TUN_TAILROOM));
+                self.slots.push(PacketMut::with_space(
+                    TUN_HEADROOM,
+                    SMALL_GSO_SLOT_LEN,
+                    TUN_TAILROOM,
+                ));
             }
         }
     }
@@ -262,8 +269,7 @@ impl Drop for TxStagingGuard<'_> {
         for slot in self.0.staging.drain(..) {
             match slot.into_buf() {
                 GroSlotBuf::Coalesced(mut buf) => {
-                    if self.0.warm_heads.len() < MAX_WARM_GRO_HEADS
-                        && buf.capacity() >= GRO_BUF_CAP
+                    if self.0.warm_heads.len() < MAX_WARM_GRO_HEADS && buf.capacity() >= GRO_BUF_CAP
                     {
                         buf.clear();
                         self.0.warm_heads.push((buf, ts));
@@ -638,7 +644,16 @@ fn is_skippable_tun_send_error(err: &std::io::Error) -> bool {
         )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_skippable_tun_send_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::InvalidInput
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EMSGSIZE | libc::EAFNOSUPPORT | libc::ENOBUFS)
+        )
+}
+
+#[cfg(not(unix))]
 fn is_skippable_tun_send_error(err: &std::io::Error) -> bool {
     err.kind() == ErrorKind::InvalidInput
 }

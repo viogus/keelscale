@@ -320,8 +320,8 @@ jobs:
               PKG_VER="$CARGO_VER"
               ;;
           esac
-          OW_VER=$(printf '%s' "$PKG_VER" | sed -E 's/-([A-Za-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
-          MAKE_VER=$(awk -F':=' '/^PKG_VERSION:=/{print $2; exit}' packaging/openwrt/keelscale/Makefile | sed -E 's/-([A-Za-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+          OW_VER=$(printf '%s' "$PKG_VER" | tr '[:upper:]' '[:lower:]' | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+          MAKE_VER=$(awk -F':=' '/^PKG_VERSION:=/{print $2; exit}' packaging/openwrt/keelscale/Makefile | tr '[:upper:]' '[:lower:]' | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
           if [ "$MAKE_VER" != "$OW_VER" ]; then
             echo "ERROR: OpenWrt Makefile PKG_VERSION '$MAKE_VER' does not match normalized version '$OW_VER'" >&2
             exit 1
@@ -381,11 +381,11 @@ jobs:
           FBSD_ARCH="${{ matrix.fbsd_arch }}"
           BASE_TXZ="$RUNNER_TEMP/freebsd-base.txz"
           SYSROOT="$RUNNER_TEMP/freebsd-sysroot"
-          curl -fsSL "https://download.freebsd.org/releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ" \
-            || curl -fsSL "http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ"
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "https://download.freebsd.org/releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ" \
+            || curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "https://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/${FBSD_ARCH}/${FBSD_REL}/base.txz" -o "$BASE_TXZ"
           printf '%s  %s\n' "${{ matrix.base_sha256 }}" "$BASE_TXZ" | sha256sum -c -
           mkdir -p "$SYSROOT"
-          tar -xJf "$BASE_TXZ" -C "$SYSROOT" ./lib ./usr/lib ./usr/include
+          tar --no-same-owner -xJf "$BASE_TXZ" -C "$SYSROOT" ./lib ./usr/lib ./usr/include
           rm -f "$BASE_TXZ"
           SYSROOT="$SYSROOT" python3 -c '
           import os, pathlib
@@ -634,6 +634,11 @@ jobs:
             v*)   IS_PRERELEASE="false" ;;
             *)    echo "unexpected release tag '$TAG'" >&2; exit 1 ;;
           esac
+          OW_VER=$(printf '%s' "${TAG#v}" | tr '[:upper:]' '[:lower:]' | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+          for ow_arch in x86_64 aarch64_cortex-a53 arm_cortex-a7_neon-vfpv4 riscv64_riscv64 i386_pentium4; do
+            test -f "dist/keelscale-${OW_VER}-r1.${ow_arch}.apk"
+            test -f "dist/keelscale_${OW_VER}-r1_${ow_arch}.ipk"
+          done
           set -- \
             dist/keelscaled-x86_64-unknown-linux-musl \
             dist/keelscaled-aarch64-unknown-linux-musl \
@@ -742,8 +747,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$ASSET_COUNT" -lt 20 ]; then
-            echo "expected at least 20 uploaded release assets, got '$ASSET_COUNT'" >&2
+          if [ "$ASSET_COUNT" -ne 20 ]; then
+            echo "expected exactly 20 uploaded release assets, got '$ASSET_COUNT'" >&2
             exit 1
           fi
 

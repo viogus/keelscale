@@ -332,7 +332,7 @@ mod tests {
     /// The production source reports `IFF_UP` and `IFF_LOOPBACK` as Go reads them: the
     /// loopback interface is flagged as such and up. Only that invariant is checked, so the test
     /// does not depend on the host's other interfaces staying put.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn system_source_reads_up_and_loopback_flags() {
         let addrs = system_interface_addrs().unwrap();

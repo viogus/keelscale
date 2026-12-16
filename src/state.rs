@@ -193,15 +193,17 @@ fn normalized_lexical_path(path: &Path) -> PathBuf {
     }
 }
 
-fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
+pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
     const FORBIDDEN_SHARED_DIRS: &[&str] = &[
         "/",
         "/etc",
         "/var",
         "/var/db",
         "/var/lib",
+        "/var/log",
         "/usr",
         "/usr/local",
+        "/usr/local/etc",
         "/bin",
         "/sbin",
         "/lib",
@@ -227,7 +229,7 @@ fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
         .any(|p| dir == Path::new(p) || norm == Path::new(p))
 }
 
-fn is_keel_owned_dir_name(dir: &Path) -> bool {
+pub(crate) fn is_keel_owned_dir_name(dir: &Path) -> bool {
     dir.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| {
@@ -236,7 +238,7 @@ fn is_keel_owned_dir_name(dir: &Path) -> bool {
         })
 }
 
-fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -319,7 +321,7 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts
+    let file = opts
         .open(path)
         .map_err(|e| format!("read state file {}: {e}", path.display()))?;
     let fd_meta = file
@@ -334,10 +336,19 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
     // Tighten permissions via the opened fd (`fchmod`) to avoid path-based TOCTOU races.
     drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
 
-    let mut raw = zeroize::Zeroizing::new(String::new());
-    std::io::Read::read_to_string(&mut file, &mut raw)
+    const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    let mut raw_bytes = zeroize::Zeroizing::new(Vec::new());
+    std::io::Read::take(file, MAX_STATE_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("read state file {}: {e}", path.display()))?;
-    serde_json::from_str::<KeelState>(&raw)
+    if raw_bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "state file {} exceeds {} byte limit",
+            path.display(),
+            MAX_STATE_FILE_BYTES
+        ));
+    }
+    serde_json::from_slice::<KeelState>(&raw_bytes)
         .map_err(|e| format!("parse state file {}: {e}", path.display()))
 }
 

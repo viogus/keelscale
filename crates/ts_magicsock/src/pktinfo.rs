@@ -513,11 +513,7 @@ pub(crate) async fn send_to_dual_stack(
     if !bound_addr.is_ipv6() && dst.is_ipv6() {
         return Err(eafnosupport_error());
     }
-    let wire_dst = if cfg!(target_vendor = "apple") && bound_addr.is_ipv6() {
-        map_dst_for_socket(dst, true)
-    } else {
-        dst
-    };
+    let wire_dst = map_dst_for_socket(dst, bound_addr.is_ipv6());
     sock.send_to(buf, wire_dst).await
 }
 
@@ -777,7 +773,10 @@ pub(crate) async fn send_to_from(
     Ok(false)
 }
 
-#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")
+))]
 mod tests {
     use super::*;
 
@@ -864,12 +863,14 @@ mod tests {
     #[test]
     fn parse_cmsg_info_captures_combined_pktinfo_and_udp_gro() {
         let mut buf = AlignedCmsgBuf::default();
+        #[cfg(not(target_os = "freebsd"))]
+        let pkt_payload_size = core::mem::size_of::<libc::in_pktinfo>();
+        #[cfg(target_os = "freebsd")]
+        let pkt_payload_size = core::mem::size_of::<libc::in_addr>();
         // SAFETY: `CMSG_SPACE` is pure size arithmetic on a constant argument; it dereferences no pointer.
-        let space_pkt =
-            unsafe { libc::CMSG_SPACE(core::mem::size_of::<libc::in_pktinfo>() as _) } as usize;
+        let space_pkt = unsafe { libc::CMSG_SPACE(pkt_payload_size as _) } as usize;
         // SAFETY: `CMSG_LEN` is pure size arithmetic on a constant argument; it dereferences no pointer.
-        let len_pkt =
-            unsafe { libc::CMSG_LEN(core::mem::size_of::<libc::in_pktinfo>() as _) } as usize;
+        let len_pkt = unsafe { libc::CMSG_LEN(pkt_payload_size as _) } as usize;
         // SAFETY: `CMSG_SPACE` is pure size arithmetic on a constant argument; it dereferences no pointer.
         let space_gro =
             unsafe { libc::CMSG_SPACE(core::mem::size_of::<libc::c_int>() as _) } as usize;
@@ -883,21 +884,33 @@ mod tests {
         hdr.msg_controllen = (space_pkt + space_gro) as _;
 
         // SAFETY: `hdr.msg_control` is `buf.buf` (`cmsghdr`-aligned, 128 bytes) with `msg_controllen = space_pkt + space_gro`
-        // (<= `CMSG_BUF_LEN`, >= 2 headers), so `CMSG_FIRSTHDR` is non-null and `c1` and its `in_pktinfo` payload are in-bounds.
+        // (<= `CMSG_BUF_LEN`, >= 2 headers), so `CMSG_FIRSTHDR` is non-null and `c1` and its IPv4 pktinfo payload are in-bounds.
         // `c2` is asserted non-null and `CMSG_NXTHDR` keeps it within `msg_controllen`, which has room for the `c_int` payload;
         // `write_unaligned` needs no payload alignment.
         unsafe {
             let c1 = libc::CMSG_FIRSTHDR(&raw const hdr);
             (*c1).cmsg_level = libc::IPPROTO_IP;
-            (*c1).cmsg_type = libc::IP_PKTINFO;
-            (*c1).cmsg_len = len_pkt as _;
-            let mut info: libc::in_pktinfo = core::mem::zeroed();
-            info.ipi_addr.s_addr = u32::from_ne_bytes([192, 0, 2, 10]);
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "freebsd"))]
             {
-                info.ipi_spec_dst.s_addr = u32::from_ne_bytes([192, 0, 2, 10]);
+                (*c1).cmsg_type = libc::IP_PKTINFO;
+                (*c1).cmsg_len = len_pkt as _;
+                let mut info: libc::in_pktinfo = core::mem::zeroed();
+                info.ipi_addr.s_addr = u32::from_ne_bytes([192, 0, 2, 10]);
+                #[cfg(target_os = "linux")]
+                {
+                    info.ipi_spec_dst.s_addr = u32::from_ne_bytes([192, 0, 2, 10]);
+                }
+                core::ptr::write_unaligned(libc::CMSG_DATA(c1).cast::<libc::in_pktinfo>(), info);
             }
-            core::ptr::write_unaligned(libc::CMSG_DATA(c1).cast::<libc::in_pktinfo>(), info);
+            #[cfg(target_os = "freebsd")]
+            {
+                (*c1).cmsg_type = libc::IP_RECVDSTADDR;
+                (*c1).cmsg_len = len_pkt as _;
+                let addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes([192, 0, 2, 10]),
+                };
+                core::ptr::write_unaligned(libc::CMSG_DATA(c1).cast::<libc::in_addr>(), addr);
+            }
 
             let c2 = libc::CMSG_NXTHDR(&raw const hdr, c1);
             assert!(!c2.is_null());
@@ -1072,5 +1085,42 @@ mod tests {
         let (n, reply_from) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"reply-v6");
         assert_eq!(reply_from, server_v6);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_ipv6_socket_sends_and_receives_ipv4_loopback() {
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        s.set_only_v6(false).unwrap();
+        s.set_nonblocking(true).unwrap();
+        let Ok(()) = s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()) else {
+            return;
+        };
+        let server = UdpSocket::from_std(s.into()).unwrap();
+        let bound_addr = server.local_addr().unwrap();
+        enable_pktinfo(&server, true);
+
+        let client_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_v4.local_addr().unwrap();
+        let server_v4 = SocketAddr::from(([127, 0, 0, 1], bound_addr.port()));
+
+        client_v4.send_to(b"hello-ds-v4", server_v4).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (n, from, local_ip) = recv_from(&server, &mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello-ds-v4");
+        assert_eq!(from, client_addr);
+
+        let invalidated = send_to_from(&server, b"reply-ds-v4", client_addr, local_ip, bound_addr)
+            .await
+            .unwrap();
+        assert!(!invalidated);
+
+        let (n, reply_from) = client_v4.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"reply-ds-v4");
+        assert_eq!(reply_from, server_v4);
     }
 }

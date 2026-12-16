@@ -94,7 +94,7 @@ cleanup() {
         continue
       fi
       echo "----- $c (last 40 log lines) -----" >&2
-      docker logs --tail 40 "$c" 2>&1 | sed -E 's/(authkey|nodekey|privkey|key)["'"'"'=: ]+[A-Za-z0-9_+/=:-]{16,}/\1=<redacted>/gi' >&2 || true
+      docker logs --tail 40 "$c" 2>&1 | sed -E 's/([Aa][Uu][Tt][Hh][Kk][Ee][Yy]|[Nn][Oo][Dd][Ee][Kk][Ee][Yy]|[Pp][Rr][Ii][Vv][Kk][Ee][Yy]|[Kk][Ee][Yy])["'"'"'=: ]+[A-Za-z0-9_+/=:-]{16,}/\1=<redacted>/g' >&2 || true
     done
   fi
   if [ "${E2E_KEEP:-0}" != "1" ]; then
@@ -1274,11 +1274,17 @@ say "ok: initial HA primary for $HA_SUBNET is $PRIMARY_CTR (id=$PRIMARY_ID), sta
 # sessions and answers `HEAD /machine/ping-response?id=...`, cycles 2-3 probe both stable routers.
 sleep 6
 HA_PRE_TIMEOUTS=$(docker logs e2e-hs 2>&1 | tail -n +"$((HS_HA_LOG_START + 1))" | grep -c 'HA probe: node did not respond' || true)
-if [ "$HA_PRE_TIMEOUTS" -eq 0 ]; then
-  say "ok: both keelscaled HA routers answered Headscale PingRequest HEAD probes (0 probe timeouts)"
-else
-  bad "unexpected Headscale HA probe timeouts while both routers healthy (count=$HA_PRE_TIMEOUTS)"
-fi
+case "${HA_PRE_TIMEOUTS:-}" in
+  ''|*[!0-9]*)
+    bad "failed to count Headscale HA probe timeouts from e2e-hs logs (got '${HA_PRE_TIMEOUTS:-}')"
+    ;;
+  0)
+    say "ok: both keelscaled HA routers answered Headscale PingRequest HEAD probes (0 probe timeouts)"
+    ;;
+  *)
+    bad "unexpected Headscale HA probe timeouts while both routers healthy (count=$HA_PRE_TIMEOUTS)"
+    ;;
+esac
 
 # Freeze the primary container without sending TCP FIN/RST so ONLY Headscale's URL-only PingRequest
 # HA probe can detect the hung primary and promote the responding standby router.

@@ -224,20 +224,25 @@ async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(parent)
+                if crate::state::is_forbidden_shared_state_dir(parent) {
+                    return Err(format!(
+                        "refusing shared system directory {} as newly created socket parent",
+                        parent.display()
+                    ));
+                }
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder
+                    .create(parent)
                     .map_err(|e| format!("create socket dir {}: {e}", parent.display()))?;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("chmod 0700 socket dir {}: {e}", parent.display()))?;
+                crate::state::fchmod_private_dir(parent)?;
             }
             Err(e) => return Err(format!("stat socket parent {}: {e}", parent.display())),
         }
-        if parent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains("keelscale"))
+        if !crate::state::is_forbidden_shared_state_dir(parent)
+            && crate::state::is_keel_owned_dir_name(parent)
         {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod 0700 socket dir {}: {e}", parent.display()))?;
+            crate::state::fchmod_private_dir(parent)?;
         }
     }
 
@@ -825,7 +830,7 @@ async fn apply_live_update_with_commit(
     next_prefs: &PersistedPrefs,
     exit_selector: Option<keelscale_engine::ExitNodeSelector>,
 ) -> Result<(), String> {
-    let magic_suffix = {
+    let (magic_suffix, tun_dns_handled) = {
         let mut guard = ctx.device.write().await;
         let running = guard
             .as_mut()
@@ -855,12 +860,14 @@ async fn apply_live_update_with_commit(
             );
             return Err(err);
         }
-        running
+        let suffix = running
             .device
             .status()
             .await
             .ok()
-            .and_then(|s| s.magic_dns_suffix)
+            .and_then(|s| s.magic_dns_suffix);
+        let dns_handled = running.device.tun_dns_handled();
+        (suffix, dns_handled)
     };
     if let Err(err) = commit_prefs_to_state(ctx, next_prefs).await {
         let prev_exit_selector = prev_prefs
@@ -887,7 +894,7 @@ async fn apply_live_update_with_commit(
         &ctx.args.state_dir,
         next_prefs.accept_dns,
         magic_suffix.as_deref(),
-        ctx.args.tun_name.is_some(),
+        tun_dns_handled,
         next_prefs.exit_node.is_some(),
     ) {
         tracing::warn!(error = %err, "applying resolv.conf policy failed");
@@ -1380,11 +1387,10 @@ async fn start_or_replace_device_with_prefs(
         };
     }
 
-    // Give TunActor a chance to process its initial StateUpdate and expose any fatal TUN error.
+    // Give TunActor a chance to process its initial StateUpdate and settle route/DNS outcome.
     let _ = tokio::time::timeout(Duration::from_secs(5), device.ipv4_addr()).await;
     if ctx.args.tun_name.is_some() {
-        // Yield once so TunActor finishes handling the queued StateUpdate / PeerState if scheduled.
-        tokio::task::yield_now().await;
+        device.wait_tun_settled(Duration::from_secs(5)).await;
         if let Some(tun_err) = device.tun_error() {
             abort_startup(
                 ctx,
@@ -1405,7 +1411,7 @@ async fn start_or_replace_device_with_prefs(
         &ctx.args.state_dir,
         prefs.accept_dns,
         magic_suffix.as_deref(),
-        ctx.args.tun_name.is_some(),
+        device.tun_dns_handled(),
         prefs.exit_node.is_some(),
     ) {
         tracing::warn!(error = %err, "updating resolv.conf failed");
@@ -1832,6 +1838,23 @@ fn find_first_resolv_value<T>(state_dir: &Path, parse: impl Fn(&str) -> Option<T
         && let Some(val) = parse(&raw)
     {
         return Some(val);
+    }
+    #[cfg(target_os = "freebsd")]
+    if let Ok(entries) = std::fs::read_dir("/var/run/resolvconf/interfaces") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.starts_with("keel") || name.starts_with("tailscale") {
+                continue;
+            }
+            if let Some(raw) = read_trusted_resolv_file(&entry.path(), false)
+                && let Some(val) = parse(&raw)
+            {
+                return Some(val);
+            }
+        }
     }
     None
 }

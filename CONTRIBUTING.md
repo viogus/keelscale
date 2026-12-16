@@ -6,7 +6,7 @@ Thank you for contributing to Keelscale!
 
 - Rust `1.100` or newer (edition `2024`; MSRV tracks latest stable Rust — see `Cargo.toml`)
 - `musl-tools` / cross compiler (`x86_64-linux-musl-gcc`, `aarch64-linux-musl-gcc`) when building static Linux musl binaries
-- Docker (with `NET_ADMIN` and `/dev/net/tun` support) for running the 15-step offline E2E suite
+- Docker (with `NET_ADMIN` and `/dev/net/tun` support) for running the 16-step offline E2E suite
 
 ## Code Style & Checks
 

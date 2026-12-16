@@ -160,6 +160,9 @@ pub struct Runtime {
     tun_error_rx: watch::Receiver<Option<String>>,
     /// Non-fatal deferred host split-DNS warning, surfaced in [`Status::health`] only.
     tun_dns_warning_rx: watch::Receiver<Option<String>>,
+    /// Live TUN host-DNS ownership state (`None` until first `TunActor` apply; `Some(true)` when
+    /// owned by an OS split-DNS backend or disabled; `Some(false)` when deferred to `/etc/resolv.conf`).
+    tun_dns_handled_rx: watch::Receiver<Option<bool>>,
     /// Live persisted key state (`node_key` + `old_node_key` + `old_node_private_key`), updated
     /// whenever `AsyncControlClient` rotates, confirms, or rolls back the node key.
     persist_keys_rx: watch::Receiver<ts_keys::PersistState>,
@@ -423,6 +426,9 @@ impl Runtime {
         let (tun_error_tx, tun_error_rx) = watch::channel::<Option<String>>(None);
         #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
         let (tun_dns_warning_tx, tun_dns_warning_rx) = watch::channel::<Option<String>>(None);
+        #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
+        let (tun_dns_handled_tx, tun_dns_handled_rx) =
+            watch::channel::<Option<bool>>((!is_tun_mode).then_some(false));
         #[cfg(feature = "network-monitor")]
         let netmon_ignore_if = if env.network_monitor {
             match &config.transport_mode {
@@ -484,6 +490,7 @@ impl Runtime {
                     forwarder_channel.clone(),
                     tun_error_tx.clone(),
                     tun_dns_warning_tx.clone(),
+                    tun_dns_handled_tx.clone(),
                     live_filter_rx,
                 ));
                 security.watch(&tun);
@@ -615,6 +622,7 @@ impl Runtime {
             invalid_filter_rx,
             tun_error_rx,
             tun_dns_warning_rx,
+            tun_dns_handled_rx,
             persist_keys_rx,
             persist_sync,
             advertise,
@@ -820,9 +828,13 @@ pub struct RuntimeQueryHandle {
     invalid_filter_rx: packetfilter::InvalidPacketFilterRx,
     tun_error_rx: watch::Receiver<Option<String>>,
     tun_dns_warning_rx: watch::Receiver<Option<String>>,
+    tun_dns_handled_rx: watch::Receiver<Option<bool>>,
 }
 
 impl RuntimeQueryHandle {
+    pub fn tun_dns_handled(&self) -> Option<bool> {
+        *self.tun_dns_handled_rx.borrow()
+    }
     pub fn device_state(&self) -> DeviceState {
         self.state_rx.borrow().clone()
     }
@@ -1072,7 +1084,35 @@ impl Runtime {
             invalid_filter_rx: self.invalid_filter_rx.clone(),
             tun_error_rx: self.tun_error_rx.clone(),
             tun_dns_warning_rx: self.tun_dns_warning_rx.clone(),
+            tun_dns_handled_rx: self.tun_dns_handled_rx.clone(),
         }
+    }
+
+    /// Whether TUN-layer host DNS is currently owned by a native OS backend (`systemd-resolved`,
+    /// OpenWrt `dnsmasq`, macOS `scutil`, or FreeBSD `openresolv`) or disabled (`Some(true)`),
+    /// vs. deferred to `/etc/resolv.conf` (`Some(false)`), or `None` while `TunActor` is still
+    /// processing its initial `StateUpdate`.
+    pub fn tun_dns_handled(&self) -> Option<bool> {
+        *self.tun_dns_handled_rx.borrow()
+    }
+
+    /// Wait until `TunActor` settles its initial route/DNS outcome (`tun_dns_handled.is_some()`
+    /// or `tun_error.is_some()`).
+    pub async fn wait_tun_settled(&self, timeout: Duration) {
+        let mut dns_rx = self.tun_dns_handled_rx.clone();
+        let mut err_rx = self.tun_error_rx.clone();
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                if dns_rx.borrow().is_some() || err_rx.borrow().is_some() {
+                    break;
+                }
+                tokio::select! {
+                    r = dns_rx.changed() => if r.is_err() { break; },
+                    r = err_rx.changed() => if r.is_err() { break; },
+                }
+            }
+        })
+        .await;
     }
 
     /// A snapshot of the local netmap: this node plus every known peer.

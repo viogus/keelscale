@@ -37,6 +37,48 @@ fn check_ret(rc: libc::c_int) -> io::Result<()> {
     }
 }
 
+/// Strict library-level validation of TUN interface names (`1..IFNAMSIZ` bytes, ASCII
+/// `[A-Za-z0-9._-]`, no leading `-` / `.`, and no `..`).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test)),
+    allow(dead_code)
+)]
+fn validate_tun_ifname(name: &str) -> Result<(), Error> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() >= libc::IFNAMSIZ
+        || bytes[0] == b'-'
+        || bytes[0] == b'.'
+        || name.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+    {
+        return Err(Error::IoError(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid TUN interface name",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn verify_chr_device(fd: RawFd, label: &str) -> Result<(), Error> {
+    // SAFETY: `fd` is an open file descriptor and `st` is zero-initialized before `fstat`.
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    // SAFETY: `fstat` writes to `st` for the valid descriptor `fd`.
+    if unsafe { libc::fstat(fd, &raw mut st) } < 0 {
+        return Err(map_open_err(io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        return Err(Error::IoError(io::Error::new(
+            ErrorKind::InvalidInput,
+            alloc::format!("{label} is not a character device"),
+        )));
+    }
+    Ok(())
+}
+
 fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
     // SAFETY: `fd` is an open file descriptor owned by `SyncTunDevice`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -267,16 +309,11 @@ mod platform {
     };
 
     fn copy_ifname(name: &str) -> Result<([libc::c_char; libc::IFNAMSIZ], CString), Error> {
+        validate_tun_ifname(name)?;
         let cname = CString::new(name).map_err(|_| {
             Error::IoError(io::Error::new(ErrorKind::InvalidInput, "NUL in TUN name"))
         })?;
         let bytes = cname.as_bytes_with_nul();
-        if bytes.len() > libc::IFNAMSIZ {
-            return Err(Error::IoError(io::Error::new(
-                ErrorKind::InvalidInput,
-                "TUN interface name exceeds IFNAMSIZ",
-            )));
-        }
         let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
         for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
             *dst = b as libc::c_char;
@@ -361,37 +398,29 @@ mod platform {
         prefix: Option<ipnet::IpNet>,
         prefix_v6: Option<ipnet::Ipv6Net>,
     ) -> Result<SyncTunDevice, Error> {
+        let open_flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         // SAFETY: the path is a NUL-terminated C-string literal valid for the call, and no
         // `O_CREAT`/`O_TMPFILE` is passed so the variadic `mode` argument is not read.
-        let mut raw_fd = unsafe {
-            libc::open(
-                c"/dev/net/tun".as_ptr(),
-                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
+        let mut raw_fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), open_flags) };
         if raw_fd < 0 && io::Error::last_os_error().kind() == ErrorKind::NotFound {
             drop(std::fs::create_dir_all("/dev/net"));
             // SAFETY: best-effort creation of `/dev/net/tun` character node (10, 200) inside minimal rootfs.
             unsafe {
                 let _ = libc::mknod(
                     c"/dev/net/tun".as_ptr(),
-                    0o666 | libc::S_IFCHR,
+                    0o600 | libc::S_IFCHR,
                     libc::makedev(10, 200),
                 );
             }
             // SAFETY: same call as above: NUL-terminated literal path, no `O_CREAT` so no `mode` needed.
-            raw_fd = unsafe {
-                libc::open(
-                    c"/dev/net/tun".as_ptr(),
-                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
+            raw_fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), open_flags) };
         }
         if raw_fd < 0 {
             return Err(map_open_err(io::Error::last_os_error()));
         }
         // SAFETY: `raw_fd` was just returned >= 0 by `libc::open`.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        verify_chr_device(fd.as_raw_fd(), "/dev/net/tun")?;
 
         // SAFETY: zero-initialized `libc::ifreq` is valid before setting `ifr_name`/`ifru_flags`.
         let mut req: libc::ifreq = unsafe { mem::zeroed() };
@@ -609,13 +638,8 @@ mod platform {
     };
 
     fn copy_ifname(name: &str) -> Result<[libc::c_char; libc::IFNAMSIZ], Error> {
+        validate_tun_ifname(name)?;
         let bytes = name.as_bytes();
-        if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ || bytes.contains(&0) {
-            return Err(Error::IoError(io::Error::new(
-                ErrorKind::InvalidInput,
-                "invalid macOS TUN interface name",
-            )));
-        }
         let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
         for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
             *dst = b as libc::c_char;
@@ -972,7 +996,7 @@ mod platform {
 
 #[cfg(target_os = "freebsd")]
 mod platform {
-    use alloc::format;
+    use alloc::{format, vec};
     use core::ffi::CStr;
     use std::ffi::CString;
 
@@ -1018,6 +1042,27 @@ mod platform {
         ifra_vhid: libc::c_int,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IfgReq {
+        ifgrq_group: [libc::c_char; libc::IFNAMSIZ],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union IfgrIfgru {
+        ifgru_group: [libc::c_char; libc::IFNAMSIZ],
+        ifgru_groups: *mut IfgReq,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IfGroupReq {
+        ifgr_name: [libc::c_char; libc::IFNAMSIZ],
+        ifgr_len: libc::c_uint,
+        ifgr_ifgru: IfgrIfgru,
+    }
+
     const _: () = {
         assert!(mem::size_of::<libc::sockaddr_in>() == mem::size_of::<libc::sockaddr>());
         assert!(mem::size_of::<libc::sockaddr_in6>() == 28);
@@ -1027,9 +1072,21 @@ mod platform {
         assert!(bsd_ioc::<libc::ifaliasreq>(IOC_IN, b'i', 43) == 0x8044_692b); // SIOCAIFADDR
         assert!(bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 40) == 0x8020_6928); // SIOCSIFNAME
         assert!(bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 121) == 0x8020_6979); // SIOCIFDESTROY
+        assert!(mem::size_of::<IfgReq>() == 16);
+        assert!(mem::offset_of!(In6AliasReq, ifra_flags) == 100);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(mem::size_of::<In6AddrLifetime>() == 24);
+            assert!(mem::size_of::<In6AliasReq>() == 136);
+            assert!(mem::offset_of!(In6AliasReq, ifra_lifetime) == 104);
+            assert!(mem::offset_of!(In6AliasReq, ifra_vhid) == 128);
+            assert!(mem::size_of::<IfGroupReq>() == 40);
+            assert!(bsd_ioc::<IfGroupReq>(IOC_INOUT, b'i', 136) == 0xc028_6988); // SIOCGIFGROUP
+        }
     };
 
     fn copy_ifname(name: &str) -> Result<([libc::c_char; libc::IFNAMSIZ], CString), Error> {
+        validate_tun_ifname(name)?;
         let cname = CString::new(name).map_err(|_| {
             Error::IoError(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -1037,12 +1094,6 @@ mod platform {
             ))
         })?;
         let bytes = cname.as_bytes_with_nul();
-        if bytes.len() <= 1 || bytes.len() > libc::IFNAMSIZ {
-            return Err(Error::IoError(io::Error::new(
-                ErrorKind::InvalidInput,
-                "invalid FreeBSD TUN interface name length",
-            )));
-        }
         let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
         for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
             *dst = b as libc::c_char;
@@ -1091,15 +1142,92 @@ mod platform {
         core::net::Ipv6Addr::from(mask)
     }
 
-    fn destroy_clone_if(name: &str) {
+    /// Verify that an existing interface colliding on `SIOCSIFNAME` is a closed (`!IFF_RUNNING`)
+    /// `if_tun` clone (member of FreeBSD's `"tun"` interface group) before calling `SIOCIFDESTROY`,
+    /// so we never destroy a live `keelscaled` TUN or a non-`if_tun` (`if_wg`, `vlan`, `bridge`) interface.
+    fn is_reclaimable_tun_orphan(ctl_fd: RawFd, name: &str) -> bool {
         let Ok((ifname, _)) = copy_ifname(name) else {
-            return;
+            return false;
         };
+
+        // 1. Refuse if `IFF_RUNNING` (`IFF_DRV_RUNNING`, cleared by FreeBSD `tunclose()`) is set.
+        // SAFETY: all-zero is a valid `ifreq`.
+        let mut flags_req: libc::ifreq = unsafe { mem::zeroed() };
+        flags_req.ifr_name = ifname;
+        // SAFETY: `SIOCGIFFLAGS` (`_IOWR('i', 17, ifreq)`) populates `ifru_flags` on `ctl_fd`.
+        if unsafe {
+            libc::ioctl(
+                ctl_fd,
+                bsd_ioc::<libc::ifreq>(IOC_INOUT, b'i', 17),
+                (&raw mut flags_req).cast::<libc::c_void>(),
+            )
+        } < 0
+        {
+            return false;
+        }
+        // SAFETY: `SIOCGIFFLAGS` succeeded and initialized `ifru_flags`.
+        let flags = unsafe { flags_req.ifr_ifru.ifru_flags[0] };
+        if (flags & (libc::IFF_RUNNING as libc::c_short)) != 0 {
+            return false;
+        }
+
+        // 2. Query `SIOCGIFGROUP` (`_IOWR('i', 136, ifgroupreq)`) and require group `"tun"`.
+        let mut ifgr = IfGroupReq {
+            ifgr_name: ifname,
+            ifgr_len: 0,
+            ifgr_ifgru: IfgrIfgru {
+                ifgru_groups: ptr::null_mut(),
+            },
+        };
+        let siocgifgroup = bsd_ioc::<IfGroupReq>(IOC_INOUT, b'i', 136);
+        // SAFETY: first `SIOCGIFGROUP` call with `ifgr_len == 0` queries required buffer byte size.
+        if unsafe { libc::ioctl(ctl_fd, siocgifgroup, (&raw mut ifgr).cast::<libc::c_void>()) } < 0
+        {
+            return false;
+        }
+        let elem_size = mem::size_of::<IfgReq>();
+        let byte_len = ifgr.ifgr_len as usize;
+        if byte_len == 0 || byte_len > 64 * elem_size || !byte_len.is_multiple_of(elem_size) {
+            return false;
+        }
+        let count = byte_len / elem_size;
+        let mut groups = vec![
+            IfgReq {
+                ifgrq_group: [0; libc::IFNAMSIZ]
+            };
+            count
+        ];
+        ifgr.ifgr_ifgru.ifgru_groups = groups.as_mut_ptr();
+        // SAFETY: `groups` holds `count` (`ifgr_len / sizeof(IfgReq)`) initialized elements.
+        if unsafe { libc::ioctl(ctl_fd, siocgifgroup, (&raw mut ifgr).cast::<libc::c_void>()) } < 0
+        {
+            return false;
+        }
+        let returned = (ifgr.ifgr_len as usize / elem_size).min(count);
+        groups[..returned].iter().any(|entry| {
+            // SAFETY: `c_char` and `u8` have identical layout (`size == align == 1`).
+            let bytes: &[u8] = unsafe {
+                core::slice::from_raw_parts(
+                    entry.ifgrq_group.as_ptr().cast::<u8>(),
+                    entry.ifgrq_group.len(),
+                )
+            };
+            CStr::from_bytes_until_nul(bytes).is_ok_and(|s| s.to_bytes() == b"tun")
+        })
+    }
+
+    fn destroy_clone_if(name: &str) -> io::Result<()> {
+        let (ifname, _) = copy_ifname(name).map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid FreeBSD TUN interface name",
+            )
+        })?;
         // SAFETY: `socket(2)` takes integer constants; negative return is checked immediately.
         let raw_ctl =
             unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if raw_ctl < 0 {
-            return;
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: `raw_ctl` was just opened by `socket(2)`.
         let ctl = unsafe { OwnedFd::from_raw_fd(raw_ctl) };
@@ -1107,13 +1235,13 @@ mod platform {
         let mut req: libc::ifreq = unsafe { mem::zeroed() };
         req.ifr_name = ifname;
         // SAFETY: `SIOCIFDESTROY` reads `ifr_name` from `req` on an open `AF_INET` control socket.
-        let _ = unsafe {
+        check_ret(unsafe {
             libc::ioctl(
                 ctl.as_raw_fd(),
                 bsd_ioc::<libc::ifreq>(IOC_IN, b'i', 121),
                 (&raw mut req).cast::<libc::c_void>(),
             )
-        };
+        })
     }
 
     struct CloneCleanupGuard {
@@ -1127,7 +1255,7 @@ mod platform {
             // rejects teardown with `EBUSY`.
             drop(self.fd.take());
             if !self.name.is_empty() {
-                destroy_clone_if(&self.name);
+                drop(destroy_clone_if(&self.name));
             }
         }
     }
@@ -1175,23 +1303,26 @@ mod platform {
         prefix: Option<ipnet::IpNet>,
         prefix_v6: Option<ipnet::Ipv6Net>,
     ) -> Result<SyncTunDevice, Error> {
+        let open_flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         // SAFETY: NUL-terminated literal path, no `O_CREAT` so variadic mode argument is unused.
-        let mut raw_fd =
-            unsafe { libc::open(c"/dev/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let mut raw_fd = unsafe { libc::open(c"/dev/tun".as_ptr(), open_flags) };
         if raw_fd < 0 && io::Error::last_os_error().kind() == ErrorKind::NotFound {
             drop(
                 std::process::Command::new("/sbin/kldload")
+                    .env_remove("KEEL_AUTHKEY")
+                    .env_remove("TS_AUTHKEY")
                     .args(["-n", "if_tun"])
                     .status(),
             );
             // SAFETY: retry `/dev/tun` open after best-effort `if_tun` kernel module load.
-            raw_fd = unsafe { libc::open(c"/dev/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            raw_fd = unsafe { libc::open(c"/dev/tun".as_ptr(), open_flags) };
         }
         if raw_fd < 0 {
             return Err(map_open_err(io::Error::last_os_error()));
         }
         // SAFETY: `raw_fd` is a non-negative descriptor just returned by `open(2)`.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        verify_chr_device(fd.as_raw_fd(), "/dev/tun")?;
         let mut guard = CloneCleanupGuard {
             fd: Some(fd),
             name: String::new(),
@@ -1287,10 +1418,11 @@ mod platform {
             if let Err(err) = try_rename() {
                 if err.raw_os_error() == Some(libc::EEXIST)
                     && (req_name.starts_with("keel") || req_name.starts_with("tailscale"))
+                    && is_reclaimable_tun_orphan(ctl.as_raw_fd(), req_name)
                 {
-                    // Reclaim a closed crash-orphan `if_tun` clone; FreeBSD `tun_destroy` returns
-                    // `EBUSY` if any live process still holds that device open.
-                    destroy_clone_if(req_name);
+                    // Reclaim a closed (`!IFF_RUNNING`) crash-orphan `if_tun` clone confirmed via
+                    // `SIOCGIFGROUP` `"tun"`, never touching live daemons or non-`if_tun` interfaces.
+                    destroy_clone_if(req_name).map_err(map_open_err)?;
                     try_rename().map_err(map_open_err)?;
                 } else {
                     return Err(map_open_err(err));
@@ -1386,7 +1518,7 @@ mod platform {
     }
 
     pub(super) fn destroy_on_drop(name: &str) {
-        destroy_clone_if(name);
+        drop(destroy_clone_if(name));
     }
 
     pub(super) fn try_recv_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
@@ -1470,5 +1602,32 @@ mod platform {
 
     pub(super) fn try_send_fd(_fd: RawFd, _buf: &[u8]) -> io::Result<usize> {
         Err(io::Error::from(ErrorKind::Unsupported))
+    }
+}
+
+#[cfg(test)]
+mod ifname_tests {
+    use super::validate_tun_ifname;
+
+    #[test]
+    fn validate_tun_ifname_enforces_strict_kernel_charset_and_length() {
+        for ok in ["keel0", "tailscale0", "utun9", "ts_test.1", "keel-e2e0"] {
+            assert!(validate_tun_ifname(ok).is_ok(), "{ok} should be valid");
+        }
+        for bad in [
+            "",
+            "-keel0",
+            ".keel0",
+            "keel..0",
+            "keel/0",
+            "keel 0",
+            "keel\n0",
+            "0123456789abcdef", // 16 bytes >= IFNAMSIZ (16)
+        ] {
+            assert!(
+                validate_tun_ifname(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }

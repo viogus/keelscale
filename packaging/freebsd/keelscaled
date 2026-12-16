@@ -8,7 +8,7 @@
 #   service keelscaled start
 #
 # OPNsense (/usr/local/etc/rc.conf.d/keelscaled + syshook):
-#   echo 'keelscaled_enable="YES"' > /usr/local/etc/rc.conf.d/keelscaled
+#   sysrc -f /usr/local/etc/rc.conf.d/keelscaled keelscaled_enable="YES"
 #   printf '#!/bin/sh\n/usr/local/etc/rc.d/keelscaled start\n' > /usr/local/etc/rc.syshook.d/start/90-keelscale
 #   chmod 0755 /usr/local/etc/rc.syshook.d/start/90-keelscale
 #
@@ -23,6 +23,11 @@ rcvar="keelscaled_enable"
 
 load_rc_config "$name"
 
+# Capture operator-supplied `keelscaled_flags` and clear `${keelscaled_flags}` so FreeBSD
+# `/etc/rc.subr` does not prepend them before `/usr/sbin/daemon`'s own flags.
+_keel_extra_flags="${keelscaled_flags:-}"
+keelscaled_flags=""
+
 : "${keelscaled_enable:=NO}"
 : "${keelscaled_bin:=/usr/local/bin/keelscaled}"
 : "${keelscaled_state_dir:=/var/db/keelscale}"
@@ -30,40 +35,105 @@ load_rc_config "$name"
 : "${keelscaled_tun:=keel0}"
 : "${keelscaled_port:=41641}"
 : "${keelscaled_logfile:=/var/log/keelscaled.log}"
-: "${keelscaled_flags:=}"
 
 pidfile="/var/run/${name}.pid"
 procname="${keelscaled_bin}"
 command="/usr/sbin/daemon"
-command_args="-f -p ${pidfile} -o ${keelscaled_logfile} ${keelscaled_bin} --state-dir ${keelscaled_state_dir} --socket ${keelscaled_socket} --tun ${keelscaled_tun} --port ${keelscaled_port} ${keelscaled_flags}"
+command_args="-f -p \"${pidfile}\" -o \"${keelscaled_logfile}\" -- \"${keelscaled_bin}\" --state-dir \"${keelscaled_state_dir}\" --socket \"${keelscaled_socket}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_extra_flags}"
 
 start_precmd="keelscaled_prestart"
 stop_postcmd="keelscaled_poststop"
 
+keelscaled_valid_tun()
+{
+    case "$1" in
+        keel*|tailscale*)
+            case "$1" in
+                ""|-*|.*|*..*|*[!A-Za-z0-9._-]*) return 1 ;;
+            esac
+            [ "${#1}" -le 15 ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+keelscaled_is_shared_dir()
+{
+    case "$1" in
+        ""|"/"|"/etc"|"/var"|"/var/db"|"/var/lib"|"/var/log"|"/var/run"|"/run"|"/tmp"|"/var/tmp"|"/usr"|"/usr/local"|"/usr/local/etc")
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 keelscaled_prestart()
 {
+    rc_flags=""
+    if ! keelscaled_valid_tun "${keelscaled_tun}"; then
+        err 1 "refusing unsafe keelscaled_tun '${keelscaled_tun}' (must match keel* or tailscale*, <=15 [A-Za-z0-9._-])"
+    fi
+    if keelscaled_is_shared_dir "${keelscaled_state_dir}" || [ -L "${keelscaled_state_dir}" ]; then
+        err 1 "refusing shared or symlinked keelscaled_state_dir '${keelscaled_state_dir}'"
+    fi
+
     /sbin/kldstat -q -m if_tun 2>/dev/null || /sbin/kldload -n if_tun 2>/dev/null || true
     install -d -m 0700 -o root -g wheel "${keelscaled_state_dir}"
-    install -d -m 0700 -o root -g wheel "$(dirname "${keelscaled_socket}")"
+
+    sock_dir=$(dirname "${keelscaled_socket}")
+    if [ -L "${sock_dir}" ]; then
+        err 1 "refusing symlinked socket parent '${sock_dir}'"
+    fi
+    case "${sock_dir##*/}" in
+        *keelscale*|*tailscale*)
+            if ! keelscaled_is_shared_dir "${sock_dir}"; then
+                install -d -m 0700 -o root -g wheel "${sock_dir}"
+            fi
+            ;;
+        *)
+            [ -d "${sock_dir}" ] || install -d -m 0755 -o root -g wheel "${sock_dir}"
+            ;;
+    esac
+
+    if [ -L "${keelscaled_logfile}" ]; then
+        err 1 "refusing symlinked keelscaled_logfile '${keelscaled_logfile}'"
+    fi
+    log_dir=$(dirname "${keelscaled_logfile}")
+    if [ -L "${log_dir}" ]; then
+        err 1 "refusing symlinked logfile directory '${log_dir}'"
+    fi
+    [ -d "${log_dir}" ] || install -d -m 0755 -o root -g wheel "${log_dir}"
     if [ ! -e "${keelscaled_logfile}" ]; then
         install -m 0600 -o root -g wheel /dev/null "${keelscaled_logfile}"
+    else
+        chmod 0600 "${keelscaled_logfile}" 2>/dev/null || true
     fi
-    if [ -f "${keelscaled_logfile}" ] && [ ! -L "${keelscaled_logfile}" ] && [ "$(wc -c < "${keelscaled_logfile}")" -gt 10485760 ]; then
-        (
-            umask 077
-            tmp=$(mktemp "${keelscaled_logfile}.XXXXXX") && \
-                tail -c 2097152 "${keelscaled_logfile}" > "$tmp" && \
-                chmod 0600 "$tmp" && \
-                mv -f "$tmp" "${keelscaled_logfile}" || rm -f "${tmp:-}"
-        )
+    if [ -f "${keelscaled_logfile}" ] && [ ! -L "${keelscaled_logfile}" ]; then
+        log_bytes=$(wc -c < "${keelscaled_logfile}" | tr -d '[:space:]')
+        case "${log_bytes}" in
+            ''|*[!0-9]*) log_bytes=0 ;;
+        esac
+        if [ "${log_bytes}" -gt 10485760 ]; then
+            (
+                umask 077
+                tmp=$(mktemp "${keelscaled_logfile}.XXXXXX") || exit 0
+                if tail -c 2097152 "${keelscaled_logfile}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${keelscaled_logfile}" ]; then
+                    mv -f "$tmp" "${keelscaled_logfile}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
+                else
+                    [ -z "${tmp:-}" ] || rm -f "$tmp"
+                fi
+            )
+        fi
     fi
 }
 
 keelscaled_poststop()
 {
     if [ -x "${keelscaled_bin}" ]; then
-        "${keelscaled_bin}" cleanup-net --tun "${keelscaled_tun}" 2>/dev/null || true
-    elif [ -x /sbin/ifconfig ]; then
+        "${keelscaled_bin}" cleanup-net --socket "${keelscaled_socket}" --tun "${keelscaled_tun}" 2>/dev/null || true
+    elif [ -x /sbin/ifconfig ] && keelscaled_valid_tun "${keelscaled_tun}"; then
         /sbin/ifconfig "${keelscaled_tun}" destroy 2>/dev/null || true
     fi
     rm -f "${pidfile}"

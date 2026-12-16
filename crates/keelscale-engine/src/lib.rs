@@ -150,6 +150,10 @@ impl DeviceQueryHandle {
         self.runtime.active_exit_node()
     }
 
+    pub fn tun_dns_handled(&self) -> Option<bool> {
+        self.runtime.tun_dns_handled()
+    }
+
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
         self.runtime
             .self_node()
@@ -1320,6 +1324,18 @@ impl Device {
     /// Return any active TUN creation or host-routing failure message reported by the runtime.
     pub fn tun_error(&self) -> Option<String> {
         self.runtime.tun_error()
+    }
+
+    /// Whether TUN host DNS is actively owned by a native OS split-DNS backend (`systemd-resolved`,
+    /// OpenWrt `dnsmasq`, macOS `scutil`, or FreeBSD `openresolv`) or disabled (`true`), vs.
+    /// deferred to `/etc/resolv.conf` (`false`).
+    pub fn tun_dns_handled(&self) -> bool {
+        self.runtime.tun_dns_handled().unwrap_or(false)
+    }
+
+    /// Wait up to `timeout` for `TunActor` to settle its initial route and host-DNS outcome.
+    pub async fn wait_tun_settled(&self, timeout: Duration) {
+        self.runtime.wait_tun_settled(timeout).await;
     }
 
     /// Watch the device connection-[`DeviceState`], reacting push-style to control connection
