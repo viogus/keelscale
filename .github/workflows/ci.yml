@@ -462,10 +462,9 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Nightly-only soundness checks for the `unsafe` code. Deliberately NOT in `release.needs`: the nightly
-  # toolchain and Miri move faster than stable, so a toolchain-side false positive must not block a
-  # release. They still turn the run red on PRs and `main`. The nightly is pinned to a dated build so
-  # an upstream change cannot break CI unprompted; bump KEEL_NIGHTLY (miri, asan, and fuzz) deliberately.
+  # Nightly-only soundness checks for the `unsafe` code. Pinned to a dated nightly (`KEEL_NIGHTLY` in
+  # `miri`, `asan`, and `fuzz`) so an upstream toolchain change cannot break CI or block a release
+  # unprompted; bump `KEEL_NIGHTLY` deliberately.
   miri:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
@@ -636,7 +635,7 @@ jobs:
           esac
           OW_VER=$(printf '%s' "${TAG#v}" | tr '[:upper:]' '[:lower:]' | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
           for ow_arch in x86_64 aarch64_cortex-a53 arm_cortex-a7_neon-vfpv4 riscv64_riscv64 i386_pentium4; do
-            test -f "dist/keelscale-${OW_VER}-r1.${ow_arch}.apk"
+            test -f "dist/keelscale-${OW_VER}-r1-${ow_arch}.apk"
             test -f "dist/keelscale_${OW_VER}-1_${ow_arch}.ipk"
           done
           set -- \
