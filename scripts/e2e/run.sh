@@ -45,6 +45,11 @@
 #      over `SO_MARK`ed host DNS (no recursive `100.100.100.100` loop), verifies TLS against
 #      `KEEL_EXTRA_CA_PEM`, resolves UDP/TCP A for `svc.doh-split.test -> 198.51.100.84`, and fails
 #      soft to `SERVFAIL` when the `:8453` DoH responder stops
+#  16. HA subnet router `PingRequest` probing & silent-hang failover: both `e2e-a` and `e2e-b`
+#      advertise and get approved for `10.98.0.0/24`; Headscale's `HAHealthProber` (`2s` interval,
+#      `1s` timeout) probes both via URL-only `MapResponse.PingRequest` (`HEAD /machine/ping-response?id=...`)
+#      with zero timeouts, and freezing the elected primary via `docker pause` (no TCP FIN) triggers
+#      automatic failover of `Serving (Primary)` to the healthy standby `keelscaled` router
 #
 # Requirements: Docker, and containers allowed NET_ADMIN + /dev/net/tun.
 # Usage: KEELSCALED_BIN=/path/to/keelscaled scripts/e2e/run.sh
@@ -93,6 +98,7 @@ cleanup() {
     done
   fi
   if [ "${E2E_KEEP:-0}" != "1" ]; then
+    docker unpause e2e-a e2e-b >/dev/null 2>&1 || true
     # shellcheck disable=SC2086
     docker rm -f $NAMES >/dev/null 2>&1 || true
     docker network rm "$NET" "$LAN_NET" >/dev/null 2>&1 || true
@@ -1216,6 +1222,95 @@ docker exec e2e-a keel set --accept-dns=false >/dev/null
 stop_upstream_dns_stub e2e-derp
 docker exec e2e-a sh -eu -c "cat $RESOLV_DOH_A > /etc/resolv.conf && rm -f $RESOLV_DOH_A"
 
+# ---- Step 16: HA Subnet Router PingRequest Probing & Silent-Hang (`docker pause`) Failover --
+HA_SUBNET="10.98.0.0/24"
+A_ID=$(docker exec e2e-hs headscale nodes list -o json \
+  | python3 -c 'import sys,json; print(next(n["id"] for n in json.load(sys.stdin) if n.get("name")=="e2e-a"))')
+B_ID=$(docker exec e2e-hs headscale nodes list -o json \
+  | python3 -c 'import sys,json; print(next(n["id"] for n in json.load(sys.stdin) if n.get("name")=="e2e-b"))')
+
+docker exec e2e-a keel set --advertise-routes="$HA_SUBNET" >/dev/null
+docker exec e2e-b keel set --advertise-routes="$HA_SUBNET" >/dev/null
+
+node_advertised_ha() {
+  docker exec e2e-hs headscale nodes list -o json \
+    | NODE_NAME="$1" HA_SUBNET="$HA_SUBNET" python3 -c '
+import json, os, sys
+n = next(n for n in json.load(sys.stdin) if n.get("name") == os.environ["NODE_NAME"])
+sys.exit(0 if os.environ["HA_SUBNET"] in (n.get("available_routes") or []) else 1)
+'
+}
+wait_for "Headscale sees $HA_SUBNET advertised by e2e-a" 20 node_advertised_ha e2e-a
+wait_for "Headscale sees $HA_SUBNET advertised by e2e-b" 20 node_advertised_ha e2e-b
+
+HS_HA_LOG_START=$(docker logs e2e-hs 2>&1 | wc -l | tr -d ' \r\n')
+docker exec e2e-hs headscale --force nodes approve-routes -i "$B_ID" -r "$HA_SUBNET" >/dev/null
+docker exec e2e-hs headscale --force nodes approve-routes -i "$A_ID" -r "$HA_SUBNET" >/dev/null
+
+ha_primary_name() {
+  docker exec e2e-hs headscale nodes list -o json \
+    | HA_SUBNET="$HA_SUBNET" python3 -c '
+import json, os, sys
+sub = os.environ["HA_SUBNET"]
+nodes = [n for n in json.load(sys.stdin) if n.get("name") in ("e2e-a", "e2e-b")]
+if not all(sub in (n.get("approved_routes") or []) for n in nodes):
+    sys.exit(1)
+prim = [n["name"] for n in nodes if sub in (n.get("subnet_routes") or [])]
+if len(prim) != 1:
+    sys.exit(1)
+print(prim[0])
+'
+}
+wait_for "Headscale elects initial HA primary for $HA_SUBNET" 15 ha_primary_name
+PRIMARY_CTR=$(ha_primary_name)
+if [ "$PRIMARY_CTR" = "e2e-a" ]; then
+  PRIMARY_ID="$A_ID"; STANDBY_CTR="e2e-b"; STANDBY_ID="$B_ID"
+else
+  PRIMARY_ID="$B_ID"; STANDBY_CTR="e2e-a"; STANDBY_ID="$A_ID"
+fi
+say "ok: initial HA primary for $HA_SUBNET is $PRIMARY_CTR (id=$PRIMARY_ID), standby is $STANDBY_CTR (id=$STANDBY_ID)"
+
+# Allow >= 3 HA probe cycles (`probe_interval: 2s`, `probe_timeout: 1s`): cycle 1 stabilizes both
+# sessions and answers `HEAD /machine/ping-response?id=...`, cycles 2-3 probe both stable routers.
+sleep 6
+HA_PRE_TIMEOUTS=$(docker logs e2e-hs 2>&1 | tail -n +"$((HS_HA_LOG_START + 1))" | grep -c 'HA probe: node did not respond' || true)
+if [ "$HA_PRE_TIMEOUTS" -eq 0 ]; then
+  say "ok: both keelscaled HA routers answered Headscale PingRequest HEAD probes (0 probe timeouts)"
+else
+  bad "unexpected Headscale HA probe timeouts while both routers healthy (count=$HA_PRE_TIMEOUTS)"
+fi
+
+# Freeze the primary container without sending TCP FIN/RST so ONLY Headscale's URL-only PingRequest
+# HA probe can detect the hung primary and promote the responding standby router.
+docker pause "$PRIMARY_CTR" >/dev/null
+ha_switched_to_standby() { [ "$(ha_primary_name 2>/dev/null || true)" = "$STANDBY_CTR" ]; }
+wait_for "Headscale HA probe promotes standby $STANDBY_CTR while $PRIMARY_CTR is frozen" 20 ha_switched_to_standby
+
+HA_POST_LOGS=$(docker logs e2e-hs 2>&1 | tail -n +"$((HS_HA_LOG_START + 1))")
+if printf '%s\n' "$HA_POST_LOGS" | PRIMARY_ID="$PRIMARY_ID" STANDBY_ID="$STANDBY_ID" python3 -c '
+import os, re, sys
+raw = re.sub(r"\x1b\[[0-9;]*m", "", sys.stdin.read())
+timeouts = [ln for ln in raw.splitlines() if "HA probe: node did not respond" in ln]
+pid = os.environ["PRIMARY_ID"]
+sid = os.environ["STANDBY_ID"]
+has_p = any(re.search(rf"node\.id[\"=: ]+{re.escape(pid)}(?:[^0-9]|$)", ln) for ln in timeouts)
+has_s = any(re.search(rf"node\.id[\"=: ]+{re.escape(sid)}(?:[^0-9]|$)", ln) for ln in timeouts)
+if not has_p or has_s:
+    sys.stderr.write(f"ha_timeouts={timeouts!r} primary={pid} standby={sid}\n")
+    sys.exit(1)
+'; then
+  say "ok: HA probe timed out frozen primary (node.id=$PRIMARY_ID) and standby (node.id=$STANDBY_ID) answered every probe"
+else
+  bad "unexpected HA probe timeout attribution during failover (primary=$PRIMARY_ID standby=$STANDBY_ID)"
+fi
+docker unpause "$PRIMARY_CTR" >/dev/null
+
+docker exec e2e-hs headscale --force nodes approve-routes -i "$A_ID" -r "" >/dev/null
+docker exec e2e-hs headscale --force nodes approve-routes -i "$B_ID" -r "" >/dev/null
+docker exec e2e-a keel set --advertise-routes=none >/dev/null
+docker exec e2e-b keel set --advertise-routes=none >/dev/null
+wait_for "post-HA cleanup ICMP a -> b healthy" 20 icmp_ok e2e-a "$B_IP"
+
 # ---- Resource Footprint & FD Leak Gate (`VmRSS` & `/proc/<pid>/fd`) ----
 E2E_MAX_RSS_KB="${E2E_MAX_RSS_KB:-32768}"
 E2E_MAX_DERP_RSS_KB="${E2E_MAX_DERP_RSS_KB:-24576}"
@@ -1243,7 +1338,7 @@ else
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream"
+  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover"
 else
   echo "[e2e] FAIL" >&2
 fi

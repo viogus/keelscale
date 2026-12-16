@@ -88,6 +88,38 @@ where
         }
     }
 
+    /// Sends an HTTP HEAD request to the connected server and returns the [`Response`].
+    ///
+    /// Mirrors [`ClientExt::get`] with [`http::Method::HEAD`], sending an empty body (`B: Default`),
+    /// the RFC 7230 §5.3.1 origin-form request target (`/path?query`), and default `User-Agent` and
+    /// `Host` headers. Used to answer URL-only control-plane `PingRequest` liveness / HA probes
+    /// (e.g. Headscale `/machine/ping-response?id=...`).
+    fn head(
+        &self,
+        url: &url::Url,
+        headers: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
+    ) -> impl Future<Output = Result<Response<Incoming>, Error>>
+    where
+        B: Default,
+    {
+        let mut req = Request::head(origin_form_target(url));
+
+        if let Some(hdrs) = req.headers_mut() {
+            hdrs.append(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+            hdrs.extend(crate::host_header(url));
+            hdrs.extend(headers);
+        }
+
+        async move {
+            let req = req.body(Default::default()).map_err(|e| {
+                tracing::error!(error = %e, "constructing request");
+                Error::InvalidInput
+            })?;
+
+            self.send(req).await
+        }
+    }
+
     /// Sends an HTTP POST request to the connected server and returns the [`Response`].
     ///
     /// Note that the [`Response`] body of [`Incoming`] means the body must be collected separately
@@ -344,6 +376,31 @@ mod tests {
         );
         let parts = seen.borrow();
         let parts = parts.as_ref().expect("request was sent");
+        assert_eq!(
+            parts.headers.get(USER_AGENT).unwrap(),
+            concat!("keelscale/", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn head_builds_origin_form_target_with_query_host_and_user_agent() {
+        let seen = Rc::new(RefCell::new(None));
+        let client = CapturingClient { seen: seen.clone() };
+        assert!(
+            drive_ready(client.head(
+                &url("https://control.example:8443/machine/ping-response?id=abc123#frag"),
+                std::iter::empty(),
+            ))
+            .is_err()
+        );
+        let parts = seen.borrow();
+        let parts = parts.as_ref().expect("request was sent");
+        assert_eq!(parts.method, http::Method::HEAD);
+        assert_eq!(parts.uri, "/machine/ping-response?id=abc123");
+        assert_eq!(
+            parts.headers.get(http::header::HOST).unwrap(),
+            "control.example:8443"
+        );
         assert_eq!(
             parts.headers.get(USER_AGENT).unwrap(),
             concat!("keelscale/", env!("CARGO_PKG_VERSION"))

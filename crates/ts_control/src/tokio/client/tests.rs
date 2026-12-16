@@ -1481,31 +1481,34 @@ mod watchdog_reconnect_tests {
         ] {
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let frame_bytes = frame_json(new_handle_json);
-            let service = hyper::service::service_fn(move |req: ts_http_util::Request<Incoming>| {
-                let frame_bytes = frame_bytes.clone();
-                async move {
-                    let path = req.uri().path().to_owned();
-                    let body = req.into_body().collect().await?.to_bytes();
-                    let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-                    let streaming = json["Stream"] == true;
-                    let resp_body = if path == "/machine/register" {
-                        Full::new(Bytes::from_static(
+            let service = hyper::service::service_fn(
+                move |req: ts_http_util::Request<Incoming>| {
+                    let frame_bytes = frame_bytes.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let body = req.into_body().collect().await?.to_bytes();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&body).expect("json body");
+                        let streaming = json["Stream"] == true;
+                        let resp_body = if path == "/machine/register" {
+                            Full::new(Bytes::from_static(
                             br#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":true,"AuthURL":"","Error":""}"#,
                         ))
                         .boxed()
-                    } else if streaming {
-                        let ka = frame_json(r#"{"KeepAlive":true}"#);
-                        let s = futures_util::stream::iter([
-                            Ok::<_, Infallible>(Frame::data(ka)),
-                            Ok::<_, Infallible>(Frame::data(frame_bytes)),
-                        ]);
-                        StreamBody::new(s).boxed()
-                    } else {
-                        Full::new(Bytes::new()).boxed()
-                    };
-                    Ok::<_, hyper::Error>(ts_http_util::Response::new(resp_body))
-                }
-            });
+                        } else if streaming {
+                            let ka = frame_json(r#"{"KeepAlive":true}"#);
+                            let s = futures_util::stream::iter([
+                                Ok::<_, Infallible>(Frame::data(ka)),
+                                Ok::<_, Infallible>(Frame::data(frame_bytes)),
+                            ]);
+                            StreamBody::new(s).boxed()
+                        } else {
+                            Full::new(Bytes::new()).boxed()
+                        };
+                        Ok::<_, hyper::Error>(ts_http_util::Response::new(resp_body))
+                    }
+                },
+            );
             tokio::spawn(
                 hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
                     .serve_connection(hyper_util::rt::TokioIo::new(server_io), service),
@@ -1574,5 +1577,188 @@ mod watchdog_reconnect_tests {
                 updates[0].peer_update
             );
         }
+    }
+
+    #[tokio::test]
+    async fn poll_connection_answers_url_only_ping_without_hijacking_opening_netmap() {
+        use std::convert::Infallible;
+
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full, StreamBody};
+        use hyper::body::{Frame, Incoming};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame_json(json: &str) -> Bytes {
+            let mut out = Vec::with_capacity(4 + json.len());
+            out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            out.extend_from_slice(json.as_bytes());
+            Bytes::from(out)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ping callback listener");
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_cell = std::sync::Mutex::new(Some(done_tx));
+
+        tokio::spawn(async move {
+            let mut hits = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let mut n = 0usize;
+                while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let r = stream.read(&mut buf[n..]).await.unwrap_or(0);
+                    if r == 0 {
+                        break;
+                    }
+                    n += r;
+                }
+                if let Ok(text) = core::str::from_utf8(&buf[..n])
+                    && let Some(line) = text.lines().next()
+                {
+                    drop(seen_tx.send(line.to_owned()));
+                }
+                drop(
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await,
+                );
+                hits += 1;
+                if hits == 2
+                    && let Some(tx) = done_cell.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        let ping1 = frame_json(&format!(
+            r#"{{"ControlTime":"2026-12-16T00:00:00Z","PingRequest":{{"URL":"http://{addr}/machine/ping-response?id=pre"}}}}"#
+        ));
+        let opening = frame_json(r#"{"MapSessionHandle":"sess-ha","Seq":1}"#);
+        let ping1_dup = ping1.clone();
+        let ping2 = frame_json(&format!(
+            r#"{{"PingRequest":{{"URL":"http://{addr}/machine/ping-response?id=post"}}}}"#
+        ));
+
+        let (stream_tx, stream_rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+        stream_tx.send(Ok(Frame::data(ping1))).await.unwrap();
+        stream_tx.send(Ok(Frame::data(opening))).await.unwrap();
+        stream_tx.send(Ok(Frame::data(ping1_dup))).await.unwrap();
+        stream_tx.send(Ok(Frame::data(ping2))).await.unwrap();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(core::time::Duration::from_secs(5), done_rx).await;
+            drop(stream_tx);
+        });
+        let stream_rx = std::sync::Mutex::new(Some(stream_rx));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let service = hyper::service::service_fn(move |req: ts_http_util::Request<Incoming>| {
+            let rx_opt = if req.uri().path() == "/machine/map" {
+                stream_rx.lock().unwrap().take()
+            } else {
+                None
+            };
+            async move {
+                let path = req.uri().path().to_owned();
+                let body = req.into_body().collect().await?.to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+                let streaming = json["Stream"] == true;
+                let resp_body = if path == "/machine/register" {
+                    Full::new(Bytes::from_static(
+                        br#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":true,"AuthURL":"","Error":""}"#,
+                    ))
+                    .boxed()
+                } else if streaming {
+                    let rx = rx_opt.expect("single streaming map request");
+                    StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)).boxed()
+                } else {
+                    Full::new(Bytes::new()).boxed()
+                };
+                Ok::<_, hyper::Error>(ts_http_util::Response::new(resp_body))
+            }
+        });
+        tokio::spawn(
+            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), service),
+        );
+        let h2_client = ts_http_util::http2::connect(client_io)
+            .await
+            .expect("http2 handshake");
+
+        let control_url: Url = format!("http://{addr}/").parse().unwrap();
+        let config = crate::Config {
+            server_url: control_url.clone(),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let mut node_keys = ts_keys::NodeState::generate();
+        let (_command_tx, mut command_rx) = mpsc::channel(4);
+        let (state_tx, mut state_rx) = broadcast::channel(8);
+        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+        let mut dialer = ControlDialer::default();
+        let mut session = MapSession::default();
+        let mut carried = CarriedNodeState::default();
+        let (mut received_frame, mut reauth_requested, mut register_succeeded, mut probe_k_new) =
+            (false, false, false, false);
+
+        poll_connection(
+            &h2_client,
+            &state_tx,
+            &mut command_rx,
+            &control_url,
+            &mut node_keys,
+            None,
+            &config,
+            &mut dialer,
+            &mut session,
+            &mut carried,
+            &mut received_frame,
+            &mut reauth_requested,
+            &mut register_succeeded,
+            &mut probe_k_new,
+            &auth_url_tx,
+            &watchdog,
+            None,
+        )
+        .await
+        .expect("poll_connection succeeds");
+
+        assert_eq!(session.handle, "sess-ha");
+        assert_eq!(session.seq, 1);
+
+        let mut seen_requests = Vec::new();
+        while let Ok(line) = seen_rx.try_recv() {
+            seen_requests.push(line);
+        }
+        assert_eq!(
+            seen_requests,
+            vec![
+                "HEAD /machine/ping-response?id=pre HTTP/1.1".to_owned(),
+                "HEAD /machine/ping-response?id=post HTTP/1.1".to_owned(),
+            ],
+            "both unique PingRequests must be answered with HEAD while duplicate is suppressed"
+        );
+
+        let mut updates = Vec::new();
+        while let Ok(u) = state_rx.try_recv() {
+            updates.push(u);
+        }
+        assert_eq!(updates.len(), 4);
+        assert!(
+            !updates[0].new_map_session && updates[0].peer_update.is_none(),
+            "pre-netmap PingRequest-only frame must not hijack opening new_map_session"
+        );
+        assert!(
+            updates[1].new_map_session
+                && matches!(
+                    updates[1].peer_update.as_ref(),
+                    Some(crate::PeerUpdate::Full(p)) if p.is_empty()
+                ),
+            "actual opening netmap frame must carry new_map_session = true"
+        );
     }
 }

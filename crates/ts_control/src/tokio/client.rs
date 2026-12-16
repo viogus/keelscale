@@ -2,7 +2,7 @@ use alloc::{collections::BTreeMap, sync::Arc};
 
 use futures_util::{Stream, StreamExt};
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{Semaphore, broadcast, mpsc, watch},
     task::JoinSet,
 };
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -16,7 +16,7 @@ use crate::{
         map_stream::{StateUpdate, map_frames_with_watchdog, send_map_request},
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
-        ping::handle_ping,
+        ping::{MAX_INFLIGHT_HEAD_PINGS, RecentPingUrls, dispatch_map_ping},
     },
 };
 
@@ -613,6 +613,28 @@ fn advance_session(session: &mut MapSession, update: &StateUpdate) {
 /// bottom.
 fn frame_resets_backoff(update: &StateUpdate) -> bool {
     !update.keep_alive
+}
+
+/// Returns `true` when a frame carries *only* a `PingRequest` (plus optional `ControlTime`), with
+/// no session handle or netmap content. Such a frame must not prematurely consume the opening
+/// `seen_substantive_frame` slot or synthesize `PeerUpdate::Full([])` if it ever arrives ahead of
+/// the first real netmap on a fresh stream.
+fn is_ping_only_frame(u: &StateUpdate) -> bool {
+    u.ping.is_some()
+        && u.session_handle.is_none()
+        && u.node.is_none()
+        && u.derp.is_none()
+        && u.peer_update.is_none()
+        && u.peer_patches.is_empty()
+        && u.user_profiles.is_empty()
+        && u.packetfilter.is_none()
+        && u.pop_browser_url.is_none()
+        && u.dial_plan.is_none()
+        && u.dns_config.is_none()
+        && u.online_change.is_empty()
+        && u.peer_seen_change.is_empty()
+        && u.health.is_none()
+        && u.display_messages.is_empty()
 }
 
 /// Reconnect backoff for the map-poll loop, mirroring Go's `util/backoff` (the schedule
@@ -1520,10 +1542,7 @@ async fn poll_connection(
 
     let map_url = control_url.join("machine/map").map_err(|error| {
         tracing::error!(%error, "bad map URL");
-        Error::Internal(
-            crate::InternalErrorKind::Url,
-            crate::Operation::MapRequest,
-        )
+        Error::Internal(crate::InternalErrorKind::Url, crate::Operation::MapRequest)
     })?;
 
     watchdog.set_phase(PollPhase::MapResponseHeaders);
@@ -1533,10 +1552,7 @@ async fn poll_connection(
     // is the only place they still exist — a `StateUpdate` is the decoded netmap, not the wire
     // message. `None` when the embedder configured no cache directory, which makes the stream
     // byte-for-byte the pre-cache one.
-    let cache = config
-        .netmap_cache_dir
-        .as_ref()
-        .map(NetmapCache::new);
+    let cache = config.netmap_cache_dir.as_ref().map(NetmapCache::new);
     let mut stream = core::pin::pin!(map_frames_with_watchdog(reader, watchdog));
     tracing::info!("netmap stream started");
     let requested_handle = session.handle.clone();
@@ -1558,11 +1574,16 @@ async fn poll_connection(
         watchdog.startup_request_finished();
     });
     let mut hostinfo_sent = false;
+    let mut recent_pings = RecentPingUrls::default();
+    let mut head_ping_tasks = JoinSet::new();
+    let head_ping_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_HEAD_PINGS));
 
     loop {
         watchdog.resume_stream();
         tokio::select! {
             () = &mut hostinfo_update, if !hostinfo_sent => hostinfo_sent = true,
+
+            _ = head_ping_tasks.join_next(), if !head_ping_tasks.is_empty() => {},
 
             state_update = stream.next() => {
                 let Some((mut state_update, raw_decoded)) = state_update else {
@@ -1573,7 +1594,10 @@ async fn poll_connection(
                 // Do this before awaiting side work, which must not disable the watchdog.
                 watchdog.response_received();
 
-                if !state_update.keep_alive && !seen_substantive_frame {
+                if !state_update.keep_alive
+                    && !seen_substantive_frame
+                    && !is_ping_only_frame(&state_update)
+                {
                     seen_substantive_frame = true;
                     let valid_handle = state_update.session_handle.as_deref().filter(|h| {
                         !h.is_empty()
@@ -1617,7 +1641,16 @@ async fn poll_connection(
                 }
 
                 watchdog.set_phase(PollPhase::C2nPing);
-                let _ = handle_ping(&state_update, control_url, h2_client, config).await;
+                let _ = dispatch_map_ping(
+                    &state_update,
+                    control_url,
+                    h2_client,
+                    config,
+                    &mut recent_pings,
+                    &mut head_ping_tasks,
+                    &head_ping_sem,
+                )
+                .await;
                 watchdog.set_phase(PollPhase::ProcessingResponse);
 
                 if let Some(dial_plan) = &state_update.dial_plan

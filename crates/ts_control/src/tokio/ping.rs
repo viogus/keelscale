@@ -1,10 +1,31 @@
-use alloc::string::String;
+use alloc::{collections::VecDeque, string::String};
+use core::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
+use std::sync::Arc;
 
-use ts_control_serde::{C2NVIPServicesResponse, PingType};
-use ts_http_util::{BytesBody, ClientExt, Http2, Method, Request};
+use tokio::{sync::Semaphore, task::JoinSet};
+use ts_control_serde::{C2NVIPServicesResponse, PingRequest, PingType};
+use ts_http_util::{BytesBody, ClientExt, EmptyBody, Http2, Method, Request};
 use url::Url;
 
 use crate::StateUpdate;
+
+/// Maximum accepted length of `PingRequest.url` on the wire.
+const MAX_PING_URL_LEN: usize = 4096;
+
+/// Bounded deduplication window for recently handled `PingRequest.url` values.
+const RECENT_PING_URLS_CAP: usize = 32;
+
+/// Maximum concurrent off-Noise HTTP/TLS `HEAD` ping callbacks per `/machine/map` session.
+pub(super) const MAX_INFLIGHT_HEAD_PINGS: usize = 4;
+
+/// TCP connect timeout for off-origin `https://` `HEAD` ping callbacks.
+const HEAD_PING_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// End-to-end deadline for answering a URL-only `HEAD` `PingRequest`.
+const HEAD_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Path requested via a Control-to-Node (C2N) [`ts_control_serde::PingRequest`] to invoke the C2N
 /// echo handler, which writes the request body back.
@@ -278,42 +299,315 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
     Ok(req)
 }
 
-/// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node.
-/// Handles Control-to-Node (C2N) `/echo` (echo back the body, any method, as upstream registers it),
-/// `GET /vip-services` (report the VIP services this node hosts, from `config`) and — when a
-/// [`LocalApi`](crate::LocalApi) is installed on `config` — the `/remoteapi/localapi/*` prefix that
-/// proxies into this node's LocalAPI; non-C2N requests are skipped with a warning, while C2N
-/// requests for an unhandled path return a "400 Bad Request" to the control plane and a handled path
-/// requested with a method it does not serve returns a "405 Method Not Allowed".
+/// Bounded ring buffer of recently handled `PingRequest.url` values.
 ///
-/// ## C2N Mechanism
+/// Per `tailcfg.PingRequest` (`crates/ts_control_serde/src/ping.rs`) and upstream Go
+/// `controlclient.Direct.isUniquePingRequest`, every legitimate control ping uses a unique URL
+/// (e.g. `/machine/ping-response?id=<pingID>` or `/c2n/s1/<node>/<nonce>`), and duplicate
+/// deliveries of an already-seen URL must be ignored.
+#[derive(Debug, Default)]
+pub(super) struct RecentPingUrls {
+    seen: VecDeque<String>,
+}
+
+impl RecentPingUrls {
+    /// Records `url` if it is non-empty, within [`MAX_PING_URL_LEN`], and not currently in the
+    /// deduplication window. Returns `true` when the caller should handle this ping.
+    pub(super) fn insert(&mut self, url: &str) -> bool {
+        if url.is_empty() || url.len() > MAX_PING_URL_LEN {
+            return false;
+        }
+        if self.seen.iter().any(|existing| existing == url) {
+            return false;
+        }
+        if self.seen.len() >= RECENT_PING_URLS_CAP {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(String::from(url));
+        true
+    }
+}
+
+/// Validates basic wire invariants on a `PingRequest.url`: bounded length, no embedded userinfo
+/// credentials, and a normal origin-form path (`/...`, never `//authority/...`).
+fn validate_ping_url_basics(url: &Url) -> Result<(), PingError> {
+    if url.as_str().is_empty()
+        || url.as_str().len() > MAX_PING_URL_LEN
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url.path().starts_with('/')
+        || url.path().starts_with("//")
+    {
+        tracing::warn!(url = %url, "rejecting malformed PingRequest callback URL");
+        return Err(PingError::Url);
+    }
+    Ok(())
+}
+
+/// Rewrites a Noise-bound callback URL onto `control_url`'s scheme/authority while preserving
+/// `target`'s exact path and query string (`?id=...`) and stripping any fragment.
 ///
-/// The C2N mechanism provides a way for the control plane to query a Tailscale node about their
-/// local state, or request changes to the node state. A lot of debugging and metrics-related
-/// features are implemented via this mechanism, along with a number of knobs such as changing the
-/// netfilter implementation or forcing a logs flush in the Tailscale Go client.
+/// Avoids `Url::join(target.path())`, which both drops query parameters and treats a leading `//`
+/// path as a network-path authority replacement.
+fn noise_callback_url(control_url: &Url, target: &Url) -> Result<Url, PingError> {
+    validate_ping_url_basics(target)?;
+    let mut url = control_url.clone();
+    url.set_path(target.path());
+    url.set_query(target.query());
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Whether `a` and `b` share the exact same `(scheme, host, effective_port)` origin.
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host().is_some()
+        && a.host() == b.host()
+        && a.port_or_known_default().is_some()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalHeadMode {
+    SameOriginHttp,
+    SameOriginHttps,
+    OffOriginHttps,
+}
+
+/// Classifies and validates an off-Noise (`url_is_noise == false`) `HEAD` callback URL.
 ///
-/// Ping requests of type [`PingType::C2N`] contain an entire HTTP/1.1 request as their payload.
-/// The method and path of this request determine which handler is invoked; for example, in the
-/// Tailscale Go client, "GET /echo ..." invokes the C2N echo handler, while
-/// "POST /netfilter-kind ..." changes the netfilter implementation the client uses (on Linux only).
-/// The handler must return a full HTTP response to the request containing the requested data and/or
-/// status - for example, "HTTP/1.1 200 OK <body>" or "HTTP/1.1 400 Bad Request".
-///
-/// `tailscale-rs` returns an HTTP 400 Bad Request status with an error message to the control
-/// plane for any unimplemented C2N path, and — as upstream does — an HTTP 405 Method Not Allowed
-/// for a path it does implement under a different method.
-pub async fn handle_ping(
-    state: &StateUpdate,
+/// - `https://` on the same origin as `control_url` dials directly via `http1::connect_tls`.
+/// - `http://` is permitted **only** when `target` is same-origin with an `http://` `control_url`
+///   and HTTP control bootstrap is explicitly enabled (`allow_http_key_fetch` or compile-time
+///   `insecure-keyfetch`); `https -> http` downgrades and off-origin `http://` are always rejected.
+/// - Off-origin `https://` requires every resolved IP to be a globally routable public unicast
+///   address ([`is_forbidden_off_origin_ping_ip`]) and dials the validated `SocketAddr` directly
+///   to prevent SSRF and DNS-rebinding TOCTOU.
+fn validate_external_head_url(
+    target: &Url,
+    control_url: &Url,
+    allow_http_key_fetch: bool,
+) -> Result<ExternalHeadMode, PingError> {
+    validate_ping_url_basics(target)?;
+    if target.host_str().is_none() || target.port_or_known_default().is_none() {
+        return Err(PingError::Url);
+    }
+    match target.scheme() {
+        "https" => {
+            if is_same_origin(target, control_url) {
+                Ok(ExternalHeadMode::SameOriginHttps)
+            } else {
+                Ok(ExternalHeadMode::OffOriginHttps)
+            }
+        }
+        "http" => {
+            let http_permitted = allow_http_key_fetch || cfg!(feature = "insecure-keyfetch");
+            if http_permitted && is_same_origin(target, control_url) {
+                Ok(ExternalHeadMode::SameOriginHttp)
+            } else {
+                tracing::warn!(
+                    url = %target,
+                    "refusing plaintext HTTP PingRequest callback URL"
+                );
+                Err(PingError::Url)
+            }
+        }
+        _ => {
+            tracing::warn!(url = %target, "refusing unsupported PingRequest URL scheme");
+            Err(PingError::Url)
+        }
+    }
+}
+
+/// Returns `true` if `ip` must never be dialed for an **off-origin** `PingRequest` callback
+/// (loopback, RFC 1918, CGNAT/Tailscale `100.64.0.0/10`, link-local/IMDS, cloud WireServer,
+/// multicast, documentation/benchmark/reserved, ULA, NAT64, Teredo, or non-global IPv6).
+fn is_forbidden_off_origin_ping_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 0 // 0.0.0.0/8 ("this network")
+                || v4.is_loopback() // 127.0.0.0/8
+                || v4.is_private() // 10/8, 172.16/12, 192.168/16
+                || v4.is_link_local() // 169.254.0.0/16 (cloud IMDS)
+                || v4.is_multicast() // 224.0.0.0/4
+                || v4.is_broadcast() // 255.255.255.255
+                || v4.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
+                || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 (CGNAT / Tailscale / Alibaba IMDS)
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // 192.0.0.0/24
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // 198.18.0.0/15 (benchmarking)
+                || (oct[0] & 0xf0) == 240 // 240.0.0.0/4 (Class E reserved)
+                || v4 == Ipv4Addr::new(168, 63, 129, 16) // Azure WireServer
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (seg[0] & 0xe000) != 0x2000 // outside IANA global unicast 2000::/3 (blocks ::/96, 64:ff9b::/96 NAT64, 100::/64)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000)
+            // 2001:2::/48 benchmarking
+            {
+                return true;
+            }
+            if seg[0] == 0x2002 {
+                // 6to4 (2002::/16) embeds an IPv4 address in seg[1..=2].
+                let embedded = Ipv4Addr::from((u32::from(seg[1]) << 16) | u32::from(seg[2]));
+                return is_forbidden_off_origin_ping_ip(IpAddr::V4(embedded));
+            }
+            false
+        }
+    }
+}
+
+/// Dials an off-origin `https://` target after resolving once and verifying that every returned
+/// address is a globally routable public IP (preventing DNS-rebinding TOCTOU and split-record
+/// fallback to private IPs).
+async fn connect_validated_off_origin_https(
+    target: &Url,
+) -> Result<ts_http_util::Http1<EmptyBody>, PingError> {
+    let server_name = ts_http_util::tls::server_name(target)
+        .ok_or(PingError::Url)?
+        .to_owned();
+    let host_raw = target.host_str().ok_or(PingError::Url)?;
+    let host = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let port = target.port_or_known_default().ok_or(PingError::Url)?;
+
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_forbidden_off_origin_ping_ip(ip)
+    {
+        tracing::warn!(%ip, "refusing off-origin HEAD ping to non-public IP literal");
+        return Err(PingError::Url);
+    }
+
+    let addrs = tokio::time::timeout(
+        HEAD_PING_CONNECT_TIMEOUT,
+        ts_http_util::lookup_host_marked(host, port),
+    )
+    .await
+    .map_err(|_| PingError::NetworkError)?
+    .map_err(|e| {
+        tracing::warn!(error = %e, host, "resolving off-origin HEAD ping host failed");
+        PingError::NetworkError
+    })?;
+
+    if addrs.is_empty()
+        || addrs
+            .iter()
+            .any(|addr| is_forbidden_off_origin_ping_ip(addr.ip()))
+    {
+        tracing::warn!(
+            host,
+            "refusing off-origin HEAD ping resolving to non-public IP"
+        );
+        return Err(PingError::Url);
+    }
+
+    let mut tcp = None;
+    for addr in addrs {
+        if let Ok(stream) =
+            ts_http_util::connect_tcp_marked(addr, Some(HEAD_PING_CONNECT_TIMEOUT)).await
+        {
+            tcp = Some(stream);
+            break;
+        }
+    }
+    let tcp = tcp.ok_or(PingError::NetworkError)?;
+    let tls = ts_http_util::tls::connect_alpn(server_name, tcp, [b"http/1.1".to_vec()])
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "TLS handshake for off-origin HEAD ping failed");
+            PingError::NetworkError
+        })?;
+    Ok(ts_http_util::http1::connect(tls).await?)
+}
+
+/// Sends an external (`url_is_noise == false`) HTTP `HEAD` callback bounded by
+/// [`HEAD_PING_TIMEOUT`].
+async fn send_external_head_ping(
+    target: &Url,
+    mode: ExternalHeadMode,
+    log_success: bool,
+) -> Result<(), PingError> {
+    let outcome = tokio::time::timeout(HEAD_PING_TIMEOUT, async {
+        let client = match mode {
+            ExternalHeadMode::SameOriginHttp => {
+                ts_http_util::http1::connect_tcp::<EmptyBody>(target).await?
+            }
+            ExternalHeadMode::SameOriginHttps => {
+                ts_http_util::http1::connect_tls::<EmptyBody>(target).await?
+            }
+            ExternalHeadMode::OffOriginHttps => connect_validated_off_origin_https(target).await?,
+        };
+        let response = client.head(target, None).await?;
+        if !response.status().is_success() {
+            tracing::warn!(
+                status = %response.status(),
+                "control HEAD ping callback returned non-success status"
+            );
+            return Err(PingError::Http);
+        }
+        if log_success {
+            tracing::info!("answered control HEAD ping request");
+        } else {
+            tracing::debug!("answered control HEAD ping request");
+        }
+        Ok(())
+    })
+    .await;
+
+    match outcome {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::warn!("control HEAD ping callback timed out");
+            Err(PingError::NetworkError)
+        }
+    }
+}
+
+/// Sends a `url_is_noise == true` HTTP `HEAD` callback over the established Noise HTTP/2 stream,
+/// preserving the callback URL's path and query string (`?id=...`).
+async fn send_noise_head_ping(
+    ping_request: &PingRequest,
+    control_url: &Url,
+    http2_client: &Http2<BytesBody>,
+) -> Result<(), PingError> {
+    let callback_url = noise_callback_url(control_url, &ping_request.url)?;
+    let response = tokio::time::timeout(HEAD_PING_TIMEOUT, http2_client.head(&callback_url, None))
+        .await
+        .map_err(|_| {
+            tracing::warn!("noise HEAD ping callback timed out");
+            PingError::NetworkError
+        })??;
+    if !response.status().is_success() {
+        tracing::warn!(
+            status = %response.status(),
+            "noise HEAD ping callback returned non-success status"
+        );
+        return Err(PingError::Http);
+    }
+    if ping_request.log {
+        tracing::info!("answered control noise HEAD ping request");
+    } else {
+        tracing::debug!("answered control noise HEAD ping request");
+    }
+    Ok(())
+}
+
+/// Answers a non-empty `types` (`c2n`) [`PingRequest`] over `http2_client`.
+async fn handle_typed_ping(
+    ping_request: &PingRequest,
     control_url: &Url,
     http2_client: &Http2<BytesBody>,
     config: &crate::Config,
 ) -> Result<(), PingError> {
-    let Some(ping_request) = &state.ping else {
-        return Ok(());
-    };
-
-    tracing::trace!(request = ?ping_request, "handling ping request");
     for typ in &ping_request.types {
         if typ != &PingType::C2N {
             tracing::warn!(ping_type = ?typ, "ignoring unsupported ping type");
@@ -337,7 +631,7 @@ pub async fn handle_ping(
 
         let c2n_response = build_c2n_response(&c2n_request, config).await;
 
-        let ping_response_url = control_url.join(ping_request.url.path())?;
+        let ping_response_url = noise_callback_url(control_url, &ping_request.url)?;
         tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
         let response = http2_client
             .post(&ping_response_url, None, c2n_response.into())
@@ -350,6 +644,99 @@ pub async fn handle_ping(
     }
 
     Ok(())
+}
+
+/// Dispatches a [`StateUpdate::ping`] from the `/machine/map` stream loop:
+/// - Deduplicates repeated `PingRequest.url` deliveries via [`RecentPingUrls`].
+/// - Spawns off-Noise (`types.is_empty() && !url_is_noise`) HTTP/TLS `HEAD` callbacks onto
+///   `head_tasks`, gated by `head_sem` ([`MAX_INFLIGHT_HEAD_PINGS`]) and [`HEAD_PING_TIMEOUT`], so
+///   a slow or unreachable external callback never blocks `/machine/map` frame reception or leaks
+///   unbounded sockets.
+/// - Handles Noise-in-band (`url_is_noise == true` `HEAD` and `c2n` `POST`) callbacks directly on
+///   `http2_client`.
+pub(super) async fn dispatch_map_ping(
+    state: &StateUpdate,
+    control_url: &Url,
+    http2_client: &Http2<BytesBody>,
+    config: &crate::Config,
+    recent_urls: &mut RecentPingUrls,
+    head_tasks: &mut JoinSet<()>,
+    head_sem: &Arc<Semaphore>,
+) -> Result<(), PingError> {
+    let Some(ping_request) = &state.ping else {
+        return Ok(());
+    };
+    if !recent_urls.insert(ping_request.url.as_str()) {
+        tracing::debug!(url = %ping_request.url, "ignoring duplicate or oversized PingRequest URL");
+        return Ok(());
+    }
+
+    tracing::trace!(request = ?ping_request, "handling ping request");
+    if ping_request.types.is_empty() {
+        if ping_request.url_is_noise {
+            return send_noise_head_ping(ping_request, control_url, http2_client).await;
+        }
+        let mode = validate_external_head_url(
+            &ping_request.url,
+            control_url,
+            config.allow_http_key_fetch,
+        )?;
+        while head_tasks.try_join_next().is_some() {}
+        let Ok(permit) = Arc::clone(head_sem).try_acquire_owned() else {
+            tracing::warn!(
+                max_inflight = MAX_INFLIGHT_HEAD_PINGS,
+                "dropping external HEAD ping: max in-flight probes reached"
+            );
+            return Ok(());
+        };
+        let target = ping_request.url.clone();
+        let log_success = ping_request.log;
+        head_tasks.spawn(async move {
+            let _permit = permit;
+            let _ = send_external_head_ping(&target, mode, log_success).await;
+        });
+        return Ok(());
+    }
+
+    handle_typed_ping(ping_request, control_url, http2_client, config).await
+}
+
+/// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node.
+///
+/// Supports both:
+/// - **URL-only liveness / HA probe pings** (`types.is_empty()`, e.g. Headscale's
+///   `HAHealthProber` `/machine/ping-response?id=...` and `/debug/ping`), answered with an HTTP
+///   `HEAD` request over Noise (`url_is_noise == true`) or HTTP/TLS (`url_is_noise == false`); and
+/// - **Control-to-Node (C2N)** requests (`PingType::C2N`): `/echo` (any method), `GET /vip-services`,
+///   and — when a [`LocalApi`](crate::LocalApi) is installed on `config` — `/remoteapi/localapi/*`,
+///   returning `400 Bad Request` for unknown paths and `405 Method Not Allowed` for unsupported
+///   methods on registered paths.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn handle_ping(
+    state: &StateUpdate,
+    control_url: &Url,
+    http2_client: &Http2<BytesBody>,
+    config: &crate::Config,
+) -> Result<(), PingError> {
+    let Some(ping_request) = &state.ping else {
+        return Ok(());
+    };
+    validate_ping_url_basics(&ping_request.url)?;
+
+    tracing::trace!(request = ?ping_request, "handling ping request");
+    if ping_request.types.is_empty() {
+        if ping_request.url_is_noise {
+            return send_noise_head_ping(ping_request, control_url, http2_client).await;
+        }
+        let mode = validate_external_head_url(
+            &ping_request.url,
+            control_url,
+            config.allow_http_key_fetch,
+        )?;
+        return send_external_head_ping(&ping_request.url, mode, ping_request.log).await;
+    }
+
+    handle_typed_ping(ping_request, control_url, http2_client, config).await
 }
 
 #[cfg(test)]
@@ -810,5 +1197,380 @@ mod tests {
         let services = json["VIPServices"].as_array().unwrap();
         assert_eq!(services.len(), 1);
         assert_eq!(services[0]["Name"].as_str().unwrap(), "svc:good");
+    }
+
+    #[test]
+    fn recent_ping_urls_dedupes_and_evicts_fifo_past_cap() {
+        let mut recent = RecentPingUrls::default();
+        assert!(!recent.insert(""));
+        let oversized = format!("https://hs.example/{}", "a".repeat(MAX_PING_URL_LEN));
+        assert!(!recent.insert(&oversized));
+
+        for i in 0..RECENT_PING_URLS_CAP {
+            let u = format!("https://hs.example/machine/ping-response?id={i}");
+            assert!(recent.insert(&u), "first insert of {u} must succeed");
+            assert!(!recent.insert(&u), "duplicate {u} must be suppressed");
+        }
+
+        // Inserting entry 32 evicts entry 0 (FIFO), while entry 1 remains suppressed.
+        assert!(recent.insert("https://hs.example/machine/ping-response?id=extra"));
+        assert!(!recent.insert("https://hs.example/machine/ping-response?id=1"));
+        assert!(recent.insert("https://hs.example/machine/ping-response?id=0"));
+    }
+
+    #[test]
+    fn noise_callback_url_preserves_query_strips_fragment_and_rejects_bad_paths() {
+        let control = Url::parse("https://control.example:8443/base").unwrap();
+        let target = Url::parse("https://unused/machine/ping-response?id=abc123&v=2#frag").unwrap();
+        let rewritten = noise_callback_url(&control, &target).expect("valid noise callback URL");
+        assert_eq!(
+            rewritten.as_str(),
+            "https://control.example:8443/machine/ping-response?id=abc123&v=2"
+        );
+
+        // Authority-confusing `//evil/...` path and embedded userinfo must be rejected.
+        let double_slash = Url::parse("https://unused//evil.example/ping?id=1").unwrap();
+        assert_eq!(
+            noise_callback_url(&control, &double_slash),
+            Err(PingError::Url)
+        );
+        let with_creds = Url::parse("https://user:pass@unused/ping?id=1").unwrap();
+        assert_eq!(
+            noise_callback_url(&control, &with_creds),
+            Err(PingError::Url)
+        );
+    }
+
+    #[test]
+    fn external_head_url_policy_enforces_scheme_and_origin_rules() {
+        let https_ctl = Url::parse("https://hs.example:8443").unwrap();
+        let http_ctl = Url::parse("http://127.0.0.1:8080").unwrap();
+
+        // Same-origin HTTPS -> SameOriginHttps.
+        assert_eq!(
+            validate_external_head_url(
+                &Url::parse("https://hs.example:8443/machine/ping-response?id=1").unwrap(),
+                &https_ctl,
+                false,
+            ),
+            Ok(ExternalHeadMode::SameOriginHttps)
+        );
+
+        // Off-origin HTTPS -> OffOriginHttps (subject to global-IP validation at dial time).
+        assert_eq!(
+            validate_external_head_url(
+                &Url::parse("https://probe.example/ping/1").unwrap(),
+                &https_ctl,
+                false,
+            ),
+            Ok(ExternalHeadMode::OffOriginHttps)
+        );
+
+        // HTTPS control -> plaintext HTTP callback downgrade is ALWAYS rejected, even with
+        // `allow_http_key_fetch = true`.
+        assert_eq!(
+            validate_external_head_url(
+                &Url::parse("http://hs.example:8443/machine/ping-response?id=1").unwrap(),
+                &https_ctl,
+                true,
+            ),
+            Err(PingError::Url)
+        );
+
+        // Off-origin plaintext HTTP is ALWAYS rejected, even when control itself is HTTP.
+        assert_eq!(
+            validate_external_head_url(
+                &Url::parse("http://127.0.0.1:9090/machine/ping-response?id=1").unwrap(),
+                &http_ctl,
+                true,
+            ),
+            Err(PingError::Url)
+        );
+
+        // Same-origin plaintext HTTP is allowed when `allow_http_key_fetch = true`.
+        assert_eq!(
+            validate_external_head_url(
+                &Url::parse("http://127.0.0.1:8080/machine/ping-response?id=1").unwrap(),
+                &http_ctl,
+                true,
+            ),
+            Ok(ExternalHeadMode::SameOriginHttp)
+        );
+        if !cfg!(feature = "insecure-keyfetch") {
+            assert_eq!(
+                validate_external_head_url(
+                    &Url::parse("http://127.0.0.1:8080/machine/ping-response?id=1").unwrap(),
+                    &http_ctl,
+                    false,
+                ),
+                Err(PingError::Url)
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_off_origin_ping_ip_blocks_private_cgnat_imds_wireserver_ula_nat64_6to4() {
+        for forbidden in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.100.100.200",
+            "169.254.169.254",
+            "168.63.129.16",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "fd7a:115c:a1e0::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "ff02::1",
+            "64:ff9b::a9fe:a9fe",
+            "100::1",
+            "2001:db8::1",
+            "2001::1",
+            "2001:2::1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+        ] {
+            let ip: IpAddr = forbidden.parse().unwrap();
+            assert!(
+                is_forbidden_off_origin_ping_ip(ip),
+                "{forbidden} must be blocked for off-origin PingRequest callbacks"
+            );
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "2002:0101:0101::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !is_forbidden_off_origin_ping_ip(ip),
+                "{allowed} is a global public IP and must be allowed"
+            );
+        }
+    }
+
+    async fn dummy_h2_pair() -> (
+        Http2<BytesBody>,
+        tokio::sync::mpsc::UnboundedReceiver<(Method, String)>,
+    ) {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+            let tx = tx.clone();
+            async move {
+                let target = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_owned())
+                    .unwrap_or_default();
+                drop(tx.send((req.method().clone(), target)));
+                Ok::<_, core::convert::Infallible>(ts_http_util::Response::new(Full::new(
+                    Bytes::new(),
+                )))
+            }
+        });
+        tokio::spawn(
+            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), svc),
+        );
+        let h2 = ts_http_util::http2::connect(client_io)
+            .await
+            .expect("duplex http2 connect");
+        (h2, rx)
+    }
+
+    #[tokio::test]
+    async fn handle_ping_answers_same_origin_http_head_and_dedupes_in_dispatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen_tx = seen_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let mut n = 0usize;
+                    while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        let read = stream.read(&mut buf[n..]).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        n += read;
+                    }
+                    let req_line = core::str::from_utf8(&buf[..n])
+                        .unwrap()
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    drop(seen_tx.send(req_line));
+                    drop(
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await,
+                    );
+                });
+            }
+        });
+
+        let control_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let config = crate::Config {
+            server_url: control_url.clone(),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let (h2, mut h2_rx) = dummy_h2_pair().await;
+
+        let state1: StateUpdate = StateUpdate {
+            ping: Some(
+                serde_json::from_str(&format!(
+                    r#"{{"URL":"http://{addr}/machine/ping-response?id=hs-probe-42"}}"#
+                ))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+
+        let mut recent = RecentPingUrls::default();
+        let mut tasks = JoinSet::new();
+        let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_HEAD_PINGS));
+
+        dispatch_map_ping(
+            &state1,
+            &control_url,
+            &h2,
+            &config,
+            &mut recent,
+            &mut tasks,
+            &sem,
+        )
+        .await
+        .expect("first ping dispatch");
+        let first_line = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("HEAD request arrived in time")
+            .expect("channel open");
+        assert_eq!(
+            first_line,
+            "HEAD /machine/ping-response?id=hs-probe-42 HTTP/1.1"
+        );
+        while tasks.join_next().await.is_some() {}
+
+        // Re-delivering the exact same PingRequest URL must be ignored without opening a second
+        // connection.
+        dispatch_map_ping(
+            &state1,
+            &control_url,
+            &h2,
+            &config,
+            &mut recent,
+            &mut tasks,
+            &sem,
+        )
+        .await
+        .expect("duplicate ping dispatch");
+        assert!(
+            tasks.is_empty(),
+            "duplicate PingRequest URL must not spawn a callback task"
+        );
+        assert!(seen_rx.try_recv().is_err());
+
+        // A fresh PingRequest URL is answered normally, and Noise HTTP/2 was never touched.
+        let state2 = StateUpdate {
+            ping: Some(
+                serde_json::from_str(&format!(
+                    r#"{{"URL":"http://{addr}/machine/ping-response?id=hs-probe-43"}}"#
+                ))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        handle_ping(&state2, &control_url, &h2, &config)
+            .await
+            .expect("direct handle_ping");
+        let second_line = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("second HEAD request arrived")
+            .expect("channel open");
+        assert_eq!(
+            second_line,
+            "HEAD /machine/ping-response?id=hs-probe-43 HTTP/1.1"
+        );
+        assert!(
+            h2_rx.try_recv().is_err(),
+            "URLIsNoise=false must not use Noise h2"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_ping_answers_noise_head_preserving_query_id() {
+        let control_url = Url::parse("https://control.example:8443").unwrap();
+        let config = crate::Config::default();
+        let (h2, mut h2_rx) = dummy_h2_pair().await;
+
+        let state = StateUpdate {
+            ping: Some(
+                serde_json::from_str(
+                    r#"{"URL":"https://unused/machine/ping-response?id=noise-99","URLIsNoise":true}"#,
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+
+        handle_ping(&state, &control_url, &h2, &config)
+            .await
+            .expect("noise HEAD ping");
+        let (method, target) = h2_rx.try_recv().expect("noise h2 request captured");
+        assert_eq!(method, Method::HEAD);
+        assert_eq!(target, "/machine/ping-response?id=noise-99");
+    }
+
+    #[tokio::test]
+    async fn handle_ping_rejects_off_origin_https_to_private_ip_without_dialing() {
+        let control_url = Url::parse("https://control.example").unwrap();
+        let config = crate::Config::default();
+        let (h2, _h2_rx) = dummy_h2_pair().await;
+
+        for bad_url in [
+            "https://127.0.0.1:8443/ping?id=1",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.100.100.100/dns-query",
+            "https://[::1]:8443/ping?id=1",
+        ] {
+            let state = StateUpdate {
+                ping: Some(serde_json::from_str(&format!(r#"{{"URL":"{bad_url}"}}"#)).unwrap()),
+                ..Default::default()
+            };
+            assert_eq!(
+                handle_ping(&state, &control_url, &h2, &config).await,
+                Err(PingError::Url),
+                "{bad_url} must be rejected before dialing"
+            );
+        }
     }
 }
