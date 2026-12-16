@@ -276,7 +276,8 @@ where
 
     #[inline]
     fn index(&self, index: u8) -> &Self::Output {
-        self.get(index).expect("Array256 entry not present at index")
+        self.get(index)
+            .expect("Array256 entry not present at index")
     }
 }
 

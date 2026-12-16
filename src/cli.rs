@@ -12,8 +12,8 @@ use zeroize::Zeroize as _;
 use crate::{
     ipc::{
         AclDropsPayload, DEFAULT_SOCKET_PATH, DerpPinUpdate, ExitNodeUpdate, IpcRequest,
-        IpcResponse, ResponsePayload, SetParams, StatusNodePayload, UpParams, WhoIsPayload,
-        send_request,
+        IpcResponse, RelayCostUpdate, RelayPortUpdate, ResponsePayload, SetParams,
+        StatusNodePayload, UpParams, WhoIsPayload, send_request,
     },
     state::{DEFAULT_STATE_DIR, DEFAULT_TAILSCALED_STATE, DEFAULT_TUN_NAME, state_file_path},
 };
@@ -185,9 +185,14 @@ Options:
       --accept-routes [BOOL]
       --accept-dns [BOOL]
       --snat-subnet-routes [BOOL]
-      --exit-node <IP_OR_NAME>
+      --exit-node <IP_OR_NAME_OR_AUTO>
       --exit-node-allow-lan-access [BOOL]
       --preferred-derp <ID>
+      --relay-server-port <PORT|none>
+      --relay-server-static-endpoints <ADDR:PORT,...|none>
+      --allow-private-relay-addrs [BOOL]
+      --path-policy <auto|direct-first|relay-preferred|relay-only>
+      --relay-cost <PERMILLE|auto>
       --force-reauth [BOOL]
       --socket <SOCKET>
   -h, --help
@@ -207,9 +212,14 @@ Options:
       --accept-routes [BOOL]
       --accept-dns [BOOL]
       --snat-subnet-routes [BOOL]
-      --exit-node <IP_OR_NAME>
+      --exit-node <IP_OR_NAME_OR_AUTO>
       --exit-node-allow-lan-access [BOOL]
       --preferred-derp <ID>
+      --relay-server-port <PORT|none>
+      --relay-server-static-endpoints <ADDR:PORT,...|none>
+      --allow-private-relay-addrs [BOOL]
+      --path-policy <auto|direct-first|relay-preferred|relay-only>
+      --relay-cost <PERMILLE|auto>
       --shields-up [BOOL]
       --socket <SOCKET>
   -h, --help
@@ -468,6 +478,16 @@ pub struct UpCliArgs {
     pub exit_node_allow_lan_access: Option<bool>,
     /// Pin a preferred DERP region id, or pass `auto` / `0` to clear the pin.
     pub preferred_derp: Option<String>,
+    /// UDP port for built-in Geneve Peer Relay server (`none` or `0` to disable).
+    pub relay_server_port: Option<String>,
+    /// Comma-separated static `addr:port` endpoints advertised by the Peer Relay server.
+    pub relay_server_static_endpoints: Option<Vec<String>>,
+    /// Permit RFC 1918 private IPv4 addresses as Peer Relay candidates.
+    pub allow_private_relay_addrs: Option<bool>,
+    /// UDP path policy (`auto`, `direct-first`, `relay-preferred`, `relay-only`).
+    pub path_policy: Option<String>,
+    /// Relay cost multiplier in permille (`1000` = `1.0x`, or `auto` to reset).
+    pub relay_cost: Option<String>,
     /// Force node-key rotation and re-registration using `KEEL_AUTHKEY` / `TS_AUTHKEY`.
     pub force_reauth: Option<bool>,
 }
@@ -489,12 +509,22 @@ pub struct SetCliArgs {
     pub accept_dns: Option<bool>,
     /// Apply SNAT on forwarded subnet-router traffic (false = preserve client tailnet IP).
     pub snat_subnet_routes: Option<bool>,
-    /// Route internet-bound traffic through this exit node (IP/name, or `none` to clear).
+    /// Route internet-bound traffic through this exit node (`IP`/`name`/`auto`, or `none` to clear).
     pub exit_node: Option<String>,
     /// Allow direct access to local LAN subnets while using an exit node.
     pub exit_node_allow_lan_access: Option<bool>,
     /// Pin a preferred DERP region id, or pass `auto` / `none` / `0` to clear the pin.
     pub preferred_derp: Option<String>,
+    /// UDP port for built-in Geneve Peer Relay server (`none` or `0` to disable).
+    pub relay_server_port: Option<String>,
+    /// Comma-separated static `addr:port` endpoints advertised by the Peer Relay server.
+    pub relay_server_static_endpoints: Option<Vec<String>>,
+    /// Permit RFC 1918 private IPv4 addresses as Peer Relay candidates.
+    pub allow_private_relay_addrs: Option<bool>,
+    /// UDP path policy (`auto`, `direct-first`, `relay-preferred`, `relay-only`).
+    pub path_policy: Option<String>,
+    /// Relay cost multiplier in permille (`1000` = `1.0x`, or `auto` to reset).
+    pub relay_cost: Option<String>,
     /// Drop all non-self incoming tailnet connections (`shields-up`).
     pub shields_up: Option<bool>,
 }
@@ -913,6 +943,11 @@ struct CommonPrefFields<'a> {
     exit_node: &'a mut Option<String>,
     exit_node_allow_lan_access: &'a mut Option<bool>,
     preferred_derp: &'a mut Option<String>,
+    relay_server_port: &'a mut Option<String>,
+    relay_server_static_endpoints: &'a mut Option<Vec<String>>,
+    allow_private_relay_addrs: &'a mut Option<bool>,
+    path_policy: &'a mut Option<String>,
+    relay_cost: &'a mut Option<String>,
 }
 
 fn try_parse_common_pref_flag(
@@ -968,6 +1003,30 @@ fn try_parse_common_pref_flag(
         "--preferred-derp" => {
             *fields.preferred_derp = Some(take_value(args, idx, "--preferred-derp", inline)?);
         }
+        "--relay-server-port" => {
+            *fields.relay_server_port = Some(take_value(args, idx, "--relay-server-port", inline)?);
+        }
+        "--relay-server-static-endpoints" => {
+            let raw = take_value(args, idx, "--relay-server-static-endpoints", inline)?;
+            fields
+                .relay_server_static_endpoints
+                .get_or_insert_with(Vec::new)
+                .extend(raw.split(',').map(str::to_string));
+        }
+        "--allow-private-relay-addrs" => {
+            *fields.allow_private_relay_addrs = Some(take_opt_bool(
+                args,
+                idx,
+                "--allow-private-relay-addrs",
+                inline,
+            )?);
+        }
+        "--path-policy" => {
+            *fields.path_policy = Some(take_value(args, idx, "--path-policy", inline)?);
+        }
+        "--relay-cost" => {
+            *fields.relay_cost = Some(take_value(args, idx, "--relay-cost", inline)?);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -1005,6 +1064,11 @@ fn parse_up(
             exit_node: &mut up.exit_node,
             exit_node_allow_lan_access: &mut up.exit_node_allow_lan_access,
             preferred_derp: &mut up.preferred_derp,
+            relay_server_port: &mut up.relay_server_port,
+            relay_server_static_endpoints: &mut up.relay_server_static_endpoints,
+            allow_private_relay_addrs: &mut up.allow_private_relay_addrs,
+            path_policy: &mut up.path_policy,
+            relay_cost: &mut up.relay_cost,
         };
         if !try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
             match flag {
@@ -1060,6 +1124,11 @@ fn parse_set(
             exit_node: &mut set.exit_node,
             exit_node_allow_lan_access: &mut set.exit_node_allow_lan_access,
             preferred_derp: &mut set.preferred_derp,
+            relay_server_port: &mut set.relay_server_port,
+            relay_server_static_endpoints: &mut set.relay_server_static_endpoints,
+            allow_private_relay_addrs: &mut set.allow_private_relay_addrs,
+            path_policy: &mut set.path_policy,
+            relay_cost: &mut set.relay_cost,
         };
         if try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
             any_flag = true;
@@ -1487,8 +1556,56 @@ fn parse_exit_node_cli(raw: Option<&str>) -> ExitNodeUpdate {
     }
 }
 
+fn parse_relay_port_cli(raw: Option<&str>) -> Result<RelayPortUpdate, String> {
+    match raw.map(str::trim) {
+        None => Ok(RelayPortUpdate::Keep),
+        Some(v)
+            if v.is_empty()
+                || v == "0"
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false") =>
+        {
+            Ok(RelayPortUpdate::Disable)
+        }
+        Some(v) => {
+            let port: u16 = v
+                .parse()
+                .map_err(|e| format!("invalid --relay-server-port '{v}': {e}"))?;
+            Ok(RelayPortUpdate::Port(port))
+        }
+    }
+}
+
+fn parse_relay_cost_cli(raw: Option<&str>) -> Result<RelayCostUpdate, String> {
+    match raw.map(str::trim) {
+        None => Ok(RelayCostUpdate::Keep),
+        Some(v)
+            if v.is_empty()
+                || v.eq_ignore_ascii_case("auto")
+                || v.eq_ignore_ascii_case("default")
+                || v.eq_ignore_ascii_case("none") =>
+        {
+            Ok(RelayCostUpdate::Auto)
+        }
+        Some(v) => {
+            let permille: u32 = v
+                .parse()
+                .map_err(|e| format!("invalid --relay-cost '{v}': {e}"))?;
+            if !(100..=10_000).contains(&permille) {
+                return Err(format!(
+                    "invalid --relay-cost '{permille}': expected permille in 100..=10000 (1000 = 1.00x)"
+                ));
+            }
+            Ok(RelayCostUpdate::Permille(permille))
+        }
+    }
+}
+
 async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
     let preferred_derp = parse_preferred_derp_cli(up.preferred_derp.as_deref())?;
+    let relay_server_port = parse_relay_port_cli(up.relay_server_port.as_deref())?;
+    let relay_cost_permille = parse_relay_cost_cli(up.relay_cost.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(up.advertise_tags);
     let exit_node = parse_exit_node_cli(up.exit_node.as_deref());
 
@@ -1505,6 +1622,11 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         exit_node,
         exit_node_allow_lan_access: up.exit_node_allow_lan_access,
         preferred_derp,
+        relay_server_port,
+        relay_server_static_endpoints: up.relay_server_static_endpoints,
+        allow_private_relay_addrs: up.allow_private_relay_addrs,
+        path_policy: up.path_policy,
+        relay_cost_permille,
         force_reauth: up.force_reauth,
         auth_key: auth_key.take(),
     };
@@ -1526,6 +1648,8 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
 
 async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
     let preferred_derp = parse_preferred_derp_cli(set.preferred_derp.as_deref())?;
+    let relay_server_port = parse_relay_port_cli(set.relay_server_port.as_deref())?;
+    let relay_cost_permille = parse_relay_cost_cli(set.relay_cost.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(set.advertise_tags);
     let exit_node = parse_exit_node_cli(set.exit_node.as_deref());
 
@@ -1541,6 +1665,11 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         exit_node_allow_lan_access: set.exit_node_allow_lan_access,
         preferred_derp,
         shields_up: set.shields_up,
+        relay_server_port,
+        relay_server_static_endpoints: set.relay_server_static_endpoints,
+        allow_private_relay_addrs: set.allow_private_relay_addrs,
+        path_policy: set.path_policy,
+        relay_cost_permille,
     };
     if params.is_empty() {
         return Err(
@@ -1832,6 +1961,15 @@ async fn run_ping(
                         p.rtt_ms,
                         clean_term(&p.method)
                     );
+                } else if let Some(ref pr) = p.peer_relay {
+                    println!(
+                        "pong from {} ({}) via peer-relay {} in {:.2}ms ({})",
+                        clean_term(&p.target_name),
+                        clean_term(&p.target_ip),
+                        clean_term(pr),
+                        p.rtt_ms,
+                        clean_term(&p.method)
+                    );
                 } else {
                     println!(
                         "pong from {} ({}) via DERP({}) in {:.2}ms ({})",
@@ -1933,6 +2071,27 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
             .unwrap_or_else(|| "none".to_string()),
         s.acl_drops
     );
+    if s.relay_server_port.is_some()
+        || (!s.path_policy.is_empty() && s.path_policy != "auto")
+        || s.relay_cost_permille.is_some()
+        || s.allow_private_relay_addrs
+    {
+        println!(
+            "SmartPath: policy={} relay-server-port={} relay-cost={} allow-private-relay-addrs={}",
+            if s.path_policy.is_empty() {
+                "auto".to_string()
+            } else {
+                clean_term(&s.path_policy)
+            },
+            s.relay_server_port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            s.relay_cost_permille
+                .map(|c| format!("{c}‰"))
+                .unwrap_or_else(|| "auto".to_string()),
+            s.allow_private_relay_addrs,
+        );
+    }
     if s.exit_node.is_some() || s.active_exit_node_id.is_some() {
         println!(
             "ExitNode: selected={} active_id={} allow-lan-access={}",
@@ -1966,11 +2125,17 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
             Some(false) => "offline",
             None => "unknown",
         };
-        let mut path = match (&p.cur_addr, &p.relay) {
-            (Some(addr), _) => format!("direct {}", clean_term(addr)),
-            (None, Some(code)) => format!("relay \"{}\"", clean_term(code)),
-            (None, None) => "-".to_string(),
+        let mut path = match (&p.cur_addr, &p.peer_relay, &p.relay) {
+            (Some(addr), _, _) => format!("direct {}", clean_term(addr)),
+            (None, Some(pr), _) => format!("peer-relay {}", clean_term(pr)),
+            (None, None, Some(code)) => format!("relay \"{}\"", clean_term(code)),
+            (None, None, None) => "-".to_string(),
         };
+        if let (Some(rtt), Some(loss)) = (p.path_rtt_ms, p.path_loss_pct)
+            && (p.peer_relay.is_some() || loss > 0)
+        {
+            path.push_str(&format!(" ({rtt}ms, {loss}% loss)"));
+        }
         if s.active_exit_node_id.as_deref() == Some(p.id.as_str()) {
             path.push_str(" [exit-node ACTIVE]");
         } else if p.is_exit_node {

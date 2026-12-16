@@ -158,13 +158,7 @@ impl PacketfilterUpdater {
         if self.unlocked_nodes_permitted || self.filter_limit_exceeded {
             Arc::default()
         } else {
-            Arc::new(
-                self.cap_grants_state
-                    .values()
-                    .flatten()
-                    .cloned()
-                    .collect(),
-            )
+            Arc::new(self.cap_grants_state.values().flatten().cloned().collect())
         }
     }
 
@@ -380,7 +374,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                 }
                 let base_counts = !should_clear_pf
                     && pf_ruleset.is_some()
-                    && !self.pf_state.0.contains_key(ts_packetfilter::DEFAULT_RULESET_NAME);
+                    && !self
+                        .pf_state
+                        .0
+                        .contains_key(ts_packetfilter::DEFAULT_RULESET_NAME);
                 if base_counts {
                     projected_keys = projected_keys.saturating_add(1);
                 }

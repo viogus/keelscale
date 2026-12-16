@@ -12,6 +12,7 @@ use core::{net::SocketAddr, time::Duration};
 
 use rand::Rng;
 use ts_disco_protocol::{
+    AllocateUdpRelayEndpointsRequest, AllocateUdpRelayEndpointsResponse,
     BIND_UDP_RELAY_CHALLENGE_LEN, BindUdpRelayEndpoint, BindUdpRelayEndpointAnswer,
     BindUdpRelayEndpointChallenge, BindUdpRelayEndpointCommon, CallMeMaybe, CallMeMaybeVia,
     Endpoint, Header, Message, MessageType, Packet, Ping, Pong, is_disco_message,
@@ -223,6 +224,56 @@ pub fn seal_call_me_maybe_via(
         }
     })?;
     pkt.encrypt_in_place(our_disco, receiver, random_nonce())?;
+    Ok(buf)
+}
+
+/// Seal an [`AllocateUdpRelayEndpointsRequest`] (disco `0x08`) addressed to `server` over DERP.
+pub fn seal_allocate_relay_request(
+    our_disco: &DiscoPrivateKey,
+    server: &DiscoPublicKey,
+    client_disco: [DiscoPublicKey; 2],
+    generation: u32,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; Packet::size_for_message(AllocateUdpRelayEndpointsRequest::size())];
+    let pkt = Packet::init_from_bytes::<AllocateUdpRelayEndpointsRequest>(&mut buf, |m| {
+        m.client_disco = client_disco;
+        m.generation = generation.into();
+    })?;
+    pkt.encrypt_in_place(our_disco, server, random_nonce())?;
+    Ok(buf)
+}
+
+/// Seal an [`AllocateUdpRelayEndpointsResponse`] (disco `0x09`) from a relay server back to the
+/// requesting `client` over DERP.
+pub fn seal_allocate_relay_response(
+    server_disco: &DiscoPrivateKey,
+    client: &DiscoPublicKey,
+    generation: u32,
+    endpoint: &RelayServerEndpoint,
+) -> Result<Vec<u8>, DiscoError> {
+    if endpoint.addr_ports.is_empty() {
+        return Err(DiscoError::Malformed);
+    }
+    let mut buf = vec![
+        0u8;
+        Packet::size_for_message(
+            AllocateUdpRelayEndpointsResponse::size_for_addr_port_count(endpoint.addr_ports.len())
+        )
+    ];
+    let pkt = Packet::init_from_bytes::<AllocateUdpRelayEndpointsResponse>(&mut buf, |m| {
+        m.generation = generation.into();
+        m.endpoint.server_disco = endpoint.server_disco;
+        m.endpoint.client_disco = endpoint.client_disco;
+        m.endpoint.lamport_id = endpoint.lamport_id.into();
+        m.endpoint.vni = endpoint.vni.into();
+        m.endpoint.bind_lifetime_nanos = duration_nanos(endpoint.bind_lifetime).into();
+        m.endpoint.steady_state_lifetime_nanos =
+            duration_nanos(endpoint.steady_state_lifetime).into();
+        for (slot, addr) in m.endpoint.addr_ports.iter_mut().zip(&endpoint.addr_ports) {
+            *slot = Endpoint::from(*addr);
+        }
+    })?;
+    pkt.encrypt_in_place(server_disco, client, random_nonce())?;
     Ok(buf)
 }
 
@@ -1211,6 +1262,50 @@ mod tests {
                 assert_eq!(endpoints, vec![ep], "v0 endpoints must still be delivered");
             }
             other => panic!("expected call-me-maybe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allocate_relay_request_and_response_roundtrip() {
+        let (a_sk, a_pk) = keypair();
+        let (_b_sk, b_pk) = keypair();
+        let (srv_sk, srv_pk) = keypair();
+
+        let mut req_wire = seal_allocate_relay_request(&a_sk, &srv_pk, [a_pk, b_pk], 42).unwrap();
+        match open(&srv_sk, &mut req_wire).expect("allocate request opens") {
+            Inbound::AllocateUdpRelayEndpointsRequest {
+                sender,
+                client_disco,
+                generation,
+            } => {
+                assert_eq!(sender, a_pk);
+                assert_eq!(client_disco, [a_pk, b_pk]);
+                assert_eq!(generation, 42);
+            }
+            other => panic!("expected allocate request, got {other:?}"),
+        }
+
+        let endpoint = RelayServerEndpoint {
+            server_disco: srv_pk,
+            client_disco: [a_pk, b_pk],
+            lamport_id: 9,
+            vni: 12345,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec!["198.51.100.7:40000".parse().unwrap()],
+        };
+        let mut resp_wire = seal_allocate_relay_response(&srv_sk, &a_pk, 42, &endpoint).unwrap();
+        match open(&a_sk, &mut resp_wire).expect("allocate response opens") {
+            Inbound::AllocateUdpRelayEndpointsResponse {
+                sender,
+                generation,
+                endpoint: got,
+            } => {
+                assert_eq!(sender, srv_pk);
+                assert_eq!(generation, 42);
+                assert_eq!(got, endpoint);
+            }
+            other => panic!("expected allocate response, got {other:?}"),
         }
     }
 }

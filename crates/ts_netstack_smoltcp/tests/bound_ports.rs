@@ -2,7 +2,9 @@
 
 use core::net::SocketAddr;
 
-use ts_netstack_smoltcp::netcore::{self, HasChannel, Netstack, Response, TcpListenerHandle, smoltcp::time::Instant, tcp};
+use ts_netstack_smoltcp::netcore::{
+    self, HasChannel, Netstack, Response, TcpListenerHandle, smoltcp::time::Instant, tcp,
+};
 
 type BoxResult<T> = core::result::Result<T, Box<dyn core::error::Error + Send + Sync + 'static>>;
 

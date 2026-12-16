@@ -92,11 +92,7 @@ where
     ) -> Poll<std::io::Result<&[u8]>> {
         loop {
             if self.as_mut().has_chunk() {
-                let buf = self
-                    .project()
-                    .chunk
-                    .as_ref()
-                    .map_or(&[][..], |c| c.chunk());
+                let buf = self.project().chunk.as_ref().map_or(&[][..], |c| c.chunk());
                 return Poll::Ready(Ok(buf));
             } else {
                 match self.as_mut().project().inner.poll_next(cx) {

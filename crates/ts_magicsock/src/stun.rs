@@ -444,12 +444,7 @@ pub(crate) mod test_support {
 
     /// Build a Binding Success Response carrying an IPv6-family XOR-MAPPED-ADDRESS for tests.
     pub(crate) fn encode_success_ipv6(tx_id: StunTxId) -> Vec<u8> {
-        let addr = SocketAddrV6::new(
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
-            41641,
-            0,
-            0,
-        );
+        let addr = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 41641, 0, 0);
         encode_success_ipv6_addr(tx_id, addr)
     }
 
@@ -481,10 +476,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        test_support::encode_success_ipv4,
-        *,
-    };
+    use super::{test_support::encode_success_ipv4, *};
 
     #[test]
     fn encode_binding_request_layout() {
@@ -526,7 +518,10 @@ mod tests {
         let tx_id: StunTxId = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         let expected = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 41641);
         let buf = encode_success_ipv4(tx_id, expected);
-        assert_eq!(parse_binding_response(&buf, tx_id), Some(SocketAddr::V4(expected)));
+        assert_eq!(
+            parse_binding_response(&buf, tx_id),
+            Some(SocketAddr::V4(expected))
+        );
     }
 
     #[test]
@@ -624,7 +619,10 @@ mod tests {
 
         assert_eq!(
             parse_binding_response(&buf, tx_id),
-            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 32853))),
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(192, 0, 2, 1),
+                32853
+            ))),
             "the known-good external vector must decode to 192.0.2.1:32853"
         );
     }

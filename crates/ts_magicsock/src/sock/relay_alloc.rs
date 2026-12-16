@@ -1,0 +1,553 @@
+//! Peer-relay server attachment, DERP disco `0x08`/`0x09` endpoint allocation, and quality/cost
+//! smart UDP leg selection (`Direct` vs `PeerRelay`).
+
+use core::net::{IpAddr, SocketAddr};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use tokio::sync::Notify;
+use ts_keys::{DiscoPublicKey, NodePublicKey};
+
+use super::*;
+use crate::{
+    quality::{
+        ActiveUdpLeg, DEFAULT_DIRECT_COST_PERMILLE, DEFAULT_RELAY_COST_PERMILLE,
+        DEFAULT_RELAY_HOP_OVERHEAD_MS, PathPolicy, ProbeQuality, choose_udp_leg,
+    },
+    relay_server::UdpRelayServer,
+};
+
+/// Authorizes an inbound DERP `AllocateUDPRelayEndpointRequest` (`0x08`) from `requester_node`
+/// asking to allocate a VNI session for `client_disco`.
+///
+/// Installed by `ts_runtime::direct` to enforce `tailscale.com/cap/relay` ACL `CapGrant`s and
+/// netmap membership fail-closed.
+pub type RelayAllocAuthorizer =
+    Arc<dyn Fn(&NodePublicKey, &[DiscoPublicKey; 2]) -> bool + Send + Sync>;
+
+/// Maximum concurrent in-flight outbound `AllocateUDPRelayEndpointRequest`s tracked per socket.
+const MAX_PENDING_RELAY_ALLOCS: usize = 64;
+
+/// Maximum buffered `CallMeMaybeVia` announcements awaiting DERP transmission.
+const MAX_READY_VIA_ANNOUNCEMENTS: usize = 64;
+
+/// Lifetime of an unanswered outbound `AllocateUDPRelayEndpointRequest`.
+const PENDING_RELAY_ALLOC_TTL: Duration = Duration::from_secs(10);
+
+/// Per-target-peer cooldown between successive outbound `AllocateUDPRelayEndpointRequest`s.
+const RELAY_ALLOC_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingRelayAlloc {
+    pub(super) relay_server_disco: DiscoPublicKey,
+    pub(super) target_peer_disco: DiscoPublicKey,
+    pub(super) target_peer_node: NodePublicKey,
+    pub(super) target_peer_region: Option<u32>,
+    pub(super) sent_at: Instant,
+}
+
+/// A sealed `CallMeMaybeVia` (`0x07`) produced after a relay server answered our `0x08` allocation
+/// request with `0x09`, ready for `DirectManager` to send over DERP to `target_node`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaAnnouncement {
+    pub target_node: NodePublicKey,
+    pub target_region: Option<u32>,
+    pub frame: Vec<u8>,
+}
+
+/// Concrete UDP destination chosen for outbound WireGuard datagrams to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedUdpLeg {
+    Direct {
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        allow_gso: bool,
+    },
+    PeerRelay {
+        addr: SocketAddr,
+        vni: u32,
+    },
+}
+
+/// Live quality snapshot for a peer's selected UDP leg (`Direct` or `PeerRelay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerUdpPathSummary {
+    pub leg: ActiveUdpLeg,
+    pub addr: SocketAddr,
+    pub vni: Option<u32>,
+    pub ewma_rtt: Duration,
+    pub loss_pct: u8,
+    pub effective_score_ms: u64,
+}
+
+#[derive(Default)]
+pub(super) struct RelayAllocState {
+    pending_by_gen: HashMap<u32, PendingRelayAlloc>,
+    last_attempt_by_target: HashMap<DiscoPublicKey, Instant>,
+    ready_via: VecDeque<ViaAnnouncement>,
+}
+
+impl RelayAllocState {
+    fn prune(&mut self, now: Instant) {
+        self.pending_by_gen
+            .retain(|_, p| now.saturating_duration_since(p.sent_at) < PENDING_RELAY_ALLOC_TTL);
+        self.last_attempt_by_target
+            .retain(|_, t| now.saturating_duration_since(*t) < PENDING_RELAY_ALLOC_TTL);
+    }
+}
+
+impl MagicSock {
+    /// Builder: install the ACL capability authorizer for inbound `0x08` relay allocation requests.
+    pub fn with_relay_alloc_authorizer(mut self, auth: RelayAllocAuthorizer) -> Self {
+        self.relay_alloc_authorizer = Some(auth);
+        self
+    }
+
+    /// Attach (or detach) a running [`UdpRelayServer`] on this node.
+    pub fn set_relay_server(&self, server: Option<Arc<UdpRelayServer>>) {
+        *lock(&self.relay_server) = server;
+    }
+
+    /// Return the currently attached [`UdpRelayServer`], if any.
+    pub fn relay_server(&self) -> Option<Arc<UdpRelayServer>> {
+        lock(&self.relay_server).clone()
+    }
+
+    /// Routable host + reflexive IP addresses suitable for dynamic `UdpRelayServer` advertisement.
+    pub fn dynamic_relay_ips(&self) -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        for ep in self.self_endpoints() {
+            let ip = ep.addr.ip().to_canonical();
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
+    /// Set the UDP path selection policy (`Auto`, `DirectFirst`, `RelayPreferred`, `RelayOnly`).
+    pub fn set_path_policy(&self, policy: PathPolicy) {
+        let prev = PathPolicy::from_u8(self.path_policy.swap(policy.to_u8(), Ordering::Relaxed));
+        if !policy.allows_direct() {
+            // Clear in-flight direct pings and untrust `best` so pongs dropped by `RelayOnly`'s
+            // own inbound gate are never misattributed as network packet loss.
+            let mut paths = lock(&self.paths);
+            for pp in paths.values_mut() {
+                pp.invalidate_best();
+            }
+        } else if !prev.allows_direct() {
+            let mut paths = lock(&self.paths);
+            for pp in paths.values_mut() {
+                pp.reset_ping_floors();
+            }
+        }
+    }
+
+    /// Current UDP path selection policy.
+    pub fn path_policy(&self) -> PathPolicy {
+        PathPolicy::from_u8(self.path_policy.load(Ordering::Relaxed))
+    }
+
+    /// Override the relay cost multiplier in permille (`1000` = `1.0x`, `None` = policy default).
+    pub fn set_relay_cost_permille(&self, cost_permille: Option<u32>) {
+        self.relay_cost_permille.store(
+            cost_permille.map(|v| v.max(1)).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Current relay cost multiplier override in permille, if set.
+    pub fn relay_cost_permille(&self) -> Option<u32> {
+        match self.relay_cost_permille.load(Ordering::Relaxed) {
+            0 => None,
+            nz => Some(nz),
+        }
+    }
+
+    /// Permit RFC 1918 private LAN/VPC addresses as Peer Relay candidates (opt-in for intranet /
+    /// VPC / OpenWrt / Docker deployments; loopback, link-local/metadata, multicast, broadcast, and
+    /// overlay CGNAT remain strictly blocked).
+    pub fn set_allow_private_relay_addrs(&self, allow: bool) {
+        self.allow_private_relay_addrs
+            .store(allow, Ordering::Relaxed);
+    }
+
+    /// Whether RFC 1918 private LAN/VPC addresses are permitted as Peer Relay candidates.
+    pub fn allow_private_relay_addrs(&self) -> bool {
+        self.allow_private_relay_addrs.load(Ordering::Relaxed)
+    }
+
+    /// Whether `addr` is an RFC 1918 private IPv4 address admissible under
+    /// [`allow_private_relay_addrs`](Self::allow_private_relay_addrs).
+    pub(super) fn is_allowed_private_relay_v4(&self, addr: &SocketAddr) -> bool {
+        if !self.allow_private_relay_addrs() {
+            return false;
+        }
+        match canonical_socket_addr(*addr).ip() {
+            IpAddr::V4(ip) => {
+                ip.is_private()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(ip))
+            }
+            IpAddr::V6(_) => false,
+        }
+    }
+
+    /// Select which confirmed UDP leg (`Direct` vs `PeerRelay`) should carry WireGuard packets for
+    /// `peer` as of `now`, updating anti-flap hysteresis state.
+    pub fn select_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
+        let policy = self.path_policy();
+        let relay_cost_override = self.relay_cost_permille();
+
+        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality)> =
+            if policy.allows_direct() {
+                let paths = lock(&self.paths);
+                paths.get(peer).and_then(|pp| {
+                    let (addr, local_ip) = pp.best_addr_and_local_ip(now)?;
+                    let allow_gso = !pp.candidate_gso_disabled(addr);
+                    let quality = pp.best_quality(now).unwrap_or_default();
+                    Some((addr, local_ip, allow_gso, quality))
+                })
+            } else {
+                None
+            };
+
+        let relay_snap: Option<(SocketAddr, u32, ProbeQuality)> = {
+            let relay = lock(&self.relay_paths);
+            relay.get(peer).and_then(|rp| {
+                let (addr, vni) = rp.usable(now)?;
+                let quality = rp.usable_quality(now).unwrap_or_default();
+                Some((addr, vni, quality))
+            })
+        };
+
+        let mut active = lock(&self.active_udp_legs);
+        let prev = active.get(peer).copied();
+        let chosen = choose_udp_leg(
+            policy,
+            relay_cost_override,
+            direct_snap.map(|(_, _, _, q)| q),
+            relay_snap.map(|(_, _, q)| q),
+            prev,
+        );
+        match chosen {
+            Some(leg) => {
+                active.insert(*peer, leg);
+            }
+            None => {
+                active.remove(peer);
+            }
+        }
+        drop(active);
+
+        match chosen? {
+            ActiveUdpLeg::Direct => {
+                let (addr, local_ip, allow_gso, _) = direct_snap?;
+                Some(SelectedUdpLeg::Direct {
+                    addr,
+                    local_ip,
+                    allow_gso,
+                })
+            }
+            ActiveUdpLeg::PeerRelay => {
+                let (addr, vni, _) = relay_snap?;
+                Some(SelectedUdpLeg::PeerRelay { addr, vni })
+            }
+        }
+    }
+
+    /// Whether `peer` currently has a usable UDP path (`Direct` or `PeerRelay`) under the active
+    /// [`PathPolicy`]. Used by `RouteUpdater` / `DirectManager` to route WireGuard via `MagicSock`
+    /// instead of DERP.
+    pub fn has_udp_path(&self, peer: &DiscoPublicKey) -> bool {
+        self.select_udp_leg(peer, Instant::now()).is_some()
+    }
+
+    /// Live summary of `peer`'s active UDP leg (`Direct` or `PeerRelay`), including EWMA RTT,
+    /// rolling probe loss percentage, and effective quality/cost score.
+    pub fn peer_udp_path_summary(&self, peer: &DiscoPublicKey) -> Option<PeerUdpPathSummary> {
+        let now = Instant::now();
+        let policy = self.path_policy();
+        let relay_cost_override = self.relay_cost_permille();
+        let leg = self.select_udp_leg(peer, now)?;
+        match leg {
+            SelectedUdpLeg::Direct { addr, .. } => {
+                let q = lock(&self.paths)
+                    .get(peer)
+                    .and_then(|pp| pp.best_quality(now))?;
+                let ewma_rtt = q.ewma_rtt().unwrap_or(Duration::ZERO);
+                let score = q
+                    .effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0)
+                    .unwrap_or(0);
+                Some(PeerUdpPathSummary {
+                    leg: ActiveUdpLeg::Direct,
+                    addr,
+                    vni: None,
+                    ewma_rtt,
+                    loss_pct: q.loss_pct(),
+                    effective_score_ms: score,
+                })
+            }
+            SelectedUdpLeg::PeerRelay { addr, vni } => {
+                let q = lock(&self.relay_paths)
+                    .get(peer)
+                    .and_then(|rp| rp.usable_quality(now))?;
+                let ewma_rtt = q.ewma_rtt().unwrap_or(Duration::ZERO);
+                let (def_cost, hop) = match policy {
+                    PathPolicy::RelayPreferred => (650, 0),
+                    _ => (DEFAULT_RELAY_COST_PERMILLE, DEFAULT_RELAY_HOP_OVERHEAD_MS),
+                };
+                let score = q
+                    .effective_score_ms(relay_cost_override.unwrap_or(def_cost), hop)
+                    .unwrap_or(0);
+                Some(PeerUdpPathSummary {
+                    leg: ActiveUdpLeg::PeerRelay,
+                    addr,
+                    vni: Some(vni),
+                    ewma_rtt,
+                    loss_pct: q.loss_pct(),
+                    effective_score_ms: score,
+                })
+            }
+        }
+    }
+
+    /// Whether `peer` is active, lacks a trusted `PeerRelay` path, and wants an outbound relay
+    /// allocation right now (because direct UDP is unconfirmed, degraded by packet loss / high RTT,
+    /// or `PathPolicy` prefers/requires relay).
+    pub fn wants_relay_standby(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        if self.only_tcp_443() || !self.is_peer_active(peer, now) {
+            return false;
+        }
+        if lock(&self.relay_paths)
+            .get(peer)
+            .and_then(|rp| rp.usable(now))
+            .is_some()
+        {
+            return false;
+        }
+        let policy = self.path_policy();
+        if policy.always_wants_relay_standby() {
+            return true;
+        }
+        let direct_q = lock(&self.paths)
+            .get(peer)
+            .and_then(|pp| pp.best_quality(now));
+        match direct_q {
+            None => true,
+            Some(q) => policy == PathPolicy::Auto && q.is_degraded(),
+        }
+    }
+
+    /// Mint and seal an `AllocateUDPRelayEndpointRequest` (`0x08`) to `relay_server_disco` over
+    /// DERP for `[our_disco, target_peer_disco]`, recording the pending allocation so the matching
+    /// `0x09` response triggers our 3-way bind handshake and queues a `CallMeMaybeVia` (`0x07`) to
+    /// `target_peer_node`.
+    ///
+    /// Returns `Ok(None)` when an allocation attempt for `target_peer_disco` is still within its
+    /// cooldown window or the pending table is full.
+    pub fn prepare_relay_alloc_request(
+        &self,
+        relay_server_disco: DiscoPublicKey,
+        target_peer_disco: DiscoPublicKey,
+        target_peer_node: NodePublicKey,
+        target_peer_region: Option<u32>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let our_pub = self.our_disco.public_key();
+        if target_peer_disco == our_pub || relay_server_disco == our_pub {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let generation = {
+            let mut st = lock(&self.relay_alloc);
+            st.prune(now);
+            if st.pending_by_gen.len() >= MAX_PENDING_RELAY_ALLOCS {
+                return Ok(None);
+            }
+            if st
+                .last_attempt_by_target
+                .get(&target_peer_disco)
+                .is_some_and(|last| now.saturating_duration_since(*last) < RELAY_ALLOC_COOLDOWN)
+            {
+                return Ok(None);
+            }
+            let generation = self.next_handshake_generation();
+            st.last_attempt_by_target.insert(target_peer_disco, now);
+            st.pending_by_gen.insert(
+                generation,
+                PendingRelayAlloc {
+                    relay_server_disco,
+                    target_peer_disco,
+                    target_peer_node,
+                    target_peer_region,
+                    sent_at: now,
+                },
+            );
+            generation
+        };
+
+        let frame = disco::seal_allocate_relay_request(
+            &self.our_disco,
+            &relay_server_disco,
+            [our_pub, target_peer_disco],
+            generation,
+        )?;
+        Ok(Some(frame))
+    }
+
+    /// Handle an inbound `AllocateUDPRelayEndpointRequest` (`0x08`) arriving over DERP when this
+    /// node runs a [`UdpRelayServer`].
+    pub(super) fn handle_allocate_relay_request(
+        &self,
+        sender: DiscoPublicKey,
+        client_disco: [DiscoPublicKey; 2],
+        generation: u32,
+        src: DerpSource,
+    ) -> RelayedDisco {
+        if !self.derp_sender_is_relay_capable(&src.node_key)
+            || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
+        {
+            return RelayedDisco::Consumed;
+        }
+        let [a, b] = client_disco;
+        if a == b || (a != sender && b != sender) {
+            return RelayedDisco::Consumed;
+        }
+        let other = if a == sender { b } else { a };
+        if !self.disco_sender_is_member(&other) {
+            return RelayedDisco::Consumed;
+        }
+        let Some(srv) = self.relay_server() else {
+            return RelayedDisco::Consumed;
+        };
+        let authorized = self
+            .relay_alloc_authorizer
+            .as_ref()
+            .is_some_and(|auth| auth(&src.node_key, &client_disco));
+        if !authorized {
+            tracing::debug!(
+                requester = %src.node_key,
+                "refusing udp relay endpoint allocation: requester lacks tailscale.com/cap/relay grant"
+            );
+            return RelayedDisco::Consumed;
+        }
+        let Some(endpoint) = srv.allocate_endpoint(client_disco) else {
+            return RelayedDisco::Consumed;
+        };
+        match disco::seal_allocate_relay_response(&self.our_disco, &sender, generation, &endpoint) {
+            Ok(frame) => RelayedDisco::Reply {
+                to: src.node_key,
+                frame,
+            },
+            Err(e) => {
+                tracing::debug!(error = %e, "sealing allocate-udp-relay-endpoint response failed");
+                RelayedDisco::Consumed
+            }
+        }
+    }
+
+    /// Handle an inbound `AllocateUDPRelayEndpointResponse` (`0x09`) arriving over DERP for a
+    /// pending allocation request we initiated.
+    pub(super) async fn handle_allocate_relay_response(
+        &self,
+        sender: DiscoPublicKey,
+        generation: u32,
+        endpoint: RelayServerEndpoint,
+        src: DerpSource,
+    ) {
+        if !self.derp_sender_is_relay_capable(&src.node_key)
+            || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let pending = {
+            let mut st = lock(&self.relay_alloc);
+            st.prune(now);
+            st.pending_by_gen.remove(&generation)
+        };
+        let Some(pending) = pending else {
+            tracing::trace!(
+                %sender,
+                generation,
+                "dropping unsolicited or expired AllocateUDPRelayEndpointResponse"
+            );
+            return;
+        };
+        if pending.relay_server_disco != sender || endpoint.server_disco != sender {
+            tracing::debug!(
+                %sender,
+                expected = %pending.relay_server_disco,
+                "dropping AllocateUDPRelayEndpointResponse: server disco key mismatch"
+            );
+            return;
+        }
+        if !endpoint.is_for_pair(&self.our_disco.public_key(), &pending.target_peer_disco) {
+            tracing::debug!(
+                %sender,
+                "dropping AllocateUDPRelayEndpointResponse: client_disco pair mismatch"
+            );
+            return;
+        }
+
+        // Start our own 3-way Geneve bind handshake against the allocated relay endpoint first.
+        self.start_relay_handshake(pending.target_peer_disco, endpoint.clone())
+            .await;
+
+        // Seal `CallMeMaybeVia` (0x07) to the remote peer and queue it for DERP delivery.
+        let Ok(frame) =
+            disco::seal_call_me_maybe_via(&self.our_disco, &pending.target_peer_disco, &endpoint)
+        else {
+            return;
+        };
+        {
+            let mut st = lock(&self.relay_alloc);
+            if st.ready_via.len() >= MAX_READY_VIA_ANNOUNCEMENTS {
+                st.ready_via.pop_front();
+            }
+            st.ready_via.push_back(ViaAnnouncement {
+                target_node: pending.target_peer_node,
+                target_region: pending.target_peer_region,
+                frame,
+            });
+        }
+        self.via_ready_notify.notify_one();
+    }
+
+    /// Notifier signalled whenever a fresh [`ViaAnnouncement`] is queued for DERP transmission.
+    pub fn via_ready_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.via_ready_notify)
+    }
+
+    /// Drain all queued [`ViaAnnouncement`]s produced by completed relay allocations.
+    pub fn drain_via_announcements(&self) -> Vec<ViaAnnouncement> {
+        let mut st = lock(&self.relay_alloc);
+        st.ready_via.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_direct_sample_for_test(
+        &self,
+        peer: DiscoPublicKey,
+        addr: SocketAddr,
+        rtt: Duration,
+        losses: usize,
+    ) {
+        let now = Instant::now();
+        let mut paths = lock(&self.paths);
+        let pp = paths.entry(peer).or_default();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, addr, now);
+        pp.note_pong_from(tx, addr, now + rtt, peer);
+        for _ in 0..losses {
+            pp.note_candidate_loss(addr);
+        }
+    }
+}

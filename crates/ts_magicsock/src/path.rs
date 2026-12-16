@@ -29,7 +29,7 @@ use std::{
 
 use ts_keys::DiscoPublicKey;
 
-use crate::disco::TxId;
+use crate::{disco::TxId, quality::ProbeQuality};
 
 /// How long a confirmed best path is trusted before it must be re-validated by a new pong.
 ///
@@ -243,6 +243,8 @@ struct Candidate {
     /// `EMSGSIZE`, `EOPNOTSUPP`, or path-specific `EINVAL`), avoiding repeated failing `sendmsg`
     /// syscalls on software interfaces like PPPoE without disabling GSO for other peers/paths.
     gso_disabled: bool,
+    /// Rolling EWMA RTT + 8-probe delivery bitmap for this candidate endpoint.
+    quality: ProbeQuality,
 }
 
 /// The outcome of adding learned candidates: the addresses now in the candidate set, and the
@@ -260,6 +262,7 @@ pub struct LearnedCandidates {
 struct InFlight {
     to: SocketAddr,
     sent: Instant,
+    track_loss: bool,
 }
 
 /// Tracks all candidate paths to a single peer and which one is currently best.
@@ -493,6 +496,15 @@ impl PeerPaths {
             return Vec::new();
         }
         self.candidates_to_ping(now)
+    }
+
+    /// Clear per-candidate discovery ping cooldowns so the next pinger tick probes direct
+    /// candidates immediately (e.g. after leaving `PathPolicy::RelayOnly`).
+    pub fn reset_ping_floors(&mut self) {
+        self.last_full_ping = None;
+        for cand in self.candidates.values_mut() {
+            cand.last_ping = None;
+        }
     }
 
     /// Drop the confirmed best path and its trust, **keeping the candidate set**. Used on a socket
@@ -786,13 +798,47 @@ impl PeerPaths {
     /// ping cycle, forever. A genuinely-late pong for a pruned tx_id is simply treated as
     /// unsolicited (`note_pong` returns `None`), which is correct — we've already given up on it.
     pub fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
-        self.in_flight
-            .retain(|_, inflight| sent.saturating_duration_since(inflight.sent) < PING_TIMEOUT);
-        self.in_flight.insert(tx_id, InFlight { to, sent });
+        self.note_ping_sent_tracked(tx_id, to, sent, true);
+    }
+
+    /// Record an outbound disco ping, optionally suppressing loss attribution (used for secondary
+    /// `inactive_disco` fallback probes so an unused secondary key does not count as path loss).
+    pub fn note_ping_sent_tracked(
+        &mut self,
+        tx_id: TxId,
+        to: SocketAddr,
+        sent: Instant,
+        track_loss: bool,
+    ) {
+        self.prune_expired_pings(sent);
+        self.in_flight.insert(
+            tx_id,
+            InFlight {
+                to,
+                sent,
+                track_loss,
+            },
+        );
         // Stamp the candidate's last-ping time so the per-candidate `DISCO_PING_INTERVAL` discovery
         // floor measures from send (matching Go's `st.lastPing = now`). A ping to an address not yet
         // in the candidate set (shouldn't happen on the discovery path) creates a default entry.
         self.candidates.entry(to).or_default().last_ping = Some(sent);
+    }
+
+    /// Prune in-flight probes older than `PING_TIMEOUT` and attribute losses to their target
+    /// candidates.
+    pub fn prune_expired_pings(&mut self, now: Instant) {
+        let candidates = &mut self.candidates;
+        self.in_flight.retain(|_, inflight| {
+            let alive = now.saturating_duration_since(inflight.sent) < PING_TIMEOUT;
+            if !alive
+                && inflight.track_loss
+                && let Some(cand) = candidates.get_mut(&inflight.to)
+            {
+                cand.quality.record_loss();
+            }
+            alive
+        });
     }
 
     /// Record a pong for `tx_id` received from `from`. Returns the measured latency if the tx id
@@ -815,11 +861,12 @@ impl PeerPaths {
         // confirms the address we pinged. Kept in the signature for the caller's recv path, and so
         // the deliberate non-use is documented at the boundary rather than silently dropped.
         let _ = from;
-        let InFlight { to, sent } = self.in_flight.remove(&tx_id)?;
+        let InFlight { to, sent, .. } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
 
         let cand = self.candidates.entry(to).or_default();
         cand.latency = Some(latency);
+        cand.quality.record_pong(latency);
 
         self.recompute_best(now, to);
         Some(latency)
@@ -883,7 +930,11 @@ impl PeerPaths {
     }
 
     /// Record or clear the sticky `local_ip` associated with candidate `addr`.
-    pub fn set_candidate_local_ip(&mut self, addr: SocketAddr, local_ip: Option<core::net::IpAddr>) {
+    pub fn set_candidate_local_ip(
+        &mut self,
+        addr: SocketAddr,
+        local_ip: Option<core::net::IpAddr>,
+    ) {
         let Some(cand) = self.candidates.get_mut(&addr) else {
             return;
         };
@@ -944,6 +995,23 @@ impl PeerPaths {
         // rather than assume, so a future change to `best` selection can't silently desync.
         let latency = self.candidates.get(&best).and_then(|c| c.latency)?;
         Some((best, latency))
+    }
+
+    /// Rolling quality metrics (`ProbeQuality`) for the currently trusted best direct address, if any.
+    pub fn best_quality(&self, now: Instant) -> Option<ProbeQuality> {
+        let best = self.best_addr(now)?;
+        self.candidates.get(&best).map(|c| c.quality)
+    }
+
+    /// Record an explicit synthetic loss sample against `addr` (used by deterministic smart-path
+    /// failover unit tests).
+    #[cfg(test)]
+    pub(crate) fn note_candidate_loss(&mut self, addr: SocketAddr) {
+        self.candidates
+            .entry(addr)
+            .or_default()
+            .quality
+            .record_loss();
     }
 
     /// Whether the best path warrants a re-ping. Fires once the path is within

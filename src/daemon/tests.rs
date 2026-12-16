@@ -16,6 +16,9 @@ fn test_peer(name: &str, ip: IpAddr, subnet: Option<ipnet::IpNet>) -> keelscale_
         last_seen: None,
         cur_addr: None,
         relay: Some("sin".to_string()),
+        peer_relay: None,
+        path_rtt_ms: None,
+        path_loss_pct: None,
         allowed_routes: allowed,
         is_exit_node: false,
         ssh_host_keys: Vec::new(),
@@ -965,27 +968,98 @@ nameserver 2001:4860:4860::8888
 fn classify_icmp_ping_path_reports_direct_icmp_without_unknown_derp() {
     let ep: SocketAddr = "[2001:db8:10::1]:41641".parse().unwrap();
     assert_eq!(
-        classify_icmp_ping_path(Some(ep), None),
-        (Some("[2001:db8:10::1]:41641".to_string()), None, "icmp")
+        classify_icmp_ping_path(Some(ep), None, None),
+        (
+            Some("[2001:db8:10::1]:41641".to_string()),
+            None,
+            None,
+            "icmp"
+        )
     );
     assert_eq!(
-        classify_icmp_ping_path(Some(ep), Some("r1".to_string())),
-        (Some("[2001:db8:10::1]:41641".to_string()), None, "icmp")
+        classify_icmp_ping_path(Some(ep), None, Some("r1".to_string())),
+        (
+            Some("[2001:db8:10::1]:41641".to_string()),
+            None,
+            None,
+            "icmp"
+        )
     );
     assert_eq!(
-        classify_icmp_ping_path(None, Some("r1".to_string())),
-        (None, Some("r1".to_string()), "derp+icmp")
+        classify_icmp_ping_path(
+            None,
+            Some("198.51.100.7:40000:vni:42".to_string()),
+            Some("r1".to_string())
+        ),
+        (
+            None,
+            Some("198.51.100.7:40000:vni:42".to_string()),
+            None,
+            "peer-relay+icmp"
+        )
     );
     assert_eq!(
-        classify_icmp_ping_path(None, None),
-        (None, None, "derp+icmp")
+        classify_icmp_ping_path(None, None, Some("r1".to_string())),
+        (None, None, Some("r1".to_string()), "derp+icmp")
     );
     assert_eq!(
-        format_ping_timeout_path(Some(ep), None),
+        classify_icmp_ping_path(None, None, None),
+        (None, None, None, "derp+icmp")
+    );
+    assert_eq!(
+        format_ping_timeout_path(Some(ep), None, None),
         "direct=[2001:db8:10::1]:41641"
     );
-    assert_eq!(format_ping_timeout_path(None, Some("r1")), "relay=r1");
-    assert_eq!(format_ping_timeout_path(None, None), "relay=unknown");
+    assert_eq!(
+        format_ping_timeout_path(None, Some("198.51.100.7:40000:vni:42"), Some("r1")),
+        "peer-relay=198.51.100.7:40000:vni:42"
+    );
+    assert_eq!(format_ping_timeout_path(None, None, Some("r1")), "relay=r1");
+    assert_eq!(format_ping_timeout_path(None, None, None), "relay=unknown");
+}
+
+#[test]
+fn relay_and_smart_path_pref_validation_enforces_bounds_and_blocks_ssrf_addrs() {
+    assert_eq!(
+        validate_exit_node_target_with_pref("auto", None).unwrap(),
+        (keelscale_engine::ExitNodeSelector::Auto, "auto".to_string())
+    );
+    assert_eq!(
+        validate_exit_node_target_with_pref("AUTO", None).unwrap(),
+        (keelscale_engine::ExitNodeSelector::Auto, "auto".to_string())
+    );
+    assert_eq!(
+        parse_path_policy_arg("relay-preferred").unwrap(),
+        keelscale_engine::PathPolicy::RelayPreferred
+    );
+    assert!(parse_path_policy_arg("bogus").is_err());
+    assert_eq!(validate_relay_cost_permille(1150).unwrap(), 1150);
+    assert!(validate_relay_cost_permille(99).is_err());
+    assert!(validate_relay_cost_permille(10_001).is_err());
+
+    let ok_eps = parse_relay_static_endpoints_arg(&[
+        "198.51.100.9:40000".to_string(),
+        "[2001:db8::9]:40000".to_string(),
+        "198.51.100.9:40000".to_string(),
+    ])
+    .unwrap();
+    assert_eq!(ok_eps.len(), 2);
+
+    for bad in [
+        "127.0.0.1:40000",
+        "0.0.0.0:40000",
+        "169.254.169.254:40000",
+        "100.64.0.1:40000",
+        "[::1]:40000",
+        "[fe80::1]:40000",
+        "[fd7a:115c:a1e0::1]:40000",
+        "198.51.100.9:0",
+    ] {
+        assert!(
+            parse_relay_static_endpoints_arg(&[bad.to_string()]).is_err(),
+            "{bad} must be rejected as a relay static endpoint"
+        );
+    }
 }
 
 #[test]

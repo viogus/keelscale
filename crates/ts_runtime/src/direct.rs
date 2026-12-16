@@ -40,6 +40,9 @@ use crate::{
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+mod relay_driver;
+pub use self::relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths};
+
 /// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
 /// the key we are currently sending to.
 ///
@@ -329,6 +332,9 @@ pub struct DirectManager {
     /// [`run_discovery_on_traffic`] task; held here so departed peers can be pruned from it on each
     /// netmap.
     peer_activity: PeerActivity,
+    self_node: Arc<RwLock<Option<ts_control::Node>>>,
+    disco_private: ts_keys::DiscoPrivateKey,
+    enable_ipv6: bool,
     /// The NAT port-mapper driver's handle, when the port mapper runs (see [`crate::portmap`]).
     /// Rebinds invalidate through it synchronously; `re_stun`, the first peer and a lifted
     /// `only-tcp-443` kick it.
@@ -431,12 +437,10 @@ impl DirectManager {
         self.sock.clone()
     }
 
-    /// Of the given peers, return those that currently have a trusted direct path — the key set of
-    /// [`best_addrs`](Self::best_addrs). A peer is included only if its disco key is known and
-    /// [`MagicSock::best_addr`] returns `Some` for it right now (live query — never cached — so trust
-    /// expiry downgrades immediately).
+    /// Of the given peers, return those that currently have a trusted UDP path (`Direct` or
+    /// `PeerRelay`) under the active `PathPolicy`.
     pub fn peers_with_direct_path(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
-        self.best_addrs(ids).into_keys().collect()
+        relay_driver::peers_with_udp_path(self.sock.as_deref(), &self.peer_db, ids)
     }
 
     /// Current reflexive (STUN / pong-learned) public endpoints reported by the bound MagicSock.
@@ -687,6 +691,52 @@ impl Message<ReStun> for DirectManager {
     }
 }
 
+impl Message<PeerUdpPaths> for DirectManager {
+    type Reply = HashMap<PeerId, ts_magicsock::PeerUdpPathSummary>;
+
+    async fn handle(
+        &mut self,
+        msg: PeerUdpPaths,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        relay_driver::peer_udp_paths(self.sock.as_deref(), &self.peer_db, msg.ids)
+    }
+}
+
+impl Message<ConfigurePathPolicy> for DirectManager {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: ConfigurePathPolicy, _ctx: &mut Context<Self, Self::Reply>) {
+        if let Some(sock) = self.sock.as_ref() {
+            sock.set_path_policy(msg.policy);
+            sock.set_relay_cost_permille(msg.relay_cost_permille);
+            sock.set_allow_private_relay_addrs(msg.allow_private_relay_addrs);
+        }
+    }
+}
+
+impl Message<ConfigureRelayServer> for DirectManager {
+    type Reply = (Result<(), std::io::Error>,);
+
+    async fn handle(
+        &mut self,
+        msg: ConfigureRelayServer,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let Some(sock) = self.sock.as_ref() else {
+            return (Ok(()),);
+        };
+        (relay_driver::apply_relay_server_config(
+            sock,
+            &self.disco_private,
+            self.enable_ipv6,
+            msg.port,
+            msg.static_endpoints,
+        )
+        .await,)
+    }
+}
+
 /// Ask the direct manager for the port mapper's client, when it runs: the runtime releases its
 /// router rules on shutdown through it and reads its state for status.
 #[cfg(feature = "portmapper")]
@@ -800,17 +850,13 @@ fn peer_cap_version_of(
 /// single panic while a writer held this lock must not poison it and cascade-kill the pinger, the
 /// binding verifier, and the relayed-disco demux — that would take the dataplane down instead of
 /// failing closed to DERP.
-fn poisoned_read(
-    lock: &RwLock<Option<Arc<PeerDb>>>,
-) -> std::sync::RwLockReadGuard<'_, Option<Arc<PeerDb>>> {
+fn poisoned_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Write-lock counterpart of [`poisoned_read`]. Same rationale: recover the inner snapshot rather
 /// than let one panicking writer poison the lock and cascade-kill every reader.
-fn poisoned_write(
-    lock: &RwLock<Option<Arc<PeerDb>>>,
-) -> std::sync::RwLockWriteGuard<'_, Option<Arc<PeerDb>>> {
+fn poisoned_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -1881,6 +1927,9 @@ impl Actor for DirectManager {
 
         let peer_db: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
         let peer_db_gen = Arc::new(AtomicU64::new(0));
+        let self_node: Arc<RwLock<Option<ts_control::Node>>> = Default::default();
+        let disco_private = env.keys.disco_keys.private.clone();
+        let enable_ipv6 = env.enable_ipv6;
         // Off until control says otherwise: the attribute is a debugging escape hatch, and its
         // absence is the quiet (idle-stops-the-sweep) default.
         let force_background_stun = Arc::new(AtomicBool::new(false));
@@ -1916,6 +1965,11 @@ impl Actor for DirectManager {
         let cap_db = peer_db.clone();
         let peer_cap_version: PeerCapVersionLookup =
             Arc::new(move |node_key| peer_cap_version_of(&cap_db, node_key));
+        let relay_alloc_authorizer = relay_driver::build_relay_alloc_authorizer(
+            peer_db.clone(),
+            self_node.clone(),
+            env.cap_grants_rx.clone(),
+        );
 
         // Bind the direct underlay UDP socket. A bind failure is transient/environmental (e.g. no
         // ephemeral ports available); rather than panicking the actor we degrade to **DERP-only**
@@ -1944,7 +1998,8 @@ impl Actor for DirectManager {
             Ok(sock) => Arc::new(
                 sock.with_enable_ipv6(env.enable_ipv6)
                     .with_binding_verifier(binding_verifier)
-                    .with_peer_cap_version(peer_cap_version),
+                    .with_peer_cap_version(peer_cap_version)
+                    .with_relay_alloc_authorizer(relay_alloc_authorizer),
             ),
             Err(e) => {
                 tracing::error!(
@@ -1961,6 +2016,9 @@ impl Actor for DirectManager {
                     stun_cursor,
                     force_background_stun,
                     peer_activity: env.peer_activity.clone(),
+                    self_node,
+                    disco_private,
+                    enable_ipv6,
                     #[cfg(feature = "portmapper")]
                     portmap: None,
                     tasks,
@@ -2070,6 +2128,15 @@ impl Actor for DirectManager {
         // Clone for the struct field (the on-demand STUN sweep in `RebindAndReprobe` needs it)
         // before `run_call_me_maybe` consumes the original.
         let multiderp_for_field = multiderp.clone();
+        tasks.spawn(relay_driver::run_relay_allocator(
+            sock.clone(),
+            peer_db.clone(),
+            self_node.clone(),
+            env.cap_grants_rx.clone(),
+            env.exit_node_rx.clone(),
+            multiderp.clone(),
+            env.shutdown.clone(),
+        ));
         tasks.spawn(run_call_me_maybe(
             sock.clone(),
             peer_db.clone(),
@@ -2115,6 +2182,9 @@ impl Actor for DirectManager {
             stun_cursor,
             force_background_stun,
             peer_activity: env.peer_activity.clone(),
+            self_node,
+            disco_private,
+            enable_ipv6,
             #[cfg(feature = "portmapper")]
             portmap,
             tasks,
@@ -2195,6 +2265,9 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         msg: Arc<ts_control::StateUpdate>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if let Some(node) = msg.node.as_ref() {
+            *poisoned_write(&self.self_node) = Some(node.clone());
+        }
         apply_self_node_knobs(
             msg.node.as_ref(),
             &self.force_background_stun,

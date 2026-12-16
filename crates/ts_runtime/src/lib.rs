@@ -21,6 +21,8 @@ use crate::{
 
 /// Pure-Tokio internal actor and typed message-bus runtime.
 pub mod actor;
+/// Quality and cost-aware automatic exit-node selection (`--exit-node=auto`).
+pub mod auto_exit;
 
 /// Pcap stream framer for debug packet capture (`CapturePcap`).
 pub mod capture;
@@ -81,6 +83,7 @@ pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
 pub use status::{NetcheckReport, RegionLatency, Status, StatusNode, WhoIs};
 pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{AclDropRecord, CaptureHook, CapturePath};
+pub use ts_magicsock::{ActiveUdpLeg, PathPolicy};
 
 use crate::peer_tracker::PeerTracker;
 
@@ -335,7 +338,7 @@ impl Runtime {
         // outlives both actors; `None` until the first home is chosen.
         let (home_region_tx, home_region_rx) = watch::channel::<Option<ts_derp::RegionId>>(None);
 
-        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_region_rx));
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_region_rx.clone()));
         security.watch(&multiderp);
         security.ready(&multiderp).await?;
 
@@ -345,6 +348,44 @@ impl Runtime {
         let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
         security.watch(&direct);
         security.ready(&direct).await?;
+        let initial_path_policy = config
+            .path_policy
+            .as_deref()
+            .map(|s| s.parse::<PathPolicy>())
+            .transpose()
+            .map_err(|_| Error {
+                kind: ErrorKind::ReplyErr,
+                message_ty: Some("PathPolicy"),
+                target_actor: None,
+            })?
+            .unwrap_or_default();
+        direct
+            .ask(direct::ConfigurePathPolicy {
+                policy: initial_path_policy,
+                relay_cost_permille: config.relay_cost_permille,
+                allow_private_relay_addrs: config.allow_private_relay_addrs,
+            })
+            .await?;
+        if config.relay_server_port.is_some_and(|p| p != 0)
+            && let Err(e) = direct
+                .ask(direct::ConfigureRelayServer {
+                    port: config.relay_server_port,
+                    static_endpoints: config.relay_server_static_endpoints.clone(),
+                })
+                .await?
+                .0
+        {
+            tracing::error!(
+                error = %e,
+                port = ?config.relay_server_port,
+                "failed to bind built-in UDP peer relay server"
+            );
+            return Err(Error {
+                kind: ErrorKind::ReplyErr,
+                message_ty: Some("ConfigureRelayServer"),
+                target_actor: None,
+            });
+        }
         #[cfg(feature = "portmapper")]
         let portmap = portmap::PortmapRelease::new(direct.ask(direct::PortmapClient).await?);
 
@@ -379,14 +420,16 @@ impl Runtime {
             netstack_id,
             forwarder_id,
             active_exit_tx,
+            pref_cells.auto_exit,
+            home_region_rx,
             is_tun_mode,
         ));
         security.watch(&route_updater);
         security.ready(&route_updater).await?;
-        // The packet-filter updater also surfaces the retained cap-grants (for flow-scoped WhoIs)
-        // through a `watch` cell whose receiver the `Runtime` holds — the bus has no replay, so a
-        // `watch` is how `Runtime::whois` reads the current grants on demand.
-        let (cap_grants_tx, cap_grants_rx) = watch::channel(Default::default());
+        // The packet-filter updater also surfaces the retained cap-grants (for flow-scoped WhoIs
+        // and `tailscale.com/cap/relay` Peer Relay authorization) through the shared `Env`
+        // `watch` cell (`pref_cells.cap_grants` -> `env.cap_grants_rx`).
+        let cap_grants_rx = env.cap_grants_rx.clone();
         // The live compiled filter for the peerAPI DoH source gate. Created here — before either
         // actor spawns — so the updater (sole writer) and the MagicDNS responder (reader, which
         // hands the receiver to its peerAPI server task) share one cell no matter which `on_start`
@@ -397,7 +440,7 @@ impl Runtime {
         let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
         let packetfilter = packetfilter::PacketfilterUpdater::spawn((
             env.clone(),
-            cap_grants_tx,
+            pref_cells.cap_grants,
             live_filter_tx,
             invalid_filter_tx,
         ));
@@ -878,9 +921,9 @@ impl RuntimeQueryHandle {
             .await?;
 
         let ids: Vec<ts_transport::PeerId> = peers_with_ids.iter().map(|(id, _)| *id).collect();
-        let best_addrs = match self.direct.upgrade() {
+        let udp_paths = match self.direct.upgrade() {
             Some(direct) => direct
-                .ask(direct::BestAddrs { ids: ids.clone() })
+                .ask(direct::PeerUdpPaths { ids: ids.clone() })
                 .await
                 .unwrap_or_default(),
             None => Default::default(),
@@ -888,7 +931,7 @@ impl RuntimeQueryHandle {
 
         let relay_ids: Vec<ts_transport::PeerId> = ids
             .into_iter()
-            .filter(|id| !best_addrs.contains_key(id))
+            .filter(|id| !udp_paths.contains_key(id))
             .collect();
         let relay_codes = if relay_ids.is_empty() {
             Default::default()
@@ -904,9 +947,22 @@ impl RuntimeQueryHandle {
 
         let peers = peers_with_ids
             .into_iter()
-            .map(|(id, mut node)| match best_addrs.get(&id).copied() {
-                Some(addr) => {
-                    node.cur_addr = Some(addr);
+            .map(|(id, mut node)| match udp_paths.get(&id).copied() {
+                Some(summary) => {
+                    node.path_rtt_ms =
+                        Some(u64::try_from(summary.ewma_rtt.as_millis()).unwrap_or(u64::MAX));
+                    node.path_loss_pct = Some(summary.loss_pct);
+                    match summary.leg {
+                        ts_magicsock::ActiveUdpLeg::Direct => {
+                            node.cur_addr = Some(summary.addr);
+                        }
+                        ts_magicsock::ActiveUdpLeg::PeerRelay => {
+                            node.peer_relay = Some(match summary.vni {
+                                Some(vni) => format!("{}:vni:{vni}", summary.addr),
+                                None => summary.addr.to_string(),
+                            });
+                        }
+                    }
                     node
                 }
                 None => {
@@ -1391,11 +1447,58 @@ impl Runtime {
         // Update the live cell every reader borrows from, retaining previous value for rollback if
         // TUN route programming rejects the change.
         let prev = self.exit_node_tx.send_replace(selector);
+        self.env.direct_path_changed.notify_one();
         if let Err(err) = self.sync_route_prefs().await {
             self.exit_node_tx.send_replace(prev);
+            self.env.direct_path_changed.notify_one();
             let _ = self.sync_route_prefs().await;
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Start, reconfigure, or stop the built-in Geneve UDP Peer Relay server at runtime and
+    /// update `Hostinfo.PeerRelay` at control without tearing down active WireGuard tunnels.
+    pub async fn set_relay_server(
+        &self,
+        port: Option<u16>,
+        static_endpoints: Vec<core::net::SocketAddr>,
+    ) -> Result<(), std::io::Error> {
+        self.direct
+            .ask(direct::ConfigureRelayServer {
+                port,
+                static_endpoints,
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .0?;
+        let enabled = port.is_some_and(|p| p != 0);
+        let _ = self
+            .control
+            .ask(control_runner::SetPeerRelay { enabled })
+            .await;
+        if enabled {
+            let _ = self.env.publish(derp_latency::MeasureNow).await;
+        }
+        Ok(())
+    }
+
+    /// Update UDP leg selection policy, relay cost multiplier, and RFC 1918 private relay
+    /// candidate admission at runtime, immediately triggering a route recompute.
+    pub async fn set_path_policy(
+        &self,
+        policy: PathPolicy,
+        relay_cost_permille: Option<u32>,
+        allow_private_relay_addrs: bool,
+    ) -> Result<(), Error> {
+        self.direct
+            .ask(direct::ConfigurePathPolicy {
+                policy,
+                relay_cost_permille,
+                allow_private_relay_addrs,
+            })
+            .await?;
+        self.env.direct_path_changed.notify_one();
         Ok(())
     }
 

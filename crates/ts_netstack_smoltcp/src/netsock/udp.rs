@@ -4,8 +4,8 @@ use core::{
     num::NonZeroUsize,
 };
 
-use bytes::Bytes;
 use crate::netcore::{HasChannel, Response, smoltcp::iface::SocketHandle};
+use bytes::Bytes;
 
 use crate::netcore::{DisplayExt, udp};
 
@@ -42,7 +42,11 @@ impl UdpSocket {
     }
 
     /// Send a packet to the given endpoint with the provided data.
-    pub async fn send_to(&self, endpoint: SocketAddr, data: &[u8]) -> Result<(), crate::netcore::Error> {
+    pub async fn send_to(
+        &self,
+        endpoint: SocketAddr,
+        data: &[u8],
+    ) -> Result<(), crate::netcore::Error> {
         self.request(udp::Command::Send {
             endpoint,
             local: None,
@@ -108,7 +112,10 @@ impl UdpSocket {
     }
 
     /// Receive a packet into the given buffer.
-    pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(SocketAddr, usize), crate::netcore::Error> {
+    pub async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(SocketAddr, usize), crate::netcore::Error> {
         let len = NonZeroUsize::new(buf.len()).ok_or(crate::netcore::Error::zero_buffer())?;
 
         let resp = self
@@ -164,7 +171,10 @@ impl UdpSocket {
         Ok((remote, n_copied))
     }
 
-    fn _udp_recv_bytes(&self, resp: Response) -> Result<(SocketAddr, Bytes), crate::netcore::Error> {
+    fn _udp_recv_bytes(
+        &self,
+        resp: Response,
+    ) -> Result<(SocketAddr, Bytes), crate::netcore::Error> {
         let (remote, _local, ret) = self._udp_recv_with_dst_bytes(resp)?;
         Ok((remote, ret))
     }

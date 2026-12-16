@@ -162,7 +162,10 @@ where
                             )
                         };
 
-                        (insert_val.expect("existing child replaced").into_value(), None)
+                        (
+                            insert_val.expect("existing child replaced").into_value(),
+                            None,
+                        )
                     }
                     RouteModification::Remove => {
                         let ret = node

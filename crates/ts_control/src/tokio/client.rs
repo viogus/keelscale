@@ -78,6 +78,8 @@ pub(super) struct CarriedNodeState {
     /// The hostname from the last `SetHostname` (Go `Hostinfo.Hostname`). `None` until the first
     /// one, which sends `config.hostname`.
     hostname: Option<String>,
+    /// Runtime `Hostinfo.PeerRelay` override from `SetPeerRelay`, if updated mid-session.
+    peer_relay: Option<bool>,
 }
 
 impl CarriedNodeState {
@@ -104,11 +106,19 @@ impl CarriedNodeState {
         builder: MapRequestBuilder<'a>,
         config: &'a crate::Config,
     ) -> MapRequestBuilder<'a> {
-        let mut builder = builder.routable_ips(self.current_routes(config));
+        let mut builder = builder
+            .routable_ips(self.current_routes(config))
+            .peer_relay(self.current_peer_relay(config));
         if let Some(hostname) = self.current_hostname(config) {
             builder = builder.hostname(hostname);
         }
         self.apply(builder)
+    }
+
+    /// Whether this node currently advertises `Hostinfo.PeerRelay`.
+    pub(super) fn current_peer_relay(&self, config: &crate::Config) -> bool {
+        self.peer_relay
+            .unwrap_or_else(|| config.relay_server_port.is_some_and(|p| p != 0))
     }
 
     /// The node's current routes: those from the last `SetRoutableIPs`, else the start-up ones.
@@ -483,6 +493,18 @@ impl AsyncControlClient {
         }
     }
 
+    /// Update this node's `Hostinfo.PeerRelay` flag at control mid-session without reconnecting.
+    #[tracing::instrument(skip_all, fields(map_url = %self.map_url(), enabled), level = "trace")]
+    pub async fn set_peer_relay(&mut self, enabled: bool) {
+        if let Err(e) = self
+            .command_tx
+            .send(Command::SetPeerRelay { enabled })
+            .await
+        {
+            tracing::error!(error = %e, "setting peer_relay");
+        }
+    }
+
     /// Request a node-key re-authentication on the live map-poll loop (Go `doLogin`): the loop
     /// rotates its node key (recording the prior key as `OldNodeKey`) and re-registers with the
     /// stored auth key, recovering a node whose key expired without tearing down the connection.
@@ -546,6 +568,8 @@ pub enum Command {
     /// there is no local/dataplane half; control reflects the new name on the next netmap. Every
     /// later map request carries it too, including those after a reconnect.
     SetHostname { hostname: String },
+    /// Update `Hostinfo.PeerRelay` mid-session (`keel set --relay-server-port`).
+    SetPeerRelay { enabled: bool },
     /// Re-authenticate after a node-key expiry: rotate the node key (recording the prior key as
     /// `OldNodeKey`) and re-register over the live connection, mirroring Go's `doLogin` (a fresh node
     /// key re-registered against `/machine/register` with the stored auth key). Carries no fields —
@@ -1678,6 +1702,7 @@ async fn poll_connection(
                     Command::SetEndpoints { .. } => PollPhase::SetEndpoints,
                     Command::SetRoutableIPs { .. } => PollPhase::SetRoutableIps,
                     Command::SetHostname { .. } => PollPhase::SetHostname,
+                    Command::SetPeerRelay { .. } => PollPhase::SetPeerRelay,
                     Command::Reauth => {
                         // A node-key rotation cannot be applied here: `run_once` only borrows
                         // `node_keys` `&`, while a rotation mutates it. Signal `run` (which OWNS the
@@ -1740,6 +1765,10 @@ fn record_side_command(command: &Command, carried: &mut CarriedNodeState) -> boo
         }
         Command::SetHostname { hostname } => {
             carried.hostname = Some(hostname.clone());
+            true
+        }
+        Command::SetPeerRelay { enabled } => {
+            carried.peer_relay = Some(*enabled);
             true
         }
         Command::Reauth => false,

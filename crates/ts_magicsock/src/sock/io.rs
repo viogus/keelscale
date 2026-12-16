@@ -19,51 +19,43 @@ impl MagicSock {
     /// one bound socket, so neither is a second egress.
     pub async fn send_wireguard(&self, peer: &DiscoPublicKey, data: &[u8]) -> Result<(), Error> {
         let m = crate::metrics::metrics();
-        let direct = {
-            let paths = lock(&self.paths);
-            paths
-                .get(peer)
-                .and_then(|pp| pp.best_addr_and_local_ip(Instant::now()))
-        };
-        if let Some((addr, local_ip)) = direct {
-            return match self.send_udp_for_peer(peer, data, addr, local_ip).await {
-                Ok(true) => {
-                    m.send_udp.inc();
-                    m.send_udp_bytes.add(data.len() as i64);
-                    Ok(())
+        let leg = self
+            .select_udp_leg(peer, Instant::now())
+            .ok_or(Error::NoPath)?;
+        match leg {
+            SelectedUdpLeg::Direct { addr, local_ip, .. } => {
+                match self.send_udp_for_peer(peer, data, addr, local_ip).await {
+                    Ok(true) => {
+                        m.send_udp.inc();
+                        m.send_udp_bytes.add(data.len() as i64);
+                        Ok(())
+                    }
+                    // Refused by the TCP-443-only gate. Report success-with-nothing-sent, exactly as
+                    // Go does (`sendUDPStd` returns `(false, nil)` and `endpoint.send` returns nil
+                    // with it).
+                    Ok(false) => Ok(()),
+                    Err(e) => {
+                        m.send_udp_error.inc();
+                        Err(e)
+                    }
                 }
-                // Refused by the TCP-443-only gate. Report success-with-nothing-sent, exactly as Go
-                // does (`sendUDPStd` returns `(false, nil)` and `endpoint.send` returns nil with
-                // it): the path is not marked bad, `send_udp_error` does not move, and the caller
-                // does not log a send failure. The peer moves to DERP as soon as its trust window
-                // lapses — within `TRUST_DURATION`, because the disco pings that would refresh it
-                // are refused by the same gate — and the datagrams in that window are the ones
-                // upstream drops too.
-                Ok(false) => Ok(()),
-                Err(e) => {
-                    m.send_udp_error.inc();
-                    Err(e)
-                }
-            };
-        }
-
-        let (addr, vni) = self.relay_path(peer).ok_or(Error::NoPath)?;
-        // Relayed data carries the Geneve WireGuard protocol and never the control bit: the relay
-        // server forwards it to the peer rather than terminating it.
-        let wire = disco::geneve_encap_wireguard(vni, data);
-        match self.send_relay_datagram(&wire, addr).await {
-            Ok(true) => {
-                m.send_peer_relay.inc();
-                m.send_peer_relay_bytes.add(data.len() as i64);
-                Ok(())
             }
-            // Refused by the same gate — a relay leg is UDP too, and in Go it goes through the very
-            // same `sendUDP` chokepoint (its `isGeneveEncap` argument changes the framing, not the
-            // refusal). Same silent shape as the direct leg above.
-            Ok(false) => Ok(()),
-            Err(e) => {
-                m.send_udp_error.inc();
-                Err(e)
+            SelectedUdpLeg::PeerRelay { addr, vni } => {
+                // Relayed data carries the Geneve WireGuard protocol and never the control bit: the
+                // relay server forwards it to the peer rather than terminating it.
+                let wire = disco::geneve_encap_wireguard(vni, data);
+                match self.send_relay_datagram(&wire, addr).await {
+                    Ok(true) => {
+                        m.send_peer_relay.inc();
+                        m.send_peer_relay_bytes.add(data.len() as i64);
+                        Ok(())
+                    }
+                    Ok(false) => Ok(()),
+                    Err(e) => {
+                        m.send_udp_error.inc();
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -80,12 +72,13 @@ impl MagicSock {
     ) -> Result<(), Error> {
         let mut rest = pkts;
         if pkts.len() > 1 && !self.only_tcp_443() {
-            let direct = {
-                let paths = lock(&self.paths);
-                paths.get(peer).and_then(|pp| {
-                    pp.best_addr_and_local_ip(Instant::now())
-                        .map(|(addr, local_ip)| (addr, local_ip, !pp.candidate_gso_disabled(addr)))
-                })
+            let direct = match self.select_udp_leg(peer, Instant::now()) {
+                Some(SelectedUdpLeg::Direct {
+                    addr,
+                    local_ip,
+                    allow_gso,
+                }) => Some((addr, local_ip, allow_gso)),
+                _ => None,
             };
             if let Some((addr, local_ip, allow_gso)) = direct {
                 let connected = {
@@ -669,6 +662,14 @@ impl MagicSock {
             }
         }
 
+        // Under `--path-policy=relay-only`, STUN (above) and Geneve PeerRelay (above) remain active,
+        // while naked direct peer-to-peer UDP datagrams (both Disco and WireGuard) are dropped so
+        // this host neither confirms nor answers on a direct P2P UDP leg.
+        if !self.path_policy().allows_direct() {
+            *last_peer = None;
+            return Ok(None);
+        }
+
         if !disco::looks_like_disco(datagram) {
             // WireGuard data: attribute it to the peer that owns this source address, reusing
             // the batch's single-entry `(from, from_disco)` cache to skip repeated locks.
@@ -834,6 +835,20 @@ impl MagicSock {
                         .disco_call_me_maybe_via_recv_rejected
                         .inc();
                 }
+                RelayedDisco::Consumed
+            }
+            Ok(Inbound::AllocateUdpRelayEndpointsRequest {
+                sender,
+                client_disco,
+                generation,
+            }) => self.handle_allocate_relay_request(sender, client_disco, generation, src),
+            Ok(Inbound::AllocateUdpRelayEndpointsResponse {
+                sender,
+                generation,
+                endpoint,
+            }) => {
+                self.handle_allocate_relay_response(sender, generation, endpoint, src)
+                    .await;
                 RelayedDisco::Consumed
             }
             Ok(other) => {

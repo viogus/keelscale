@@ -6,11 +6,11 @@
 use core::{net::IpAddr, str::FromStr};
 use std::sync::LazyLock;
 
+use ts_packetfilter::wire::Ruleset;
 use ts_packetfilter::{
     self as pf, FilterExt, FilterStorage,
     filter::{FilterAndStorage, FilterStorageExt},
 };
-use ts_packetfilter::wire::Ruleset;
 
 #[global_allocator]
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
@@ -78,11 +78,7 @@ where
 {
     bencher.with_inputs(|| &*SAMPLE_RULESET).bench_refs(|x| {
         let mut filters = T::default();
-        pf::serde_state::convert_and_apply_update(
-            &mut filters,
-            Some(*x),
-            &Default::default(),
-        );
+        pf::serde_state::convert_and_apply_update(&mut filters, Some(*x), &Default::default());
     });
 }
 

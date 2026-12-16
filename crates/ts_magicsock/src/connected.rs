@@ -561,7 +561,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let dgram = batch.into_iter().next().unwrap();
-        assert_eq!((dgram.data.as_ref(), dgram.from), (&b"reply"[..], remote_addr));
+        assert_eq!(
+            (dgram.data.as_ref(), dgram.from),
+            (&b"reply"[..], remote_addr)
+        );
 
         // Subsequent sends reuse it; clearing drops it.
         assert!(c.socket_for(remote_addr).is_some());

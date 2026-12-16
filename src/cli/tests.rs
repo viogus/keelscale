@@ -384,6 +384,9 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                             online: Some(true),
                             cur_addr: None,
                             relay: None,
+                            peer_relay: None,
+                            path_rtt_ms: None,
+                            path_loss_pct: None,
                             allowed_routes: vec![],
                             is_exit_node: false,
                             expired: false,
@@ -402,6 +405,10 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         exit_node: None,
                         active_exit_node_id: None,
                         exit_node_allow_lan_access: false,
+                        relay_server_port: None,
+                        path_policy: "auto".into(),
+                        relay_cost_permille: None,
+                        allow_private_relay_addrs: false,
                     }))
                 }
                 IpcRequest::Status => ResponsePayload::Status(Box::new(StatusPayload {
@@ -416,6 +423,9 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         online: Some(true),
                         cur_addr: None,
                         relay: None,
+                        peer_relay: None,
+                        path_rtt_ms: None,
+                        path_loss_pct: None,
                         allowed_routes: vec![],
                         is_exit_node: false,
                         expired: false,
@@ -427,6 +437,9 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         online: Some(true),
                         cur_addr: None,
                         relay: Some("sin".into()),
+                        peer_relay: None,
+                        path_rtt_ms: None,
+                        path_loss_pct: None,
                         allowed_routes: vec![],
                         is_exit_node: false,
                         expired: false,
@@ -444,6 +457,10 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                     exit_node: None,
                     active_exit_node_id: None,
                     exit_node_allow_lan_access: false,
+                    relay_server_port: None,
+                    path_policy: "auto".into(),
+                    relay_cost_permille: None,
+                    allow_private_relay_addrs: false,
                 })),
                 IpcRequest::WhoIs { target } => {
                     assert_eq!(target, "100.64.0.2");
@@ -540,4 +557,74 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
 
     server.await.unwrap();
     drop(std::fs::remove_file(&sock_path));
+}
+
+#[test]
+fn parses_relay_smart_path_and_auto_exit_flags_on_up_and_set() {
+    let up = CliArgs::try_parse_from([
+        "keel",
+        "up",
+        "--relay-server-port=40000",
+        "--relay-server-static-endpoints=198.51.100.10:40000,[2001:db8::10]:40000",
+        "--allow-private-relay-addrs",
+        "--path-policy=relay-preferred",
+        "--relay-cost=900",
+        "--exit-node=auto",
+    ])
+    .unwrap();
+    match up.command {
+        CliCommand::Up(args) => {
+            assert_eq!(args.relay_server_port.as_deref(), Some("40000"));
+            assert_eq!(
+                args.relay_server_static_endpoints,
+                Some(vec![
+                    "198.51.100.10:40000".to_string(),
+                    "[2001:db8::10]:40000".to_string()
+                ])
+            );
+            assert_eq!(args.allow_private_relay_addrs, Some(true));
+            assert_eq!(args.path_policy.as_deref(), Some("relay-preferred"));
+            assert_eq!(args.relay_cost.as_deref(), Some("900"));
+            assert_eq!(args.exit_node.as_deref(), Some("auto"));
+        }
+        _ => panic!("expected Up subcommand"),
+    }
+
+    let set = CliArgs::try_parse_from([
+        "keel",
+        "set",
+        "--relay-server-port",
+        "none",
+        "--relay-server-static-endpoints=none",
+        "--allow-private-relay-addrs=false",
+        "--path-policy",
+        "relay-only",
+        "--relay-cost",
+        "auto",
+        "--exit-node",
+        "auto",
+    ])
+    .unwrap();
+    match set.command {
+        CliCommand::Set(args) => {
+            assert_eq!(args.relay_server_port.as_deref(), Some("none"));
+            assert_eq!(
+                args.relay_server_static_endpoints,
+                Some(vec!["none".to_string()])
+            );
+            assert_eq!(args.allow_private_relay_addrs, Some(false));
+            assert_eq!(args.path_policy.as_deref(), Some("relay-only"));
+            assert_eq!(args.relay_cost.as_deref(), Some("auto"));
+            assert_eq!(args.exit_node.as_deref(), Some("auto"));
+            assert_eq!(
+                parse_relay_port_cli(args.relay_server_port.as_deref()).unwrap(),
+                RelayPortUpdate::Disable
+            );
+            assert_eq!(
+                parse_relay_cost_cli(args.relay_cost.as_deref()).unwrap(),
+                RelayCostUpdate::Auto
+            );
+        }
+        _ => panic!("expected Set subcommand"),
+    }
 }

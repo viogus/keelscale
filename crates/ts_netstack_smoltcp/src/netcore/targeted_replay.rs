@@ -17,7 +17,9 @@ use smoltcp::{
     time::{Duration, Instant},
 };
 
-use crate::netcore::{Command, Error, Netstack, Request, pipeline_metrics::Metric, registry::SocketKind};
+use crate::netcore::{
+    Command, Error, Netstack, Request, pipeline_metrics::Metric, registry::SocketKind,
+};
 
 const SWEEP_INTERVAL: Duration = Duration::from_millis(50);
 type Key = (SocketHandle, u64);
@@ -59,7 +61,9 @@ pub(super) struct TargetedReplay {
 #[cfg(feature = "std")]
 fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| crate::netcore::experiment::enabled(crate::netcore::experiment::TARGETED_REPLAY))
+    *ENABLED.get_or_init(|| {
+        crate::netcore::experiment::enabled(crate::netcore::experiment::TARGETED_REPLAY)
+    })
 }
 #[cfg(not(feature = "std"))]
 fn enabled() -> bool {
@@ -103,8 +107,12 @@ impl Netstack {
             Command::TcpStream(crate::netcore::tcp::stream::Command::Connect { .. }) => {
                 (true, true, SocketKind::Tcp)
             }
-            Command::Udp(crate::netcore::udp::Command::Recv { .. }) => (true, false, SocketKind::Udp),
-            Command::Udp(crate::netcore::udp::Command::Send { .. }) => (false, true, SocketKind::Udp),
+            Command::Udp(crate::netcore::udp::Command::Recv { .. }) => {
+                (true, false, SocketKind::Udp)
+            }
+            Command::Udp(crate::netcore::udp::Command::Send { .. }) => {
+                (false, true, SocketKind::Udp)
+            }
             _ => return Err(req),
         };
         self.metrics.record(Metric::ValidationLookups, 1);
@@ -717,9 +725,13 @@ mod tests {
         let old_waker = stack.targeted_replay.as_ref().unwrap().queues[&old_key]
             .waker
             .clone();
-        request(&mut stack, Some(handle), crate::netcore::udp::Command::Close)
-            .try_recv()
-            .unwrap();
+        request(
+            &mut stack,
+            Some(handle),
+            crate::netcore::udp::Command::Close,
+        )
+        .try_recv()
+        .unwrap();
         assert!(matches!(
             recv.try_recv(),
             Ok(Response::Error(crate::netcore::Error::Internal(

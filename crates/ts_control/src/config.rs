@@ -643,6 +643,29 @@ pub struct Config {
     /// in kernel TUN mode when control pushes no split-DNS route or global/fallback resolvers.
     #[serde(default)]
     pub host_fallback_resolvers: Vec<core::net::SocketAddr>,
+
+    /// UDP port for the built-in Geneve Peer Relay server (`--relay-server-port`). When `Some(p)`
+    /// (`p != 0`), this node advertises `HostInfo.PeerRelay = true` and serves `0x08`/`0x09` +
+    /// `0x04`–`0x06` relay sessions for peers authorized by `tailscale.com/cap/relay`.
+    #[serde(default)]
+    pub relay_server_port: Option<u16>,
+
+    /// Optional static `addr:port` endpoints advertised by the built-in Peer Relay server instead
+    /// of dynamic STUN/interface IP discovery (`--relay-server-static-endpoints`).
+    #[serde(default)]
+    pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+
+    /// Opt-in gate permitting RFC 1918 private IPv4 addresses as Peer Relay candidates.
+    #[serde(default)]
+    pub allow_private_relay_addrs: bool,
+
+    /// UDP path selection policy (`"auto"`, `"direct-first"`, `"relay-preferred"`, `"relay-only"`).
+    #[serde(default)]
+    pub path_policy: Option<String>,
+
+    /// Optional relay cost multiplier override in permille (`1000` = `1.0x`).
+    #[serde(default)]
+    pub relay_cost_permille: Option<u32>,
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -918,6 +941,11 @@ impl Default for Config {
             allow_http_key_fetch: false,
             preferred_derp: None,
             host_fallback_resolvers: Vec::new(),
+            relay_server_port: None,
+            relay_server_static_endpoints: Vec::new(),
+            allow_private_relay_addrs: false,
+            path_policy: None,
+            relay_cost_permille: None,
         }
     }
 }

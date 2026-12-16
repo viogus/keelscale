@@ -410,6 +410,7 @@ impl MagicSock {
         // decided by `note_pong` alone — the transaction id matched a ping we sent through this
         // endpoint — and folding `usable` into that match would silently reclassify a solicited
         // pong as an unknown one whenever the endpoint happens to hold no trusted address.
+        let had_usable = path.usable(now).is_some();
         let matched = path
             .note_pong(tx_id, now)
             .map(|(to, latency)| (to, latency, path.usable(now)));
@@ -457,6 +458,9 @@ impl MagicSock {
         relay.set_confirmed_addrs(sender, [addr, from], vni);
         drop(relay);
         m.peer_relay_bound.inc();
+        if !had_usable {
+            self.path_confirmed_notify.notify_one();
+        }
         tracing::debug!(
             %addr,
             vni,
@@ -583,7 +587,7 @@ impl MagicSock {
     /// Test-only: accept loopback relay addresses, which the production filter rejects (see
     /// [`allow_loopback_relay`](Self::allow_loopback_relay)).
     #[cfg(test)]
-    pub(super) fn allow_loopback_relay(&self) {
+    pub(crate) fn allow_loopback_relay(&self) {
         self.allow_loopback_relay.store(true, Ordering::Relaxed);
     }
 
@@ -648,7 +652,7 @@ impl MagicSock {
         if self.allow_loopback_relay.load(Ordering::Relaxed) && addr.ip().is_loopback() {
             return true;
         }
-        self.is_pingable_candidate(addr)
+        self.is_pingable_candidate(addr) || self.is_allowed_private_relay_v4(addr)
     }
 
     /// Whether an inbound peer-relay message sourced from `from` may be **replied to**.

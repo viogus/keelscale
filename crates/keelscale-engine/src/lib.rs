@@ -111,9 +111,9 @@ pub use ts_runtime::fallback_tcp::{
 };
 #[doc(inline)]
 pub use ts_runtime::{
-    AclDropRecord, DeviceState, DnsQueryResult, ExitNodeSuggestion, IpnBusWatcher, NetcheckReport,
-    Notify, NotifyWatchOpt, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status,
-    StatusNode, WhoIs,
+    AclDropRecord, ActiveUdpLeg, DeviceState, DnsQueryResult, ExitNodeSuggestion, IpnBusWatcher,
+    NetcheckReport, Notify, NotifyWatchOpt, PathPolicy, PortMapFacets, PortMapStatus,
+    RegionLatency, RegistrationError, Status, StatusNode, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -1144,6 +1144,30 @@ impl Device {
     /// Whether local-LAN access is currently permitted when an exit node is active.
     pub fn exit_node_allow_lan_access(&self) -> bool {
         self.runtime.exit_node_allow_lan_access()
+    }
+
+    /// Start, reconfigure, or stop the built-in Geneve UDP Peer Relay server at runtime and
+    /// update `Hostinfo.PeerRelay` at control without restarting active WireGuard sessions.
+    pub async fn set_relay_server(
+        &self,
+        port: Option<u16>,
+        static_endpoints: Vec<SocketAddr>,
+    ) -> Result<(), std::io::Error> {
+        self.runtime.set_relay_server(port, static_endpoints).await
+    }
+
+    /// Update UDP leg selection policy, relay cost multiplier, and RFC 1918 private relay
+    /// candidate admission at runtime.
+    pub async fn set_path_policy(
+        &self,
+        policy: PathPolicy,
+        relay_cost_permille: Option<u32>,
+        allow_private_relay_addrs: bool,
+    ) -> Result<(), Error> {
+        self.runtime
+            .set_path_policy(policy, relay_cost_permille, allow_private_relay_addrs)
+            .await
+            .map_err(Into::into)
     }
 
     /// Toggle whether this node accepts peer-advertised subnet routes at runtime, without recreating

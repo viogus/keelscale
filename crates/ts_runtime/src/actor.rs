@@ -346,8 +346,8 @@ pub mod message {
 /// Bounded and unbounded actor mailboxes.
 pub mod mailbox {
     use core::any::Any;
-    use core::pin::Pin;
     use core::future::Future;
+    use core::pin::Pin;
 
     use tokio::sync::mpsc;
 
@@ -766,10 +766,7 @@ mod actor_core {
         pub async fn wait_for_startup_result(&self) -> Result<(), StartupError<A::Error>> {
             let mut rx = self.shared.startup_rx.clone();
             match rx.wait_for(|state| state.is_some()).await {
-                Ok(guard) => guard
-                    .as_ref()
-                    .expect("wait_for guarantees Some")
-                    .clone(),
+                Ok(guard) => guard.as_ref().expect("wait_for guarantees Some").clone(),
                 Err(_) => Err(StartupError::Aborted),
             }
         }
@@ -971,11 +968,9 @@ mod actor_core {
                     Signal::Message(QueuedMessage(boxed)),
                 ))),
             },
-            MailboxTx::Unbounded(sender) => {
-                sender.send(Signal::Message(QueuedMessage(boxed))).map_err(|err| {
-                    SendError::ActorNotRunning(recover_envelope_msg::<A, M>(err.0))
-                })
-            }
+            MailboxTx::Unbounded(sender) => sender
+                .send(Signal::Message(QueuedMessage(boxed)))
+                .map_err(|err| SendError::ActorNotRunning(recover_envelope_msg::<A, M>(err.0))),
         }
     }
 
@@ -1065,7 +1060,10 @@ mod actor_core {
                 match signal {
                     Signal::Stop => break,
                     Signal::Message(queued) => {
-                        queued.0.handle(&mut actor, loop_ref.clone_weak_context()).await;
+                        queued
+                            .0
+                            .handle(&mut actor, loop_ref.clone_weak_context())
+                            .await;
                     }
                 }
             }
@@ -1376,8 +1374,10 @@ mod tests {
         let release = Arc::new(Notify::new());
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        let actor =
-            BlockingActor::spawn_with_mailbox((entered.clone(), release.clone(), tx), mailbox::bounded(1));
+        let actor = BlockingActor::spawn_with_mailbox(
+            (entered.clone(), release.clone(), tx),
+            mailbox::bounded(1),
+        );
         actor.wait_for_startup_result().await.unwrap();
         assert_eq!(actor.mailbox_sender().capacity(), Some(1));
 

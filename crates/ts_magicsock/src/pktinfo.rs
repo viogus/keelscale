@@ -472,7 +472,6 @@ pub(crate) async fn recv_from_info(
 }
 
 /// Async single-datagram receive extracting `(len, from, local_ip)` via `recvmsg`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn recv_from(
     sock: &UdpSocket,
     buf: &mut [u8],

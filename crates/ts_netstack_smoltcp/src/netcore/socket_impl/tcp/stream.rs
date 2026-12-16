@@ -270,7 +270,8 @@ impl Netstack {
             .socket_registry
             .iter()
             .filter_map(|(&h, entry)| {
-                self.metrics.record(crate::netcore::Metric::OrphanSocketVisits, 1);
+                self.metrics
+                    .record(crate::netcore::Metric::OrphanSocketVisits, 1);
                 if entry.kind != crate::netcore::SocketKind::Tcp {
                     return None;
                 }
@@ -624,9 +625,9 @@ mod reap_tests {
             },
             None,
         ) {
-            Response::TcpListen(crate::netcore::command::tcp::listen::Response::Listening { handle }) => {
-                handle
-            }
+            Response::TcpListen(crate::netcore::command::tcp::listen::Response::Listening {
+                handle,
+            }) => handle,
             other => panic!("expected Listening, got {other:?}"),
         };
 
@@ -654,7 +655,8 @@ mod reap_tests {
             None,
         ) {
             Response::TcpListen(crate::netcore::command::tcp::listen::Response::Accepted {
-                handle, ..
+                handle,
+                ..
             }) => handle,
             other => panic!("expected Accepted after handshake, got {other:?}"),
         };
@@ -795,9 +797,9 @@ mod reap_tests {
             },
             None,
         ) {
-            Response::TcpListen(crate::netcore::command::tcp::listen::Response::Listening { handle }) => {
-                handle
-            }
+            Response::TcpListen(crate::netcore::command::tcp::listen::Response::Listening {
+                handle,
+            }) => handle,
             other => panic!("expected Listening, got {other:?}"),
         };
 
@@ -934,14 +936,20 @@ mod reap_tests {
         );
 
         assert!(matches!(
-            stack.process_udp(crate::netcore::command::udp::Command::Close, Some(udp_handle)),
+            stack.process_udp(
+                crate::netcore::command::udp::Command::Close,
+                Some(udp_handle)
+            ),
             Response::Ok
         ));
         let replacement = stack.new_tcp_socket();
         let replacement = stack.add_socket(replacement);
         assert_eq!(replacement, udp_handle, "the freed UDP slot must be reused");
         assert!(matches!(
-            stack.process_udp(crate::netcore::command::udp::Command::Close, Some(udp_handle)),
+            stack.process_udp(
+                crate::netcore::command::udp::Command::Close,
+                Some(udp_handle)
+            ),
             Response::Ok
         ));
         // Load-bearing, despite looking inert. With the pre-#297 identity-only guard, the `Close`
@@ -1041,7 +1049,11 @@ mod reap_tests {
         let sweep = stack.next_orphan_sweep;
         stack.poll_device_io(sweep, &mut dev);
         let next = stack.next_orphan_sweep;
-        assert_eq!(next, sweep + crate::netcore::ORPHAN_SWEEP_INTERVAL, "the sweep ran");
+        assert_eq!(
+            next,
+            sweep + crate::netcore::ORPHAN_SWEEP_INTERVAL,
+            "the sweep ran"
+        );
         assert!(stack.handle_gen(accepted).is_some());
         // Nothing happened since that sweep: only smoltcp's own timers may wake the stack.
         let own = stack.iface.poll_at(sweep, &stack.socket_set);
@@ -1096,8 +1108,10 @@ mod reap_tests {
         use crate::netcore::AsyncWakeDevice;
         struct IdleDev(crate::netcore::util::NoopCapDev);
         impl smoltcp::phy::Device for IdleDev {
-            type RxToken<'a> = <crate::netcore::util::NoopCapDev as smoltcp::phy::Device>::RxToken<'a>;
-            type TxToken<'a> = <crate::netcore::util::NoopCapDev as smoltcp::phy::Device>::TxToken<'a>;
+            type RxToken<'a> =
+                <crate::netcore::util::NoopCapDev as smoltcp::phy::Device>::RxToken<'a>;
+            type TxToken<'a> =
+                <crate::netcore::util::NoopCapDev as smoltcp::phy::Device>::TxToken<'a>;
             fn receive(&mut self, _: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
                 None
             }

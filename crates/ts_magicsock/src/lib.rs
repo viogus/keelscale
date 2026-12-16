@@ -38,25 +38,30 @@ mod local_addrs;
 mod metrics;
 mod path;
 mod pktinfo;
+pub mod quality;
 mod receive_batch;
 mod reflexive;
 mod relay;
+pub mod relay_server;
 mod sock;
 pub mod stun;
 
 pub use disco::{
     GeneveKind, Inbound, RelayHandshakeCommon, TxId, geneve_encap_disco, geneve_encap_wireguard,
-    geneve_prefix, looks_like_disco, open, random_tx_id, seal_call_me_maybe,
-    seal_call_me_maybe_via, seal_ping, seal_relay_bind, seal_relay_bind_answer,
-    seal_relay_bind_challenge,
+    geneve_prefix, looks_like_disco, open, random_tx_id, seal_allocate_relay_request,
+    seal_allocate_relay_response, seal_call_me_maybe, seal_call_me_maybe_via, seal_ping,
+    seal_relay_bind, seal_relay_bind_answer, seal_relay_bind_challenge,
 };
 pub use endpoint::{SelfEndpoint, SelfEndpointType};
 pub use error::{DiscoError, Error};
 pub use path::{LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURATION};
+pub use quality::{ActiveUdpLeg, PathPolicy, ProbeQuality, choose_udp_leg};
 /// Bounded kernel receive batch counters (Apple recvmsg_x / Linux recvmmsg).
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};
 pub use relay::RelayServerEndpoint;
+pub use relay_server::{DynamicRelayIps, UdpRelayServer};
 pub use sock::{
-    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, ReceivedData,
-    RelayedDisco,
+    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup,
+    PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelayedDisco, SelectedUdpLeg,
+    ViaAnnouncement,
 };

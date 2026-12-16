@@ -421,9 +421,11 @@ docker exec e2e-b keel up >/dev/null
 wait_for "e2e-a re-up Running" 30 node_running e2e-a
 wait_for "e2e-b re-up Running" 30 node_running e2e-b
 
+docker exec e2e-derp keel netcheck >/dev/null 2>&1 || true
 docker exec e2e-a keel netcheck >/dev/null 2>&1 || true
 docker exec e2e-b keel netcheck >/dev/null 2>&1 || true
 has_derp_999() { docker exec "$1" keel status 2>/dev/null | grep -q 'PreferredDERP: 999'; }
+wait_for "e2e-derp selected pinned-TLS PreferredDERP 999" 30 has_derp_999 e2e-derp
 wait_for "e2e-a selected pinned-TLS PreferredDERP 999" 30 has_derp_999 e2e-a
 wait_for "e2e-b selected pinned-TLS PreferredDERP 999" 30 has_derp_999 e2e-b
 
@@ -1319,6 +1321,157 @@ docker exec e2e-a keel set --advertise-routes=none >/dev/null
 docker exec e2e-b keel set --advertise-routes=none >/dev/null
 wait_for "post-HA cleanup ICMP a -> b healthy" 20 icmp_ok e2e-a "$B_IP"
 
+# ---- Step 17: Built-in Geneve UDP Peer Relay, Smart Path Policy & --exit-node=auto Failover ----
+say "Step 17: Built-in Geneve UDP Peer Relay, Smart Path Policy & --exit-node=auto failover"
+DERP_ID=$(docker exec e2e-hs headscale nodes list -o json \
+  | python3 -c 'import sys,json; print(next(n["id"] for n in json.load(sys.stdin) if n.get("name")=="e2e-derp"))')
+
+# 17A: Host built-in Geneve UDP Peer Relay server on e2e-derp (:40000) and force e2e-a <-> e2e-b
+# into `--path-policy=relay-only` while blackholing direct underlay routes between 172.28.0.10 and
+# 172.28.0.11 so direct UDP cannot carry a single packet.
+docker exec e2e-derp keel set --relay-server-port=40000 --relay-server-static-endpoints="$DERP_IP:40000" >/dev/null
+docker exec e2e-a keel set --allow-private-relay-addrs=true --path-policy=relay-only >/dev/null
+docker exec e2e-b keel set --allow-private-relay-addrs=true --path-policy=relay-only >/dev/null
+docker exec e2e-a ip route replace blackhole 172.28.0.11/32
+docker exec e2e-b ip route replace blackhole 172.28.0.10/32
+
+# Negative control: without a `"tailscale.com/cap/relay"` CapGrant in Headscale policy, the relay
+# server MUST fail closed on `0x08` allocation requests and keep e2e-a <-> e2e-b on TCP DERP.
+a_to_b_on_derp() {
+  docker exec e2e-a keel status --json 2>/dev/null \
+    | B_IP="$B_IP" python3 -c 'import json,os,sys
+st=json.load(sys.stdin)
+p=next((p for p in st.get("peers") or [] if os.environ["B_IP"] in (p.get("tailscale_ips") or [])), {})
+sys.exit(0 if p.get("relay")=="e2e" and not p.get("cur_addr") and not p.get("peer_relay") else 1)'
+}
+wait_for "e2e-a -> e2e-b drops direct UDP under relay-only without cap/relay grant" 15 a_to_b_on_derp
+sleep 4
+if a_to_b_on_derp && icmp_ok e2e-a "$B_IP" >/dev/null 2>&1; then
+  say "ok: negative control: unauthorized 0x08 relay allocation rejected without tailscale.com/cap/relay (DERP fallback intact)"
+else
+  bad "negative control failed: peer-relay allocated without tailscale.com/cap/relay grant or DERP broke"
+fi
+
+# Authorize `"tailscale.com/cap/relay"` in Headscale policy and verify 0x08->0x09->0x07 + 3-way
+# Geneve 0x04->0x05->0x06 bind establishes a zero-re-encryption `peer-relay 172.28.0.6:40000:vni:*` leg.
+docker run --rm -i -v "$DATA_VOL":/var/lib/headscale "$NODE_IMAGE" \
+  sh -eu -c 'cat > /var/lib/headscale/policy-peer-relay.hujson' <<'EOF'
+{
+  "acls": [
+    { "action": "accept", "src": ["*"], "dst": ["*:*"] }
+  ],
+  "grants": [
+    {
+      "src": ["*"],
+      "dst": ["*"],
+      "app": {
+        "tailscale.com/cap/relay": [{}]
+      }
+    }
+  ]
+}
+EOF
+docker exec e2e-hs headscale --force policy set -f /var/lib/headscale/policy-peer-relay.hujson >/dev/null
+
+a_to_b_on_peer_relay() {
+  docker exec e2e-a keel status --json 2>/dev/null \
+    | B_IP="$B_IP" DERP_IP="$DERP_IP" python3 -c 'import json,os,sys
+st=json.load(sys.stdin)
+p=next((p for p in st.get("peers") or [] if os.environ["B_IP"] in (p.get("tailscale_ips") or [])), {})
+pr=p.get("peer_relay") or ""
+prefix=os.environ["DERP_IP"] + ":40000:vni:"
+sys.exit(0 if pr.startswith(prefix) and not p.get("cur_addr") and p.get("path_rtt_ms") is not None else 1)'
+}
+wait_for "e2e-a -> e2e-b establishes Geneve UDP Peer Relay via $DERP_IP:40000" 30 a_to_b_on_peer_relay
+wait_for "kernel ICMP a -> b over Geneve UDP Peer Relay (direct blackholed)" 15 icmp_ok e2e-a "$B_IP"
+wait_for "kernel ICMP b -> a over Geneve UDP Peer Relay (direct blackholed)" 15 icmp_ok e2e-b "$A_IP"
+
+PING_PR_OUT=$(docker exec e2e-a keel ping "$B_IP" -c 1 --timeout 5 2>&1 || true)
+case "$PING_PR_OUT" in
+  *"via peer-relay $DERP_IP:40000:vni:"*)
+    say "ok: keel ping reports Geneve peer-relay leg ($PING_PR_OUT)"
+    ;;
+  *)
+    bad "keel ping did not report via peer-relay $DERP_IP:40000:vni:* (got: $PING_PR_OUT)"
+    ;;
+esac
+
+# Remove underlay blackholes and switch `--path-policy=auto`: smart path scoring must upgrade back
+# to low-cost direct UDP (`172.28.0.11:41641`) once direct Disco probes confirm RTT/loss parity.
+docker exec e2e-a ip route del blackhole 172.28.0.11/32
+docker exec e2e-b ip route del blackhole 172.28.0.10/32
+docker exec e2e-a keel set --path-policy=auto >/dev/null
+docker exec e2e-b keel set --path-policy=auto >/dev/null
+
+a_to_b_direct_restored() {
+  icmp_ok e2e-a "$B_IP" >/dev/null 2>&1 || true
+  docker exec e2e-a keel status --json 2>/dev/null \
+    | B_IP="$B_IP" python3 -c 'import json,os,sys
+st=json.load(sys.stdin)
+p=next((p for p in st.get("peers") or [] if os.environ["B_IP"] in (p.get("tailscale_ips") or [])), {})
+sys.exit(0 if (p.get("cur_addr") or "").startswith("172.28.0.11:") and not p.get("peer_relay") else 1)'
+}
+wait_for "smart path policy=auto upgrades e2e-a -> e2e-b back to direct UDP" 35 a_to_b_direct_restored
+docker exec e2e-derp keel set --relay-server-port=none --relay-server-static-endpoints=none >/dev/null
+docker exec e2e-a keel set --allow-private-relay-addrs=false >/dev/null
+docker exec e2e-b keel set --allow-private-relay-addrs=false >/dev/null
+docker exec e2e-hs headscale --force policy set -f /etc/headscale/policy.hujson >/dev/null
+
+# 17B: `--exit-node=auto` quality-aware selection & automatic failover across two exit peers.
+# Register order gave e2e-derp a lower node ID ($DERP_ID) than e2e-b ($B_ID). Blackhole direct UDP
+# from e2e-a to e2e-derp (`172.28.0.6` UDP :41642 via blackhole? No — e2e-derp also serves DERP TCP
+# :8443 and STUN UDP :3478, so keep 172.28.0.6 reachable for TCP :8443 / STUN :3478 while warming
+# e2e-b's direct UDP path and putting e2e-derp in `--path-policy=relay-only` so e2e-derp refuses
+# direct UDP!). Then e2e-b has a live low-RTT direct UDP leg while e2e-derp is DERP-only, proving
+# `--exit-node=auto` picks higher-quality e2e-b over lower-ID e2e-derp, fails over to e2e-derp when
+# e2e-b goes down, and re-elects e2e-b once e2e-b returns!
+docker exec e2e-derp keel set --path-policy=relay-only --advertise-exit-node=true >/dev/null
+docker exec e2e-b keel set --advertise-exit-node=true >/dev/null
+derp_advertised_exit() {
+  docker exec e2e-hs headscale nodes list -o json \
+    | python3 -c 'import sys,json; n=next(n for n in json.load(sys.stdin) if n.get("name")=="e2e-derp"); sys.exit(0 if "0.0.0.0/0" in (n.get("available_routes") or []) else 1)'
+}
+wait_for "Headscale sees 0.0.0.0/0 advertised by e2e-derp" 20 derp_advertised_exit
+wait_for "Headscale sees 0.0.0.0/0 advertised by e2e-b" 20 b_advertised_exit
+docker exec e2e-hs headscale --force nodes approve-routes -i "$DERP_ID" -r "0.0.0.0/0,::/0" >/dev/null
+docker exec e2e-hs headscale --force nodes approve-routes -i "$B_ID" -r "0.0.0.0/0,::/0" >/dev/null
+
+# Ensure e2e-a holds a confirmed direct UDP path to e2e-b and both exit peers carry 0.0.0.0/0 in netmap.
+a_sees_two_exits() {
+  docker exec e2e-a keel status --json 2>/dev/null \
+    | python3 -c 'import sys,json; st=json.load(sys.stdin); n=sum(1 for p in st.get("peers") or [] if "0.0.0.0/0" in (p.get("allowed_routes") or [])); sys.exit(0 if n>=2 else 1)'
+}
+wait_for "e2e-a netmap sees both exit candidates (e2e-b and e2e-derp)" 20 a_sees_two_exits
+wait_for "disco a -> b direct warm before --exit-node=auto" 15 disco_ok e2e-a "$B_IP"
+
+docker exec e2e-a keel set --exit-node=auto --exit-node-allow-lan-access=true >/dev/null
+active_exit_is() {
+  docker exec e2e-a keel status --json 2>/dev/null \
+    | TARGET_EXIT="$1" python3 -c 'import json,os,sys; st=json.load(sys.stdin); sys.exit(0 if st.get("active_exit_node_id")==os.environ["TARGET_EXIT"] else 1)'
+}
+wait_for "--exit-node=auto selects direct-UDP e2e-b (id=$B_ID) over DERP-only e2e-derp (id=$DERP_ID)" 15 active_exit_is "$B_ID"
+wait_for "--exit-node=auto forwards WAN egress via e2e-b (198.51.100.42:18083)" 15 \
+  port_answers e2e-a 198.51.100.42 18083 "exit_src=$B_LAN_IP"
+
+# Take primary exit e2e-b offline (`keel down`) and verify automatic failover to backup exit e2e-derp.
+docker exec e2e-b keel down >/dev/null
+wait_for "--exit-node=auto fails over to online backup e2e-derp (id=$DERP_ID) when e2e-b goes down" 25 active_exit_is "$DERP_ID"
+
+# Bring e2e-b back up, restore direct path, and verify `--exit-node=auto` upgrades back to e2e-b.
+docker exec -e KEEL_AUTHKEY="$KEY" e2e-b keel up --login-server "$CTL" --hostname e2e-b >/dev/null
+wait_for "e2e-b back Running after failover test" 30 node_running e2e-b
+wait_for "disco a -> b direct restored after e2e-b recovery" 20 disco_ok e2e-a "$B_IP"
+wait_for "--exit-node=auto upgrades back to recovered direct-UDP e2e-b (id=$B_ID)" 20 active_exit_is "$B_ID"
+
+# Clean teardown of Step 17 exit flags before Resource Footprint & FD Leak Gate.
+docker exec e2e-a keel set --exit-node=none --exit-node-allow-lan-access=false >/dev/null
+docker exec e2e-hs headscale --force nodes approve-routes -i "$DERP_ID" -r "" >/dev/null
+docker exec e2e-hs headscale --force nodes approve-routes -i "$B_ID" -r "" >/dev/null
+docker exec e2e-derp keel set --path-policy=auto --advertise-exit-node=false >/dev/null
+docker exec e2e-b keel set --advertise-exit-node=false >/dev/null
+wait_for "post-Step-17 table 5280 removes split default routes" 15 no_exit_split_routes e2e-a
+wait_for "post-Step-17 ICMP a -> b healthy" 20 icmp_ok e2e-a "$B_IP"
+
 # ---- Resource Footprint & FD Leak Gate (`VmRSS` & `/proc/<pid>/fd`) ----
 E2E_MAX_RSS_KB="${E2E_MAX_RSS_KB:-32768}"
 E2E_MAX_DERP_RSS_KB="${E2E_MAX_DERP_RSS_KB:-24576}"
@@ -1346,7 +1499,7 @@ else
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover"
+  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover, Geneve UDP Peer Relay & --exit-node=auto failover"
 else
   echo "[e2e] FAIL" >&2
 fi

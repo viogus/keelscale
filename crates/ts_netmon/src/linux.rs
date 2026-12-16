@@ -10,8 +10,8 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
 
 use crate::linux_parse::{
-    AF_INET, AF_INET6, AF_UNSPEC, IFADDRMSG_HDRLEN, IFINFOMSG_HDRLEN, NLMSG_DONE, NLMSG_ERROR,
-    NLMSG_HDRLEN, NLMSG_NOOP, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkStateFilter,
+    AF_INET, AF_INET6, AF_UNSPEC, IFADDRMSG_HDRLEN, IFINFOMSG_HDRLEN, NLM_F_DUMP, NLM_F_DUMP_INTR,
+    NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NLMSG_HDRLEN, NLMSG_NOOP, NetlinkStateFilter,
     RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTMSG_HDRLEN, parse_nlmsgs, read_i32_ne,
 };
 use crate::{
@@ -682,8 +682,13 @@ impl LinkMonitor for LinuxLinkMonitor {
         let deb_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
             let reader_fut = reader_loop(async_fd, filter, raw_tx, shutdown);
-            let debouncer_fut =
-                debounce(raw_rx, out_tx, DEBOUNCE_SETTLE, DEBOUNCE_MAX_WAIT, deb_shutdown);
+            let debouncer_fut = debounce(
+                raw_rx,
+                out_tx,
+                DEBOUNCE_SETTLE,
+                DEBOUNCE_MAX_WAIT,
+                deb_shutdown,
+            );
             tokio::pin!(reader_fut);
             tokio::pin!(debouncer_fut);
             tokio::select! {
@@ -707,8 +712,8 @@ pub fn default_os_monitor(ignore_if_name: Option<String>) -> Arc<dyn LinkMonitor
 mod tests {
     use super::*;
     use crate::linux_parse::{
-        IFA_ADDRESS, IFA_LABEL, IFA_LOCAL, IFLA_IFNAME, IFF_LOWER_UP, IFF_LOOPBACK, IFF_RUNNING,
-        IFF_UP, NLA_HDRLEN, NLM_F_REPLACE, RT_SCOPE_LINK, RT_TABLE_DEFAULT, RT_TABLE_MAIN,
+        IFA_ADDRESS, IFA_LABEL, IFA_LOCAL, IFF_LOOPBACK, IFF_LOWER_UP, IFF_RUNNING, IFF_UP,
+        IFLA_IFNAME, NLA_HDRLEN, NLM_F_REPLACE, RT_SCOPE_LINK, RT_TABLE_DEFAULT, RT_TABLE_MAIN,
         RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_SRC, RTA_TABLE, RTM_DELADDR,
         RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
         RTN_UNICAST,

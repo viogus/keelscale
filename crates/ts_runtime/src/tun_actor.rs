@@ -801,6 +801,10 @@ impl Actor for TunActor {
         // Also track peer state so the in-datapath MagicDNS responder can resolve peer names
         // authoritatively — mirrors `MagicDnsActor`'s `PeerState` subscription.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        // Re-resolve `exit_doh` and host `/0` routes whenever `RouteUpdater` switches the active
+        // exit node (e.g. quality/cost failover under `ExitNodeSelector::Auto`).
+        env.subscribe::<crate::route_updater::ActiveExitNode>(&slf)
+            .await?;
         // Reconcile host TUN address/routes on underlay link changes (`NetmonSupervisor`) too.
         env.subscribe::<ReconcileHostNet>(&slf).await?;
 
@@ -904,11 +908,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 return;
             }
             let accept_dns = self.env.accept_dns();
-            let exit_id = self.env.exit_node().as_ref().and_then(|sel| {
-                self.peers
-                    .as_ref()
-                    .and_then(|peers| sel.resolve(peers.peers().values()))
-            });
+            let exit_id = self
+                .peers
+                .as_ref()
+                .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
             drop(self.apply_host_routes_and_dns(
                 &effective_dns_cfg,
                 accept_dns,
@@ -970,11 +973,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         let accept_dns = self.env.accept_dns();
 
         let accept_routes = self.env.accept_routes();
-        let exit_id = self.env.exit_node().as_ref().and_then(|sel| {
-            self.peers
-                .as_ref()
-                .and_then(|peers| sel.resolve(peers.peers().values()))
-        });
+        let exit_id = self
+            .peers
+            .as_ref()
+            .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
         let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
         let mut routes = host_routes_from_node(
             self_node,
@@ -1572,12 +1574,10 @@ impl TunActor {
     fn refresh_peer_dns_and_apply_routes(&mut self) -> Result<(), String> {
         // Resolve the configured exit node to a stable id ONCE against this peer set, reused for
         // both `exit_doh` (MagicDNS) and the host `/0` (route fold) so they cannot disagree.
-        let exit_id = self.peers.as_ref().and_then(|peers| {
-            self.env
-                .exit_node()
-                .as_ref()
-                .and_then(|sel| sel.resolve(peers.peers().values()))
-        });
+        let exit_id = self
+            .peers
+            .as_ref()
+            .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
 
         let accept_routes = self.env.accept_routes();
         let accept_dns = self.env.accept_dns();
@@ -1636,12 +1636,10 @@ impl TunActor {
     /// Re-verify and self-heal host TUN address, link state, policy rules, `table 5280` routes,
     /// and any previously unapplied `HostDns` transition.
     fn reconcile_host_routes_only(&mut self) -> bool {
-        let exit_id = self.peers.as_ref().and_then(|peers| {
-            self.env
-                .exit_node()
-                .as_ref()
-                .and_then(|sel| sel.resolve(peers.peers().values()))
-        });
+        let exit_id = self
+            .peers
+            .as_ref()
+            .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
         let accept_dns = self.env.accept_dns();
         let effective_dns_cfg = self.dns_view.borrow().cfg.clone();
         self.apply_host_routes_and_dns(
@@ -1687,6 +1685,20 @@ impl Message<Arc<PeerState>> for TunActor {
         // device build (if the device isn't up yet) and on this re-apply path (if it is).
         self.peers = Some(state.peers.clone());
         drop(self.refresh_peer_dns_and_apply_routes());
+    }
+}
+
+impl Message<crate::route_updater::ActiveExitNode> for TunActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _msg: crate::route_updater::ActiveExitNode,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if self.peers.is_some() {
+            drop(self.refresh_peer_dns_and_apply_routes());
+        }
     }
 }
 

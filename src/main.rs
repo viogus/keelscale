@@ -75,9 +75,7 @@ fn validate_daemon_tun_arg(raw: &str) -> Result<(), String> {
         return Ok(());
     }
     if raw.is_empty() || raw.len() > 15 {
-        return Err(
-            "expected a 1..=15 byte interface name (or `disabled`/`none`)".to_string(),
-        );
+        return Err("expected a 1..=15 byte interface name (or `disabled`/`none`)".to_string());
     }
     if raw.starts_with('-')
         || raw.starts_with('.')

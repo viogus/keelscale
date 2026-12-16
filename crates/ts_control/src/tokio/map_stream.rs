@@ -10,9 +10,9 @@ use ts_packetfilter as pf;
 use ts_packetfilter::serde_state as pf_state;
 use url::Url;
 
+use super::map_watchdog::{FramePart, MAP_RESPONSE_TIMEOUT as MAP_READ_WATCHDOG, MapPollWatchdog};
 #[cfg(test)]
 use super::netmap_cache::NetmapCache;
-use super::map_watchdog::{FramePart, MAP_RESPONSE_TIMEOUT as MAP_READ_WATCHDOG, MapPollWatchdog};
 use crate::{DialPlan, NodeId};
 
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
@@ -1213,7 +1213,8 @@ mod tests {
 
         // The payload is not JSON, so the stream below ends even without the bound. Check the
         // decoder itself: the frame declares its size, and that size is refused.
-        let header = zrip_core::frame::header::parse_frame_header(&compressed).expect("bomb header");
+        let header =
+            zrip_core::frame::header::parse_frame_header(&compressed).expect("bomb header");
         assert_eq!(header.frame_content_size, Some(MAX_DECODED_NETMAP + 1));
         assert_eq!(decompress(&compressed).map(|d| d.len()), None);
 
@@ -1527,7 +1528,9 @@ mod tests {
 
         // Tombstone deletions past MAX_CONTROL_HEALTH_WARNINGS upserts must still be preserved, and
         // non-http(s) PopBrowserURL schemes must be filtered out.
-        let mut dm = alloc::string::String::from(r#"{"PopBrowserURL":"javascript:alert(1)","DisplayMessages":{"#);
+        let mut dm = alloc::string::String::from(
+            r#"{"PopBrowserURL":"javascript:alert(1)","DisplayMessages":{"#,
+        );
         for i in 0..=crate::MAX_CONTROL_HEALTH_WARNINGS {
             dm.push_str(&alloc::format!(r#""a-{i:03}":null,"#));
         }
@@ -1535,6 +1538,11 @@ mod tests {
         let patch2 = state_update_from_frame(dm.as_bytes()).unwrap();
         assert_eq!(patch2.pop_browser_url, None);
         assert_eq!(patch2.display_messages.get("z-del"), Some(&None));
-        assert!(patch2.display_messages.get("z-keep").is_some_and(Option::is_some));
+        assert!(
+            patch2
+                .display_messages
+                .get("z-keep")
+                .is_some_and(Option::is_some)
+        );
     }
 }

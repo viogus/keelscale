@@ -109,11 +109,17 @@ pub struct StatusNode {
     /// snapshot — the direct path can expire/re-confirm between calls. Always `None` for the self node
     /// and a whois lookup (no path to oneself; whois is an ownership query).
     pub cur_addr: Option<SocketAddr>,
-    /// The DERP region code this peer relays through when there is **no** direct path (Go
-    /// `ipnstate.PeerStatus.Relay`, e.g. `"nyc"`). `Some` ⇔ [`cur_addr`](Self::cur_addr) is `None`
-    /// and the peer's home DERP region is known; `None` when a direct path is confirmed, or the
-    /// region code is unknown. Carries the region **code**, not its numeric id.
+    /// The DERP region code this peer relays through when there is **no** direct or peer-relay
+    /// UDP path (Go `ipnstate.PeerStatus.Relay`, e.g. `"nyc"`).
     pub relay: Option<String>,
+    /// The active Geneve UDP Peer Relay endpoint (`"<ip>:<port>:vni:<vni>"`, Go
+    /// `ipnstate.PeerStatus.PeerRelay`) when traffic to this peer currently flows over a confirmed
+    /// Peer Relay UDP leg instead of naked direct UDP or DERP.
+    pub peer_relay: Option<String>,
+    /// Smoothed round-trip time in milliseconds on the active UDP path (`Direct` or `PeerRelay`), if any.
+    pub path_rtt_ms: Option<u64>,
+    /// Rolling Disco probe packet-loss percentage (`0..=100`) on the active UDP path, if any.
+    pub path_loss_pct: Option<u8>,
     /// The node's advertised SSH host public keys in known_hosts format (Go
     /// `ipnstate.PeerStatus.SSH_HostKeys`), used by `tailscale ssh` to pin the peer's host key.
     /// Mirrors the domain [`Node::ssh_host_keys`](ts_control::Node::ssh_host_keys); empty when
@@ -197,6 +203,9 @@ impl StatusNode {
             // self node and whois lookups (which also use `from_node`) correctly keep `None`.
             cur_addr: None,
             relay: None,
+            peer_relay: None,
+            path_rtt_ms: None,
+            path_loss_pct: None,
             ssh_host_keys: node.ssh_host_keys.clone(),
             expired: node.expired,
         }

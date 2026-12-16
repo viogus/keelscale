@@ -12,6 +12,7 @@ use crate::{
 
 pub struct SourceFilterUpdater {
     env: Env,
+    last_peer_state: Option<Arc<PeerState>>,
 }
 
 impl Actor for SourceFilterUpdater {
@@ -20,41 +21,34 @@ impl Actor for SourceFilterUpdater {
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        env.subscribe::<crate::route_updater::ActiveExitNode>(&slf)
+            .await?;
 
-        Ok(Self { env })
+        Ok(Self {
+            env,
+            last_peer_state: None,
+        })
     }
 }
 
 #[derive(Clone)]
 pub struct SourceFilterState(pub Arc<Table<PeerId>>);
 
-impl Message<Arc<PeerState>> for SourceFilterUpdater {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        state_update: Arc<PeerState>,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
+impl SourceFilterUpdater {
+    async fn rebuild_and_publish(&self, state_update: &PeerState) {
         let mut src_filter = Table::default();
 
-        // Resolve the exit-node selector against the live peer set once. The route updater resolves
-        // the same selector the same (deterministic) way, so both agree on the chosen peer — the
-        // cryptokey-routing coupling the comment below depends on.
+        // Resolve the exit-node selector against the live peer set once via `Env::resolve_exit_node`
+        // so `ExitNodeSelector::Auto` reads `RouteUpdater`'s exact `auto_exit_rx` choice.
         let exit_node_id = self
             .env
-            .exit_node()
-            .as_ref()
-            .and_then(|sel| sel.resolve(state_update.peers.peers().values()));
+            .resolve_exit_node(state_update.peers.peers().values());
 
         for (id, node) in state_update.peers.peers() {
             // Inbound source validation. This MUST use the same filtered set as the outbound
             // route table in `route_updater.rs` (both call `Node::routes_to_install` with the same
-            // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can
-            // only source traffic from the exact subnets we route to it. Don't change the filter
-            // here without changing it there. Reading the live `accept_routes` cell means a runtime
-            // toggle tightens this source filter in lock-step with the route table (a flip OFF
-            // removes a now-unrouted subnet from BOTH — never accept a source for a route we dropped).
+            // `env.accept_routes()` and the exit node resolved from `env.resolve_exit_node`), so a
+            // peer can only source traffic from the exact subnets we route to it.
             for route in node.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
                 // Same forbidden-prefix gate as the outbound table in `route_updater.rs`.
                 if ts_control::is_forbidden_non_exit_prefix(route) {
@@ -72,6 +66,33 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
             .await
         {
             tracing::error!(error = %e, "publishing source filter state");
+        }
+    }
+}
+
+impl Message<Arc<PeerState>> for SourceFilterUpdater {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        state_update: Arc<PeerState>,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.rebuild_and_publish(&state_update).await;
+        self.last_peer_state = Some(state_update);
+    }
+}
+
+impl Message<crate::route_updater::ActiveExitNode> for SourceFilterUpdater {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _msg: crate::route_updater::ActiveExitNode,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if let Some(ref state) = self.last_peer_state {
+            self.rebuild_and_publish(state).await;
         }
     }
 }
@@ -149,7 +170,10 @@ mod tests {
         // from inside its advertised subnet is NOT attributable to it (anti-spoof, fail-closed).
         let off = build_table(&node, false, None);
         assert_eq!(off.lookup("100.64.0.7".parse().unwrap()), Some(&peer));
-        assert_eq!(off.lookup("fd7a:115c:a1e0::7".parse().unwrap()), Some(&peer));
+        assert_eq!(
+            off.lookup("fd7a:115c:a1e0::7".parse().unwrap()),
+            Some(&peer)
+        );
         assert_eq!(off.lookup("192.168.1.5".parse().unwrap()), None);
 
         // accept_routes on: the peer may now source the advertised subnet too.

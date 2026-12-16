@@ -63,7 +63,11 @@ impl PoolState {
     fn next_expiry(&self, now: Instant) -> Option<Duration> {
         let (_, oldest) = self.bufs.first()?;
         let age = now.saturating_duration_since(*oldest);
-        Some(POOL_IDLE_TRIM.saturating_sub(age).max(Duration::from_millis(1)))
+        Some(
+            POOL_IDLE_TRIM
+                .saturating_sub(age)
+                .max(Duration::from_millis(1)),
+        )
     }
 
     /// Remove and return all cold buffers whose age is `>= POOL_IDLE_TRIM`, so the caller drops
@@ -403,7 +407,9 @@ mod tests {
         let t_hot = t0 + Duration::from_secs(9);
         // 3 cold entries recycled at t0, plus 1 hot entry recycled at t0 + 9s.
         for _ in 0..3 {
-            state.bufs.push((BytesMut::with_capacity(DEFAULT_BUF_CAP), t0));
+            state
+                .bufs
+                .push((BytesMut::with_capacity(DEFAULT_BUF_CAP), t0));
         }
         state
             .bufs

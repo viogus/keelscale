@@ -30,7 +30,7 @@ use std::{collections::HashMap, time::Instant};
 
 use ts_keys::DiscoPublicKey;
 
-use crate::{disco::TxId, path::TRUST_DURATION};
+use crate::{disco::TxId, path::TRUST_DURATION, quality::ProbeQuality};
 
 /// Maximum number of relay `addr:port`s accepted from one `CallMeMaybeVia`.
 ///
@@ -178,6 +178,8 @@ pub(crate) struct RelayPath {
     /// addresses, and only the one that challenged us is known to be live. It is also what the
     /// outstanding handshake is *bound* to — see [`binding`](Self::binding).
     answered_addr: Option<SocketAddr>,
+    /// Rolling EWMA RTT + 8-probe delivery bitmap for this relay endpoint.
+    quality: ProbeQuality,
 }
 
 impl RelayPath {
@@ -190,6 +192,7 @@ impl RelayPath {
             in_flight: HashMap::new(),
             confirmed: None,
             answered_addr: None,
+            quality: ProbeQuality::default(),
         }
     }
 
@@ -243,8 +246,15 @@ impl RelayPath {
     /// *new* ping rather than evicting an old one is the fail-safe choice: it keeps a ping-storm
     /// bounded without invalidating a probe that may still be answered.
     pub(crate) fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, now: Instant) -> bool {
-        self.in_flight
-            .retain(|_, (_, sent)| now.duration_since(*sent) < RELAY_PING_TIMEOUT);
+        let active_target = self.confirmed.map(|c| c.addr).or(self.answered_addr);
+        let quality = &mut self.quality;
+        self.in_flight.retain(|_, (addr, sent)| {
+            let alive = now.duration_since(*sent) < RELAY_PING_TIMEOUT;
+            if !alive && active_target == Some(*addr) {
+                quality.record_loss();
+            }
+            alive
+        });
         if self.in_flight.len() >= MAX_RELAY_PINGS_IN_FLIGHT {
             return false;
         }
@@ -286,6 +296,7 @@ impl RelayPath {
                     latency,
                     trust_until: now + TRUST_DURATION,
                 });
+                self.quality.record_pong(latency);
             }
         }
         Some((to, latency))
@@ -303,6 +314,12 @@ impl RelayPath {
     /// The last measured relayed round-trip latency, if the path is confirmed.
     pub(crate) fn latency(&self) -> Option<Duration> {
         Some(self.confirmed?.latency)
+    }
+
+    /// Rolling probe quality metrics (`ProbeQuality`), if the relay path is currently trusted.
+    pub(crate) fn usable_quality(&self, now: Instant) -> Option<ProbeQuality> {
+        self.usable(now)?;
+        Some(self.quality)
     }
 
     /// Whether the path should be re-pinged now to keep (or regain) its trust.
@@ -427,6 +444,11 @@ impl RelayPaths {
     pub(crate) fn remove(&mut self, peer: &DiscoPublicKey) {
         self.forget_addrs(peer);
         self.by_peer.remove(peer);
+    }
+
+    /// Every peer key currently tracked in `by_peer`.
+    pub(crate) fn peers(&self) -> Vec<DiscoPublicKey> {
+        self.by_peer.keys().copied().collect()
     }
 
     /// Every peer that currently wants a relayed ping, with the address and VNI to ping through.

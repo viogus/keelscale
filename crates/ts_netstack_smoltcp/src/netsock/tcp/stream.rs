@@ -3,8 +3,8 @@ use core::{
     net::SocketAddr,
 };
 
-use bytes::Bytes;
 use crate::netcore::{DisplayExt, HasChannel, Response, smoltcp::iface::SocketHandle, tcp};
+use bytes::Bytes;
 
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 type PinBoxFut<T> = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Send + Sync>>;

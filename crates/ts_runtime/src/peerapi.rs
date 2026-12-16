@@ -60,7 +60,9 @@ const MAX_HEADERS: usize = 16 * 1024;
 /// DNS proxy at all (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`).
 /// `forward_exit_egress` gates DoH recursive resolution; `host_resolver`, when set, is where it goes
 /// (this host's resolver, as Go's exit-node DNS uses the OS resolver) instead of the overlay.
-pub(crate) trait PeerStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+pub(crate) trait PeerStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
     fn peer_remote_addr(&self) -> SocketAddr;
 }
 
@@ -109,7 +111,11 @@ struct PeerConnGuard {
 
 impl Drop for PeerConnGuard {
     fn drop(&mut self) {
-        let mut map = self.tracker.counts.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if let Some(count) = map.get_mut(&self.ip) {
             if *count <= 1 {
                 map.remove(&self.ip);
@@ -295,8 +301,9 @@ async fn route_conn<S: PeerStream>(
 ) -> std::io::Result<()> {
     let (seed, header_end) = match timeout(HEADER_READ_TIMEOUT, read_headers(&mut stream))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peerapi header timeout"))??
-    {
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "peerapi header timeout")
+        })?? {
         Some(v) => v,
         None => return Ok(()), // peer closed before sending anything
     };

@@ -393,7 +393,10 @@ where
                     // drop a server `Pong` mid-write. If no consumer drained `pong_rx`, fall back
                     // after taking the fast path only when `pong_tx` still has capacity.
                     if let Err(err) = self.pong_tx.try_send(ping.payload) {
-                        tracing::debug!(?err, "pong reply queue full; dropping duplicate ping reply");
+                        tracing::debug!(
+                            ?err,
+                            "pong reply queue full; dropping duplicate ping reply"
+                        );
                     }
                 }
                 FrameType::Pong => {
@@ -441,7 +444,13 @@ where
                         .map(|(_health, payload)| {
                             String::from_utf8_lossy(payload)
                                 .chars()
-                                .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+                                .map(|c| {
+                                    if matches!(c, '\r' | '\n' | '\t') {
+                                        ' '
+                                    } else {
+                                        c
+                                    }
+                                })
                                 .filter(|&c| {
                                     !c.is_control()
                                         && !matches!(

@@ -11,8 +11,9 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
   - Tiered release profile (`lto = "fat"`, cold CLI/control/TLS/HTTP crates `opt-level = "z"`, hot packet/crypto crates `opt-level = 3`, musl `.eh_frame` stripping via [scripts/linker/discard-eh-frame.ld](scripts/linker/discard-eh-frame.ld)), single-threaded CLI runtime, `512 KiB` daemon worker stacks, `PR_SET_THP_DISABLE`, and lazy dual `smoltcp` netstack initialization.
   - Pure-Rust/asm `ring::aead` paired with a lock-free `SeqCst` spin-wait multi-core AEAD worker pool (`crates/ts_tunnel`), Linux `IFF_VNET_HDR` TUN GSO/GRO offload, bounded LIFO packet pooling (`crates/ts_packet`), `128`-packet batching in `crates/ts_dataplane`, Linux `UDP_GRO`/`UDP_SEGMENT` + `recvmmsg`/`sendmmsg` batching with sticky `IP_PKTINFO`/`IPV6_PKTINFO` source selection (`crates/ts_magicsock`), and pure-Tokio actors (`crates/ts_runtime`).
-- **Direct NAT Traversal & Private DERP Relay (`keel-derper`)**:
-  - Dual-slot `inactive_disco` probing, TSMP hot switchover, and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
+- **Direct NAT Traversal, Built-in Geneve UDP Peer Relay & Private DERP (`keel-derper`)**:
+  - Dual-slot `inactive_disco` probing, TSMP hot switchover, rolling 8-probe EWMA RTT + packet-loss + cost smart path selection (`--path-policy <auto|direct-first|relay-preferred|relay-only>`, `--relay-cost <permille|auto>`), and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
+  - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies.
   - Embedded pure-Rust Tailscale DERP v2 (`:8443` `rustls` HTTP/1.1 upgrade) + RFC 5389 STUN (`:3478/udp`) relay server with non-symlink TLS certificate/key reload (`SIGHUP` and 30s poll) and fail-closed client admission via `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`.
 - **Linux Policy Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
   - Loop-prevention `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`) across control HTTP, DNS, STUN, outbound forwarder dials, and PeerAPI DoH.
@@ -42,7 +43,7 @@ keelscale/
 │   ├── openwrt/keelscale/      # OpenWrt Makefile & uci-defaults for pure-keelscale .apk/.ipk packages
 │   └── headscale/              # Reference Headscale config.yaml, derp.yaml, and acl.example.hujson
 ├── scripts/
-│   ├── e2e/                    # 16-step Docker end-to-end test suite against Headscale + real TUN devices
+│   ├── e2e/                    # 17-step Docker end-to-end test suite against Headscale + real TUN devices
 │   ├── init/                   # systemd, OpenRC, and OpenWrt procd service definitions
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
@@ -93,7 +94,7 @@ cargo build --release --locked \
   --target riscv64gc-unknown-linux-musl \
   --target i686-unknown-linux-musl
 
-# Offline 16-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
+# Offline 17-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
 KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
 KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2e/run.sh
 
@@ -139,14 +140,19 @@ KEEL_AUTHKEY="<auth-key>" keel up \
   --accept-routes \
   --snat-subnet-routes=false \
   --advertise-routes 192.168.10.0/24
-  # Exit-node flags: --advertise-exit-node, --exit-node <peer|none>, --exit-node-allow-lan-access[=true|false]
+  # Exit-node flags: --advertise-exit-node, --exit-node <peer|auto|none>, --exit-node-allow-lan-access[=true|false]
+  # Peer Relay & Smart Path: --relay-server-port <port|none>, --relay-server-static-endpoints <ip:port,...|none>,
+  #                          --allow-private-relay-addrs[=true|false], --path-policy <auto|direct-first|relay-preferred|relay-only>,
+  #                          --relay-cost <permille|auto>
   # DERP pin:        --preferred-derp <id|auto|none|0>
   # Re-auth:         --force-reauth (rotates NodeKey using KEEL_AUTHKEY / TS_AUTHKEY)
 
 keel set [--hostname <name>] [--advertise-tags <tags|none>] [--advertise-routes <cidrs|none>] \
   [--accept-routes[=true|false]] [--accept-dns[=true|false]] [--snat-subnet-routes[=true|false]] \
-  [--advertise-exit-node[=true|false]] [--exit-node <peer|none>] [--exit-node-allow-lan-access[=true|false]] \
-  [--preferred-derp <id|auto|none|0>] [--shields-up[=true|false]]
+  [--advertise-exit-node[=true|false]] [--exit-node <peer|auto|none>] [--exit-node-allow-lan-access[=true|false]] \
+  [--relay-server-port <port|none>] [--relay-server-static-endpoints <ip:port,...|none>] \
+  [--allow-private-relay-addrs[=true|false]] [--path-policy <auto|direct-first|relay-preferred|relay-only>] \
+  [--relay-cost <permille|auto>] [--preferred-derp <id|auto|none|0>] [--shields-up[=true|false]]
 
 keel down
 keel status [--json]

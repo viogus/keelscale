@@ -64,7 +64,10 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
 mod cap_map {
     use serde::ser::{Error, SerializeMap, SerializeSeq};
 
-    pub fn serialize<S>(cap_map: &ts_capability::peer::Map, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(
+        cap_map: &ts_capability::peer::Map,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {

@@ -317,9 +317,12 @@ mod tests {
 
         let client: Http1<crate::EmptyBody> = connect(client_io).await.unwrap();
         let url = url::Url::parse("http://localhost/derp").unwrap();
-        let resp = crate::Client::send(&client, crate::make_upgrade_req(&url, "DERP", None).unwrap())
-            .await
-            .unwrap();
+        let resp = crate::Client::send(
+            &client,
+            crate::make_upgrade_req(&url, "DERP", None).unwrap(),
+        )
+        .await
+        .unwrap();
         let upgraded = crate::do_upgrade(resp).await.unwrap();
         let (mut recovered, read_buf) =
             try_downcast_upgraded::<tokio::io::DuplexStream>(upgraded).expect("exact inner type");

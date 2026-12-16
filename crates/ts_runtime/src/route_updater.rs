@@ -76,6 +76,12 @@ pub struct RouteUpdater {
     /// exit node is configured, the selector matches no peer, or the matched peer advertises no
     /// default route.
     active_exit_tx: watch::Sender<Option<ts_control::StableNodeId>>,
+    /// Publishes the live quality/cost-picked `ExitNodeSelector::Auto` target into `Env` before
+    /// `ActiveExitNode` / `PeerRouteUpdate` are broadcast so `SourceFilterUpdater` and `TunActor`
+    /// resolve the exact same peer.
+    auto_exit_tx: watch::Sender<Option<ts_control::StableNodeId>>,
+    /// Smoothed home DERP region from `ControlRunner`, used for DERP-fallback exit tiebreaking.
+    home_region_rx: watch::Receiver<Option<ts_derp::RegionId>>,
 }
 
 /// Self-message asking the route updater to recompute routes from cached state.
@@ -94,6 +100,8 @@ impl Actor for RouteUpdater {
         OverlayTransportId,
         OverlayTransportId,
         watch::Sender<Option<ts_control::StableNodeId>>,
+        watch::Sender<Option<ts_control::StableNodeId>>,
+        watch::Receiver<Option<ts_derp::RegionId>>,
         bool,
     );
     type Error = Error;
@@ -106,6 +114,8 @@ impl Actor for RouteUpdater {
             default_transport,
             forwarder_transport,
             active_exit_tx,
+            auto_exit_tx,
+            home_region_rx,
             is_tun_mode,
         ): Self::Args,
         actor_ref: ActorRef<Self>,
@@ -159,6 +169,8 @@ impl Actor for RouteUpdater {
             last_underlay: HashMap::default(),
             last_exit_node_id: None,
             active_exit_tx,
+            auto_exit_tx,
+            home_region_rx,
         })
     }
 }
@@ -218,29 +230,59 @@ impl RouteUpdater {
     /// `force` republishes even if the underlay map is unchanged — used when peer state itself
     /// changed (so overlay routes may differ). Periodic recomputes pass `force = false` and
     /// only republish when the direct overlay actually flipped.
-    async fn rebuild_and_publish(&mut self, force: bool) {
+    async fn rebuild_and_publish(&mut self, mut force: bool) {
         let Some(state) = self.last_peer_state.clone() else {
             return;
         };
 
         let mut overlay_out = ts_bart::Table::default();
         let mut derp_underlay = HashMap::default();
-        let mut peer_ids = Vec::new();
+        let peer_ids: Vec<PeerId> = state.peers.peers().keys().copied().collect();
 
-        // Resolve the exit-node selector against the live peer set once per rebuild. The source
-        // filter resolves the same selector the same (deterministic) way, so both agree on the
-        // chosen peer — the cryptokey-routing coupling the comment below depends on.
-        // Snapshot the live exit-node selector once per rebuild (it can change at runtime via
-        // `Device::set_exit_node`); use this single value for resolution + the satisfied check + the
-        // trace below so they can't disagree within one rebuild. Across a back-to-back runtime
-        // switch this actor and the source filter may briefly read different selector values (each
-        // reads the cell when it processes the re-broadcast `PeerState`), but both converge on the
-        // next queued message and both only ever resolve to a validly-selected exit — the anti-leak
-        // coupling never admits a non-exit peer.
+        // Query the direct manager once for live UDP path summaries (`Direct` or `PeerRelay`),
+        // supplying both `direct_ready` and quality/cost telemetry for `ExitNodeSelector::Auto`.
+        let udp_paths = match self
+            .direct
+            .ask(direct::PeerUdpPaths { ids: peer_ids })
+            .await
+        {
+            Ok(paths) => paths,
+            Err(e) => {
+                tracing::error!(error = %e, "direct manager unavailable, staying on derp");
+                HashMap::new()
+            }
+        };
+        let direct_ready: HashSet<PeerId> = udp_paths.keys().copied().collect();
+
         let exit_node_selector = self.env.exit_node();
-        let exit_node_id = exit_node_selector
-            .as_ref()
-            .and_then(|sel| sel.resolve(state.peers.peers().values()));
+        let exit_node_id = match exit_node_selector.as_ref() {
+            Some(ts_control::ExitNodeSelector::Auto) => {
+                let home_region = *self.home_region_rx.borrow();
+                let picked = crate::auto_exit::pick_auto_exit_node(
+                    state.peers.peers().iter(),
+                    &udp_paths,
+                    home_region,
+                    self.last_exit_node_id.as_ref(),
+                );
+                if *self.auto_exit_tx.borrow() != picked {
+                    self.auto_exit_tx.send_replace(picked.clone());
+                    force = true;
+                }
+                picked
+            }
+            Some(sel) => {
+                if self.auto_exit_tx.borrow().is_some() {
+                    self.auto_exit_tx.send_replace(None);
+                }
+                sel.resolve(state.peers.peers().values())
+            }
+            None => {
+                if self.auto_exit_tx.borrow().is_some() {
+                    self.auto_exit_tx.send_replace(None);
+                }
+                None
+            }
+        };
         // Whether the configured exit node (if any) was matched to a peer that actually advertises
         // a default route. Stays false on a typo'd/stale selector or a peer that dropped its `/0`,
         // which is fail-closed (internet-bound traffic is dropped) but otherwise silent — we warn
@@ -248,8 +290,6 @@ impl RouteUpdater {
         let mut exit_node_satisfied = exit_node_selector.is_none();
 
         for (id, peer) in state.peers.peers() {
-            peer_ids.push(*id);
-
             let span = tracing::trace_span!(
                 "peer_update",
                 peer_key = %peer.node_key,
@@ -337,6 +377,11 @@ impl RouteUpdater {
                      need to reach this peer's ports over the tailnet (not full-tunnel egress), \
                      leave `exit_node` unset — direct peer dials don't require it."
                 );
+            } else if matches!(exit_node_selector, Some(ts_control::ExitNodeSelector::Auto)) {
+                tracing::warn!(
+                    "auto exit-node selector active but no online exit-node peer is currently \
+                     available; internet-bound traffic will be dropped (fail-closed)"
+                );
             } else {
                 tracing::warn!(
                     exit_node = ?exit_node_selector,
@@ -369,21 +414,6 @@ impl RouteUpdater {
                 tracing::error!(error = %e, "publishing active exit node");
             }
         }
-
-        // Query the direct manager for which peers have a live confirmed direct path and the
-        // id of the direct transport to point them at. On any failure we fall back to the
-        // DERP-only map (fail-closed: never route direct without a confirmed path).
-        let direct_ready = match self
-            .direct
-            .ask(direct::PeersWithDirectPath { ids: peer_ids })
-            .await
-        {
-            Ok(ready) => ready,
-            Err(e) => {
-                tracing::error!(error = %e, "direct manager unavailable, staying on derp");
-                HashSet::new()
-            }
-        };
 
         let underlay_out = match self.direct_tid {
             Some(direct_tid) if !direct_ready.is_empty() => {
@@ -449,7 +479,10 @@ pub(crate) fn is_forbidden_tun_route(net: &ipnet::IpNet) -> bool {
     net.trunc().prefix_len() <= 1 || ts_control::is_forbidden_non_exit_prefix(net)
 }
 
-pub(crate) fn is_locally_advertised_exit(route: &ipnet::IpNet, advertised: &[ipnet::IpNet]) -> bool {
+pub(crate) fn is_locally_advertised_exit(
+    route: &ipnet::IpNet,
+    advertised: &[ipnet::IpNet],
+) -> bool {
     if route.prefix_len() > 1 {
         return false;
     }
@@ -754,7 +787,11 @@ mod tests {
         for ip in ["192.168.1.42", "172.17.0.2", "100.100.100.200", "8.8.8.8"] {
             let route = routed_transport(&table_exit, ip);
             assert_ne!(route, Some(app), "{ip} must never enter raw keel0 L3 path");
-            assert_eq!(route, Some(fwd), "{ip} must only match 0.0.0.0/0 forwarder exit");
+            assert_eq!(
+                route,
+                Some(fwd),
+                "{ip} must only match 0.0.0.0/0 forwarder exit"
+            );
         }
         // Partial /1 without 8000::/1 must be rejected even if ::/0 were locally advertised.
         assert_eq!(routed_transport(&table_exit, "2001:4860::1"), None);

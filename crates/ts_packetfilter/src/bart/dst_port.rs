@@ -1,10 +1,10 @@
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
+use crate::DstMatch;
 use hashbrown::HashMap;
 use ts_bart::{RoutingTable, RoutingTableExt};
 use ts_bitset::{BitsetDyn, BitsetStatic, dynbitset::DynBitset};
-use crate::DstMatch;
 
 use crate::bart::{PortTrie, RuleId};
 

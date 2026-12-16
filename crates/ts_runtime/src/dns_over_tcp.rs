@@ -185,8 +185,7 @@ async fn serve_conn<S>(
     mut stream: S,
     view_rx: watch::Receiver<Arc<DnsView>>,
     channel: LazyForwarderChannel,
-)
-where
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {

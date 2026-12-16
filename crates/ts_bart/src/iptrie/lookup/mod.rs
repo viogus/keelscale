@@ -63,7 +63,10 @@ where
         heapless::Vec::<(&dyn PrefixReadOps<T = N::T>, u8), { iptrie::MAX_DEPTH }>::new();
 
     for &octet in util::ip_octets(&addr) {
-        stack.push((node, octet)).ok().expect("stack fits MAX_DEPTH");
+        stack
+            .push((node, octet))
+            .ok()
+            .expect("stack fits MAX_DEPTH");
 
         let Some(child) = node.get_child(octet) else {
             break;

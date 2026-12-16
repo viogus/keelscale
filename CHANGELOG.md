@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Built-in Geneve UDP Peer Relay (`ts_magicsock`, `ts_runtime`, `ts_disco_protocol`, `keelscaled`/`keel`)**: Implemented pure-Rust Geneve UDP Peer Relay server (`UdpRelayServer` via `--relay-server-port`, `--relay-server-static-endpoints`) and client allocation/discovery (`0x08` `AllocateUDPRelayEndpointRequest` -> `0x09` `AllocateUDPRelayEndpointResponse` -> `0x07` `CallMeMaybeVia` over DERP, followed by 3-way Geneve `0x04` -> `0x05` -> `0x06` challenge-response bind and zero-re-encryption `0x7A11` Disco / `0x7A12` WireGuard forwarding with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` source preservation, `512` global / `32` per-client session caps, and fail-closed `tailscale.com/cap/relay` ACL `CapGrant` authorization).
+- **Quality/Cost Smart Path Selection & `--exit-node=auto` (`ts_magicsock::quality`, `ts_runtime::auto_exit`, `keel up`/`keel set`)**: Added rolling 8-probe delivery/loss bitmap + EWMA RTT + configurable relay cost scoring (`--path-policy <auto|direct-first|relay-preferred|relay-only>`, `--relay-cost <permille|auto>`, `--allow-private-relay-addrs`) with anti-flap hysteresis, leak-proof `relay-only` naked direct P2P suppression, live `keel status` (`peer-relay <ip>:<port>:vni:<vni> (<rtt>ms, <loss>% loss)`) and `keel ping` (`via peer-relay ...`) telemetry, and automatic quality-ranked exit-node election & failover (`--exit-node=auto`) verified end-to-end in `scripts/e2e/run.sh` (Step 17).
+
 ## [0.8.9] - 2026-12-17
 
 ### Added

@@ -1073,19 +1073,13 @@ mod expiry_action_tests {
     /// with reauth enabled the node goes terminal.
     #[test]
     fn no_auth_key_forces_expired() {
-        assert_eq!(
-            expiry_action(true, false, true),
-            ExpiryAction::Expired
-        );
+        assert_eq!(expiry_action(true, false, true), ExpiryAction::Expired);
     }
 
     /// The config opt-out: `reauth_on_expiry=false` forces `Expired` even with an auth key.
     #[test]
     fn reauth_disabled_forces_expired() {
-        assert_eq!(
-            expiry_action(true, true, false),
-            ExpiryAction::Expired
-        );
+        assert_eq!(expiry_action(true, true, false), ExpiryAction::Expired);
     }
 }
 

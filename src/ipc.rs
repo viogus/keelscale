@@ -53,6 +53,22 @@ pub enum ExitNodeUpdate {
     Set(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayPortUpdate {
+    #[default]
+    Keep,
+    Disable,
+    Port(u16),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayCostUpdate {
+    #[default]
+    Keep,
+    Auto,
+    Permille(u32),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetParams {
     #[serde(default)]
@@ -77,6 +93,16 @@ pub struct SetParams {
     pub preferred_derp: DerpPinUpdate,
     #[serde(default)]
     pub shields_up: Option<bool>,
+    #[serde(default)]
+    pub relay_server_port: RelayPortUpdate,
+    #[serde(default)]
+    pub relay_server_static_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_private_relay_addrs: Option<bool>,
+    #[serde(default)]
+    pub path_policy: Option<String>,
+    #[serde(default)]
+    pub relay_cost_permille: RelayCostUpdate,
 }
 
 impl SetParams {
@@ -93,6 +119,11 @@ impl SetParams {
             && self.exit_node_allow_lan_access.is_none()
             && self.preferred_derp == DerpPinUpdate::Keep
             && self.shields_up.is_none()
+            && self.relay_server_port == RelayPortUpdate::Keep
+            && self.relay_server_static_endpoints.is_none()
+            && self.allow_private_relay_addrs.is_none()
+            && self.path_policy.is_none()
+            && self.relay_cost_permille == RelayCostUpdate::Keep
     }
 }
 
@@ -115,6 +146,16 @@ pub struct UpParams {
     /// Unambiguous DERP pin update across JSON (avoids `Option<Option<u16>>` null collapse).
     #[serde(default)]
     pub preferred_derp: DerpPinUpdate,
+    #[serde(default)]
+    pub relay_server_port: RelayPortUpdate,
+    #[serde(default)]
+    pub relay_server_static_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_private_relay_addrs: Option<bool>,
+    #[serde(default)]
+    pub path_policy: Option<String>,
+    #[serde(default)]
+    pub relay_cost_permille: RelayCostUpdate,
     /// Explicit `--force-reauth` override (`Some(true)` forces node-key rotation + re-auth;
     /// `Some(false)` suppresses ambient `KEEL_AUTHKEY` re-auth on an already-logged-in node;
     /// `None` preserves default behavior).
@@ -149,6 +190,14 @@ impl fmt::Debug for UpParams {
                 &self.exit_node_allow_lan_access,
             )
             .field("preferred_derp", &self.preferred_derp)
+            .field("relay_server_port", &self.relay_server_port)
+            .field(
+                "relay_server_static_endpoints",
+                &self.relay_server_static_endpoints,
+            )
+            .field("allow_private_relay_addrs", &self.allow_private_relay_addrs)
+            .field("path_policy", &self.path_policy)
+            .field("relay_cost_permille", &self.relay_cost_permille)
             .field("force_reauth", &self.force_reauth)
             .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -253,6 +302,14 @@ pub struct StatusPayload {
     pub active_exit_node_id: Option<String>,
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,
+    #[serde(default)]
+    pub relay_server_port: Option<u16>,
+    #[serde(default)]
+    pub path_policy: String,
+    #[serde(default)]
+    pub relay_cost_permille: Option<u32>,
+    #[serde(default)]
+    pub allow_private_relay_addrs: bool,
 }
 
 fn default_tun_mtu() -> u16 {
@@ -267,6 +324,12 @@ pub struct StatusNodePayload {
     pub online: Option<bool>,
     pub cur_addr: Option<String>,
     pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_loss_pct: Option<u8>,
     pub allowed_routes: Vec<String>,
     pub is_exit_node: bool,
     pub expired: bool,
@@ -291,6 +354,8 @@ pub struct PingPayload {
     pub target_name: String,
     pub direct: Option<String>,
     pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay: Option<String>,
     pub rtt_ms: f64,
     pub method: String,
 }

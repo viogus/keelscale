@@ -148,6 +148,9 @@ pub struct StableId(pub String);
 /// (it is not auto-detected, since a stable id is otherwise indistinguishable from a hostname).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExitNodeSelector {
+    /// Automatically select and fail over across healthy online exit-node peers ranked by live
+    /// UDP path quality/cost and DERP latency (`--exit-node=auto`).
+    Auto,
     /// Select the peer with this exact stable node id.
     StableId(StableId),
     /// Select the peer whose tailnet address is this IP.
@@ -160,9 +163,12 @@ pub enum ExitNodeSelector {
 impl core::str::FromStr for ExitNodeSelector {
     type Err = core::convert::Infallible;
 
-    /// Parse a selector from a string, auto-detecting IP vs. name (matching the Go CLI's
-    /// `--exit-node`). Parsing never fails: a non-IP string is taken as a MagicDNS name.
+    /// Parse a selector from a string, auto-detecting `"auto"`, IP, or name (matching the CLI's
+    /// `--exit-node`). Parsing never fails: any other non-IP string is taken as a MagicDNS name.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.trim().eq_ignore_ascii_case("auto") {
+            return Ok(ExitNodeSelector::Auto);
+        }
         Ok(match s.parse::<IpAddr>() {
             Ok(ip) => ExitNodeSelector::Ip(ip),
             Err(_) => ExitNodeSelector::Name(s.to_owned()),
@@ -180,11 +186,40 @@ impl ExitNodeSelector {
     /// source filter resolve independently; a deterministic tiebreak guarantees they pick the
     /// *same* peer, preserving the cryptokey-routing coupling that prevents source-spoofing.
     ///
-    /// Returns `None` when no peer matches (a stale/typo'd selector). Callers treat `None` as
-    /// fail-closed: no peer is granted a default route, so internet-bound traffic is dropped.
+    /// For [`ExitNodeSelector::Auto`], runtime actors normally consult `Env::resolve_exit_node`
+    /// (which uses `RouteUpdater`'s live quality/cost-scored pick); this fallback deterministically
+    /// selects among online, non-expired exit-route peers before the first live score is published.
+    ///
+    /// Returns `None` when no peer matches (a stale/typo'd selector, or no online exit node under
+    /// `Auto`). Callers treat `None` as fail-closed: no peer is granted a default route, so
+    /// internet-bound traffic is dropped.
     pub fn resolve<'a>(&self, peers: impl Iterator<Item = &'a Node>) -> Option<StableId> {
+        if matches!(self, ExitNodeSelector::Auto) {
+            let eligible: Vec<&'a Node> = peers
+                .filter(|node| {
+                    !node.expired
+                        && node.online != Some(false)
+                        && node.accepted_routes.iter().any(|r| r.prefix_len() == 0)
+                })
+                .collect();
+            let any_explicit_online = eligible.iter().any(|n| n.online == Some(true));
+            let any_suggest_attr = eligible
+                .iter()
+                .filter(|n| !any_explicit_online || n.online == Some(true))
+                .any(|n| n.has_node_attr(crate::NODE_ATTR_SUGGEST_EXIT_NODE));
+            return eligible
+                .into_iter()
+                .filter(|n| !any_explicit_online || n.online == Some(true))
+                .filter(|n| {
+                    !any_suggest_attr || n.has_node_attr(crate::NODE_ATTR_SUGGEST_EXIT_NODE)
+                })
+                .map(|n| &n.stable_id)
+                .min()
+                .cloned();
+        }
         peers
             .filter(|node| match self {
+                ExitNodeSelector::Auto => false,
                 ExitNodeSelector::StableId(id) => &node.stable_id == id,
                 ExitNodeSelector::Ip(ip) => node.tailnet_address.contains(*ip),
                 ExitNodeSelector::Name(name) => node.matches_name(name),

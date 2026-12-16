@@ -312,7 +312,11 @@ impl NetstackActor {
 impl Message<GetChannel> for NetstackActor {
     type Reply = (Channel,);
 
-    async fn handle(&mut self, _: GetChannel, _ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+    async fn handle(
+        &mut self,
+        _: GetChannel,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
         self.get_channel()
     }
 }
@@ -496,7 +500,12 @@ mod tests {
             "169.254.169.254".parse().unwrap(),
             "100.100.2.136".parse().unwrap(),
         ];
-        for bad4 in ["169.254.169.254/32", "127.0.0.1/32", "0.0.0.0/32", "100.64.0.1/10"] {
+        for bad4 in [
+            "169.254.169.254/32",
+            "127.0.0.1/32",
+            "0.0.0.0/32",
+            "100.64.0.1/10",
+        ] {
             let mut node = self_node(bad_vips.to_vec());
             node.tailnet_address.ipv4 = bad4.parse().unwrap();
             node.tailnet_address.ipv6 = "::/128".parse().unwrap();

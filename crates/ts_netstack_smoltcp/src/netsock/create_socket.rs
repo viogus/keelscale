@@ -34,7 +34,9 @@ pub trait CreateSocket {
     fn bound_tcp_ports_blocking(&self) -> Result<Vec<u16>, crate::netcore::Error>;
     /// Asynchronously snapshot the set of local ports that currently have an explicit TCP
     /// listener. See [`CreateSocket::bound_tcp_ports_blocking`].
-    fn bound_tcp_ports(&self) -> impl Future<Output = Result<Vec<u16>, crate::netcore::Error>> + Send;
+    fn bound_tcp_ports(
+        &self,
+    ) -> impl Future<Output = Result<Vec<u16>, crate::netcore::Error>> + Send;
 
     /// Create a new [`TcpStream`] bound to the given `local` address and connected to
     /// the given `remote`.
@@ -116,7 +118,10 @@ where
         })
     }
 
-    async fn tcp_listen(&self, local_endpoint: SocketAddr) -> Result<TcpListener, crate::netcore::Error> {
+    async fn tcp_listen(
+        &self,
+        local_endpoint: SocketAddr,
+    ) -> Result<TcpListener, crate::netcore::Error> {
         let resp = self
             .request(None, tcp::listen::Command::Listen { local_endpoint })
             .await?;

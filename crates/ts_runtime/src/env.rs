@@ -5,8 +5,7 @@ use tokio::sync::watch;
 use crate::{
     Error,
     actor::{
-        ActorRef, Message, Spawn,
-        mailbox,
+        ActorRef, Message, Spawn, mailbox,
         message_bus::{DeliveryStrategy, MessageBus, Publish, Register},
     },
     error::ResultExt,
@@ -274,6 +273,10 @@ pub struct RuntimePrefCells {
     pub active_node_key: watch::Sender<ts_keys::NodeKeyPair>,
     /// Sender for host IPv4 fallback resolvers captured before `/etc/resolv.conf` management.
     pub host_fallback_resolvers: watch::Sender<Arc<Vec<ts_control::DnsResolver>>>,
+    /// Sender for retained ACL application `CapGrants` (populated by `PacketfilterUpdater`).
+    pub cap_grants: watch::Sender<crate::packetfilter::CapGrants>,
+    /// Sender for `RouteUpdater`'s live quality/cost-picked `ExitNodeSelector::Auto` target.
+    pub auto_exit: watch::Sender<Option<ts_control::StableNodeId>>,
 }
 
 #[derive(Clone)]
@@ -324,6 +327,12 @@ pub struct Env {
 
     /// Live cell carrying the host's fallback IPv4 recursive resolvers for TUN-mode MagicDNS.
     pub host_fallback_resolvers_rx: watch::Receiver<Arc<Vec<ts_control::DnsResolver>>>,
+
+    /// Live cell carrying retained ACL application `CapGrants` (`tailscale.com/cap/relay`, WhoIs, etc.).
+    pub cap_grants_rx: watch::Receiver<crate::packetfilter::CapGrants>,
+
+    /// Live cell carrying `RouteUpdater`'s quality/cost-selected `ExitNodeSelector::Auto` peer id.
+    pub auto_exit_rx: watch::Receiver<Option<ts_control::StableNodeId>>,
 
     /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
     ///
@@ -439,6 +448,29 @@ impl Env {
         self.exit_node_rx.borrow().clone()
     }
 
+    /// Resolve the active [`ts_control::ExitNodeSelector`] against `peers`, honoring
+    /// `RouteUpdater`'s live quality/cost-scored `auto_exit_rx` pick when `Auto` is selected so
+    /// outbound routes, inbound source filters, and TUN PeerAPI DoH stay strictly coupled.
+    pub fn resolve_exit_node<'a>(
+        &self,
+        peers: impl Iterator<Item = &'a ts_control::Node>,
+    ) -> Option<ts_control::StableNodeId> {
+        match self.exit_node()? {
+            ts_control::ExitNodeSelector::Auto => {
+                let all: Vec<&'a ts_control::Node> = peers.collect();
+                if let Some(chosen) = self.auto_exit_rx.borrow().clone()
+                    && all.iter().any(|n| {
+                        n.stable_id == chosen && crate::auto_exit::is_eligible_exit_peer(n)
+                    })
+                {
+                    return Some(chosen);
+                }
+                ts_control::ExitNodeSelector::Auto.resolve(all.into_iter())
+            }
+            sel => sel.resolve(peers),
+        }
+    }
+
     /// Whether direct local-LAN access remains permitted when an exit node is active.
     pub fn exit_node_allow_lan_access(&self) -> bool {
         *self.exit_node_allow_lan_access_rx.borrow()
@@ -523,6 +555,8 @@ impl Env {
         let (active_node_key_tx, active_node_key_rx) = watch::channel(keys.node_keys.clone());
         let (host_fallback_resolvers_tx, host_fallback_resolvers_rx) =
             watch::channel(Arc::new(Vec::new()));
+        let (cap_grants_tx, cap_grants_rx) = watch::channel(Default::default());
+        let (auto_exit_tx, auto_exit_rx) = watch::channel(None);
 
         let ForwarderConfig {
             // Already consumed above to seed the `watch` channel; the `Sender` is returned so the
@@ -568,6 +602,8 @@ impl Env {
             snat_subnet_routes,
             accept_dns_rx,
             host_fallback_resolvers_rx,
+            cap_grants_rx,
+            auto_exit_rx,
             exit_node_rx,
             exit_node_allow_lan_access_rx,
             forward_routes: forward_routes_arc,
@@ -604,6 +640,8 @@ impl Env {
                 accept_dns: accept_dns_tx,
                 active_node_key: active_node_key_tx,
                 host_fallback_resolvers: host_fallback_resolvers_tx,
+                cap_grants: cap_grants_tx,
+                auto_exit: auto_exit_tx,
             },
         )
     }

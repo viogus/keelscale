@@ -819,7 +819,12 @@ mod tests {
         // OpenWrt router with `--snat-subnet-routes=false`: kernel TUN forwards LAN subnets
         // directly, so userspace forwarder stays dormant unless exit-node is also advertised.
         assert!(!should_start_forwarder(false, true, &[subnet], false));
-        assert!(should_start_forwarder(false, true, &[subnet, exit_v4], false));
+        assert!(should_start_forwarder(
+            false,
+            true,
+            &[subnet, exit_v4],
+            false
+        ));
 
         // SNAT subnet router (or netstack-mode subnet router): must start eagerly.
         assert!(should_start_forwarder(true, true, &[subnet], false));

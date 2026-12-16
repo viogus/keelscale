@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use ts_disco_protocol::{
-    BindUdpRelayEndpointAnswer, BindUdpRelayEndpointChallenge, CallMeMaybe, Header, MessageType,
-    Packet, Ping, Pong, is_disco_message,
+    BindUdpRelayEndpoint, BindUdpRelayEndpointAnswer, BindUdpRelayEndpointChallenge, CallMeMaybe,
+    Header, MessageType, Packet, Ping, Pong, is_disco_message,
 };
 use ts_keys::DiscoPrivateKey;
 
@@ -40,6 +40,8 @@ macro_rules! exercise_plaintext {
         let _ = pkt.call_me_maybe_via();
         let _ = pkt.allocate_udp_relay_endpoints_request();
         let _ = pkt.allocate_udp_relay_endpoints_response();
+        let _ = pkt.as_msg::<BindUdpRelayEndpoint>();
+        let _ = pkt.as_msg_lax::<BindUdpRelayEndpoint>();
         let _ = pkt.as_msg::<BindUdpRelayEndpointChallenge>();
         let _ = pkt.as_msg_lax::<BindUdpRelayEndpointChallenge>();
         let _ = pkt.as_msg::<BindUdpRelayEndpointAnswer>();

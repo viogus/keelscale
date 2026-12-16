@@ -30,10 +30,15 @@ use crate::{
 
 mod bind;
 mod io;
+mod relay_alloc;
 mod relay_disco;
 
 pub(crate) use self::bind::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers};
-pub use self::{bind::ReceivedData, io::DirectTransport};
+pub use self::{
+    bind::ReceivedData,
+    io::DirectTransport,
+    relay_alloc::{PeerUdpPathSummary, RelayAllocAuthorizer, SelectedUdpLeg, ViaAnnouncement},
+};
 #[allow(unused_imports)]
 use self::{bind::*, io::*};
 
@@ -310,6 +315,23 @@ pub struct MagicSock {
     /// non-zero value per handshake; [`next_handshake_generation`](Self::next_handshake_generation)
     /// skips zero on wrap.
     handshake_generation: std::sync::atomic::AtomicU32,
+    /// Optional built-in UDP Peer Relay server hosted by this node (`--relay-server-port`).
+    relay_server: Mutex<Option<Arc<crate::relay_server::UdpRelayServer>>>,
+    /// Optional ACL capability authorizer checking `tailscale.com/cap/relay` for inbound `0x08`
+    /// allocation requests.
+    relay_alloc_authorizer: Option<RelayAllocAuthorizer>,
+    /// Pending outbound `0x08` allocation requests and queued `CallMeMaybeVia` announcements.
+    relay_alloc: Mutex<relay_alloc::RelayAllocState>,
+    /// Signalled whenever `handle_allocate_relay_response` queues a `CallMeMaybeVia` announcement.
+    via_ready_notify: Arc<Notify>,
+    /// Operator-configured UDP leg selection policy (`PathPolicy::to_u8` / `from_u8`).
+    path_policy: std::sync::atomic::AtomicU8,
+    /// Optional relay cost multiplier override in permille (`0` = `None`, non-zero = permille).
+    relay_cost_permille: std::sync::atomic::AtomicU32,
+    /// Per-peer active UDP leg (`Direct` vs `PeerRelay`) used for anti-flap hysteresis.
+    active_udp_legs: Mutex<HashMap<DiscoPublicKey, crate::quality::ActiveUdpLeg>>,
+    /// Opt-in gate permitting RFC 1918 private IPv4 addresses as Peer Relay candidates.
+    allow_private_relay_addrs: AtomicBool,
     /// Test-only: accept a **loopback** relay `addr:port`, which
     /// [`is_pingable_candidate`](Self::is_pingable_candidate) would reject.
     ///
@@ -430,6 +452,14 @@ impl MagicSock {
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
             handshake_generation: std::sync::atomic::AtomicU32::new(0),
+            relay_server: Mutex::new(None),
+            relay_alloc_authorizer: None,
+            relay_alloc: Mutex::default(),
+            via_ready_notify: Arc::new(Notify::new()),
+            path_policy: std::sync::atomic::AtomicU8::new(crate::quality::PathPolicy::Auto.to_u8()),
+            relay_cost_permille: std::sync::atomic::AtomicU32::new(0),
+            active_udp_legs: Mutex::default(),
+            allow_private_relay_addrs: AtomicBool::new(false),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
             #[cfg(test)]
@@ -1681,6 +1711,21 @@ impl MagicSock {
 
         let mut a2d = lock(&self.addr_to_disco);
         a2d.retain(|_, peer| live.contains(peer));
+        drop(a2d);
+
+        let mut active_legs = lock(&self.active_udp_legs);
+        active_legs.retain(|peer, _| live.contains(peer));
+        drop(active_legs);
+
+        let mut relay = lock(&self.relay_paths);
+        let dead_relay: Vec<DiscoPublicKey> = relay
+            .peers()
+            .into_iter()
+            .filter(|peer| !live.contains(peer))
+            .collect();
+        for peer in dead_relay {
+            relay.remove(&peer);
+        }
     }
 
     /// Send a disco ping to every candidate endpoint of every known peer whose path needs
@@ -1719,30 +1764,34 @@ impl MagicSock {
             to_ping.push((peer, addr, local_ip, tx_id));
             if let Some(alt) = unconfirmed_alt {
                 let alt_tx = disco::random_tx_id();
-                pp.note_ping_sent(alt_tx, addr, now);
+                pp.note_ping_sent_tracked(alt_tx, addr, now, false);
                 to_ping.push((alt, addr, local_ip, alt_tx));
             }
         }
     }
 
     pub async fn send_pings_at(&self, now: Instant) -> Result<usize, Error> {
-        // Snapshot the work to do without holding the lock across awaits.
-        let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
-            Vec::new();
-        {
-            let mut paths = lock(&self.paths);
-            for (&peer, pp) in paths.iter_mut() {
-                // Apply Go's cadence gates (heartbeat only while active, 5s discovery floor on
-                // non-best candidates, good-enough quiet-down, 60s upgrade re-probe) so the on-wire
-                // ping rate matches a stock client rather than pinging every candidate every 2s
-                // tick. The confirmed best of an active peer is always included so its trust still
-                // refreshes on the `REFRESH_BEFORE_EXPIRY` schedule.
-                let addrs = pp.pings_due(now);
-                Self::queue_candidate_pings(peer, pp, addrs, now, &mut to_ping);
+        let direct = if self.path_policy().allows_direct() {
+            // Snapshot the work to do without holding the lock across awaits.
+            let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
+                Vec::new();
+            {
+                let mut paths = lock(&self.paths);
+                for (&peer, pp) in paths.iter_mut() {
+                    pp.prune_expired_pings(now);
+                    // Apply Go's cadence gates (heartbeat only while active, 5s discovery floor on
+                    // non-best candidates, good-enough quiet-down, 60s upgrade re-probe) so the on-wire
+                    // ping rate matches a stock client rather than pinging every candidate every 2s
+                    // tick. The confirmed best of an active peer is always included so its trust still
+                    // refreshes on the `REFRESH_BEFORE_EXPIRY` schedule.
+                    let addrs = pp.pings_due(now);
+                    Self::queue_candidate_pings(peer, pp, addrs, now, &mut to_ping);
+                }
             }
-        }
-
-        let direct = self.emit_disco_pings(to_ping).await?;
+            self.emit_disco_pings(to_ping).await?
+        } else {
+            0
+        };
         // Peer-relay paths refresh on the same cadence; a relay path that is not re-pinged lapses
         // back to DERP exactly like a direct one.
         let relayed = self.send_relay_pings().await?;
@@ -1781,6 +1830,9 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         now: Instant,
     ) -> Result<usize, Error> {
+        if !self.path_policy().allows_direct() {
+            return Ok(0);
+        }
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
             Vec::new();
         {
@@ -1816,6 +1868,9 @@ impl MagicSock {
     /// the same lock, so a periodic [`send_pings`](Self::send_pings) in the same window will floor
     /// them rather than double-probe. Pinging an unknown peer (no path entry) is a no-op.
     pub async fn send_pings_to_peer_now(&self, peer: &DiscoPublicKey) -> Result<usize, Error> {
+        if !self.path_policy().allows_direct() {
+            return Ok(0);
+        }
         let now = Instant::now();
 
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
@@ -1972,6 +2027,10 @@ impl MagicSock {
         timeout: Duration,
     ) -> Result<Option<(SocketAddr, Duration)>, Error> {
         let now = Instant::now();
+        if !self.path_policy().allows_direct() {
+            self.note_peer_activity(peer, now);
+            return Ok(None);
+        }
 
         enum PingPlan {
             Unconfirmed(Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>),
@@ -2129,4 +2188,4 @@ impl MagicSock {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

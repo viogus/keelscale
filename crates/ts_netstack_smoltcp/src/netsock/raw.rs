@@ -3,7 +3,6 @@ use core::{
     num::NonZeroUsize,
 };
 
-use bytes::Bytes;
 use crate::netcore::{
     DisplayExt, HasChannel, Response, raw,
     smoltcp::{
@@ -11,6 +10,7 @@ use crate::netcore::{
         wire::{IpProtocol, IpVersion},
     },
 };
+use bytes::Bytes;
 
 /// A raw IP socket.
 ///

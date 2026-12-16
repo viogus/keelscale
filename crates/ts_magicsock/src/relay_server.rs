@@ -1,0 +1,1258 @@
+//! Built-in UDP Peer Relay server (`net/udprelay.Server` wire equivalent).
+//!
+//! Terminates the 3-way Geneve `BindUDPRelayEndpoint` (`0x04` → `0x05` → `0x06`) challenge-response
+//! handshake for authorized client pairs `[client_a, client_b]` and forwards steady-state
+//! Geneve-encapsulated Disco (`0x7A11`, `control = false`) and WireGuard (`0x7A12`,
+//! `control = false`) datagrams between the two bound client `SocketAddr`s with zero re-encryption
+//! and zero heap allocations on the forwarding hot path.
+
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use rand::Rng as _;
+use tokio::{net::UdpSocket, task::JoinHandle};
+use ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN;
+use ts_keys::{DiscoPrivateKey, DiscoPublicKey};
+
+use crate::{
+    disco::{self, GeneveKind, Inbound, RelayHandshakeCommon},
+    relay::{MAX_RELAY_ADDR_PORTS, RelayServerEndpoint},
+    sock::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers},
+};
+
+/// Maximum concurrent VNI relay sessions held by one `UdpRelayServer`.
+pub const MAX_RELAY_SESSIONS: usize = 512;
+
+/// Maximum concurrent relay sessions any single client disco key may participate in.
+pub const MAX_RELAY_SESSIONS_PER_CLIENT: usize = 32;
+
+/// Lifetime of a newly allocated relay session while waiting for clients to complete the 3-way bind.
+pub const DEFAULT_RELAY_BIND_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Idle lifetime of a bound relay session before automatic garbage collection.
+pub const DEFAULT_RELAY_STEADY_STATE_LIFETIME: Duration = Duration::from_secs(300);
+
+/// Largest Geneve-encapsulated UDP datagram forwarded by the relay server.
+const RELAY_RECV_BUF: usize = 4096;
+
+/// Greatest valid 24-bit Geneve VNI (`2^24 - 1`).
+const MAX_VNI: u32 = 0x00FF_FFFF;
+
+/// Dynamic candidate IP provider supplied by the owning `MagicSock` (reflexive STUN IPs + routable
+/// host interface IPs).
+pub type DynamicRelayIps = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Unbound,
+    Challenged {
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        generation: u32,
+        challenge: [u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+    },
+    Bound {
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        generation: u32,
+    },
+}
+
+impl SlotState {
+    fn bound_addr(&self) -> Option<SocketAddr> {
+        match *self {
+            Self::Bound { addr, .. } => Some(addr),
+            Self::Unbound | Self::Challenged { .. } => None,
+        }
+    }
+
+    fn bound_target(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
+        match *self {
+            Self::Bound { addr, local_ip, .. } => Some((addr, local_ip)),
+            Self::Unbound | Self::Challenged { .. } => None,
+        }
+    }
+
+    fn clear_bound_local_ip(&mut self, expected_addr: SocketAddr) {
+        if let Self::Bound { addr, local_ip, .. } = self
+            && *addr == expected_addr
+        {
+            *local_ip = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ClientSlot {
+    disco: DiscoPublicKey,
+    remote_disco: DiscoPublicKey,
+    state: SlotState,
+}
+
+#[derive(Debug, Clone)]
+struct RelaySession {
+    slots: [ClientSlot; 2],
+    steady_state_lifetime: Duration,
+    expires_at: Instant,
+}
+
+impl RelaySession {
+    fn slot_index(&self, disco: &DiscoPublicKey) -> Option<usize> {
+        if self.slots[0].disco == *disco {
+            Some(0)
+        } else if self.slots[1].disco == *disco {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    fn involves(&self, disco: &DiscoPublicKey) -> bool {
+        self.slot_index(disco).is_some()
+    }
+}
+
+#[derive(Debug)]
+struct RelayServerState {
+    next_lamport_id: u64,
+    vni_cursor: u32,
+    static_endpoints: Vec<SocketAddr>,
+    sessions_by_vni: HashMap<u32, RelaySession>,
+}
+
+impl RelayServerState {
+    fn new(static_endpoints: Vec<SocketAddr>) -> Self {
+        let seed = (rand::rng().next_u32() & MAX_VNI).max(1);
+        Self {
+            next_lamport_id: 1,
+            vni_cursor: seed,
+            static_endpoints,
+            sessions_by_vni: HashMap::new(),
+        }
+    }
+
+    fn gc_expired(&mut self, now: Instant) {
+        self.sessions_by_vni.retain(|_, s| s.expires_at > now);
+    }
+
+    fn next_free_vni(&mut self) -> Option<u32> {
+        for _ in 0..=MAX_RELAY_SESSIONS {
+            let vni = self.vni_cursor;
+            self.vni_cursor = if vni >= MAX_VNI { 1 } else { vni + 1 };
+            if vni != 0 && !self.sessions_by_vni.contains_key(&vni) {
+                return Some(vni);
+            }
+        }
+        None
+    }
+}
+
+/// Constant-time 32-byte challenge comparison.
+fn ct_eq_32(
+    a: &[u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+    b: &[u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+) -> bool {
+    let mut diff = 0u8;
+    for i in 0..BIND_UDP_RELAY_CHALLENGE_LEN {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn lock_state(m: &Mutex<RelayServerState>) -> std::sync::MutexGuard<'_, RelayServerState> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Built-in Geneve UDP Peer Relay server.
+pub struct UdpRelayServer {
+    sock: Arc<UdpSocket>,
+    bound_addr: SocketAddr,
+    our_disco: DiscoPrivateKey,
+    dynamic_ips: DynamicRelayIps,
+    allow_loopback: AtomicBool,
+    state: Arc<Mutex<RelayServerState>>,
+    pump: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl UdpRelayServer {
+    /// Bind a UDP relay server on `0.0.0.0:port` (or `[::]:port` with IPv4 fallback when
+    /// `enable_ipv6` is set) and start its Geneve bind/forwarding pump.
+    pub async fn bind(
+        port: u16,
+        enable_ipv6: bool,
+        our_disco: DiscoPrivateKey,
+        static_endpoints: Vec<SocketAddr>,
+        dynamic_ips: DynamicRelayIps,
+    ) -> std::io::Result<Arc<Self>> {
+        let sock = bind_relay_socket(port, enable_ipv6)?;
+        Self::from_bound_socket(sock, our_disco, static_endpoints, dynamic_ips)
+    }
+
+    /// Bind a UDP relay server on an explicit `bind_addr` (used by localhost unit tests).
+    pub async fn bind_on(
+        bind_addr: SocketAddr,
+        our_disco: DiscoPrivateKey,
+        static_endpoints: Vec<SocketAddr>,
+        dynamic_ips: DynamicRelayIps,
+    ) -> std::io::Result<Arc<Self>> {
+        let sock = bind_exact_relay_socket(bind_addr)?;
+        Self::from_bound_socket(sock, our_disco, static_endpoints, dynamic_ips)
+    }
+
+    fn from_bound_socket(
+        sock: UdpSocket,
+        our_disco: DiscoPrivateKey,
+        static_endpoints: Vec<SocketAddr>,
+        dynamic_ips: DynamicRelayIps,
+    ) -> std::io::Result<Arc<Self>> {
+        tune_socket_buffers(&sock);
+        let bound_addr = sock.local_addr()?;
+        crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
+        let is_loopback = bound_addr.ip().to_canonical().is_loopback();
+        let srv = Arc::new(Self {
+            sock: Arc::new(sock),
+            bound_addr,
+            our_disco,
+            dynamic_ips,
+            allow_loopback: AtomicBool::new(is_loopback),
+            state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
+            pump: Mutex::new(None),
+        });
+        let runner = Arc::clone(&srv);
+        let handle = tokio::spawn(async move {
+            runner.run_pump().await;
+        });
+        *srv.pump.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        Ok(srv)
+    }
+
+    /// Local `SocketAddr` the relay UDP socket is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.bound_addr
+    }
+
+    /// Bound UDP port of this relay server.
+    pub fn port(&self) -> u16 {
+        self.bound_addr.port()
+    }
+
+    /// Replace static advertised relay `addr:port`s at runtime without rebinding the socket.
+    pub fn set_static_endpoints(&self, endpoints: Vec<SocketAddr>) {
+        lock_state(&self.state).static_endpoints = endpoints;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_loopback_for_test(&self) {
+        self.allow_loopback.store(true, Ordering::Relaxed);
+    }
+
+    /// Number of currently active (unexpired) relay sessions.
+    pub fn active_session_count(&self) -> usize {
+        let mut st = lock_state(&self.state);
+        st.gc_expired(Instant::now());
+        st.sessions_by_vni.len()
+    }
+
+    /// Allocate a fresh VNI + Lamport-ID relay session for `client_disco` (`[a, b]`, `a != b`).
+    ///
+    /// Returns `None` if `a == b`, no candidate `addr_ports` are available to advertise, or either
+    /// the global (`MAX_RELAY_SESSIONS`) or per-client (`MAX_RELAY_SESSIONS_PER_CLIENT`) session cap
+    /// is saturated.
+    pub fn allocate_endpoint(
+        &self,
+        client_disco: [DiscoPublicKey; 2],
+    ) -> Option<RelayServerEndpoint> {
+        self.allocate_endpoint_at(client_disco, Instant::now())
+    }
+
+    pub(crate) fn allocate_endpoint_at(
+        &self,
+        client_disco: [DiscoPublicKey; 2],
+        now: Instant,
+    ) -> Option<RelayServerEndpoint> {
+        let [a, b] = client_disco;
+        if a == b {
+            return None;
+        }
+        let port = self.bound_addr.port();
+        let sends_v6 = self.bound_addr.is_ipv6();
+        let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
+        let dyn_ips = (self.dynamic_ips)();
+
+        let mut st = lock_state(&self.state);
+        st.gc_expired(now);
+
+        let addr_ports = compute_advertised_addrs(
+            &st.static_endpoints,
+            &dyn_ips,
+            port,
+            sends_v6,
+            allow_loopback,
+        );
+        if addr_ports.is_empty() {
+            tracing::debug!(
+                port,
+                "udp relay server: cannot allocate endpoint with zero routable advertised addresses"
+            );
+            return None;
+        }
+
+        if st.sessions_by_vni.len() >= MAX_RELAY_SESSIONS {
+            tracing::warn!(
+                max = MAX_RELAY_SESSIONS,
+                "udp relay server: global session table full; refusing allocation"
+            );
+            return None;
+        }
+        let count_a = st
+            .sessions_by_vni
+            .values()
+            .filter(|s| s.involves(&a))
+            .count();
+        let count_b = st
+            .sessions_by_vni
+            .values()
+            .filter(|s| s.involves(&b))
+            .count();
+        if count_a >= MAX_RELAY_SESSIONS_PER_CLIENT || count_b >= MAX_RELAY_SESSIONS_PER_CLIENT {
+            tracing::warn!(
+                max_per_client = MAX_RELAY_SESSIONS_PER_CLIENT,
+                "udp relay server: per-client session cap reached; refusing allocation"
+            );
+            return None;
+        }
+
+        let vni = st.next_free_vni()?;
+        let lamport_id = st.next_lamport_id;
+        st.next_lamport_id = st.next_lamport_id.saturating_add(1);
+
+        let session = RelaySession {
+            slots: [
+                ClientSlot {
+                    disco: a,
+                    remote_disco: b,
+                    state: SlotState::Unbound,
+                },
+                ClientSlot {
+                    disco: b,
+                    remote_disco: a,
+                    state: SlotState::Unbound,
+                },
+            ],
+            steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
+            expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
+        };
+        st.sessions_by_vni.insert(vni, session);
+
+        Some(RelayServerEndpoint {
+            server_disco: self.our_disco.public_key(),
+            client_disco,
+            lamport_id,
+            vni,
+            bind_lifetime: DEFAULT_RELAY_BIND_LIFETIME,
+            steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
+            addr_ports,
+        })
+    }
+
+    fn client_addr_allowed(&self, from: &SocketAddr) -> bool {
+        let addr = canonical_socket_addr(*from);
+        if addr.port() == 0 {
+            return false;
+        }
+        let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                if v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || v4.is_link_local()
+                    || crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
+                {
+                    return false;
+                }
+                !v4.is_loopback() || allow_loopback
+            }
+            IpAddr::V6(v6) => {
+                if !self.bound_addr.is_ipv6() {
+                    return false;
+                }
+                if v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unicast_link_local()
+                    || crate::local_addrs::is_tailscale_ula(v6)
+                {
+                    return false;
+                }
+                !v6.is_loopback() || allow_loopback
+            }
+        }
+    }
+
+    async fn run_pump(&self) {
+        let mut buf = vec![0u8; RELAY_RECV_BUF];
+        let mut errors: u32 = 0;
+        loop {
+            match crate::pktinfo::recv_from(&self.sock, &mut buf).await {
+                Ok((n, raw_from, local_ip)) => {
+                    errors = 0;
+                    let from = canonical_socket_addr(raw_from);
+                    let local_ip = local_ip.map(|ip| ip.to_canonical());
+                    self.handle_datagram(&mut buf[..n], from, local_ip).await;
+                }
+                Err(e) => {
+                    errors = errors.saturating_add(1);
+                    if errors.is_power_of_two() {
+                        tracing::debug!(error = %e, errors, "udp relay server recv error");
+                    }
+                    let wait_ms = (1u64 << errors.min(10)).min(1000);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+            }
+        }
+    }
+
+    async fn handle_datagram(
+        &self,
+        datagram: &mut [u8],
+        from: SocketAddr,
+        local_ip: Option<IpAddr>,
+    ) {
+        if !self.client_addr_allowed(&from) {
+            return;
+        }
+        let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
+            return;
+        };
+        let now = Instant::now();
+        match kind {
+            GeneveKind::Disco { control: true } => {
+                self.handle_control_disco(&mut datagram[offset..], from, local_ip, vni, now)
+                    .await;
+            }
+            GeneveKind::Disco { control: false } => {
+                self.forward_steady_state(datagram, from, local_ip, vni, now)
+                    .await;
+            }
+            GeneveKind::WireGuard => {
+                // Geneve control bit (bit 6 of byte 1 = 0x40) must NEVER be set on forwarded data.
+                if datagram.get(1).is_none_or(|b| (b & 0x40) != 0) {
+                    return;
+                }
+                self.forward_steady_state(datagram, from, local_ip, vni, now)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_control_disco(
+        &self,
+        inner: &mut [u8],
+        from: SocketAddr,
+        rx_local_ip: Option<IpAddr>,
+        vni: u32,
+        now: Instant,
+    ) {
+        let msg = match disco::open(&self.our_disco, inner) {
+            Ok(msg) => msg,
+            Err(_) => return,
+        };
+        match msg {
+            Inbound::BindUdpRelayEndpoint { sender, common } => {
+                if common.vni != vni || common.generation == 0 {
+                    return;
+                }
+                let (challenge_reply, reply_local_ip) = {
+                    let mut st = lock_state(&self.state);
+                    let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                        return;
+                    };
+                    if sess.expires_at <= now {
+                        st.sessions_by_vni.remove(&vni);
+                        return;
+                    }
+                    let Some(idx) = sess.slot_index(&sender) else {
+                        return;
+                    };
+                    let slot = &mut sess.slots[idx];
+                    if common.remote_key != slot.remote_disco {
+                        return;
+                    }
+                    let (challenge, use_local_ip) = match slot.state {
+                        // Idempotent retransmit of the exact same bind attempt: echo same challenge.
+                        SlotState::Challenged {
+                            addr,
+                            local_ip,
+                            generation,
+                            challenge,
+                        } if addr == from && generation == common.generation => {
+                            let merged_lip = rx_local_ip.or(local_ip);
+                            slot.state = SlotState::Challenged {
+                                addr,
+                                local_ip: merged_lip,
+                                generation,
+                                challenge,
+                            };
+                            (challenge, merged_lip)
+                        }
+                        // Ignore duplicate bind for an already-bound generation from same address.
+                        SlotState::Bound {
+                            addr, generation, ..
+                        } if addr == from && generation == common.generation => {
+                            return;
+                        }
+                        _ => {
+                            let mut c = [0u8; BIND_UDP_RELAY_CHALLENGE_LEN];
+                            rand::rng().fill_bytes(&mut c);
+                            slot.state = SlotState::Challenged {
+                                addr: from,
+                                local_ip: rx_local_ip,
+                                generation: common.generation,
+                                challenge: c,
+                            };
+                            (c, rx_local_ip)
+                        }
+                    };
+                    (
+                        RelayHandshakeCommon {
+                            vni,
+                            generation: common.generation,
+                            remote_key: slot.remote_disco,
+                            challenge,
+                        },
+                        use_local_ip,
+                    )
+                };
+
+                if let Ok(frame) =
+                    disco::seal_relay_bind_challenge(&self.our_disco, &sender, challenge_reply)
+                {
+                    let wire = disco::geneve_encap_disco(vni, true, &frame);
+                    drop(
+                        crate::pktinfo::send_to_from(
+                            &self.sock,
+                            &wire,
+                            from,
+                            reply_local_ip,
+                            self.bound_addr,
+                        )
+                        .await,
+                    );
+                }
+            }
+            Inbound::BindUdpRelayEndpointAnswer { sender, common } => {
+                if common.vni != vni || common.generation == 0 {
+                    return;
+                }
+                let mut st = lock_state(&self.state);
+                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                    return;
+                };
+                if sess.expires_at <= now {
+                    st.sessions_by_vni.remove(&vni);
+                    return;
+                }
+                let Some(idx) = sess.slot_index(&sender) else {
+                    return;
+                };
+                let slot = &mut sess.slots[idx];
+                if common.remote_key != slot.remote_disco {
+                    return;
+                }
+                if let SlotState::Challenged {
+                    addr,
+                    local_ip,
+                    generation,
+                    challenge,
+                } = slot.state
+                    && addr == from
+                    && generation == common.generation
+                    && ct_eq_32(&challenge, &common.challenge)
+                {
+                    slot.state = SlotState::Bound {
+                        addr,
+                        local_ip: rx_local_ip.or(local_ip),
+                        generation,
+                    };
+                    sess.expires_at = now + sess.steady_state_lifetime;
+                    tracing::debug!(
+                        %from,
+                        vni,
+                        slot = idx,
+                        "udp relay server: client bound to endpoint"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn forward_steady_state(
+        &self,
+        datagram: &[u8],
+        from: SocketAddr,
+        rx_local_ip: Option<IpAddr>,
+        vni: u32,
+        now: Instant,
+    ) {
+        let (peer_idx, dst, dst_local_ip) = {
+            let mut st = lock_state(&self.state);
+            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                return;
+            };
+            if sess.expires_at <= now {
+                st.sessions_by_vni.remove(&vni);
+                return;
+            }
+            let src_idx = if sess.slots[0].state.bound_addr() == Some(from) {
+                0
+            } else if sess.slots[1].state.bound_addr() == Some(from) {
+                1
+            } else {
+                return;
+            };
+            if let Some(lip) = rx_local_ip
+                && let SlotState::Bound { local_ip, .. } = &mut sess.slots[src_idx].state
+            {
+                *local_ip = Some(lip);
+            }
+            let peer_idx = 1 - src_idx;
+            let Some((peer_addr, peer_lip)) = sess.slots[peer_idx].state.bound_target() else {
+                return;
+            };
+            sess.expires_at = now + sess.steady_state_lifetime;
+            (peer_idx, peer_addr, peer_lip)
+        };
+        if let Ok(true) =
+            crate::pktinfo::send_to_from(&self.sock, datagram, dst, dst_local_ip, self.bound_addr)
+                .await
+        {
+            let mut st = lock_state(&self.state);
+            if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
+                sess.slots[peer_idx].state.clear_bound_local_ip(dst);
+            }
+        }
+    }
+}
+
+impl Drop for UdpRelayServer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pump.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            handle.abort();
+        }
+    }
+}
+
+fn compute_advertised_addrs(
+    static_endpoints: &[SocketAddr],
+    dynamic_ips: &[IpAddr],
+    port: u16,
+    sends_v6: bool,
+    allow_loopback: bool,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
+    let candidates: Box<dyn Iterator<Item = SocketAddr> + '_> = if !static_endpoints.is_empty() {
+        Box::new(static_endpoints.iter().copied())
+    } else {
+        Box::new(
+            dynamic_ips
+                .iter()
+                .copied()
+                .map(move |ip| SocketAddr::new(ip, port)),
+        )
+    };
+
+    for raw in candidates {
+        let addr = canonical_socket_addr(raw);
+        if addr.port() == 0 {
+            continue;
+        }
+        let usable = match addr.ip() {
+            IpAddr::V4(v4) => {
+                !v4.is_unspecified()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast()
+                    && !v4.is_link_local()
+                    && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
+                    && (!v4.is_loopback() || allow_loopback)
+            }
+            IpAddr::V6(v6) => {
+                sends_v6
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !v6.is_unicast_link_local()
+                    && !crate::local_addrs::is_tailscale_ula(v6)
+                    && (!v6.is_loopback() || allow_loopback)
+            }
+        };
+        if usable && !out.contains(&addr) {
+            out.push(addr);
+            if out.len() >= MAX_RELAY_ADDR_PORTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn bind_relay_socket(port: u16, enable_ipv6: bool) -> std::io::Result<UdpSocket> {
+    if enable_ipv6 {
+        let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        if let Ok(sock) = bind_exact_relay_socket(v6) {
+            return Ok(sock);
+        }
+    }
+    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    bind_exact_relay_socket(v4)
+}
+
+fn bind_exact_relay_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let domain = socket2::Domain::for_address(addr);
+    let s = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if addr.is_ipv6() {
+        s.set_only_v6(false)?;
+    }
+    try_set_so_mark(&s);
+    s.set_nonblocking(true)?;
+    s.bind(&addr.into())?;
+    UdpSocket::from_std(s.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DerpSource, MagicSock, RelayedDisco};
+    use ts_capability::CapabilityVersion;
+    use ts_keys::NodePrivateKey;
+
+    #[tokio::test]
+    async fn allocate_enforces_distinct_clients_monotonic_lamport_and_expiry() {
+        let srv_disco = DiscoPrivateKey::random();
+        let srv = UdpRelayServer::bind_on(
+            "127.0.0.1:0".parse().unwrap(),
+            srv_disco.clone(),
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        .unwrap();
+
+        let k1 = DiscoPrivateKey::random().public_key();
+        let k2 = DiscoPrivateKey::random().public_key();
+        assert!(
+            srv.allocate_endpoint([k1, k1]).is_none(),
+            "identical client keys must be rejected"
+        );
+
+        let t0 = Instant::now();
+        let ep1 = srv.allocate_endpoint_at([k1, k2], t0).unwrap();
+        let ep2 = srv.allocate_endpoint_at([k1, k2], t0).unwrap();
+        assert!(ep2.lamport_id > ep1.lamport_id);
+        assert_ne!(ep1.vni, ep2.vni);
+        assert_eq!(ep1.server_disco, srv_disco.public_key());
+        assert_eq!(srv.active_session_count(), 2);
+
+        // Advance past bind lifetime: next allocation GCs the two unbound sessions.
+        let t_expired = t0 + DEFAULT_RELAY_BIND_LIFETIME + Duration::from_secs(1);
+        let k3 = DiscoPrivateKey::random().public_key();
+        let _ep3 = srv.allocate_endpoint_at([k1, k3], t_expired).unwrap();
+        let mut st = lock_state(&srv.state);
+        st.gc_expired(t_expired);
+        assert_eq!(st.sessions_by_vni.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn full_three_way_bind_and_bidirectional_wireguard_forwarding_between_two_magicsocks() {
+        let _guard = crate::sock::tests::counter_test_guard().await;
+        let srv_disco = DiscoPrivateKey::random();
+        let srv = UdpRelayServer::bind_on(
+            "127.0.0.1:0".parse().unwrap(),
+            srv_disco,
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        .unwrap();
+
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let b_node = NodePrivateKey::random().public_key();
+
+        let sock_a = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+        );
+        let sock_b = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+        );
+        sock_a.allow_loopback_relay();
+        sock_b.allow_loopback_relay();
+
+        // Allocate a relay endpoint for [A, B] on the real UdpRelayServer.
+        let ep = srv
+            .allocate_endpoint([a_disco.public_key(), b_disco.public_key()])
+            .expect("relay endpoint allocated");
+        assert_eq!(ep.addr_ports, vec![srv.local_addr()]);
+
+        // Drive the background recv loops on both MagicSocks so they complete the 3-way bind
+        // handshake + relayed Disco Ping/Pong through `srv` and deliver WireGuard payloads.
+        let (a_rx_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_rx_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump_a = {
+            let s = Arc::clone(&sock_a);
+            tokio::spawn(async move {
+                while let Ok(Some(pkt)) = s.recv_data().await {
+                    if a_rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let pump_b = {
+            let s = Arc::clone(&sock_b);
+            tokio::spawn(async move {
+                while let Ok(Some(pkt)) = s.recv_data().await {
+                    if b_rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        // Simulate A and B each receiving `CallMeMaybeVia` over DERP for the allocated endpoint.
+        let mut via_for_a = disco::seal_call_me_maybe_via(&b_disco, &a_disco.public_key(), &ep)
+            .expect("seal via for A");
+        let mut via_for_b = disco::seal_call_me_maybe_via(&a_disco, &b_disco.public_key(), &ep)
+            .expect("seal via for B");
+        assert_eq!(
+            sock_a
+                .handle_relayed_disco(
+                    &mut via_for_a,
+                    DerpSource {
+                        node_key: b_node,
+                        region_id: 1,
+                    }
+                )
+                .await,
+            RelayedDisco::Consumed
+        );
+        assert_eq!(
+            sock_b
+                .handle_relayed_disco(
+                    &mut via_for_b,
+                    DerpSource {
+                        node_key: a_node,
+                        region_id: 1,
+                    }
+                )
+                .await,
+            RelayedDisco::Consumed
+        );
+
+        // Wait for both sides to confirm their relayed path through `srv`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if sock_a.relay_path(&b_disco.public_key()) == Some((srv.local_addr(), ep.vni))
+                && sock_b.relay_path(&a_disco.public_key()) == Some((srv.local_addr(), ep.vni))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for A and B to confirm peer-relay path via UdpRelayServer"
+            );
+            drop(sock_a.send_pings().await);
+            drop(sock_b.send_pings().await);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Send WireGuard datagrams A -> B and B -> A over the confirmed Geneve peer-relay path!
+        sock_a
+            .send_wireguard(&b_disco.public_key(), b"wg-a-to-b-via-relay")
+            .await
+            .unwrap();
+        let got_at_b = tokio::time::timeout(Duration::from_secs(2), b_rx.recv())
+            .await
+            .expect("B recv timeout")
+            .expect("B packet");
+        assert_eq!(got_at_b.from_disco, a_disco.public_key());
+        assert_eq!(&got_at_b.data[..], b"wg-a-to-b-via-relay");
+
+        sock_b
+            .send_wireguard(&a_disco.public_key(), b"wg-b-to-a-via-relay")
+            .await
+            .unwrap();
+        let got_at_a = tokio::time::timeout(Duration::from_secs(2), a_rx.recv())
+            .await
+            .expect("A recv timeout")
+            .expect("A packet");
+        assert_eq!(got_at_a.from_disco, b_disco.public_key());
+        assert_eq!(&got_at_a.data[..], b"wg-b-to-a-via-relay");
+
+        pump_a.abort();
+        pump_b.abort();
+    }
+
+    #[tokio::test]
+    async fn derp_0x08_0x09_allocation_and_smart_failover_from_lossy_direct_to_peer_relay() {
+        let _guard = crate::sock::tests::counter_test_guard().await;
+        let r_disco = DiscoPrivateKey::random();
+        let r_node = NodePrivateKey::random().public_key();
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let b_node = NodePrivateKey::random().public_key();
+
+        let srv = UdpRelayServer::bind_on(
+            "127.0.0.1:0".parse().unwrap(),
+            r_disco.clone(),
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        .unwrap();
+
+        let authorized_requester = a_node;
+        let sock_r = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), r_disco.clone(), r_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT)))
+                .with_relay_alloc_authorizer(Arc::new(move |req_node, _| {
+                    *req_node == authorized_requester
+                })),
+        );
+        sock_r.set_relay_server(Some(Arc::clone(&srv)));
+
+        let sock_a = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+        );
+        let sock_b = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+        );
+        sock_a.allow_loopback_relay();
+        sock_b.allow_loopback_relay();
+
+        // 1. Unauthorized requester (B) sending 0x08 to R must be refused fail-closed.
+        let mut unauth_req = disco::seal_allocate_relay_request(
+            &b_disco,
+            &r_disco.public_key(),
+            [b_disco.public_key(), a_disco.public_key()],
+            77,
+        )
+        .unwrap();
+        assert_eq!(
+            sock_r
+                .handle_relayed_disco(
+                    &mut unauth_req,
+                    DerpSource {
+                        node_key: b_node,
+                        region_id: 1,
+                    }
+                )
+                .await,
+            RelayedDisco::Consumed
+        );
+
+        // 2. Authorized requester (A) prepares 0x08 -> R returns 0x09 -> A starts bind handshake
+        //    and emits 0x07 CallMeMaybeVia for B!
+        let mut alloc_req = sock_a
+            .prepare_relay_alloc_request(
+                r_disco.public_key(),
+                b_disco.public_key(),
+                b_node,
+                Some(1),
+            )
+            .unwrap()
+            .expect("alloc request prepared");
+        let RelayedDisco::Reply {
+            to,
+            frame: mut alloc_resp,
+        } = sock_r
+            .handle_relayed_disco(
+                &mut alloc_req,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 1,
+                },
+            )
+            .await
+        else {
+            panic!("expected 0x09 AllocateUDPRelayEndpointResponse from R");
+        };
+        assert_eq!(to, a_node);
+
+        let (a_rx_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_rx_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump_a = {
+            let s = Arc::clone(&sock_a);
+            tokio::spawn(async move {
+                while let Ok(Some(pkt)) = s.recv_data().await {
+                    if a_rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let pump_b = {
+            let s = Arc::clone(&sock_b);
+            tokio::spawn(async move {
+                while let Ok(Some(pkt)) = s.recv_data().await {
+                    if b_rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        assert_eq!(
+            sock_a
+                .handle_relayed_disco(
+                    &mut alloc_resp,
+                    DerpSource {
+                        node_key: r_node,
+                        region_id: 1,
+                    }
+                )
+                .await,
+            RelayedDisco::Consumed
+        );
+        let vias = sock_a.drain_via_announcements();
+        assert_eq!(vias.len(), 1);
+        assert_eq!(vias[0].target_node, b_node);
+        let mut via_frame = vias[0].frame.clone();
+        assert_eq!(
+            sock_b
+                .handle_relayed_disco(
+                    &mut via_frame,
+                    DerpSource {
+                        node_key: a_node,
+                        region_id: 1,
+                    }
+                )
+                .await,
+            RelayedDisco::Consumed
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if sock_a.relay_path(&b_disco.public_key()).is_some()
+                && sock_b.relay_path(&a_disco.public_key()).is_some()
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            drop(sock_a.send_pings().await);
+            drop(sock_b.send_pings().await);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 3. Simulate a degraded direct path on A -> B (220ms RTT + 50% probe loss) while the
+        //    Peer Relay path via R is fast (~1ms, 0% loss): Auto smart selection must choose
+        //    PeerRelay instead of sticking to the lossy direct leg!
+        let b_direct_addr = sock_b.local_addr().unwrap();
+        sock_a.inject_direct_sample_for_test(
+            b_disco.public_key(),
+            b_direct_addr,
+            Duration::from_millis(220),
+            2,
+        );
+        assert_eq!(sock_a.best_addr(&b_disco.public_key()), Some(b_direct_addr));
+        let summary = sock_a
+            .peer_udp_path_summary(&b_disco.public_key())
+            .expect("active udp summary");
+        assert_eq!(
+            summary.leg,
+            crate::quality::ActiveUdpLeg::PeerRelay,
+            "degraded high-RTT/lossy direct path must automatically fail over to fast PeerRelay"
+        );
+
+        sock_a
+            .send_wireguard(&b_disco.public_key(), b"smart-routed-over-relay")
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), b_rx.recv())
+            .await
+            .expect("B recv timeout")
+            .expect("B packet");
+        assert_eq!(got.from_addr, srv.local_addr());
+        assert_eq!(&got.data[..], b"smart-routed-over-relay");
+
+        pump_a.abort();
+        pump_b.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_v6_relay_server_forwards_ipv4_clients_and_relay_only_blocks_direct() {
+        let _guard = crate::sock::tests::counter_test_guard().await;
+        let srv_disco = DiscoPrivateKey::random();
+        let Ok(srv) = UdpRelayServer::bind(
+            0,
+            true,
+            srv_disco,
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        else {
+            return;
+        };
+        srv.allow_loopback_for_test();
+        let v4_relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv.port());
+
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let b_node = NodePrivateKey::random().public_key();
+
+        let sock_a = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+        );
+        let sock_b = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true))
+                .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+        );
+        sock_a.allow_loopback_relay();
+        sock_b.allow_loopback_relay();
+        sock_a.set_path_policy(crate::quality::PathPolicy::RelayOnly);
+        sock_b.set_path_policy(crate::quality::PathPolicy::RelayOnly);
+
+        // Even with a fake direct sample injected, `RelayOnly` must refuse direct selection and
+        // `ping_now` must send zero direct P2P probes.
+        let b_direct = sock_b.local_addr().unwrap();
+        sock_a.inject_direct_sample_for_test(
+            b_disco.public_key(),
+            b_direct,
+            Duration::from_millis(2),
+            0,
+        );
+        assert!(
+            sock_a
+                .select_udp_leg(&b_disco.public_key(), Instant::now())
+                .is_none()
+        );
+        assert_eq!(
+            sock_a
+                .ping_now(&b_disco.public_key(), Duration::from_millis(50))
+                .await
+                .unwrap(),
+            None
+        );
+
+        let ep = srv
+            .allocate_endpoint([a_disco.public_key(), b_disco.public_key()])
+            .expect("dual-stack relay endpoint allocated");
+        assert_eq!(ep.addr_ports, vec![v4_relay_addr]);
+
+        let (a_rx_tx, _a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_rx_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump_a = {
+            let s = Arc::clone(&sock_a);
+            tokio::spawn(async move {
+                while let Ok(Some(pkt)) = s.recv_data().await {
+                    if a_rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let pump_b = {
+            let s = Arc::clone(&sock_b);
+            tokio::spawn(async move {
+                while let Ok(Some(pkt)) = s.recv_data().await {
+                    if b_rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        let mut via_for_a = disco::seal_call_me_maybe_via(&b_disco, &a_disco.public_key(), &ep)
+            .expect("seal via for A");
+        let mut via_for_b = disco::seal_call_me_maybe_via(&a_disco, &b_disco.public_key(), &ep)
+            .expect("seal via for B");
+        drop(
+            sock_a
+                .handle_relayed_disco(
+                    &mut via_for_a,
+                    DerpSource {
+                        node_key: b_node,
+                        region_id: 1,
+                    },
+                )
+                .await,
+        );
+        drop(
+            sock_b
+                .handle_relayed_disco(
+                    &mut via_for_b,
+                    DerpSource {
+                        node_key: a_node,
+                        region_id: 1,
+                    },
+                )
+                .await,
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if sock_a.has_udp_path(&b_disco.public_key())
+                && sock_b.has_udp_path(&a_disco.public_key())
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            drop(sock_a.send_pings().await);
+            drop(sock_b.send_pings().await);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        sock_a
+            .send_wireguard(&b_disco.public_key(), b"dual-stack-relay-only-ok")
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), b_rx.recv())
+            .await
+            .expect("B recv timeout")
+            .expect("B packet");
+        assert_eq!(got.from_addr, v4_relay_addr);
+        assert_eq!(&got.data[..], b"dual-stack-relay-only-ok");
+
+        pump_a.abort();
+        pump_b.abort();
+    }
+}

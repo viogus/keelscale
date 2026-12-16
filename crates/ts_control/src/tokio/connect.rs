@@ -20,12 +20,8 @@ const UPGRADE_HEADER_VALUE: &str = "tailscale-control-protocol";
 
 /// The version of the control protocol this node will use to communicate with the control
 /// plane; corresponds to the node's capability version.
-pub static CONTROL_PROTOCOL_VERSION: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "Tailscale Control Protocol v{}",
-        CapabilityVersion::CURRENT
-    )
-});
+pub static CONTROL_PROTOCOL_VERSION: LazyLock<String> =
+    LazyLock::new(|| format!("Tailscale Control Protocol v{}", CapabilityVersion::CURRENT));
 
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum ConnectionError {

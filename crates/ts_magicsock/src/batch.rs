@@ -161,12 +161,7 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                     path_gso_disabled = true;
                     continue;
                 }
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::ENOPROTOOPT | libc::ENOSYS)
-                    ) =>
-                {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOPROTOOPT | libc::ENOSYS)) => {
                     tracing::info!(
                         %dst,
                         error = %e,
@@ -175,7 +170,10 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                     UDP_GSO_USABLE.store(false, Ordering::Relaxed);
                     continue;
                 }
-                Err(e) if src_ip.is_some() && crate::pktinfo::should_fallback_from_pktinfo_error(&e) => {
+                Err(e)
+                    if src_ip.is_some()
+                        && crate::pktinfo::should_fallback_from_pktinfo_error(&e) =>
+                {
                     tracing::debug!(
                         %dst,
                         src_ip = ?src_ip,
@@ -212,7 +210,9 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 sent += n;
             }
             Ok(_) => return (sent, false, path_gso_disabled),
-            Err(e) if src_ip.is_some() && crate::pktinfo::should_fallback_from_pktinfo_error(&e) => {
+            Err(e)
+                if src_ip.is_some() && crate::pktinfo::should_fallback_from_pktinfo_error(&e) =>
+            {
                 tracing::debug!(
                     %dst,
                     src_ip = ?src_ip,
@@ -694,18 +694,20 @@ mod linux_tests {
         let mut receiver = crate::receive_batch::Receiver::with_gro(gro_enabled);
         let mut got = Vec::new();
         while got.len() < pkts.len() {
-            let batch = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                receiver.recv(&rx, None),
-            )
-            .await
-            .expect("UDP_GRO/GSO roundtrip timed out")
-            .unwrap();
+            let batch =
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&rx, None))
+                    .await
+                    .expect("UDP_GRO/GSO roundtrip timed out")
+                    .unwrap();
             got.extend(batch);
         }
         assert_eq!(got.len(), pkts.len());
         for (i, dgram) in got.iter().enumerate() {
-            assert_eq!(dgram.data.as_ref(), pkts[i].as_slice(), "packet {i} mismatch");
+            assert_eq!(
+                dgram.data.as_ref(),
+                pkts[i].as_slice(),
+                "packet {i} mismatch"
+            );
         }
     }
 }

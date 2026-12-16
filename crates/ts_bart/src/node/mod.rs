@@ -116,10 +116,7 @@ where
             fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
                 f.debug_map()
                     .entries(self.ary.bitset().bits().filter_map(|i| {
-                        Some((
-                            BaseIndex::new(i as _).fmt_prefix(),
-                            self.ary.get(i as _)?,
-                        ))
+                        Some((BaseIndex::new(i as _).fmt_prefix(), self.ary.get(i as _)?))
                     }))
                     .finish()
             }

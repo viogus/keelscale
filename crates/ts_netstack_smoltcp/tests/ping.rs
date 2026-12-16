@@ -115,10 +115,7 @@ async fn ping_rejects_ipv6() -> common::Result<()> {
     .await
     .expect_err("ipv6 ping must be rejected");
 
-    assert!(matches!(
-        err,
-        PingError::Ipv6Unsupported
-    ));
+    assert!(matches!(err, PingError::Ipv6Unsupported));
     Ok(())
 }
 
@@ -138,9 +135,6 @@ async fn ping_times_out_without_responder() -> common::Result<()> {
     .await
     .expect_err("ping must time out with no responder");
 
-    assert!(matches!(
-        err,
-        PingError::Timeout
-    ));
+    assert!(matches!(err, PingError::Timeout));
     Ok(())
 }

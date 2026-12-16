@@ -53,20 +53,27 @@ impl Args {
         let mut i = 1usize;
         while i < argv.len() {
             let tok = argv[i].as_str();
-            let (flag, inline) = tok.split_once('=').map_or((tok, None), |(k, v)| (k, Some(v)));
+            let (flag, inline) = tok
+                .split_once('=')
+                .map_or((tok, None), |(k, v)| (k, Some(v)));
             let mut next_val = || -> BoxResult<String> {
                 if let Some(v) = inline {
                     return Ok(v.to_string());
                 }
                 i += 1;
-                argv.get(i).cloned().ok_or_else(|| format!("missing value for {flag}").into())
+                argv.get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("missing value for {flag}").into())
             };
             match flag {
                 "-e" | "--endpoint" => endpoint = Some(next_val()?.parse()?),
                 "--peer-key" => peer_key = Some(parse_key(&next_val()?)?),
                 "--private-key" => private_key = Some(parse_key(&next_val()?)?),
                 "-h" | "--help" => {
-                    return Err("usage: handshake -e <HOST:PORT> --peer-key <KEY> --private-key <KEY>".into());
+                    return Err(
+                        "usage: handshake -e <HOST:PORT> --peer-key <KEY> --private-key <KEY>"
+                            .into(),
+                    );
                 }
                 other => return Err(format!("unknown argument: {other}").into()),
             }

@@ -299,7 +299,7 @@ mod tsmp_disco_key_tests {
             cap_map: None,
             underlay_addresses: Some(vec![endpoint]),
             node_key: None,
-                disco_key: None,
+            disco_key: None,
             node_key_expiry: None,
             online: None,
             last_seen: None,
@@ -1157,7 +1157,7 @@ mod expiry_tests {
             cap_map: None,
             underlay_addresses: None,
             node_key: None,
-                disco_key: None,
+            disco_key: None,
             node_key_expiry: Some(now + TimeDelta::days(30)),
             online: None,
             last_seen: None,
@@ -1621,10 +1621,7 @@ fn endpoint_patch(
 async fn a_patch_without_the_attribute_installs_only_the_patched_peer() {
     let mut tracker = PeerTracker::for_test(test_env());
     tracker.apply_peer_update(
-        &ts_control::PeerUpdate::Full(vec![
-            peer_node("a", [1u8; 32]),
-            other_peer_node("b"),
-        ]),
+        &ts_control::PeerUpdate::Full(vec![peer_node("a", [1u8; 32]), other_peer_node("b")]),
         local_now(),
     );
     // A self node with no attributes at all: control has said nothing about delta updates.
@@ -1664,10 +1661,7 @@ async fn a_patch_without_the_attribute_installs_only_the_patched_peer() {
 async fn disable_delta_updates_applies_a_patch_only_response_as_a_full_update() {
     let mut tracker = PeerTracker::for_test(test_env());
     tracker.apply_peer_update(
-        &ts_control::PeerUpdate::Full(vec![
-            peer_node("a", [1u8; 32]),
-            other_peer_node("b"),
-        ]),
+        &ts_control::PeerUpdate::Full(vec![peer_node("a", [1u8; 32]), other_peer_node("b")]),
         local_now(),
     );
     tracker.self_node = Some(self_node_with(&[DISABLE_DELTA_UPDATES]));
@@ -2269,4 +2263,3 @@ fn user_profile_best_label_prefers_login() {
     };
     assert_eq!(empty.best_label(), None);
 }
-

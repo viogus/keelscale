@@ -251,6 +251,12 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Advertise whether this node runs a UDP Peer Relay server (`HostInfo.PeerRelay`).
+    pub fn peer_relay(mut self, value: bool) -> Self {
+        self.host_info_mut().peer_relay = value;
+        self
+    }
+
     fn host_info_mut(&mut self) -> &mut HostInfo<'a> {
         self.req.host_info.get_or_insert_default()
     }

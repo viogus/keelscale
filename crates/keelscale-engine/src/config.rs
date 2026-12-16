@@ -462,6 +462,22 @@ pub struct Config {
     /// Host IPv4 recursive resolvers captured from `/etc/resolv.conf` before Keelscale takes
     /// over DNS, consulted in TUN mode when control pushes no catch-all resolvers.
     pub host_fallback_resolvers: Vec<core::net::SocketAddr>,
+
+    /// UDP port for the built-in Geneve Peer Relay server (`--relay-server-port`), or `None` (default).
+    pub relay_server_port: Option<u16>,
+
+    /// Static `addr:port` endpoints advertised by the built-in Peer Relay server instead of dynamic
+    /// STUN/interface IP discovery (`--relay-server-static-endpoints`).
+    pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+
+    /// Opt-in gate permitting RFC 1918 private IPv4 addresses as Peer Relay candidates.
+    pub allow_private_relay_addrs: bool,
+
+    /// UDP path selection policy (`"auto"`, `"direct-first"`, `"relay-preferred"`, `"relay-only"`).
+    pub path_policy: Option<String>,
+
+    /// Optional relay cost multiplier override in permille (`1000` = `1.0x`).
+    pub relay_cost_permille: Option<u32>,
 }
 
 impl Config {
@@ -675,6 +691,11 @@ impl From<&Config> for ts_control::Config {
             local_api: value.c2n_local_api.clone(),
             preferred_derp: value.preferred_derp,
             host_fallback_resolvers: value.host_fallback_resolvers.clone(),
+            relay_server_port: value.relay_server_port,
+            relay_server_static_endpoints: value.relay_server_static_endpoints.clone(),
+            allow_private_relay_addrs: value.allow_private_relay_addrs,
+            path_policy: value.path_policy.clone(),
+            relay_cost_permille: value.relay_cost_permille,
         }
     }
 }
@@ -728,6 +749,11 @@ impl Default for Config {
             auth_key: None,
             preferred_derp: None,
             host_fallback_resolvers: vec![],
+            relay_server_port: None,
+            relay_server_static_endpoints: vec![],
+            allow_private_relay_addrs: false,
+            path_policy: None,
+            relay_cost_permille: None,
         }
     }
 }
@@ -786,6 +812,11 @@ mod tests {
                 scheme: ts_control::ExitProxyScheme::Socks5,
                 auth: Some(("u".to_owned(), "p".to_owned())),
             }),
+            relay_server_port: Some(40000),
+            relay_server_static_endpoints: vec!["198.51.100.9:40000".parse().unwrap()],
+            allow_private_relay_addrs: true,
+            path_policy: Some("relay-preferred".to_owned()),
+            relay_cost_permille: Some(1250),
             ..Default::default()
         };
 
@@ -862,6 +893,14 @@ mod tests {
             NO_ROUTES_RESPONSE,
             "the installed LocalAPI is the one that crossed, not a stand-in"
         );
+        assert_eq!(control.relay_server_port, Some(40000));
+        assert_eq!(
+            control.relay_server_static_endpoints,
+            vec!["198.51.100.9:40000".parse().unwrap()]
+        );
+        assert!(control.allow_private_relay_addrs);
+        assert_eq!(control.path_policy.as_deref(), Some("relay-preferred"));
+        assert_eq!(control.relay_cost_permille, Some(1250));
     }
 
     /// A [`ts_control::LocalApi`] that serves nothing, used to prove the hook itself crosses the

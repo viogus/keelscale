@@ -2027,5 +2027,20 @@ impl Message<SetHostname> for ControlRunner {
     }
 }
 
+/// Update `Hostinfo.PeerRelay` at control mid-session (`keel set --relay-server-port`).
+#[derive(Debug)]
+pub struct SetPeerRelay {
+    pub enabled: bool,
+}
+
+impl Message<SetPeerRelay> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetPeerRelay, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(enabled = msg.enabled, "updating peer_relay at control");
+        self.client.set_peer_relay(msg.enabled).await;
+    }
+}
+
 #[cfg(test)]
 mod tests;

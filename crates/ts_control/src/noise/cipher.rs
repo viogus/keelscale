@@ -49,7 +49,11 @@ impl Cipher for ChaCha20Poly1305BigEndian {
         in_out: &mut [u8],
         plaintext_len: usize,
     ) -> usize {
-        assert!(plaintext_len.checked_add(16).is_some_and(|l| l <= in_out.len()));
+        assert!(
+            plaintext_len
+                .checked_add(16)
+                .is_some_and(|l| l <= in_out.len())
+        );
 
         let (in_out, tag_out) = in_out[..plaintext_len + 16].split_at_mut(plaintext_len);
 

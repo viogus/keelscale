@@ -25,8 +25,9 @@ use zeroize::Zeroize as _;
 
 use crate::{
     ipc::{
-        DerpPinUpdate, ExitNodeUpdate, IpcRequest, IpcResponse, ResponsePayload, SetParams,
-        StatusPayload, UpParams, current_euid, is_authorized_ipc_uid, send_request_with_timeout,
+        DerpPinUpdate, ExitNodeUpdate, IpcRequest, IpcResponse, RelayCostUpdate, RelayPortUpdate,
+        ResponsePayload, SetParams, StatusPayload, UpParams, current_euid, is_authorized_ipc_uid,
+        send_request_with_timeout,
     },
     resolv,
     state::{
@@ -665,14 +666,21 @@ struct ParsedPrefInputs {
     parsed_exit: Option<bool>,
     exit_selector: Option<keelscale_engine::ExitNodeSelector>,
     exit_pref: Option<String>,
+    relay_static_endpoints: Option<Vec<SocketAddr>>,
+    path_policy: Option<keelscale_engine::PathPolicy>,
+    relay_cost_permille: Option<Option<u32>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn parse_pref_inputs(
     ctx: &Arc<DaemonCtx>,
     advertise_tags: Option<&[String]>,
     advertise_routes: Option<&[String]>,
     exit_node: &ExitNodeUpdate,
     control_url_filter: Option<&str>,
+    relay_static_endpoints: Option<&[String]>,
+    path_policy: Option<&str>,
+    relay_cost: RelayCostUpdate,
 ) -> Result<ParsedPrefInputs, String> {
     let tags = advertise_tags.map(parse_advertise_tags_arg).transpose()?;
     let mut routes = None;
@@ -684,12 +692,24 @@ async fn parse_pref_inputs(
     }
     let (exit_selector, exit_pref) =
         validate_exit_node_for_update(ctx, exit_node, control_url_filter).await?;
+    let relay_static_endpoints = relay_static_endpoints
+        .map(parse_relay_static_endpoints_arg)
+        .transpose()?;
+    let path_policy = path_policy.map(parse_path_policy_arg).transpose()?;
+    let relay_cost_permille = match relay_cost {
+        RelayCostUpdate::Keep => None,
+        RelayCostUpdate::Auto => Some(None),
+        RelayCostUpdate::Permille(v) => Some(Some(validate_relay_cost_permille(v)?)),
+    };
     Ok(ParsedPrefInputs {
         tags,
         routes,
         parsed_exit,
         exit_selector,
         exit_pref,
+        relay_static_endpoints,
+        path_policy,
+        relay_cost_permille,
     })
 }
 
@@ -728,6 +748,8 @@ fn apply_common_pref_patch(
     exit_node_allow_lan_access: Option<bool>,
     preferred_derp: DerpPinUpdate,
     shields_up: Option<bool>,
+    relay_server_port: RelayPortUpdate,
+    allow_private_relay_addrs: Option<bool>,
     parsed: &ParsedPrefInputs,
 ) -> Result<(), String> {
     if let Some(host) = hostname {
@@ -768,6 +790,23 @@ fn apply_common_pref_patch(
     }
     if let Some(shields) = shields_up {
         next.shields_up = shields;
+    }
+    match relay_server_port {
+        RelayPortUpdate::Keep => {}
+        RelayPortUpdate::Disable => next.relay_server_port = None,
+        RelayPortUpdate::Port(p) => next.relay_server_port = (p != 0).then_some(p),
+    }
+    if let Some(ref eps) = parsed.relay_static_endpoints {
+        next.relay_server_static_endpoints = eps.clone();
+    }
+    if let Some(allow_priv) = allow_private_relay_addrs {
+        next.allow_private_relay_addrs = allow_priv;
+    }
+    if let Some(policy) = parsed.path_policy {
+        next.path_policy = Some(policy.as_str().to_string());
+    }
+    if let Some(cost_opt) = parsed.relay_cost_permille {
+        next.relay_cost_permille = cost_opt;
     }
     if next.advertise_exit_node && next.exit_node.is_some() {
         return Err(
@@ -953,6 +992,9 @@ async fn handle_up(
         params.advertise_routes.as_deref(),
         &params.exit_node,
         params.control_url.as_deref(),
+        params.relay_server_static_endpoints.as_deref(),
+        params.path_policy.as_deref(),
+        params.relay_cost_permille,
     )
     .await?;
 
@@ -983,6 +1025,8 @@ async fn handle_up(
             params.exit_node_allow_lan_access,
             params.preferred_derp,
             None,
+            params.relay_server_port,
+            params.allow_private_relay_addrs,
             &parsed,
         )?;
         next.want_running = true;
@@ -1034,6 +1078,9 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         params.advertise_routes.as_deref(),
         &params.exit_node,
         None,
+        params.relay_server_static_endpoints.as_deref(),
+        params.path_policy.as_deref(),
+        params.relay_cost_permille,
     )
     .await?;
 
@@ -1055,6 +1102,8 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             params.exit_node_allow_lan_access,
             params.preferred_derp,
             params.shields_up,
+            params.relay_server_port,
+            params.allow_private_relay_addrs,
             &parsed,
         )?;
         let need_rebuild = prefs_need_rebuild(&old, &next);
@@ -1120,16 +1169,104 @@ async fn apply_live_prefs_update(
     next: &PersistedPrefs,
     exit_selector: Option<keelscale_engine::ExitNodeSelector>,
 ) -> Result<(), String> {
+    let mut changed_relay_srv = false;
+    let mut changed_path_policy = false;
     let mut changed_allow_lan = false;
     let mut changed_exit = false;
     let mut changed_routes = false;
 
-    if prev.exit_node_allow_lan_access != next.exit_node_allow_lan_access {
+    if prev.relay_server_port != next.relay_server_port
+        || prev.relay_server_static_endpoints != next.relay_server_static_endpoints
+    {
         running
+            .device
+            .set_relay_server(
+                next.relay_server_port,
+                next.relay_server_static_endpoints.clone(),
+            )
+            .await
+            .map_err(|e| format!("apply --relay-server-port: {e}"))?;
+        changed_relay_srv = true;
+    }
+
+    if prev.path_policy != next.path_policy
+        || prev.relay_cost_permille != next.relay_cost_permille
+        || prev.allow_private_relay_addrs != next.allow_private_relay_addrs
+    {
+        let policy = next
+            .path_policy
+            .as_deref()
+            .map(parse_path_policy_arg)
+            .transpose()?
+            .unwrap_or_default();
+        if let Err(e) = running
+            .device
+            .set_path_policy(
+                policy,
+                next.relay_cost_permille,
+                next.allow_private_relay_addrs,
+            )
+            .await
+        {
+            if changed_relay_srv {
+                drop(
+                    running
+                        .device
+                        .set_relay_server(
+                            prev.relay_server_port,
+                            prev.relay_server_static_endpoints.clone(),
+                        )
+                        .await,
+                );
+            }
+            return Err(format!("apply --path-policy: {e}"));
+        }
+        changed_path_policy = true;
+    }
+
+    async fn revert_relay_and_policy(
+        running: &mut RunningDevice,
+        prev: &PersistedPrefs,
+        changed_relay_srv: bool,
+        changed_path_policy: bool,
+    ) {
+        if changed_path_policy {
+            let prev_pol = prev
+                .path_policy
+                .as_deref()
+                .and_then(|s| parse_path_policy_arg(s).ok())
+                .unwrap_or_default();
+            let _ = running
+                .device
+                .set_path_policy(
+                    prev_pol,
+                    prev.relay_cost_permille,
+                    prev.allow_private_relay_addrs,
+                )
+                .await;
+        }
+        if changed_relay_srv {
+            drop(
+                running
+                    .device
+                    .set_relay_server(
+                        prev.relay_server_port,
+                        prev.relay_server_static_endpoints.clone(),
+                    )
+                    .await,
+            );
+        }
+    }
+
+    if prev.exit_node_allow_lan_access != next.exit_node_allow_lan_access {
+        if let Err(e) = running
             .device
             .set_exit_node_allow_lan_access(next.exit_node_allow_lan_access)
             .await
-            .map_err(|e| format!("apply --exit-node-allow-lan-access: {e}"))?;
+        {
+            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
+            return Err(format!("apply --exit-node-allow-lan-access: {e}"));
+        }
         running.exit_node_allow_lan_access = next.exit_node_allow_lan_access;
         changed_allow_lan = true;
     }
@@ -1144,6 +1281,7 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
+            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
             return Err(format!("apply --exit-node: {e}"));
         }
         running.exit_node = next.exit_node.clone();
@@ -1169,6 +1307,7 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
+            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
             return Err(format!("apply --accept-routes: {e}"));
         }
         running.accept_routes = next.accept_routes;
@@ -1208,6 +1347,7 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
+            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
             return Err(format!("apply --accept-dns: {e}"));
         }
         running.accept_dns = next.accept_dns;
@@ -1531,6 +1671,10 @@ fn validate_exit_node_target_with_pref(
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(format!("invalid --exit-node '{raw}'"));
+    }
+
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok((keelscale_engine::ExitNodeSelector::Auto, "auto".to_string()));
     }
 
     if let Some(stable_id) = trimmed.strip_prefix("id:") {
@@ -1926,6 +2070,11 @@ fn build_engine_config(
         network_monitor: true,
         wireguard_listen_port: Some(args.wg_port),
         preferred_derp: prefs.preferred_derp,
+        relay_server_port: prefs.relay_server_port,
+        relay_server_static_endpoints: prefs.relay_server_static_endpoints.clone(),
+        allow_private_relay_addrs: prefs.allow_private_relay_addrs,
+        path_policy: prefs.path_policy.clone(),
+        relay_cost_permille: prefs.relay_cost_permille,
         ..Config::default()
     })
 }

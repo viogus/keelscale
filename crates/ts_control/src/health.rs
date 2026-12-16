@@ -4,13 +4,7 @@
 //! insert/update, `null` delete, and `"*": null` clear-all) into a bounded, deterministic list of
 //! user-facing health warnings surfaced through `Status::health`.
 
-use alloc::{
-    borrow::ToOwned,
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec::Vec};
 
 /// Maximum number of active control health warnings (and per-list legacy `Health` entries)
 /// retained by [`ControlHealthTracker`].
@@ -71,7 +65,11 @@ fn collapse_lines(s: &str) -> String {
 
 fn is_safe_http_url(s: &str) -> bool {
     let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || is_terminal_unsafe_char(c)) {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || is_terminal_unsafe_char(c))
+    {
         return false;
     }
     let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
@@ -349,7 +347,10 @@ mod tests {
 
         // Patch 1: insert medium + high + low messages.
         let mut p1 = BTreeMap::new();
-        p1.insert("z-low".to_owned(), Some(msg("Low note", "Minor detail", "low")));
+        p1.insert(
+            "z-low".to_owned(),
+            Some(msg("Low note", "Minor detail", "low")),
+        );
         p1.insert(
             "m-med".to_owned(),
             Some(DisplayMessage {
@@ -362,7 +363,11 @@ mod tests {
         );
         p1.insert(
             "a-high".to_owned(),
-            Some(msg("Critical\nline1\r\n  line2  ", "Critical\nline1\nline2", "HIGH")),
+            Some(msg(
+                "Critical\nline1\r\n  line2  ",
+                "Critical\nline1\nline2",
+                "HIGH",
+            )),
         );
         tracker.apply(false, true, None, &p1);
         assert_eq!(
@@ -405,17 +410,18 @@ mod tests {
         // Patch 3: `"*": None` clears prior messages before inserting new entries in the same patch.
         let mut p3 = BTreeMap::new();
         p3.insert("*".to_owned(), None);
-        p3.insert(
-            "fresh".to_owned(),
-            Some(msg("", "", "unknown")),
-        );
+        p3.insert("fresh".to_owned(), Some(msg("", "", "unknown")));
         tracker.apply(false, false, None, &p3);
         assert_eq!(tracker.warnings(), vec!["fresh".to_owned()]);
     }
 
     #[test]
     fn sparse_message_and_url_dedup_and_truncation() {
-        let mut m = msg("", "Text with https://example.com/docs already inline", "low");
+        let mut m = msg(
+            "",
+            "Text with https://example.com/docs already inline",
+            "low",
+        );
         m.primary_action = Some(DisplayMessageAction {
             label: "Docs".to_owned(),
             url: "https://example.com/docs".to_owned(),

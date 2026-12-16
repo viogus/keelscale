@@ -1244,6 +1244,14 @@ fn peerapi_from_services_extracts_v4_port_and_dns_proxy_flag() {
 #[test]
 fn exit_node_selector_parses_ip_vs_name() {
     assert_eq!(
+        "auto".parse::<ExitNodeSelector>().unwrap(),
+        ExitNodeSelector::Auto
+    );
+    assert_eq!(
+        "AUTO".parse::<ExitNodeSelector>().unwrap(),
+        ExitNodeSelector::Auto
+    );
+    assert_eq!(
         "100.64.0.5".parse::<ExitNodeSelector>().unwrap(),
         ExitNodeSelector::Ip("100.64.0.5".parse().unwrap())
     );

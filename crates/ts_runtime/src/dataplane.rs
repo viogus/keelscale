@@ -1,9 +1,9 @@
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use tokio::sync::mpsc;
-use ts_dataplane::{AdvertisementTarget, DiscoAdvertisementState};
 #[cfg(test)]
 use ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP;
+use ts_dataplane::{AdvertisementTarget, DiscoAdvertisementState};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 
@@ -256,11 +256,9 @@ impl PeerActivity {
             let mut state = self.lock();
             let mut any = false;
             for &peer in peers {
-                if state
-                    .probe_reported
-                    .get(&peer)
-                    .is_some_and(|t| now.saturating_duration_since(*t) < PEER_ACTIVITY_REPORT_INTERVAL)
-                {
+                if state.probe_reported.get(&peer).is_some_and(|t| {
+                    now.saturating_duration_since(*t) < PEER_ACTIVITY_REPORT_INTERVAL
+                }) {
                     continue;
                 }
                 state.probe_reported.insert(peer, now);
@@ -300,10 +298,7 @@ impl PeerActivity {
             if packed != 0 {
                 let cached_peer = (packed >> 32) as u32;
                 let cached_ms = (packed & 0xffff_ffff) as u32;
-                if cached_peer == peers[0].0
-                    && now_ms >= cached_ms
-                    && now_ms - cached_ms < 950
-                {
+                if cached_peer == peers[0].0 && now_ms >= cached_ms && now_ms - cached_ms < 950 {
                     return;
                 }
             }
@@ -312,11 +307,9 @@ impl PeerActivity {
         {
             let mut state = self.lock();
             for &peer in peers {
-                if state
-                    .reported
-                    .get(&peer)
-                    .is_some_and(|t| now.saturating_duration_since(*t) < PEER_ACTIVITY_REPORT_INTERVAL)
-                {
+                if state.reported.get(&peer).is_some_and(|t| {
+                    now.saturating_duration_since(*t) < PEER_ACTIVITY_REPORT_INTERVAL
+                }) {
                     continue;
                 }
                 state.reported.insert(peer, now);
@@ -712,9 +705,7 @@ impl Actor for DataplaneActor {
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let mut node_key_rx = env.watch_node_keys();
         let initial_node_keys = node_key_rx.borrow_and_update().clone();
-        let dataplane = Arc::new(ts_dataplane::async_tokio::DataPlane::new(
-            initial_node_keys,
-        ));
+        let dataplane = Arc::new(ts_dataplane::async_tokio::DataPlane::new(initial_node_keys));
 
         let persistent_keepalive_interval = env.persistent_keepalive_interval;
         let forward_routes_rx = env.forward_routes_rx.clone();
@@ -1497,7 +1488,11 @@ mod tests {
         let tbl_v4_exit =
             build_outbound_src_filter(&n, &adv_exit_v4).expect("v4-only exit keeps v6 filter");
         assert!(tbl_v4_exit.lookup("8.8.8.8".parse().unwrap()).is_some());
-        assert!(tbl_v4_exit.lookup("fd7a:115c:a1e0::1".parse().unwrap()).is_some());
+        assert!(
+            tbl_v4_exit
+                .lookup("fd7a:115c:a1e0::1".parse().unwrap())
+                .is_some()
+        );
         assert!(tbl_v4_exit.lookup("2001:db8::1".parse().unwrap()).is_none());
 
         // When BOTH v4 and v6 exits are approved, the outbound source filter lifts entirely.

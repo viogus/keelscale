@@ -525,7 +525,10 @@ pub(crate) fn handle_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
     if seg_count > out.len() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            format!("GSO segment count {seg_count} exceeds RX slots ({})", out.len()),
+            format!(
+                "GSO segment count {seg_count} exceeds RX slots ({})",
+                out.len()
+            ),
         ));
     }
 
@@ -1085,8 +1088,7 @@ fn try_coalesce_tcp<B: GroBuffer>(
             items.remove(i);
             continue;
         }
-        if !transport_checksum_valid(&bufs[pkt_idx].as_ref()[offset..], iph_len, PROTO_TCP, is_v6)
-        {
+        if !transport_checksum_valid(&bufs[pkt_idx].as_ref()[offset..], iph_len, PROTO_TCP, is_v6) {
             zero_virtio_hdr(&mut bufs[pkt_idx], offset);
             to_write.push(pkt_idx);
             return;
@@ -1272,7 +1274,8 @@ fn finish_tcp_accounting<B: GroBuffer>(
                 write_be16(&mut pkt[10..12], ip_csum);
                 VIRTIO_NET_HDR_GSO_TCPV4
             };
-            let psum = pseudo_header_no_fold(PROTO_TCP, &src[..addr_len], &dst[..addr_len], trans_len);
+            let psum =
+                pseudo_header_no_fold(PROTO_TCP, &src[..addr_len], &dst[..addr_len], trans_len);
             let partial = fold_checksum(psum);
             write_be16(&mut pkt[iph_len + TCP_CSUM_OFF..], partial);
 
@@ -1326,7 +1329,8 @@ fn finish_udp_accounting<B: GroBuffer>(
                 write_be16(&mut pkt[10..12], ip_csum);
             }
             write_be16(&mut pkt[iph_len + 4..], trans_len);
-            let psum = pseudo_header_no_fold(PROTO_UDP, &src[..addr_len], &dst[..addr_len], trans_len);
+            let psum =
+                pseudo_header_no_fold(PROTO_UDP, &src[..addr_len], &dst[..addr_len], trans_len);
             let partial = fold_checksum(psum);
             write_be16(&mut pkt[iph_len + UDP_CSUM_OFF..], partial);
 
@@ -1361,7 +1365,10 @@ pub(crate) fn handle_gro<B: GroBuffer>(
     }
     for i in 0..bufs.len() {
         if offset < VIRTIO_NET_HDR_LEN || offset >= bufs[i].as_ref().len() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid GRO offset"));
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid GRO offset",
+            ));
         }
         let pkt = &bufs[i].as_ref()[offset..];
         enum Cand {
@@ -1391,16 +1398,48 @@ pub(crate) fn handle_gro<B: GroBuffer>(
 
         match cand {
             Cand::Tcp4 => {
-                try_coalesce_tcp(&mut table.tcp, bufs, offset, i, &mut table.to_write, false, pool);
+                try_coalesce_tcp(
+                    &mut table.tcp,
+                    bufs,
+                    offset,
+                    i,
+                    &mut table.to_write,
+                    false,
+                    pool,
+                );
             }
             Cand::Tcp6 => {
-                try_coalesce_tcp(&mut table.tcp, bufs, offset, i, &mut table.to_write, true, pool);
+                try_coalesce_tcp(
+                    &mut table.tcp,
+                    bufs,
+                    offset,
+                    i,
+                    &mut table.to_write,
+                    true,
+                    pool,
+                );
             }
             Cand::Udp4 => {
-                try_coalesce_udp(&mut table.udp, bufs, offset, i, &mut table.to_write, false, pool);
+                try_coalesce_udp(
+                    &mut table.udp,
+                    bufs,
+                    offset,
+                    i,
+                    &mut table.to_write,
+                    false,
+                    pool,
+                );
             }
             Cand::Udp6 => {
-                try_coalesce_udp(&mut table.udp, bufs, offset, i, &mut table.to_write, true, pool);
+                try_coalesce_udp(
+                    &mut table.udp,
+                    bufs,
+                    offset,
+                    i,
+                    &mut table.to_write,
+                    true,
+                    pool,
+                );
             }
             Cand::None => {
                 VirtioNetHdr::default()
@@ -1568,7 +1607,12 @@ mod tests {
         let mut pkt = build_ipv4_tcp_seg(500, TCP_ACK | TCP_CWR | TCP_PSH | TCP_FIN, &[0x5A; 200]);
         // Rewrite into a GSO_TCPV4 super-frame with gso_size = 100 and F_NEEDS_CSUM.
         let trans_len = (TCP_MIN_LEN + 200) as u16;
-        let psum = fold_checksum(pseudo_header_no_fold(PROTO_TCP, &pkt[12..16], &pkt[16..20], trans_len));
+        let psum = fold_checksum(pseudo_header_no_fold(
+            PROTO_TCP,
+            &pkt[12..16],
+            &pkt[16..20],
+            trans_len,
+        ));
         write_be16(&mut pkt[36..38], psum);
         let hdr = VirtioNetHdr {
             flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,

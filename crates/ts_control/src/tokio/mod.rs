@@ -6,15 +6,13 @@ pub use connect::{
     CONTROL_PROTOCOL_VERSION, fetch_control_key, read_challenge_packet, upgrade_ts2021,
 };
 pub use logout::{LogoutError, LogoutInternalErrorKind, logout};
-pub use map_stream::{
-    CapGrantsUpdate, FilterUpdate, NetmapFrameDecoder, PeerUpdate, StateUpdate,
-};
+pub use map_stream::{CapGrantsUpdate, FilterUpdate, NetmapFrameDecoder, PeerUpdate, StateUpdate};
 pub use netmap_cache::{
     NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
     NetmapCache, netmap_caching_enabled,
 };
-use register::{register, register_probe, register_with_expiry};
 pub use register::AuthProbe;
+use register::{register, register_probe, register_with_expiry};
 
 mod client;
 mod connect;

@@ -3,8 +3,8 @@ use bytes::BytesMut;
 use noise_protocol::{HandshakeState, HandshakeStateBuilder, patterns::noise_ik};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::codec::Framed;
-use ts_packet::hexdump::{AsHexExt, Case};
 use ts_keys::{MachinePrivateKey, MachinePublicKey};
+use ts_packet::hexdump::{AsHexExt, Case};
 use zerocopy::{IntoBytes, TryFromBytes};
 use zeroize::Zeroizing;
 

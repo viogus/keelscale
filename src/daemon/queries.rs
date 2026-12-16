@@ -77,6 +77,13 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
                 exit_node: prefs_snapshot.exit_node,
                 active_exit_node_id: None,
                 exit_node_allow_lan_access: prefs_snapshot.exit_node_allow_lan_access,
+                relay_server_port: prefs_snapshot.relay_server_port,
+                path_policy: prefs_snapshot
+                    .path_policy
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string()),
+                relay_cost_permille: prefs_snapshot.relay_cost_permille,
+                allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
             });
         };
         (
@@ -131,6 +138,12 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         exit_node,
         active_exit_node_id: qh.active_exit_node().map(|id| id.0),
         exit_node_allow_lan_access,
+        relay_server_port: prefs_snapshot.relay_server_port,
+        path_policy: prefs_snapshot
+            .path_policy
+            .unwrap_or_else(|| "auto".to_string()),
+        relay_cost_permille: prefs_snapshot.relay_cost_permille,
+        allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
     })
 }
 
@@ -147,6 +160,9 @@ pub(super) fn map_status_node(node: &keelscale_engine::StatusNode) -> StatusNode
         online: node.online,
         cur_addr: node.cur_addr.map(|a| a.to_string()),
         relay: node.relay.clone(),
+        peer_relay: node.peer_relay.clone(),
+        path_rtt_ms: node.path_rtt_ms,
+        path_loss_pct: node.path_loss_pct,
         allowed_routes: node
             .allowed_routes
             .iter()
@@ -154,6 +170,72 @@ pub(super) fn map_status_node(node: &keelscale_engine::StatusNode) -> StatusNode
             .collect(),
         is_exit_node: node.is_exit_node,
         expired: node.expired,
+    }
+}
+
+pub(super) fn parse_relay_static_endpoints_arg(raw: &[String]) -> Result<Vec<SocketAddr>, String> {
+    const MAX_ENDPOINTS: usize = 16;
+    let mut out = Vec::new();
+    for item in raw {
+        let tok = item.trim();
+        if tok.is_empty() || tok.eq_ignore_ascii_case("none") || tok.eq_ignore_ascii_case("off") {
+            continue;
+        }
+        let sa: SocketAddr = tok
+            .parse()
+            .map_err(|e| format!("invalid --relay-server-static-endpoints entry '{tok}': {e}"))?;
+        let canon = SocketAddr::new(sa.ip().to_canonical(), sa.port());
+        if canon.port() == 0 {
+            return Err(format!(
+                "invalid --relay-server-static-endpoints entry '{tok}': port must be non-zero"
+            ));
+        }
+        let bad = match canon.ip() {
+            IpAddr::V4(v4) => {
+                v4.is_unspecified()
+                    || v4.is_loopback()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || v4.is_link_local()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+            }
+            IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                v6.is_unspecified()
+                    || v6.is_loopback()
+                    || v6.is_multicast()
+                    || (seg[0] & 0xffc0) == 0xfe80
+                    || (seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0)
+            }
+        };
+        if bad {
+            return Err(format!(
+                "invalid --relay-server-static-endpoints entry '{tok}': non-routable or tailnet overlay address"
+            ));
+        }
+        if !out.contains(&canon) {
+            if out.len() >= MAX_ENDPOINTS {
+                return Err(format!(
+                    "--relay-server-static-endpoints exceeds maximum of {MAX_ENDPOINTS} endpoints"
+                ));
+            }
+            out.push(canon);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_path_policy_arg(raw: &str) -> Result<keelscale_engine::PathPolicy, String> {
+    raw.parse::<keelscale_engine::PathPolicy>()
+}
+
+pub(super) fn validate_relay_cost_permille(val: u32) -> Result<u32, String> {
+    if (100..=10_000).contains(&val) {
+        Ok(val)
+    } else {
+        Err(format!(
+            "invalid --relay-cost '{val}': expected permille in 100..=10000 (1000 = 1.00x)"
+        ))
     }
 }
 
@@ -383,34 +465,38 @@ fn find_icmp_ping_binary(peer_ip: IpAddr) -> Option<&'static Path> {
 async fn snapshot_peer_path(
     qh: &keelscale_engine::DeviceQueryHandle,
     peer_stable_id: &ts_control::StableNodeId,
-) -> Option<(Option<SocketAddr>, Option<String>)> {
+) -> Option<(Option<SocketAddr>, Option<String>, Option<String>)> {
     qh.status().await.ok().and_then(|st| {
         st.peers
             .iter()
             .find(|p| &p.stable_id == peer_stable_id)
-            .map(|p| (p.cur_addr, p.relay.clone()))
+            .map(|p| (p.cur_addr, p.peer_relay.clone(), p.relay.clone()))
     })
 }
 
-/// Classify a successful OS TUN ICMP ping fallback from the peer's live `(cur_addr, relay)` snapshot.
+/// Classify a successful OS TUN ICMP ping fallback from the peer's live `(cur_addr, peer_relay, relay)` snapshot.
 pub(super) fn classify_icmp_ping_path(
     cur_addr: Option<SocketAddr>,
+    peer_relay: Option<String>,
     relay: Option<String>,
-) -> (Option<String>, Option<String>, &'static str) {
-    match cur_addr {
-        Some(addr) => (Some(addr.to_string()), None, "icmp"),
-        None => (None, relay, "derp+icmp"),
+) -> (Option<String>, Option<String>, Option<String>, &'static str) {
+    match (cur_addr, peer_relay) {
+        (Some(addr), _) => (Some(addr.to_string()), None, None, "icmp"),
+        (None, Some(pr)) => (None, Some(pr), None, "peer-relay+icmp"),
+        (None, None) => (None, None, relay, "derp+icmp"),
     }
 }
 
-/// Format the active path summary (`direct=<addr>` or `relay=<code>`) for ping timeout errors.
+/// Format the active path summary (`direct=<addr>`, `peer-relay=<ep>`, or `relay=<code>`) for ping timeout errors.
 pub(super) fn format_ping_timeout_path(
     cur_addr: Option<SocketAddr>,
+    peer_relay: Option<&str>,
     relay: Option<&str>,
 ) -> String {
-    match cur_addr {
-        Some(addr) => format!("direct={addr}"),
-        None => format!("relay={}", relay.unwrap_or("unknown")),
+    match (cur_addr, peer_relay) {
+        (Some(addr), _) => format!("direct={addr}"),
+        (None, Some(pr)) => format!("peer-relay={pr}"),
+        (None, None) => format!("relay={}", relay.unwrap_or("unknown")),
     }
 }
 
@@ -442,6 +528,7 @@ pub(super) async fn handle_ping_once(
     let peer_stable_id = peer.stable_id.clone();
     let peer_name = peer.display_name.clone();
     let mut cur_addr = peer.cur_addr;
+    let mut peer_relay = peer.peer_relay.clone();
     let mut relay_code = peer.relay.clone();
 
     let icmp_bin = tun_if.as_ref().and_then(|_| find_icmp_ping_binary(peer_ip));
@@ -457,6 +544,7 @@ pub(super) async fn handle_ping_once(
                 target_name: peer_name,
                 direct: Some(addr.to_string()),
                 relay: None,
+                peer_relay: None,
                 rtt_ms: rtt.as_secs_f64() * 1000.0,
                 method: "disco".to_string(),
             });
@@ -520,9 +608,11 @@ pub(super) async fn handle_ping_once(
         let t0 = Instant::now();
         let output_res =
             tokio::time::timeout(remaining + Duration::from_secs(1), cmd.output()).await;
-        if let Some((fresh_cur_addr, fresh_relay)) = snapshot_peer_path(&qh, &peer_stable_id).await
+        if let Some((fresh_cur_addr, fresh_peer_relay, fresh_relay)) =
+            snapshot_peer_path(&qh, &peer_stable_id).await
         {
             cur_addr = fresh_cur_addr;
+            peer_relay = fresh_peer_relay;
             relay_code = fresh_relay;
         }
         if let Ok(Ok(output)) = output_res {
@@ -530,12 +620,14 @@ pub(super) async fn handle_ping_once(
             if output.status.success() {
                 let parsed_ms = parse_icmp_ping_ms(&String::from_utf8_lossy(&output.stdout))
                     .unwrap_or(elapsed.as_secs_f64() * 1000.0);
-                let (direct, relay, method) = classify_icmp_ping_path(cur_addr, relay_code);
+                let (direct, peer_relay, relay, method) =
+                    classify_icmp_ping_path(cur_addr, peer_relay, relay_code);
                 return Ok(PingPayload {
                     target_ip: peer_ip.to_string(),
                     target_name: peer_name,
                     direct,
                     relay,
+                    peer_relay,
                     rtt_ms: parsed_ms,
                     method: method.to_string(),
                 });
@@ -554,7 +646,7 @@ pub(super) async fn handle_ping_once(
         "timed out waiting for pong from {} ({}) [{}]",
         peer_name,
         peer_ip,
-        format_ping_timeout_path(cur_addr, relay_code.as_deref())
+        format_ping_timeout_path(cur_addr, peer_relay.as_deref(), relay_code.as_deref())
     ))
 }
 

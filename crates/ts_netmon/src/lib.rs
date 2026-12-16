@@ -9,9 +9,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-pub mod linux_parse;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod linux_parse;
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxLinkMonitor, default_os_monitor};
 

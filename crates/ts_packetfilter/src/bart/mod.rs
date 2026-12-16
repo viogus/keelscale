@@ -4,9 +4,9 @@ use alloc::{
     vec::Vec,
 };
 
+use crate::{Filter, FilterStorage, IpProto, PacketInfo, Rule, Ruleset, filter::CapIter};
 use ts_bart::{RoutingTable, RoutingTableExt};
 use ts_bitset::{BitsetDyn, BitsetStatic, dynbitset::DynBitset};
-use crate::{Filter, FilterStorage, IpProto, PacketInfo, Rule, Ruleset, filter::CapIter};
 
 mod cap_lookup;
 mod dst_port;
@@ -278,10 +278,10 @@ impl Filter for BartFilter {
 mod test {
     use alloc::vec;
 
+    use crate as pf;
     use pf::FilterExt;
     use proptest::prelude::*;
     use ts_bitset::array256::ArrayStorageSliceExt;
-    use crate as pf;
 
     use super::*;
     use crate::bart::dst_port::test::bart_bitset;

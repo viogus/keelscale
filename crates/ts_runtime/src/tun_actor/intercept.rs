@@ -229,7 +229,10 @@ pub(super) fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Opti
 /// node configured, an unmatched selector, or a peer that can't proxy DNS ⇒ `None` (recursion stays
 /// local — fail-closed, no leak).
 /// Update [`DnsView::tun_overlay_bind_v4`] when the active primary TUN IPv4 address changes.
-pub(super) fn set_tun_overlay_bind_v4(dns_view: &watch::Sender<Arc<DnsView>>, bind_v4: Option<Ipv4Addr>) {
+pub(super) fn set_tun_overlay_bind_v4(
+    dns_view: &watch::Sender<Arc<DnsView>>,
+    bind_v4: Option<Ipv4Addr>,
+) {
     dns_view.send_if_modified(|view| {
         if view.tun_overlay_bind_v4 == bind_v4 {
             false
@@ -295,7 +298,11 @@ pub(super) fn build_dns_view(
 /// netmap until a response replaces them (`ms.lastDNSConfig`, `ms.lastNode`), and the netstack
 /// `MagicDnsActor` does the same. Taking them from the update alone reset the view on every delta,
 /// so MagicDNS in TUN mode stopped answering after the first one.
-pub(super) fn rebuild_dns_view(env: &Env, update: &ts_control::StateUpdate, prev: &DnsView) -> DnsView {
+pub(super) fn rebuild_dns_view(
+    env: &Env,
+    update: &ts_control::StateUpdate,
+    prev: &DnsView,
+) -> DnsView {
     let mut next = build_dns_view(env, update, prev.peers.clone(), prev.enable_ipv6);
     next.tun_overlay_bind_v4 = prev.tun_overlay_bind_v4;
     if update.dns_config.is_none() {
@@ -450,7 +457,11 @@ pub(super) fn plan_intercept_for(
 /// Write an authoritative MagicDNS reply (the fast path) back into the TUN inline. The synthesized
 /// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
 /// overlay egress for the DNS itself (anti-leak).
-pub(super) async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddrV4, response: &[u8]) {
+pub(super) async fn send_dns_reply(
+    device: &Arc<AsyncTunTransport>,
+    src: SocketAddrV4,
+    response: &[u8],
+) {
     if let Some(pkt) = build_dns_response(src, response) {
         send_local_reply(device, pkt, "magic dns tun reply").await;
     }
@@ -680,8 +691,15 @@ pub(super) async fn run_forward(
 ) {
     let response = match plan {
         TunForwardPlan::Upstreams(hops) => {
-            forward_query_tun(overlay_bind_v4, &hops, &query, servfail, ClientTransport::Udp, retry)
-                .await
+            forward_query_tun(
+                overlay_bind_v4,
+                &hops,
+                &query,
+                servfail,
+                ClientTransport::Udp,
+                retry,
+            )
+            .await
         }
         TunForwardPlan::Doh(addr) => {
             crate::peerapi_doh::forward_doh_tun_host(

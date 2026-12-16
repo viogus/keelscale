@@ -1449,8 +1449,12 @@ mod teardown_delivery_tests {
         let stack = Netstack::new(Config::default(), Instant::ZERO);
         let channel = stack.command_channel();
         for _ in 0..1000 {
-            crate::netcore::request_nonblocking(&channel, None, tcp::stream::Command::ShutdownWrite)
-                .expect("netstack alive");
+            crate::netcore::request_nonblocking(
+                &channel,
+                None,
+                tcp::stream::Command::ShutdownWrite,
+            )
+            .expect("netstack alive");
         }
         assert_eq!(stack.command_rx.len(), 1000);
     }

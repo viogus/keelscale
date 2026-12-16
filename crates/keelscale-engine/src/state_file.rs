@@ -47,7 +47,10 @@ fn ensure_state_dir_perms(dir: &Path) -> io::Result<()> {
             dir.display()
         )));
     }
-    if dir.file_name().is_none_or(|name| name != "tailscale" && name != "keelscale") {
+    if dir
+        .file_name()
+        .is_none_or(|name| name != "tailscale" && name != "keelscale")
+    {
         return Ok(());
     }
     if meta.permissions().mode() & 0o777 == 0o700 {
@@ -552,7 +555,10 @@ mod tests {
 
         assert!(ensure_state_dir_perms(&link).is_err());
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755, "symlink target permissions must stay untouched");
+        assert_eq!(
+            mode, 0o755,
+            "symlink target permissions must stay untouched"
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }

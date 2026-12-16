@@ -28,8 +28,7 @@ pub type Value<'a> = &'a serde_json::value::RawValue;
 /// [`Map`].
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Values<'a>(
-    #[serde(borrow, deserialize_with = "deserialize_nodecap")]
-    pub Vec<Value<'a>>,
+    #[serde(borrow, deserialize_with = "deserialize_nodecap")] pub Vec<Value<'a>>,
 );
 
 fn deserialize_nodecap<'a, 'de, D>(

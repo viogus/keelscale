@@ -370,10 +370,8 @@ impl DataPlane {
         }
         // Store the refreshed deadline before notifying waiters so a woken `step()` never
         // observes a stale cached deadline and misses the notification.
-        self.cached_next_event_ns.store(
-            encode_next_event(core.sync.next_event()),
-            Ordering::Release,
-        );
+        self.cached_next_event_ns
+            .store(encode_next_event(core.sync.next_event()), Ordering::Release);
         if notify_waiters {
             self.transports_changed.notify_waiters();
         }
@@ -467,12 +465,8 @@ impl DataPlane {
                 *overlay_streak = 0;
                 *underlay_streak = underlay_streak.saturating_add(1);
                 *fast_turns = fast_turns.saturating_add(1);
-                let underlay_pkts = coalesce_same_peer_underlay(
-                    peer_id,
-                    first,
-                    from_underlay,
-                    pending_underlay,
-                );
+                let underlay_pkts =
+                    coalesce_same_peer_underlay(peer_id, first, from_underlay, pending_underlay);
                 tracing::trace!(%peer_id, n_underlay_pkts = underlay_pkts.len());
                 Some(SelectResult::UnderlayUp(peer_id, underlay_pkts))
             };
@@ -638,10 +632,8 @@ impl DataPlane {
                 }
             }
         }
-        self.cached_next_event_ns.store(
-            encode_next_event(core.sync.next_event()),
-            Ordering::Release,
-        );
+        self.cached_next_event_ns
+            .store(encode_next_event(core.sync.next_event()), Ordering::Release);
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].
@@ -876,10 +868,18 @@ mod tests {
 
         let p1 = PeerId(1);
         let p2 = PeerId(2);
-        tx_in.try_send((p1, vec![PacketMut::from(&b"a1"[..])])).unwrap();
-        tx_in.try_send((p1, vec![PacketMut::from(&b"a2"[..])])).unwrap();
-        tx_in.try_send((p2, vec![PacketMut::from(&b"b1"[..])])).unwrap();
-        tx_in.try_send((p1, vec![PacketMut::from(&b"a3"[..])])).unwrap();
+        tx_in
+            .try_send((p1, vec![PacketMut::from(&b"a1"[..])]))
+            .unwrap();
+        tx_in
+            .try_send((p1, vec![PacketMut::from(&b"a2"[..])]))
+            .unwrap();
+        tx_in
+            .try_send((p2, vec![PacketMut::from(&b"b1"[..])]))
+            .unwrap();
+        tx_in
+            .try_send((p1, vec![PacketMut::from(&b"a3"[..])]))
+            .unwrap();
 
         // Step 1 coalesces p1's first two batches and holds p2 in `pending_underlay`.
         dp.step().await;
@@ -908,7 +908,9 @@ mod tests {
         // Alternating peers keep `pending_underlay` continuously populated across >32 steps.
         for i in 0..34u8 {
             let peer = if i % 2 == 0 { p2 } else { p1 };
-            tx_underlay.try_send((peer, vec![PacketMut::from(&[i][..])])).unwrap();
+            tx_underlay
+                .try_send((peer, vec![PacketMut::from(&[i][..])]))
+                .unwrap();
         }
 
         // Step 1 drains only underlay (overlay queue still empty): splits 134 -> 128 + 6.
@@ -921,7 +923,9 @@ mod tests {
         }
 
         // Queue overlay TX while underlay continuously has pending cross-peer batches.
-        tx_overlay.try_send(vec![PacketMut::from(&b"ov1"[..])]).unwrap();
+        tx_overlay
+            .try_send(vec![PacketMut::from(&b"ov1"[..])])
+            .unwrap();
 
         let mut overlay_preempted_underlay = false;
         for _ in 0..34 {

@@ -175,9 +175,7 @@ fn order_regions<'a>(
         let Some(region) = map.get(&id) else {
             continue;
         };
-        if region.info.no_measure_no_home
-            || id.0.get() >= 900
-            || config.priority_region == Some(id)
+        if region.info.no_measure_no_home || id.0.get() >= 900 || config.priority_region == Some(id)
         {
             continue;
         }

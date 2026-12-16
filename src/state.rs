@@ -61,6 +61,16 @@ pub struct PersistedPrefs {
     pub wg_port: u16,
     #[serde(default)]
     pub has_logged_in: bool,
+    #[serde(default)]
+    pub relay_server_port: Option<u16>,
+    #[serde(default)]
+    pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+    #[serde(default)]
+    pub allow_private_relay_addrs: bool,
+    #[serde(default)]
+    pub path_policy: Option<String>,
+    #[serde(default)]
+    pub relay_cost_permille: Option<u32>,
 }
 
 fn default_control_url() -> String {
@@ -98,6 +108,11 @@ impl Default for PersistedPrefs {
             tun_name: default_tun_name(),
             wg_port: default_wg_port(),
             has_logged_in: false,
+            relay_server_port: None,
+            relay_server_static_endpoints: Vec::new(),
+            allow_private_relay_addrs: false,
+            path_policy: None,
+            relay_cost_permille: None,
         }
     }
 }
@@ -624,6 +639,7 @@ pub fn migrate_from_tailscaled_state_with_hostname(
             tun_name: DEFAULT_TUN_NAME.to_string(),
             wg_port: DEFAULT_WG_PORT,
             has_logged_in: true,
+            ..PersistedPrefs::default()
         },
     };
 

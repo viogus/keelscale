@@ -177,8 +177,14 @@ mod serde_tests {
         let underlay_json = serde_json::to_string(&underlay).unwrap();
         let peer_json = serde_json::to_string(&peer).unwrap();
 
-        assert_eq!(serde_json::from_str::<OverlayTransportId>(&overlay_json).unwrap(), overlay);
-        assert_eq!(serde_json::from_str::<UnderlayTransportId>(&underlay_json).unwrap(), underlay);
+        assert_eq!(
+            serde_json::from_str::<OverlayTransportId>(&overlay_json).unwrap(),
+            overlay
+        );
+        assert_eq!(
+            serde_json::from_str::<UnderlayTransportId>(&underlay_json).unwrap(),
+            underlay
+        );
         assert_eq!(serde_json::from_str::<PeerId>(&peer_json).unwrap(), peer);
     }
 }

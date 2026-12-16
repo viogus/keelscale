@@ -5,8 +5,6 @@ use core::{
     task::{Context, Poll},
 };
 
-use bytes::{Bytes, BytesMut};
-use futures_util::task::AtomicWaker;
 use crate::netcore::{
     Pipe, flume, smoltcp,
     smoltcp::{
@@ -14,6 +12,8 @@ use crate::netcore::{
         time::Instant,
     },
 };
+use bytes::{Bytes, BytesMut};
+use futures_util::task::AtomicWaker;
 
 /// Bidirectional pipe carrying byte buffer payloads.
 ///

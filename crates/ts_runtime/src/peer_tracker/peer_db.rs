@@ -279,7 +279,10 @@ impl PeerDb {
             .flat_map(|x| x.iter())
             .filter_map(|&id| {
                 let peer = self.peers.get(&id);
-                debug_assert!(peer.is_some(), "route_idx peer {id:?} missing from PeerDb::peers");
+                debug_assert!(
+                    peer.is_some(),
+                    "route_idx peer {id:?} missing from PeerDb::peers"
+                );
                 peer.map(|node| (id, node))
             })
     }

@@ -129,6 +129,7 @@ async fn option_timeout(sleep: impl AsyncFn(Duration), dur: Option<Duration>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::netcore::{self, AsyncWakeDevice, smoltcp};
     use crate::{WakingPipe, WakingPipeDev};
     use core::{
         cell::{Cell, RefCell},
@@ -136,7 +137,6 @@ mod tests {
         pin::{Pin, pin},
         task::{Context, Poll},
     };
-    use crate::netcore::{self, AsyncWakeDevice, smoltcp};
     use smoltcp::{
         phy::{Device, DeviceCapabilities},
         time::Instant,

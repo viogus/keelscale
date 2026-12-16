@@ -6049,7 +6049,7 @@ async fn stun_known_txid_from_different_source_is_consumed() {
 static COUNTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Acquire the counter-test serialization lock.
-async fn counter_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn counter_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     COUNTER_TEST_LOCK.lock().await
 }
 

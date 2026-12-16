@@ -108,10 +108,13 @@ async fn write_response<W: AsyncWrite + Unpin>(
     head: &[u8],
     body: &[u8],
 ) -> Result<(), DerperError> {
-    writer.write_all(head).await.map_err(|source| DerperError::Io {
-        context: "write HTTP response head",
-        source,
-    })?;
+    writer
+        .write_all(head)
+        .await
+        .map_err(|source| DerperError::Io {
+            context: "write HTTP response head",
+            source,
+        })?;
     if !body.is_empty() {
         writer
             .write_all(body)
@@ -155,20 +158,17 @@ pub(crate) async fn handle_http_connection(
                         return Ok(HttpAction::Served);
                     }
                     let max_read = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
-                    let n = stream
-                        .read(&mut tmp[..max_read])
-                        .await
-                        .map_err(|source| DerperError::Io {
+                    let n = stream.read(&mut tmp[..max_read]).await.map_err(|source| {
+                        DerperError::Io {
                             context: "read HTTP request",
                             source,
-                        })?;
+                        }
+                    })?;
                     if n == 0 {
                         if buf.is_empty() && requests_served > 0 {
                             return Ok(HttpAction::Served);
                         }
-                        return Err(DerperError::Http(
-                            "EOF before complete HTTP headers".into(),
-                        ));
+                        return Err(DerperError::Http("EOF before complete HTTP headers".into()));
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }

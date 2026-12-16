@@ -37,6 +37,10 @@ pub struct RunNetcheckNow;
 pub(crate) const PERIODIC_MEASURE_INTERVAL: core::time::Duration =
     core::time::Duration::from_secs(300);
 
+/// Faster retry cadence used only while no home DERP region has been selected yet (e.g. when a
+/// co-located `keel-derper` or WAN interface comes up shortly after `keelscaled` boots).
+const HOMELESS_RETRY_INTERVAL: core::time::Duration = core::time::Duration::from_secs(15);
+
 const PUBLIC_CHALLENGER_MARGIN: core::time::Duration = core::time::Duration::from_millis(15);
 
 #[derive(Default, Debug, Clone)]
@@ -81,9 +85,7 @@ impl PublicProbeTracker {
         let eligible: Vec<ts_derp::RegionId> = derp_map
             .iter()
             .filter_map(|(&id, region)| {
-                (!region.info.no_measure_no_home
-                    && id.0.get() < 900
-                    && Some(id) != priority_region)
+                (!region.info.no_measure_no_home && id.0.get() < 900 && Some(id) != priority_region)
                     .then_some(id)
             })
             .collect();
@@ -97,7 +99,10 @@ impl PublicProbeTracker {
         let slots = max_public_probes.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
         let pinned = active_home
             .filter(|id| eligible.binary_search(id).is_ok())
-            .or_else(|| self.best_public.filter(|id| eligible.binary_search(id).is_ok()));
+            .or_else(|| {
+                self.best_public
+                    .filter(|id| eligible.binary_search(id).is_ok())
+            });
         let challenger = self
             .pending_challenger
             .take()
@@ -201,8 +206,9 @@ impl PublicProbeTracker {
             // before `home_region_rx` updates away from `active_pub_home`.
             self.best_public = Some(fastest.id);
             self.pending_challenger = None;
-            self.transition_guard =
-                active_pub_home.filter(|&h| h != fastest.id).map(|_| fastest.id);
+            self.transition_guard = active_pub_home
+                .filter(|&h| h != fastest.id)
+                .map(|_| fastest.id);
             return;
         };
 
@@ -216,8 +222,9 @@ impl PublicProbeTracker {
                 // ControlRunner updates `home_region_rx`.
                 self.best_public = Some(fastest.id);
                 self.pending_challenger = None;
-                self.transition_guard =
-                    active_pub_home.filter(|&h| h != fastest.id).map(|_| fastest.id);
+                self.transition_guard = active_pub_home
+                    .filter(|&h| h != fastest.id)
+                    .map(|_| fastest.id);
             } else if self.best_public == Some(fastest.id) {
                 // Already promoted & bridged on the preceding sweeps while ControlRunner kept
                 // `active_pub_home` via `best_recent`: yield Slot 1 back to round-robin discovery.
@@ -322,15 +329,17 @@ impl Actor for DerpLatencyMeasurer {
 
         let weak = slf.downgrade();
         let mut shutdown = env.shutdown.clone();
+        let home_rx = home_region_rx.clone();
         let periodic_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(PERIODIC_MEASURE_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume initial immediate tick; StateUpdate drives the first measurement.
-            interval.tick().await;
             loop {
+                let wait = if home_rx.borrow().is_none() {
+                    HOMELESS_RETRY_INTERVAL
+                } else {
+                    PERIODIC_MEASURE_INTERVAL
+                };
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    _ = interval.tick() => {
+                    () = tokio::time::sleep(wait) => {
                         let Some(actor) = weak.upgrade() else {
                             break;
                         };
@@ -625,10 +634,22 @@ mod tests {
         ]);
         let mut tracker = PublicProbeTracker::default();
 
-        assert_eq!(ids(&tracker.next_hints(&map, None, None, 2)), vec![1, 2, 3, 4, 5]);
-        assert_eq!(ids(&tracker.next_hints(&map, None, None, 2)), vec![3, 4, 5, 1, 2]);
-        assert_eq!(ids(&tracker.next_hints(&map, None, None, 2)), vec![5, 1, 2, 3, 4]);
-        assert_eq!(ids(&tracker.next_hints(&map, None, None, 2)), vec![2, 3, 4, 5, 1]);
+        assert_eq!(
+            ids(&tracker.next_hints(&map, None, None, 2)),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            ids(&tracker.next_hints(&map, None, None, 2)),
+            vec![3, 4, 5, 1, 2]
+        );
+        assert_eq!(
+            ids(&tracker.next_hints(&map, None, None, 2)),
+            vec![5, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            ids(&tracker.next_hints(&map, None, None, 2)),
+            vec![2, 3, 4, 5, 1]
+        );
     }
 
     #[test]
@@ -718,12 +739,23 @@ mod tests {
         assert_eq!(tracker.best_public, Some(home_a));
 
         // Challenger 2 beats active_home 1 by >=15ms once -> scheduled for confirmation in Slot 1.
-        tracker.observe_results(&[test_result(2, 40), test_result(1, 60)], None, Some(home_a));
-        assert_eq!(ids(&tracker.next_hints(&map, None, Some(home_a), 2))[0..2], [1, 2]);
+        tracker.observe_results(
+            &[test_result(2, 40), test_result(1, 60)],
+            None,
+            Some(home_a),
+        );
+        assert_eq!(
+            ids(&tracker.next_hints(&map, None, Some(home_a), 2))[0..2],
+            [1, 2]
+        );
 
         // Warm 2nd consecutive win promotes best_public=2 and sets 1-sweep transition_guard=Some(2).
         // If rapid Sweep 3 fires while `active_home` still shows stale `home_a=1`, [1, 2] stay in Slots 0..2.
-        tracker.observe_results(&[test_result(2, 41), test_result(1, 60)], None, Some(home_a));
+        tracker.observe_results(
+            &[test_result(2, 41), test_result(1, 60)],
+            None,
+            Some(home_a),
+        );
         assert_eq!(tracker.pending_challenger, None);
         assert_eq!(tracker.best_public, Some(rid2));
         let lag_sweep = tracker.next_hints(&map, None, Some(home_a), 2);
@@ -735,12 +767,23 @@ mod tests {
         let post_lag = tracker.next_hints(&map, None, Some(home_a), 2);
         assert_eq!(ids(&post_lag)[0], 1);
         assert_eq!(ids(&post_lag)[1], 3);
-        tracker.observe_results(&[test_result(2, 41), test_result(1, 60)], None, Some(home_a));
+        tracker.observe_results(
+            &[test_result(2, 41), test_result(1, 60)],
+            None,
+            Some(home_a),
+        );
         assert_eq!(tracker.pending_challenger, None);
         assert_eq!(tracker.transition_guard, None);
-        assert_eq!(ids(&tracker.next_hints(&map, None, Some(home_a), 2))[0..2], [1, 4]);
+        assert_eq!(
+            ids(&tracker.next_hints(&map, None, Some(home_a), 2))[0..2],
+            [1, 4]
+        );
         // Once R2 no longer leads raw latencies, best_public realigns to active_home R1.
-        tracker.observe_results(&[test_result(1, 55), test_result(4, 60)], None, Some(home_a));
+        tracker.observe_results(
+            &[test_result(1, 55), test_result(4, 60)],
+            None,
+            Some(home_a),
+        );
         assert_eq!(tracker.best_public, Some(home_a));
 
         // Dead-home 1-cycle failover (active_home=1 missing from latencies, R2 fastest): arms
@@ -750,10 +793,17 @@ mod tests {
             best_public: Some(home_a),
             ..Default::default()
         };
-        dead_home.observe_results(&[test_result(2, 50), test_result(3, 70)], None, Some(home_a));
+        dead_home.observe_results(
+            &[test_result(2, 50), test_result(3, 70)],
+            None,
+            Some(home_a),
+        );
         assert_eq!(dead_home.best_public, Some(rid2));
         assert_eq!(dead_home.transition_guard, Some(rid2));
-        assert_eq!(ids(&dead_home.next_hints(&map, None, Some(home_a), 2))[0..2], [1, 2]);
+        assert_eq!(
+            ids(&dead_home.next_hints(&map, None, Some(home_a), 2))[0..2],
+            [1, 2]
+        );
         assert_eq!(dead_home.transition_guard, None);
         assert_ne!(dead_home.best_public, Some(rid3));
 
@@ -762,7 +812,10 @@ mod tests {
             best_public: Some(rid2),
             ..Default::default()
         };
-        assert_eq!(ids(&t_tier1.next_hints(&map, None, Some(tier1_home), 2))[0], 2);
+        assert_eq!(
+            ids(&t_tier1.next_hints(&map, None, Some(tier1_home), 2))[0],
+            2
+        );
 
         // Cold-start alignment (`active_home == None`): 1st sweep sets R1 (60ms); 2nd sweep sees R2 (50ms)
         // -> promotes R2 immediately and guards R1 in Slot 1 for 1 sweep in case ControlRunner already picked R1.
@@ -795,14 +848,22 @@ mod tests {
 
         let no_pub = test_derp_map(&[(2, true), (3, false), (900, false)]);
         tracker.best_public = Some(rid2);
-        assert!(tracker.next_hints(&no_pub, Some(rid3), Some(rid2), 2).is_empty());
+        assert!(
+            tracker
+                .next_hints(&no_pub, Some(rid3), Some(rid2), 2)
+                .is_empty()
+        );
 
         // Priority region excluded cleanly even if previously cached as best_public.
         let pri_map = test_derp_map(&[(1, false), (2, false), (3, false), (900, false)]);
         tracker.best_public = Some(rid3);
         let h_pri = tracker.next_hints(&pri_map, Some(rid3), tier1_home, 2);
         assert_eq!(ids(&h_pri), vec![1, 2]);
-        tracker.observe_results(&[test_result(3, 1), test_result(900, 2), test_result(2, 50)], Some(rid3), tier1_home);
+        tracker.observe_results(
+            &[test_result(3, 1), test_result(900, 2), test_result(2, 50)],
+            Some(rid3),
+            tier1_home,
+        );
         assert_eq!(tracker.best_public, Some(rid2));
 
         // Eligible len == 1 with best_public pinned and slots == 1 (must not panic or drift).
@@ -820,8 +881,17 @@ mod tests {
             cursor: 1,
             ..Default::default()
         };
-        assert_eq!(ids(&t_slot1.next_hints(&multi, None, None, 1)), vec![2, 3, 4, 1]);
-        assert_eq!(t_slot1.cursor, 1, "slots==1 leaves no exploration slot so cursor must not drift");
-        assert_eq!(ids(&t_slot1.next_hints(&multi, None, None, usize::MAX))[0], 2);
+        assert_eq!(
+            ids(&t_slot1.next_hints(&multi, None, None, 1)),
+            vec![2, 3, 4, 1]
+        );
+        assert_eq!(
+            t_slot1.cursor, 1,
+            "slots==1 leaves no exploration slot so cursor must not drift"
+        );
+        assert_eq!(
+            ids(&t_slot1.next_hints(&multi, None, None, usize::MAX))[0],
+            2
+        );
     }
 }
