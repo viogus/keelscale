@@ -219,9 +219,38 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             arch_prefix: x86_64-linux-musl
+            apt_pkgs: "musl-tools musl-dev"
+            gnu_prefix: ""
+            elf_bits: "64"
+            ow_arch: "x86_64"
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             arch_prefix: aarch64-linux-musl
+            apt_pkgs: "musl-tools musl-dev"
+            gnu_prefix: ""
+            elf_bits: "64"
+            ow_arch: "aarch64_cortex-a53"
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-24.04
+            arch_prefix: arm-linux-musleabihf
+            apt_pkgs: "gcc-arm-linux-gnueabihf libc6-dev-armhf-cross"
+            gnu_prefix: "arm-linux-gnueabihf"
+            elf_bits: "32"
+            ow_arch: "arm_cortex-a7_neon-vfpv4"
+          - target: riscv64gc-unknown-linux-musl
+            os: ubuntu-24.04
+            arch_prefix: riscv64-linux-musl
+            apt_pkgs: "gcc-riscv64-linux-gnu libc6-dev-riscv64-cross"
+            gnu_prefix: "riscv64-linux-gnu"
+            elf_bits: "64"
+            ow_arch: "riscv64_riscv64"
+          - target: i686-unknown-linux-musl
+            os: ubuntu-24.04
+            arch_prefix: i686-linux-musl
+            apt_pkgs: "gcc-i686-linux-gnu libc6-dev-i386-cross"
+            gnu_prefix: "i686-linux-gnu"
+            elf_bits: "32"
+            ow_arch: "i386_pentium4"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -231,10 +260,17 @@ jobs:
       - name: Install musl toolchain dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev file python3
-          sudo ln -sf /usr/bin/ar "/usr/local/bin/${{ matrix.arch_prefix }}-ar"
-          command -v "${{ matrix.arch_prefix }}-gcc" >/dev/null 2>&1 || \
-            sudo ln -sf /usr/bin/musl-gcc "/usr/local/bin/${{ matrix.arch_prefix }}-gcc"
+          sudo apt-get install -y ${{ matrix.apt_pkgs }} file python3
+          if [ -n "${{ matrix.gnu_prefix }}" ]; then
+            sudo ln -sf "/usr/bin/${{ matrix.gnu_prefix }}-ar" "/usr/local/bin/${{ matrix.arch_prefix }}-ar"
+            printf '#!/bin/sh\nexec "/usr/bin/%s-gcc" -fno-stack-protector "$@"\n' "${{ matrix.gnu_prefix }}" \
+              | sudo tee "/usr/local/bin/${{ matrix.arch_prefix }}-gcc" >/dev/null
+            sudo chmod +x "/usr/local/bin/${{ matrix.arch_prefix }}-gcc"
+          else
+            sudo ln -sf /usr/bin/ar "/usr/local/bin/${{ matrix.arch_prefix }}-ar"
+            command -v "${{ matrix.arch_prefix }}-gcc" >/dev/null 2>&1 || \
+              sudo ln -sf /usr/bin/musl-gcc "/usr/local/bin/${{ matrix.arch_prefix }}-gcc"
+          fi
           command -v "${{ matrix.arch_prefix }}-gcc"
           command -v "${{ matrix.arch_prefix }}-ar"
 
@@ -262,7 +298,7 @@ jobs:
           test "$SZ" -gt 0 && test "$SZ" -le 8388608
           INFO=$(file -b "$BIN")
           echo "File: $INFO"
-          echo "$INFO" | grep -q 'ELF 64-bit'
+          echo "$INFO" | grep -q "ELF ${{ matrix.elf_bits }}-bit"
           echo "$INFO" | grep -q 'static'
           rm -rf dist
           mkdir -p dist
@@ -289,10 +325,7 @@ jobs:
             echo "ERROR: OpenWrt Makefile PKG_VERSION '$MAKE_VER' does not match normalized version '$OW_VER'" >&2
             exit 1
           fi
-          case "${{ matrix.target }}" in
-            aarch64-unknown-linux-musl) OW_ARCH="aarch64_cortex-a53" ;;
-            x86_64-unknown-linux-musl)  OW_ARCH="x86_64" ;;
-          esac
+          OW_ARCH="${{ matrix.ow_arch }}"
           sh scripts/package-openwrt.sh \
             --bin "$BIN" \
             --arch "$OW_ARCH" \
@@ -486,12 +519,15 @@ jobs:
           set -- \
             dist/keelscaled-x86_64-unknown-linux-musl \
             dist/keelscaled-aarch64-unknown-linux-musl \
+            dist/keelscaled-armv7-unknown-linux-musleabihf \
+            dist/keelscaled-riscv64gc-unknown-linux-musl \
+            dist/keelscaled-i686-unknown-linux-musl \
             dist/keelscale-*.apk \
             dist/keelscale_*.ipk \
             dist/LICENSE \
             dist/NOTICE \
             dist/SHA256SUMS
-          test "$#" -eq 9
+          test "$#" -eq 18
           for f in "$@"; do
             test -f "$f"
           done
@@ -586,8 +622,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$ASSET_COUNT" -lt 9 ]; then
-            echo "expected at least 9 uploaded release assets, got '$ASSET_COUNT'" >&2
+          if [ "$ASSET_COUNT" -lt 18 ]; then
+            echo "expected at least 18 uploaded release assets, got '$ASSET_COUNT'" >&2
             exit 1
           fi
 

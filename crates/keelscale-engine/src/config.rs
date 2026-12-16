@@ -1058,6 +1058,7 @@ fn read_and_restrict_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
                 target_os = "linux",
                 any(
                     target_arch = "x86_64",
+                    target_arch = "x86",
                     target_arch = "riscv64",
                     target_arch = "loongarch64"
                 )
@@ -1065,7 +1066,14 @@ fn read_and_restrict_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
             {
                 0x20000 | 0x800
             }
-            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            #[cfg(all(
+                target_os = "linux",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "powerpc64"
+                )
+            ))]
             {
                 0x8000 | 0x800
             }
@@ -1075,10 +1083,12 @@ fn read_and_restrict_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
                     target_os = "linux",
                     any(
                         target_arch = "x86_64",
+                        target_arch = "x86",
                         target_arch = "riscv64",
                         target_arch = "loongarch64",
                         target_arch = "aarch64",
-                        target_arch = "arm"
+                        target_arch = "arm",
+                        target_arch = "powerpc64"
                     )
                 )
             )))]

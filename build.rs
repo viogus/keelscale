@@ -11,6 +11,10 @@ fn is_gnu_ld_gcc_driver(target: &str) -> bool {
         .unwrap_or_else(|| match target {
             "x86_64-unknown-linux-musl" => "x86_64-linux-musl-gcc".to_string(),
             "aarch64-unknown-linux-musl" => "aarch64-linux-musl-gcc".to_string(),
+            "armv7-unknown-linux-musleabihf" => "arm-linux-musleabihf-gcc".to_string(),
+            "riscv64gc-unknown-linux-musl" => "riscv64-linux-musl-gcc".to_string(),
+            "i686-unknown-linux-musl" => "i686-linux-musl-gcc".to_string(),
+            "loongarch64-unknown-linux-musl" => "loongarch64-linux-musl-gcc".to_string(),
             _ => String::new(),
         });
     if linker.is_empty() || linker.contains("lld") {

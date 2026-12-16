@@ -583,9 +583,12 @@ T_SUDO=""
 [ "$R_UID" = "0" ] || T_SUDO="sudo -n "
 
 case "$R_ARCH" in
-  x86_64)        MUSL_TRIPLE="x86_64-unknown-linux-musl";  OW_ARCH="x86_64" ;;
-  aarch64|arm64) MUSL_TRIPLE="aarch64-unknown-linux-musl"; OW_ARCH="aarch64_cortex-a53" ;;
-  *) die "Unsupported remote architecture '$R_ARCH' (expected x86_64 or aarch64)" ;;
+  x86_64)        MUSL_TRIPLE="x86_64-unknown-linux-musl";        OW_ARCH="x86_64" ;;
+  aarch64|arm64) MUSL_TRIPLE="aarch64-unknown-linux-musl";       OW_ARCH="aarch64_cortex-a53" ;;
+  armv7l|armv7*) MUSL_TRIPLE="armv7-unknown-linux-musleabihf";   OW_ARCH="arm_cortex-a7_neon-vfpv4" ;;
+  riscv64)       MUSL_TRIPLE="riscv64gc-unknown-linux-musl";     OW_ARCH="riscv64_riscv64" ;;
+  i686|i386)     MUSL_TRIPLE="i686-unknown-linux-musl";          OW_ARCH="i386_pentium4" ;;
+  *) die "Unsupported remote architecture '$R_ARCH' (expected x86_64, aarch64, armv7l, riscv64, or i686)" ;;
 esac
 
 case "$R_INIT" in
@@ -624,13 +627,28 @@ verify_elf_bin() {
 import struct, sys
 b = open(sys.argv[1], "rb").read()
 arch = sys.argv[2]
-if len(b) < 64 or b[:6] != b"\x7fELF\x02\x01":
-    raise SystemExit("not ELF 64-bit little-endian")
+specs = {
+    "x86_64": (2, 62),
+    "aarch64": (2, 183),
+    "arm64": (2, 183),
+    "riscv64": (2, 243),
+    "armv7l": (1, 40),
+    "i686": (1, 3),
+    "i386": (1, 3),
+}
+want_cls, want = specs.get(arch, (1, 40) if arch.startswith("armv7") else (0, 0))
+if want_cls == 0:
+    raise SystemExit(f"unsupported arch '{arch}'")
+min_hdr = 64 if want_cls == 2 else 52
+if len(b) < min_hdr or b[:4] != b"\x7fELF" or b[4] != want_cls or b[5] != 1:
+    raise SystemExit("invalid ELF class/endianness")
 mach = struct.unpack_from("<H", b, 18)[0]
-want = 62 if arch == "x86_64" else 183
 if mach != want:
     raise SystemExit(f"ELF machine {mach} != {want}")
-phoff, phent, phnum = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 54)[0], struct.unpack_from("<H", b, 56)[0]
+if want_cls == 2:
+    phoff, phent, phnum = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 54)[0], struct.unpack_from("<H", b, 56)[0]
+else:
+    phoff, phent, phnum = struct.unpack_from("<I", b, 28)[0], struct.unpack_from("<H", b, 42)[0], struct.unpack_from("<H", b, 44)[0]
 if phent < 4 or phoff + phent * phnum > len(b):
     raise SystemExit("ELF program headers truncated")
 for i in range(phnum):
@@ -639,7 +657,7 @@ for i in range(phnum):
 PY
   elif command -v file >/dev/null 2>&1; then
     _ve_finfo=$(file -b "$_ve_p")
-    printf '%s' "$_ve_finfo" | grep -q 'ELF 64-bit' || die "Not ELF 64-bit: $_ve_p"
+    printf '%s' "$_ve_finfo" | grep -qE 'ELF (32|64)-bit' || die "Not ELF executable: $_ve_p"
     printf '%s' "$_ve_finfo" | grep -q 'static' || die "Not statically linked: $_ve_p"
   else
     die "Neither python3 nor file is available to verify ELF binary $_ve_p"
@@ -778,15 +796,32 @@ if not found_keel_symlink:
 
 if not (bin_body and 0 < len(bin_body) <= max_bytes):
     raise SystemExit("APK keelscaled binary missing or exceeds size limit")
-if len(bin_body) < 64 or bin_body[:6] != b"\x7fELF\x02\x01":
-    raise SystemExit("APK keelscaled is not ELF 64-bit little-endian")
-want_mach = 62 if want_arch == "x86_64" else 183
+if want_arch == "x86_64":
+    want_cls, want_mach = 2, 62
+elif want_arch.startswith("aarch64"):
+    want_cls, want_mach = 2, 183
+elif want_arch.startswith("riscv64"):
+    want_cls, want_mach = 2, 243
+elif want_arch.startswith("arm"):
+    want_cls, want_mach = 1, 40
+elif want_arch.startswith(("i386", "i686")):
+    want_cls, want_mach = 1, 3
+else:
+    raise SystemExit(f"unsupported OpenWrt APK arch '{want_arch}'")
+min_hdr = 64 if want_cls == 2 else 52
+if len(bin_body) < min_hdr or bin_body[:4] != b"\x7fELF" or bin_body[4] != want_cls or bin_body[5] != 1:
+    raise SystemExit("APK keelscaled invalid ELF class/endianness")
 got_mach = struct.unpack_from("<H", bin_body, 18)[0]
 if got_mach != want_mach:
     raise SystemExit(f"APK keelscaled ELF machine {got_mach} != {want_mach}")
-e_phoff = struct.unpack_from("<Q", bin_body, 32)[0]
-e_phent = struct.unpack_from("<H", bin_body, 54)[0]
-e_phnum = struct.unpack_from("<H", bin_body, 56)[0]
+if want_cls == 2:
+    e_phoff = struct.unpack_from("<Q", bin_body, 32)[0]
+    e_phent = struct.unpack_from("<H", bin_body, 54)[0]
+    e_phnum = struct.unpack_from("<H", bin_body, 56)[0]
+else:
+    e_phoff = struct.unpack_from("<I", bin_body, 28)[0]
+    e_phent = struct.unpack_from("<H", bin_body, 42)[0]
+    e_phnum = struct.unpack_from("<H", bin_body, 44)[0]
 if e_phent < 4 or e_phoff + e_phent * e_phnum > len(bin_body):
     raise SystemExit("APK keelscaled ELF program headers truncated")
 for idx in range(e_phnum):

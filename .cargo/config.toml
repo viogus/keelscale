@@ -9,9 +9,27 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
 linker = "aarch64-linux-musl-gcc"
 rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
 
+[target.armv7-unknown-linux-musleabihf]
+linker = "arm-linux-musleabihf-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
+
+[target.riscv64gc-unknown-linux-musl]
+linker = "riscv64-linux-musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
+
+[target.i686-unknown-linux-musl]
+linker = "i686-linux-musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
+
 [env]
 CC_x86_64_unknown_linux_musl = "x86_64-linux-musl-gcc"
 AR_x86_64_unknown_linux_musl = "x86_64-linux-musl-ar"
 CC_aarch64_unknown_linux_musl = "aarch64-linux-musl-gcc"
 AR_aarch64_unknown_linux_musl = "aarch64-linux-musl-ar"
+CC_armv7_unknown_linux_musleabihf = "arm-linux-musleabihf-gcc"
+AR_armv7_unknown_linux_musleabihf = "arm-linux-musleabihf-ar"
+CC_riscv64gc_unknown_linux_musl = "riscv64-linux-musl-gcc"
+AR_riscv64gc_unknown_linux_musl = "riscv64-linux-musl-ar"
+CC_i686_unknown_linux_musl = "i686-linux-musl-gcc"
+AR_i686_unknown_linux_musl = "i686-linux-musl-ar"
 RUST_TEST_THREADS = "4"

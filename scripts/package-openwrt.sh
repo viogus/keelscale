@@ -69,23 +69,45 @@ def read_bytes(path: str) -> bytes:
     with open(path, "rb") as fh:
         return fh.read()
 
+def expected_elf_spec(expected_arch: str) -> tuple[int, int]:
+    if expected_arch.startswith("aarch64"):
+        return (2, 183)  # ELF64, EM_AARCH64
+    if expected_arch == "x86_64":
+        return (2, 62)   # ELF64, EM_X86_64
+    if expected_arch.startswith("riscv64"):
+        return (2, 243)  # ELF64, EM_RISCV
+    if expected_arch.startswith("loongarch64"):
+        return (2, 258)  # ELF64, EM_LOONGARCH
+    if expected_arch.startswith("arm"):
+        return (1, 40)   # ELF32, EM_ARM
+    if expected_arch.startswith(("i386", "i686")):
+        return (1, 3)    # ELF32, EM_386
+    fail(
+        f"unsupported OpenWrt arch '{expected_arch}' "
+        "(expected aarch64*, x86_64, riscv64*, loongarch64*, arm*, or i386*/i686*)"
+    )
+
 def validate_elf_binary(buf: bytes, expected_arch: str) -> None:
     if not (0 < len(buf) <= MAX_BIN_BYTES):
         fail(f"binary size {len(buf)} out of range (1..={MAX_BIN_BYTES})")
-    if len(buf) < 64 or buf[:6] != b"\x7fELF\x02\x01":
-        fail("binary is not a 64-bit little-endian ELF executable")
+    want_class, want_machine = expected_elf_spec(expected_arch)
+    min_hdr = 64 if want_class == 2 else 52
+    if len(buf) < min_hdr or buf[:4] != b"\x7fELF" or buf[5] != 1:
+        fail("binary is not a valid little-endian ELF executable")
+    if buf[4] != want_class:
+        bits = 64 if want_class == 2 else 32
+        fail(f"binary ELF class {buf[4]} does not match expected {bits}-bit arch '{expected_arch}'")
     e_machine = struct.unpack_from("<H", buf, 18)[0]
-    if expected_arch.startswith("aarch64"):
-        want_machine = 183
-    elif expected_arch == "x86_64":
-        want_machine = 62
-    else:
-        fail(f"unsupported OpenWrt arch '{expected_arch}' (expected aarch64* or x86_64)")
     if e_machine != want_machine:
         fail(f"ELF e_machine {e_machine} does not match arch '{expected_arch}' (expected {want_machine})")
-    e_phoff = struct.unpack_from("<Q", buf, 32)[0]
-    e_phentsize = struct.unpack_from("<H", buf, 54)[0]
-    e_phnum = struct.unpack_from("<H", buf, 56)[0]
+    if want_class == 2:
+        e_phoff = struct.unpack_from("<Q", buf, 32)[0]
+        e_phentsize = struct.unpack_from("<H", buf, 54)[0]
+        e_phnum = struct.unpack_from("<H", buf, 56)[0]
+    else:
+        e_phoff = struct.unpack_from("<I", buf, 28)[0]
+        e_phentsize = struct.unpack_from("<H", buf, 42)[0]
+        e_phnum = struct.unpack_from("<H", buf, 44)[0]
     if e_phentsize < 4 or e_phoff + e_phentsize * e_phnum > len(buf):
         fail("ELF program header table is truncated")
     for idx in range(e_phnum):

@@ -14,7 +14,7 @@ define Package/keelscale
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Keelscale pure-Rust Tailscale-compatible daemon and CLI
-  DEPENDS:=@(aarch64||x86_64) +kmod-tun +firewall4
+  DEPENDS:=@(aarch64||x86_64||arm||riscv64||i386||i686) +kmod-tun +firewall4
 endef
 
 define Package/keelscale/description
@@ -32,6 +32,10 @@ endef
 
 KEELSCALE_RUST_TARGET_aarch64:=aarch64-unknown-linux-musl
 KEELSCALE_RUST_TARGET_x86_64:=x86_64-unknown-linux-musl
+KEELSCALE_RUST_TARGET_arm:=armv7-unknown-linux-musleabihf
+KEELSCALE_RUST_TARGET_riscv64:=riscv64gc-unknown-linux-musl
+KEELSCALE_RUST_TARGET_i386:=i686-unknown-linux-musl
+KEELSCALE_RUST_TARGET_i686:=i686-unknown-linux-musl
 KEELSCALE_RUST_TARGET:=$(or $(KEELSCALE_RUST_TARGET_$(ARCH)),aarch64-unknown-linux-musl)
 
 # Set KEELSCALE_REPO_DIR when building from a local checkout outside TOPDIR,

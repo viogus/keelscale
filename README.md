@@ -1,11 +1,11 @@
 # Keelscale
 
-Pure-Rust, statically linked Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), and DERP v2 + STUN relay (`keel-derper`) engineered for Linux hosts, embedded routers (including OpenWrt ARM64 / x86_64 without kernel `kmod-wireguard`), and userspace networking deployments.
+Pure-Rust, statically linked Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), and DERP v2 + STUN relay (`keel-derper`) engineered for Linux hosts, embedded routers (including OpenWrt ARM64 / ARMv7 / x86_64 / RISC-V / x86 without kernel `kmod-wireguard`), and userspace networking deployments.
 
 ## Key Capabilities
 
 - **Single Static BusyBox Binary (`keelscaled` / `keel` / `keel-derper`) & OpenWrt Packaging**:
-  - One statically linked `musl` binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon) and compiles cleanly for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
+  - One statically linked `musl` binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon) and compiles cleanly across `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, and `i686-unknown-linux-musl`.
   - Ships pure-Python deterministic OpenWrt 25.12+ `.apk` (`apk-tools v2`) and OpenWrt 24.10 `.ipk` packaging via [scripts/package-openwrt.sh](scripts/package-openwrt.sh) and [packaging/openwrt/keelscale/Makefile](packaging/openwrt/keelscale/Makefile) without requiring Go `tailscale`, `ip-full`, or `kmod-wireguard`.
   - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
@@ -85,9 +85,14 @@ cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1
 cargo test --locked -p keelscale_portmapper
 
 # Cross-compile static Linux musl binaries (configured in .cargo/config.toml)
-cargo build --release --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+cargo build --release --locked \
+  --target x86_64-unknown-linux-musl \
+  --target aarch64-unknown-linux-musl \
+  --target armv7-unknown-linux-musleabihf \
+  --target riscv64gc-unknown-linux-musl \
+  --target i686-unknown-linux-musl
 
-# Offline 15-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
+# Offline 16-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
 KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
 KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2e/run.sh
 

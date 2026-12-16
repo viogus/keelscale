@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Multi-architecture Linux static `musl` & OpenWrt packaging (`x86_64`, `aarch64`, `armv7hf`, `riscv64gc`, `i686`)**: Expanded CI `build-musl` and GitHub Release packaging (`18` verified assets), ELF32/ELF64 static binary & `.apk`/`.ipk` validation in `scripts/package-openwrt.sh` and `scripts/onboard-node.sh`, OpenWrt `Makefile` target mappings (`x86_64`, `aarch64_cortex-a53`, `arm_cortex-a7_neon-vfpv4`, `riscv64_riscv64`, `i386_pentium4`), `.eh_frame` stripping in `build.rs`, and Linux `O_NOFOLLOW` flags across 32-bit and 64-bit targets.
+
 ### Fixed
 - **Control-plane URL-only `PingRequest` / Headscale HA router probing (`ts_http_util`, `ts_control`)**: Added `ClientExt::head` and implemented URL-only `MapResponse.PingRequest` (`types.is_empty()`) `HEAD` callbacks over both Noise HTTP/2 (`URLIsNoise: true`) and `SO_MARK`ed HTTP/TLS (`URLIsNoise: false`), preserving callback query parameters (`?id=...`), deduplicating repeated URLs, bounding concurrent off-Noise probes (`4`, `10s` timeout), enforcing scheme/origin and off-origin non-public IP SSRF guards, and verifying Headscale `HAHealthProber` dual-router automatic failover under silent primary freeze (`docker pause`) in `scripts/e2e/run.sh` (Step 16).
 
