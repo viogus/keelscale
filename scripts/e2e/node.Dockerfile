@@ -6,7 +6,8 @@
 # source IPs, and check HTTP/HTTPS endpoints), and `dig` (`bind9-dnsutils` for UDP/TCP MagicDNS
 # A/AAAA/PTR assertions). The keelscaled binary is bind-mounted at run time, so this image never
 # contains it.
-FROM ubuntu:24.04
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
 RUN (apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends iproute2 iputils-ping openssl socat curl ca-certificates bind9-dnsutils \
   || (sleep 3 && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends iproute2 iputils-ping openssl socat curl ca-certificates bind9-dnsutils)) \
  && rm -rf /var/lib/apt/lists/*

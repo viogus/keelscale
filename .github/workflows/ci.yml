@@ -597,7 +597,7 @@ jobs:
         run: KEELSCALED_BIN="$RUNNER_TEMP/e2e/keelscaled" sh scripts/e2e/run.sh
 
   release:
-    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, build-musl, build-freebsd]
+    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, e2e, miri, asan, fuzz, build-musl, build-freebsd]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -637,7 +637,7 @@ jobs:
           OW_VER=$(printf '%s' "${TAG#v}" | tr '[:upper:]' '[:lower:]' | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
           for ow_arch in x86_64 aarch64_cortex-a53 arm_cortex-a7_neon-vfpv4 riscv64_riscv64 i386_pentium4; do
             test -f "dist/keelscale-${OW_VER}-r1.${ow_arch}.apk"
-            test -f "dist/keelscale_${OW_VER}-r1_${ow_arch}.ipk"
+            test -f "dist/keelscale_${OW_VER}-1_${ow_arch}.ipk"
           done
           set -- \
             dist/keelscaled-x86_64-unknown-linux-musl \

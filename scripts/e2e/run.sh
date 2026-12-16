@@ -124,7 +124,9 @@ wait_for() {
 # ---- start from a clean slate -------------------------------------------------------------
 if [ "$NODE_IMAGE" = "keel-e2e-node:local" ]; then
   say "building node image ($NODE_IMAGE)"
-  docker build -q -t "$NODE_IMAGE" -f "$HERE/node.Dockerfile" "$HERE" >/dev/null
+  docker build -q -t "$NODE_IMAGE" -f "$HERE/node.Dockerfile" "$HERE" >/dev/null \
+    || { sleep 3; docker build -q -t "$NODE_IMAGE" -f "$HERE/node.Dockerfile" "$HERE" >/dev/null; } \
+    || { sleep 3; docker build -q --build-arg BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04 -t "$NODE_IMAGE" -f "$HERE/node.Dockerfile" "$HERE" >/dev/null; }
 fi
 # shellcheck disable=SC2086
 docker rm -f $NAMES >/dev/null 2>&1 || true
