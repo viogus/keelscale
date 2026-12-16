@@ -399,16 +399,16 @@ jobs:
                       p.symlink_to(rel)
           '
           CC_WRAP="/usr/local/bin/${{ matrix.target }}-cc"
-          LD_WRAP="/usr/local/bin/${{ matrix.target }}-ld"
+          CLANG_LINK_WRAP="/usr/local/bin/${{ matrix.target }}-clang"
           printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
             | sudo tee "$CC_WRAP" >/dev/null
           printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s -fuse-ld=lld "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
-            | sudo tee "$LD_WRAP" >/dev/null
-          sudo chmod +x "$CC_WRAP" "$LD_WRAP"
+            | sudo tee "$CLANG_LINK_WRAP" >/dev/null
+          sudo chmod +x "$CC_WRAP" "$CLANG_LINK_WRAP"
           {
             echo "CC_${{ matrix.cargo_snake }}=$CC_WRAP"
             echo "AR_${{ matrix.cargo_snake }}=/usr/bin/llvm-ar"
-            echo "CARGO_TARGET_${{ matrix.cargo_upper }}_LINKER=$LD_WRAP"
+            echo "CARGO_TARGET_${{ matrix.cargo_upper }}_LINKER=$CLANG_LINK_WRAP"
           } >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

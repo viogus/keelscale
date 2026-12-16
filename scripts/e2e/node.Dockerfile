@@ -7,6 +7,6 @@
 # A/AAAA/PTR assertions). The keelscaled binary is bind-mounted at run time, so this image never
 # contains it.
 FROM ubuntu:24.04
-RUN apt-get update \
- && apt-get install -y --no-install-recommends iproute2 iputils-ping openssl socat curl ca-certificates bind9-dnsutils \
+RUN (apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends iproute2 iputils-ping openssl socat curl ca-certificates bind9-dnsutils \
+  || (sleep 3 && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends iproute2 iputils-ping openssl socat curl ca-certificates bind9-dnsutils)) \
  && rm -rf /var/lib/apt/lists/*
