@@ -1,0 +1,524 @@
+//! CLI argument parser and command runner for `keelscaled control` / `keel control` /
+//! `keel-control` (`serve`, `check`, `export-headscale`).
+
+use std::{
+    fs,
+    io::{Read as _, Write as _},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    cli::{self, CliParseError},
+    derper::{
+        server::ensure_safe_key_parent,
+        tls::{read_regular_limited, read_stamp},
+    },
+};
+
+use super::{
+    ControlConfig, load_manifest_file,
+    manifest::{TailnetManifest, export_from_headscale},
+    policy::check_manifest_with_summary,
+};
+
+const DEFAULT_CONTROL_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8443);
+const DEFAULT_NOISE_KEY_PATH: &str = "/var/lib/keelscale/control-noise.key";
+const DEFAULT_EXPORT_DOMAIN: &str = "keel.internal";
+const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(crate) const CONTROL_HELP: &str = "\
+Keelscale built-in zero-database declarative (GitOps) TS2021 control plane
+
+Usage:
+  keelscaled control [serve] --manifest <PATH> [--cert-path <PATH> --key-path <PATH> | --allow-insecure-http] [OPTIONS]
+  keel control check --manifest <PATH|-> [--json]
+  keel control export-headscale --nodes-json <PATH|-> [--policy <PATH>] [--derp-file <PATH>] [--domain <DOMAIN>] [--out <PATH|->]
+
+Subcommands:
+  serve             Run the TS2021 Noise_IK + HTTP/2 control server (default when flags are given)
+  check             Validate a tailnet.hujson / policy.hujson manifest and run declarative ACL tests
+  export-headscale  Export Headscale nodes + policy + derp.yaml into a zero-reauth tailnet.hujson
+
+Serve Options:
+      --manifest <PATH>             Declarative tailnet.hujson regular file (SIGHUP/30s live reload)
+      --listen <ADDR>               TCP HTTPS/HTTP listen address [default: [::]:8443]
+      --cert-path <PATH>            PEM TLS certificate chain regular file (SIGHUP/30s reload)
+      --key-path <PATH>             PEM TLS private key regular file (SIGHUP/30s reload)
+      --allow-insecure-http         Allow outer plaintext HTTP (/key & /ts2021; /machine/* stays Noise_IK)
+      --noise-key-path <PATH>       Persistent 0600 Noise server key [default: /var/lib/keelscale/control-noise.key]
+      --authorized-keys-out <PATH>  Atomically write allowed `nodekey:<hex>` file for keel-derper
+      --derper-pid-file <PATH>      Optional keel-derper PID file to SIGHUP on authorized-keys updates
+      --public-url <URL>            Optional external base URL for off-Noise HA PingRequest callbacks
+      --log-level <LOG_LEVEL>       Tracing log level filter [default: info]
+  -h, --help                        Print help
+  -V, --version                     Print version
+";
+
+pub(crate) const CONTROL_CHECK_HELP: &str = "\
+Validate a declarative tailnet.hujson (or policy.hujson) and run embedded ACL tests against BartFilter
+
+Usage: keel control check --manifest <PATH|-> [--json]
+
+Options:
+      --manifest <PATH|->  Path to tailnet.hujson / policy.hujson, or `-` for stdin
+      --json               Emit machine-readable JSON validation summary
+  -h, --help               Print help
+";
+
+pub(crate) const CONTROL_EXPORT_HELP: &str = "\
+Convert Headscale `nodes list -o json` (+ optional policy.hujson & derp.yaml) into tailnet.hujson
+
+Usage: keel control export-headscale --nodes-json <PATH|-> [OPTIONS]
+
+Options:
+      --nodes-json <PATH|->  Path to `headscale nodes list -o json` output, or `-` for stdin
+      --policy <PATH>        Optional Headscale policy.hujson file
+      --derp-file <PATH>     Optional Headscale derp.yaml or DERP JSON file
+      --domain <DOMAIN>      Tailnet MagicDNS base domain [default: keel.internal]
+      --out <PATH|->         Output file path (written 0600) or `-` for stdout [default: -]
+  -h, --help                 Print help
+";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ControlCommand {
+    Serve {
+        config: ControlConfig,
+        log_level: String,
+    },
+    Check {
+        manifest_path: PathBuf,
+        json: bool,
+    },
+    ExportHeadscale {
+        nodes_json: PathBuf,
+        policy: Option<PathBuf>,
+        derp_file: Option<PathBuf>,
+        domain: String,
+        out: Option<PathBuf>,
+    },
+}
+
+impl ControlCommand {
+    pub(crate) fn try_parse_from<I, T>(iter: I) -> Result<Self, CliParseError>
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<str>,
+    {
+        let args: Vec<String> = iter.into_iter().map(|s| s.as_ref().to_string()).collect();
+        let Some(first) = args.get(1).map(String::as_str) else {
+            return Err(CliParseError::help(CONTROL_HELP));
+        };
+        match first {
+            "-h" | "--help" | "help" => match args.get(2).map(String::as_str) {
+                Some("check") => Err(CliParseError::help(CONTROL_CHECK_HELP)),
+                Some("export-headscale") => Err(CliParseError::help(CONTROL_EXPORT_HELP)),
+                _ => Err(CliParseError::help(CONTROL_HELP)),
+            },
+            "-V" | "--version" => Err(CliParseError::version(format!(
+                "keelscaled control {}\n",
+                env!("CARGO_PKG_VERSION")
+            ))),
+            "check" => parse_check_args(&args[2..]),
+            "export-headscale" => parse_export_args(&args[2..]),
+            "serve" => parse_serve_args(&args[2..]),
+            other if other.starts_with('-') => parse_serve_args(&args[1..]),
+            other => Err(CliParseError::invalid(format!(
+                "error: unknown control subcommand '{other}'\n\n{CONTROL_HELP}"
+            ))),
+        }
+    }
+}
+
+fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let mut args = Vec::with_capacity(slice.len() + 1);
+    args.push("serve".to_string());
+    args.extend_from_slice(slice);
+
+    let mut listen = DEFAULT_CONTROL_LISTEN;
+    let mut listen_v4_fallback = true;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut noise_key_path = PathBuf::from(DEFAULT_NOISE_KEY_PATH);
+    let mut cert_path: Option<PathBuf> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut allow_insecure_http = false;
+    let mut authorized_keys_out: Option<PathBuf> = None;
+    let mut derper_pid_file: Option<PathBuf> = None;
+    let mut public_url: Option<String> = None;
+    let mut log_level = "info".to_string();
+
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let tok = &args[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_HELP));
+        }
+        if tok == "-V" || tok == "--version" {
+            return Err(CliParseError::version(format!(
+                "keelscaled control {}\n",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+        let (flag, inline) = cli::split_opt(tok);
+        match flag {
+            "--manifest" => {
+                manifest_path = Some(PathBuf::from(cli::take_value(
+                    &args,
+                    &mut idx,
+                    "--manifest",
+                    inline,
+                )?));
+            }
+            "--listen" => {
+                let raw = cli::take_value(&args, &mut idx, "--listen", inline)?;
+                listen = raw.parse::<SocketAddr>().map_err(|e| {
+                    CliParseError::invalid(format!(
+                        "error: invalid value '{raw}' for '--listen <ADDR>': {e}\n"
+                    ))
+                })?;
+                listen_v4_fallback = false;
+            }
+            "--cert-path" => {
+                cert_path = Some(PathBuf::from(cli::take_value(
+                    &args,
+                    &mut idx,
+                    "--cert-path",
+                    inline,
+                )?));
+            }
+            "--key-path" => {
+                key_path = Some(PathBuf::from(cli::take_value(
+                    &args,
+                    &mut idx,
+                    "--key-path",
+                    inline,
+                )?));
+            }
+            "--allow-insecure-http" => {
+                allow_insecure_http = cli::parse_bool_flag("--allow-insecure-http", inline)?;
+            }
+            "--noise-key-path" => {
+                noise_key_path = PathBuf::from(cli::take_value(
+                    &args,
+                    &mut idx,
+                    "--noise-key-path",
+                    inline,
+                )?);
+            }
+            "--authorized-keys-out" => {
+                let raw = cli::take_value(&args, &mut idx, "--authorized-keys-out", inline)?;
+                if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                    authorized_keys_out = None;
+                } else {
+                    authorized_keys_out = Some(PathBuf::from(raw));
+                }
+            }
+            "--derper-pid-file" => {
+                let raw = cli::take_value(&args, &mut idx, "--derper-pid-file", inline)?;
+                if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                    derper_pid_file = None;
+                } else {
+                    derper_pid_file = Some(PathBuf::from(raw));
+                }
+            }
+            "--public-url" => {
+                let raw = cli::take_value(&args, &mut idx, "--public-url", inline)?;
+                if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
+                    public_url = None;
+                } else {
+                    public_url = Some(raw);
+                }
+            }
+            "--log-level" => {
+                log_level = cli::take_value(&args, &mut idx, "--log-level", inline)?;
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n\n{CONTROL_HELP}"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(manifest_path) = manifest_path else {
+        return Err(CliParseError::invalid(format!(
+            "error: '--manifest <PATH>' is required\n\n{CONTROL_HELP}"
+        )));
+    };
+    let tls_cert_and_key = match (cert_path, key_path) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => {
+            if !allow_insecure_http {
+                return Err(CliParseError::invalid(format!(
+                    "error: '--cert-path <PATH>' and '--key-path <PATH>' are required unless '--allow-insecure-http' is set\n\n{CONTROL_HELP}"
+                )));
+            }
+            None
+        }
+        _ => {
+            return Err(CliParseError::invalid(format!(
+                "error: '--cert-path' and '--key-path' must be provided together\n\n{CONTROL_HELP}"
+            )));
+        }
+    };
+
+    Ok(ControlCommand::Serve {
+        config: ControlConfig {
+            listen,
+            listen_v4_fallback,
+            manifest_path,
+            noise_key_path,
+            tls_cert_and_key,
+            allow_insecure_http,
+            authorized_keys_out,
+            derper_pid_file,
+            public_url,
+        },
+        log_level,
+    })
+}
+
+fn parse_check_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let mut args = Vec::with_capacity(slice.len() + 1);
+    args.push("check".to_string());
+    args.extend_from_slice(slice);
+
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let tok = &args[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_CHECK_HELP));
+        }
+        let (flag, inline) = cli::split_opt(tok);
+        match flag {
+            "--manifest" | "-f" => {
+                manifest_path = Some(PathBuf::from(cli::take_value(
+                    &args, &mut idx, flag, inline,
+                )?));
+            }
+            "--json" => {
+                json = cli::parse_bool_flag("--json", inline)?;
+            }
+            other if (!other.starts_with('-') || other == "-") && manifest_path.is_none() => {
+                manifest_path = Some(PathBuf::from(other));
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n\n{CONTROL_CHECK_HELP}"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    let Some(manifest_path) = manifest_path else {
+        return Err(CliParseError::invalid(format!(
+            "error: '--manifest <PATH|->' is required\n\n{CONTROL_CHECK_HELP}"
+        )));
+    };
+    Ok(ControlCommand::Check {
+        manifest_path,
+        json,
+    })
+}
+
+fn parse_export_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let mut args = Vec::with_capacity(slice.len() + 1);
+    args.push("export-headscale".to_string());
+    args.extend_from_slice(slice);
+
+    let mut nodes_json: Option<PathBuf> = None;
+    let mut policy: Option<PathBuf> = None;
+    let mut derp_file: Option<PathBuf> = None;
+    let mut domain = DEFAULT_EXPORT_DOMAIN.to_string();
+    let mut out: Option<PathBuf> = None;
+
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let tok = &args[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_EXPORT_HELP));
+        }
+        let (flag, inline) = cli::split_opt(tok);
+        match flag {
+            "--nodes-json" => {
+                nodes_json = Some(PathBuf::from(cli::take_value(
+                    &args,
+                    &mut idx,
+                    "--nodes-json",
+                    inline,
+                )?));
+            }
+            "--policy" => {
+                policy = Some(PathBuf::from(cli::take_value(
+                    &args, &mut idx, "--policy", inline,
+                )?));
+            }
+            "--derp-file" => {
+                derp_file = Some(PathBuf::from(cli::take_value(
+                    &args,
+                    &mut idx,
+                    "--derp-file",
+                    inline,
+                )?));
+            }
+            "--domain" => {
+                domain = cli::take_value(&args, &mut idx, "--domain", inline)?;
+            }
+            "--out" => {
+                let raw = cli::take_value(&args, &mut idx, "--out", inline)?;
+                if raw == "-" {
+                    out = None;
+                } else {
+                    out = Some(PathBuf::from(raw));
+                }
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n\n{CONTROL_EXPORT_HELP}"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(nodes_json) = nodes_json else {
+        return Err(CliParseError::invalid(format!(
+            "error: '--nodes-json <PATH|->' is required\n\n{CONTROL_EXPORT_HELP}"
+        )));
+    };
+    Ok(ControlCommand::ExportHeadscale {
+        nodes_json,
+        policy,
+        derp_file,
+        domain,
+        out,
+    })
+}
+
+fn read_input_text(path: &Path, label: &'static str) -> Result<String, String> {
+    if path == Path::new("-") {
+        let mut buf = Vec::new();
+        let n = std::io::stdin()
+            .take(MAX_IMPORT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read {label} from stdin: {e}"))?;
+        if n as u64 > MAX_IMPORT_BYTES {
+            return Err(format!("{label} stdin exceeds {MAX_IMPORT_BYTES} bytes"));
+        }
+        return String::from_utf8(buf).map_err(|e| format!("{label} stdin is not UTF-8: {e}"));
+    }
+    let stamp = read_stamp(path, label).map_err(|e| e.to_string())?;
+    let bytes =
+        read_regular_limited(path, stamp, MAX_IMPORT_BYTES, label).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("{label} file {} is not UTF-8: {e}", path.display()))
+}
+
+pub(crate) fn execute_check(manifest_path: &Path, json: bool) -> Result<String, String> {
+    let validated = if manifest_path == Path::new("-") {
+        let text = read_input_text(manifest_path, "tailnet manifest")?;
+        TailnetManifest::parse_and_validate(&text)?
+    } else {
+        load_manifest_file(manifest_path)?.0
+    };
+    let summary = check_manifest_with_summary(&validated)?;
+    if json {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "domain": validated.raw.domain,
+            "static_nodes": validated.nodes.len(),
+            "bootstrap_keys": validated.bootstrap_keys.len(),
+            "derp_regions": validated.wire_derp_map.regions.len(),
+            "compiled_rules": summary.compiled_rules,
+            "test_blocks": summary.test_blocks,
+            "assertions_checked": summary.assertions_checked,
+        });
+        let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        s.push('\n');
+        Ok(s)
+    } else {
+        Ok(format!(
+            "manifest ok: domain={} static_nodes={} bootstrap_keys={} derp_regions={} compiled_rules={} tests={} ({} assertions passed)\n",
+            validated.raw.domain,
+            validated.nodes.len(),
+            validated.bootstrap_keys.len(),
+            validated.wire_derp_map.regions.len(),
+            summary.compiled_rules,
+            summary.test_blocks,
+            summary.assertions_checked,
+        ))
+    }
+}
+
+pub(crate) fn execute_export_headscale(
+    nodes_json_path: &Path,
+    policy_path: Option<&Path>,
+    derp_path: Option<&Path>,
+    domain: &str,
+    out_path: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let nodes_raw = read_input_text(nodes_json_path, "Headscale nodes JSON")?;
+    let policy_raw = match policy_path {
+        Some(p) => Some(read_input_text(p, "Headscale policy")?),
+        None => None,
+    };
+    let derp_raw = match derp_path {
+        Some(p) => Some(read_input_text(p, "Headscale DERP map")?),
+        None => None,
+    };
+    let mut rendered = export_from_headscale(
+        &nodes_raw,
+        policy_raw.as_deref(),
+        derp_raw.as_deref(),
+        domain,
+    )?;
+    rendered.push('\n');
+
+    match out_path {
+        None => {
+            std::io::stdout()
+                .write_all(rendered.as_bytes())
+                .map_err(|e| format!("write exported manifest to stdout: {e}"))?;
+        }
+        Some(target) => {
+            ensure_safe_key_parent(target, true)?;
+            if let Ok(meta) = fs::symlink_metadata(target)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "refusing symlinked output path {}",
+                    target.display()
+                ));
+            }
+            let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
+            drop(fs::remove_file(&tmp));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| format!("create temp manifest {}: {e}", tmp.display()))?;
+            if let Err(e) = f.write_all(rendered.as_bytes()).and_then(|()| f.sync_all()) {
+                drop(f);
+                drop(fs::remove_file(&tmp));
+                return Err(format!("write temp manifest {}: {e}", tmp.display()));
+            }
+            drop(f);
+            if let Err(e) = fs::rename(&tmp, target) {
+                drop(fs::remove_file(&tmp));
+                return Err(format!("rename manifest {}: {e}", target.display()));
+            }
+        }
+    }
+    Ok(())
+}

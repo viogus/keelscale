@@ -128,6 +128,9 @@ pub struct ControlRunner {
     /// Control-pushed `Health` lists (capver 24) and incremental `DisplayMessages` patches
     /// (capver 117), surfaced to [`Runtime::status`](crate::Runtime::status).
     control_health: ts_control::ControlHealthTracker,
+    /// Last [`EndpointAdvertisement`] sent to control, deduplicating the startup seed snapshot
+    /// against an in-flight initial bus tick from `DirectManager`.
+    last_endpoint_adv: Option<EndpointAdvertisement>,
 }
 
 /// The number of consecutive failed automatic-reauth attempts after which the runner gives up
@@ -773,9 +776,9 @@ impl Actor for ControlRunner {
         // session, omitting `initial_auth_key` because `check_auth` above already authorized
         // `init_keys.node_keys.public` (and cleared any `old_node_key` anchor), while retaining
         // `reauth_auth_key` for any future mid-session `Command::Reauth` rotation.
-        let client = loop {
+        let (client, initial_endpoint_adv) = loop {
             let bring_up = async {
-                let (client, stream) = AsyncControlClient::connect_with_sinks_and_reauth(
+                let (mut client, stream) = AsyncControlClient::connect_with_sinks_and_reauth(
                     &params.config,
                     &init_keys,
                     None,
@@ -787,12 +790,32 @@ impl Actor for ControlRunner {
 
                 params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
                 params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
+                let mut seeded_adv = params
+                    .env
+                    .latest_endpoints
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(ref adv) = seeded_adv {
+                    let endpoints = wire_endpoints(&adv.endpoints);
+                    if !endpoints.is_empty() {
+                        tracing::debug!(
+                            n_endpoints = endpoints.len(),
+                            "advertising endpoints to control"
+                        );
+                        client
+                            .set_endpoints(endpoints, adv.stun, adv.port_map)
+                            .await;
+                    } else {
+                        seeded_adv = None;
+                    }
+                }
                 slf.attach_stream(stream, (), ());
-                Ok::<_, ControlRunnerError>(client)
+                Ok::<_, ControlRunnerError>((client, seeded_adv))
             };
 
             match bring_up.await {
-                Ok(client) => break client,
+                Ok(pair) => break pair,
                 Err(ControlRunnerError::Control(ControlError::RateLimited(retry_after))) => {
                     tracing::warn!(
                         ?retry_after,
@@ -911,6 +934,7 @@ impl Actor for ControlRunner {
             reauth_cooldown_timer: AbortOnDrop(None),
             reauth_bridge,
             control_health: Default::default(),
+            last_endpoint_adv: initial_endpoint_adv,
         })
     }
 }
@@ -1977,6 +2001,10 @@ impl Message<EndpointAdvertisement> for ControlRunner {
     type Reply = ();
 
     async fn handle(&mut self, msg: EndpointAdvertisement, _ctx: &mut Context<Self, Self::Reply>) {
+        if self.last_endpoint_adv.as_ref() == Some(&msg) {
+            return;
+        }
+        self.last_endpoint_adv = Some(msg.clone());
         let endpoints = wire_endpoints(&msg.endpoints);
 
         tracing::debug!(

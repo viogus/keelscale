@@ -1399,15 +1399,18 @@ async fn start_or_replace_device_with_prefs(
 
     // When switching `--login-server` away from a server that already holds a registered identity
     // or unconfirmed Window-B key, isolate the old server's `state.json` keys until the new server
-    // session reaches `Running` and commits `(latest_keys, next_prefs)` atomically, and
-    // unconditionally mint a fresh node key (`old_node_key = None`) so the prior server's
-    // `NodeKey` / `OldNodeKey` is never reused on, leaked to, or rolled back by the new server.
-    // On `!switching_existing_server`, `prepare_startup_keys(force_reauth = true)` probes control
-    // before mutating keys so unreachable targets leave `state.json` untouched while interrupted
-    // `NeedsMachineAuth` / pre-`has_logged_in` registrations still rotate cleanly.
+    // session reaches `Running` and commits `(latest_keys, next_prefs)` atomically.
+    // - If an auth key or `--force-reauth` is supplied (joining a new tailnet), mint a fresh
+    //   `node_key` (`old_node_key = None`) so the prior tailnet's identity is not reused.
+    // - If neither an auth key nor `--force-reauth` is supplied (zero-reauth server URL migration,
+    //   e.g. `keel control export-headscale` cutover to `keel-control`), preserve `node_key` while
+    //   clearing `old_node_key` so pre-exported static `node_key`s authenticate seamlessly without
+    //   touching `state.json` on failure.
     let mut engine_keys = initial_keys;
     let engine_force_reauth = if switching_existing_server {
-        engine_keys.node_key = ts_keys::NodeKeyPair::new().private;
+        if auth_key.is_some() || rotate_for_reauth {
+            engine_keys.node_key = ts_keys::NodeKeyPair::new().private;
+        }
         engine_keys.old_node_key = None;
         engine_keys.old_node_private_key = None;
         false

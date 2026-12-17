@@ -1,11 +1,11 @@
 # Keelscale
 
-Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), and DERP v2 + STUN relay (`keel-derper`) engineered for Linux hosts, FreeBSD / OPNsense / pfSense routers, embedded OpenWrt routers (ARM64 / ARMv7 / x86_64 / RISC-V / x86 without kernel `kmod-wireguard`), and userspace networking deployments.
+Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`keel`), DERP v2 + STUN relay (`keel-derper`), and zero-database declarative (GitOps) TS2021 control plane (`keel-control`) engineered for Linux hosts, FreeBSD / OPNsense / pfSense routers, embedded OpenWrt routers (ARM64 / ARMv7 / x86_64 / RISC-V / x86 without kernel `kmod-wireguard`), and userspace networking deployments.
 
 ## Key Capabilities
 
-- **Single BusyBox Binary (`keelscaled` / `keel` / `keel-derper`) Across Linux & FreeBSD**:
-  - One unified binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon) and builds across static Linux `musl` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, `i686-unknown-linux-musl`) and FreeBSD 14/15 (`x86_64-unknown-freebsd`, `aarch64-unknown-freebsd`).
+- **Single BusyBox Binary (`keelscaled` / `keel` / `keel-derper` / `keel-control`) Across Linux & FreeBSD**:
+  - One unified binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, `keel-control` / `keelscaled control` declarative TS2021 control plane, or `keelscaled` daemon) and builds across static Linux `musl` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, `i686-unknown-linux-musl`) and FreeBSD 14/15 (`x86_64-unknown-freebsd`, `aarch64-unknown-freebsd`).
   - Ships pure-Python deterministic OpenWrt 25.12+ `.apk` (`apk-tools v2`) and OpenWrt 24.10 `.ipk` packaging via [scripts/package-openwrt.sh](scripts/package-openwrt.sh) and [packaging/openwrt/keelscale/Makefile](packaging/openwrt/keelscale/Makefile), plus FreeBSD / OPNsense `rc.d` service integration via [packaging/freebsd/keelscaled](packaging/freebsd/keelscaled).
   - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
@@ -15,6 +15,9 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
   - Dual-slot `inactive_disco` probing, TSMP hot switchover, rolling 8-probe EWMA RTT + packet-loss + cost smart path selection (`--path-policy <auto|direct-first|relay-preferred|relay-only>`, `--relay-cost <permille|auto>`), and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
   - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies.
   - Embedded pure-Rust Tailscale DERP v2 (`:8443` `rustls` HTTP/1.1 upgrade) + RFC 5389 STUN (`:3478/udp`) relay server with non-symlink TLS certificate/key reload (`SIGHUP` and 30s poll) and fail-closed client admission via `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`.
+- **Built-in Zero-Database Declarative (GitOps) TS2021 Control Plane (`keel-control`)**:
+  - Pure-Rust `#![forbid(unsafe_code)]` TS2021 `Noise_IK` + HTTP/2 coordination server driven entirely by a single HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation, `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
+  - Atomic `SIGHUP` + 30s `(mtime, len, dev, ino)` live reload streaming zstd-compressed `MapResponse` updates without dropping HTTP/2 long-polls (failing closed while retaining the previous active manifest on errors), URL-only `PingRequest` HA subnet/exit router health probing & automatic `PrimaryRoutes` failover, offline `keel control check`, and `keel control export-headscale` for zero-reauth live Headscale migration.
 - **Linux Policy Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
   - Loop-prevention `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`) across control HTTP, DNS, STUN, outbound forwarder dials, and PeerAPI DoH.
   - Pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`) policy routing (`table 5280`, RPDB priorities `5240..=5267`), sub-second `HostTamperSocket` self-healing, `--exit-node-allow-lan-access` (`rule 5260`), fail-closed IPv6 `blackhole ::/1` & `8000::/1` (plus `5267 unreachable` fallback when loopback IPv6 is disabled), and pure-Rust `keel cleanup-net`.
@@ -26,7 +29,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data-plane pipeline, ro
 
 ```text
 keelscale/
-├── src/                        # Unified BusyBox binary: main.rs, cli.rs, daemon.rs, derper/, ipc.rs, state.rs, resolv.rs
+├── src/                        # Unified BusyBox binary: main.rs, cli.rs, daemon.rs, derper/, control/, ipc.rs, state.rs, resolv.rs
 ├── crates/
 │   ├── keelscale-engine/       # High-level engine lifecycle, config, and status orchestration
 │   ├── ts_runtime/             # Pure-Tokio actor runtime, direct manager, multiderp, tun_actor, peerapi / DoH
@@ -43,7 +46,7 @@ keelscale/
 │   ├── openwrt/keelscale/      # OpenWrt Makefile & uci-defaults for pure-keelscale .apk/.ipk packages
 │   └── headscale/              # Reference Headscale config.yaml, derp.yaml, and acl.example.hujson
 ├── scripts/
-│   ├── e2e/                    # 17-step Docker end-to-end test suite against Headscale + real TUN devices
+│   ├── e2e/                    # 18-step Docker end-to-end test suite (Headscale + keel-control + real TUN devices)
 │   ├── init/                   # systemd, OpenRC, and OpenWrt procd service definitions
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
@@ -94,7 +97,7 @@ cargo build --release --locked \
   --target riscv64gc-unknown-linux-musl \
   --target i686-unknown-linux-musl
 
-# Offline 17-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
+# Offline 18-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
 KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
 KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2e/run.sh
 
@@ -187,6 +190,36 @@ sudo kill -HUP "$(pidof keel-derper)"
 - Helper receivers under `scripts/control/` (`derp-recv-authorized-keys` and `derp-recv-cert`) provide stdin-validated atomic allowlist and TLS certificate/key installation with `SIGHUP` reloads for remote relays.
 - Reference Headscale control-plane and ACL examples are available under [packaging/headscale/config.yaml](packaging/headscale/config.yaml), [packaging/headscale/derp.yaml](packaging/headscale/derp.yaml), and [packaging/headscale/policies/acl.example.hujson](packaging/headscale/policies/acl.example.hujson).
 
+### `keelscaled control` / `keel control` / `keel-control` (Zero-Database Declarative TS2021 Control Plane)
+
+Run a stateless, GitOps-driven TS2021 `Noise_IK` + HTTP/2 coordination server from a single HuJSON manifest (compatible with `keelscaled`, Go `tailscaled`, and Surge `6.x`), validate ACLs offline against `BartFilter`, or migrate an existing Headscale tailnet with zero node re-authentication:
+
+```sh
+# 1. Export an existing Headscale deployment into a zero-reauth tailnet.hujson
+headscale nodes list -o json | keel control export-headscale \
+  --nodes-json - \
+  --policy /etc/headscale/policy.hujson \
+  --derp-file /etc/headscale/derp.yaml \
+  --domain ts.example.net \
+  --out /etc/keelscale/tailnet.hujson
+
+# 2. Validate manifest syntax, ACLs, grants, and declarative tests offline (CI / pre-SIGHUP gate)
+keel control check --manifest /etc/keelscale/tailnet.hujson
+
+# 3. Serve TS2021 Noise_IK + HTTP/2 control plane (with optional co-located keel-derper allowlist sync)
+sudo keel-control \
+  --manifest /etc/keelscale/tailnet.hujson \
+  --listen [::]:8443 \
+  --cert-path /etc/keelscale/certs/control.example.net.crt \
+  --key-path /etc/keelscale/certs/control.example.net.key \
+  --noise-key-path /var/lib/keelscale/control-noise.key \
+  --authorized-keys-out /etc/derper/authorized_keys \
+  --derper-pid-file /run/keel-derper.pid
+
+# 4. Hot-reload TLS certs and tailnet.hujson live without dropping active HTTP/2 map streams
+sudo kill -HUP "$(pidof keel-control)"
+```
+
 ## Fleet Operations & Disaster Recovery
 
 Generic deployment, smoke-testing, failover, onboarding, and cold-restore scripts live under `scripts/` and keep private hostnames/IPs out of Git via a gitignored inventory file. Copy [scripts/fleet.env.example](scripts/fleet.env.example) to `scripts/fleet.env` (or `private/fleet.env`, or point `KEEL_FLEET_ENV` at an external file) with mode `0600`:
@@ -208,12 +241,12 @@ sh scripts/pre-commit-privacy.sh --install-hook
 
 ## Scope, Non-Goals, and Control-Plane Direction
 
-- **Project Scope**: Pure-Rust Linux (`musl` static: `x86_64`, `aarch64`, `armv7hf`, `riscv64gc`, `i686`), OpenWrt (`fw4`/`procd`/`dnsmasq`, `.apk` & `.ipk`), and FreeBSD 14/15 / OPNsense / pfSense (`x86_64`, `aarch64`, `rc.d`) Tailscale/Headscale-compatible data-plane daemon (`keelscaled`), CLI (`keel`), and authenticated DERP v2 + STUN relay (`keel-derper`) requiring zero kernel WireGuard modules or `ip-full`.
+- **Project Scope**: Pure-Rust Linux (`musl` static: `x86_64`, `aarch64`, `armv7hf`, `riscv64gc`, `i686`), OpenWrt (`fw4`/`procd`/`dnsmasq`, `.apk` & `.ipk`), and FreeBSD 14/15 / OPNsense / pfSense (`x86_64`, `aarch64`, `rc.d`) Tailscale/Headscale-compatible data-plane daemon (`keelscaled`), CLI (`keel`), authenticated DERP v2 + STUN relay (`keel-derper`), and zero-database declarative TS2021 control plane (`keel-control`) requiring zero kernel WireGuard modules or `ip-full`.
 - **Explicit Non-Goals**:
   - Desktop or mobile client apps / GUIs (Windows, macOS, iOS, Android) and OpenWrt LuCI web UI plugins.
   - Interactive browser OAuth/OIDC/SSO login flows and Tailscale SaaS-specific features (Taildrop, Funnel, Serve, built-in Tailscale SSH server, Tailnet Lock).
   - Cloning a stateful, database-backed, multi-tenant Headscale server (SQLite/Postgres, gRPC/REST management APIs, user/account lifecycle).
-- **Control-Plane Direction**: Keelscale targets upstream Headscale for coordination today. Any future built-in coordination subcommand will follow a **zero-database declarative (GitOps) model**—serving a single static tailnet/ACL manifest with atomic `SIGHUP` reload—rather than imitating a stateful database-driven control server.
+- **Control-Plane Model**: Keelscale works seamlessly as a client against upstream Headscale **or** against its built-in zero-database declarative control server (`keel-control`), which serves a single static `tailnet.hujson` manifest with offline `BartFilter` policy verification (`keel control check`), zero-reauth Headscale export (`keel control export-headscale`), and atomic `SIGHUP` live reload.
 - **Contributions**: Bug reports, security fixes, and focused patches within the scope above are welcome; please open an Issue to align on design before submitting large feature PRs.
 
 ## Documentation

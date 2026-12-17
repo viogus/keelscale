@@ -10,10 +10,10 @@ use std::{
 
 use tokio::sync::watch;
 
-mod http;
-mod server;
+pub(crate) mod http;
+pub(crate) mod server;
 mod stun;
-mod tls;
+pub(crate) mod tls;
 mod verify;
 
 #[cfg(test)]

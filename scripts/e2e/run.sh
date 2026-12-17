@@ -50,6 +50,12 @@
 #      `1s` timeout) probes both via URL-only `MapResponse.PingRequest` (`HEAD /machine/ping-response?id=...`)
 #      with zero timeouts, and freezing the elected primary via `docker pause` (no TCP FIN) triggers
 #      automatic failover of `Serving (Primary)` to the healthy standby `keelscaled` router
+#  17. Built-in Geneve UDP Peer Relay (`0x08`->`0x09`->`0x07` + `0x04`..`0x06`), smart path scoring,
+#      and `--exit-node=auto` quality-aware selection & failover
+#  18. Built-in Zero-Database Declarative TS2021 Control Plane (`keel control export-headscale`,
+#      `keel control check`, `keel-control`): zero-reauth live cutover with `e2e-hs` stopped,
+#      `Noise_IK` + HTTP/2 `zstd` netmap streaming, and `SIGHUP` GitOps live ACL reload & fail-closed
+#      invalid-reload retention
 #
 # Requirements: Docker, and containers allowed NET_ADMIN + /dev/net/tun.
 # Usage: KEELSCALED_BIN=/path/to/keelscaled scripts/e2e/run.sh
@@ -95,6 +101,9 @@ cleanup() {
       fi
       echo "----- $c (last 40 log lines) -----" >&2
       docker logs --tail 40 "$c" 2>&1 | sed -E 's/([Aa][Uu][Tt][Hh][Kk][Ee][Yy]|[Nn][Oo][Dd][Ee][Kk][Ee][Yy]|[Pp][Rr][Ii][Vv][Kk][Ee][Yy]|[Kk][Ee][Yy])["'"'"'=: ]+[A-Za-z0-9_+/=:-]{16,}/\1=<redacted>/g' >&2 || true
+      if [ "$c" = "e2e-derp" ]; then
+        docker exec e2e-derp sh -c 'tail -n 40 /var/log/keel-control.log 2>/dev/null || true' >&2 || true
+      fi
     done
   fi
   if [ "${E2E_KEEP:-0}" != "1" ]; then
@@ -1472,6 +1481,104 @@ docker exec e2e-b keel set --advertise-exit-node=false >/dev/null
 wait_for "post-Step-17 table 5280 removes split default routes" 15 no_exit_split_routes e2e-a
 wait_for "post-Step-17 ICMP a -> b healthy" 20 icmp_ok e2e-a "$B_IP"
 
+# ---- Step 18: Built-in Zero-DB Declarative TS2021 Control Plane (`keel-control`) ----------
+say "Step 18: zero-reauth Headscale -> keel-control migration & SIGHUP GitOps reload"
+docker exec e2e-derp ln -sf /usr/local/bin/keelscaled /usr/local/bin/keel-control
+
+docker exec e2e-hs headscale nodes list -o json \
+  | docker exec -i e2e-derp keel control export-headscale \
+      --nodes-json - \
+      --derp-file /var/lib/headscale/derp.yaml \
+      --domain e2e.test \
+      --out /var/lib/keelscale/tailnet.hujson
+
+CHECK_JSON=$(docker exec e2e-derp keel control check --manifest /var/lib/keelscale/tailnet.hujson --json)
+if printf '%s' "$CHECK_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("status") == "ok" and d.get("domain") == "e2e.test" and d.get("static_nodes", 0) >= 3, d
+'; then
+  say "ok: keel control export-headscale + keel control check validated tailnet.hujson"
+else
+  bad "keel control check unexpected summary: $CHECK_JSON"
+fi
+
+docker exec e2e-derp cp /var/lib/keelscale/tailnet.hujson /var/lib/keelscale/tailnet.hujson.open
+KEEL_CTL="http://$DERP_IP:8081"
+docker exec e2e-derp sh -eu -c '
+  /usr/local/bin/keel-control \
+    --manifest /var/lib/keelscale/tailnet.hujson \
+    --listen 0.0.0.0:8081 \
+    --allow-insecure-http \
+    --noise-key-path /var/lib/keelscale/control-noise.key \
+    --authorized-keys-out /var/lib/keelscale/derp-authorized.keys \
+    --derper-pid-file /var/run/keelscale/derper.pid \
+    --log-level debug > /var/log/keel-control.log 2>&1 &
+  echo $! > /var/run/keelscale/control.pid
+'
+wait_for "keel-control answers /health on $KEEL_CTL/health" 15 \
+  docker exec e2e-a curl -sf "$KEEL_CTL/health"
+
+# Stop Headscale completely to prove 100% standalone operation with ZERO auth key re-enrollment.
+docker stop e2e-hs >/dev/null
+say "ok: stopped e2e-hs; cutting over e2e-derp, e2e-a, and e2e-b to keel-control with zero auth keys"
+
+docker exec e2e-derp keel up --login-server "$KEEL_CTL" --hostname e2e-derp >/dev/null
+docker exec e2e-a keel up --login-server "$KEEL_CTL" --hostname e2e-a >/dev/null
+docker exec e2e-b keel up --login-server "$KEEL_CTL" --hostname e2e-b >/dev/null
+
+wait_for "e2e-derp Running on keel-control (zero-reauth)" 25 derp_running
+wait_for "e2e-a Running on keel-control (zero-reauth)" 25 node_running e2e-a
+wait_for "e2e-b Running on keel-control (zero-reauth)" 25 node_running e2e-b
+
+A_IP_AFTER=$(docker exec e2e-a keel ip -4 | tr -d ' \r\n')
+B_IP_AFTER=$(docker exec e2e-b keel ip -4 | tr -d ' \r\n')
+if [ "$A_IP_AFTER" = "$A_IP" ] && [ "$B_IP_AFTER" = "$B_IP" ]; then
+  say "ok: zero-reauth cutover preserved tailnet IPs ($A_IP, $B_IP)"
+else
+  bad "tailnet IPs drifted after keel-control cutover: $A_IP -> $A_IP_AFTER, $B_IP -> $B_IP_AFTER"
+fi
+
+wait_for "disco direct path a -> b on keel-control" 20 disco_ok e2e-a "$B_IP"
+wait_for "kernel ICMP a -> b on keel-control" 20 icmp_ok e2e-a "$B_IP"
+wait_for "kernel ICMP b -> a on keel-control" 20 icmp_ok e2e-b "$A_IP"
+wait_for "pre-SIGHUP TCP 18080 open (a -> b)" 10 port_answers e2e-a "$B_IP" 18080 "allow-18080"
+wait_for "pre-SIGHUP TCP 18081 open (a -> b)" 10 port_answers e2e-a "$B_IP" 18081 "deny-18081"
+
+# Live SIGHUP ACL reload: restrict policy to tcp:18080 only without restarting keel-control or nodes.
+docker exec e2e-derp cat /var/lib/keelscale/tailnet.hujson.open \
+  | python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+m["acls"] = [{"action": "accept", "proto": "tcp", "src": ["*"], "dst": ["*:18080"]}]
+json.dump(m, sys.stdout, indent=2)
+' | docker exec -i e2e-derp sh -eu -c 'cat > /var/lib/keelscale/tailnet.hujson'
+docker exec e2e-derp keel control check --manifest /var/lib/keelscale/tailnet.hujson >/dev/null
+docker exec e2e-derp sh -eu -c 'kill -HUP "$(cat /var/run/keelscale/control.pid)"'
+
+wait_for "SIGHUP live ACL blocks ICMP a -> b" 20 not_icmp_ok e2e-a "$B_IP"
+wait_for "SIGHUP live ACL keeps TCP 18080 open a -> b" 10 port_answers e2e-a "$B_IP" 18080 "allow-18080"
+if [ -z "$(tcp_probe e2e-a "$B_IP" 18081 || true)" ]; then
+  say "ok: SIGHUP live ACL blocks TCP 18081 a -> b"
+else
+  bad "SIGHUP live ACL unexpectedly allowed TCP 18081 a -> b"
+fi
+
+# Negative control: corrupt manifest + SIGHUP must fail closed while retaining active restricted ACL.
+docker exec e2e-derp sh -eu -c 'printf "{ broken_hujson\n" > /var/lib/keelscale/tailnet.hujson && kill -HUP "$(cat /var/run/keelscale/control.pid)"'
+wait_for "keel-control logs rejected invalid manifest reload" 10 \
+  docker exec e2e-derp grep -q "retaining previous active manifest" /var/log/keel-control.log
+if port_answers e2e-a "$B_IP" 18080 "allow-18080" && not_icmp_ok e2e-a "$B_IP"; then
+  say "ok: invalid SIGHUP reload retained previous active ACL without dropping streams"
+else
+  bad "invalid SIGHUP reload disrupted active manifest enforcement"
+fi
+
+# Restore open manifest + SIGHUP and verify live recovery of ICMP and TCP 18081.
+docker exec e2e-derp sh -eu -c 'cp /var/lib/keelscale/tailnet.hujson.open /var/lib/keelscale/tailnet.hujson && kill -HUP "$(cat /var/run/keelscale/control.pid)"'
+wait_for "SIGHUP restored open ACL allows ICMP a -> b" 20 icmp_ok e2e-a "$B_IP"
+wait_for "SIGHUP restored open ACL allows TCP 18081 a -> b" 15 port_answers e2e-a "$B_IP" 18081 "deny-18081"
+
 # ---- Resource Footprint & FD Leak Gate (`VmRSS` & `/proc/<pid>/fd`) ----
 E2E_MAX_RSS_KB="${E2E_MAX_RSS_KB:-32768}"
 E2E_MAX_DERP_RSS_KB="${E2E_MAX_DERP_RSS_KB:-24576}"
@@ -1497,9 +1604,15 @@ if [ -n "$DERPER_PID" ]; then
 else
   bad "e2e-derp missing /var/run/keelscale/derper.pid"
 fi
+CONTROL_PID=$(docker exec e2e-derp cat /var/run/keelscale/control.pid 2>/dev/null | tr -d ' \r\n' || true)
+if [ -n "$CONTROL_PID" ]; then
+  check_proc_budget e2e-derp "$CONTROL_PID" "$E2E_MAX_DERP_RSS_KB" "e2e-derp keel-control"
+else
+  bad "e2e-derp missing /var/run/keelscale/control.pid"
+fi
 
 if [ "$FAIL" -eq 0 ]; then
-  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover, Geneve UDP Peer Relay & --exit-node=auto failover"
+  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover, Geneve UDP Peer Relay, --exit-node=auto failover & built-in declarative keel-control zero-reauth migration + SIGHUP reload"
 else
   echo "[e2e] FAIL" >&2
 fi

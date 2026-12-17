@@ -2075,6 +2075,9 @@ impl Actor for DirectManager {
         // The port mapper's facets for the advertiser. Without a port mapper the sender is
         // dropped here and the advertiser keeps its tick only (facets stay `None`).
         let (port_map_tx, port_map_rx) = tokio::sync::watch::channel(None);
+        if let Ok(mut slot) = env.latest_endpoints.lock() {
+            *slot = Some(EndpointAdvertisement::current(&sock, None));
+        }
         let advertiser_env = env.clone();
         tasks.spawn(run_advertiser(
             sock.clone(),
@@ -2083,6 +2086,9 @@ impl Actor for DirectManager {
             move |adv| {
                 let env = advertiser_env.clone();
                 async move {
+                    if let Ok(mut slot) = env.latest_endpoints.lock() {
+                        *slot = Some(adv.clone());
+                    }
                     if let Err(e) = env.publish(adv).await {
                         tracing::error!(error = %e, "publishing endpoint advertisement");
                     }

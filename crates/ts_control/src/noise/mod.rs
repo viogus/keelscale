@@ -12,6 +12,8 @@ mod primitives;
 pub use cipher::ChaCha20Poly1305BigEndian;
 pub use codec::{BiCodec, Codec, MAX_MESSAGE_SIZE};
 pub use error::Error;
-pub use handshake::Handshake;
+pub use handshake::{
+    AcceptedHandshake, Handshake, INITIATION_WIRE_LEN, RESPONSE_WIRE_LEN, WrappedIo,
+};
 pub use messages::{Header, Initiation, MessageType};
 pub use primitives::{Blake2s, Sensitive, X25519};

@@ -1130,18 +1130,25 @@ version = "0.8.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "crypto_box",
  "futures",
  "http",
+ "http-body-util",
  "httparse",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "keelscale-engine",
+ "keelscale_capability",
  "keelscale_control",
+ "keelscale_control_serde",
  "keelscale_derp",
  "keelscale_disco_protocol",
  "keelscale_host_net",
  "keelscale_keys",
  "keelscale_magicsock",
+ "keelscale_packetfilter",
  "libc",
  "rcgen",
  "ring",
@@ -1157,6 +1164,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+ "zrip",
 ]
 
 [[package]]

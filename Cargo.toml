@@ -202,19 +202,27 @@ path = "src/main.rs"
 
 [dependencies]
 keelscale-engine = { workspace = true, default-features = false, features = ["tun", "ring-aead", "network-monitor"] }
+ts_capability = { workspace = true, features = ["node", "serde"] }
 ts_control.workspace = true
+ts_control_serde.workspace = true
 ts_derp.workspace = true
 ts_disco_protocol.workspace = true
 ts_host_net.workspace = true
 ts_keys.workspace = true
 ts_magicsock.workspace = true
+ts_packetfilter = { workspace = true, features = ["serde-state"] }
 base64.workspace = true
 bytes.workspace = true
+chrono = { workspace = true, features = ["serde", "clock"] }
 crypto_box.workspace = true
 futures.workspace = true
 http.workspace = true
+http-body-util.workspace = true
 httparse.workspace = true
-ipnet.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+ipnet = { workspace = true, features = ["serde"] }
+ring.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -227,6 +235,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 url.workspace = true
 zeroize.workspace = true
+zrip.workspace = true
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

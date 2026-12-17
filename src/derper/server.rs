@@ -68,7 +68,7 @@ const MAX_KEY_FILE_BYTES: u64 = 1024;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
-fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
+pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };

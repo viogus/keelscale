@@ -1,0 +1,531 @@
+//! Built-in zero-database declarative (GitOps) TS2021 control plane (`keelscaled control` /
+//! `keel control` / `keel-control`).
+
+#![forbid(unsafe_code)]
+
+use std::{
+    fs,
+    io::Write as _,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::sync::watch;
+use ts_keys::{MachinePublicKey, NodePublicKey};
+
+use crate::derper::{
+    server::{bind_tcp_listener, ensure_safe_key_parent},
+    tls::{
+        FileStamp, ReloadableCertResolver, build_tls_acceptor, read_regular_limited, read_stamp,
+    },
+};
+
+pub mod cli;
+pub mod manifest;
+pub mod policy;
+pub mod server;
+pub mod state;
+pub mod wire;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PID_FILE_BYTES: u64 = 64;
+const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const HA_TICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Runtime configuration for `keelscaled control` / `keel control serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlConfig {
+    /// TCP listen address for HTTPS (or explicit `--allow-insecure-http`) TS2021 traffic.
+    pub listen: SocketAddr,
+    /// Fall back from `[::]:<port>` to `0.0.0.0:<port>` if IPv6 sockets are unavailable.
+    pub listen_v4_fallback: bool,
+    /// Path to declarative `tailnet.hujson` manifest (hot-reloaded on `SIGHUP` and 30s mtime poll).
+    pub manifest_path: PathBuf,
+    /// Persistent `0600` TS2021 `Noise_IK` static `MachineKeyPair` file (`privkey:<64hex>`).
+    pub noise_key_path: PathBuf,
+    /// Optional `(cert_pem_path, key_pem_path)` for TLS termination. Required unless
+    /// [`Self::allow_insecure_http`] is explicitly enabled.
+    pub tls_cert_and_key: Option<(PathBuf, PathBuf)>,
+    /// Permit plaintext outer HTTP (`/key` + `/ts2021` upgrade; `/machine/*` remains `Noise_IK`
+    /// encrypted) for trusted loopback / reverse-proxy / isolated LAN setups.
+    pub allow_insecure_http: bool,
+    /// Optional output file where `nodekey:<hex>` lines for all authorized tailnet nodes are
+    /// atomically written (`0600`) for co-located `keel-derper --authorized-keys-file`.
+    pub authorized_keys_out: Option<PathBuf>,
+    /// Optional PID file of a co-located `keel-derper` process to `SIGHUP` after updating
+    /// [`Self::authorized_keys_out`].
+    pub derper_pid_file: Option<PathBuf>,
+    /// Optional external base URL (`https://control.example.com`) for off-Noise `PingRequest`
+    /// callbacks; when `None` (the default), HA health probes ride `URLIsNoise: true` over the
+    /// authenticated Noise HTTP/2 session.
+    pub public_url: Option<String>,
+}
+
+/// Safely read and validate a `tailnet.hujson` regular file (refusing symlinks and oversized files).
+pub fn load_manifest_file(path: &Path) -> Result<(manifest::ValidatedManifest, FileStamp), String> {
+    let stamp = read_stamp(path, "tailnet manifest").map_err(|e| e.to_string())?;
+    let bytes = read_regular_limited(path, stamp, MAX_MANIFEST_BYTES, "tailnet manifest")
+        .map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        format!(
+            "tailnet manifest {} is not valid UTF-8: {e}",
+            path.display()
+        )
+    })?;
+    let validated = manifest::TailnetManifest::parse_and_validate(text)?;
+    Ok((validated, stamp))
+}
+
+/// Atomically write sorted `nodekey:<hex>` lines to `out_path` (`0600`, `O_NOFOLLOW`) and
+/// optionally `SIGHUP` the daemon PID stored in `derper_pid_file`.
+pub fn sync_authorized_keys_file(
+    out_path: &Path,
+    keys: &[NodePublicKey],
+    derper_pid_file: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    ensure_safe_key_parent(out_path, true)?;
+    if let Ok(meta) = fs::symlink_metadata(out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlinked authorized-keys output path {}",
+            out_path.display()
+        ));
+    }
+
+    let mut rendered = String::with_capacity(keys.len() * 74);
+    for k in keys {
+        rendered.push_str(&k.to_string());
+        rendered.push('\n');
+    }
+
+    let tmp_path = out_path.with_extension(format!("tmp.{}", std::process::id()));
+    drop(fs::remove_file(&tmp_path));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        format!(
+            "create temp authorized-keys file {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(e) = file
+        .write_all(rendered.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        drop(fs::remove_file(&tmp_path));
+        return Err(format!(
+            "write temp authorized-keys file {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, out_path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(format!(
+            "rename authorized-keys file {}: {e}",
+            out_path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Some(pid_path) = derper_pid_file {
+        match read_stamp(pid_path, "derper PID") {
+            Ok(pstamp) => {
+                match read_regular_limited(pid_path, pstamp, MAX_PID_FILE_BYTES, "derper PID") {
+                    Ok(raw_pid) => {
+                        let s = std::str::from_utf8(&raw_pid).unwrap_or("").trim();
+                        match s.parse::<i32>() {
+                            Ok(pid) => {
+                                if let Err(err) = crate::ipc::send_sighup_to_pid(pid) {
+                                    tracing::warn!(
+                                        pid,
+                                        path = %pid_path.display(),
+                                        error = %err,
+                                        "failed to signal SIGHUP to co-located derper"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        pid,
+                                        keys = keys.len(),
+                                        "updated authorized-keys file and signalled SIGHUP to derper"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    path = %pid_path.display(),
+                                    error = %err,
+                                    "invalid PID in --derper-pid-file"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %pid_path.display(),
+                            error = %err,
+                            "could not read --derper-pid-file"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    path = %pid_path.display(),
+                    error = %err,
+                    "derper PID file not yet present; skipped SIGHUP"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = derper_pid_file;
+
+    Ok(())
+}
+
+pub(crate) struct RunningControlHandle {
+    pub(crate) bound_addr: SocketAddr,
+    pub(crate) control_public_key: MachinePublicKey,
+    pub(crate) state: Arc<state::ControlState>,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pub(crate) join: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlHandle, String> {
+    if cfg.tls_cert_and_key.is_none() && !cfg.allow_insecure_http {
+        return Err(
+            "TLS certificate/key required (--cert-path and --key-path), or pass --allow-insecure-http for loopback/reverse-proxy/LAN HTTP".to_string(),
+        );
+    }
+    if let Some(ref pub_url) = cfg.public_url {
+        let parsed = url::Url::parse(pub_url)
+            .map_err(|e| format!("invalid --public-url '{pub_url}': {e}"))?;
+        if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+            return Err(format!(
+                "invalid --public-url '{pub_url}': expected http(s)://host[:port]"
+            ));
+        }
+    }
+
+    let (initial_manifest, initial_stamp) = load_manifest_file(&cfg.manifest_path)?;
+    let noise_keys = Arc::new(server::load_or_init_noise_key(&cfg.noise_key_path)?);
+    let control_public_key = noise_keys.public;
+
+    let (cert_resolver, tls_acceptor) = match cfg.tls_cert_and_key {
+        Some((ref cert_path, ref key_path)) => {
+            let resolver = Arc::new(
+                ReloadableCertResolver::load(cert_path.clone(), key_path.clone())
+                    .map_err(|e| format!("load TLS certificate/key: {e}"))?,
+            );
+            let acceptor = build_tls_acceptor(Arc::clone(&resolver))
+                .map_err(|e| format!("configure TLS server: {e}"))?;
+            (Some(resolver), Some(acceptor))
+        }
+        None => {
+            if !cfg.listen.ip().is_loopback() {
+                tracing::warn!(
+                    listen = %cfg.listen,
+                    "running TS2021 control server with --allow-insecure-http on non-loopback address (outer /key is unencrypted HTTP; inner /machine/* remains Noise_IK encrypted)"
+                );
+            }
+            (None, None)
+        }
+    };
+
+    let state = state::ControlState::new(initial_manifest, cfg.public_url.clone())?;
+    if let Some(ref out_path) = cfg.authorized_keys_out {
+        let keys = state.authorized_node_keys();
+        sync_authorized_keys_file(out_path, &keys, cfg.derper_pid_file.as_deref())?;
+    }
+
+    let (listener, bound_addr) = bind_tcp_listener(cfg.listen, cfg.listen_v4_fallback)
+        .map_err(|e| format!("bind control TCP listener on {}: {e}", cfg.listen))?;
+
+    #[cfg(unix)]
+    let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(sig) => Some(sig),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to install SIGHUP handler for manifest/TLS reload");
+            None
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state_for_tasks = Arc::clone(&state);
+    let manifest_path = cfg.manifest_path.clone();
+    let auth_out = cfg.authorized_keys_out.clone();
+    let pid_file = cfg.derper_pid_file.clone();
+
+    let reload_state = Arc::clone(&state_for_tasks);
+    let reload_shutdown = shutdown_rx.clone();
+    let reload_task = tokio::spawn(async move {
+        watch_control_reloads(
+            manifest_path,
+            initial_stamp,
+            cert_resolver,
+            reload_state,
+            #[cfg(unix)]
+            sighup,
+            reload_shutdown,
+        )
+        .await;
+    });
+
+    let auth_sync_state = Arc::clone(&state_for_tasks);
+    let auth_sync_shutdown = shutdown_rx.clone();
+    let auth_sync_task = tokio::spawn(async move {
+        let Some(out_path) = auth_out else {
+            return;
+        };
+        let mut sd = auth_sync_shutdown;
+        loop {
+            tokio::select! {
+                _ = sd.changed() => {
+                    if *sd.borrow() {
+                        return;
+                    }
+                }
+                () = auth_sync_state.auth_keys_notifier().notified() => {
+                    let keys = auth_sync_state.authorized_node_keys();
+                    if let Err(err) = sync_authorized_keys_file(&out_path, &keys, pid_file.as_deref()) {
+                        tracing::error!(
+                            path = %out_path.display(),
+                            error = %err,
+                            "failed to refresh --authorized-keys-out"
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let ha_state = Arc::clone(&state_for_tasks);
+    let ha_shutdown = shutdown_rx.clone();
+    let ha_task = tokio::spawn(async move {
+        let mut sd = ha_shutdown;
+        let mut ticker = tokio::time::interval(HA_TICK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = sd.changed() => {
+                    if *sd.borrow() {
+                        return;
+                    }
+                }
+                _ = ticker.tick() => {
+                    ha_state.tick_ha_probes();
+                }
+            }
+        }
+    });
+
+    let accept_state = Arc::clone(&state_for_tasks);
+    let accept_shutdown = shutdown_rx;
+    let join = tokio::spawn(async move {
+        let res = server::serve_accept_loop(
+            listener,
+            tls_acceptor,
+            noise_keys,
+            accept_state,
+            accept_shutdown,
+        )
+        .await;
+        reload_task.abort();
+        auth_sync_task.abort();
+        ha_task.abort();
+        res
+    });
+
+    Ok(RunningControlHandle {
+        bound_addr,
+        control_public_key,
+        state,
+        shutdown_tx,
+        join,
+    })
+}
+
+/// Run the built-in zero-database declarative TS2021 control plane until `SIGINT` or `SIGTERM`.
+pub async fn run_control(cfg: ControlConfig) -> Result<(), String> {
+    let manifest_display = cfg.manifest_path.display().to_string();
+    let tls_enabled = cfg.tls_cert_and_key.is_some();
+    let handle = spawn_control_server(cfg)?;
+    let static_nodes = handle.state.manifest().nodes.len();
+    let domain = handle.state.manifest().raw.domain.clone();
+
+    tracing::info!(
+        listen = %handle.bound_addr,
+        tls = tls_enabled,
+        control_public_key = %handle.control_public_key,
+        domain = %domain,
+        static_nodes,
+        manifest = %manifest_display,
+        "keelscaled built-in declarative TS2021 control plane ready"
+    );
+
+    let mut join = handle.join;
+    tokio::select! {
+        res = &mut join => {
+            match res {
+                Ok(inner) => inner,
+                Err(join_err) => Err(format!("control server task panicked: {join_err}")),
+            }
+        }
+        () = wait_for_shutdown_signal() => {
+            tracing::info!("shutdown signal received; stopping keelscaled control");
+            let _ = handle.shutdown_tx.send(true);
+            match tokio::time::timeout(Duration::from_secs(5), join).await {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(join_err)) => Err(format!("control server task panicked: {join_err}")),
+                Err(_) => Ok(()),
+            }
+        }
+    }
+}
+
+async fn watch_control_reloads(
+    manifest_path: PathBuf,
+    mut last_manifest_stamp: FileStamp,
+    cert_resolver: Option<Arc<ReloadableCertResolver>>,
+    state: Arc<state::ControlState>,
+    #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut poll = tokio::time::interval(RELOAD_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll.tick().await;
+
+    loop {
+        #[cfg(unix)]
+        let force_reload = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            _ = poll.tick() => false,
+            Some(()) = async {
+                match sighup.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => true,
+        };
+
+        #[cfg(not(unix))]
+        let force_reload = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            _ = poll.tick() => false,
+        };
+
+        if let Some(ref resolver) = cert_resolver {
+            let tls_res = if force_reload {
+                resolver.force_reload().map(|()| true)
+            } else {
+                resolver.reload_if_changed()
+            };
+            match tls_res {
+                Ok(true) => tracing::info!("reloaded control plane TLS certificate and key"),
+                Ok(false) => {}
+                Err(err) => tracing::error!(
+                    error = %err,
+                    "failed to reload control plane TLS certificate/key; retaining previous keypair"
+                ),
+            }
+        }
+
+        let next_stamp = match read_stamp(&manifest_path, "tailnet manifest") {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(
+                    path = %manifest_path.display(),
+                    error = %err,
+                    "failed to stat tailnet manifest during reload; retaining previous active manifest"
+                );
+                continue;
+            }
+        };
+        if !force_reload && next_stamp == last_manifest_stamp {
+            continue;
+        }
+
+        match load_manifest_file(&manifest_path) {
+            Ok((validated, stamp)) => {
+                let nodes_len = validated.nodes.len();
+                let acls_len = validated.raw.acls.len();
+                let grants_len = validated.raw.grants.len();
+                match state.reload_manifest(validated) {
+                    Ok(()) => {
+                        last_manifest_stamp = stamp;
+                        tracing::info!(
+                            path = %manifest_path.display(),
+                            static_nodes = nodes_len,
+                            acls = acls_len,
+                            grants = grants_len,
+                            "reloaded declarative tailnet manifest and broadcast updated MapResponse"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            path = %manifest_path.display(),
+                            error = %err,
+                            "rejected tailnet manifest reload; retaining previous active manifest"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    path = %manifest_path.display(),
+                    error = %err,
+                    "invalid tailnet manifest on reload; retaining previous active manifest"
+                );
+            }
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

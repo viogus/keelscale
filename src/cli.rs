@@ -159,6 +159,7 @@ Commands:
   migrate-state  Import NodeKey/MachineKey and prefs from an existing Go tailscaled.state
   cleanup-net    Idempotently remove residual policy rules, table 5280 routes, and TUN link
   derper         Run built-in pure-Rust DERP v2 + STUN relay server
+  control        Run built-in declarative TS2021 control plane (`serve`, `check`, `export-headscale`)
   version        Print CLI binary version and connected keelscaled version/PID
   help           Print this message or the help of the given subcommand(s)
 
@@ -367,6 +368,7 @@ Options:
 "
         }
         "derper" => crate::DERPER_HELP,
+        "control" => crate::control::cli::CONTROL_HELP,
         _ => KEEL_HELP,
     }
 }

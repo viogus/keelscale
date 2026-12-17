@@ -430,6 +430,12 @@ pub struct Env {
     /// to promote the peer immediately instead of waiting for the 2s poll interval.
     pub direct_path_changed: Arc<tokio::sync::Notify>,
 
+    /// Latest [`crate::direct::EndpointAdvertisement`] snapshot recorded by [`crate::direct::DirectManager`]
+    /// so [`crate::control_runner::ControlRunner`] seeds local/reflexive endpoints immediately after
+    /// subscribing to the non-replaying message bus.
+    pub(crate) latest_endpoints:
+        Arc<std::sync::Mutex<Option<crate::direct::EndpointAdvertisement>>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -628,6 +634,7 @@ impl Env {
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
             direct_path_changed: Arc::new(tokio::sync::Notify::new()),
+            latest_endpoints: Arc::new(std::sync::Mutex::new(None)),
         };
 
         (
