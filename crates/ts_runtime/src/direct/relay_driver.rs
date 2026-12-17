@@ -78,13 +78,12 @@ pub(super) fn build_relay_alloc_authorizer(
             } else {
                 return false;
             };
-            let other_ok = db
-                .peers()
-                .values()
-                .any(|p| !p.expired && p.disco_key == Some(other_disco));
+            let other_ok = db.peers().values().any(|p| {
+                !p.expired && !p.unsigned_peer_api_only && p.disco_key == Some(other_disco)
+            });
             (req, other_ok)
         };
-        if requester.expired || !other_alive {
+        if requester.expired || requester.unsigned_peer_api_only || !other_alive {
             return false;
         }
         let me = poisoned_read(&self_node).clone();
@@ -94,6 +93,48 @@ pub(super) fn build_relay_alloc_authorizer(
         let grants = cap_grants_rx.borrow().clone();
         node_grants_cap(&grants, &requester, &me, PeerCapName::RELAY.as_ref())
     })
+}
+
+/// Immediately prune any active `UdpRelayServer` VNI sessions whose peers were removed, expired,
+/// marked `unsigned_peer_api_only`, or lost `tailscale.com/cap/relay` authorization.
+pub(super) fn revalidate_relay_server_sessions(
+    sock: &MagicSock,
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    self_node: &RwLock<Option<ts_control::Node>>,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+) {
+    if sock.relay_server().is_none() {
+        return;
+    }
+    let me = poisoned_read(self_node).clone();
+    let db = poisoned_read(peer_db).clone();
+    let grants = cap_grants_rx.borrow().clone();
+    let (Some(me), Some(db)) = (me, db) else {
+        sock.retain_relay_server_sessions(|_| false);
+        return;
+    };
+    sock.retain_relay_server_sessions(|[a, b]| {
+        if a == b {
+            return false;
+        }
+        let mut node_a = None;
+        let mut node_b = None;
+        for p in db.peers().values() {
+            if p.expired || p.unsigned_peer_api_only {
+                continue;
+            }
+            if p.disco_key == Some(a) {
+                node_a = Some(p);
+            } else if p.disco_key == Some(b) {
+                node_b = Some(p);
+            }
+        }
+        let (Some(na), Some(nb)) = (node_a, node_b) else {
+            return false;
+        };
+        node_grants_cap(&grants, na, &me, PeerCapName::RELAY.as_ref())
+            || node_grants_cap(&grants, nb, &me, PeerCapName::RELAY.as_ref())
+    });
 }
 
 fn node_usable_ips(node: &ts_control::Node) -> Vec<IpAddr> {
@@ -236,7 +277,7 @@ pub(super) async fn run_relay_allocator(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     self_node: Arc<RwLock<Option<ts_control::Node>>>,
-    cap_grants_rx: watch::Receiver<CapGrants>,
+    mut cap_grants_rx: watch::Receiver<CapGrants>,
     exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
     relay: impl DiscoRelay,
     mut shutdown: watch::Receiver<bool>,
@@ -250,6 +291,11 @@ pub(super) async fn run_relay_allocator(
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
+            changed = cap_grants_rx.changed() => {
+                if changed.is_ok() {
+                    revalidate_relay_server_sessions(&sock, &peer_db, &self_node, &cap_grants_rx);
+                }
+            }
             _ = via_notify.notified() => {
                 flush_via_announcements(&sock, &relay).await;
             }
@@ -524,7 +570,15 @@ mod tests {
         // Unknown target peer disco key not in netmap must be denied.
         assert!(!auth(&req_node.node_key, &[d_req, d_unknown]));
 
-        // Expired target peer in `client_disco` must be denied even if requester has cap grant.
+        // Expired or unsigned Tailnet-Lock target peer in `client_disco` must be denied.
+        let mut unsigned_db = PeerDb::default();
+        let _ = unsigned_db.upsert(&req_node);
+        let mut unsigned_dst = dst_node.clone();
+        unsigned_dst.unsigned_peer_api_only = true;
+        let _ = unsigned_db.upsert(&unsigned_dst);
+        *peer_db.write().unwrap() = Some(Arc::new(unsigned_db));
+        assert!(!auth(&req_node.node_key, &[d_req, d_dst]));
+
         let mut expired_db = PeerDb::default();
         let _ = expired_db.upsert(&req_node);
         let mut expired_dst = dst_node;

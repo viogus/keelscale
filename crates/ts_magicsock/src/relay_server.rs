@@ -52,51 +52,58 @@ const MAX_VNI: u32 = 0x00FF_FFFF;
 /// host interface IPs).
 pub type DynamicRelayIps = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
 
+const MAX_PENDING_CHALLENGES_PER_SLOT: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotState {
-    Unbound,
-    Challenged {
-        addr: SocketAddr,
-        local_ip: Option<IpAddr>,
-        generation: u32,
-        challenge: [u8; BIND_UDP_RELAY_CHALLENGE_LEN],
-    },
-    Bound {
-        addr: SocketAddr,
-        local_ip: Option<IpAddr>,
-        generation: u32,
-    },
+struct PendingChallenge {
+    addr: SocketAddr,
+    local_ip: Option<IpAddr>,
+    generation: u32,
+    challenge: [u8; BIND_UDP_RELAY_CHALLENGE_LEN],
 }
 
-impl SlotState {
-    fn bound_addr(&self) -> Option<SocketAddr> {
-        match *self {
-            Self::Bound { addr, .. } => Some(addr),
-            Self::Unbound | Self::Challenged { .. } => None,
-        }
-    }
-
-    fn bound_target(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
-        match *self {
-            Self::Bound { addr, local_ip, .. } => Some((addr, local_ip)),
-            Self::Unbound | Self::Challenged { .. } => None,
-        }
-    }
-
-    fn clear_bound_local_ip(&mut self, expected_addr: SocketAddr) {
-        if let Self::Bound { addr, local_ip, .. } = self
-            && *addr == expected_addr
-        {
-            *local_ip = None;
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundPeer {
+    addr: SocketAddr,
+    local_ip: Option<IpAddr>,
+    generation: u32,
 }
 
 #[derive(Debug, Clone)]
 struct ClientSlot {
     disco: DiscoPublicKey,
     remote_disco: DiscoPublicKey,
-    state: SlotState,
+    bound: Option<BoundPeer>,
+    pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
+    pending_cursor: usize,
+}
+
+impl ClientSlot {
+    fn new(disco: DiscoPublicKey, remote_disco: DiscoPublicKey) -> Self {
+        Self {
+            disco,
+            remote_disco,
+            bound: None,
+            pending: [None; MAX_PENDING_CHALLENGES_PER_SLOT],
+            pending_cursor: 0,
+        }
+    }
+
+    fn bound_addr(&self) -> Option<SocketAddr> {
+        self.bound.map(|b| b.addr)
+    }
+
+    fn bound_target(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
+        self.bound.map(|b| (b.addr, b.local_ip))
+    }
+
+    fn clear_bound_local_ip(&mut self, expected_addr: SocketAddr) {
+        if let Some(ref mut b) = self.bound
+            && b.addr == expected_addr
+        {
+            b.local_ip = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -337,18 +344,7 @@ impl UdpRelayServer {
         st.next_lamport_id = st.next_lamport_id.saturating_add(1);
 
         let session = RelaySession {
-            slots: [
-                ClientSlot {
-                    disco: a,
-                    remote_disco: b,
-                    state: SlotState::Unbound,
-                },
-                ClientSlot {
-                    disco: b,
-                    remote_disco: a,
-                    state: SlotState::Unbound,
-                },
-            ],
+            slots: [ClientSlot::new(a, b), ClientSlot::new(b, a)],
             steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
             expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
         };
@@ -445,14 +441,22 @@ impl UdpRelayServer {
                     .await;
             }
             GeneveKind::WireGuard => {
-                // Geneve control bit (bit 6 of byte 1 = 0x40) must NEVER be set on forwarded data.
-                if datagram.get(1).is_none_or(|b| (b & 0x40) != 0) {
+                // Geneve control (`0x80`) and critical (`0x40`) bits must NEVER be set on forwarded data.
+                if datagram.get(1).is_none_or(|b| (b & 0xC0) != 0) {
                     return;
                 }
                 self.forward_steady_state(datagram, from, local_ip, vni, now)
                     .await;
             }
         }
+    }
+
+    /// Prune active allocated VNI sessions whose `[disco_a, disco_b]` client pair no longer
+    /// satisfies `keep` (e.g. peer removal/expiry or live `tailscale.com/cap/relay` revocation).
+    pub fn retain_sessions(&self, mut keep: impl FnMut([DiscoPublicKey; 2]) -> bool) {
+        let mut st = lock_state(&self.state);
+        st.sessions_by_vni
+            .retain(|_, sess| keep([sess.slots[0].disco, sess.slots[1].disco]));
     }
 
     async fn handle_control_disco(
@@ -488,40 +492,35 @@ impl UdpRelayServer {
                     if common.remote_key != slot.remote_disco {
                         return;
                     }
-                    let (challenge, use_local_ip) = match slot.state {
-                        // Idempotent retransmit of the exact same bind attempt: echo same challenge.
-                        SlotState::Challenged {
-                            addr,
-                            local_ip,
-                            generation,
-                            challenge,
-                        } if addr == from && generation == common.generation => {
-                            let merged_lip = rx_local_ip.or(local_ip);
-                            slot.state = SlotState::Challenged {
-                                addr,
-                                local_ip: merged_lip,
-                                generation,
-                                challenge,
-                            };
-                            (challenge, merged_lip)
-                        }
-                        // Ignore duplicate bind for an already-bound generation from same address.
-                        SlotState::Bound {
-                            addr, generation, ..
-                        } if addr == from && generation == common.generation => {
+                    if let Some(bound) = slot.bound {
+                        // Reject older-generation replays and duplicate binds from the already-bound address.
+                        if common.generation < bound.generation
+                            || (bound.addr == from && bound.generation == common.generation)
+                        {
                             return;
                         }
-                        _ => {
-                            let mut c = [0u8; BIND_UDP_RELAY_CHALLENGE_LEN];
-                            rand::rng().fill_bytes(&mut c);
-                            slot.state = SlotState::Challenged {
-                                addr: from,
-                                local_ip: rx_local_ip,
-                                generation: common.generation,
-                                challenge: c,
-                            };
-                            (c, rx_local_ip)
-                        }
+                    }
+                    let existing_pending = slot
+                        .pending
+                        .iter_mut()
+                        .flatten()
+                        .find(|p| p.addr == from && p.generation == common.generation);
+                    let (challenge, use_local_ip) = if let Some(p) = existing_pending {
+                        let merged_lip = rx_local_ip.or(p.local_ip);
+                        p.local_ip = merged_lip;
+                        (p.challenge, merged_lip)
+                    } else {
+                        let mut c = [0u8; BIND_UDP_RELAY_CHALLENGE_LEN];
+                        rand::rng().fill_bytes(&mut c);
+                        let cursor = slot.pending_cursor % MAX_PENDING_CHALLENGES_PER_SLOT;
+                        slot.pending[cursor] = Some(PendingChallenge {
+                            addr: from,
+                            local_ip: rx_local_ip,
+                            generation: common.generation,
+                            challenge: c,
+                        });
+                        slot.pending_cursor = (cursor + 1) % MAX_PENDING_CHALLENGES_PER_SLOT;
+                        (c, rx_local_ip)
                     };
                     (
                         RelayHandshakeCommon {
@@ -569,21 +568,27 @@ impl UdpRelayServer {
                 if common.remote_key != slot.remote_disco {
                     return;
                 }
-                if let SlotState::Challenged {
-                    addr,
-                    local_ip,
-                    generation,
-                    challenge,
-                } = slot.state
-                    && addr == from
-                    && generation == common.generation
-                    && ct_eq_32(&challenge, &common.challenge)
+                if let Some(bound) = slot.bound
+                    && (common.generation < bound.generation
+                        || (common.generation == bound.generation && bound.addr != from))
                 {
-                    slot.state = SlotState::Bound {
-                        addr,
-                        local_ip: rx_local_ip.or(local_ip),
-                        generation,
-                    };
+                    return;
+                }
+                let matched_idx = slot.pending.iter().position(|entry| {
+                    entry.is_some_and(|p| {
+                        p.addr == from
+                            && p.generation == common.generation
+                            && ct_eq_32(&p.challenge, &common.challenge)
+                    })
+                });
+                if let Some(pidx) = matched_idx
+                    && let Some(p) = slot.pending[pidx].take()
+                {
+                    slot.bound = Some(BoundPeer {
+                        addr: p.addr,
+                        local_ip: rx_local_ip.or(p.local_ip),
+                        generation: p.generation,
+                    });
                     sess.expires_at = now + sess.steady_state_lifetime;
                     tracing::debug!(
                         %from,
@@ -614,20 +619,20 @@ impl UdpRelayServer {
                 st.sessions_by_vni.remove(&vni);
                 return;
             }
-            let src_idx = if sess.slots[0].state.bound_addr() == Some(from) {
+            let src_idx = if sess.slots[0].bound_addr() == Some(from) {
                 0
-            } else if sess.slots[1].state.bound_addr() == Some(from) {
+            } else if sess.slots[1].bound_addr() == Some(from) {
                 1
             } else {
                 return;
             };
             if let Some(lip) = rx_local_ip
-                && let SlotState::Bound { local_ip, .. } = &mut sess.slots[src_idx].state
+                && let Some(ref mut b) = sess.slots[src_idx].bound
             {
-                *local_ip = Some(lip);
+                b.local_ip = Some(lip);
             }
             let peer_idx = 1 - src_idx;
-            let Some((peer_addr, peer_lip)) = sess.slots[peer_idx].state.bound_target() else {
+            let Some((peer_addr, peer_lip)) = sess.slots[peer_idx].bound_target() else {
                 return;
             };
             sess.expires_at = now + sess.steady_state_lifetime;
@@ -639,7 +644,7 @@ impl UdpRelayServer {
         {
             let mut st = lock_state(&self.state);
             if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
-                sess.slots[peer_idx].state.clear_bound_local_ip(dst);
+                sess.slots[peer_idx].clear_bound_local_ip(dst);
             }
         }
     }

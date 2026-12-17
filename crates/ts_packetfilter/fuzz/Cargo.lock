@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bart"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bitset"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_capability"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packetfilter"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "hashbrown",
  "ipnet",

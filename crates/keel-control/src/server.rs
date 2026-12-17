@@ -8,7 +8,10 @@ use std::{
     io::{Read as _, Write as _},
     net::IpAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,7 +30,10 @@ use tokio_rustls::TlsAcceptor;
 use ts_keys::{MachineKeyPair, MachinePrivateKey, MachinePublicKey};
 use zeroize::Zeroizing;
 
-use crate::sys::{MAX_HANDSHAKES_PER_IP, PrefixedIo, ensure_safe_key_parent};
+use crate::sys::{
+    MAX_HANDSHAKES_PER_IP, MAX_SESSIONS_PER_IP, PrefixedIo, atomic_sibling_tmp_path,
+    ensure_safe_key_parent,
+};
 
 use super::{
     state::{ControlState, MapReject, MapSessionGuard},
@@ -44,6 +50,7 @@ const MAX_KEEPALIVE_REQUESTS: usize = 16;
 const MAX_PREAUTH_HANDSHAKES: usize = 256;
 const MAX_ACTIVE_NOISE_SESSIONS: usize = 1024;
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const POST_UPGRADE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
 const BUCKET_WARN_INTERVAL_SECS: u64 = 10;
 
@@ -76,8 +83,9 @@ struct HandshakeLimiterInner {
     last_warn: Option<Instant>,
 }
 
-#[derive(Default)]
 pub(crate) struct HandshakeRateLimiter {
+    limit: usize,
+    label: &'static str,
     inner: Mutex<HandshakeLimiterInner>,
 }
 
@@ -103,6 +111,14 @@ impl Drop for BucketGuard {
 }
 
 impl HandshakeRateLimiter {
+    pub(crate) fn new(limit: usize, label: &'static str) -> Self {
+        Self {
+            limit,
+            label,
+            inner: Mutex::new(HandshakeLimiterInner::default()),
+        }
+    }
+
     pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<BucketGuard> {
         let bucket = IpBucket::from_ip(peer_ip);
         let mut g = self
@@ -110,7 +126,7 @@ impl HandshakeRateLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cur = g.per_bucket.get(&bucket).copied().unwrap_or(0);
-        if cur >= MAX_HANDSHAKES_PER_IP {
+        if cur >= self.limit {
             g.dropped_total = g.dropped_total.saturating_add(1);
             let now = Instant::now();
             let should_warn = g.last_warn.is_none_or(|t| {
@@ -121,8 +137,9 @@ impl HandshakeRateLimiter {
                 tracing::warn!(
                     %peer_ip,
                     dropped_total = g.dropped_total,
-                    limit = MAX_HANDSHAKES_PER_IP,
-                    "rate-limited concurrent pre-auth TS2021 control handshakes from IP bucket"
+                    limit = self.limit,
+                    stage = self.label,
+                    "rate-limited concurrent TS2021 control connections from IP bucket"
                 );
             }
             return None;
@@ -227,7 +244,7 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
             ensure_safe_key_parent(path, true)?;
             let keypair = MachineKeyPair::new();
             let serialized = Zeroizing::new(format!("{}\n", keypair.private));
-            let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+            let tmp_path = atomic_sibling_tmp_path(path, super::random_tmp_nonce())?;
             drop(fs::remove_file(&tmp_path));
 
             let mut opts = fs::OpenOptions::new();
@@ -256,10 +273,11 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
                 drop(fs::remove_file(&tmp_path));
                 return Err(format!("rename Noise key {}: {err}", path.display()));
             }
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-                && let Ok(dir) = fs::File::open(parent)
-            {
+            let sync_parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Ok(dir) = fs::File::open(sync_parent) {
                 drop(dir.sync_all());
             }
             Ok(keypair)
@@ -279,7 +297,8 @@ pub(crate) async fn serve_accept_loop(
 ) -> Result<(), String> {
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_HANDSHAKES));
     let session_sem = Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS));
-    let bucket_limiter = Arc::new(HandshakeRateLimiter::default());
+    let bucket_limiter = Arc::new(HandshakeRateLimiter::new(MAX_HANDSHAKES_PER_IP, "preauth"));
+    let session_ip_limiter = Arc::new(HandshakeRateLimiter::new(MAX_SESSIONS_PER_IP, "noise-h2"));
 
     loop {
         let accepted = tokio::select! {
@@ -308,21 +327,25 @@ pub(crate) async fn serve_accept_loop(
             continue;
         };
 
+        let peer_ip = peer_addr.ip();
         let tls = tls_acceptor.clone();
         let keys = Arc::clone(&noise_keys);
         let st = Arc::clone(&state);
         let sess_sem = Arc::clone(&session_sem);
+        let sess_ip_lim = Arc::clone(&session_ip_limiter);
         let conn_shutdown = shutdown_rx.clone();
 
         tokio::spawn(async move {
             handle_incoming_tcp(
                 tcp,
+                peer_ip,
                 tls,
                 keys,
                 st,
                 preauth_permit,
                 bucket_guard,
                 sess_sem,
+                sess_ip_lim,
                 conn_shutdown,
             )
             .await;
@@ -330,14 +353,17 @@ pub(crate) async fn serve_accept_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_tcp(
     tcp: TcpStream,
+    peer_ip: IpAddr,
     tls: Option<TlsAcceptor>,
     noise_keys: Arc<MachineKeyPair>,
     state: Arc<ControlState>,
     preauth_permit: OwnedSemaphorePermit,
     bucket_guard: BucketGuard,
     session_sem: Arc<Semaphore>,
+    session_ip_limiter: Arc<HandshakeRateLimiter>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     match tls {
@@ -349,11 +375,13 @@ async fn handle_incoming_tcp(
             };
             handle_outer_stream(
                 tls_stream,
+                peer_ip,
                 noise_keys,
                 state,
                 preauth_permit,
                 bucket_guard,
                 session_sem,
+                session_ip_limiter,
                 shutdown_rx,
             )
             .await;
@@ -361,11 +389,13 @@ async fn handle_incoming_tcp(
         None => {
             handle_outer_stream(
                 tcp,
+                peer_ip,
                 noise_keys,
                 state,
                 preauth_permit,
                 bucket_guard,
                 session_sem,
+                session_ip_limiter,
                 shutdown_rx,
             )
             .await;
@@ -381,13 +411,16 @@ enum OuterOutcome<S> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_outer_stream<S>(
     stream: S,
+    peer_ip: IpAddr,
     noise_keys: Arc<MachineKeyPair>,
     state: Arc<ControlState>,
     preauth_permit: OwnedSemaphorePermit,
     bucket_guard: BucketGuard,
     session_sem: Arc<Semaphore>,
+    session_ip_limiter: Arc<HandshakeRateLimiter>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -410,18 +443,26 @@ async fn handle_outer_stream<S>(
         return;
     };
 
+    let Some(_session_ip_guard) = session_ip_limiter.try_acquire(peer_ip) else {
+        return;
+    };
     let Ok(_session_permit) = session_sem.try_acquire_owned() else {
         tracing::warn!("active Noise HTTP/2 session cap reached; closing new connection");
         return;
     };
 
+    let authed = Arc::new(AtomicBool::new(false));
+    let svc_authed = Arc::clone(&authed);
     let svc_state = Arc::clone(&state);
     let svc_shutdown = shutdown_rx.clone();
     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&svc_state);
         let sd = svc_shutdown.clone();
+        let auth_flag = Arc::clone(&svc_authed);
         async move {
-            Ok::<_, Infallible>(handle_noise_h2_request(req, client_machine_key, st, sd).await)
+            Ok::<_, Infallible>(
+                handle_noise_h2_request(req, client_machine_key, st, sd, auth_flag).await,
+            )
         }
     });
 
@@ -436,6 +477,14 @@ async fn handle_outer_stream<S>(
     let conn_fut = builder.serve_connection(TokioIo::new(*transport), service);
     tokio::select! {
         _ = conn_fut => {}
+        _ = async {
+            tokio::time::sleep(POST_UPGRADE_AUTH_TIMEOUT).await;
+            if authed.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            tracing::debug!(%peer_ip, "closing unauthenticated post-101 Noise HTTP/2 session after deadline");
+        }
         _ = async {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -491,7 +540,16 @@ where
             }
         };
 
-        let (method, raw_target, is_http10, close_requested, is_ts2021_upgrade, init_hdr, bad_body) = {
+        let (
+            method,
+            raw_target,
+            is_http10,
+            close_requested,
+            is_ts2021_upgrade,
+            init_hdr,
+            bad_handshake_hdr,
+            bad_body,
+        ) = {
             let mut headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
             let mut req = httparse::Request::new(&mut headers);
             if !matches!(
@@ -508,12 +566,37 @@ where
             let close_req = close_hdr || (h10 && !keep_hdr);
             let ts2021 = header_has_token(req.headers, "connection", "upgrade")
                 && header_has_token(req.headers, "upgrade", "tailscale-control-protocol");
-            let handshake_b64 = find_header_str(req.headers, "x-tailscale-handshake")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+            let hs_headers: Vec<&httparse::Header<'_>> = req
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("x-tailscale-handshake"))
+                .collect();
+            let (handshake_b64, hs_invalid) = match hs_headers.as_slice() {
+                [] => (None, false),
+                [single] => match std::str::from_utf8(single.value) {
+                    Ok(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            (None, true)
+                        } else {
+                            (Some(trimmed.to_owned()), false)
+                        }
+                    }
+                    Err(_) => (None, true),
+                },
+                _ => (None, true),
+            };
             let has_body = has_nonzero_body(req.headers);
-            (m, t, h10, close_req, ts2021, handshake_b64, has_body)
+            (
+                m,
+                t,
+                h10,
+                close_req,
+                ts2021,
+                handshake_b64,
+                hs_invalid,
+                has_body,
+            )
         };
 
         let origin_target = normalize_h1_request_target(&raw_target);
@@ -521,6 +604,11 @@ where
             Some((p, q)) => (p, Some(q)),
             None => (origin_target, None),
         };
+
+        if bad_body || bad_handshake_hdr {
+            write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true).await?;
+            return Ok(OuterOutcome::Closed);
+        }
 
         if path == "/ts2021" {
             if is_http10 || !matches!(method.as_str(), "POST" | "GET") || !is_ts2021_upgrade {
@@ -538,6 +626,11 @@ where
             let leftover = Bytes::copy_from_slice(&buf[header_end..]);
             match init_hdr {
                 Some(ref b64) => {
+                    if !leftover.is_empty() {
+                        write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true)
+                            .await?;
+                        return Ok(OuterOutcome::Closed);
+                    }
                     match ts_control::noise::Handshake::accept_base64(&noise_keys.private, b64) {
                         Ok(ok) => {
                             stream
@@ -547,7 +640,7 @@ where
                                 .await?;
                             stream.write_all(&ok.1).await?;
                             stream.flush().await?;
-                            let upgraded = PrefixedIo::new(stream, leftover);
+                            let upgraded = PrefixedIo::new(stream, Bytes::new());
                             let client_mk = ok.0.client_machine_key;
                             return Ok(OuterOutcome::Upgraded {
                                 transport: Box::new(ok.0.into_transport(upgraded)),
@@ -593,10 +686,6 @@ where
             }
         }
 
-        if bad_body {
-            write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true).await?;
-            return Ok(OuterOutcome::Closed);
-        }
         buf.drain(..header_end);
         served += 1;
         let force_close = close_requested || served >= MAX_KEEPALIVE_REQUESTS;
@@ -646,9 +735,11 @@ where
                     .await?;
                 }
             }
-            ("HEAD" | "GET" | "POST", "/machine/ping-response") => {
+            ("HEAD" | "GET" | "POST", "/machine/ping-response")
+                if state.external_base_url().is_some() =>
+            {
                 if let Some(id) = query.and_then(|q| extract_query_param(q, "id")) {
-                    let _ = state.record_ha_pong(id);
+                    let _ = state.record_ha_pong(id, None);
                 }
                 write_h1_response(&mut stream, "200 OK", "text/plain", b"", true, force_close)
                     .await?;
@@ -678,6 +769,7 @@ async fn handle_noise_h2_request(
     client_machine_key: MachinePublicKey,
     state: Arc<ControlState>,
     shutdown_rx: watch::Receiver<bool>,
+    authed: Arc<AtomicBool>,
 ) -> Response<RpcBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -688,7 +780,7 @@ async fn handle_noise_h2_request(
             if let Some(ref q) = query
                 && let Some(id) = extract_query_param(q, "id")
             {
-                let _ = state.record_ha_pong(id);
+                let _ = state.record_ha_pong(id, Some(client_machine_key));
             }
             empty_response(StatusCode::OK)
         }
@@ -704,6 +796,12 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
             let (reg_resp, _) = state.handle_register(client_machine_key, reg_req);
+            if reg_resp.machine_authorized
+                && !reg_resp.node_key_expired
+                && reg_resp.error.is_empty()
+            {
+                authed.store(true, Ordering::Release);
+            }
             match serde_json::to_vec(&reg_resp) {
                 Ok(json) => json_response(StatusCode::OK, Bytes::from(json)),
                 Err(_) => text_response(
@@ -735,6 +833,7 @@ async fn handle_noise_h2_request(
                         return text_response(StatusCode::BAD_REQUEST, "missing NodeKey");
                     }
                 };
+                authed.store(true, Ordering::Release);
                 if map_req.omit_peers && map_req.read_only != Some(true) {
                     return empty_response(StatusCode::OK);
                 }
@@ -761,6 +860,7 @@ async fn handle_noise_h2_request(
                         return text_response(StatusCode::BAD_REQUEST, "missing NodeKey");
                     }
                 };
+            authed.store(true, Ordering::Release);
 
             let stream_body = build_map_stream_body(
                 Arc::clone(&state),
@@ -830,7 +930,7 @@ fn build_map_stream_body(
             let _ = *ctx.rev_rx.borrow_and_update();
             let resp = ctx
                 .state
-                .build_map_response_for(ctx.guard.node_id(), &mut ctx.prev_peers)?;
+                .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
             let encoded = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
             return Some((Ok::<_, Infallible>(Frame::data(encoded)), ctx));
         }
@@ -851,7 +951,7 @@ fn build_map_stream_body(
                     }
                     let resp = ctx
                         .state
-                        .build_map_response_for(ctx.guard.node_id(), &mut ctx.prev_peers)?;
+                        .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
                     let encoded = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
                     return Some((Ok(Frame::data(encoded)), ctx));
                 }
@@ -921,13 +1021,6 @@ fn header_has_token(headers: &[httparse::Header<'_>], name: &str, token: &str) -
                     .any(|part| part.eq_ignore_ascii_case(token))
             })
     })
-}
-
-fn find_header_str<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case(name))
-        .and_then(|h| std::str::from_utf8(h.value).ok())
 }
 
 fn has_nonzero_body(headers: &[httparse::Header<'_>]) -> bool {

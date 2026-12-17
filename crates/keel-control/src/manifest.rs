@@ -20,6 +20,101 @@ const DEFAULT_DOMAIN: &str = "keel.internal";
 const DEFAULT_HA_PROBE_INTERVAL_SECS: u64 = 10;
 const DEFAULT_HA_PROBE_TIMEOUT_SECS: u64 = 3;
 
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub fn default_ula_v6_pool() -> Ipv6Net {
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48)
+}
+
+pub fn is_reserved_tailnet_v4(ip: Ipv4Addr) -> bool {
+    ip == MAGIC_DNS_V4
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
+        || ip == Ipv4Addr::new(100, 100, 2, 136)
+        || ip == Ipv4Addr::new(100, 100, 2, 138)
+        || Ipv4Net::new_assert(Ipv4Addr::new(100, 115, 92, 0), 23).contains(&ip)
+        || ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.octets()[0] == 0
+        || ip.octets()[0] >= 224
+}
+
+pub fn is_invalid_tailnet_v6(ip: Ipv6Addr) -> bool {
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || ip.to_ipv4_mapped().is_some()
+}
+
+/// Validate a non-default (`prefix_len > 0`) subnet route CIDR, rejecting `/0` exit routes, `/1`
+/// split-default routes, and any prefix overlapping the tailnet address pools, Tailscale CGNAT/ULA,
+/// MagicDNS, loopback, unspecified, link-local / cloud IMDS (`169.254.0.0/16`), multicast/reserved,
+/// or IPv4-mapped IPv6 ranges.
+pub fn validate_non_exit_route(
+    net: IpNet,
+    v4_pool: Ipv4Net,
+    v6_pool: Option<Ipv6Net>,
+) -> Result<IpNet, String> {
+    let tr = net.trunc();
+    if tr.prefix_len() == 0 {
+        return Err(format!(
+            "default route '{net}' is an exit route; use exitNode / 0.0.0.0/0 / ::/0 exit approval"
+        ));
+    }
+    if tr.prefix_len() == 1 {
+        return Err(format!(
+            "split-default /1 route '{net}' is not allowed; use 0.0.0.0/0 or ::/0"
+        ));
+    }
+    match tr {
+        IpNet::V4(v4) => {
+            let forbidden_v4 = [
+                v4_pool.trunc(),
+                Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
+                Ipv4Net::new_assert(Ipv4Addr::new(0, 0, 0, 0), 8),
+                Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8),
+                Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
+                Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 3),
+            ];
+            for ex in forbidden_v4 {
+                if v4.contains(&ex) || ex.contains(&v4) {
+                    return Err(format!(
+                        "non-exit route '{net}' overlaps reserved or tailnet IPv4 range '{ex}'"
+                    ));
+                }
+            }
+        }
+        IpNet::V6(v6) => {
+            let mut forbidden_v6 = vec![
+                default_ula_v6_pool(),
+                Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 127),
+                Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+                Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+                Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+            ];
+            if let Some(pool6) = v6_pool {
+                forbidden_v6.push(pool6.trunc());
+            }
+            for ex in forbidden_v6 {
+                if v6.contains(&ex) || ex.contains(&v6) {
+                    return Err(format!(
+                        "non-exit route '{net}' overlaps reserved or tailnet IPv6 range '{ex}'"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(tr)
+}
+
 fn default_domain() -> String {
     DEFAULT_DOMAIN.to_string()
 }
@@ -86,6 +181,7 @@ pub fn strip_hujson(input: &str) -> Result<String, String> {
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
             let mut closed = false;
+            let mut saw_newline = false;
             while i + 1 < bytes.len() {
                 if bytes[i] == b'*' && bytes[i + 1] == b'/' {
                     i += 2;
@@ -94,11 +190,15 @@ pub fn strip_hujson(input: &str) -> Result<String, String> {
                 }
                 if bytes[i] == b'\n' {
                     out.push('\n');
+                    saw_newline = true;
                 }
                 i += 1;
             }
             if !closed {
                 return Err("unterminated /* ... */ block comment in HuJSON".to_string());
+            }
+            if !saw_newline {
+                out.push(' ');
             }
         } else {
             let ch = input[i..]
@@ -291,19 +391,26 @@ impl Default for ManifestDnsConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ManifestAutoApprovers {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, alias = "Routes", skip_serializing_if = "BTreeMap::is_empty")]
     pub routes: BTreeMap<String, Vec<String>>,
-    #[serde(default, alias = "exitNode", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        alias = "exitNode",
+        alias = "ExitNode",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub exit_node: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestAclRule {
-    #[serde(default = "default_accept_action")]
+    #[serde(default = "default_accept_action", alias = "Action")]
     pub action: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "Proto", skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
+    #[serde(alias = "Src")]
     pub src: Vec<String>,
+    #[serde(alias = "Dst")]
     pub dst: Vec<String>,
 }
 
@@ -313,22 +420,25 @@ fn default_accept_action() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ManifestGrantRule {
+    #[serde(alias = "Src")]
     pub src: Vec<String>,
+    #[serde(alias = "Dst")]
     pub dst: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "IP", skip_serializing_if = "Vec::is_empty")]
     pub ip: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, alias = "App", skip_serializing_if = "BTreeMap::is_empty")]
     pub app: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ManifestAclTest {
+    #[serde(alias = "Src")]
     pub src: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "Accept", skip_serializing_if = "Vec::is_empty")]
     pub accept: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "Deny", skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "Proto", skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
 }
 
@@ -355,23 +465,24 @@ pub struct TailnetManifest {
     pub derp_map: ManifestDerpMap,
     #[serde(default)]
     pub dns: ManifestDnsConfig,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, alias = "Hosts", skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, alias = "Groups", skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, Vec<String>>,
     #[serde(
         default,
         alias = "tagOwners",
+        alias = "TagOwners",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub tag_owners: BTreeMap<String, Vec<String>>,
-    #[serde(default, alias = "autoApprovers")]
+    #[serde(default, alias = "autoApprovers", alias = "AutoApprovers")]
     pub auto_approvers: ManifestAutoApprovers,
-    #[serde(default)]
+    #[serde(default, alias = "ACLs")]
     pub acls: Vec<ManifestAclRule>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "Grants", skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<ManifestGrantRule>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "Tests", skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<ManifestAclTest>,
 }
 
@@ -469,6 +580,23 @@ pub fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+fn validate_dns_name_labels(name: &str, label_kind: &str) -> Result<String, String> {
+    let trimmed = name
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(format!(
+            "invalid {label_kind} '{name}': expected 1..=253 bytes"
+        ));
+    }
+    for part in trimmed.split('.') {
+        validate_dns_label(part)?;
+    }
+    Ok(trimmed)
+}
+
 fn parse_resolver_entry(
     raw: &str,
     bootstrap_ips: &BTreeMap<String, Vec<IpAddr>>,
@@ -479,8 +607,13 @@ fn parse_resolver_entry(
             .map_err(|e| format!("invalid DoH resolver URL '{trimmed}': {e}"))?;
         let host = parsed
             .host_str()
-            .ok_or_else(|| format!("DoH resolver URL '{trimmed}' missing host"))?;
-        let boot = bootstrap_ips.get(host).cloned().unwrap_or_default();
+            .ok_or_else(|| format!("DoH resolver URL '{trimmed}' missing host"))?
+            .trim_end_matches('.');
+        let boot = bootstrap_ips
+            .iter()
+            .find(|(k, _)| k.trim().trim_end_matches('.').eq_ignore_ascii_case(host))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
         return Ok(WireDnsResolver {
             addr: trimmed.to_string(),
             bootstrap_resolution: boot,
@@ -495,6 +628,11 @@ fn parse_resolver_entry(
         });
     }
     if let Ok(sa) = trimmed.parse::<core::net::SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(format!(
+                "invalid DNS resolver '{trimmed}': port cannot be 0"
+            ));
+        }
         return Ok(WireDnsResolver {
             addr: sa.to_string(),
             bootstrap_resolution: Vec::new(),
@@ -528,12 +666,28 @@ impl TailnetManifest {
             });
         }
         let mut seen_user_ids = HashSet::new();
+        let mut seen_user_logins = HashSet::new();
         for u in &users {
             if u.id <= 0 || !seen_user_ids.insert(u.id) {
                 return Err(format!("invalid or duplicate user id {} in manifest", u.id));
             }
-            if u.login_name.trim().is_empty() {
+            let norm_login = u.login_name.trim().to_ascii_lowercase();
+            if norm_login.is_empty() {
                 return Err(format!("user id {} has empty login_name", u.id));
+            }
+            if !seen_user_logins.insert(norm_login) {
+                return Err(format!(
+                    "duplicate user login_name '{}' in manifest",
+                    u.login_name
+                ));
+            }
+        }
+        let mut lhs_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for u in &users {
+            if let Some((lhs, _)) = u.login_name.trim().split_once('@')
+                && !lhs.is_empty()
+            {
+                *lhs_counts.entry(lhs.to_ascii_lowercase()).or_default() += 1;
             }
         }
         let default_user_id = users[0].id;
@@ -553,14 +707,30 @@ impl TailnetManifest {
                 .iter()
                 .find(|u| {
                     u.login_name.eq_ignore_ascii_case(raw)
-                        || u.login_name
-                            .split('@')
-                            .next()
-                            .is_some_and(|lhs| lhs.eq_ignore_ascii_case(raw))
+                        || u.login_name.split('@').next().is_some_and(|lhs| {
+                            lhs.eq_ignore_ascii_case(raw)
+                                && lhs_counts.get(&lhs.to_ascii_lowercase()).copied() == Some(1)
+                        })
                 })
                 .map(|u| u.id)
-                .ok_or_else(|| format!("unknown user '{raw}' referenced in manifest"))
+                .ok_or_else(|| format!("unknown or ambiguous user '{raw}' referenced in manifest"))
         };
+
+        for (alias, raw_ip) in &manifest.hosts {
+            if alias.trim().is_empty() {
+                return Err("hosts contains an empty host alias".to_string());
+            }
+            let clean = raw_ip
+                .trim()
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .unwrap_or(raw_ip.trim());
+            if clean.parse::<IpAddr>().is_err() && clean.parse::<IpNet>().is_err() {
+                return Err(format!(
+                    "hosts entry '{alias}' -> '{raw_ip}' is not a valid IP address or CIDR"
+                ));
+            }
+        }
 
         for tag in manifest.tag_owners.keys() {
             validate_tag(tag)?;
@@ -604,18 +774,29 @@ impl TailnetManifest {
             if !seen_keys.insert(n.node_key) {
                 return Err(format!("duplicate node_key on node '{name}'"));
             }
-            if n.ipv4 == MAGIC_DNS_V4 || n.ipv4.is_unspecified() || n.ipv4.is_loopback() {
+            if let Some(mk) = n.machine_key
+                && mk.to_bytes().iter().all(|&b| b == 0)
+            {
+                return Err(format!("node '{name}' has all-zero machine_key"));
+            }
+            if is_reserved_tailnet_v4(n.ipv4) || !manifest.ipv4_pool.trunc().contains(&n.ipv4) {
                 return Err(format!(
-                    "node '{name}' has reserved/invalid tailnet IPv4 {}",
-                    n.ipv4
+                    "node '{name}' tailnet IPv4 {} is reserved or outside ipv4_pool {}",
+                    n.ipv4, manifest.ipv4_pool
                 ));
             }
             if !seen_v4.insert(n.ipv4) {
                 return Err(format!("duplicate tailnet IPv4 {} on '{name}'", n.ipv4));
             }
             if let Some(v6) = n.ipv6 {
-                if v6.is_unspecified() || v6.is_loopback() {
-                    return Err(format!("node '{name}' has invalid tailnet IPv6 {v6}"));
+                if is_invalid_tailnet_v6(v6)
+                    || manifest
+                        .ipv6_pool
+                        .is_some_and(|pool6| !pool6.trunc().contains(&v6))
+                {
+                    return Err(format!(
+                        "node '{name}' tailnet IPv6 {v6} is reserved or outside ipv6_pool"
+                    ));
                 }
                 if !seen_v6.insert(v6) {
                     return Err(format!("duplicate tailnet IPv6 {v6} on '{name}'"));
@@ -626,12 +807,12 @@ impl TailnetManifest {
             }
             let mut approved_routes = Vec::with_capacity(n.approved_routes.len());
             for r in &n.approved_routes {
-                if r.prefix_len() == 1 {
-                    return Err(format!(
-                        "node '{name}' approved_routes contains /1 split default '{r}'; use 0.0.0.0/0 or ::/0"
-                    ));
-                }
-                let tr = r.trunc();
+                let tr = if r.prefix_len() == 0 {
+                    r.trunc()
+                } else {
+                    validate_non_exit_route(*r, manifest.ipv4_pool, manifest.ipv6_pool)
+                        .map_err(|e| format!("node '{name}' approved_routes: {e}"))?
+                };
                 if !approved_routes.contains(&tr) {
                     approved_routes.push(tr);
                 }
@@ -672,10 +853,22 @@ impl TailnetManifest {
                 validate_tag(tag)?;
             }
             let user_id = resolve_user(bk.user.as_deref(), !bk.tags.is_empty())?;
+            let mut bk_routes = Vec::with_capacity(bk.auto_approve_routes.len());
+            for r in &bk.auto_approve_routes {
+                let tr = if r.prefix_len() == 0 {
+                    r.trunc()
+                } else {
+                    validate_non_exit_route(*r, manifest.ipv4_pool, manifest.ipv6_pool)
+                        .map_err(|e| format!("bootstrap_keys auto_approve_routes: {e}"))?
+                };
+                if !bk_routes.contains(&tr) {
+                    bk_routes.push(tr);
+                }
+            }
             bootstrap_keys.push(ResolvedBootstrapKey {
                 digest,
                 tags: bk.tags.clone(),
-                auto_approve_routes: bk.auto_approve_routes.iter().map(IpNet::trunc).collect(),
+                auto_approve_routes: bk_routes,
                 ephemeral: bk.ephemeral,
                 user_id,
             });
@@ -697,6 +890,14 @@ impl TailnetManifest {
                     if dn.hostname.trim().is_empty() {
                         return Err(format!(
                             "derp_map region {} node '{}' has empty hostname",
+                            reg.region_id, dn.name
+                        ));
+                    }
+                    if let Some(sp) = dn.stun_port
+                        && !(-1..=65_535).contains(&sp)
+                    {
+                        return Err(format!(
+                            "derp_map region {} node '{}' has invalid stun_port {sp} (expected -1..=65535)",
                             reg.region_id, dn.name
                         ));
                     }
@@ -745,36 +946,63 @@ impl TailnetManifest {
             .collect::<Result<Vec<_>, String>>()?;
         let mut routes = BTreeMap::new();
         for (suffix, rlist) in &manifest.dns.routes {
-            let clean_suffix = suffix.trim().trim_start_matches('.').trim_end_matches('.');
-            if clean_suffix.is_empty() {
-                return Err("dns.routes contains empty domain suffix".to_string());
-            }
+            let clean_suffix = validate_dns_name_labels(suffix, "dns.routes domain suffix")?;
             let parsed_list = rlist
                 .iter()
                 .map(|r| parse_resolver_entry(r, &manifest.dns.bootstrap_ips))
                 .collect::<Result<Vec<_>, String>>()?;
-            routes.insert(clean_suffix.to_string(), parsed_list);
+            routes.insert(clean_suffix, parsed_list);
         }
         let mut domains = Vec::new();
         if manifest.dns.magic_dns {
             domains.push(manifest.domain.clone());
         }
         for sd in &manifest.dns.search_domains {
-            let clean_sd = sd.trim().trim_end_matches('.').to_string();
-            if !clean_sd.is_empty() && !domains.contains(&clean_sd) {
-                domains.push(clean_sd);
+            let trimmed_sd = sd.trim().trim_end_matches('.');
+            if !trimmed_sd.is_empty() {
+                let clean_sd = validate_dns_name_labels(trimmed_sd, "dns.search_domains entry")?;
+                if !domains.contains(&clean_sd) {
+                    domains.push(clean_sd);
+                }
             }
         }
-        let extra_records = manifest
-            .dns
-            .extra_records
-            .iter()
-            .map(|er| WireDnsRecord {
-                name: er.name.clone(),
-                r#type: er.record_type.clone(),
-                value: er.value.clone(),
-            })
-            .collect();
+        let mut extra_records = Vec::with_capacity(manifest.dns.extra_records.len());
+        for er in &manifest.dns.extra_records {
+            let rec_name = validate_dns_name_labels(&er.name, "dns.extra_records.name")?;
+            let rec_type = er.record_type.trim().to_ascii_uppercase();
+            let rec_val = er.value.trim();
+            match rec_type.as_str() {
+                "" | "A" => {
+                    let ip: Ipv4Addr = rec_val.parse().map_err(|e| {
+                        format!(
+                            "dns.extra_records '{rec_name}' (type A) requires an IPv4 value, got '{rec_val}': {e}"
+                        )
+                    })?;
+                    extra_records.push(WireDnsRecord {
+                        name: rec_name,
+                        r#type: "A".to_string(),
+                        value: ip.to_string(),
+                    });
+                }
+                "AAAA" => {
+                    let ip: Ipv6Addr = rec_val.parse().map_err(|e| {
+                        format!(
+                            "dns.extra_records '{rec_name}' (type AAAA) requires an IPv6 value, got '{rec_val}': {e}"
+                        )
+                    })?;
+                    extra_records.push(WireDnsRecord {
+                        name: rec_name,
+                        r#type: "AAAA".to_string(),
+                        value: ip.to_string(),
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "dns.extra_records '{rec_name}' has unsupported record type '{other}' (supported: A, AAAA)"
+                    ));
+                }
+            }
+        }
         let wire_dns_config = WireDnsConfig {
             resolvers,
             routes,
@@ -820,52 +1048,106 @@ pub fn export_from_headscale(
         id: Option<serde_json::Value>,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default, alias = "displayName")]
+        display_name: Option<String>,
     }
     #[derive(Deserialize)]
     struct HsNode {
-        id: i64,
+        id: serde_json::Value,
         #[serde(default)]
         name: String,
-        #[serde(default)]
+        #[serde(default, alias = "givenName")]
         given_name: String,
+        #[serde(alias = "nodeKey")]
         node_key: String,
-        #[serde(default)]
+        #[serde(default, alias = "machineKey")]
         machine_key: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "ipAddresses", deserialize_with = "null_to_default")]
         ip_addresses: Vec<IpAddr>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_to_default")]
+        tags: Vec<String>,
+        #[serde(default, alias = "forcedTags", deserialize_with = "null_to_default")]
         forced_tags: Vec<String>,
-        #[serde(default)]
+        #[serde(default, alias = "validTags", deserialize_with = "null_to_default")]
         valid_tags: Vec<String>,
-        #[serde(default)]
+        #[serde(
+            default,
+            alias = "approvedRoutes",
+            deserialize_with = "null_to_default"
+        )]
         approved_routes: Vec<IpNet>,
         #[serde(default)]
         expired: bool,
         #[serde(default)]
         user: Option<HsUser>,
     }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HsNodesPayload {
+        List(Vec<HsNode>),
+        Wrapped {
+            #[serde(default, deserialize_with = "null_to_default")]
+            nodes: Vec<HsNode>,
+        },
+    }
 
     let clean_domain = validate_domain(domain)?;
-    let hs_nodes: Vec<HsNode> =
-        serde_json::from_str(nodes_json).map_err(|e| format!("parse Headscale nodes JSON: {e}"))?;
+    let hs_nodes: Vec<HsNode> = match serde_json::from_str::<HsNodesPayload>(nodes_json)
+        .map_err(|e| format!("parse Headscale nodes JSON: {e}"))?
+    {
+        HsNodesPayload::List(v) => v,
+        HsNodesPayload::Wrapped { nodes } => nodes,
+    };
 
     let mut users_map: BTreeMap<i64, ManifestUser> = BTreeMap::new();
+    let mut used_user_logins: HashSet<String> = HashSet::new();
+    let mut used_node_labels: HashSet<String> = HashSet::new();
+    let mut saw_ula_ipv6 = false;
+    let ula_pool = default_ula_v6_pool();
     let mut nodes = Vec::new();
     for hn in hs_nodes {
         if hn.expired {
             continue;
         }
+        let node_id = hn
+            .id
+            .as_i64()
+            .or_else(|| hn.id.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| hn.id.as_str()?.trim().parse::<i64>().ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("invalid Headscale node id {}", hn.id))?;
         let raw_name = if !hn.given_name.trim().is_empty() {
             hn.given_name.trim()
         } else {
             hn.name.trim()
         };
-        let label = sanitize_exported_label(raw_name, hn.id);
+        let base_label = sanitize_exported_label(raw_name, node_id);
+        let label = if !used_node_labels.contains(&base_label) {
+            used_node_labels.insert(base_label.clone());
+            base_label
+        } else {
+            let mut chosen = format!("node-{node_id}");
+            for suffix in 2..10_000 {
+                let trimmed_base = if base_label.len() > 55 {
+                    base_label[..55].trim_end_matches('-')
+                } else {
+                    base_label.as_str()
+                };
+                let cand = format!("{trimmed_base}-{suffix}");
+                if validate_dns_label(&cand).is_ok() && used_node_labels.insert(cand.clone()) {
+                    chosen = cand;
+                    break;
+                }
+            }
+            chosen
+        };
         let node_key: NodePublicKey = hn
             .node_key
             .trim()
             .parse()
-            .map_err(|e| format!("parse node_key on Headscale node {}: {e}", hn.id))?;
+            .map_err(|e| format!("parse node_key on Headscale node {node_id}: {e}"))?;
         let machine_key: Option<MachinePublicKey> = match hn
             .machine_key
             .as_deref()
@@ -875,7 +1157,7 @@ pub fn export_from_headscale(
             Some(mk) => {
                 let parsed: MachinePublicKey = mk
                     .parse()
-                    .map_err(|e| format!("parse machine_key on Headscale node {}: {e}", hn.id))?;
+                    .map_err(|e| format!("parse machine_key on Headscale node {node_id}: {e}"))?;
                 if parsed.to_bytes().iter().all(|&b| b == 0) {
                     None
                 } else {
@@ -891,15 +1173,26 @@ pub fn export_from_headscale(
                 IpAddr::V4(v4) => Some(*v4),
                 IpAddr::V6(_) => None,
             })
-            .ok_or_else(|| format!("Headscale node {} ('{label}') has no IPv4 address", hn.id))?;
+            .ok_or_else(|| format!("Headscale node {node_id} ('{label}') has no IPv4 address"))?;
         let ipv6 = hn.ip_addresses.iter().find_map(|ip| match ip {
             IpAddr::V6(v6) => Some(*v6),
             IpAddr::V4(_) => None,
         });
+        if let Some(v6) = ipv6
+            && ula_pool.contains(&v6)
+        {
+            saw_ula_ipv6 = true;
+        }
         let mut tags = Vec::new();
-        for t in hn.forced_tags.into_iter().chain(hn.valid_tags) {
-            if !tags.contains(&t) {
-                tags.push(t);
+        for t in hn
+            .tags
+            .into_iter()
+            .chain(hn.forced_tags)
+            .chain(hn.valid_tags)
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !tags.iter().any(|existing: &String| existing == trimmed) {
+                tags.push(trimmed.to_string());
             }
         }
         let mut user_login = None;
@@ -911,22 +1204,48 @@ pub fn export_from_headscale(
                     .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
                     .unwrap_or(1)
                     .max(1);
-            let uname = u.name.unwrap_or_else(|| "default".to_string());
-            let login = if uname.contains('@') {
-                uname
+            let raw_uname = u
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| u.email.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    u.display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("default");
+            let base_login = if raw_uname.contains('@') {
+                raw_uname.to_ascii_lowercase()
             } else {
-                format!("{uname}@{clean_domain}")
+                format!("{}@{clean_domain}", raw_uname.to_ascii_lowercase())
             };
-            users_map.entry(uid).or_insert_with(|| ManifestUser {
-                id: uid,
-                login_name: login.clone(),
-                display_name: None,
+            let entry = users_map.entry(uid).or_insert_with(|| {
+                let unique_login = if used_user_logins.insert(base_login.clone()) {
+                    base_login.clone()
+                } else {
+                    let dedup = format!("user-{uid}@{clean_domain}");
+                    used_user_logins.insert(dedup.clone());
+                    dedup
+                };
+                ManifestUser {
+                    id: uid,
+                    login_name: unique_login,
+                    display_name: u
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                }
             });
-            user_login = Some(login);
+            user_login = Some(entry.login_name.clone());
         }
 
         nodes.push(ManifestNode {
-            id: Some(hn.id),
+            id: Some(node_id),
             name: label,
             node_key,
             machine_key,
@@ -940,17 +1259,17 @@ pub fn export_from_headscale(
 
     #[derive(Default, Deserialize)]
     struct PartialPolicy {
-        #[serde(default)]
+        #[serde(default, alias = "Hosts")]
         hosts: BTreeMap<String, String>,
-        #[serde(default)]
+        #[serde(default, alias = "Groups")]
         groups: BTreeMap<String, Vec<String>>,
-        #[serde(default, alias = "tagOwners")]
+        #[serde(default, alias = "tagOwners", alias = "TagOwners")]
         tag_owners: BTreeMap<String, Vec<String>>,
-        #[serde(default, alias = "autoApprovers")]
+        #[serde(default, alias = "autoApprovers", alias = "AutoApprovers")]
         auto_approvers: ManifestAutoApprovers,
-        #[serde(default)]
+        #[serde(default, alias = "ACLs")]
         acls: Vec<ManifestAclRule>,
-        #[serde(default)]
+        #[serde(default, alias = "Grants")]
         grants: Vec<ManifestGrantRule>,
     }
 
@@ -979,7 +1298,7 @@ pub fn export_from_headscale(
     let manifest = TailnetManifest {
         domain: clean_domain,
         ipv4_pool: default_v4_pool(),
-        ipv6_pool: None,
+        ipv6_pool: if saw_ula_ipv6 { Some(ula_pool) } else { None },
         ha_probe_interval_secs: DEFAULT_HA_PROBE_INTERVAL_SECS,
         ha_probe_timeout_secs: DEFAULT_HA_PROBE_TIMEOUT_SECS,
         users: users_map.into_values().collect(),
@@ -1057,6 +1376,11 @@ pub fn parse_headscale_derp(raw: &str) -> Result<ManifestDerpMap, String> {
         if t.is_empty() || t == "regions:" || t == "nodes:" {
             continue;
         }
+        if t == "-" {
+            flush_node(&mut cur_reg, &mut cur_node);
+            cur_node = Some(ManifestDerpNode::default());
+            continue;
+        }
         let is_list_item = t.starts_with("- ");
         let body = t.strip_prefix("- ").unwrap_or(t);
         let Some((k_raw, v_raw)) = body.split_once(':') else {
@@ -1068,6 +1392,8 @@ pub fn parse_headscale_derp(raw: &str) -> Result<ManifestDerpMap, String> {
         if is_list_item {
             flush_node(&mut cur_reg, &mut cur_node);
             cur_node = Some(ManifestDerpNode::default());
+        } else if matches!(key.as_str(), "regioncode" | "regionname" | "avoid") {
+            flush_node(&mut cur_reg, &mut cur_node);
         } else if val.is_empty() && key.parse::<u32>().is_ok() {
             flush_node(&mut cur_reg, &mut cur_node);
             if let Some(done) = cur_reg.take() {

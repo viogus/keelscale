@@ -197,9 +197,7 @@ impl ExitNodeSelector {
         if matches!(self, ExitNodeSelector::Auto) {
             let eligible: Vec<&'a Node> = peers
                 .filter(|node| {
-                    !node.expired
-                        && node.online != Some(false)
-                        && node.accepted_routes.iter().any(|r| r.prefix_len() == 0)
+                    !node.expired && node.online != Some(false) && node.advertises_exit_v4()
                 })
                 .collect();
             let any_explicit_online = eligible.iter().any(|n| n.online == Some(true));

@@ -232,6 +232,7 @@ impl MagicSock {
             let mut udp_bytes: i64 = 0;
             let mut hit_control = false;
 
+            let allows_direct = self.path_policy().allows_direct();
             {
                 let mut drain = batch_scratch.drain(..);
                 let mut processed = 0usize;
@@ -252,6 +253,11 @@ impl MagicSock {
                         pending.push_back(dgram);
                         hit_control = true;
                         break;
+                    }
+
+                    if !allows_direct {
+                        ts_packet::pool::recycle_packet(dgram.data);
+                        continue;
                     }
 
                     let from = dgram.from;

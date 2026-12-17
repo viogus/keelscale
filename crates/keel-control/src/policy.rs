@@ -35,6 +35,7 @@ const CAP_RELAY_TARGET: &str = "tailscale.com/cap/relay-target";
 #[derive(Debug, Clone)]
 pub struct PolicyNode {
     pub id: i64,
+    pub is_static: bool,
     pub name: String,
     pub user_id: i64,
     pub user_logins: Vec<String>,
@@ -148,8 +149,13 @@ fn subtract_v6(cur: Ipv6Net, excludes: &[Ipv6Net], out: &mut Vec<Ipv6Net>) {
 }
 
 /// Compute public internet CIDR blocks (`autogroup:internet`), excluding RFC1918, CGNAT, loopback,
-/// link-local, multicast/reserved, ULA, and the configured tailnet address pools.
-pub fn autogroup_internet_prefixes(v4_pool: Ipv4Net, v6_pool: Option<Ipv6Net>) -> Vec<IpNet> {
+/// link-local, multicast/reserved, ULA, NAT64/IPv4-mapped IPv6, the configured tailnet address
+/// pools, and any approved non-default (`prefix_len > 0`) subnet routes.
+pub fn autogroup_internet_prefixes(
+    v4_pool: Ipv4Net,
+    v6_pool: Option<Ipv6Net>,
+    extra_excludes: &[IpNet],
+) -> Vec<IpNet> {
     let mut v4_excludes = vec![
         Ipv4Net::new_assert(Ipv4Addr::new(0, 0, 0, 0), 8),
         Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
@@ -162,6 +168,26 @@ pub fn autogroup_internet_prefixes(v4_pool: Ipv4Net, v6_pool: Option<Ipv6Net>) -
         Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 3),
         v4_pool.trunc(),
     ];
+    let mut v6_excludes = vec![
+        Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 127),
+        Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+        Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+        Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+        Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+        Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+    ];
+    if let Some(pool6) = v6_pool {
+        v6_excludes.push(pool6.trunc());
+    }
+    for net in extra_excludes {
+        if net.prefix_len() == 0 {
+            continue;
+        }
+        match net.trunc() {
+            IpNet::V4(v4) => v4_excludes.push(v4),
+            IpNet::V6(v6) => v6_excludes.push(v6),
+        }
+    }
     v4_excludes.sort();
     v4_excludes.dedup();
     let mut v4_out = Vec::new();
@@ -171,15 +197,6 @@ pub fn autogroup_internet_prefixes(v4_pool: Ipv4Net, v6_pool: Option<Ipv6Net>) -
         &mut v4_out,
     );
 
-    let mut v6_excludes = vec![
-        Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 127),
-        Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
-        Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
-        Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
-    ];
-    if let Some(pool6) = v6_pool {
-        v6_excludes.push(pool6.trunc());
-    }
     v6_excludes.sort();
     v6_excludes.dedup();
     let mut v6_out = Vec::new();
@@ -196,6 +213,30 @@ pub fn autogroup_internet_prefixes(v4_pool: Ipv4Net, v6_pool: Option<Ipv6Net>) -
         .collect()
 }
 
+fn unambiguous_user_lhs(manifest: &ValidatedManifest, candidate_lhs: &str) -> bool {
+    let mut matches = 0usize;
+    for u in &manifest.users {
+        if let Some((lhs, _)) = u.login_name.split_once('@')
+            && lhs.eq_ignore_ascii_case(candidate_lhs)
+        {
+            matches += 1;
+            if matches > 1 {
+                return false;
+            }
+        }
+    }
+    matches == 1
+}
+
+fn is_known_user_token(manifest: &ValidatedManifest, token: &str) -> bool {
+    manifest.users.iter().any(|u| {
+        u.login_name.eq_ignore_ascii_case(token)
+            || u.login_name
+                .split_once('@')
+                .is_some_and(|(lhs, _)| !lhs.is_empty() && lhs.eq_ignore_ascii_case(token))
+    })
+}
+
 pub fn user_logins_for(manifest: &ValidatedManifest, user_id: i64) -> Vec<String> {
     let mut out = Vec::new();
     if user_id <= 0 {
@@ -207,6 +248,7 @@ pub fn user_logins_for(manifest: &ValidatedManifest, user_id: i64) -> Vec<String
             out.push(lower.clone());
             if let Some((lhs, _)) = lower.split_once('@')
                 && !lhs.is_empty()
+                && unambiguous_user_lhs(manifest, lhs)
             {
                 out.push(lhs.to_string());
             }
@@ -251,7 +293,7 @@ fn node_matches_identity_principal(
         visited_groups.remove(p);
         return Ok(matched);
     }
-    if node.name.eq_ignore_ascii_case(p) {
+    if node.is_static && !is_known_user_token(manifest, p) && node.name.eq_ignore_ascii_case(p) {
         return Ok(true);
     }
     if node.tags.is_empty()
@@ -276,12 +318,33 @@ pub fn compute_approved_routes(
     static_approved: &[IpNet],
     advertised: &[IpNet],
 ) -> Vec<IpNet> {
-    let mut out: Vec<IpNet> = static_approved.iter().map(IpNet::trunc).collect();
+    let mut out: Vec<IpNet> = Vec::new();
+    for &sr in static_approved {
+        let tr = sr.trunc();
+        if (tr.prefix_len() == 0
+            || super::manifest::validate_non_exit_route(
+                tr,
+                manifest.raw.ipv4_pool,
+                manifest.raw.ipv6_pool,
+            )
+            .is_ok())
+            && !out.contains(&tr)
+        {
+            out.push(tr);
+        }
+    }
     for adv_raw in advertised {
-        if adv_raw.prefix_len() == 1 {
+        let adv = adv_raw.trunc();
+        if adv.prefix_len() > 0
+            && super::manifest::validate_non_exit_route(
+                adv,
+                manifest.raw.ipv4_pool,
+                manifest.raw.ipv6_pool,
+            )
+            .is_err()
+        {
             continue;
         }
-        let adv = adv_raw.trunc();
         if out.contains(&adv) {
             continue;
         }
@@ -299,8 +362,16 @@ pub fn compute_approved_routes(
                 .any(|(cidr_str, principals)| {
                     cidr_str
                         .parse::<IpNet>()
-                        .map(|n| n.trunc().contains(&adv))
-                        .unwrap_or(false)
+                        .ok()
+                        .and_then(|n| {
+                            super::manifest::validate_non_exit_route(
+                                n,
+                                manifest.raw.ipv4_pool,
+                                manifest.raw.ipv6_pool,
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|n| n.contains(&adv))
                         && principals.iter().any(|p| {
                             node_matches_identity_principal(manifest, node, p, &mut HashSet::new())
                                 .unwrap_or(false)
@@ -528,19 +599,14 @@ fn resolve_principal(
         });
     }
 
-    // Node name or user login
+    // Static node name or user login
     let mut nets = Vec::new();
     let mut ids = BTreeSet::new();
     let mut uids = BTreeSet::new();
-    let mut known_symbol = manifest.users.iter().any(|u| {
-        u.login_name.eq_ignore_ascii_case(token)
-            || u.login_name
-                .split('@')
-                .next()
-                .is_some_and(|lhs| lhs.eq_ignore_ascii_case(token))
-    });
+    let token_is_user = is_known_user_token(manifest, token);
+    let mut known_symbol = token_is_user;
     for n in nodes {
-        let by_name = n.name.eq_ignore_ascii_case(token);
+        let by_name = n.is_static && !token_is_user && n.name.eq_ignore_ascii_case(token);
         let by_user =
             n.tags.is_empty() && n.user_logins.iter().any(|l| l.eq_ignore_ascii_case(token));
         if by_name || by_user {
@@ -576,23 +642,32 @@ fn parse_proto_spec(
     proto: Option<&str>,
     has_specific_ports: bool,
 ) -> Result<Option<Vec<i32>>, String> {
-    let Some(raw) = proto.map(str::trim).filter(|s| !s.is_empty() && *s != "*") else {
+    let Some(raw) = proto.map(str::trim).filter(|s| !s.is_empty()) else {
         return if has_specific_ports {
             Ok(Some(vec![PROTO_TCP, PROTO_UDP]))
         } else {
             Ok(None)
         };
     };
+    if raw == "*" {
+        if has_specific_ports {
+            return Err(
+                "ACL proto '*' includes non-port protocols; use '*' as the destination port"
+                    .to_string(),
+            );
+        }
+        return Ok(Some((1..=255).collect()));
+    }
     let lower = raw.to_ascii_lowercase();
     let codes = match lower.as_str() {
         "tcp" => vec![PROTO_TCP],
         "udp" => vec![PROTO_UDP],
         "icmp" => vec![PROTO_ICMPV4, PROTO_ICMPV6],
         "icmpv4" => vec![PROTO_ICMPV4],
-        "icmpv6" => vec![PROTO_ICMPV6],
+        "icmpv6" | "ipv6-icmp" => vec![PROTO_ICMPV6],
         "igmp" => vec![PROTO_IGMP],
         "ipv4" | "ip-in-ip" => vec![PROTO_IPV4_IN_IPV4],
-        "ipv6" | "ipv6-icmp" => vec![PROTO_IPV6_IN_IPV4],
+        "ipv6" => vec![PROTO_IPV6_IN_IPV4],
         "gre" => vec![PROTO_GRE],
         "esp" => vec![PROTO_ESP],
         "ah" => vec![PROTO_AH],
@@ -716,6 +791,93 @@ fn connect_peers(
     }
 }
 
+fn collect_approved_subnet_excludes(
+    manifest: &ValidatedManifest,
+    nodes: &[PolicyNode],
+) -> Result<Vec<IpNet>, String> {
+    let mut subnets = Vec::new();
+    for route_str in manifest.raw.auto_approvers.routes.keys() {
+        let net: IpNet = route_str
+            .parse()
+            .map_err(|e| format!("invalid autoApprovers.routes CIDR '{route_str}': {e}"))?;
+        let tr = super::manifest::validate_non_exit_route(
+            net,
+            manifest.raw.ipv4_pool,
+            manifest.raw.ipv6_pool,
+        )
+        .map_err(|e| format!("autoApprovers.routes '{route_str}': {e}"))?;
+        if !subnets.contains(&tr) {
+            subnets.push(tr);
+        }
+    }
+    for n in nodes {
+        for &r in &n.approved_routes {
+            if r.prefix_len() > 0 && !subnets.contains(&r) {
+                subnets.push(r);
+            }
+        }
+    }
+    Ok(subnets)
+}
+
+fn compile_autogroup_self_network_rules(
+    nodes: &[PolicyNode],
+    src_node_ids: &BTreeSet<i64>,
+    ip_proto: &Option<Vec<i32>>,
+    port_ranges: &[WirePortRange],
+    per_node: &mut BTreeMap<i64, CompiledNodePolicy>,
+    global_rules: &mut Vec<WireFilterRule>,
+) {
+    let mut matched_src_by_uid: BTreeMap<i64, Vec<&PolicyNode>> = BTreeMap::new();
+    for n in nodes {
+        if src_node_ids.contains(&n.id) && n.tags.is_empty() && n.user_id > 0 {
+            matched_src_by_uid.entry(n.user_id).or_default().push(n);
+        }
+    }
+    for (uid, src_user_nodes) in matched_src_by_uid {
+        let dst_user_nodes: Vec<&PolicyNode> = nodes
+            .iter()
+            .filter(|n| n.tags.is_empty() && n.user_id == uid)
+            .collect();
+        let src_ids: BTreeSet<i64> = src_user_nodes.iter().map(|n| n.id).collect();
+        let dst_ids: BTreeSet<i64> = dst_user_nodes.iter().map(|n| n.id).collect();
+        connect_peers(per_node, &src_ids, &dst_ids);
+        let src_ips: Vec<String> = src_user_nodes
+            .iter()
+            .flat_map(|n| n.host_prefixes())
+            .map(|p| p.to_string())
+            .collect();
+        let dst_ips: Vec<String> = dst_user_nodes
+            .iter()
+            .flat_map(|n| n.host_prefixes())
+            .map(|p| p.to_string())
+            .collect();
+        if src_ips.is_empty() || dst_ips.is_empty() {
+            continue;
+        }
+        let mut dst_ports = Vec::with_capacity(dst_ips.len() * port_ranges.len());
+        for dip in &dst_ips {
+            for pr in port_ranges {
+                dst_ports.push(WireDstPort {
+                    ip: dip.clone(),
+                    ports: pr.clone(),
+                });
+            }
+        }
+        let net_rule = WireFilterRule::Network {
+            src_ips,
+            ip_proto: ip_proto.clone(),
+            dst_ports,
+        };
+        global_rules.push(net_rule.clone());
+        for &nid in &dst_ids {
+            if let Some(np) = per_node.get_mut(&nid) {
+                np.packet_filter.push(net_rule.clone());
+            }
+        }
+    }
+}
+
 /// Compile `manifest.raw.acls` and `manifest.raw.grants` over `nodes` into per-node peer visibility
 /// sets and per-recipient `MapResponse.PacketFilter` rules, plus the global ruleset for offline
 /// policy testing.
@@ -723,23 +885,21 @@ pub fn compile_policy(
     manifest: &ValidatedManifest,
     nodes: &[PolicyNode],
 ) -> Result<CompiledTailnetPolicy, String> {
-    let internet_nets = autogroup_internet_prefixes(manifest.raw.ipv4_pool, manifest.raw.ipv6_pool);
+    let subnet_excludes = collect_approved_subnet_excludes(manifest, nodes)?;
+    let internet_nets = autogroup_internet_prefixes(
+        manifest.raw.ipv4_pool,
+        manifest.raw.ipv6_pool,
+        &subnet_excludes,
+    );
     let mut per_node: BTreeMap<i64, CompiledNodePolicy> = nodes
         .iter()
         .map(|n| (n.id, CompiledNodePolicy::default()))
         .collect();
     let mut global_rules: Vec<WireFilterRule> = Vec::new();
+    let mut relay_visibility_pairs: Vec<(BTreeSet<i64>, BTreeSet<i64>)> = Vec::new();
 
-    // Validate autoApprovers route CIDRs and principals up front.
-    for (route_str, principals) in &manifest.raw.auto_approvers.routes {
-        let net: IpNet = route_str
-            .parse()
-            .map_err(|e| format!("invalid autoApprovers.routes CIDR '{route_str}': {e}"))?;
-        if net.prefix_len() == 1 {
-            return Err(format!(
-                "autoApprovers.routes '{route_str}' uses /1 split default; use autoApprovers.exitNode"
-            ));
-        }
+    // Validate autoApprovers principals up front (route CIDRs were validated in `collect_approved_subnet_excludes`).
+    for principals in manifest.raw.auto_approvers.routes.values() {
         for p in principals {
             drop(resolve_principal(
                 manifest,
@@ -781,7 +941,6 @@ pub fn compile_policy(
         let mut src_wildcard = false;
         let mut src_wire_ips: Vec<String> = Vec::new();
         let mut src_node_ids = BTreeSet::new();
-        let mut src_user_ids = BTreeSet::new();
         for s in &rule.src {
             let res = resolve_principal(
                 manifest,
@@ -793,7 +952,6 @@ pub fn compile_policy(
             )?;
             src_wildcard |= res.wildcard;
             src_node_ids.extend(res.matched_nodes);
-            src_user_ids.extend(res.matched_user_ids);
             for ip in res.wire_ips {
                 if !src_wire_ips.contains(&ip) {
                     src_wire_ips.push(ip);
@@ -815,42 +973,14 @@ pub fn compile_policy(
             let ip_proto = parse_proto_spec(rule.proto.as_deref(), has_specific_ports)?;
 
             if dst_target_raw.trim().eq_ignore_ascii_case("autogroup:self") {
-                for &uid in &src_user_ids {
-                    let user_nodes: Vec<&PolicyNode> = nodes
-                        .iter()
-                        .filter(|n| n.tags.is_empty() && n.user_id == uid)
-                        .collect();
-                    let ids: BTreeSet<i64> = user_nodes.iter().map(|n| n.id).collect();
-                    connect_peers(&mut per_node, &ids, &ids);
-                    let ips: Vec<String> = user_nodes
-                        .iter()
-                        .flat_map(|n| n.host_prefixes())
-                        .map(|p| p.to_string())
-                        .collect();
-                    if ips.is_empty() {
-                        continue;
-                    }
-                    let mut dst_ports = Vec::new();
-                    for ip in &ips {
-                        for pr in &port_ranges {
-                            dst_ports.push(WireDstPort {
-                                ip: ip.clone(),
-                                ports: pr.clone(),
-                            });
-                        }
-                    }
-                    let net_rule = WireFilterRule::Network {
-                        src_ips: ips,
-                        ip_proto: ip_proto.clone(),
-                        dst_ports,
-                    };
-                    global_rules.push(net_rule.clone());
-                    for &nid in &ids {
-                        if let Some(np) = per_node.get_mut(&nid) {
-                            np.packet_filter.push(net_rule.clone());
-                        }
-                    }
-                }
+                compile_autogroup_self_network_rules(
+                    nodes,
+                    &src_node_ids,
+                    &ip_proto,
+                    &port_ranges,
+                    &mut per_node,
+                    &mut global_rules,
+                );
                 continue;
             }
 
@@ -902,8 +1032,8 @@ pub fn compile_policy(
         }
     }
 
-    // 2. Compile `grants` (both L4 `ip` permissions and L7 `app` CapGrants, including
-    //    `tailscale.com/cap/relay` -> `tailscale.com/cap/relay-target` synthesis).
+    // 2. Compile `grants` per destination target so mixed `dst` arrays (`["tag:home", "autogroup:internet"]`)
+    //    route internet rules exclusively to exit nodes and peer rules exclusively to matched peers.
     for (idx, grant) in manifest.raw.grants.iter().enumerate() {
         if grant.src.is_empty() || grant.dst.is_empty() {
             return Err(format!(
@@ -948,13 +1078,69 @@ pub fn compile_policy(
             src_wire_ips = vec!["*".to_string()];
         }
 
-        let mut dst_wildcard = false;
-        let mut dst_internet = false;
-        let mut dst_wire_ips: Vec<String> = Vec::new();
-        let mut dst_concrete_nets: Vec<IpNet> = Vec::new();
-        let mut dst_node_ids = BTreeSet::new();
+        let mut parsed_grant_ips = Vec::with_capacity(grant.ip.len());
+        for ip_entry in &grant.ip {
+            parsed_grant_ips.push(parse_grant_ip_entry(ip_entry)?);
+        }
+
         for d in &grant.dst {
-            let res = resolve_principal(
+            if d.trim().eq_ignore_ascii_case("autogroup:self") {
+                for (ip_proto, port_ranges) in &parsed_grant_ips {
+                    compile_autogroup_self_network_rules(
+                        nodes,
+                        &src_node_ids,
+                        ip_proto,
+                        port_ranges,
+                        &mut per_node,
+                        &mut global_rules,
+                    );
+                }
+                if !grant.app.is_empty() {
+                    let mut matched_src_by_uid: BTreeMap<i64, Vec<&PolicyNode>> = BTreeMap::new();
+                    for n in nodes {
+                        if src_node_ids.contains(&n.id) && n.tags.is_empty() && n.user_id > 0 {
+                            matched_src_by_uid.entry(n.user_id).or_default().push(n);
+                        }
+                    }
+                    for (uid, src_user_nodes) in matched_src_by_uid {
+                        let dst_user_nodes: Vec<&PolicyNode> = nodes
+                            .iter()
+                            .filter(|n| n.tags.is_empty() && n.user_id == uid)
+                            .collect();
+                        let src_ids: BTreeSet<i64> = src_user_nodes.iter().map(|n| n.id).collect();
+                        let dst_ids: BTreeSet<i64> = dst_user_nodes.iter().map(|n| n.id).collect();
+                        connect_peers(&mut per_node, &src_ids, &dst_ids);
+                        let s_ips: Vec<String> = src_user_nodes
+                            .iter()
+                            .flat_map(|n| n.host_prefixes())
+                            .map(|p| p.to_string())
+                            .collect();
+                        let d_nets: Vec<IpNet> = dst_user_nodes
+                            .iter()
+                            .flat_map(|n| n.host_prefixes())
+                            .collect();
+                        if s_ips.is_empty() || d_nets.is_empty() {
+                            continue;
+                        }
+                        let app_rule = WireFilterRule::App {
+                            src_ips: s_ips,
+                            cap_grant: vec![WireCapGrant {
+                                dsts: d_nets,
+                                cap_map: grant.app.clone(),
+                            }],
+                        };
+                        global_rules.push(app_rule.clone());
+                        for &nid in &dst_ids {
+                            if let Some(np) = per_node.get_mut(&nid) {
+                                np.packet_filter.push(app_rule.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let dst_res = resolve_principal(
                 manifest,
                 nodes,
                 &internet_nets,
@@ -962,111 +1148,121 @@ pub fn compile_policy(
                 true,
                 &mut HashSet::new(),
             )?;
-            dst_wildcard |= res.wildcard;
-            dst_internet |= res.is_internet;
-            dst_node_ids.extend(res.matched_nodes);
-            for ip in res.wire_ips {
-                if !dst_wire_ips.contains(&ip) {
-                    dst_wire_ips.push(ip);
-                }
-            }
-            for cn in res.concrete_nets {
-                if !dst_concrete_nets.contains(&cn) {
-                    dst_concrete_nets.push(cn);
-                }
-            }
-        }
-        if dst_wildcard {
-            dst_wire_ips = vec!["*".to_string()];
-        }
-
-        connect_peers(&mut per_node, &src_node_ids, &dst_node_ids);
-
-        let dst_recipients: BTreeSet<i64> = if dst_wildcard {
-            nodes.iter().map(|n| n.id).collect()
-        } else if dst_internet {
-            nodes
-                .iter()
-                .filter(|n| n.is_exit_node())
-                .map(|n| n.id)
-                .collect()
-        } else {
-            dst_node_ids.clone()
-        };
-
-        for ip_entry in &grant.ip {
-            let (ip_proto, port_ranges) = parse_grant_ip_entry(ip_entry)?;
-            if src_wire_ips.is_empty() || dst_wire_ips.is_empty() {
-                continue;
-            }
-            let mut dst_ports = Vec::with_capacity(dst_wire_ips.len() * port_ranges.len());
-            for dip in &dst_wire_ips {
-                for pr in &port_ranges {
-                    dst_ports.push(WireDstPort {
-                        ip: dip.clone(),
-                        ports: pr.clone(),
-                    });
-                }
-            }
-            let net_rule = WireFilterRule::Network {
-                src_ips: src_wire_ips.clone(),
-                ip_proto,
-                dst_ports,
+            let dst_wire_ips = if dst_res.wildcard {
+                vec!["*".to_string()]
+            } else {
+                dst_res.wire_ips
             };
-            global_rules.push(net_rule.clone());
-            for &rid in &dst_recipients {
-                if let Some(np) = per_node.get_mut(&rid) {
-                    np.packet_filter.push(net_rule.clone());
-                }
-            }
-        }
 
-        if !grant.app.is_empty() && !src_wire_ips.is_empty() && !dst_concrete_nets.is_empty() {
-            let app_rule = WireFilterRule::App {
-                src_ips: src_wire_ips.clone(),
-                cap_grant: vec![WireCapGrant {
-                    dsts: dst_concrete_nets.clone(),
-                    cap_map: grant.app.clone(),
-                }],
+            connect_peers(&mut per_node, &src_node_ids, &dst_res.matched_nodes);
+
+            let dst_recipients: BTreeSet<i64> = if dst_res.wildcard {
+                nodes.iter().map(|n| n.id).collect()
+            } else if dst_res.is_internet {
+                nodes
+                    .iter()
+                    .filter(|n| n.is_exit_node())
+                    .map(|n| n.id)
+                    .collect()
+            } else {
+                dst_res.matched_nodes.clone()
             };
-            global_rules.push(app_rule.clone());
-            for &rid in &dst_recipients {
-                if let Some(np) = per_node.get_mut(&rid) {
-                    np.packet_filter.push(app_rule.clone());
+
+            for (ip_proto, port_ranges) in &parsed_grant_ips {
+                if src_wire_ips.is_empty() || dst_wire_ips.is_empty() {
+                    continue;
+                }
+                let mut dst_ports = Vec::with_capacity(dst_wire_ips.len() * port_ranges.len());
+                for dip in &dst_wire_ips {
+                    for pr in port_ranges {
+                        dst_ports.push(WireDstPort {
+                            ip: dip.clone(),
+                            ports: pr.clone(),
+                        });
+                    }
+                }
+                let net_rule = WireFilterRule::Network {
+                    src_ips: src_wire_ips.clone(),
+                    ip_proto: ip_proto.clone(),
+                    dst_ports,
+                };
+                global_rules.push(net_rule.clone());
+                for &rid in &dst_recipients {
+                    if let Some(np) = per_node.get_mut(&rid) {
+                        np.packet_filter.push(net_rule.clone());
+                    }
                 }
             }
 
-            // Synthesize `tailscale.com/cap/relay-target` for relay clients and ensure peer
-            // visibility so clients discover `dst` as an authorized UDP Peer Relay server.
-            if let Some(relay_vals) = grant.app.get(CAP_RELAY) {
-                let relay_server_src_ips: Vec<String> =
-                    dst_concrete_nets.iter().map(ToString::to_string).collect();
-                if !relay_server_src_ips.is_empty() && !src_concrete_nets.is_empty() {
-                    let mut target_map = BTreeMap::new();
-                    target_map.insert(CAP_RELAY_TARGET.to_string(), relay_vals.clone());
-                    let synth_target_rule = WireFilterRule::App {
-                        src_ips: relay_server_src_ips,
-                        cap_grant: vec![WireCapGrant {
-                            dsts: src_concrete_nets,
-                            cap_map: target_map,
-                        }],
-                    };
-                    global_rules.push(synth_target_rule.clone());
-                    let client_recipients: BTreeSet<i64> = if src_wildcard {
-                        nodes.iter().map(|n| n.id).collect()
-                    } else {
-                        src_node_ids.clone()
-                    };
-                    for rid in client_recipients {
-                        if let Some(np) = per_node.get_mut(&rid) {
-                            np.packet_filter.push(synth_target_rule.clone());
-                            // Also deliver the forward `cap/relay` rule so either lookup direction
-                            // succeeds identically on Go Tailscale and `keelscaled`.
-                            if !dst_recipients.contains(&rid) {
-                                np.packet_filter.push(app_rule.clone());
+            if !grant.app.is_empty()
+                && !src_wire_ips.is_empty()
+                && !dst_res.concrete_nets.is_empty()
+            {
+                let app_rule = WireFilterRule::App {
+                    src_ips: src_wire_ips.clone(),
+                    cap_grant: vec![WireCapGrant {
+                        dsts: dst_res.concrete_nets.clone(),
+                        cap_map: grant.app.clone(),
+                    }],
+                };
+                global_rules.push(app_rule.clone());
+                for &rid in &dst_recipients {
+                    if let Some(np) = per_node.get_mut(&rid) {
+                        np.packet_filter.push(app_rule.clone());
+                    }
+                }
+
+                if let Some(relay_vals) = grant.app.get(CAP_RELAY) {
+                    relay_visibility_pairs
+                        .push((src_node_ids.clone(), dst_res.matched_nodes.clone()));
+                    let relay_server_src_ips: Vec<String> = dst_res
+                        .concrete_nets
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    if !relay_server_src_ips.is_empty() && !src_concrete_nets.is_empty() {
+                        let mut target_map = BTreeMap::new();
+                        target_map.insert(CAP_RELAY_TARGET.to_string(), relay_vals.clone());
+                        let synth_target_rule = WireFilterRule::App {
+                            src_ips: relay_server_src_ips,
+                            cap_grant: vec![WireCapGrant {
+                                dsts: src_concrete_nets.clone(),
+                                cap_map: target_map,
+                            }],
+                        };
+                        global_rules.push(synth_target_rule.clone());
+                        let client_recipients: BTreeSet<i64> = if src_wildcard {
+                            nodes.iter().map(|n| n.id).collect()
+                        } else {
+                            src_node_ids.clone()
+                        };
+                        for rid in client_recipients {
+                            if let Some(np) = per_node.get_mut(&rid) {
+                                np.packet_filter.push(synth_target_rule.clone());
+                                if !dst_recipients.contains(&rid) {
+                                    np.packet_filter.push(app_rule.clone());
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Ensure UDP Peer Relay servers and every peer already visible to an authorized relay client
+    // are mutually visible in `Peers` (so `RelayAllocAuthorizer` and `CallMeMaybeVia` succeed even
+    // on asymmetric initiator->target grants) without leaking transitive visibility between
+    // unrelated relay clients sharing the same relay server.
+    if !relay_visibility_pairs.is_empty() {
+        let pre_relay_visible: BTreeMap<i64, BTreeSet<i64>> = per_node
+            .iter()
+            .map(|(&id, np)| (id, np.visible_peer_ids.clone()))
+            .collect();
+        for (relay_srcs, relay_servers) in relay_visibility_pairs {
+            for &s in &relay_srcs {
+                if let Some(targets_of_s) = pre_relay_visible.get(&s) {
+                    connect_peers(&mut per_node, targets_of_s, &relay_servers);
                 }
             }
         }
@@ -1085,6 +1281,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
         .map(|sn| {
             let mut pn = PolicyNode {
                 id: sn.id,
+                is_static: true,
                 name: sn.name.clone(),
                 user_id: sn.user_id,
                 user_logins: user_logins_for(manifest, sn.user_id),
@@ -1104,6 +1301,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
     // static node — allowing `keel-control check` to validate pure policy HuJSON files and
     // pre-enrollment GitOps manifests directly.
     let mut used_v4: HashSet<Ipv4Addr> = nodes.iter().map(|n| n.ipv4).collect();
+    let mut used_v6: HashSet<Ipv6Addr> = nodes.iter().filter_map(|n| n.ipv6).collect();
     used_v4.insert(Ipv4Addr::new(100, 100, 100, 100));
     let mut next_synth_id: i64 = nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1000;
     let mut next_offset: u32 = 1;
@@ -1115,7 +1313,10 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
                 .saturating_add(0x003f_0000)
                 .wrapping_add(next_offset);
             next_offset = next_offset.saturating_add(1);
-            let ip = if cand_u32 > base_u32 && cand_u32 < bcast_u32 {
+            let ip = if cand_u32 > base_u32
+                && cand_u32 < bcast_u32
+                && !super::manifest::is_reserved_tailnet_v4(Ipv4Addr::from(cand_u32))
+            {
                 Ipv4Addr::from(cand_u32)
             } else {
                 Ipv4Addr::new(
@@ -1129,6 +1330,26 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
                 return ip;
             }
         }
+    };
+    let synth_v6_pool = manifest
+        .raw
+        .ipv6_pool
+        .unwrap_or_else(super::manifest::default_ula_v6_pool)
+        .trunc();
+    let base_v6 = u128::from(synth_v6_pool.network());
+    let mut next_v6_offset: u128 = 0x1000;
+    let mut alloc_synth_v6 = || -> Option<Ipv6Addr> {
+        for _ in 0..65_535 {
+            next_v6_offset = next_v6_offset.saturating_add(1);
+            let cand = Ipv6Addr::from(base_v6.wrapping_add(next_v6_offset));
+            if synth_v6_pool.contains(&cand)
+                && !super::manifest::is_invalid_tailnet_v6(cand)
+                && used_v6.insert(cand)
+            {
+                return Some(cand);
+            }
+        }
+        None
     };
 
     let mut referenced_tags: BTreeSet<String> = manifest.raw.tag_owners.keys().cloned().collect();
@@ -1169,6 +1390,15 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
             }
         }
     }
+    for grant in &manifest.raw.grants {
+        for entry in grant.src.iter().chain(grant.dst.iter()) {
+            if entry.starts_with("tag:") {
+                referenced_tags.insert(entry.clone());
+            } else if entry.contains('@') {
+                referenced_users.insert(entry.clone());
+            }
+        }
+    }
     for t in &manifest.raw.tests {
         if t.src.starts_with("tag:") {
             referenced_tags.insert(t.src.clone());
@@ -1195,11 +1425,12 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
             next_synth_id += 1;
             nodes.push(PolicyNode {
                 id: next_synth_id,
+                is_static: true,
                 name: format!("synth-{}", tag.trim_start_matches("tag:")),
                 user_id: 0,
                 user_logins: Vec::new(),
                 ipv4: alloc_synth_v4(),
-                ipv6: None,
+                ipv6: alloc_synth_v6(),
                 tags: vec![tag],
                 approved_routes: Vec::new(),
             });
@@ -1229,16 +1460,18 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
             let mut logins = vec![lower.clone()];
             if let Some((lhs, _)) = lower.split_once('@')
                 && !lhs.is_empty()
+                && unambiguous_user_lhs(manifest, lhs)
             {
                 logins.push(lhs.to_string());
             }
             nodes.push(PolicyNode {
                 id: next_synth_id,
+                is_static: true,
                 name: format!("synth-user-{next_synth_id}"),
                 user_id: uid,
                 user_logins: logins,
                 ipv4: alloc_synth_v4(),
-                ipv6: None,
+                ipv6: alloc_synth_v6(),
                 tags: Vec::new(),
                 approved_routes: Vec::new(),
             });
@@ -1303,6 +1536,64 @@ fn test_protos_for(proto_opt: Option<&str>) -> Result<Vec<ts_packetfilter::IpPro
     }
 }
 
+fn exact_sample_ports(pr: &WirePortRange, rules: &[WireFilterRule]) -> Vec<u16> {
+    if pr.first == pr.last {
+        return vec![pr.first];
+    }
+    let lo = pr.first.max(1);
+    let hi = pr.last;
+    if lo > hi {
+        return vec![pr.first];
+    }
+    let mut pts = BTreeSet::new();
+    pts.insert(lo);
+    pts.insert(hi);
+    for rule in rules {
+        if let WireFilterRule::Network { dst_ports, .. } = rule {
+            for dp in dst_ports {
+                let a = dp.ports.first.max(1);
+                let b = dp.ports.last;
+                for cand in [a, b, a.saturating_sub(1).max(1), b.saturating_add(1)] {
+                    if cand >= lo && cand <= hi {
+                        pts.insert(cand);
+                    }
+                }
+            }
+        }
+    }
+    pts.into_iter().collect()
+}
+
+fn build_bart_filter(
+    rules: &[WireFilterRule],
+) -> Result<ts_packetfilter::bart::BartFilter, String> {
+    let wire_json = serde_json::to_string(rules)
+        .map_err(|e| format!("serialize compiled PacketFilter JSON: {e}"))?;
+    let parsed_wire: Vec<ts_packetfilter::wire::FilterRule<'_>> = serde_json::from_str(&wire_json)
+        .map_err(|e| format!("ts_packetfilter wire round-trip failed: {e}"))?;
+    let mut storage = ts_packetfilter::bart::BartFilter::default();
+    ts_packetfilter::serde_state::convert_and_apply_update(
+        &mut storage,
+        Some(&parsed_wire),
+        &BTreeMap::new(),
+    );
+    Ok(storage)
+}
+
+fn direct_owner_nodes_for_ip(nodes: &[PolicyNode], ip: IpAddr) -> Vec<i64> {
+    let ip_net = IpNet::from(ip);
+    nodes
+        .iter()
+        .filter(|n| {
+            n.host_prefixes().contains(&ip_net)
+                || n.approved_routes
+                    .iter()
+                    .any(|r| r.prefix_len() > 0 && r.contains(&ip_net))
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
 /// Compile ACLs & grants, round-trip wire JSON through `ts_packetfilter::wire::FilterRule` into
 /// `ts_packetfilter::bart::BartFilter`, and execute all declarative `tests` in `validated`.
 pub fn check_manifest_with_summary(
@@ -1310,21 +1601,19 @@ pub fn check_manifest_with_summary(
 ) -> Result<PolicyCheckSummary, String> {
     let nodes = build_offline_policy_nodes(validated);
     let compiled = compile_policy(validated, &nodes)?;
+    let storage = build_bart_filter(&compiled.global_rules)?;
 
-    let wire_json = serde_json::to_string(&compiled.global_rules)
-        .map_err(|e| format!("serialize compiled PacketFilter JSON: {e}"))?;
-    let parsed_wire: Vec<ts_packetfilter::wire::FilterRule<'_>> = serde_json::from_str(&wire_json)
-        .map_err(|e| format!("ts_packetfilter wire round-trip failed: {e}"))?;
+    let mut per_node_filters: BTreeMap<i64, ts_packetfilter::bart::BartFilter> = BTreeMap::new();
+    for (&nid, np) in &compiled.per_node {
+        per_node_filters.insert(nid, build_bart_filter(&np.packet_filter)?);
+    }
 
-    let mut storage = ts_packetfilter::bart::BartFilter::default();
-    ts_packetfilter::serde_state::convert_and_apply_update(
-        &mut storage,
-        Some(&parsed_wire),
-        &BTreeMap::new(),
+    let subnet_excludes = collect_approved_subnet_excludes(validated, &nodes)?;
+    let internet_nets = autogroup_internet_prefixes(
+        validated.raw.ipv4_pool,
+        validated.raw.ipv6_pool,
+        &subnet_excludes,
     );
-
-    let internet_nets =
-        autogroup_internet_prefixes(validated.raw.ipv4_pool, validated.raw.ipv6_pool);
     let mut assertions_checked = 0usize;
 
     for (t_idx, test_case) in validated.raw.tests.iter().enumerate() {
@@ -1340,17 +1629,16 @@ pub fn check_manifest_with_summary(
             })?;
             let (port_ranges, _) = parse_port_ranges(port_str)?;
             let dst_ips = resolve_test_ips(validated, &nodes, &internet_nets, dst_host)?;
+            let mut target_assertions = 0usize;
             for &src in &src_ips {
+                let src_owners = direct_owner_nodes_for_ip(&nodes, src);
                 for &dst in &dst_ips {
                     if src.is_ipv4() != dst.is_ipv4() {
                         continue;
                     }
+                    let dst_owners = direct_owner_nodes_for_ip(&nodes, dst);
                     for pr in &port_ranges {
-                        let sample_ports = if pr.first == pr.last {
-                            vec![pr.first]
-                        } else {
-                            vec![pr.first.max(1), pr.last]
-                        };
+                        let sample_ports = exact_sample_ports(pr, &compiled.global_rules);
                         for port in sample_ports {
                             for &ip_proto in &protos {
                                 if (ip_proto == ts_packetfilter::IpProto::ICMP && src.is_ipv6())
@@ -1359,6 +1647,7 @@ pub fn check_manifest_with_summary(
                                 {
                                     continue;
                                 }
+                                target_assertions += 1;
                                 assertions_checked += 1;
                                 let pkt = ts_packetfilter::PacketInfo {
                                     src,
@@ -1374,10 +1663,40 @@ pub fn check_manifest_with_summary(
                                         test_case.src
                                     ));
                                 }
+                                for &dst_nid in &dst_owners {
+                                    if let Some(nf) = per_node_filters.get(&dst_nid)
+                                        && !nf.can_access(&pkt, [])
+                                    {
+                                        return Err(format!(
+                                            "ACL test #{} FAILED: per-node PacketFilter on node {dst_nid} denied '{}' ({src}) -> '{accept_dst}' ({dst}:{port}, proto={ip_proto:?})",
+                                            t_idx + 1,
+                                            test_case.src
+                                        ));
+                                    }
+                                    if let Some(np) = compiled.per_node.get(&dst_nid) {
+                                        for &src_nid in &src_owners {
+                                            if src_nid != dst_nid
+                                                && !np.visible_peer_ids.contains(&src_nid)
+                                            {
+                                                return Err(format!(
+                                                    "ACL test #{} FAILED: source node {src_nid} is missing from visible_peer_ids of destination node {dst_nid}",
+                                                    t_idx + 1
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            }
+            if target_assertions == 0 {
+                return Err(format!(
+                    "ACL test #{} FAILED: accept target '{}' -> '{accept_dst}' evaluated 0 compatible IP/protocol pairs",
+                    t_idx + 1,
+                    test_case.src
+                ));
             }
         }
 
@@ -1390,17 +1709,15 @@ pub fn check_manifest_with_summary(
             })?;
             let (port_ranges, _) = parse_port_ranges(port_str)?;
             let dst_ips = resolve_test_ips(validated, &nodes, &internet_nets, dst_host)?;
+            let mut target_assertions = 0usize;
             for &src in &src_ips {
                 for &dst in &dst_ips {
                     if src.is_ipv4() != dst.is_ipv4() {
                         continue;
                     }
+                    let dst_owners = direct_owner_nodes_for_ip(&nodes, dst);
                     for pr in &port_ranges {
-                        let sample_ports = if pr.first == pr.last {
-                            vec![pr.first]
-                        } else {
-                            vec![pr.first.max(1), pr.last]
-                        };
+                        let sample_ports = exact_sample_ports(pr, &compiled.global_rules);
                         for port in sample_ports {
                             for &ip_proto in &protos {
                                 if (ip_proto == ts_packetfilter::IpProto::ICMP && src.is_ipv6())
@@ -1409,6 +1726,7 @@ pub fn check_manifest_with_summary(
                                 {
                                     continue;
                                 }
+                                target_assertions += 1;
                                 assertions_checked += 1;
                                 let pkt = ts_packetfilter::PacketInfo {
                                     src,
@@ -1424,10 +1742,28 @@ pub fn check_manifest_with_summary(
                                         test_case.src
                                     ));
                                 }
+                                for &dst_nid in &dst_owners {
+                                    if let Some(nf) = per_node_filters.get(&dst_nid)
+                                        && nf.can_access(&pkt, [])
+                                    {
+                                        return Err(format!(
+                                            "ACL test #{} FAILED: per-node PacketFilter on node {dst_nid} accepted '{}' ({src}) -> '{deny_dst}' ({dst}:{port}, proto={ip_proto:?})",
+                                            t_idx + 1,
+                                            test_case.src
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            }
+            if target_assertions == 0 {
+                return Err(format!(
+                    "ACL test #{} FAILED: deny target '{}' -> '{deny_dst}' evaluated 0 compatible IP/protocol pairs",
+                    t_idx + 1,
+                    test_case.src
+                ));
             }
         }
     }

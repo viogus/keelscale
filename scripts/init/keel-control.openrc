@@ -1,0 +1,75 @@
+#!/sbin/openrc-run
+
+name="keel-control"
+description="Keelscale zero-database declarative TS2021 control plane"
+command="/usr/local/bin/keel-control"
+procname="keel-control"
+: "${keel_control_manifest:=/etc/keelscale/tailnet.hujson}"
+: "${keel_control_listen:=[::]:8443}"
+: "${keel_control_cert:=/etc/keelscale/certs/control.example.net.crt}"
+: "${keel_control_key:=/etc/keelscale/certs/control.example.net.key}"
+: "${keel_control_noise_key:=/var/lib/keelscale/control-noise.key}"
+: "${keel_control_extra_args:=}"
+command_args="serve --manifest \"${keel_control_manifest}\" --listen \"${keel_control_listen}\" --cert-path \"${keel_control_cert}\" --key-path \"${keel_control_key}\" --noise-key-path \"${keel_control_noise_key}\" ${keel_control_extra_args}"
+command_background="yes"
+pidfile="/run/keel-control.pid"
+output_log="/var/log/keel-control.log"
+error_log="/var/log/keel-control.err"
+extra_commands="checkconfig"
+extra_started_commands="reload"
+
+depend() {
+    need net
+}
+
+keel_control_is_shared_dir() {
+    case "$1" in
+        ""|"/"|"/etc"|"/var"|"/var/db"|"/var/lib"|"/var/log"|"/var/run"|"/run"|"/tmp"|"/var/tmp"|"/usr"|"/usr/local"|"/usr/local/etc")
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+checkconfig() {
+    ebegin "Validating ${name} manifest (${keel_control_manifest})"
+    "${command}" check --manifest "${keel_control_manifest}" >/dev/null
+    eend $?
+}
+
+start_pre() {
+    noise_dir=$(dirname "${keel_control_noise_key}")
+    if keel_control_is_shared_dir "${noise_dir}" || [ -L "${noise_dir}" ]; then
+        eerror "Refusing shared or symlinked noise-key directory '${noise_dir}'"
+        return 1
+    fi
+    checkpath --directory --mode 0700 "${noise_dir}"
+    for logf in "${output_log}" "${error_log}"; do
+        log_dir=$(dirname "$logf")
+        if [ -L "$log_dir" ] || [ -L "$logf" ]; then
+            eerror "Refusing symlinked log path '$logf'"
+            return 1
+        fi
+        checkpath --file --mode 0600 "$logf" || return 1
+        if [ -f "$logf" ] && [ ! -L "$logf" ] && [ "$(wc -c < "$logf")" -gt 5242880 ]; then
+            (
+                umask 077
+                tmp=$(mktemp "${logf}.XXXXXX") && \
+                    tail -c 1048576 "$logf" > "$tmp" && \
+                    chmod 0600 "$tmp" && \
+                    [ ! -L "$logf" ] && \
+                    mv -f "$tmp" "$logf" || rm -f "${tmp:-}"
+            )
+        fi
+    done
+    checkconfig || return 1
+}
+
+reload() {
+    checkconfig || return 1
+    ebegin "Reloading ${name} TLS certificate and tailnet manifest"
+    start-stop-daemon --signal HUP --exec "${command}" --name "${procname}" --pidfile "${pidfile}"
+    eend $?
+}

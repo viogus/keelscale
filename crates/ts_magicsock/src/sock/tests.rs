@@ -1049,8 +1049,12 @@ async fn is_pingable_candidate_rejects_forbidden_classes() {
         "10.0.0.5:41641",        // RFC1918 (10/8)
         "172.16.3.4:41641",      // RFC1918 (172.16/12)
         "192.168.1.1:41641",     // RFC1918 (192.168/16)
-        "[::1]:41641",           // IPv6 loopback (gate off: dropped)
-        "[2001:db8::1]:41641",   // IPv6 GUA (gate off: still dropped)
+        "100.64.0.1:41641",      // RFC6598 CGNAT / Tailscale overlay
+        "100.100.100.200:41641", // RFC6598 CGNAT / cloud metadata
+        "240.0.0.1:41641",       // reserved Class E
+        "[::ffff:100.64.0.1]:41641",
+        "[::1]:41641",         // IPv6 loopback (gate off: dropped)
+        "[2001:db8::1]:41641", // IPv6 GUA (gate off: still dropped)
     ];
     for s in forbidden {
         let addr: SocketAddr = s.parse().unwrap();

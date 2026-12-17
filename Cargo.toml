@@ -35,7 +35,7 @@ exclude = ["vendor/idna_adapter"]
 edition = "2024"
 license = "BSD-3-Clause"
 publish = false
-version = "0.8.9"
+version = "0.9.0"
 repository = "https://github.com/viogus/keelscale"
 rust-version = "1.100"
 

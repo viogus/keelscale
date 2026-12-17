@@ -109,6 +109,15 @@ fn offline_policy_checker_passes_repo_acl_example_and_catches_failed_assertions(
     assert!(summary_text.contains("manifest ok:"), "{summary_text}");
     assert!(summary_text.contains("tests=4"), "{summary_text}");
 
+    let tailnet_example_path = repo_root.join("packaging/keel-control/tailnet.example.hujson");
+    let tailnet_summary = execute_check(&tailnet_example_path, false)
+        .expect("tailnet.example.hujson must pass keel-control check");
+    assert!(
+        tailnet_summary.contains("manifest ok: domain=ts.example.net static_nodes=4"),
+        "{tailnet_summary}"
+    );
+    assert!(tailnet_summary.contains("tests=2"), "{tailnet_summary}");
+
     // Flipping a denied port (`tag:vps:80`) into `accept` must fail `keel-control check` loudly.
     let broken = r#"{
         "domain": "policy.example.net",
@@ -175,6 +184,7 @@ fn relay_capability_grant_synthesizes_relay_target_and_roundtrips_packetfilter()
         .iter()
         .map(|sn| super::policy::PolicyNode {
             id: sn.id,
+            is_static: true,
             name: sn.name.clone(),
             user_id: sn.user_id,
             user_logins: user_logins_for(&validated, sn.user_id),
@@ -625,4 +635,202 @@ async fn ts2021_e2e_static_zero_reauth_bootstrap_sighup_reload_and_ha_failover()
 
     let _ = handle.shutdown_tx.send(true);
     drop(tokio::time::timeout(Duration::from_secs(3), handle.join).await);
+}
+
+#[test]
+fn security_regressions_wire_derp_route_clamping_relay_visibility_and_machine_binding() {
+    // 1. `WireDerpMap` must serialize lowerCamel `"omitDefaultRegions"` matching Go Tailscale & `ts_control_serde::DerpMap`.
+    let dm = super::wire::WireDerpMap {
+        omit_default_regions: true,
+        regions: Default::default(),
+    };
+    let dm_json = serde_json::to_string(&dm).unwrap();
+    assert!(
+        dm_json.contains("\"omitDefaultRegions\":true"),
+        "expected lowerCamel omitDefaultRegions: {dm_json}"
+    );
+    let parsed_dm: ts_control_serde::DerpMap = serde_json::from_str(&dm_json).unwrap();
+    assert!(parsed_dm.omit_default_regions);
+
+    // 2. Non-exit routes overlapping tailnet pools, MagicDNS, or cloud IMDS must be rejected.
+    for bad_route in [
+        "100.64.0.4/32",
+        "100.100.100.100/32",
+        "169.254.169.254/32",
+        "fd7a:115c:a1e0::4/128",
+        "0.0.0.0/1",
+    ] {
+        let bad_hujson = format!(
+            r#"{{
+                "domain": "clamp.example.net",
+                "autoApprovers": {{ "routes": {{ "{bad_route}": ["tag:home"] }} }},
+                "tagOwners": {{ "tag:home": ["admin@example.net"] }},
+                "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+            }}"#
+        );
+        assert!(
+            TailnetManifest::parse_and_validate(&bad_hujson).is_err(),
+            "route '{bad_route}' must be rejected"
+        );
+    }
+
+    // 3. Exact port-range sampling in `keel-control check` must catch interior port 22 leaks on `deny: ["tag:vps:*"]`
+    //    and validate `ipv6-icmp` as protocol 58 (ICMPv6).
+    let interior_leak = r#"{
+        "domain": "ports.example.net",
+        "tagOwners": { "tag:guest": ["admin@example.net"], "tag:vps": ["admin@example.net"] },
+        "acls": [{ "src": ["tag:guest"], "dst": ["tag:vps:22"] }],
+        "tests": [{ "src": "tag:guest", "deny": ["tag:vps:*"] }]
+    }"#;
+    assert!(
+        TailnetManifest::parse_and_validate(interior_leak).is_err(),
+        "interior open port 22 must fail wildcard deny test"
+    );
+
+    let icmpv6_ok = r#"{
+        "domain": "icmp6.example.net",
+        "ipv6_pool": "fd7a:115c:a1e0::/48",
+        "tagOwners": { "tag:a": ["admin@example.net"], "tag:b": ["admin@example.net"] },
+        "acls": [{ "proto": "ipv6-icmp", "src": ["tag:a"], "dst": ["tag:b:*"] }],
+        "tests": [{ "proto": "icmpv6", "src": "tag:a", "accept": ["tag:b:*"] }]
+    }"#;
+    assert!(
+        TailnetManifest::parse_and_validate(icmpv6_ok).is_ok(),
+        "ipv6-icmp must compile to ICMPv6 (58)"
+    );
+
+    // 4. Asymmetric `tailscale.com/cap/relay`: initiator `client` -> `server` + `client` -> `relay` (`cap/relay`)
+    //    must make `server` and `relay` mutually visible without leaking visibility to unrelated `other-client`.
+    let k1 = NodeState::generate();
+    let k2 = NodeState::generate();
+    let k3 = NodeState::generate();
+    let k4 = NodeState::generate();
+    let relay_hujson = format!(
+        r#"{{
+            "domain": "asym-relay.example.net",
+            "nodes": [
+                {{ "id": 1, "name": "client-a", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:client-a"] }},
+                {{ "id": 2, "name": "server-b", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.2", "tags": ["tag:server-b"] }},
+                {{ "id": 3, "name": "relay-r",  "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.3", "tags": ["tag:relay"] }},
+                {{ "id": 4, "name": "client-x", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.4", "tags": ["tag:client-x"] }}
+            ],
+            "acls": [
+                {{ "src": ["tag:client-a"], "dst": ["tag:server-b:443"] }}
+            ],
+            "grants": [
+                {{ "src": ["tag:client-a", "tag:client-x"], "dst": ["tag:relay"], "app": {{ "tailscale.com/cap/relay": [{{}}] }} }}
+            ]
+        }}"#,
+        k1.node_keys.public,
+        k1.machine_keys.public,
+        k2.node_keys.public,
+        k2.machine_keys.public,
+        k3.node_keys.public,
+        k3.machine_keys.public,
+        k4.node_keys.public,
+        k4.machine_keys.public,
+    );
+    let val_relay = TailnetManifest::parse_and_validate(&relay_hujson).expect("valid asym relay");
+    let st = super::state::ControlState::new(val_relay.clone(), None).expect("state");
+    let mut seen_r = std::collections::BTreeSet::new();
+    let relay_map = st
+        .build_map_response_for(3, &mut seen_r)
+        .expect("relay map");
+    let relay_peer_ids: Vec<i64> = relay_map
+        .peers
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(
+        relay_peer_ids.contains(&2),
+        "relay must see server-b for 0x08 authorizer"
+    );
+    let mut seen_x = std::collections::BTreeSet::new();
+    let x_map = st
+        .build_map_response_for(4, &mut seen_x)
+        .expect("client-x map");
+    let x_peer_ids: Vec<i64> = x_map
+        .peers
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(
+        !x_peer_ids.contains(&1) && !x_peer_ids.contains(&2),
+        "unrelated relay client-x must not gain visibility into client-a or server-b: {x_peer_ids:?}"
+    );
+
+    // 5. Cross-node `OldNodeKey` takeover & unpinned static-node unauthenticated TOFU must fail closed.
+    let unpinned = NodeState::generate();
+    let attacker = NodeState::generate();
+    let guest_secret = "keel-bootstrap-fixture-guest-lowpriv";
+    let guest_hash = sha256_hex(guest_secret);
+    let takeover_hujson = format!(
+        r#"{{
+            "domain": "authz.example.net",
+            "nodes": [
+                {{ "id": 1, "name": "pinned-admin", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:admin"] }},
+                {{ "id": 2, "name": "unpinned-admin", "node_key": "{}", "ipv4": "100.64.0.2", "tags": ["tag:admin"] }}
+            ],
+            "bootstrap_keys": [
+                {{ "name": "guest", "key_sha256": "{guest_hash}", "tags": ["tag:guest"] }}
+            ],
+            "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        k1.node_keys.public, k1.machine_keys.public, unpinned.node_keys.public,
+    );
+    let val_authz = TailnetManifest::parse_and_validate(&takeover_hujson).unwrap();
+    let authz_state = super::state::ControlState::new(val_authz, None).unwrap();
+
+    // Unauthenticated TOFU on unpinned static node must be rejected.
+    let (tofu_resp, _) = authz_state.handle_register(
+        attacker.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(unpinned.node_keys.public),
+            old_node_key: None,
+            auth: None,
+            expiry: None,
+            followup: None,
+            hostinfo: None,
+            ephemeral: false,
+        },
+    );
+    assert!(!tofu_resp.machine_authorized);
+
+    // Low-privilege `tag:guest` bootstrap key must NOT bind or rotate `tag:admin` static nodes.
+    let (mismatch_bk_resp, _) = authz_state.handle_register(
+        attacker.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(unpinned.node_keys.public),
+            old_node_key: None,
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: guest_secret.to_string(),
+            }),
+            expiry: None,
+            followup: None,
+            hostinfo: None,
+            ephemeral: false,
+        },
+    );
+    assert!(!mismatch_bk_resp.machine_authorized);
+
+    let (rot_static_resp, _) = authz_state.handle_register(
+        attacker.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(attacker.node_keys.public),
+            old_node_key: Some(unpinned.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: guest_secret.to_string(),
+            }),
+            expiry: None,
+            followup: None,
+            hostinfo: None,
+            ephemeral: false,
+        },
+    );
+    assert!(!rot_static_resp.machine_authorized);
 }

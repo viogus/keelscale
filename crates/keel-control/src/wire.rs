@@ -315,7 +315,7 @@ pub struct WireDerpRegion {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct WireDerpMap {
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(rename = "omitDefaultRegions", skip_serializing_if = "is_false")]
     pub omit_default_regions: bool,
     pub regions: BTreeMap<u32, WireDerpRegion>,
 }
@@ -451,13 +451,22 @@ impl WireMapResponse {
 
     pub fn ha_ping_frame(probe_id: &str, external_base_url: Option<&str>) -> Self {
         let (url, url_is_noise) = match external_base_url {
-            Some(base) => (
-                format!(
-                    "{}/machine/ping-response?id={probe_id}",
-                    base.trim_end_matches('/')
-                ),
-                false,
-            ),
+            Some(base) => {
+                let built = url::Url::parse(base).ok().map(|mut u| {
+                    let prefix = u.path().trim_end_matches('/');
+                    u.set_path(&format!("{prefix}/machine/ping-response"));
+                    u.set_query(Some(&format!("id={probe_id}")));
+                    u.set_fragment(None);
+                    u.to_string()
+                });
+                match built {
+                    Some(u) => (u, false),
+                    None => (
+                        format!("http://unused/machine/ping-response?id={probe_id}"),
+                        true,
+                    ),
+                }
+            }
             None => (
                 format!("http://unused/machine/ping-response?id={probe_id}"),
                 true,

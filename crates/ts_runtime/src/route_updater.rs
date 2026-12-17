@@ -255,6 +255,7 @@ impl RouteUpdater {
         let direct_ready: HashSet<PeerId> = udp_paths.keys().copied().collect();
 
         let exit_node_selector = self.env.exit_node();
+        let mut auto_exit_changed = false;
         let exit_node_id = match exit_node_selector.as_ref() {
             Some(ts_control::ExitNodeSelector::Auto) => {
                 let home_region = *self.home_region_rx.borrow();
@@ -266,6 +267,7 @@ impl RouteUpdater {
                 );
                 if *self.auto_exit_tx.borrow() != picked {
                     self.auto_exit_tx.send_replace(picked.clone());
+                    auto_exit_changed = true;
                     force = true;
                 }
                 picked
@@ -273,12 +275,14 @@ impl RouteUpdater {
             Some(sel) => {
                 if self.auto_exit_tx.borrow().is_some() {
                     self.auto_exit_tx.send_replace(None);
+                    auto_exit_changed = true;
                 }
                 sel.resolve(state.peers.peers().values())
             }
             None => {
                 if self.auto_exit_tx.borrow().is_some() {
                     self.auto_exit_tx.send_replace(None);
+                    auto_exit_changed = true;
                 }
                 None
             }
@@ -395,7 +399,7 @@ impl RouteUpdater {
         // node that was actually satisfied (matched a peer advertising a default route) is eligible;
         // a stale/typo'd selector publishes `None` so recursion stays local (fail-closed, no leak).
         let active_exit_id = exit_node_satisfied.then(|| exit_node_id.clone()).flatten();
-        if active_exit_id != self.last_exit_node_id {
+        if active_exit_id != self.last_exit_node_id || auto_exit_changed {
             self.last_exit_node_id = active_exit_id.clone();
             // Mirror the resolved id into the watch cell `Runtime::status` reads. `send_replace`
             // keeps the value current even with no active borrowers (the receiver lives on the

@@ -56,9 +56,12 @@ pub struct FileStamp {
 
 /// Inspect a regular file without following symlinks on either the file or its parent directory.
 pub fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, TlsError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Some(p),
+        Some(_) => Some(Path::new(".")),
+        None => None,
+    };
+    if let Some(parent) = parent {
         let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
             context: "stat parent directory",
             source,
@@ -109,8 +112,62 @@ pub fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, TlsErro
     })
 }
 
-/// Read at most `max_bytes` from `path` with `O_NOFOLLOW | O_NONBLOCK`, verifying `(dev, ino)`
-/// matches `stamp` so a TOCTOU swap fails closed.
+/// Read a trusted daemon PID file (`<= max_bytes`), verifying on Unix that both the parent
+/// directory and open file descriptor are owned by `root` or `current_euid()` and are neither
+/// group- nor world-writable (`mode & 0o022 == 0`).
+pub fn read_trusted_pid_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, TlsError> {
+    let stamp = read_stamp(path, "derper PID")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
+            context: "stat PID parent directory",
+            source,
+        })?;
+        let euid = crate::sys::current_euid();
+        if pmeta.uid() != 0 && pmeta.uid() != euid {
+            return Err(TlsError::Policy(format!(
+                "derper PID directory {} owned by untrusted uid {} (expected root or uid {euid})",
+                parent.display(),
+                pmeta.uid()
+            )));
+        }
+        let pmode = pmeta.permissions().mode();
+        if pmode & 0o022 != 0 {
+            return Err(TlsError::Policy(format!(
+                "derper PID directory {} is group- or world-writable (mode {:04o})",
+                parent.display(),
+                pmode & 0o7777
+            )));
+        }
+
+        let fmeta = fs::symlink_metadata(path).map_err(|source| TlsError::Io {
+            context: "stat PID file",
+            source,
+        })?;
+        if fmeta.uid() != 0 && fmeta.uid() != euid {
+            return Err(TlsError::Policy(format!(
+                "derper PID file {} owned by untrusted uid {} (expected root or uid {euid})",
+                path.display(),
+                fmeta.uid()
+            )));
+        }
+        let fmode = fmeta.permissions().mode();
+        if fmode & 0o022 != 0 {
+            return Err(TlsError::Policy(format!(
+                "derper PID file {} is group- or world-writable (mode {:04o})",
+                path.display(),
+                fmode & 0o7777
+            )));
+        }
+    }
+    read_regular_limited(path, stamp, max_bytes, "derper PID")
+}
 pub fn read_regular_limited(
     path: &Path,
     stamp: FileStamp,

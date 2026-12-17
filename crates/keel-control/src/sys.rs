@@ -21,6 +21,9 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 /// Maximum concurrent in-flight pre-auth handshakes per `/32` IPv4 or `/64` IPv6 bucket.
 pub const MAX_HANDSHAKES_PER_IP: usize = 16;
 
+/// Maximum concurrent active post-upgrade Noise HTTP/2 sessions per `/32` IPv4 or `/64` IPv6 bucket.
+pub const MAX_SESSIONS_PER_IP: usize = 64;
+
 #[cfg(unix)]
 pub fn current_euid() -> u32 {
     // SAFETY: `libc::geteuid()` takes no arguments, has no pointer preconditions,
@@ -28,12 +31,18 @@ pub fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Deliver `SIGHUP` to a positive non-init daemon PID (`pid > 1`), refusing `<= 1` so a malformed
-/// PID file can never signal PID 1, the caller's process group (`0`), or broadcast (`-1`).
+/// Deliver `SIGHUP` to a positive non-init, non-self daemon PID (`pid > 1`), refusing `<= 1` or
+/// `self` so a malformed PID file can never signal PID 1, the caller's process group (`0`),
+/// broadcast (`-1`), or trigger a self-`SIGHUP` reload loop.
 #[cfg(unix)]
 pub fn send_sighup_to_pid(pid: i32) -> Result<(), String> {
     if pid <= 1 {
         return Err(format!("refusing to send SIGHUP to unsafe pid {pid}"));
+    }
+    if u32::try_from(pid).ok() == Some(std::process::id()) {
+        return Err(format!(
+            "refusing to send SIGHUP to own keel-control pid {pid}"
+        ));
     }
     // SAFETY: `libc::kill` takes two plain integer values (`pid > 1` and `SIGHUP`), has no memory
     // or pointer preconditions, and returns `0` on success or `-1` with `errno` set on failure.
@@ -166,13 +175,40 @@ fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))
 }
 
-pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
+/// Build an atomic staging sibling path `<target>.tmp.<pid>.<nonce>` without stripping multi-dot
+/// extensions or using a predictable name.
+pub fn atomic_sibling_tmp_path(target: &Path, nonce: u64) -> Result<PathBuf, String> {
+    let Some(file_name) = target.file_name() else {
+        return Err(format!(
+            "target path {} has no file name component",
+            target.display()
+        ));
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{}.{nonce:016x}", std::process::id()));
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok(parent.join(tmp_name))
+}
+
+pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
+    if path.file_name().is_none() {
+        return Err(format!(
+            "refusing directory or root path {} as key file",
+            path.display()
+        ));
     }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let check_shared = if parent == Path::new(".") {
+        std::env::current_dir().unwrap_or_else(|_| parent.to_path_buf())
+    } else {
+        parent.to_path_buf()
+    };
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -184,14 +220,20 @@ pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<()
             if !meta.is_dir() {
                 return Err(format!("path {} is not a directory", parent.display()));
             }
+            if is_forbidden_shared_state_dir(&check_shared) {
+                return Err(format!(
+                    "refusing shared system directory {} as server key parent",
+                    check_shared.display()
+                ));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt as _;
 
                 let mode = meta.permissions().mode();
-                if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                if mode & 0o022 != 0 {
                     return Err(format!(
-                        "refusing world-writable non-sticky key directory {} (mode {:o})",
+                        "refusing group- or world-writable key directory {} (mode {:04o})",
                         parent.display(),
                         mode & 0o7777
                     ));
@@ -205,19 +247,16 @@ pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<()
                         euid
                     ));
                 }
-                if create_if_missing
-                    && !is_forbidden_shared_state_dir(parent)
-                    && is_keel_owned_dir_name(parent)
-                {
+                if create_if_missing && is_keel_owned_dir_name(&check_shared) {
                     drop(fchmod_private_dir(parent));
                 }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
-            if is_forbidden_shared_state_dir(parent) {
+            if is_forbidden_shared_state_dir(&check_shared) {
                 return Err(format!(
                     "refusing shared system directory {} as server key parent",
-                    parent.display()
+                    check_shared.display()
                 ));
             }
             let mut builder = fs::DirBuilder::new();

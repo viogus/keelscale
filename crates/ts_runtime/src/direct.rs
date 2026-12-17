@@ -333,6 +333,7 @@ pub struct DirectManager {
     /// netmap.
     peer_activity: PeerActivity,
     self_node: Arc<RwLock<Option<ts_control::Node>>>,
+    cap_grants_rx: tokio::sync::watch::Receiver<crate::packetfilter::CapGrants>,
     disco_private: ts_keys::DiscoPrivateKey,
     enable_ipv6: bool,
     /// The NAT port-mapper driver's handle, when the port mapper runs (see [`crate::portmap`]).
@@ -1731,9 +1732,9 @@ async fn run_call_me_maybe(
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = interval.tick() => {
-                // Skip the whole cadence until we have a reflexive or port-mapped candidate, so
-                // peers that can never go direct don't incur perpetual relay load.
-                if !have_reflexive(&sock) {
+                // Skip direct DERP `CallMeMaybe` endpoint advertisements when `relay-only`
+                // forbids direct UDP paths or before we have a reflexive/port-mapped candidate.
+                if !sock.path_policy().allows_direct() || !have_reflexive(&sock) {
                     continue;
                 }
 
@@ -2017,6 +2018,7 @@ impl Actor for DirectManager {
                     force_background_stun,
                     peer_activity: env.peer_activity.clone(),
                     self_node,
+                    cap_grants_rx: env.cap_grants_rx.clone(),
                     disco_private,
                     enable_ipv6,
                     #[cfg(feature = "portmapper")]
@@ -2189,6 +2191,7 @@ impl Actor for DirectManager {
             force_background_stun,
             peer_activity: env.peer_activity.clone(),
             self_node,
+            cap_grants_rx: env.cap_grants_rx.clone(),
             disco_private,
             enable_ipv6,
             #[cfg(feature = "portmapper")]
@@ -2444,6 +2447,14 @@ impl Message<Arc<PeerState>> for DirectManager {
             let mut db = poisoned_write(&self.peer_db);
             *db = Some(msg.peers.clone());
             self.peer_db_gen.fetch_add(1, Ordering::Release);
+        }
+        if let Some(ref sock) = self.sock {
+            relay_driver::revalidate_relay_server_sessions(
+                sock,
+                &self.peer_db,
+                &self.self_node,
+                &self.cap_grants_rx,
+            );
         }
         // The first peer is a reason to (re)establish the port mapping now.
         #[cfg(feature = "portmapper")]

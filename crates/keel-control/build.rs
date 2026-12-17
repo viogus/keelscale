@@ -40,8 +40,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../scripts/linker/discard-eh-frame.ld");
     println!("cargo:rerun-if-env-changed=KEELSCALE_KEEP_EH_FRAME");
+    println!("cargo:rerun-if-env-changed=CARGO_PROFILE_RELEASE_PANIC");
 
-    if std::env::var("KEELSCALE_KEEP_EH_FRAME").as_deref() == Ok("1") {
+    if std::env::var("KEELSCALE_KEEP_EH_FRAME").as_deref() == Ok("1")
+        || std::env::var("CARGO_PROFILE_RELEASE_PANIC").as_deref() == Ok("unwind")
+    {
         return;
     }
 

@@ -15,9 +15,10 @@ use tokio::sync::watch;
 use ts_keys::{MachinePublicKey, NodePublicKey};
 
 use crate::{
-    sys::{bind_tcp_listener, ensure_safe_key_parent},
+    sys::{atomic_sibling_tmp_path, bind_tcp_listener, ensure_safe_key_parent},
     tls::{
         FileStamp, ReloadableCertResolver, build_tls_acceptor, read_regular_limited, read_stamp,
+        read_trusted_pid_file,
     },
 };
 
@@ -41,8 +42,21 @@ pub mod wire;
 #[forbid(unsafe_code)]
 mod tests;
 
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PID_FILE_BYTES: u64 = 64;
+
+pub(crate) fn random_tmp_nonce() -> u64 {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut b = [0u8; 8];
+    if SystemRandom::new().fill(&mut b).is_ok() {
+        u64::from_ne_bytes(b)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    }
+}
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const HA_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -116,7 +130,7 @@ pub fn sync_authorized_keys_file(
         rendered.push('\n');
     }
 
-    let tmp_path = out_path.with_extension(format!("tmp.{}", std::process::id()));
+    let tmp_path = atomic_sibling_tmp_path(out_path, random_tmp_nonce())?;
     drop(fs::remove_file(&tmp_path));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -153,51 +167,48 @@ pub fn sync_authorized_keys_file(
 
     #[cfg(unix)]
     if let Some(pid_path) = derper_pid_file {
-        match read_stamp(pid_path, "derper PID") {
-            Ok(pstamp) => {
-                match read_regular_limited(pid_path, pstamp, MAX_PID_FILE_BYTES, "derper PID") {
-                    Ok(raw_pid) => {
-                        let s = std::str::from_utf8(&raw_pid).unwrap_or("").trim();
-                        match s.parse::<i32>() {
-                            Ok(pid) => {
-                                if let Err(err) = crate::sys::send_sighup_to_pid(pid) {
-                                    tracing::warn!(
-                                        pid,
-                                        path = %pid_path.display(),
-                                        error = %err,
-                                        "failed to signal SIGHUP to co-located derper"
-                                    );
-                                } else {
-                                    tracing::info!(
-                                        pid,
-                                        keys = keys.len(),
-                                        "updated authorized-keys file and signalled SIGHUP to derper"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    path = %pid_path.display(),
-                                    error = %err,
-                                    "invalid PID in --derper-pid-file"
-                                );
-                            }
+        match read_trusted_pid_file(pid_path, MAX_PID_FILE_BYTES) {
+            Ok(raw_pid) => {
+                let s = std::str::from_utf8(&raw_pid).unwrap_or("").trim();
+                match s.parse::<i32>() {
+                    Ok(pid) => {
+                        if let Err(err) = crate::sys::send_sighup_to_pid(pid) {
+                            tracing::warn!(
+                                pid,
+                                path = %pid_path.display(),
+                                error = %err,
+                                "failed to signal SIGHUP to co-located derper"
+                            );
+                        } else {
+                            tracing::info!(
+                                pid,
+                                keys = keys.len(),
+                                "updated authorized-keys file and signalled SIGHUP to derper"
+                            );
                         }
                     }
                     Err(err) => {
                         tracing::warn!(
                             path = %pid_path.display(),
                             error = %err,
-                            "could not read --derper-pid-file"
+                            "invalid PID in --derper-pid-file"
                         );
                     }
                 }
             }
-            Err(err) => {
+            Err(tls::TlsError::Io { ref source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
                 tracing::debug!(
                     path = %pid_path.display(),
-                    error = %err,
                     "derper PID file not yet present; skipped SIGHUP"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %pid_path.display(),
+                    error = %err,
+                    "refused or failed to read --derper-pid-file"
                 );
             }
         }
@@ -226,9 +237,15 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
     if let Some(ref pub_url) = cfg.public_url {
         let parsed = url::Url::parse(pub_url)
             .map_err(|e| format!("invalid --public-url '{pub_url}': {e}"))?;
-        if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+        if !matches!(parsed.scheme(), "https" | "http")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
             return Err(format!(
-                "invalid --public-url '{pub_url}': expected http(s)://host[:port]"
+                "invalid --public-url '{pub_url}': expected http(s)://host[:port][/prefix] without credentials, query, or fragment"
             ));
         }
     }

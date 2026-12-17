@@ -484,28 +484,36 @@ fn parse_export_args(slice: &[String]) -> Result<ControlCommand, CliParseError> 
     })
 }
 
-fn read_input_text(path: &Path, label: &'static str) -> Result<String, String> {
+fn read_input_text_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<String, String> {
     if path == Path::new("-") {
         let mut buf = Vec::new();
         let n = std::io::stdin()
-            .take(MAX_IMPORT_BYTES + 1)
+            .take(max_bytes + 1)
             .read_to_end(&mut buf)
             .map_err(|e| format!("read {label} from stdin: {e}"))?;
-        if n as u64 > MAX_IMPORT_BYTES {
-            return Err(format!("{label} stdin exceeds {MAX_IMPORT_BYTES} bytes"));
+        if n as u64 > max_bytes {
+            return Err(format!("{label} stdin exceeds {max_bytes} bytes"));
         }
         return String::from_utf8(buf).map_err(|e| format!("{label} stdin is not UTF-8: {e}"));
     }
     let stamp = read_stamp(path, label).map_err(|e| e.to_string())?;
-    let bytes =
-        read_regular_limited(path, stamp, MAX_IMPORT_BYTES, label).map_err(|e| e.to_string())?;
+    let bytes = read_regular_limited(path, stamp, max_bytes, label).map_err(|e| e.to_string())?;
     String::from_utf8(bytes)
         .map_err(|e| format!("{label} file {} is not UTF-8: {e}", path.display()))
 }
 
+fn read_input_text(path: &Path, label: &'static str) -> Result<String, String> {
+    read_input_text_bounded(path, MAX_IMPORT_BYTES, label)
+}
+
 pub fn execute_check(manifest_path: &Path, json: bool) -> Result<String, String> {
     let validated = if manifest_path == Path::new("-") {
-        let text = read_input_text(manifest_path, "tailnet manifest")?;
+        let text =
+            read_input_text_bounded(manifest_path, super::MAX_MANIFEST_BYTES, "tailnet manifest")?;
         TailnetManifest::parse_and_validate(&text)?
     } else {
         load_manifest_file(manifest_path)?.0
@@ -582,7 +590,7 @@ pub fn execute_export_headscale(
                     target.display()
                 ));
             }
-            let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
+            let tmp = crate::sys::atomic_sibling_tmp_path(target, super::random_tmp_nonce())?;
             drop(fs::remove_file(&tmp));
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);

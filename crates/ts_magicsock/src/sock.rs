@@ -920,12 +920,17 @@ impl MagicSock {
         let addr = canonical_socket_addr(*addr);
         match addr.ip() {
             IpAddr::V4(ip) => {
+                let oct = ip.octets();
+                let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+                let is_this_net_or_reserved = oct[0] == 0 || oct[0] >= 240;
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_link_local()
                     || ip.is_multicast()
                     || ip.is_broadcast()
-                    || ip.is_private())
+                    || ip.is_private()
+                    || is_cgnat
+                    || is_this_net_or_reserved)
             }
             IpAddr::V6(ip) => {
                 // IPv6 candidates are gated off by default (IPv4-only deployment). When the gate
@@ -934,18 +939,15 @@ impl MagicSock {
                 if !self.enable_ipv6 || !self.sends_ipv6() {
                     return false;
                 }
-                // Gate on: accept only a routable global unicast address. `is_unique_local`
-                // (`fc00::/7`) and `is_unicast_link_local` (`fe80::/10`) are stable; `is_global`
-                // is not, so the global-unicast predicate is composed from stable rejections.
-                // Consequently this is intentionally permissive: it also admits documentation
-                // (`2001:db8::/32`), IPv4-mapped (`::ffff:0:0/96`), and Teredo/6to4 ranges that a
-                // stable `is_global` would reject. These are unlikely on a real interface and at
-                // worst yield a dead candidate that falls back to DERP — never a leak or panic.
+                let seg = ip.segments();
+                let is_nat64_well_known =
+                    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_multicast()
                     || ip.is_unique_local()
-                    || ip.is_unicast_link_local())
+                    || ip.is_unicast_link_local()
+                    || is_nat64_well_known)
             }
         }
     }
@@ -1725,6 +1727,19 @@ impl MagicSock {
             .collect();
         for peer in dead_relay {
             relay.remove(&peer);
+        }
+        drop(relay);
+
+        if let Some(srv) = self.relay_server() {
+            srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
+        }
+    }
+
+    /// Prune active `UdpRelayServer` VNI sessions that no longer satisfy `keep` (for example,
+    /// after a live `tailscale.com/cap/relay` ACL revocation or peer key expiry).
+    pub fn retain_relay_server_sessions(&self, keep: impl FnMut([DiscoPublicKey; 2]) -> bool) {
+        if let Some(srv) = self.relay_server() {
+            srv.retain_sessions(keep);
         }
     }
 

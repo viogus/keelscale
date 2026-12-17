@@ -1,0 +1,39 @@
+[Unit]
+Description=Keelscale zero-database declarative TS2021 control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/keel-control check --manifest /etc/keelscale/tailnet.hujson
+ExecStart=/usr/local/bin/keel-control serve \
+  --manifest /etc/keelscale/tailnet.hujson \
+  --listen [::]:8443 \
+  --cert-path /etc/keelscale/certs/control.example.net.crt \
+  --key-path /etc/keelscale/certs/control.example.net.key \
+  --noise-key-path /var/lib/keelscale/control-noise.key
+# Optional co-located keel-derper allowlist sync (uncomment ReadWritePaths if /etc/derper is used):
+# ReadWritePaths=-/etc/derper
+#   --authorized-keys-out /etc/derper/authorized_keys --derper-pid-file /run/keel-derper.pid
+ExecReload=/usr/local/bin/keel-control check --manifest /etc/keelscale/tailnet.hujson
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+StateDirectory=keelscale
+StateDirectoryMode=0700
+ConfigurationDirectory=keelscale
+ConfigurationDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,190 @@
+// Reference declarative GitOps manifest for `keel-control` (`tailnet.hujson`).
+//
+// Validate offline (compiles ACLs/grants and runs `tests` against `BartFilter`):
+//   keel-control check --manifest /etc/keelscale/tailnet.hujson
+//
+// Migrate from an existing Headscale tailnet with zero node re-authentication:
+//   headscale nodes list -o json | keel-control export-headscale \
+//     --nodes-json - --policy /etc/headscale/policy.hujson \
+//     --derp-file /etc/headscale/derp.yaml --domain ts.example.net \
+//     --out /etc/keelscale/tailnet.hujson
+{
+  "domain": "ts.example.net",
+  "ipv4_pool": "100.64.0.0/10",
+  "ipv6_pool": "fd7a:115c:a1e0::/48",
+  "ha_probe_interval_secs": 10,
+  "ha_probe_timeout_secs": 3,
+
+  "users": [
+    {
+      "id": 1,
+      "login_name": "admin@example.net",
+      "display_name": "Tailnet Admin"
+    }
+  ],
+
+  "tagOwners": {
+    "tag:home": ["admin@example.net"],
+    "tag:office": ["admin@example.net"],
+    "tag:vps": ["admin@example.net"],
+    "tag:relay": ["admin@example.net"]
+  },
+
+  "hosts": {
+    "nas": "10.10.0.50"
+  },
+
+  // Static pinned nodes (replace synthetic `nodekey:` and `mkey:` placeholders with real node
+  // and machine public keys; pinning `machine_key` enables zero-reauth control-plane cutovers).
+  "nodes": [
+    {
+      "id": 1,
+      "name": "home-gw-a",
+      "node_key": "nodekey:1111111111111111111111111111111111111111111111111111111111111111",
+      "machine_key": "mkey:1111111111111111111111111111111111111111111111111111111111111111",
+      "ipv4": "100.64.0.1",
+      "ipv6": "fd7a:115c:a1e0::1",
+      "tags": ["tag:home"],
+      "approved_routes": ["10.10.0.0/24"]
+    },
+    {
+      "id": 2,
+      "name": "home-gw-b",
+      "node_key": "nodekey:2222222222222222222222222222222222222222222222222222222222222222",
+      "machine_key": "mkey:2222222222222222222222222222222222222222222222222222222222222222",
+      "ipv4": "100.64.0.2",
+      "ipv6": "fd7a:115c:a1e0::2",
+      "tags": ["tag:home"],
+      "approved_routes": ["10.10.0.0/24"]
+    },
+    {
+      "id": 3,
+      "name": "office-ws",
+      "node_key": "nodekey:3333333333333333333333333333333333333333333333333333333333333333",
+      "machine_key": "mkey:3333333333333333333333333333333333333333333333333333333333333333",
+      "ipv4": "100.64.0.3",
+      "ipv6": "fd7a:115c:a1e0::3",
+      "tags": ["tag:office"]
+    },
+    {
+      "id": 4,
+      "name": "edge-vps",
+      "node_key": "nodekey:4444444444444444444444444444444444444444444444444444444444444444",
+      "machine_key": "mkey:4444444444444444444444444444444444444444444444444444444444444444",
+      "ipv4": "100.64.0.4",
+      "ipv6": "fd7a:115c:a1e0::4",
+      "tags": ["tag:vps", "tag:relay"],
+      "approved_routes": ["0.0.0.0/0", "::/0"]
+    }
+  ],
+
+  // Secret-free SHA-256 bootstrap digests (`printf '%s' "$KEEL_AUTHKEY" | sha256sum`) for
+  // onboarding new nodes or `--force-reauth` key rotation without storing plaintext secrets in Git.
+  "bootstrap_keys": [
+    {
+      "name": "office-onboarding-example",
+      "key_sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tags": ["tag:office"],
+      "ephemeral": false
+    }
+  ],
+
+  "derp_map": {
+    "omit_default_regions": true,
+    "regions": [
+      {
+        "region_id": 900,
+        "region_code": "us-east",
+        "region_name": "Private DERP US East",
+        "nodes": [
+          {
+            "name": "900a",
+            "hostname": "derp1.example.com",
+            "ipv4": "198.51.100.10",
+            "ipv6": "2001:db8::10",
+            "stun_port": 3478,
+            "derp_port": 8443
+          }
+        ]
+      }
+    ]
+  },
+
+  "dns": {
+    "magic_dns": true,
+    "resolvers": ["https://doh.example.com/dns-query"],
+    "bootstrap_ips": {
+      "doh.example.com": ["203.0.113.53"]
+    },
+    "routes": {
+      "corp.example.com": ["10.10.0.2"]
+    },
+    "search_domains": ["ts.example.net"],
+    "extra_records": [
+      {
+        "name": "nas.corp.example.com",
+        "type": "A",
+        "value": "10.10.0.50"
+      }
+    ]
+  },
+
+  "autoApprovers": {
+    "routes": {
+      "10.10.0.0/24": ["tag:home"]
+    },
+    "exitNode": ["tag:vps"]
+  },
+
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:home", "tag:office"],
+      "dst": [
+        "tag:home:*",
+        "tag:office:*",
+        "10.10.0.0/24:*",
+        "nas:445",
+        "tag:vps:22,53880",
+        "autogroup:internet:*"
+      ]
+    }
+  ],
+
+  // Authorize built-in Geneve UDP Peer Relay (`--relay-server-port`) via `edge-vps`.
+  "grants": [
+    {
+      "src": ["tag:home", "tag:office"],
+      "dst": ["tag:relay"],
+      "app": {
+        "tailscale.com/cap/relay": [{}]
+      }
+    }
+  ],
+
+  "tests": [
+    {
+      "src": "tag:office",
+      "accept": [
+        "tag:home:22",
+        "10.10.0.50:445",
+        "tag:vps:22",
+        "tag:vps:53880",
+        "1.1.1.1:443"
+      ],
+      "deny": [
+        "tag:vps:80",
+        "tag:vps:8443"
+      ]
+    },
+    {
+      "src": "tag:vps",
+      "deny": [
+        "tag:home:22",
+        "tag:office:22",
+        "10.10.0.50:445",
+        "1.1.1.1:443"
+      ]
+    }
+  ]
+}

@@ -44,12 +44,13 @@ keelscale/
 │   ├── ts_transport/           # Async TUN (`tun` feature, Linux IFF_VNET_HDR) & batch transport
 │   └── ts_*                    # Packet pool, control-plane client, HTTP/TLS/DoH utilities, BART packetfilter, DERP
 ├── packaging/
-│   ├── freebsd/keelscaled      # FreeBSD 14/15 & OPNsense rc.d service definition
+│   ├── freebsd/                # FreeBSD 14/15 & OPNsense rc.d services (`keelscaled`, `keel_control`)
+│   ├── keel-control/           # Reference declarative GitOps manifest (`tailnet.example.hujson`)
 │   ├── openwrt/keelscale/      # OpenWrt Makefile & uci-defaults for pure-keelscale .apk/.ipk packages
 │   └── headscale/              # Reference Headscale config.yaml, derp.yaml, and acl.example.hujson
 ├── scripts/
 │   ├── e2e/                    # 18-step Docker end-to-end test suite (Headscale + keel-control + real TUN devices)
-│   ├── init/                   # systemd, OpenRC, and OpenWrt procd service definitions
+│   ├── init/                   # systemd (`keelscaled`, `keel-derper`, `keel-control`), OpenRC, and OpenWrt procd services
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
 │   ├── ci-asan.sh              # AddressSanitizer test runner for FFI/syscall crates
@@ -116,7 +117,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.8.9 \
+  --version 0.9.0 \
   --release 1 \
   --out-dir dist
 ```
@@ -230,6 +231,8 @@ sudo keel-control \
 # 4. Hot-reload TLS certs and tailnet.hujson live without dropping active HTTP/2 map streams
 sudo kill -HUP "$(pidof keel-control)"
 ```
+
+- Reference GitOps manifest and hardened service definitions (with pre-start and pre-reload `keel-control check` gates) are provided at [packaging/keel-control/tailnet.example.hujson](packaging/keel-control/tailnet.example.hujson), [scripts/init/keel-control.service](scripts/init/keel-control.service), [scripts/init/keel-control.openrc](scripts/init/keel-control.openrc), and [packaging/freebsd/keel_control](packaging/freebsd/keel_control).
 
 ## Fleet Operations & Disaster Recovery
 

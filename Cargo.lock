@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "keel-control"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale-engine"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "ipnet",
  "keelscale_control",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bart"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "cfg-if",
  "divan",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bitset"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "cfg-if",
  "divan",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_capability"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_control"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_control_serde"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_dataplane"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "etherparse",
  "ipnet",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_derp"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_disco_protocol"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "aead",
  "crypto_box",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_forwarder"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "etherparse",
  "if-addrs",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_host_net"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "if-addrs",
  "ipnet",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_http_util"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "futures",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "crypto_box",
  "serde",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_magicsock"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "if-addrs",
@@ -1463,14 +1463,14 @@ dependencies = [
 
 [[package]]
 name = "keelscale_metrics"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "portable-atomic",
 ]
 
 [[package]]
 name = "keelscale_netcheck"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "keelscale_control",
  "keelscale_control_serde",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_netmon"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "libc",
  "tokio",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_netstack_smoltcp"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "flume",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packetfilter"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "divan",
  "hashbrown 0.17.1",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_portmapper"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "getrandom 0.4.3",
  "if-addrs",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_router"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "keelscale_bart",
  "keelscale_packet",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_runtime"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_transport"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "ipnet",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_tunnel"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "aead",
  "base64 0.22.1",

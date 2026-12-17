@@ -1,0 +1,117 @@
+#!/bin/sh
+#
+# FreeBSD / OPNsense rc.d service script for Keelscale (`keel-control`).
+# Install to: /usr/local/etc/rc.d/keel_control (mode 0755)
+#
+# FreeBSD (/etc/rc.conf):
+#   sysrc keel_control_enable="YES"
+#   service keel_control configtest
+#   service keel_control start
+#   service keel_control reload
+#
+# PROVIDE: keel_control
+# REQUIRE: NETWORKING SERVERS DAEMON
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="keel_control"
+rcvar="keel_control_enable"
+
+load_rc_config "$name"
+
+# Capture operator-supplied `keel_control_flags` and clear `${keel_control_flags}` so FreeBSD
+# `/etc/rc.subr` does not prepend them before `/usr/sbin/daemon`'s own flags.
+_keel_ctl_extra_flags="${keel_control_flags:-}"
+keel_control_flags=""
+
+: "${keel_control_enable:=NO}"
+: "${keel_control_bin:=/usr/local/bin/keel-control}"
+: "${keel_control_manifest:=/usr/local/etc/keelscale/tailnet.hujson}"
+: "${keel_control_listen:=[::]:8443}"
+: "${keel_control_cert:=/usr/local/etc/keelscale/certs/control.example.net.crt}"
+: "${keel_control_key:=/usr/local/etc/keelscale/certs/control.example.net.key}"
+: "${keel_control_noise_key:=/var/db/keelscale/control-noise.key}"
+: "${keel_control_logfile:=/var/log/keel-control.log}"
+
+pidfile="/var/run/${name}.pid"
+procname="${keel_control_bin}"
+command="/usr/sbin/daemon"
+command_args="-f -p \"${pidfile}\" -o \"${keel_control_logfile}\" -- \"${keel_control_bin}\" serve --manifest \"${keel_control_manifest}\" --listen \"${keel_control_listen}\" --cert-path \"${keel_control_cert}\" --key-path \"${keel_control_key}\" --noise-key-path \"${keel_control_noise_key}\" ${_keel_ctl_extra_flags}"
+
+extra_commands="reload configtest"
+configtest_cmd="keel_control_configtest"
+start_precmd="keel_control_prestart"
+reload_precmd="keel_control_configtest"
+stop_postcmd="keel_control_poststop"
+sig_reload="HUP"
+
+keel_control_is_shared_dir()
+{
+    case "$1" in
+        ""|"/"|"/etc"|"/var"|"/var/db"|"/var/lib"|"/var/log"|"/var/run"|"/run"|"/tmp"|"/var/tmp"|"/usr"|"/usr/local"|"/usr/local/etc")
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+keel_control_configtest()
+{
+    if [ ! -x "${keel_control_bin}" ]; then
+        err 1 "missing executable keel_control_bin '${keel_control_bin}'"
+    fi
+    "${keel_control_bin}" check --manifest "${keel_control_manifest}"
+}
+
+keel_control_prestart()
+{
+    rc_flags=""
+    noise_dir=$(dirname "${keel_control_noise_key}")
+    if keel_control_is_shared_dir "${noise_dir}" || [ -L "${noise_dir}" ]; then
+        err 1 "refusing shared or symlinked noise-key directory '${noise_dir}'"
+    fi
+    install -d -m 0700 -o root -g wheel "${noise_dir}"
+
+    if [ -L "${keel_control_logfile}" ]; then
+        err 1 "refusing symlinked keel_control_logfile '${keel_control_logfile}'"
+    fi
+    log_dir=$(dirname "${keel_control_logfile}")
+    if [ -L "${log_dir}" ]; then
+        err 1 "refusing symlinked logfile directory '${log_dir}'"
+    fi
+    [ -d "${log_dir}" ] || install -d -m 0755 -o root -g wheel "${log_dir}"
+    if [ ! -e "${keel_control_logfile}" ]; then
+        install -m 0600 -o root -g wheel /dev/null "${keel_control_logfile}"
+    else
+        chmod 0600 "${keel_control_logfile}" 2>/dev/null || true
+    fi
+    if [ -f "${keel_control_logfile}" ] && [ ! -L "${keel_control_logfile}" ]; then
+        log_bytes=$(wc -c < "${keel_control_logfile}" | tr -d '[:space:]')
+        case "${log_bytes}" in
+            ''|*[!0-9]*) log_bytes=0 ;;
+        esac
+        if [ "${log_bytes}" -gt 10485760 ]; then
+            (
+                umask 077
+                tmp=$(mktemp "${keel_control_logfile}.XXXXXX") || exit 0
+                if tail -c 2097152 "${keel_control_logfile}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${keel_control_logfile}" ]; then
+                    mv -f "$tmp" "${keel_control_logfile}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
+                else
+                    [ -z "${tmp:-}" ] || rm -f "$tmp"
+                fi
+            )
+        fi
+    fi
+
+    keel_control_configtest
+}
+
+keel_control_poststop()
+{
+    rm -f "${pidfile}"
+}
+
+run_rc_command "$1"

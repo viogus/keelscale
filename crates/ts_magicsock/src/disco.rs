@@ -359,7 +359,9 @@ pub fn geneve_prefix(buf: &[u8]) -> Option<(u32, GeneveKind, usize)> {
                 offset,
             ))
         }
-        GENEVE_PROTOCOL_WIREGUARD => Some((header.vni, GeneveKind::WireGuard, offset)),
+        GENEVE_PROTOCOL_WIREGUARD if !header.control && (buf[1] & 0x40) == 0 => {
+            Some((header.vni, GeneveKind::WireGuard, offset))
+        }
         // A well-formed Geneve header with a protocol we do not know: Go falls through to the
         // naked-disco / naked-WireGuard checks, because the bytes examined so far do not
         // distinguish it from either.
