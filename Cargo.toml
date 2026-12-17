@@ -143,7 +143,7 @@ opt-level = 3
 # inherit the workspace opt-level = "z" to minimize flash footprint, RssFile code pages, and
 # Cortex-A53 L1 I-Cache pressure.
 [profile.release.package.tokio]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.keelscale_tunnel]
 opt-level = 3
 [profile.release.package.keelscale_dataplane]

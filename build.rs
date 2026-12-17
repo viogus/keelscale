@@ -1,6 +1,6 @@
 use std::{path::Path, process::Command};
 
-fn is_gnu_ld_gcc_driver(target: &str) -> bool {
+fn is_gnu_or_lld_cc_driver(target: &str, target_os: &str) -> bool {
     let env_key = format!(
         "CARGO_TARGET_{}_LINKER",
         target.to_ascii_uppercase().replace('-', "_")
@@ -15,23 +15,25 @@ fn is_gnu_ld_gcc_driver(target: &str) -> bool {
             "riscv64gc-unknown-linux-musl" => "riscv64-linux-musl-gcc".to_string(),
             "i686-unknown-linux-musl" => "i686-linux-musl-gcc".to_string(),
             "loongarch64-unknown-linux-musl" => "loongarch64-linux-musl-gcc".to_string(),
+            _ if target_os == "freebsd" => "cc".to_string(),
             _ => String::new(),
         });
-    if linker.is_empty() || linker.contains("lld") {
+    if linker.is_empty() {
         return false;
     }
-    // Probe `<gcc> -Wl,--version` to confirm we are invoking a GCC driver backed by GNU ld
-    // (which supports `--no-eh-frame-hdr` and `INSERT AFTER .rodata;`). If the probe fails
-    // or reports LLD, skip the linker script gracefully instead of breaking the link.
+    // Probe `<cc> -Wl,--version` to confirm we are invoking a C driver backed by GNU ld or LLVM
+    // LLD (both of which support `--no-eh-frame-hdr` and `INSERT AFTER .rodata;`).
     Command::new(&linker)
         .arg("-Wl,--version")
         .output()
         .map(|out| {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            (stdout.contains("GNU ld") || stderr.contains("GNU ld"))
-                && !stdout.contains("LLD")
-                && !stderr.contains("LLD")
+            out.status.success()
+                && (stdout.contains("GNU ld")
+                    || stderr.contains("GNU ld")
+                    || stdout.contains("LLD")
+                    || stderr.contains("LLD"))
         })
         .unwrap_or(false)
 }
@@ -63,23 +65,20 @@ fn main() {
 
     // Gate strictly on `[profile.release]` (`PROFILE=release` + `OPT_LEVEL=z`, excluding
     // `[profile.bench]` / `cargo test --release` which sets `opt-level = 3` and `panic = unwind`),
-    // static linux-musl target, no `panic=unwind` / `lld` override, and verified GNU ld driver.
+    // linux-musl or freebsd target, no `panic=unwind` override, and verified GNU ld / LLVM LLD driver.
     // Note: Cargo populates `CARGO_CFG_PANIC` from target defaults (`unwind`) without profile
     // overrides, so we gate on `[profile.release]`'s `OPT_LEVEL=z` + `CARGO_ENCODED_RUSTFLAGS`.
-    if profile != "release" || opt_level != "z" || target_os != "linux" || target_env != "musl" {
+    let eligible_target = (target_os == "linux" && target_env == "musl") || target_os == "freebsd";
+    if profile != "release" || opt_level != "z" || !eligible_target {
         return;
     }
-    if rustflags.split('\x1f').any(|tok| {
-        tok.contains("panic=unwind")
-            || tok.contains("fuse-ld=lld")
-            || tok.contains("linker=lld")
-            || tok.contains("linker=rust-lld")
-            || tok.contains("linker-flavor=lld")
-            || tok.contains("linker-flavor=ld.lld")
-    }) {
+    if rustflags
+        .split('\x1f')
+        .any(|tok| tok.contains("panic=unwind"))
+    {
         return;
     }
-    if !is_gnu_ld_gcc_driver(&target) {
+    if !is_gnu_or_lld_cc_driver(&target, &target_os) {
         return;
     }
 

@@ -1,5 +1,5 @@
-/* Discard unused DWARF unwind tables in release linux-musl panic=abort builds while
- * preserving crtbegin/crtend's minimal sentinel section referenced by crtbeginT.o. */
+/* Discard unused DWARF unwind tables in release linux-musl and freebsd panic=abort builds
+ * while preserving crtbegin/crtend's minimal sentinel section referenced by crtbeginT.o. */
 SECTIONS {
   /DISCARD/ : {
     *(EXCLUDE_FILE(*crtbegin*.o *crtend*.o) .eh_frame)
