@@ -6,7 +6,7 @@ Thank you for contributing to Keelscale!
 
 - Rust `1.100` or newer (edition `2024`; MSRV tracks latest stable Rust — see `Cargo.toml`)
 - `musl-tools` / cross compiler (`x86_64-linux-musl-gcc`, `aarch64-linux-musl-gcc`) when building static Linux musl binaries
-- Docker (with `NET_ADMIN` and `/dev/net/tun` support) for running the 16-step offline E2E suite
+- Docker (with `NET_ADMIN` and `/dev/net/tun` support) for running the 18-step offline E2E suite
 
 ## Code Style & Checks
 
@@ -23,6 +23,7 @@ Thank you for contributing to Keelscale!
 3. **Tests**: Run workspace unit/integration tests cleanly (see `.github/workflows/ci.yml` for the full core/runtime crate feature matrix):
    ```sh
    cargo test --locked -p keelscale --bins --tests --features portmapper
+   cargo test --locked -p keel-control --bins --tests
    cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1
    cargo test --locked -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor --lib
    ```
@@ -35,7 +36,10 @@ Thank you for contributing to Keelscale!
 5. **End-to-End Verification**: Before sending changes affecting routing, DNS, DERP, or control negotiation, run the Docker E2E suite:
    ```sh
    KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
-   KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2e/run.sh
+   cargo build --release --locked --target x86_64-unknown-linux-musl -p keel-control --bin keel-control
+   KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
+     KEEL_CONTROL_BIN=target/x86_64-unknown-linux-musl/release/keel-control \
+     sh scripts/e2e/run.sh
    ```
    Never enable `e2e-insecure` or set `KEELSCALE_ALLOW_INSECURE_BUILD=1` on release or production builds.
 

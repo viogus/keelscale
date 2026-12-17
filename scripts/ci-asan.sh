@@ -3,7 +3,7 @@
 #
 # Covers every crate Miri cannot run (real syscalls: socket/ioctl/netlink/cmsg/fs/sysctl/prctl):
 # ts_magicsock, ts_transport, ts_host_net, ts_netmon, ts_tunnel (`ring` AEAD assembly),
-# ts_control, ts_portmapper, keelscale-engine, and the root `keelscale` CLI/daemon.
+# ts_control, ts_portmapper, keelscale-engine, keel-control, and the root `keelscale` CLI/daemon.
 #
 # Notes:
 #   * The static musl release target is not ASan-compatible, so this runs against the host glibc
@@ -44,6 +44,7 @@ run tunnel     -p keelscale_tunnel --features ring-aead
 run control    -p keelscale_control --lib --test noise_ik_transcript_kat
 run portmapper -p keelscale_portmapper --lib --tests
 run engine     -p keelscale-engine --features tun,portmapper,ring-aead,network-monitor --lib
-run cli_daemon -p keelscale --features portmapper --bins --tests
+run cli_daemon   -p keelscale --features portmapper --bins --tests
+run keel_control -p keel-control --bins --tests
 
 exit "$FAIL"

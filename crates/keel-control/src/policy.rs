@@ -1,6 +1,6 @@
 //! Declarative HuJSON ACL & `grants` compiler, peer-visibility matrix, `autoApprovers` evaluator,
 //! `tailscale.com/cap/relay` + `relay-target` capability synthesizer, and offline `BartFilter`
-//! policy test runner (`keel control check`).
+//! policy test runner (`keel-control check`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -79,7 +79,7 @@ pub struct CompiledTailnetPolicy {
     pub global_rules: Vec<WireFilterRule>,
 }
 
-/// Summary statistics returned by `keel control check`.
+/// Summary statistics returned by `keel-control check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyCheckSummary {
     pub compiled_rules: usize,
@@ -1101,7 +1101,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
 
     // Synthesize deterministic ephemeral nodes for tags/users referenced in `tagOwners`,
     // `bootstrap_keys`, `groups`, `acls`, `grants`, or `tests` that do not yet have a concrete
-    // static node — allowing `keel control check` to validate pure policy HuJSON files and
+    // static node — allowing `keel-control check` to validate pure policy HuJSON files and
     // pre-enrollment GitOps manifests directly.
     let mut used_v4: HashSet<Ipv4Addr> = nodes.iter().map(|n| n.ipv4).collect();
     used_v4.insert(Ipv4Addr::new(100, 100, 100, 100));

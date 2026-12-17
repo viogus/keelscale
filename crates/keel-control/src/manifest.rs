@@ -1,5 +1,5 @@
 //! Declarative HuJSON tailnet manifest (`tailnet.hujson`) parser, validator, and Headscale
-//! zero-reauth exporter (`keel control export-headscale`).
+//! zero-reauth exporter (`keel-control export-headscale`).
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -332,7 +332,7 @@ pub struct ManifestAclTest {
     pub proto: Option<String>,
 }
 
-/// Complete declarative GitOps manifest for `keelscaled control` (`tailnet.hujson`).
+/// Complete declarative GitOps manifest for `keel-control` (`tailnet.hujson`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailnetManifest {
     #[serde(default = "default_domain")]

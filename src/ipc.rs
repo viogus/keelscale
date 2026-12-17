@@ -23,26 +23,6 @@ pub(crate) fn is_authorized_ipc_uid(peer_uid: u32, caller_uid: u32) -> bool {
     peer_uid == 0 || peer_uid == caller_uid
 }
 
-/// Deliver `SIGHUP` to a positive non-init daemon PID (`pid > 1`), refusing `<= 1` so a malformed
-/// PID file can never signal PID 1, the caller's process group (`0`), or broadcast (`-1`).
-#[cfg(unix)]
-pub(crate) fn send_sighup_to_pid(pid: i32) -> Result<(), String> {
-    if pid <= 1 {
-        return Err(format!("refusing to send SIGHUP to unsafe pid {pid}"));
-    }
-    // SAFETY: `libc::kill` takes two plain integer values (`pid > 1` and `SIGHUP`), has no memory
-    // or pointer preconditions, and returns `0` on success or `-1` with `errno` set on failure.
-    let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "kill({pid}, SIGHUP) failed: {}",
-            std::io::Error::last_os_error()
-        ))
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub enum IpcRequest {
     Version,

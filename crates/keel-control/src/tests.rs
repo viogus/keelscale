@@ -1,5 +1,5 @@
 //! Unit and in-process TS2021 `Noise_IK` + HTTP/2 client<->server integration tests for
-//! `keelscaled control` / `keel control`.
+//! `keel-control`.
 
 use std::{
     fs,
@@ -98,13 +98,18 @@ fn hujson_stripper_preserves_urls_and_removes_comments_and_trailing_commas() {
 
 #[test]
 fn offline_policy_checker_passes_repo_acl_example_and_catches_failed_assertions() {
-    let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("packaging/headscale/policies/acl.example.hujson");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let example_path = repo_root.join("packaging/headscale/policies/acl.example.hujson");
     let summary_text = execute_check(&example_path, false).expect("acl.example.hujson must pass");
     assert!(summary_text.contains("manifest ok:"), "{summary_text}");
     assert!(summary_text.contains("tests=4"), "{summary_text}");
 
-    // Flipping a denied port (`tag:vps:80`) into `accept` must fail `keel control check` loudly.
+    // Flipping a denied port (`tag:vps:80`) into `accept` must fail `keel-control check` loudly.
     let broken = r#"{
         "domain": "policy.example.net",
         "tagOwners": {
@@ -213,10 +218,14 @@ fn relay_capability_grant_synthesizes_relay_target_and_roundtrips_packetfilter()
 
 #[test]
 fn headscale_exporter_converts_nodes_policy_and_derp_yaml_for_zero_reauth() {
-    let derp_yaml = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/headscale/derp.yaml"),
-    )
-    .expect("read derp.yaml");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let derp_yaml = fs::read_to_string(repo_root.join("packaging/headscale/derp.yaml"))
+        .expect("read derp.yaml");
     let parsed_derp = parse_headscale_derp(&derp_yaml).expect("parse derp.yaml");
     assert_eq!(parsed_derp.regions.len(), 2);
     assert_eq!(parsed_derp.regions[0].region_id, 900);
@@ -249,11 +258,9 @@ fn headscale_exporter_converts_nodes_policy_and_derp_yaml_for_zero_reauth() {
         }
     ])
     .to_string();
-    let policy_raw = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("packaging/headscale/policies/acl.example.hujson"),
-    )
-    .expect("read acl.example.hujson");
+    let policy_raw =
+        fs::read_to_string(repo_root.join("packaging/headscale/policies/acl.example.hujson"))
+            .expect("read acl.example.hujson");
 
     let exported = export_from_headscale(
         &hs_nodes,
@@ -273,13 +280,12 @@ fn headscale_exporter_converts_nodes_policy_and_derp_yaml_for_zero_reauth() {
 
 #[test]
 fn control_cli_requires_tls_unless_allow_insecure_http_is_explicit() {
-    let err =
-        ControlCommand::try_parse_from(["keelscaled control", "--manifest", "/tmp/tailnet.hujson"])
-            .expect_err("must reject plaintext HTTP without --allow-insecure-http");
+    let err = ControlCommand::try_parse_from(["keel-control", "--manifest", "/tmp/tailnet.hujson"])
+        .expect_err("must reject plaintext HTTP without --allow-insecure-http");
     assert!(err.to_string().contains("--allow-insecure-http"));
 
     let ok = ControlCommand::try_parse_from([
-        "keelscaled control",
+        "keel-control",
         "serve",
         "--manifest",
         "/tmp/tailnet.hujson",

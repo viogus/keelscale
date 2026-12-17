@@ -52,23 +52,27 @@
 #      automatic failover of `Serving (Primary)` to the healthy standby `keelscaled` router
 #  17. Built-in Geneve UDP Peer Relay (`0x08`->`0x09`->`0x07` + `0x04`..`0x06`), smart path scoring,
 #      and `--exit-node=auto` quality-aware selection & failover
-#  18. Built-in Zero-Database Declarative TS2021 Control Plane (`keel control export-headscale`,
-#      `keel control check`, `keel-control`): zero-reauth live cutover with `e2e-hs` stopped,
+#  18. Standalone Zero-Database Declarative TS2021 Control Plane (`keel-control export-headscale`,
+#      `keel-control check`, `keel-control`): zero-reauth live cutover with `e2e-hs` stopped,
 #      `Noise_IK` + HTTP/2 `zstd` netmap streaming, and `SIGHUP` GitOps live ACL reload & fail-closed
 #      invalid-reload retention
 #
 # Requirements: Docker, and containers allowed NET_ADMIN + /dev/net/tun.
-# Usage: KEELSCALED_BIN=/path/to/keelscaled scripts/e2e/run.sh
-#   KEELSCALED_BIN  a Linux keelscaled built with `KEELSCALE_ALLOW_INSECURE_BUILD=1` and
-#                   `--features e2e-insecure` (REQUIRED; only relaxes control-plane HTTP
-#                   keyfetch; DERP uses real `sha256-raw:` cert pinning).
-#   E2E_KEEP=1      leave the containers running for debugging.
+# Usage: KEELSCALED_BIN=/path/to/keelscaled [KEEL_CONTROL_BIN=/path/to/keel-control] scripts/e2e/run.sh
+#   KEELSCALED_BIN    a Linux keelscaled built with `KEELSCALE_ALLOW_INSECURE_BUILD=1` and
+#                     `--features e2e-insecure` (REQUIRED; only relaxes control-plane HTTP
+#                     keyfetch; DERP uses real `sha256-raw:` cert pinning).
+#   KEEL_CONTROL_BIN  a Linux `keel-control` binary (defaults to `<dirname(KEELSCALED_BIN)>/keel-control`).
+#   E2E_KEEP=1        leave the containers running for debugging.
 set -eu
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 BIN="${KEELSCALED_BIN:-}"
 [ -n "$BIN" ] && [ -f "$BIN" ] || { echo "KEELSCALED_BIN must point to a keelscaled built with KEELSCALE_ALLOW_INSECURE_BUILD=1 --features e2e-insecure" >&2; exit 2; }
 BIN=$(CDPATH='' cd -- "$(dirname -- "$BIN")" && pwd)/$(basename -- "$BIN")
+CTL_BIN="${KEEL_CONTROL_BIN:-$(dirname -- "$BIN")/keel-control}"
+[ -n "$CTL_BIN" ] && [ -f "$CTL_BIN" ] || { echo "KEEL_CONTROL_BIN must point to a Linux keel-control binary (checked: $CTL_BIN)" >&2; exit 2; }
+CTL_BIN=$(CDPATH='' cd -- "$(dirname -- "$CTL_BIN")" && pwd)/$(basename -- "$CTL_BIN")
 
 HS_IMAGE="${HS_IMAGE:-ghcr.io/juanfont/headscale:v0.29.6}"
 NODE_IMAGE="${NODE_IMAGE:-keel-e2e-node:local}"
@@ -209,6 +213,7 @@ KEY=$(docker exec e2e-hs headscale preauthkeys create -u 1 --reusable --expirati
 say "starting e2e-derp ($DERP_IP, keelscaled + derper verifier)"
 docker run -d --name e2e-derp --network "$NET" --ip "$DERP_IP" \
   -v "$BIN":/usr/local/bin/keelscaled:ro \
+  -v "$CTL_BIN":/usr/local/bin/keel-control:ro \
   -v "$DATA_VOL":/var/lib/headscale:ro "$NODE_IMAGE" \
   /usr/local/bin/keelscaled --state-dir /var/lib/keelscale \
     --socket /var/run/keelscale/keelscaled.sock --tun disabled --userspace-networking --port 41642 \
@@ -1481,26 +1486,25 @@ docker exec e2e-b keel set --advertise-exit-node=false >/dev/null
 wait_for "post-Step-17 table 5280 removes split default routes" 15 no_exit_split_routes e2e-a
 wait_for "post-Step-17 ICMP a -> b healthy" 20 icmp_ok e2e-a "$B_IP"
 
-# ---- Step 18: Built-in Zero-DB Declarative TS2021 Control Plane (`keel-control`) ----------
+# ---- Step 18: Standalone Zero-DB Declarative TS2021 Control Plane (`keel-control`) ----------
 say "Step 18: zero-reauth Headscale -> keel-control migration & SIGHUP GitOps reload"
-docker exec e2e-derp ln -sf /usr/local/bin/keelscaled /usr/local/bin/keel-control
 
 docker exec e2e-hs headscale nodes list -o json \
-  | docker exec -i e2e-derp keel control export-headscale \
+  | docker exec -i e2e-derp /usr/local/bin/keel-control export-headscale \
       --nodes-json - \
       --derp-file /var/lib/headscale/derp.yaml \
       --domain e2e.test \
       --out /var/lib/keelscale/tailnet.hujson
 
-CHECK_JSON=$(docker exec e2e-derp keel control check --manifest /var/lib/keelscale/tailnet.hujson --json)
+CHECK_JSON=$(docker exec e2e-derp /usr/local/bin/keel-control check --manifest /var/lib/keelscale/tailnet.hujson --json)
 if printf '%s' "$CHECK_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d.get("status") == "ok" and d.get("domain") == "e2e.test" and d.get("static_nodes", 0) >= 3, d
 '; then
-  say "ok: keel control export-headscale + keel control check validated tailnet.hujson"
+  say "ok: keel-control export-headscale + keel-control check validated tailnet.hujson"
 else
-  bad "keel control check unexpected summary: $CHECK_JSON"
+  bad "keel-control check unexpected summary: $CHECK_JSON"
 fi
 
 docker exec e2e-derp cp /var/lib/keelscale/tailnet.hujson /var/lib/keelscale/tailnet.hujson.open
@@ -1553,7 +1557,7 @@ m = json.load(sys.stdin)
 m["acls"] = [{"action": "accept", "proto": "tcp", "src": ["*"], "dst": ["*:18080"]}]
 json.dump(m, sys.stdout, indent=2)
 ' | docker exec -i e2e-derp sh -eu -c 'cat > /var/lib/keelscale/tailnet.hujson'
-docker exec e2e-derp keel control check --manifest /var/lib/keelscale/tailnet.hujson >/dev/null
+docker exec e2e-derp /usr/local/bin/keel-control check --manifest /var/lib/keelscale/tailnet.hujson >/dev/null
 docker exec e2e-derp sh -eu -c 'kill -HUP "$(cat /var/run/keelscale/control.pid)"'
 
 wait_for "SIGHUP live ACL blocks ICMP a -> b" 20 not_icmp_ok e2e-a "$B_IP"
@@ -1612,7 +1616,7 @@ else
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover, Geneve UDP Peer Relay, --exit-node=auto failover & built-in declarative keel-control zero-reauth migration + SIGHUP reload"
+  say "PASS: register, netmap, STUN, disco, TUN host networking, kernel data plane, self-heal, pinned-TLS DERP relay, direct upgrade, force-reauth, MagicDNS, live ACL filter, keel debug drops, NoSNAT subnet router, keel ip/whois/set, OpenWrt dnsmasq split-DNS, exit-node & PeerAPI DoH :53880, encrypted DoH upstream, HA subnet router PingRequest failover, Geneve UDP Peer Relay, --exit-node=auto failover & standalone declarative keel-control zero-reauth migration + SIGHUP reload"
 else
   echo "[e2e] FAIL" >&2
 fi

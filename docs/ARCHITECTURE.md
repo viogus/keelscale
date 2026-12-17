@@ -4,17 +4,20 @@ This document describes Keelscale's workspace layout, runtime actor topology, da
 
 ## 1. Binary, Workspace Layout & Naming Convention
 
-Keelscale ships a single statically linked executable (`keelscaled`) whose `argv[0]` dispatches across four roles:
+Keelscale splits edge/node roles and the tailnet coordination server into two purpose-built executables so router and node deployments never pay the binary-size cost of control-plane server crates:
 
-- `keelscaled`: Asynchronous Tokio node daemon, TUN/netstack pump, control-plane client, and `0600` Unix domain socket IPC server.
-- `keel`: Single-threaded CLI client talking over `--socket` (plus offline `migrate-state`, `cleanup-net`, `control check`, and `control export-headscale` utilities).
-- `keel-derper` (or `keelscaled derper`): Built-in DERP v2 (`HTTP/1.1 Upgrade` over TLS) + UDP RFC 5389 STUN relay server.
-- `keel-control` (or `keelscaled control`): Built-in `#![forbid(unsafe_code)]` zero-database declarative (GitOps) TS2021 `Noise_IK` + HTTP/2 coordination server.
+- **`keelscaled`** (root `keelscale` package; `argv[0]` BusyBox dispatch across 7 Linux `musl` & FreeBSD targets):
+  - `keelscaled`: Asynchronous Tokio node daemon, TUN/netstack pump, control-plane client, and `0600` Unix domain socket IPC server.
+  - `keel`: Single-threaded CLI client talking over `--socket` (plus offline `migrate-state` and `cleanup-net` utilities).
+  - `keel-derper` (or `keelscaled derper`): Built-in DERP v2 (`HTTP/1.1 Upgrade` over TLS) + UDP RFC 5389 STUN relay server.
+- **`keel-control`** (`crates/keel-control`; standalone server binary across 4 `x86_64`/`aarch64` Linux `musl` & FreeBSD targets):
+  - Stateless, zero-database declarative (GitOps) TS2021 `Noise_IK` + HTTP/2 coordination server (`serve`), offline `BartFilter` manifest/ACL verifier (`check`), and zero-reauth Headscale exporter (`export-headscale`).
 
 The Rust workspace under `crates/` separates low-level protocol crates from platform orchestration:
 
 | Layer | Directory / Cargo Package | Responsibility |
 |---|---|---|
+| Standalone Control Server | `crates/keel-control` (`keel-control`) | Declarative `tailnet.hujson` TS2021 `Noise_IK` + HTTP/2 coordination server, `SIGHUP` reload, `BartFilter` offline `check`, Headscale zero-reauth exporter |
 | Engine & Runtime | `crates/keelscale-engine` (`keelscale-engine`), `crates/ts_runtime` (`keelscale_runtime`) | Actor coordination (`ControlRunner`, `PeerTracker`, `DirectManager`, `Multiderp`, `DataplaneActor`, `TunActor`, `MagicDnsActor`, `ForwarderActor`), PeerAPI DoH (`:53880`) |
 | Data Plane & Crypto | `ts_dataplane`, `ts_tunnel`, `ts_router`, `ts_packet`, `ts_packetfilter`, `ts_bart`, `ts_bitset` (`keelscale_*`) | 128-packet coalesced WireGuard loop, `ring::aead` + lock-free multi-core AEAD pool, BART ACL packet filtering, LIFO buffer pool |
 | Underlay & Host Net | `ts_magicsock`, `ts_transport`, `ts_host_net`, `ts_netmon`, `ts_forwarder`, `ts_netstack_smoltcp`, `ts_portmapper` (`keelscale_*`) | `UDP_GRO`/`UDP_SEGMENT`, `recvmmsg`/`sendmmsg`, `IP_PKTINFO`, `IFF_VNET_HDR` TUN, pure-Rust `AF_NETLINK` routing/tamper heal, lazy netstack forwarder |
@@ -118,8 +121,8 @@ Keelscale assumes four distinct trust boundaries and enforces fail-closed behavi
 ## 9. `unsafe` Code Inventory & Verification Matrix
 
 - **Cryptographic audit posture**: As stated in [crates/ts_tunnel/README.md](../crates/ts_tunnel/README.md), `ts_tunnel` has **not** yet undergone a formal external audit by cryptography engineers.
-- **Lint enforcement**: `[workspace.lints.clippy]` sets `undocumented_unsafe_blocks = "deny"` across all crates, and **26/26** workspace crate roots (`src/main.rs` + all `crates/*/src/lib.rs`) enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` (placed at crate roots rather than `[workspace.lints.clippy]` so unit/integration tests remain free to `.unwrap()`).
-- **Pure-safe vs `unsafe` surface**: **15 of the 25** `crates/*` workspace crates (**15 of 26** workspace packages overall) contain **zero production `unsafe`**, and `src/derper`, `src/control`, `ts_bitset`, `ts_capability`, `ts_forwarder`, `ts_packetfilter`, `ts_control::noise`, `ts_netmon::linux_parse`, and core `ts_packet`/`ts_runtime`/`ts_tunnel` modules enforce `#![forbid(unsafe_code)]` / `#[forbid(unsafe_code)]` (`ts_http_util` enforces `#![deny(unsafe_code)]`). All remaining production `unsafe` blocks are isolated in 11 packages (`10` library crates + root `keelscale` binary):
+- **Lint enforcement**: `[workspace.lints.clippy]` sets `undocumented_unsafe_blocks = "deny"` across all crates, and **27/27** workspace crate roots (`src/main.rs` + all `crates/*/src/{lib,main}.rs`) enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` (placed at crate roots rather than `[workspace.lints.clippy]` so unit/integration tests remain free to `.unwrap()`).
+- **Pure-safe vs `unsafe` surface**: **15 of the 26** `crates/*` workspace crates (**15 of 27** workspace packages overall) contain **zero production `unsafe`**, and `src/derper`, `crates/keel-control` (`main.rs` + `cli`/`manifest`/`policy`/`server`/`state`/`tls`/`wire`), `ts_bitset`, `ts_capability`, `ts_forwarder`, `ts_packetfilter`, `ts_control::noise`, `ts_netmon::linux_parse`, and core `ts_packet`/`ts_runtime`/`ts_tunnel` modules enforce `#![forbid(unsafe_code)]` / `#[forbid(unsafe_code)]` (`ts_http_util` enforces `#![deny(unsafe_code)]`). All remaining production `unsafe` blocks are isolated in 12 packages (`11` `crates/*` packages + root `keelscale` binary):
 
 | Package | Production Files Using `unsafe` | Purpose & Safeguards | Verification Gates |
 |---|---|---|---|
@@ -133,7 +136,8 @@ Keelscale assumes four distinct trust boundaries and enforces fail-closed behavi
 | `keelscale_control` | `config.rs`, `hostinfo.rs`, `tokio/netmap_cache.rs` (`noise` safe) | Host environment queries (`uname`/`os`) and cache file flags | ASan, `noise_ik_transcript_kat` |
 | `keelscale_portmapper` | `gateway/darwin.rs`, `gateway/freebsd.rs`, `probe_tool.rs` (off-by-default feature) | Darwin & FreeBSD `sysctl(NET_RT_DUMP)` default-gateway lookup and raw probe helper | ASan, 5 `libFuzzer` targets |
 | `keelscale_bart` | `iptrie/util.rs` | Zero-copy byte-slice view of `Ipv4Addr`/`Ipv6Addr` | **Miri**, `diff_filter_match` fuzzer, `ip_octets_matches_std_octets` |
-| `keelscale` (root bin) | `src/main.rs`, `src/daemon.rs`, `src/ipc.rs` (`src/derper` & `src/control` `#![forbid(unsafe_code)]`) | CLI `SIGPIPE = SIG_DFL`, Linux `PR_SET_THP_DISABLE`, `libc::geteuid()`, `libc::kill(pid > 1, SIGHUP)` | ASan, `cli_sigpipe` integration tests |
+| `keelscale` (root bin) | `src/main.rs`, `src/daemon.rs`, `src/ipc.rs` (`src/derper` `#![forbid(unsafe_code)]`) | CLI `SIGPIPE = SIG_DFL`, Linux `PR_SET_THP_DISABLE`, `libc::geteuid()` | ASan, `cli_sigpipe` integration tests |
+| `keel-control` | `crates/keel-control/src/sys.rs` (all 8 other modules + `main.rs` `#[forbid(unsafe_code)]`) | CLI `SIGPIPE = SIG_DFL`, Linux `PR_SET_THP_DISABLE`, `libc::geteuid()`, `libc::kill(pid > 1, SIGHUP)` | ASan (`scripts/ci-asan.sh`), Step 18 Docker E2E |
 
 ## 10. OpenWrt 25.12+ Integration
 
@@ -142,13 +146,13 @@ Keelscale supports pure-`keelscale` OpenWrt images (`packaging/openwrt/keelscale
 - Installs static `/usr/local/bin/keelscaled` with `keel` symlink, `procd` init script ([scripts/init/keelscaled.procd](../scripts/init/keelscaled.procd)), `uci-defaults` setup, and `/lib/upgrade/keep.d/keelscale` to preserve `/etc/keelscale/` across `sysupgrade`.
 - Includes [packaging/headscale/config.yaml](../packaging/headscale/config.yaml), [packaging/headscale/derp.yaml](../packaging/headscale/derp.yaml), and [packaging/headscale/policies/acl.example.hujson](../packaging/headscale/policies/acl.example.hujson) as reference starting points for self-hosted Headscale coordination servers.
 
-## 11. Built-In Zero-Database Declarative TS2021 Control Plane (`keel-control`)
+## 11. Standalone Zero-Database Declarative TS2021 Control Plane (`keel-control`)
 
-`keelscaled` can operate as a client against upstream Headscale (`v0.29.6+`) **or** run its built-in stateless, zero-database declarative (GitOps) TS2021 coordination server (`src/control/`, `#![forbid(unsafe_code)]`, invoked via `keelscaled control`, `keel control`, or `keel-control`):
+`keelscaled` can operate as a client against upstream Headscale (`v0.29.6+`) **or** connect to Keelscale's standalone stateless, zero-database declarative (GitOps) TS2021 coordination server (`crates/keel-control/`, invoked via `keel-control`):
 
 - **Zero Database / Secret-Free GitOps Manifest (`tailnet.hujson`)**: No SQLite/Postgres store, OAuth/OIDC web flows, or gRPC/REST admin APIs. Static `nodes` (`id`, `name`, `node_key`, optional pinned `machine_key`, `ipv4`/`ipv6`, `tags`, `approved_routes`), SHA-256 `bootstrap_keys` (`sha256:<64hex>` for new-node onboarding and `OldNodeKey` `--force-reauth` rotation without storing plaintext secrets in Git), `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (synthesizing `tailscale.com/cap/relay-target` for UDP Peer Relay), and declarative `tests` live in a single HuJSON file.
 - **Full TS2021 `Noise_IK` + HTTP/2 Server & Atomic `SIGHUP` Reload**: Serves `/health`, `/key` (`?v>=28` JSON + legacy text), `/machine/ping-response`, and `/ts2021` (`Noise_IK_25519_ChaChaPoly_BLAKE2s` responder in `ts_control::noise::Handshake::accept_base64` / `accept_raw`) under a `10s` pre-auth deadline with global (`256`) and per-IP `/32` & `/64` (`16`) concurrent handshake caps. Inner Noise HTTP/2 streams zstd-compressed (`zrip::compress`) `MapResponse` frames (`50s` `KeepAlive`, `PeersRemoved` tombstones, URL-only `PingRequest` HA router probing & sticky `PrimaryRoutes` failover). `SIGHUP` (and 30s `FileStamp` polling) hot-reloads both TLS certs and `tailnet.hujson` without dropping HTTP/2 streams, failing closed while retaining the previous active manifest on invalid reloads, and optionally syncs `--authorized-keys-out` (`0600`) + `SIGHUP`s co-located `keel-derper`.
-- **Offline `BartFilter` Verification & Zero-Reauth Headscale Migration**: `keel control check` compiles ACLs/grants and runs embedded `tests` directly against `ts_packetfilter::bart::BartFilter`; `keel control export-headscale` converts `headscale nodes list -o json` + `policy.hujson` + `derp.yaml` into a validated `tailnet.hujson` preserving `NodeId`s, `NodePublicKey`s, `MachinePublicKey`s, and tailnet IPs for zero-reauth cutover.
+- **Offline `BartFilter` Verification & Zero-Reauth Headscale Migration**: `keel-control check` compiles ACLs/grants and runs embedded `tests` directly against `ts_packetfilter::bart::BartFilter`; `keel-control export-headscale` converts `headscale nodes list -o json` + `policy.hujson` + `derp.yaml` into a validated `tailnet.hujson` preserving `NodeId`s, `NodePublicKey`s, `MachinePublicKey`s, and tailnet IPs for zero-reauth cutover.
 
 ## 12. Crate Lineage & Clean-Room Provenance
 
@@ -156,7 +160,7 @@ Because the public repository was imported from a clean single root commit (see 
 
 | Tier | Scope | Origin & Major Keelscale Additions |
 |---|---|---|
-| Clean-room Keelscale | `src/` (`main.rs`, `daemon.rs`, `cli.rs`, `ipc.rs`, `state.rs`, `resolv.rs`, `derper/*`, `control/*`) | Unified `keelscaled` / `keel` / `keel-derper` / `keel-control` static binary, `0600` Unix IPC (`SO_PEERCRED`), Go `tailscaled.state` migration, safe `/etc/resolv.conf` lifecycle manager, `#![forbid(unsafe_code)]` DERP v2 + STUN relay server, and `#![forbid(unsafe_code)]` zero-DB declarative TS2021 `Noise_IK` + HTTP/2 control plane (`serve`, `check`, `export-headscale`) |
+| Clean-room Keelscale | `src/` (`main.rs`, `daemon.rs`, `cli.rs`, `ipc.rs`, `state.rs`, `resolv.rs`, `derper/*`), `crates/keel-control` | Unified `keelscaled` / `keel` / `keel-derper` static node binary, standalone `keel-control` declarative TS2021 `Noise_IK` + HTTP/2 control plane (`serve`, `check`, `export-headscale`), `0600` Unix IPC (`SO_PEERCRED`), Go `tailscaled.state` migration, safe `/etc/resolv.conf` lifecycle manager, and `#![forbid(unsafe_code)]` DERP v2 + STUN relay server |
 | Clean-room Keelscale | `crates/ts_host_net` | Pure-Rust Linux `AF_NETLINK` policy routing (`table 5280`, RPDB `5240..=5267`), sub-second `HostTamperSocket` self-healing, `systemd-resolved` and OpenWrt `dnsmasq` `--conf-dir` split-DNS reconcilers, FreeBSD `FreeBsdHostNet` (`ifconfig`/`route`/`openresolv` + multi-FIB exit kill-switch), and macOS/Darwin dev/test host helpers |
 | Clean-room Keelscale | `crates/ts_http_util::doh`, `vendor/idna_adapter`, `packaging/`, `scripts/` | RFC 8484 HTTP/2 & HTTP/1.1 TLS DoH client with `SO_MARK`/`SO_SETFIB` bootstrap cache, clean-room IDNA adapter, deterministic 5-arch OpenWrt `.apk`/`.ipk` packager, FreeBSD `rc.d` service definition, 18-step Docker TUN E2E suite, generic fleet ops scripts, and fail-closed privacy hook |
 | Ported data structures | `crates/ts_bart`, `crates/ts_bitset` | Rust ports of `gaissmai/bart` (`MIT`; see [NOTICE](../NOTICE)) balanced routing table LPM trie and `bitset256` primitives, extended with Miri verification and libFuzzer differential testing |

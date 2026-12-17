@@ -27,10 +27,7 @@ use tokio_rustls::TlsAcceptor;
 use ts_keys::{MachineKeyPair, MachinePrivateKey, MachinePublicKey};
 use zeroize::Zeroizing;
 
-use crate::derper::{
-    http::PrefixedIo,
-    server::{MAX_HANDSHAKES_PER_IP, ensure_safe_key_parent},
-};
+use crate::sys::{MAX_HANDSHAKES_PER_IP, PrefixedIo, ensure_safe_key_parent};
 
 use super::{
     state::{ControlState, MapReject, MapSessionGuard},
@@ -190,7 +187,7 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
                         mode & 0o7777
                     ));
                 }
-                let euid = crate::ipc::current_euid();
+                let euid = crate::sys::current_euid();
                 if fd_meta.uid() != 0 && fd_meta.uid() != euid {
                     return Err(format!(
                         "Noise key {} owned by untrusted uid {} (expected root or uid {})",

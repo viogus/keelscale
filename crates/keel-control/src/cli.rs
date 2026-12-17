@@ -1,19 +1,15 @@
-//! CLI argument parser and command runner for `keelscaled control` / `keel control` /
-//! `keel-control` (`serve`, `check`, `export-headscale`).
+//! CLI argument parser and command runner for `keel-control` (`serve`, `check`, `export-headscale`).
 
 use std::{
-    fs,
+    fmt, fs,
     io::{Read as _, Write as _},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
 use crate::{
-    cli::{self, CliParseError},
-    derper::{
-        server::ensure_safe_key_parent,
-        tls::{read_regular_limited, read_stamp},
-    },
+    sys::ensure_safe_key_parent,
+    tls::{read_regular_limited, read_stamp},
 };
 
 use super::{
@@ -22,18 +18,114 @@ use super::{
     policy::check_manifest_with_summary,
 };
 
+/// Exit/output classification for CLI parsing errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliErrorKind {
+    /// Print `--help` output to stdout and exit `0`.
+    DisplayHelp,
+    /// Print `--version` output to stdout and exit `0`.
+    DisplayVersion,
+    /// Print error diagnostic to stderr and exit `2`.
+    InvalidArgs,
+}
+
+/// Structured CLI argument parsing error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliParseError {
+    kind: CliErrorKind,
+    message: String,
+}
+
+impl CliParseError {
+    pub fn kind(&self) -> CliErrorKind {
+        self.kind
+    }
+
+    pub fn help(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::DisplayHelp,
+            message: msg.into(),
+        }
+    }
+
+    pub fn version(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::DisplayVersion,
+            message: msg.into(),
+        }
+    }
+
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Self {
+            kind: CliErrorKind::InvalidArgs,
+            message: msg.into(),
+        }
+    }
+}
+
+impl fmt::Display for CliParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliParseError {}
+
+fn split_opt(tok: &str) -> (&str, Option<&str>) {
+    if tok.starts_with("--")
+        && let Some((k, v)) = tok.split_once('=')
+    {
+        return (k, Some(v));
+    }
+    (tok, None)
+}
+
+fn take_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, CliParseError> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    *idx += 1;
+    let Some(val) = args.get(*idx) else {
+        return Err(CliParseError::invalid(format!(
+            "error: a value is required for '{flag}' but none was supplied\n"
+        )));
+    };
+    if val.starts_with('-') && val != "-" {
+        return Err(CliParseError::invalid(format!(
+            "error: unexpected argument '{val}' found while expecting a value for '{flag}'\n"
+        )));
+    }
+    Ok(val.clone())
+}
+
+fn parse_bool_flag(flag: &str, inline: Option<&str>) -> Result<bool, CliParseError> {
+    match inline {
+        None => Ok(true),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(CliParseError::invalid(format!(
+            "error: invalid value '{other}' for '{flag}': expected true or false\n"
+        ))),
+    }
+}
+
 const DEFAULT_CONTROL_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8443);
 const DEFAULT_NOISE_KEY_PATH: &str = "/var/lib/keelscale/control-noise.key";
 const DEFAULT_EXPORT_DOMAIN: &str = "keel.internal";
 const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
 
-pub(crate) const CONTROL_HELP: &str = "\
-Keelscale built-in zero-database declarative (GitOps) TS2021 control plane
+pub const CONTROL_HELP: &str = "\
+Keelscale standalone zero-database declarative (GitOps) TS2021 control plane
 
 Usage:
-  keelscaled control [serve] --manifest <PATH> [--cert-path <PATH> --key-path <PATH> | --allow-insecure-http] [OPTIONS]
-  keel control check --manifest <PATH|-> [--json]
-  keel control export-headscale --nodes-json <PATH|-> [--policy <PATH>] [--derp-file <PATH>] [--domain <DOMAIN>] [--out <PATH|->]
+  keel-control [serve] --manifest <PATH> [--cert-path <PATH> --key-path <PATH> | --allow-insecure-http] [OPTIONS]
+  keel-control check --manifest <PATH|-> [--json]
+  keel-control export-headscale --nodes-json <PATH|-> [--policy <PATH>] [--derp-file <PATH>] [--domain <DOMAIN>] [--out <PATH|->]
 
 Subcommands:
   serve             Run the TS2021 Noise_IK + HTTP/2 control server (default when flags are given)
@@ -55,10 +147,10 @@ Serve Options:
   -V, --version                     Print version
 ";
 
-pub(crate) const CONTROL_CHECK_HELP: &str = "\
+pub const CONTROL_CHECK_HELP: &str = "\
 Validate a declarative tailnet.hujson (or policy.hujson) and run embedded ACL tests against BartFilter
 
-Usage: keel control check --manifest <PATH|-> [--json]
+Usage: keel-control check --manifest <PATH|-> [--json]
 
 Options:
       --manifest <PATH|->  Path to tailnet.hujson / policy.hujson, or `-` for stdin
@@ -66,10 +158,10 @@ Options:
   -h, --help               Print help
 ";
 
-pub(crate) const CONTROL_EXPORT_HELP: &str = "\
+pub const CONTROL_EXPORT_HELP: &str = "\
 Convert Headscale `nodes list -o json` (+ optional policy.hujson & derp.yaml) into tailnet.hujson
 
-Usage: keel control export-headscale --nodes-json <PATH|-> [OPTIONS]
+Usage: keel-control export-headscale --nodes-json <PATH|-> [OPTIONS]
 
 Options:
       --nodes-json <PATH|->  Path to `headscale nodes list -o json` output, or `-` for stdin
@@ -81,7 +173,7 @@ Options:
 ";
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ControlCommand {
+pub enum ControlCommand {
     Serve {
         config: ControlConfig,
         log_level: String,
@@ -100,7 +192,7 @@ pub(crate) enum ControlCommand {
 }
 
 impl ControlCommand {
-    pub(crate) fn try_parse_from<I, T>(iter: I) -> Result<Self, CliParseError>
+    pub fn try_parse_from<I, T>(iter: I) -> Result<Self, CliParseError>
     where
         I: IntoIterator<Item = T>,
         T: AsRef<str>,
@@ -116,7 +208,7 @@ impl ControlCommand {
                 _ => Err(CliParseError::help(CONTROL_HELP)),
             },
             "-V" | "--version" => Err(CliParseError::version(format!(
-                "keelscaled control {}\n",
+                "keel-control {}\n",
                 env!("CARGO_PKG_VERSION")
             ))),
             "check" => parse_check_args(&args[2..]),
@@ -155,14 +247,14 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
         }
         if tok == "-V" || tok == "--version" {
             return Err(CliParseError::version(format!(
-                "keelscaled control {}\n",
+                "keel-control {}\n",
                 env!("CARGO_PKG_VERSION")
             )));
         }
-        let (flag, inline) = cli::split_opt(tok);
+        let (flag, inline) = split_opt(tok);
         match flag {
             "--manifest" => {
-                manifest_path = Some(PathBuf::from(cli::take_value(
+                manifest_path = Some(PathBuf::from(take_value(
                     &args,
                     &mut idx,
                     "--manifest",
@@ -170,7 +262,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 )?));
             }
             "--listen" => {
-                let raw = cli::take_value(&args, &mut idx, "--listen", inline)?;
+                let raw = take_value(&args, &mut idx, "--listen", inline)?;
                 listen = raw.parse::<SocketAddr>().map_err(|e| {
                     CliParseError::invalid(format!(
                         "error: invalid value '{raw}' for '--listen <ADDR>': {e}\n"
@@ -179,7 +271,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 listen_v4_fallback = false;
             }
             "--cert-path" => {
-                cert_path = Some(PathBuf::from(cli::take_value(
+                cert_path = Some(PathBuf::from(take_value(
                     &args,
                     &mut idx,
                     "--cert-path",
@@ -187,7 +279,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 )?));
             }
             "--key-path" => {
-                key_path = Some(PathBuf::from(cli::take_value(
+                key_path = Some(PathBuf::from(take_value(
                     &args,
                     &mut idx,
                     "--key-path",
@@ -195,18 +287,14 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 )?));
             }
             "--allow-insecure-http" => {
-                allow_insecure_http = cli::parse_bool_flag("--allow-insecure-http", inline)?;
+                allow_insecure_http = parse_bool_flag("--allow-insecure-http", inline)?;
             }
             "--noise-key-path" => {
-                noise_key_path = PathBuf::from(cli::take_value(
-                    &args,
-                    &mut idx,
-                    "--noise-key-path",
-                    inline,
-                )?);
+                noise_key_path =
+                    PathBuf::from(take_value(&args, &mut idx, "--noise-key-path", inline)?);
             }
             "--authorized-keys-out" => {
-                let raw = cli::take_value(&args, &mut idx, "--authorized-keys-out", inline)?;
+                let raw = take_value(&args, &mut idx, "--authorized-keys-out", inline)?;
                 if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
                     authorized_keys_out = None;
                 } else {
@@ -214,7 +302,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 }
             }
             "--derper-pid-file" => {
-                let raw = cli::take_value(&args, &mut idx, "--derper-pid-file", inline)?;
+                let raw = take_value(&args, &mut idx, "--derper-pid-file", inline)?;
                 if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
                     derper_pid_file = None;
                 } else {
@@ -222,7 +310,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 }
             }
             "--public-url" => {
-                let raw = cli::take_value(&args, &mut idx, "--public-url", inline)?;
+                let raw = take_value(&args, &mut idx, "--public-url", inline)?;
                 if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
                     public_url = None;
                 } else {
@@ -230,7 +318,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 }
             }
             "--log-level" => {
-                log_level = cli::take_value(&args, &mut idx, "--log-level", inline)?;
+                log_level = take_value(&args, &mut idx, "--log-level", inline)?;
             }
             _ => {
                 return Err(CliParseError::invalid(format!(
@@ -292,15 +380,13 @@ fn parse_check_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
         if tok == "-h" || tok == "--help" {
             return Err(CliParseError::help(CONTROL_CHECK_HELP));
         }
-        let (flag, inline) = cli::split_opt(tok);
+        let (flag, inline) = split_opt(tok);
         match flag {
             "--manifest" | "-f" => {
-                manifest_path = Some(PathBuf::from(cli::take_value(
-                    &args, &mut idx, flag, inline,
-                )?));
+                manifest_path = Some(PathBuf::from(take_value(&args, &mut idx, flag, inline)?));
             }
             "--json" => {
-                json = cli::parse_bool_flag("--json", inline)?;
+                json = parse_bool_flag("--json", inline)?;
             }
             other if (!other.starts_with('-') || other == "-") && manifest_path.is_none() => {
                 manifest_path = Some(PathBuf::from(other));
@@ -341,10 +427,10 @@ fn parse_export_args(slice: &[String]) -> Result<ControlCommand, CliParseError> 
         if tok == "-h" || tok == "--help" {
             return Err(CliParseError::help(CONTROL_EXPORT_HELP));
         }
-        let (flag, inline) = cli::split_opt(tok);
+        let (flag, inline) = split_opt(tok);
         match flag {
             "--nodes-json" => {
-                nodes_json = Some(PathBuf::from(cli::take_value(
+                nodes_json = Some(PathBuf::from(take_value(
                     &args,
                     &mut idx,
                     "--nodes-json",
@@ -352,12 +438,12 @@ fn parse_export_args(slice: &[String]) -> Result<ControlCommand, CliParseError> 
                 )?));
             }
             "--policy" => {
-                policy = Some(PathBuf::from(cli::take_value(
+                policy = Some(PathBuf::from(take_value(
                     &args, &mut idx, "--policy", inline,
                 )?));
             }
             "--derp-file" => {
-                derp_file = Some(PathBuf::from(cli::take_value(
+                derp_file = Some(PathBuf::from(take_value(
                     &args,
                     &mut idx,
                     "--derp-file",
@@ -365,10 +451,10 @@ fn parse_export_args(slice: &[String]) -> Result<ControlCommand, CliParseError> 
                 )?));
             }
             "--domain" => {
-                domain = cli::take_value(&args, &mut idx, "--domain", inline)?;
+                domain = take_value(&args, &mut idx, "--domain", inline)?;
             }
             "--out" => {
-                let raw = cli::take_value(&args, &mut idx, "--out", inline)?;
+                let raw = take_value(&args, &mut idx, "--out", inline)?;
                 if raw == "-" {
                     out = None;
                 } else {
@@ -417,7 +503,7 @@ fn read_input_text(path: &Path, label: &'static str) -> Result<String, String> {
         .map_err(|e| format!("{label} file {} is not UTF-8: {e}", path.display()))
 }
 
-pub(crate) fn execute_check(manifest_path: &Path, json: bool) -> Result<String, String> {
+pub fn execute_check(manifest_path: &Path, json: bool) -> Result<String, String> {
     let validated = if manifest_path == Path::new("-") {
         let text = read_input_text(manifest_path, "tailnet manifest")?;
         TailnetManifest::parse_and_validate(&text)?
@@ -453,7 +539,7 @@ pub(crate) fn execute_check(manifest_path: &Path, json: bool) -> Result<String, 
     }
 }
 
-pub(crate) fn execute_export_headscale(
+pub fn execute_export_headscale(
     nodes_json_path: &Path,
     policy_path: Option<&Path>,
     derp_path: Option<&Path>,

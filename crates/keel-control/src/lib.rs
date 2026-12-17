@@ -1,7 +1,6 @@
-//! Built-in zero-database declarative (GitOps) TS2021 control plane (`keelscaled control` /
-//! `keel control` / `keel-control`).
+//! Standalone zero-database declarative (GitOps) TS2021 control plane (`keel-control`).
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::{
     fs,
@@ -15,21 +14,31 @@ use std::{
 use tokio::sync::watch;
 use ts_keys::{MachinePublicKey, NodePublicKey};
 
-use crate::derper::{
-    server::{bind_tcp_listener, ensure_safe_key_parent},
+use crate::{
+    sys::{bind_tcp_listener, ensure_safe_key_parent},
     tls::{
         FileStamp, ReloadableCertResolver, build_tls_acceptor, read_regular_limited, read_stamp,
     },
 };
 
+#[forbid(unsafe_code)]
 pub mod cli;
+#[forbid(unsafe_code)]
 pub mod manifest;
+#[forbid(unsafe_code)]
 pub mod policy;
+#[forbid(unsafe_code)]
 pub mod server;
+#[forbid(unsafe_code)]
 pub mod state;
+pub mod sys;
+#[forbid(unsafe_code)]
+pub mod tls;
+#[forbid(unsafe_code)]
 pub mod wire;
 
 #[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests;
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -37,7 +46,7 @@ const MAX_PID_FILE_BYTES: u64 = 64;
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const HA_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Runtime configuration for `keelscaled control` / `keel control serve`.
+/// Runtime configuration for `keel-control serve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlConfig {
     /// TCP listen address for HTTPS (or explicit `--allow-insecure-http`) TS2021 traffic.
@@ -151,7 +160,7 @@ pub fn sync_authorized_keys_file(
                         let s = std::str::from_utf8(&raw_pid).unwrap_or("").trim();
                         match s.parse::<i32>() {
                             Ok(pid) => {
-                                if let Err(err) = crate::ipc::send_sighup_to_pid(pid) {
+                                if let Err(err) = crate::sys::send_sighup_to_pid(pid) {
                                     tracing::warn!(
                                         pid,
                                         path = %pid_path.display(),
@@ -378,7 +387,7 @@ pub async fn run_control(cfg: ControlConfig) -> Result<(), String> {
         domain = %domain,
         static_nodes,
         manifest = %manifest_display,
-        "keelscaled built-in declarative TS2021 control plane ready"
+        "keel-control declarative TS2021 control plane ready"
     );
 
     let mut join = handle.join;
@@ -390,7 +399,7 @@ pub async fn run_control(cfg: ControlConfig) -> Result<(), String> {
             }
         }
         () = wait_for_shutdown_signal() => {
-            tracing::info!("shutdown signal received; stopping keelscaled control");
+            tracing::info!("shutdown signal received; stopping keel-control");
             let _ = handle.shutdown_tx.send(true);
             match tokio::time::timeout(Duration::from_secs(5), join).await {
                 Ok(Ok(inner)) => inner,

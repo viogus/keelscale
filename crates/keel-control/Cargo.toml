@@ -1,0 +1,53 @@
+[package]
+name = "keel-control"
+description = "Standalone zero-database declarative (GitOps) TS2021 control plane for Keelscale"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "keel_control"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keel-control"
+path = "src/main.rs"
+
+[dependencies]
+ts_control.workspace = true
+ts_keys.workspace = true
+ts_packetfilter = { workspace = true, features = ["bart", "serde-state"] }
+bytes.workspace = true
+chrono = { workspace = true, features = ["serde", "clock"] }
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+ipnet = { workspace = true, features = ["serde"] }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+url.workspace = true
+zeroize.workspace = true
+zrip.workspace = true
+
+[dev-dependencies]
+ts_control_serde.workspace = true
+ts_derp.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

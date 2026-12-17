@@ -4,8 +4,9 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
 
 ## Key Capabilities
 
-- **Single BusyBox Binary (`keelscaled` / `keel` / `keel-derper` / `keel-control`) Across Linux & FreeBSD**:
-  - One unified binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, `keel-control` / `keelscaled control` declarative TS2021 control plane, or `keelscaled` daemon) and builds across static Linux `musl` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, `i686-unknown-linux-musl`) and FreeBSD 14/15 (`x86_64-unknown-freebsd`, `aarch64-unknown-freebsd`).
+- **Dual-Binary Architecture (`keelscaled` Node/CLI/DERP + Standalone `keel-control`) Across Linux & FreeBSD**:
+  - **`keelscaled` (`keel` / `keel-derper`)**: One unified edge/node BusyBox binary dispatches on `argv[0]` (`keel` CLI, `keel-derper` / `keelscaled derper` relay, or `keelscaled` daemon), stays free of control-plane server dependencies, and builds across static Linux `musl` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `riscv64gc-unknown-linux-musl`, `i686-unknown-linux-musl`) and FreeBSD 14/15 (`x86_64-unknown-freebsd`, `aarch64-unknown-freebsd`).
+  - **`keel-control` (`crates/keel-control`)**: Dedicated standalone server binary for the zero-database declarative (GitOps) TS2021 control plane (`serve`, `check`, `export-headscale`), built for Linux `musl` (`x86_64`, `aarch64`) and FreeBSD 14/15 (`x86_64`, `aarch64`).
   - Ships pure-Python deterministic OpenWrt 25.12+ `.apk` (`apk-tools v2`) and OpenWrt 24.10 `.ipk` packaging via [scripts/package-openwrt.sh](scripts/package-openwrt.sh) and [packaging/openwrt/keelscale/Makefile](packaging/openwrt/keelscale/Makefile), plus FreeBSD / OPNsense `rc.d` service integration via [packaging/freebsd/keelscaled](packaging/freebsd/keelscaled).
   - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
@@ -15,9 +16,9 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
   - Dual-slot `inactive_disco` probing, TSMP hot switchover, rolling 8-probe EWMA RTT + packet-loss + cost smart path selection (`--path-policy <auto|direct-first|relay-preferred|relay-only>`, `--relay-cost <permille|auto>`), and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
   - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies.
   - Embedded pure-Rust Tailscale DERP v2 (`:8443` `rustls` HTTP/1.1 upgrade) + RFC 5389 STUN (`:3478/udp`) relay server with non-symlink TLS certificate/key reload (`SIGHUP` and 30s poll) and fail-closed client admission via `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`.
-- **Built-in Zero-Database Declarative (GitOps) TS2021 Control Plane (`keel-control`)**:
-  - Pure-Rust `#![forbid(unsafe_code)]` TS2021 `Noise_IK` + HTTP/2 coordination server driven entirely by a single HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation, `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
-  - Atomic `SIGHUP` + 30s `(mtime, len, dev, ino)` live reload streaming zstd-compressed `MapResponse` updates without dropping HTTP/2 long-polls (failing closed while retaining the previous active manifest on errors), URL-only `PingRequest` HA subnet/exit router health probing & automatic `PrimaryRoutes` failover, offline `keel control check`, and `keel control export-headscale` for zero-reauth live Headscale migration.
+- **Standalone Zero-Database Declarative (GitOps) TS2021 Control Plane (`keel-control`)**:
+  - Pure-Rust TS2021 `Noise_IK` + HTTP/2 coordination server (`#[forbid(unsafe_code)]` across protocol/policy/CLI/TLS modules) driven entirely by a single HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation, `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
+  - Atomic `SIGHUP` + 30s `(mtime, len, dev, ino)` live reload streaming zstd-compressed `MapResponse` updates without dropping HTTP/2 long-polls (failing closed while retaining the previous active manifest on errors), URL-only `PingRequest` HA subnet/exit router health probing & automatic `PrimaryRoutes` failover, offline `keel-control check`, and `keel-control export-headscale` for zero-reauth live Headscale migration.
 - **Linux Policy Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
   - Loop-prevention `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`) across control HTTP, DNS, STUN, outbound forwarder dials, and PeerAPI DoH.
   - Pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`) policy routing (`table 5280`, RPDB priorities `5240..=5267`), sub-second `HostTamperSocket` self-healing, `--exit-node-allow-lan-access` (`rule 5260`), fail-closed IPv6 `blackhole ::/1` & `8000::/1` (plus `5267 unreachable` fallback when loopback IPv6 is disabled), and pure-Rust `keel cleanup-net`.
@@ -29,8 +30,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data-plane pipeline, ro
 
 ```text
 keelscale/
-├── src/                        # Unified BusyBox binary: main.rs, cli.rs, daemon.rs, derper/, control/, ipc.rs, state.rs, resolv.rs
+├── src/                        # Unified node/CLI/DERP BusyBox binary: main.rs, cli.rs, daemon.rs, derper/, ipc.rs, state.rs, resolv.rs
 ├── crates/
+│   ├── keel-control/           # Standalone zero-DB declarative TS2021 control-plane binary (`keel-control`)
 │   ├── keelscale-engine/       # High-level engine lifecycle, config, and status orchestration
 │   ├── ts_runtime/             # Pure-Tokio actor runtime, direct manager, multiderp, tun_actor, peerapi / DoH
 │   ├── ts_magicsock/           # UDP_GRO/UDP_SEGMENT, recvmmsg/sendmmsg batching, PKTINFO, Disco & STUN
@@ -74,6 +76,7 @@ keelscale/
 # Workspace unit and integration tests
 cargo test --locked -p keelscale --bins --tests
 cargo test --locked -p keelscale --bins --tests --features portmapper
+cargo test --locked -p keel-control --bins --tests
 cargo test --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart --all-features
 cargo test --locked -p keelscale_router -p keelscale_control_serde -p keelscale_packet -p keelscale_derp -p keelscale_keys -p keelscale_disco_protocol -p keelscale_metrics
 cargo test --locked -p keelscale_netstack_smoltcp
@@ -89,17 +92,25 @@ cargo test --locked -p keelscale_runtime --features tun,portmapper,ring-aead,net
 cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1
 cargo test --locked -p keelscale_portmapper
 
-# Cross-compile static Linux musl binaries (configured in .cargo/config.toml)
-cargo build --release --locked \
+# Cross-compile static Linux musl node binaries (configured in .cargo/config.toml)
+cargo build --release --locked -p keelscale --bin keelscaled \
   --target x86_64-unknown-linux-musl \
   --target aarch64-unknown-linux-musl \
   --target armv7-unknown-linux-musleabihf \
   --target riscv64gc-unknown-linux-musl \
   --target i686-unknown-linux-musl
 
+# Cross-compile standalone Linux musl keel-control server binaries
+cargo build --release --locked -p keel-control --bin keel-control \
+  --target x86_64-unknown-linux-musl \
+  --target aarch64-unknown-linux-musl
+
 # Offline 18-step Docker E2E test (test-only `e2e-insecure` feature requires explicit guard)
 KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
-KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled sh scripts/e2e/run.sh
+cargo build --release --locked --target x86_64-unknown-linux-musl -p keel-control --bin keel-control
+KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
+  KEEL_CONTROL_BIN=target/x86_64-unknown-linux-musl/release/keel-control \
+  sh scripts/e2e/run.sh
 
 # OpenWrt package build from a prebuilt static binary
 sh scripts/package-openwrt.sh \
@@ -190,13 +201,13 @@ sudo kill -HUP "$(pidof keel-derper)"
 - Helper receivers under `scripts/control/` (`derp-recv-authorized-keys` and `derp-recv-cert`) provide stdin-validated atomic allowlist and TLS certificate/key installation with `SIGHUP` reloads for remote relays.
 - Reference Headscale control-plane and ACL examples are available under [packaging/headscale/config.yaml](packaging/headscale/config.yaml), [packaging/headscale/derp.yaml](packaging/headscale/derp.yaml), and [packaging/headscale/policies/acl.example.hujson](packaging/headscale/policies/acl.example.hujson).
 
-### `keelscaled control` / `keel control` / `keel-control` (Zero-Database Declarative TS2021 Control Plane)
+### `keel-control` (Standalone Zero-Database Declarative TS2021 Control Plane)
 
 Run a stateless, GitOps-driven TS2021 `Noise_IK` + HTTP/2 coordination server from a single HuJSON manifest (compatible with `keelscaled`, Go `tailscaled`, and Surge `6.x`), validate ACLs offline against `BartFilter`, or migrate an existing Headscale tailnet with zero node re-authentication:
 
 ```sh
 # 1. Export an existing Headscale deployment into a zero-reauth tailnet.hujson
-headscale nodes list -o json | keel control export-headscale \
+headscale nodes list -o json | keel-control export-headscale \
   --nodes-json - \
   --policy /etc/headscale/policy.hujson \
   --derp-file /etc/headscale/derp.yaml \
@@ -204,7 +215,7 @@ headscale nodes list -o json | keel control export-headscale \
   --out /etc/keelscale/tailnet.hujson
 
 # 2. Validate manifest syntax, ACLs, grants, and declarative tests offline (CI / pre-SIGHUP gate)
-keel control check --manifest /etc/keelscale/tailnet.hujson
+keel-control check --manifest /etc/keelscale/tailnet.hujson
 
 # 3. Serve TS2021 Noise_IK + HTTP/2 control plane (with optional co-located keel-derper allowlist sync)
 sudo keel-control \
@@ -246,7 +257,7 @@ sh scripts/pre-commit-privacy.sh --install-hook
   - Desktop or mobile client apps / GUIs (Windows, macOS, iOS, Android) and OpenWrt LuCI web UI plugins.
   - Interactive browser OAuth/OIDC/SSO login flows and Tailscale SaaS-specific features (Taildrop, Funnel, Serve, built-in Tailscale SSH server, Tailnet Lock).
   - Cloning a stateful, database-backed, multi-tenant Headscale server (SQLite/Postgres, gRPC/REST management APIs, user/account lifecycle).
-- **Control-Plane Model**: Keelscale works seamlessly as a client against upstream Headscale **or** against its built-in zero-database declarative control server (`keel-control`), which serves a single static `tailnet.hujson` manifest with offline `BartFilter` policy verification (`keel control check`), zero-reauth Headscale export (`keel control export-headscale`), and atomic `SIGHUP` live reload.
+- **Control-Plane Model**: Keelscale works seamlessly as a client against upstream Headscale **or** against its standalone zero-database declarative control server (`keel-control`), which serves a single static `tailnet.hujson` manifest with offline `BartFilter` policy verification (`keel-control check`), zero-reauth Headscale export (`keel-control export-headscale`), and atomic `SIGHUP` live reload.
 - **Contributions**: Bug reports, security fixes, and focused patches within the scope above are welcome; please open an Issue to align on design before submitting large feature PRs.
 
 ## Documentation

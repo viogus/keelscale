@@ -3,7 +3,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod cli;
-mod control;
 mod daemon;
 mod derper;
 mod ipc;
@@ -380,7 +379,6 @@ impl DerperCliArgs {
 enum DispatchMode {
     Daemon,
     Derper { skip_count: usize },
-    Control { skip_count: usize },
     Cli { skip_second: bool },
 }
 
@@ -398,19 +396,9 @@ fn detect_dispatch_mode(argv: &[String]) -> DispatchMode {
         return DispatchMode::Derper { skip_count: 1 };
     }
 
-    if bin_name == "keel-control" {
-        if argv.get(1).map(String::as_str) == Some("control") {
-            return DispatchMode::Control { skip_count: 2 };
-        }
-        return DispatchMode::Control { skip_count: 1 };
-    }
-
     if bin_name == "keel" {
         if argv.get(1).map(String::as_str) == Some("derper") {
             return DispatchMode::Derper { skip_count: 2 };
-        }
-        if argv.get(1).map(String::as_str) == Some("control") {
-            return DispatchMode::Control { skip_count: 2 };
         }
         return DispatchMode::Cli { skip_second: false };
     }
@@ -419,15 +407,9 @@ fn detect_dispatch_mode(argv: &[String]) -> DispatchMode {
         if first_arg == "derper" {
             return DispatchMode::Derper { skip_count: 2 };
         }
-        if first_arg == "control" {
-            return DispatchMode::Control { skip_count: 2 };
-        }
         if first_arg == "cli" {
             if argv.get(2).map(String::as_str) == Some("derper") {
                 return DispatchMode::Derper { skip_count: 3 };
-            }
-            if argv.get(2).map(String::as_str) == Some("control") {
-                return DispatchMode::Control { skip_count: 3 };
             }
             return DispatchMode::Cli { skip_second: true };
         }
@@ -561,7 +543,7 @@ where
         .collect();
     let exit_code = match detect_dispatch_mode(&lossy) {
         DispatchMode::Cli { .. } => 1,
-        DispatchMode::Daemon | DispatchMode::Derper { .. } | DispatchMode::Control { .. } => 2,
+        DispatchMode::Daemon | DispatchMode::Derper { .. } => 2,
     };
     let mut out = Vec::with_capacity(os_args.len());
     for arg in os_args {
@@ -773,102 +755,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        DispatchMode::Control { skip_count } => {
-            let mut control_argv = Vec::with_capacity(raw_argv.len());
-            control_argv.push("keelscaled control".to_string());
-            if let Some(rest) = raw_argv.get(skip_count..) {
-                control_argv.extend_from_slice(rest);
-            }
-
-            let cmd = match control::cli::ControlCommand::try_parse_from(&control_argv) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    let code = match err.kind() {
-                        cli::CliErrorKind::DisplayHelp | cli::CliErrorKind::DisplayVersion => {
-                            if let Err(io_err) = std::io::Write::write_all(
-                                &mut std::io::stdout(),
-                                err.to_string().as_bytes(),
-                            ) && io_err.kind() != std::io::ErrorKind::BrokenPipe
-                            {
-                                std::process::exit(1);
-                            }
-                            0
-                        }
-                        cli::CliErrorKind::InvalidArgs => {
-                            drop(std::io::Write::write_all(
-                                &mut std::io::stderr(),
-                                err.to_string().as_bytes(),
-                            ));
-                            2
-                        }
-                    };
-                    std::process::exit(code);
-                }
-            };
-
-            match cmd {
-                control::cli::ControlCommand::Serve { config, log_level } => {
-                    #[cfg(target_os = "linux")]
-                    disable_transparent_hugepages();
-
-                    init_tracing(&log_level);
-                    let rt = build_daemon_runtime();
-                    if let Err(err) = rt.block_on(control::run_control(config)) {
-                        tracing::error!(error = %err, "keelscaled control exited with error");
-                        std::process::exit(1);
-                    }
-                }
-                control::cli::ControlCommand::Check {
-                    manifest_path,
-                    json,
-                } => {
-                    #[cfg(unix)]
-                    restore_default_sigpipe();
-
-                    match control::cli::execute_check(&manifest_path, json) {
-                        Ok(out) => {
-                            if let Err(io_err) =
-                                std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes())
-                                && io_err.kind() != std::io::ErrorKind::BrokenPipe
-                            {
-                                std::process::exit(1);
-                            }
-                        }
-                        Err(err) => {
-                            drop(std::io::Write::write_all(
-                                &mut std::io::stderr(),
-                                format!("error: {err}\n").as_bytes(),
-                            ));
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                control::cli::ControlCommand::ExportHeadscale {
-                    nodes_json,
-                    policy,
-                    derp_file,
-                    domain,
-                    out,
-                } => {
-                    #[cfg(unix)]
-                    restore_default_sigpipe();
-
-                    if let Err(err) = control::cli::execute_export_headscale(
-                        &nodes_json,
-                        policy.as_deref(),
-                        derp_file.as_deref(),
-                        &domain,
-                        out.as_deref(),
-                    ) {
-                        drop(std::io::Write::write_all(
-                            &mut std::io::stderr(),
-                            format!("error: {err}\n").as_bytes(),
-                        ));
-                        std::process::exit(1);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -927,32 +813,6 @@ mod tests {
         assert_eq!(
             detect_dispatch_mode(&["keel".into(), "help".into(), "derper".into()]),
             DispatchMode::Cli { skip_second: false }
-        );
-        assert_eq!(
-            detect_dispatch_mode(&[
-                "/usr/local/bin/keel-control".into(),
-                "--manifest".into(),
-                "/etc/keelscale/tailnet.hujson".into()
-            ]),
-            DispatchMode::Control { skip_count: 1 }
-        );
-        assert_eq!(
-            detect_dispatch_mode(&[
-                "/usr/local/bin/keelscaled".into(),
-                "control".into(),
-                "check".into(),
-                "--manifest".into(),
-                "/m".into()
-            ]),
-            DispatchMode::Control { skip_count: 2 }
-        );
-        assert_eq!(
-            detect_dispatch_mode(&["keel".into(), "control".into(), "--help".into()]),
-            DispatchMode::Control { skip_count: 2 }
-        );
-        assert_eq!(
-            detect_dispatch_mode(&["keelscaled".into(), "cli".into(), "control".into()]),
-            DispatchMode::Control { skip_count: 3 }
         );
         assert_eq!(
             detect_dispatch_mode(&["/usr/local/bin/keel-derper".into(), "--version".into()]),

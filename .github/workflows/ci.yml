@@ -86,7 +86,7 @@ jobs:
 
       - name: Rustdoc checks
         run: |
-          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_router -p keelscale_packetfilter -p keelscale_bart -p keelscale_control_serde -p keelscale_control -p keelscale_packet -p keelscale_tunnel -p keelscale_transport -p keelscale_http_util -p keelscale_derp -p keelscale_keys -p keelscale_metrics -p keelscale_disco_protocol -p keelscale_netstack_smoltcp -p keelscale_dataplane -p keelscale_forwarder -p keelscale_host_net -p keelscale_netcheck -p keelscale_netmon -p keelscale_magicsock -p keelscale_portmapper -p keelscale-engine -p keelscale_runtime
+          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_router -p keelscale_packetfilter -p keelscale_bart -p keelscale_control_serde -p keelscale_control -p keelscale_packet -p keelscale_tunnel -p keelscale_transport -p keelscale_http_util -p keelscale_derp -p keelscale_keys -p keelscale_metrics -p keelscale_disco_protocol -p keelscale_netstack_smoltcp -p keelscale_dataplane -p keelscale_forwarder -p keelscale_host_net -p keelscale_netcheck -p keelscale_netmon -p keelscale_magicsock -p keelscale_portmapper -p keelscale-engine -p keelscale_runtime -p keel-control
           RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart -p keelscale_transport -p keelscale_http_util -p keelscale_netstack_smoltcp --all-features
           RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale-engine -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor
 
@@ -129,6 +129,7 @@ jobs:
           cargo check --locked -p keelscale-engine --no-default-features --features portmapper --tests
           cargo check --locked -p keelscale-engine --no-default-features --features network-monitor --tests
           cargo check --locked -p keelscale --features portmapper --tests
+          cargo check --locked -p keel-control --bins --tests
           cargo check --locked -p keelscale_packet -p keelscale_transport -p keelscale_netstack_smoltcp --no-default-features
           cargo check --locked -p keelscale_transport --no-default-features --features serde
 
@@ -202,10 +203,11 @@ jobs:
         with:
           shared-key: unit-runtime
 
-      - name: Runtime, engine, and CLI tests
+      - name: Runtime, engine, control, and CLI tests
         run: |
           cargo test --locked -p keelscale --bins --tests
           cargo test --locked -p keelscale --bins --tests --features portmapper
+          cargo test --locked -p keel-control --bins --tests
           cargo test --locked -p keelscale-engine --lib
           cargo test --locked -p keelscale-engine --features tun,portmapper,ring-aead,network-monitor
           cargo test --locked -p keelscale_runtime --no-default-features --lib
@@ -224,6 +226,7 @@ jobs:
             gnu_prefix: ""
             elf_bits: "64"
             ow_arch: "x86_64"
+            build_control: "true"
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             arch_prefix: aarch64-linux-musl
@@ -231,6 +234,7 @@ jobs:
             gnu_prefix: ""
             elf_bits: "64"
             ow_arch: "aarch64_cortex-a53"
+            build_control: "true"
           - target: armv7-unknown-linux-musleabihf
             os: ubuntu-24.04
             arch_prefix: arm-linux-musleabihf
@@ -238,6 +242,7 @@ jobs:
             gnu_prefix: "arm-linux-gnueabihf"
             elf_bits: "32"
             ow_arch: "arm_cortex-a7_neon-vfpv4"
+            build_control: "false"
           - target: riscv64gc-unknown-linux-musl
             os: ubuntu-24.04
             arch_prefix: riscv64-linux-musl
@@ -245,6 +250,7 @@ jobs:
             gnu_prefix: "riscv64-linux-gnu"
             elf_bits: "64"
             ow_arch: "riscv64_riscv64"
+            build_control: "false"
           - target: i686-unknown-linux-musl
             os: ubuntu-24.04
             arch_prefix: i686-linux-musl
@@ -252,6 +258,7 @@ jobs:
             gnu_prefix: "i686-linux-gnu"
             elf_bits: "32"
             ow_arch: "i386_pentium4"
+            build_control: "false"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -285,26 +292,42 @@ jobs:
         with:
           shared-key: musl-${{ matrix.target }}
 
-      - name: Build static musl release binary
+      - name: Build static musl release binaries
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }} -p keelscale --bin keelscaled
+          if [ "${{ matrix.build_control }}" = "true" ]; then
+            cargo build --release --locked --target ${{ matrix.target }} -p keel-control --bin keel-control
+          fi
 
-      - name: Validate and stage static binary
+      - name: Validate and stage static binaries
         run: |
           set -eu
           BIN="target/${{ matrix.target }}/release/keelscaled"
           test -f "$BIN"
           SZ=$(wc -c < "$BIN" | tr -d ' ')
-          echo "Size: ${SZ} bytes"
+          echo "keelscaled Size: ${SZ} bytes"
           test "$SZ" -gt 0 && test "$SZ" -le 8388608
           INFO=$(file -b "$BIN")
-          echo "File: $INFO"
+          echo "keelscaled File: $INFO"
           echo "$INFO" | grep -q "ELF ${{ matrix.elf_bits }}-bit"
           echo "$INFO" | grep -q 'static'
           rm -rf dist
           mkdir -p dist
           cp -f "$BIN" "dist/keelscaled-${{ matrix.target }}"
           chmod +x "dist/keelscaled-${{ matrix.target }}"
+          if [ "${{ matrix.build_control }}" = "true" ]; then
+            CTL_BIN="target/${{ matrix.target }}/release/keel-control"
+            test -f "$CTL_BIN"
+            CTL_SZ=$(wc -c < "$CTL_BIN" | tr -d ' ')
+            echo "keel-control Size: ${CTL_SZ} bytes"
+            test "$CTL_SZ" -gt 0 && test "$CTL_SZ" -le 6291456
+            CTL_INFO=$(file -b "$CTL_BIN")
+            echo "keel-control File: $CTL_INFO"
+            echo "$CTL_INFO" | grep -q "ELF ${{ matrix.elf_bits }}-bit"
+            echo "$CTL_INFO" | grep -q 'static'
+            cp -f "$CTL_BIN" "dist/keel-control-${{ matrix.target }}"
+            chmod +x "dist/keel-control-${{ matrix.target }}"
+          fi
           CARGO_VER=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
           test -n "$CARGO_VER"
           case "${GITHUB_REF:-}" in
@@ -340,6 +363,7 @@ jobs:
           name: bin-${{ matrix.target }}
           path: |
             dist/keelscaled-${{ matrix.target }}
+            dist/keel-control-*
             dist/keelscale-*.apk
             dist/keelscale_*.ipk
           retention-days: 1
@@ -435,39 +459,46 @@ jobs:
         run: |
           cargo clippy --no-deps --locked --target ${{ matrix.target }} --workspace --features portmapper -- -D warnings
 
-      - name: Build FreeBSD release binary
+      - name: Build FreeBSD release binaries
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }} -p keelscale --bin keelscaled
+          cargo build --release --locked --target ${{ matrix.target }} -p keel-control --bin keel-control
 
-      - name: Validate and stage FreeBSD binary
+      - name: Validate and stage FreeBSD binaries
         run: |
           set -eu
-          BIN="target/${{ matrix.target }}/release/keelscaled"
-          test -f "$BIN"
-          SZ=$(wc -c < "$BIN" | tr -d ' ')
-          echo "Size: ${SZ} bytes"
-          test "$SZ" -gt 0 && test "$SZ" -le 8388608
-          INFO=$(file -b "$BIN")
-          echo "File: $INFO"
-          echo "$INFO" | grep -q "ELF 64-bit"
-          echo "$INFO" | grep -q "FreeBSD"
-          python3 - "$BIN" "${{ matrix.elf_mach }}" <<'PY'
+          rm -rf dist
+          mkdir -p dist
+          for pair in "keelscaled:8388608" "keel-control:6291456"; do
+            NAME="${pair%%:*}"
+            MAX_SZ="${pair##*:}"
+            BIN="target/${{ matrix.target }}/release/${NAME}"
+            test -f "$BIN"
+            SZ=$(wc -c < "$BIN" | tr -d ' ')
+            echo "${NAME} Size: ${SZ} bytes"
+            test "$SZ" -gt 0 && test "$SZ" -le "$MAX_SZ"
+            INFO=$(file -b "$BIN")
+            echo "${NAME} File: $INFO"
+            echo "$INFO" | grep -q "ELF 64-bit"
+            echo "$INFO" | grep -q "FreeBSD"
+            python3 - "$BIN" "${{ matrix.elf_mach }}" <<'PY'
           import struct, sys
           b = open(sys.argv[1], "rb").read(64)
           assert b[:4] == b"\x7fELF" and b[4] == 2 and b[5] == 1 and b[7] == 9, f"unexpected ELF ident: {b[:16]!r}"
           mach = struct.unpack_from("<H", b, 18)[0]
           assert mach == int(sys.argv[2]), f"ELF machine {mach} != {sys.argv[2]}"
           PY
-          rm -rf dist
-          mkdir -p dist
-          cp -f "$BIN" "dist/keelscaled-${{ matrix.target }}"
-          chmod +x "dist/keelscaled-${{ matrix.target }}"
+            cp -f "$BIN" "dist/${NAME}-${{ matrix.target }}"
+            chmod +x "dist/${NAME}-${{ matrix.target }}"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: bin-${{ matrix.target }}
-          path: dist/keelscaled-${{ matrix.target }}
+          path: |
+            dist/keelscaled-${{ matrix.target }}
+            dist/keel-control-${{ matrix.target }}
           retention-days: 1
           if-no-files-found: error
 
@@ -594,15 +625,17 @@ jobs:
         with:
           shared-key: musl-e2e
 
-      - name: Build static musl keelscaled with the test-only e2e-insecure feature
+      - name: Build static musl keelscaled (e2e-insecure) and keel-control
         env:
           KEELSCALE_ALLOW_INSECURE_BUILD: "1"
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p keel-control --bin keel-control
           install -D "target/x86_64-unknown-linux-musl/release/keelscaled" "$RUNNER_TEMP/e2e/keelscaled"
+          install -D "target/x86_64-unknown-linux-musl/release/keel-control" "$RUNNER_TEMP/e2e/keel-control"
 
-      - name: Offline end-to-end test (Headscale + TUN nodes, data plane, self-heal, DERP, force-reauth, MagicDNS, live ACL, NoSNAT subnet router)
-        run: KEELSCALED_BIN="$RUNNER_TEMP/e2e/keelscaled" sh scripts/e2e/run.sh
+      - name: Offline end-to-end test (Headscale + keel-control + TUN nodes, data plane, self-heal, DERP, force-reauth, MagicDNS, live ACL, NoSNAT subnet router)
+        run: KEELSCALED_BIN="$RUNNER_TEMP/e2e/keelscaled" KEEL_CONTROL_BIN="$RUNNER_TEMP/e2e/keel-control" sh scripts/e2e/run.sh
 
   release:
     needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, e2e, miri, asan, fuzz, build-musl, build-freebsd]
@@ -626,9 +659,9 @@ jobs:
       - name: Bundle license notices & generate SHA256SUMS
         run: |
           set -eu
-          chmod +x dist/keelscaled-*
+          chmod +x dist/keelscaled-* dist/keel-control-*
           cp -f LICENSE NOTICE dist/
-          (cd dist && sha256sum keelscaled-* keelscale-*.apk keelscale_*.ipk LICENSE NOTICE > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum keelscaled-* keel-control-* keelscale-*.apk keelscale_*.ipk LICENSE NOTICE > SHA256SUMS && cat SHA256SUMS)
 
       - name: Publish GitHub Release
         env:
@@ -655,12 +688,16 @@ jobs:
             dist/keelscaled-i686-unknown-linux-musl \
             dist/keelscaled-x86_64-unknown-freebsd \
             dist/keelscaled-aarch64-unknown-freebsd \
+            dist/keel-control-x86_64-unknown-linux-musl \
+            dist/keel-control-aarch64-unknown-linux-musl \
+            dist/keel-control-x86_64-unknown-freebsd \
+            dist/keel-control-aarch64-unknown-freebsd \
             dist/keelscale-*.apk \
             dist/keelscale_*.ipk \
             dist/LICENSE \
             dist/NOTICE \
             dist/SHA256SUMS
-          test "$#" -eq 20
+          test "$#" -eq 24
           for f in "$@"; do
             test -f "$f"
           done
@@ -755,8 +792,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$ASSET_COUNT" -ne 20 ]; then
-            echo "expected exactly 20 uploaded release assets, got '$ASSET_COUNT'" >&2
+          if [ "$ASSET_COUNT" -ne 24 ]; then
+            echo "expected exactly 24 uploaded release assets, got '$ASSET_COUNT'" >&2
             exit 1
           fi
 

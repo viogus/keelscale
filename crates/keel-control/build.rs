@@ -1,0 +1,86 @@
+use std::{path::Path, process::Command};
+
+fn is_gnu_or_lld_cc_driver(target: &str, target_os: &str) -> bool {
+    let env_key = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.to_ascii_uppercase().replace('-', "_")
+    );
+    println!("cargo:rerun-if-env-changed={env_key}");
+    let linker = std::env::var(&env_key)
+        .ok()
+        .unwrap_or_else(|| match target {
+            "x86_64-unknown-linux-musl" => "x86_64-linux-musl-gcc".to_string(),
+            "aarch64-unknown-linux-musl" => "aarch64-linux-musl-gcc".to_string(),
+            "armv7-unknown-linux-musleabihf" => "arm-linux-musleabihf-gcc".to_string(),
+            "riscv64gc-unknown-linux-musl" => "riscv64-linux-musl-gcc".to_string(),
+            "i686-unknown-linux-musl" => "i686-linux-musl-gcc".to_string(),
+            "loongarch64-unknown-linux-musl" => "loongarch64-linux-musl-gcc".to_string(),
+            _ if target_os == "freebsd" => "cc".to_string(),
+            _ => String::new(),
+        });
+    if linker.is_empty() {
+        return false;
+    }
+    Command::new(&linker)
+        .arg("-Wl,--version")
+        .output()
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            out.status.success()
+                && (stdout.contains("GNU ld")
+                    || stderr.contains("GNU ld")
+                    || stdout.contains("LLD")
+                    || stderr.contains("LLD"))
+        })
+        .unwrap_or(false)
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../scripts/linker/discard-eh-frame.ld");
+    println!("cargo:rerun-if-env-changed=KEELSCALE_KEEP_EH_FRAME");
+
+    if std::env::var("KEELSCALE_KEEP_EH_FRAME").as_deref() == Ok("1") {
+        return;
+    }
+
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let opt_level = std::env::var("OPT_LEVEL").unwrap_or_default();
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+
+    let eligible_target = (target_os == "linux" && target_env == "musl") || target_os == "freebsd";
+    if profile != "release" || opt_level != "z" || !eligible_target {
+        return;
+    }
+    if rustflags
+        .split('\x1f')
+        .any(|tok| tok.contains("panic=unwind"))
+    {
+        return;
+    }
+    if !is_gnu_or_lld_cc_driver(&target, &target_os) {
+        return;
+    }
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set");
+    let ld_path = Path::new(&manifest_dir)
+        .join("..")
+        .join("..")
+        .join("scripts")
+        .join("linker")
+        .join("discard-eh-frame.ld");
+
+    println!("cargo:rustc-link-arg-bin=keel-control=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=keel-control=--no-eh-frame-hdr");
+    println!("cargo:rustc-link-arg-bin=keel-control=-Xlinker");
+    println!("cargo:rustc-link-arg-bin=keel-control=-T");
+    println!("cargo:rustc-link-arg-bin=keel-control=-Xlinker");
+    println!(
+        "cargo:rustc-link-arg-bin=keel-control={}",
+        ld_path.display()
+    );
+}

@@ -1403,7 +1403,7 @@ async fn start_or_replace_device_with_prefs(
     // - If an auth key or `--force-reauth` is supplied (joining a new tailnet), mint a fresh
     //   `node_key` (`old_node_key = None`) so the prior tailnet's identity is not reused.
     // - If neither an auth key nor `--force-reauth` is supplied (zero-reauth server URL migration,
-    //   e.g. `keel control export-headscale` cutover to `keel-control`), preserve `node_key` while
+    //   e.g. `keel-control export-headscale` cutover to `keel-control`), preserve `node_key` while
     //   clearing `old_node_key` so pre-exported static `node_key`s authenticate seamlessly without
     //   touching `state.json` on failure.
     let mut engine_keys = initial_keys;

@@ -1125,13 +1125,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "keelscale"
+name = "keel-control"
 version = "0.8.9"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "chrono",
- "crypto_box",
  "futures",
  "http",
  "http-body-util",
@@ -1139,16 +1137,44 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
- "keelscale-engine",
- "keelscale_capability",
  "keelscale_control",
  "keelscale_control_serde",
+ "keelscale_derp",
+ "keelscale_keys",
+ "keelscale_packetfilter",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "zeroize",
+ "zrip",
+]
+
+[[package]]
+name = "keelscale"
+version = "0.8.9"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "crypto_box",
+ "futures",
+ "http",
+ "httparse",
+ "ipnet",
+ "keelscale-engine",
+ "keelscale_control",
  "keelscale_derp",
  "keelscale_disco_protocol",
  "keelscale_host_net",
  "keelscale_keys",
  "keelscale_magicsock",
- "keelscale_packetfilter",
  "libc",
  "rcgen",
  "ring",
@@ -1164,7 +1190,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
- "zrip",
 ]
 
 [[package]]
