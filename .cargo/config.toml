@@ -21,6 +21,12 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
 linker = "i686-linux-musl-gcc"
 rustflags = ["-C", "target-feature=+crt-static", "-C", "force-unwind-tables=no"]
 
+[target.x86_64-unknown-freebsd]
+rustflags = ["-C", "force-unwind-tables=no", "-C", "link-arg=-Wl,--icf=safe"]
+
+[target.aarch64-unknown-freebsd]
+rustflags = ["-C", "force-unwind-tables=no", "-C", "link-arg=-Wl,--icf=safe"]
+
 [env]
 CC_x86_64_unknown_linux_musl = "x86_64-linux-musl-gcc"
 AR_x86_64_unknown_linux_musl = "x86_64-linux-musl-ar"

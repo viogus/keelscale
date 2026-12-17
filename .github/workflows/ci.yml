@@ -409,7 +409,7 @@ jobs:
           '
           CC_WRAP="/usr/local/bin/${{ matrix.target }}-cc"
           CLANG_LINK_WRAP="/usr/local/bin/${{ matrix.target }}-clang"
-          printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
+          printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s -fno-unwind-tables -fno-asynchronous-unwind-tables "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
             | sudo tee "$CC_WRAP" >/dev/null
           printf '#!/bin/sh\nexec clang --target=%s --sysroot=%s -fuse-ld=lld "$@"\n' "${{ matrix.clang_target }}" "$SYSROOT" \
             | sudo tee "$CLANG_LINK_WRAP" >/dev/null
