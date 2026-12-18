@@ -323,7 +323,7 @@ async fn ts2021_e2e_static_zero_reauth_bootstrap_sighup_reload_and_ha_failover()
     let node_a = NodeState::generate();
     let node_b = NodeState::generate();
     let mut node_c = NodeState::generate();
-    let bootstrap_secret = "tskey-bootstrap-e2e-test-secret-0123456789";
+    let bootstrap_secret = "keel-bootstrap-fixture-e2e-test-0123456789";
     let bootstrap_hash = sha256_hex(bootstrap_secret);
 
     let initial_manifest = format!(

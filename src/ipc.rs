@@ -517,9 +517,9 @@ mod tests {
     fn up_params_debug_redacts_auth_key() {
         let mut params = UpParams::default();
         params.hostname = Some("edge-node-1".to_string());
-        params.auth_key = Some("tskey-auth-super-secret-value".to_string());
+        params.auth_key = Some("keel-fixture-super-secret-value".to_string());
         let rendered = format!("{params:?}");
-        assert!(!rendered.contains("tskey-auth-super-secret-value"));
+        assert!(!rendered.contains("keel-fixture-super-secret-value"));
         assert!(rendered.contains("<redacted>"));
     }
 

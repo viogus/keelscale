@@ -221,9 +221,7 @@ builtin_checks = [
     ),
     (
         "tailscale-live-key",
-        re.compile(
-            r"\btskey-(?:auth|api|client)-(?!EXAMPLE-NOTAREALKEY(?![A-Za-z0-9_-])|super-secret-value(?![A-Za-z0-9_-])|(?:EXAMPLE|test|dummy|fake|secret|redacted|super-secret)(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{12,}\b"
-        ),
+        re.compile(r"\btskey-[A-Za-z0-9]+-[A-Za-z0-9_-]{8,}\b"),
     ),
     (
         "headscale-preauth-key",
@@ -284,6 +282,22 @@ CIDR_LINE_RE = re.compile(rb"^(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9A-
 PINNED_ZSTD_SHA256 = {
     "crates/ts_control_serde/fuzz/corpus/parse_map_response/map_zstd":
         "dfe11ef5d53fd593d3e4a6a408716d54789563042b4b26660d6cb7d9eeb64fce",
+}
+# Exact historical git blob OIDs from v0.8.7..v0.9.1 unit tests that used synthetic `tskey-*`
+# placeholder fixtures before they were replaced with `keel-*fixture*` strings. Only the
+# `tailscale-live-key` rule is exempted on these exact historical OIDs (every live/staged file
+# and every other rule on these blobs remains strictly enforced).
+RETIRED_TSKEY_FIXTURE_HISTORY_BLOBS = {
+    "fc7799e6eb598d51ca0feefbe2505c6a91e9e508",
+    "e589790bf1d738e1ab1d3dc974201d994f617ab6",
+    "7e214a638569b581ddab0a034e8db404575452d5",
+    "032e7b7a9f30c9c3a6c63c755a23c070847d9bac",
+    "cb52c3b3f6b9313057981ef09db1eda6551d7684",
+    "d2e4bfb0e0477980a8289a031d1d5fbcd741432b",
+    "241c26c1429c48950a944611f11d50007f20bf77",
+    "b7a5928c60990dbb61bffaad759186a6e84e6690",
+    "f9e8210655fffe8a085c6cdf9c0507466e85b874",
+    "75ef52af4ad11066d35e59d029f7813bd1b34127",
 }
 MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_WIDE_SCAN_BYTES = 2 * 1024 * 1024
@@ -790,7 +804,11 @@ def scan_commit_history(violations: list, seen_blobs: set, cat_file: GitCatFileB
             violations.append((f"history:{oid[:12]}({obj_path})", 0, "forbidden-historical-path", reason))
             continue
         scan_string(f"history:{oid[:12]}({obj_path})", 0, obj_path, violations)
-        scan_blob(f"history:{oid[:12]}({obj_path})", body, violations)
+        hist_violations = []
+        scan_blob(f"history:{oid[:12]}({obj_path})", body, hist_violations)
+        if oid in RETIRED_TSKEY_FIXTURE_HISTORY_BLOBS:
+            hist_violations = [v for v in hist_violations if v[2] != "tailscale-live-key"]
+        violations.extend(hist_violations)
 
 
 if mode == "commit-msg":
