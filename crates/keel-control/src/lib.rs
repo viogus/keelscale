@@ -230,6 +230,8 @@ pub(crate) struct RunningControlHandle {
     pub(crate) bound_addr: SocketAddr,
     pub(crate) control_public_key: MachinePublicKey,
     pub(crate) state: Arc<state::ControlState>,
+    #[cfg(test)]
+    pub(crate) session_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) join: tokio::task::JoinHandle<Result<(), String>>,
 }
@@ -373,6 +375,9 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
         }
     });
 
+    let pools = server::ConnectionPools::new();
+    #[cfg(test)]
+    let test_session_sem = Arc::clone(&pools.session_sem);
     let accept_state = Arc::clone(&state_for_tasks);
     let accept_shutdown = shutdown_rx;
     let join = tokio::spawn(async move {
@@ -381,6 +386,7 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
             tls_acceptor,
             noise_keys,
             accept_state,
+            pools,
             accept_shutdown,
         )
         .await;
@@ -394,6 +400,8 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
         bound_addr,
         control_public_key,
         state,
+        #[cfg(test)]
+        session_sem: test_session_sem,
         shutdown_tx,
         join,
     })

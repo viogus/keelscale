@@ -49,7 +49,7 @@ const MAX_HTTP_HEADERS: usize = 64;
 const MAX_KEEPALIVE_REQUESTS: usize = 16;
 const MAX_PREAUTH_HANDSHAKES: usize = 256;
 const MAX_UNAUTH_H2_SESSIONS: usize = 256;
-const MAX_ACTIVE_NOISE_SESSIONS: usize = 1024;
+pub const MAX_ACTIVE_NOISE_SESSIONS: usize = 1024;
 const MAX_H2_STREAMS_PER_CONN: u32 = 8;
 const MAX_TRACKED_IP_BUCKETS: usize = 4096;
 const BUCKET_IDLE_TTL: Duration = Duration::from_secs(60);
@@ -295,6 +295,12 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
             }
             #[cfg(unix)]
             {
+                if fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+                    return Err(format!(
+                        "Noise key {} changed inode during open (TOCTOU detected)",
+                        path.display()
+                    ));
+                }
                 let mode = fd_meta.permissions().mode();
                 if mode & 0o077 != 0 {
                     return Err(format!(
@@ -386,11 +392,30 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
 }
 
 #[derive(Clone)]
-struct ConnectionPools {
-    unauth_h2_sem: Arc<Semaphore>,
-    unauth_h2_ip_limiter: Arc<HandshakeRateLimiter>,
-    session_sem: Arc<Semaphore>,
-    session_ip_limiter: Arc<HandshakeRateLimiter>,
+pub(crate) struct ConnectionPools {
+    pub(crate) unauth_h2_sem: Arc<Semaphore>,
+    pub(crate) unauth_h2_ip_limiter: Arc<HandshakeRateLimiter>,
+    pub(crate) session_sem: Arc<Semaphore>,
+    pub(crate) session_ip_limiter: Arc<HandshakeRateLimiter>,
+}
+
+impl ConnectionPools {
+    pub(crate) fn new() -> Self {
+        Self {
+            unauth_h2_sem: Arc::new(Semaphore::new(MAX_UNAUTH_H2_SESSIONS)),
+            unauth_h2_ip_limiter: Arc::new(HandshakeRateLimiter::with_token_bucket(
+                MAX_UNAUTH_H2_PER_IP,
+                UNAUTH_H2_BURST_PER_IP,
+                UNAUTH_H2_REFILL_PER_SEC,
+                "unauth-h2",
+            )),
+            session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
+            session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
+                MAX_SESSIONS_PER_IP,
+                "authed-noise-h2",
+            )),
+        }
+    }
 }
 
 enum ConnPermitStage {
@@ -404,6 +429,14 @@ enum ConnPermitStage {
     },
 }
 
+enum AuthReservation {
+    AlreadyAuthed,
+    Reserved {
+        session_permit: OwnedSemaphorePermit,
+        session_ip_guard: BucketGuard,
+    },
+}
+
 struct ConnAuthTracker {
     peer_ip: IpAddr,
     authed: AtomicBool,
@@ -413,9 +446,27 @@ struct ConnAuthTracker {
 }
 
 impl ConnAuthTracker {
-    fn promote_on_auth(&self) -> bool {
+    /// Reserve capacity in the authenticated session pool *before* mutating or persisting
+    /// control-plane state. If authentication fails, dropping `AuthReservation` returns the
+    /// reserved permits without promoting the connection out of its `5s` unauth quarantine.
+    fn try_reserve(&self) -> Option<AuthReservation> {
         if self.authed.load(Ordering::Acquire) {
-            return true;
+            return Some(AuthReservation::AlreadyAuthed);
+        }
+        let session_ip_guard = self.session_ip_limiter.try_acquire(self.peer_ip)?;
+        let Ok(session_permit) = Arc::clone(&self.session_sem).try_acquire_owned() else {
+            tracing::warn!("active authenticated Noise HTTP/2 session cap reached");
+            return None;
+        };
+        Some(AuthReservation::Reserved {
+            session_permit,
+            session_ip_guard,
+        })
+    }
+
+    fn commit(&self, reservation: AuthReservation) {
+        if self.authed.load(Ordering::Acquire) {
+            return;
         }
         let mut stage = self
             .stage
@@ -423,23 +474,21 @@ impl ConnAuthTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*stage, ConnPermitStage::Authed { .. }) {
             self.authed.store(true, Ordering::Release);
-            return true;
+            return;
         }
-        let Some(sess_ip_guard) = self.session_ip_limiter.try_acquire(self.peer_ip) else {
-            return false;
-        };
-        let Ok(sess_permit) = Arc::clone(&self.session_sem).try_acquire_owned() else {
-            tracing::warn!("active authenticated Noise HTTP/2 session cap reached");
-            return false;
-        };
-        // Replacing `ConnPermitStage::Unauthed` immediately drops the unauthenticated semaphore
-        // and IP-bucket permits so legitimate authenticating peers hold them only for milliseconds.
-        *stage = ConnPermitStage::Authed {
-            _session_permit: sess_permit,
-            _session_ip_guard: sess_ip_guard,
-        };
-        self.authed.store(true, Ordering::Release);
-        true
+        if let AuthReservation::Reserved {
+            session_permit,
+            session_ip_guard,
+        } = reservation
+        {
+            // Replacing `ConnPermitStage::Unauthed` immediately drops the unauthenticated semaphore
+            // and IP-bucket permits once an inner Noise-decrypted RPC authenticates.
+            *stage = ConnPermitStage::Authed {
+                _session_permit: session_permit,
+                _session_ip_guard: session_ip_guard,
+            };
+            self.authed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -450,6 +499,7 @@ pub(crate) async fn serve_accept_loop(
     tls_acceptor: Option<TlsAcceptor>,
     noise_keys: Arc<MachineKeyPair>,
     state: Arc<ControlState>,
+    pools: ConnectionPools,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_HANDSHAKES));
@@ -459,20 +509,6 @@ pub(crate) async fn serve_accept_loop(
         PREAUTH_REFILL_PER_SEC,
         "preauth",
     ));
-    let pools = ConnectionPools {
-        unauth_h2_sem: Arc::new(Semaphore::new(MAX_UNAUTH_H2_SESSIONS)),
-        unauth_h2_ip_limiter: Arc::new(HandshakeRateLimiter::with_token_bucket(
-            MAX_UNAUTH_H2_PER_IP,
-            UNAUTH_H2_BURST_PER_IP,
-            UNAUTH_H2_REFILL_PER_SEC,
-            "unauth-h2",
-        )),
-        session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
-        session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
-            MAX_SESSIONS_PER_IP,
-            "authed-noise-h2",
-        )),
-    };
 
     loop {
         let accepted = tokio::select! {
@@ -611,36 +647,21 @@ async fn handle_outer_stream<S>(
         return;
     };
 
-    // Returning nodes whose `MachinePublicKey` is already bound in `ControlState` cryptographically
-    // proved possession of a registered tailnet `MachinePrivateKey` during `Noise_IK` and bypass
-    // the small unauthenticated H2 pool (while still enforcing `POST_UPGRADE_AUTH_TIMEOUT` for
-    // inner `/machine/register` or `/machine/map` RPC verification). Unknown `MachinePublicKey`s
-    // stay strictly quarantined in `unauth_h2_sem` + `unauth_h2_ip_limiter` until an inner RPC
-    // authenticates them, so unauthenticated floods can never consume `session_sem`.
-    let initial_stage = if state.is_known_machine_key(&client_machine_key) {
-        let Some(sess_ip_guard) = pools.session_ip_limiter.try_acquire(peer_ip) else {
-            return;
-        };
-        let Ok(sess_permit) = Arc::clone(&pools.session_sem).try_acquire_owned() else {
-            tracing::warn!("active authenticated Noise HTTP/2 session cap reached; closing connection");
-            return;
-        };
-        ConnPermitStage::Authed {
-            _session_permit: sess_permit,
-            _session_ip_guard: sess_ip_guard,
-        }
-    } else {
-        let Some(unauth_ip_guard) = pools.unauth_h2_ip_limiter.try_acquire(peer_ip) else {
-            return;
-        };
-        let Ok(unauth_permit) = Arc::clone(&pools.unauth_h2_sem).try_acquire_owned() else {
-            tracing::warn!("unauthenticated post-101 Noise HTTP/2 cap reached; dropping connection");
-            return;
-        };
-        ConnPermitStage::Unauthed {
-            _unauth_permit: unauth_permit,
-            _unauth_ip_guard: unauth_ip_guard,
-        }
+    // Every post-101 connection starts strictly inside the unauthenticated quarantine pool
+    // (`unauth_h2_sem` + `unauth_h2_ip_limiter`, `5s` deadline) regardless of the `MachinePublicKey`
+    // claimed in `Noise_IK` message 1. A slot in `session_sem` (`1024`) is acquired ONLY when an
+    // inner Noise-decrypted HTTP/2 RPC (proving live possession of `MachinePrivateKey` against our
+    // fresh responder ephemeral key) succeeds in authenticating the node.
+    let Some(unauth_ip_guard) = pools.unauth_h2_ip_limiter.try_acquire(peer_ip) else {
+        return;
+    };
+    let Ok(unauth_permit) = Arc::clone(&pools.unauth_h2_sem).try_acquire_owned() else {
+        tracing::warn!("unauthenticated post-101 Noise HTTP/2 cap reached; dropping connection");
+        return;
+    };
+    let initial_stage = ConnPermitStage::Unauthed {
+        _unauth_permit: unauth_permit,
+        _unauth_ip_guard: unauth_ip_guard,
     };
 
     let auth_tracker = Arc::new(ConnAuthTracker {
@@ -932,10 +953,17 @@ where
 
         match (method.as_str(), path) {
             ("GET" | "HEAD", "/health") => {
-                let payload = b"{\"status\":\"pass\"}\n";
+                let (status, payload): (&str, &[u8]) = if state.is_persist_healthy() {
+                    ("200 OK", b"{\"status\":\"pass\"}\n")
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        b"{\"status\":\"fail\",\"reason\":\"state_persistence_failed\"}\n",
+                    )
+                };
                 write_h1_response(
                     &mut stream,
-                    "200 OK",
+                    status,
                     "application/json",
                     payload,
                     head_only,
@@ -1018,9 +1046,10 @@ async fn handle_noise_h2_request(
         (&Method::HEAD | &Method::GET | &Method::POST, "/machine/ping-response") => {
             if let Some(ref q) = query
                 && let Some(id) = extract_query_param(q, "id")
+                && let Some(reservation) = auth_tracker.try_reserve()
                 && state.record_ha_pong(id, Some(client_machine_key))
             {
-                let _ = auth_tracker.promote_on_auth();
+                auth_tracker.commit(reservation);
             }
             empty_response(StatusCode::OK)
         }
@@ -1035,16 +1064,18 @@ async fn handle_noise_h2_request(
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
-            let (reg_resp, _) = state.handle_register(client_machine_key, reg_req);
-            if reg_resp.machine_authorized
-                && !reg_resp.node_key_expired
-                && reg_resp.error.is_empty()
-                && !auth_tracker.promote_on_auth()
-            {
+            let Some(reservation) = auth_tracker.try_reserve() else {
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "authenticated session capacity reached",
                 );
+            };
+            let (reg_resp, _) = state.handle_register(client_machine_key, reg_req);
+            if reg_resp.machine_authorized
+                && !reg_resp.node_key_expired
+                && reg_resp.error.is_empty()
+            {
+                auth_tracker.commit(reservation);
             }
             match serde_json::to_vec(&reg_resp) {
                 Ok(json) => json_response(StatusCode::OK, Bytes::from(json)),
@@ -1065,6 +1096,12 @@ async fn handle_noise_h2_request(
             let Ok(map_req) = serde_json::from_slice::<WireMapRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid MapRequest JSON");
             };
+            let Some(reservation) = auth_tracker.try_reserve() else {
+                return text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authenticated session capacity reached",
+                );
+            };
             let compress_zstd = map_req.compress.eq_ignore_ascii_case("zstd");
 
             if !map_req.stream {
@@ -1083,12 +1120,7 @@ async fn handle_noise_h2_request(
                         );
                     }
                 };
-                if !auth_tracker.promote_on_auth() {
-                    return text_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "authenticated session capacity reached",
-                    );
-                }
+                auth_tracker.commit(reservation);
                 if map_req.omit_peers && map_req.read_only != Some(true) {
                     return empty_response(StatusCode::OK);
                 }
@@ -1121,13 +1153,7 @@ async fn handle_noise_h2_request(
                         );
                     }
                 };
-            if !auth_tracker.promote_on_auth() {
-                drop(session_guard);
-                return text_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "authenticated session capacity reached",
-                );
-            }
+            auth_tracker.commit(reservation);
 
             let stream_body = build_map_stream_body(
                 Arc::clone(&state),

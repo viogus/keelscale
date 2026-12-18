@@ -100,9 +100,25 @@ pub struct PersistedDynamicNode {
     pub expired: bool,
 }
 
-/// Load and validate `control-state.json` (`0600`, non-symlink regular file owned by `root` or
-/// `euid`). Returns `Ok(None)` on first boot when `path` does not exist yet (after verifying its
-/// parent directory is safe).
+/// Parse and validate a `control-state.json` byte slice in memory (used by both disk loading and
+/// libFuzzer targets).
+pub fn parse_persisted_state_bytes(raw: &[u8]) -> Result<PersistedControlState, String> {
+    if raw.len() as u64 > MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "control state payload exceeds {} bytes",
+            MAX_STATE_FILE_BYTES
+        ));
+    }
+    let parsed: PersistedControlState =
+        serde_json::from_slice(raw).map_err(|e| format!("parse control state JSON: {e}"))?;
+    if parsed.version != PERSISTED_STATE_VERSION {
+        return Err(format!(
+            "unsupported control state version {} (expected {})",
+            parsed.version, PERSISTED_STATE_VERSION
+        ));
+    }
+    Ok(parsed)
+}
 pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>, String> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -148,6 +164,12 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
             }
             #[cfg(unix)]
             {
+                if fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+                    return Err(format!(
+                        "control state file {} changed inode during open (TOCTOU detected)",
+                        path.display()
+                    ));
+                }
                 let mode = fd_meta.permissions().mode();
                 if mode & 0o077 != 0 {
                     return Err(format!(
@@ -179,16 +201,8 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
                     MAX_STATE_FILE_BYTES
                 ));
             }
-            let parsed: PersistedControlState = serde_json::from_slice(&raw)
-                .map_err(|e| format!("parse control state file {}: {e}", path.display()))?;
-            if parsed.version != PERSISTED_STATE_VERSION {
-                return Err(format!(
-                    "unsupported control state file {} version {} (expected {})",
-                    path.display(),
-                    parsed.version,
-                    PERSISTED_STATE_VERSION
-                ));
-            }
+            let parsed = parse_persisted_state_bytes(&raw)
+                .map_err(|e| format!("{} ({})", e, path.display()))?;
             Ok(Some(parsed))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

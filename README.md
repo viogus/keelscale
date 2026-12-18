@@ -54,7 +54,7 @@ keelscale/
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
 │   ├── ci-asan.sh              # AddressSanitizer test runner for FFI/syscall crates
-│   ├── ci-fuzz.sh              # libFuzzer + ASan runner for 17 fuzz targets
+│   ├── ci-fuzz.sh              # libFuzzer + ASan runner for 18 fuzz targets
 │   ├── ci-miri.sh              # Miri UB/data-race runner for pure-Rust `unsafe` crates
 │   ├── fleet.env.example       # Template for external fleet inventory (`scripts/fleet.env` or `private/fleet.env`)
 │   ├── tailnet-smoke.sh        # Multi-host tailnet health, DERP/STUN, RSS & audit gate

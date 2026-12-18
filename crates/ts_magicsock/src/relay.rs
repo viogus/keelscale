@@ -606,14 +606,15 @@ impl RelayPaths {
     }
 
     /// Prune stale slots for one `peer`:
-    /// - Confirmed healthy loser slots whose `trust_until` has lapsed while a settled winner is
-    ///   active are removed immediately so their stale `(addr, VNI)` attribution is dropped and
-    ///   their server is never misclassified as `degraded_or_stalled`.
+    /// - Confirmed non-degraded runner-up slots whose `6.5s` client `trust_until` lapsed while
+    ///   quieted behind a settled winner are intentionally **retained dormant** up to
+    ///   `steady_state_lifetime` (`300s`, matching `UdpRelayServer` VNI retention) so that if the
+    ///   winner suddenly degrades, [`Self::wanting_ping`] wakes the already-bound runner-up VNI in
+    ///   1 UDP RTT without waiting for DERP re-allocation or a 3-way Geneve re-bind.
     /// - Unconfirmed slots older than `bind_lifetime` (`30s`) and lapsed confirmed slots
     ///   `>= steady_state_lifetime` (`300s`) past `trust_until` are reclaimed once the server-side
     ///   bind or steady-state session window has expired.
     pub(crate) fn prune_stale_slots_for_peer(&mut self, peer: &DiscoPublicKey, now: Instant) {
-        let settled_win = self.settled_winner_vni(peer, now);
         let Some(slots) = self.by_peer.get(peer) else {
             return;
         };
@@ -622,11 +623,8 @@ impl RelayPaths {
             let vni = slot.endpoint.vni;
             let should_evict = match slot.confirmed {
                 Some(c) if c.trust_until <= now => {
-                    let quieted_healthy_loser = settled_win.is_some_and(|win| win != vni)
-                        && !slot.quality.is_relay_degraded();
-                    let long_lapsed = now.saturating_duration_since(c.trust_until)
-                        >= slot.endpoint.steady_state_lifetime;
-                    quieted_healthy_loser || long_lapsed
+                    now.saturating_duration_since(c.trust_until)
+                        >= slot.endpoint.steady_state_lifetime
                 }
                 None => slot.age(now) >= slot.endpoint.bind_lifetime,
                 Some(_) => false,
@@ -691,7 +689,6 @@ impl RelayPaths {
     ) -> (Vec<DiscoPublicKey>, Vec<DiscoPublicKey>) {
         let mut healthy_or_inflight = Vec::new();
         let mut degraded_or_stalled = Vec::new();
-        let settled_win = self.settled_winner_vni(peer, now);
         if let Some(slots) = self.by_peer.get(peer) {
             for slot in slots {
                 let srv = slot.endpoint.server_disco;
@@ -703,12 +700,13 @@ impl RelayPaths {
                     }
                 } else if slot.confirmed.is_none() && slot.age(now) < RELAY_PING_TIMEOUT {
                     healthy_or_inflight.push(srv);
-                } else if slot.confirmed.is_some()
-                    && settled_win.is_some_and(|win| win != slot.endpoint.vni)
+                } else if let Some(c) = slot.confirmed
                     && !slot.quality.is_relay_degraded()
+                    && now.saturating_duration_since(c.trust_until)
+                        < slot.endpoint.steady_state_lifetime
                 {
-                    // Intentionally quieted healthy loser slot whose 6.5s client trust lapsed:
-                    // do not penalize this server as degraded/stalled on future re-selections.
+                    // Dormant healthy runner-up or idle confirmed slot still within its 300s
+                    // server steady-state VNI lifetime: do not penalize as degraded/stalled.
                 } else {
                     degraded_or_stalled.push(srv);
                 }
@@ -1121,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_retained_incumbent_still_quiets_slightly_faster_challenger_and_prunes_it() {
+    fn hysteresis_retained_incumbent_quiets_challenger_keeps_300s_warm_standby_and_wakes_on_degrade() {
         let t0 = Instant::now();
         let peer = key(2);
         let addr_inc: SocketAddr = "192.0.2.10:40000".parse().unwrap();
@@ -1182,24 +1180,86 @@ mod tests {
             "challenger inside the 12ms hysteresis band must also stop refreshing once incumbent is settled"
         );
 
-        // Keep incumbent refreshed past challenger's 6.5s trust expiry: pruning must reclaim the
-        // quieted challenger slot and drop its `(addr, VNI)` mapping without marking key(8) degraded.
+        // Keep incumbent refreshed past challenger's 6.5s trust expiry (+15s < 300s steady-state):
+        // challenger VNI 20 must remain dormant in `slots` (zero refresh pings while VNI 10 is
+        // healthy, and NOT marked degraded).
         {
             let p = paths.get_by_vni_mut(&peer, 10).unwrap();
             assert!(p.note_ping_sent([4u8; 12], addr_inc, t_due));
             assert!(p.note_pong([4u8; 12], t_due + Duration::from_millis(80)).is_some());
         }
-        let t_after_chal_expiry = t0 + Duration::from_millis(350) + TRUST_DURATION;
-        paths.prune_stale_slots(t_after_chal_expiry);
+        let t_dormant = t_due + Duration::from_secs(5);
+        paths.prune_stale_slots(t_dormant);
         assert!(paths.get_by_vni(&peer, 10).is_some());
-        assert!(paths.get_by_vni(&peer, 20).is_none());
-        assert_eq!(paths.peer_for_addr(addr_chal, 20), None);
-        let (healthy, degraded) = paths.server_health_for_peer(&peer, t_after_chal_expiry);
+        assert!(
+            paths.get_by_vni(&peer, 20).is_some(),
+            "quieted runner-up must stay retained as a dormant warm standby within 300s steady-state lifetime"
+        );
+        assert_eq!(
+            paths
+                .wanting_ping(t_dormant, Duration::from_secs(2))
+                .into_iter()
+                .map(|(_, _, vni, _)| vni)
+                .collect::<Vec<_>>(),
+            vec![10],
+            "dormant runner-up must emit zero pings while settled winner remains healthy"
+        );
+        let (healthy, degraded) = paths.server_health_for_peer(&peer, t_dormant);
         assert_eq!(healthy, vec![key(4)]);
         assert!(
             !degraded.contains(&key(8)),
-            "intentionally quieted healthy loser server must not be blacklisted as degraded"
+            "dormant runner-up server must not be blacklisted as degraded"
         );
+
+        // Now incumbent VNI 10 suddenly degrades (380ms RTT spikes pushing EWMA >= 320ms):
+        // `wanting_ping` must immediately wake dormant runner-up VNI 20 so it re-confirms in 1 RTT!
+        {
+            let p = paths.get_by_vni_mut(&peer, 10).unwrap();
+            for seq in 0..8u8 {
+                let tx = [40 + seq; 12];
+                assert!(p.note_ping_sent(tx, addr_inc, t_dormant));
+                assert!(
+                    p.note_pong(tx, t_dormant + Duration::from_millis(390))
+                        .is_some()
+                );
+            }
+        }
+        let t_degraded = t_dormant + Duration::from_millis(400);
+        let woke_vnis: Vec<u32> = paths
+            .wanting_ping(t_degraded, Duration::from_secs(2))
+            .into_iter()
+            .map(|(_, _, vni, _)| vni)
+            .collect();
+        assert!(
+            woke_vnis.contains(&20),
+            "degraded incumbent must immediately wake the dormant 300s runner-up VNI: got {woke_vnis:?}"
+        );
+        {
+            let p_chal = paths.get_by_vni_mut(&peer, 20).unwrap();
+            assert!(p_chal.note_ping_sent([99u8; 12], addr_chal, t_degraded));
+            assert!(
+                p_chal
+                    .note_pong([99u8; 12], t_degraded + Duration::from_millis(75))
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            paths
+                .select_best_usable(&peer, t_degraded + Duration::from_millis(80))
+                .unwrap()
+                .endpoint
+                .vni,
+            20,
+            "woken runner-up must take over in 1 UDP RTT"
+        );
+
+        // Once both slots sit idle past `steady_state_lifetime` (300s), pruning reclaims them and
+        // clears `by_addr_vni`.
+        let t_expired = t_degraded + TRUST_DURATION + Duration::from_secs(301);
+        paths.prune_stale_slots(t_expired);
+        assert!(paths.slots(&peer).is_empty());
+        assert_eq!(paths.peer_for_addr(addr_inc, 10), None);
+        assert_eq!(paths.peer_for_addr(addr_chal, 20), None);
     }
 
     fn tx_id_3() -> TxId {

@@ -38,3 +38,9 @@ name = "parse_control_wire_rpc"
 path = "fuzz_targets/parse_control_wire_rpc.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "parse_persisted_state"
+path = "fuzz_targets/parse_persisted_state.rs"
+test = false
+doc = false

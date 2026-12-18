@@ -1341,8 +1341,8 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
     fs::write(&manifest_path, &hujson).unwrap();
 
     let handle = spawn_control_server(ControlConfig {
-        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        listen_v4_fallback: false,
+        listen: SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+        listen_v4_fallback: true,
         manifest_path,
         noise_key_path,
         state_path: None,
@@ -1353,22 +1353,38 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
         public_url: None,
     })
     .expect("spawn control server");
+    let port = handle.bound_addr.port();
+    let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
 
-    // Flood post-`101` upgraded `Noise_IK` connections with random unregistered `MachineKeyPair`s
-    // that never send `/machine/register` (saturating `MAX_UNAUTH_H2_PER_IP = 4` on `127.0.0.1`).
+    // Flood post-`101` upgraded `Noise_IK` connections from `127.0.0.1` — including replayed
+    // message-1 handshakes claiming `legit`'s registered `MachinePublicKey` — without sending any
+    // inner Noise-encrypted RPC. ZERO permits from `session_sem` (`1024`) may be consumed!
     let cap_ver = ts_capability::CapabilityVersion::CURRENT;
     let prologue = format!("Tailscale Control Protocol v{}", u16::from(cap_ver));
+    let (_legit_hs, replayed_legit_b64) = ts_control::noise::Handshake::initialize(
+        &prologue,
+        &legit.machine_keys.private,
+        &handle.control_public_key,
+        cap_ver,
+    )
+    .expect("capture message-1 for registered machine_key");
+
     let mut attacker_sockets = Vec::new();
-    for _ in 0..10 {
-        let random_mk = ts_keys::MachineKeyPair::new();
-        let (_hs, b64) = ts_control::noise::Handshake::initialize(
-            &prologue,
-            &random_mk.private,
-            &handle.control_public_key,
-            cap_ver,
-        )
-        .expect("init noise handshake");
-        if let Ok(mut tcp) = TcpStream::connect(handle.bound_addr).await {
+    for idx in 0..10 {
+        let b64 = if idx % 2 == 0 {
+            replayed_legit_b64.clone()
+        } else {
+            let random_mk = ts_keys::MachineKeyPair::new();
+            ts_control::noise::Handshake::initialize(
+                &prologue,
+                &random_mk.private,
+                &handle.control_public_key,
+                cap_ver,
+            )
+            .expect("init noise handshake")
+            .1
+        };
+        if let Ok(mut tcp) = TcpStream::connect(v4_target).await {
             let req = format!(
                 "POST /ts2021 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: {b64}\r\n\r\n"
             );
@@ -1379,10 +1395,32 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
         }
     }
 
-    // While all attacker sockets are held open from `127.0.0.1`, our registered static node from
-    // `127.0.0.1` must still connect, register, and stream `/machine/map` immediately!
+    assert_eq!(
+        handle.session_sem.available_permits(),
+        super::server::MAX_ACTIVE_NOISE_SESSIONS,
+        "unauthenticated or replayed Noise_IK message-1 upgrades must consume 0 authenticated session permits"
+    );
+
+    // If dual-stack IPv6 loopback `[::1]` is available (a distinct IP bucket from `127.0.0.1`),
+    // connect `legit` immediately while `127.0.0.1`'s 4 unauth slots are saturated; otherwise
+    // release `127.0.0.1`'s unauth slots and verify promotion consumes 1 authenticated permit.
+    let legit_url: url::Url = if handle.bound_addr.is_ipv6()
+        && TcpStream::connect(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port,
+        ))
+        .await
+        .is_ok()
+    {
+        format!("http://[::1]:{port}/").parse().unwrap()
+    } else {
+        drop(attacker_sockets.drain(..));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        format!("http://127.0.0.1:{port}/").parse().unwrap()
+    };
+
     let cfg_legit = ts_control::Config {
-        server_url: format!("http://{}/", handle.bound_addr).parse().unwrap(),
+        server_url: legit_url,
         hostname: Some("prod-1".to_string()),
         allow_http_key_fetch: true,
         ..ts_control::Config::default()
@@ -1390,7 +1428,7 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
     let (tx, _) = watch::channel(None);
     let (_client, stream) = AsyncControlClient::connect(&cfg_legit, &legit, None, tx)
         .await
-        .expect("registered node must bypass saturated unauth H2 pool without starvation");
+        .expect("registered node authenticates and promotes into session_sem");
     let mut stream = core::pin::pin!(stream);
     let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
         .await
@@ -1399,6 +1437,10 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
     assert_eq!(
         first.node.as_ref().unwrap().tailnet_address.ipv4.addr(),
         Ipv4Addr::new(100, 64, 0, 1)
+    );
+    assert!(
+        handle.session_sem.available_permits() < super::server::MAX_ACTIVE_NOISE_SESSIONS,
+        "authenticated H2 session must hold a permit in session_sem after inner RPC succeeds"
     );
 
     drop(attacker_sockets);
@@ -1527,4 +1569,221 @@ fn hujson_stripper_differential_edge_cases_escaped_quotes_block_comments_and_unt
 
     assert!(strip_hujson("{\"unterminated\": \"abc").is_err());
     assert!(strip_hujson("{\"unterminated_comment\": 1 /* no end").is_err());
+}
+
+#[tokio::test]
+async fn register_reserves_session_capacity_before_mutating_or_persisting_state() {
+    let dir = TempControlDir::new("pre-register-capacity");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let state_path = dir.path().join("control-state.json");
+    let secret = "keel-cap-reserve-fixture-secret";
+    let sha = sha256_hex(secret);
+    let dyn_node = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "cap.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:edge": ["admin@example.net"] }},
+            "bootstrap_keys": [{{ "key_sha256": "{sha}", "tags": ["tag:edge"], "ephemeral": false }}],
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "local",
+                    "region_name": "Local Test DERP",
+                    "nodes": [{{ "name": "999a", "hostname": "127.0.0.1", "ipv4": "127.0.0.1", "disable_ipv6": true }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    let handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path,
+        noise_key_path,
+        state_path: Some(state_path.clone()),
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+    })
+    .expect("spawn control server");
+
+    // Exhaust all authenticated session permits (`1024`) before `dyn_node` sends `/machine/register`.
+    let exhausted = handle
+        .session_sem
+        .acquire_many(super::server::MAX_ACTIVE_NOISE_SESSIONS as u32)
+        .await
+        .expect("exhaust session_sem");
+
+    let cfg = ts_control::Config {
+        server_url: format!("http://{}/", handle.bound_addr).parse().unwrap(),
+        hostname: Some("cap-test".to_string()),
+        allow_http_key_fetch: true,
+        ephemeral: false,
+        ..ts_control::Config::default()
+    };
+    let (tx1, _) = watch::channel(None);
+    assert!(
+        AsyncControlClient::connect(&cfg, &dyn_node, Some(secret), tx1)
+            .await
+            .is_err(),
+        "register must fail with 503 when authenticated session capacity is full"
+    );
+    assert!(
+        !handle
+            .state
+            .authorized_node_keys()
+            .contains(&dyn_node.node_keys.public),
+        "failed 503 registration must NOT leave a ghost node in ControlState"
+    );
+    assert!(
+        !state_path.exists(),
+        "failed 503 registration must NOT write control-state.json"
+    );
+
+    // Release capacity and confirm retry succeeds and persists cleanly.
+    drop(exhausted);
+    let (tx2, _) = watch::channel(None);
+    let (_client, stream) = AsyncControlClient::connect(&cfg, &dyn_node, Some(secret), tx2)
+        .await
+        .expect("register succeeds once capacity is available");
+    let mut pinned = core::pin::pin!(stream);
+    drop(
+        tokio::time::timeout(Duration::from_secs(3), pinned.next())
+            .await
+            .expect("netmap"),
+    );
+    assert!(
+        handle
+            .state
+            .authorized_node_keys()
+            .contains(&dyn_node.node_keys.public)
+    );
+    assert!(state_path.exists());
+
+    let _ = handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
+}
+
+#[tokio::test]
+async fn persistence_write_failure_rolls_back_registration_and_flips_health_to_503() {
+    let dir = TempControlDir::new("persist-rollback-health");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let state_path = dir.path().join("control-state.json");
+    let secret = "keel-persist-fail-fixture-secret";
+    let sha = sha256_hex(secret);
+    let dyn_node = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "pfail.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:edge": ["admin@example.net"] }},
+            "bootstrap_keys": [{{ "key_sha256": "{sha}", "tags": ["tag:edge"], "ephemeral": false }}],
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "local",
+                    "region_name": "Local Test DERP",
+                    "nodes": [{{ "name": "999a", "hostname": "127.0.0.1", "ipv4": "127.0.0.1", "disable_ipv6": true }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    let handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path,
+        noise_key_path,
+        state_path: Some(state_path.clone()),
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+    })
+    .expect("spawn control server");
+
+    // Place a non-empty directory at `state_path` after startup so `rename` fails deterministically
+    // (`EISDIR`/`ENOTEMPTY`) even when tests run as root.
+    fs::create_dir_all(state_path.join("blocker")).unwrap();
+
+    let (resp, _) = handle.state.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !resp.machine_authorized && resp.error.contains("persistence failed"),
+        "persist failure must reject registration: {resp:?}"
+    );
+    assert!(
+        !handle
+            .state
+            .authorized_node_keys()
+            .contains(&dyn_node.node_keys.public),
+        "failed persistence must roll back dynamic node from in-memory ControlState"
+    );
+    assert!(!handle.state.is_persist_healthy());
+
+    // `/health` must now report `503 Service Unavailable` with `state_persistence_failed`.
+    {
+        let mut s = TcpStream::connect(handle.bound_addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.contains("503 Service Unavailable"), "{raw}");
+        assert!(raw.contains("state_persistence_failed"), "{raw}");
+    }
+
+    // Remove blocker directory -> retry registration -> succeeds and `/health` recovers to `200 OK`!
+    fs::remove_dir_all(&state_path).unwrap();
+    let (resp_ok, _) = handle.state.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(resp_ok.machine_authorized);
+    assert!(handle.state.is_persist_healthy());
+    {
+        let mut s = TcpStream::connect(handle.bound_addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.contains("200 OK"), "{raw}");
+        assert!(raw.contains("\"status\":\"pass\""), "{raw}");
+    }
+
+    let _ = handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
 }

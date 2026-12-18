@@ -248,6 +248,10 @@ pub async fn lookup_host_marked(
     host: &str,
     port: u16,
 ) -> std::io::Result<Vec<core::net::SocketAddr>> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     if let Ok(ip) = host.parse::<core::net::IpAddr>() {
         return Ok(vec![core::net::SocketAddr::new(ip, port)]);
     }
@@ -916,6 +920,10 @@ pub async fn connect_host_marked(
     want_v6: Option<bool>,
     timeout: Option<std::time::Duration>,
 ) -> std::io::Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     if let Ok(ip) = host.parse::<core::net::IpAddr>() {
         if let Some(v6) = want_v6
             && ip.is_ipv6() != v6

@@ -6,7 +6,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -172,6 +175,7 @@ pub struct ControlState {
     external_base_url: Option<String>,
     state_path: Option<PathBuf>,
     persist_lock: Mutex<u64>,
+    persist_healthy: AtomicBool,
     rng: SystemRandom,
 }
 
@@ -223,6 +227,25 @@ impl ControlState {
             Some(path) => load_persisted_state(path)?,
             None => None,
         };
+        Self::build_from_loaded_state(manifest, external_base_url, state_path, loaded_state)
+    }
+
+    /// Construct a `ControlState` reconciling an in-memory [`PersistedControlState`] against
+    /// `manifest` without touching disk (used by startup loading and fuzz targets).
+    pub fn new_with_loaded_state(
+        manifest: ValidatedManifest,
+        external_base_url: Option<String>,
+        loaded_state: Option<PersistedControlState>,
+    ) -> Result<Arc<Self>, String> {
+        Self::build_from_loaded_state(manifest, external_base_url, None, loaded_state)
+    }
+
+    fn build_from_loaded_state(
+        manifest: ValidatedManifest,
+        external_base_url: Option<String>,
+        state_path: Option<PathBuf>,
+        loaded_state: Option<PersistedControlState>,
+    ) -> Result<Arc<Self>, String> {
         let now = Utc::now();
         let manifest_arc = Arc::new(manifest);
         let mut nodes = BTreeMap::new();
@@ -421,31 +444,45 @@ impl ControlState {
             external_base_url,
             state_path,
             persist_lock: Mutex::new(initial_persisted_seq),
+            persist_healthy: AtomicBool::new(true),
             rng: SystemRandom::new(),
         }))
     }
 
-    fn flush_persist_snapshot(&self, snap: Option<(u64, PersistedControlState)>) {
+    /// Whether the most recent `control-state.json` write succeeded (always `true` when
+    /// `--state-file none` is configured). Exposed via `/health`.
+    pub fn is_persist_healthy(&self) -> bool {
+        self.persist_healthy.load(Ordering::Acquire)
+    }
+
+    fn flush_persist_snapshot(
+        &self,
+        snap: Option<(u64, PersistedControlState)>,
+    ) -> Result<(), String> {
         let (Some(path), Some((seq, doc))) = (self.state_path.as_deref(), snap) else {
-            return;
+            return Ok(());
         };
         let mut last_seq = self
             .persist_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *last_seq >= seq {
-            return;
+            return Ok(());
         }
         match save_persisted_state(path, &doc) {
             Ok(()) => {
                 *last_seq = seq;
+                self.persist_healthy.store(true, Ordering::Release);
+                Ok(())
             }
             Err(err) => {
+                self.persist_healthy.store(false, Ordering::Release);
                 tracing::error!(
                     path = %path.display(),
                     error = %err,
                     "failed to persist control-plane dynamic node state"
                 );
+                Err(err)
             }
         }
     }
@@ -466,17 +503,6 @@ impl ControlState {
 
     pub fn auth_keys_notifier(&self) -> &Notify {
         &self.auth_keys_notify
-    }
-
-    /// Whether `mk` matches the pinned or bound `MachinePublicKey` of any currently non-expired
-    /// tailnet node. Used by the Noise HTTP/2 accept path so returning registered nodes cannot be
-    /// starved by unauthenticated random-key `Noise_IK` floods.
-    pub fn is_known_machine_key(&self, mk: &MachinePublicKey) -> bool {
-        let guard = self.lock_inner();
-        guard
-            .nodes
-            .values()
-            .any(|n| !n.expired && n.effective_machine_key() == Some(*mk))
     }
 
     /// Sorted, deduplicated list of currently authorized `NodePublicKey`s for `--authorized-keys-out`.
@@ -676,7 +702,7 @@ impl ControlState {
             .is_some()
             .then(|| take_persist_snapshot(&mut guard));
         drop(guard);
-        self.flush_persist_snapshot(persist_snap);
+        drop(self.flush_persist_snapshot(persist_snap));
         self.auth_keys_notify.notify_one();
         Ok(())
     }
@@ -721,6 +747,7 @@ impl ControlState {
                     false,
                 );
             };
+            let prev_rec = rec.clone();
             let mut bound_new_static_mk = false;
             if let Some(pinned) = rec.pinned_machine_key {
                 if pinned != client_machine_key {
@@ -780,12 +807,22 @@ impl ControlState {
                 rec.expired = true;
                 rec.last_seen = Some(now);
                 drop(recompute_derived(&mut guard));
-                bump_revision(&mut guard, &self.rev_tx);
                 let persist_snap = (self.state_path.is_some()
                     && (bound_new_static_mk || (!was_expired && durable_dyn)))
                     .then(|| take_persist_snapshot(&mut guard));
                 drop(guard);
-                self.flush_persist_snapshot(persist_snap);
+                if self.flush_persist_snapshot(persist_snap).is_err() {
+                    let mut rb = self.lock_inner();
+                    restore_node_durable_fields(&mut rb, existing_id, node_key, &prev_rec);
+                    return (
+                        WireRegisterResponse::rejected("control plane state persistence failed"),
+                        false,
+                    );
+                }
+                {
+                    let mut g = self.lock_inner();
+                    bump_revision(&mut g, &self.rev_tx);
+                }
                 if !was_expired {
                     self.auth_keys_notify.notify_one();
                 }
@@ -809,7 +846,16 @@ impl ControlState {
                     let persist_snap = (self.state_path.is_some() && bound_new_static_mk)
                         .then(|| take_persist_snapshot(&mut guard));
                     drop(guard);
-                    self.flush_persist_snapshot(persist_snap);
+                    if self.flush_persist_snapshot(persist_snap).is_err() {
+                        let mut rb = self.lock_inner();
+                        restore_node_durable_fields(&mut rb, existing_id, node_key, &prev_rec);
+                        return (
+                            WireRegisterResponse::rejected(
+                                "control plane state persistence failed",
+                            ),
+                            false,
+                        );
+                    }
                     return (WireRegisterResponse::expired(uid, &login), false);
                 }
             }
@@ -839,12 +885,22 @@ impl ControlState {
             }
             if changed {
                 drop(recompute_derived(&mut guard));
-                bump_revision(&mut guard, &self.rev_tx);
             }
             let persist_snap = (self.state_path.is_some() && durable_changed)
                 .then(|| take_persist_snapshot(&mut guard));
             drop(guard);
-            self.flush_persist_snapshot(persist_snap);
+            if self.flush_persist_snapshot(persist_snap).is_err() {
+                let mut rb = self.lock_inner();
+                restore_node_durable_fields(&mut rb, existing_id, node_key, &prev_rec);
+                return (
+                    WireRegisterResponse::rejected("control plane state persistence failed"),
+                    false,
+                );
+            }
+            if changed {
+                let mut g = self.lock_inner();
+                bump_revision(&mut g, &self.rev_tx);
+            }
             if unexpired {
                 self.auth_keys_notify.notify_one();
             }
@@ -901,6 +957,7 @@ impl ControlState {
                     false,
                 );
             };
+            let prev_rec = rec.clone();
             let was_durable_dyn = !rec.ephemeral;
             rec.node_key = node_key;
             rec.bound_machine_key = Some(client_machine_key);
@@ -920,11 +977,25 @@ impl ControlState {
             let (uid, login, display) = resolve_wire_user(&manifest, rec.user_id, &rec.tags);
             guard.key_to_id.insert(node_key, existing_id);
             drop(recompute_derived(&mut guard));
-            bump_revision(&mut guard, &self.rev_tx);
             let persist_snap = (self.state_path.is_some() && (was_durable_dyn || now_durable_dyn))
                 .then(|| take_persist_snapshot(&mut guard));
             drop(guard);
-            self.flush_persist_snapshot(persist_snap);
+            if self.flush_persist_snapshot(persist_snap).is_err() {
+                let mut rb = self.lock_inner();
+                if rb.key_to_id.get(&node_key) == Some(&existing_id) {
+                    rb.key_to_id.remove(&node_key);
+                    rb.key_to_id.insert(old_key, existing_id);
+                    restore_node_durable_fields(&mut rb, existing_id, old_key, &prev_rec);
+                }
+                return (
+                    WireRegisterResponse::rejected("control plane state persistence failed"),
+                    false,
+                );
+            }
+            {
+                let mut g = self.lock_inner();
+                bump_revision(&mut g, &self.rev_tx);
+            }
             self.auth_keys_notify.notify_one();
             return (
                 WireRegisterResponse::authorized(uid, &login, display.as_deref()),
@@ -1002,11 +1073,25 @@ impl ControlState {
         guard.key_to_id.insert(node_key, new_id);
         guard.nodes.insert(new_id, rec);
         drop(recompute_derived(&mut guard));
-        bump_revision(&mut guard, &self.rev_tx);
         let persist_snap = (self.state_path.is_some() && is_durable_dyn)
             .then(|| take_persist_snapshot(&mut guard));
         drop(guard);
-        self.flush_persist_snapshot(persist_snap);
+        if self.flush_persist_snapshot(persist_snap).is_err() {
+            let mut rb = self.lock_inner();
+            if rb.key_to_id.get(&node_key) == Some(&new_id) {
+                rb.key_to_id.remove(&node_key);
+                rb.nodes.remove(&new_id);
+                drop(recompute_derived(&mut rb));
+            }
+            return (
+                WireRegisterResponse::rejected("control plane state persistence failed"),
+                false,
+            );
+        }
+        {
+            let mut g = self.lock_inner();
+            bump_revision(&mut g, &self.rev_tx);
+        }
         self.auth_keys_notify.notify_one();
         (
             WireRegisterResponse::authorized(uid, &login, display.as_deref()),
@@ -1058,7 +1143,7 @@ impl ControlState {
         let persist_snap = (self.state_path.is_some() && durable_changed)
             .then(|| take_persist_snapshot(&mut guard));
         drop(guard);
-        self.flush_persist_snapshot(persist_snap);
+        drop(self.flush_persist_snapshot(persist_snap));
         Ok(node_id)
     }
 
@@ -1144,7 +1229,7 @@ impl ControlState {
         let persist_snap = (self.state_path.is_some() && durable_changed)
             .then(|| take_persist_snapshot(&mut guard));
         drop(guard);
-        self.flush_persist_snapshot(persist_snap);
+        drop(self.flush_persist_snapshot(persist_snap));
         Ok((
             MapSessionGuard {
                 state: Arc::clone(self),
@@ -1836,4 +1921,29 @@ fn build_persisted_state(inner: &InnerState) -> PersistedControlState {
 fn take_persist_snapshot(inner: &mut InnerState) -> (u64, PersistedControlState) {
     inner.persist_seq = inner.persist_seq.wrapping_add(1);
     (inner.persist_seq, build_persisted_state(inner))
+}
+
+fn restore_node_durable_fields(
+    inner: &mut InnerState,
+    id: i64,
+    restored_key: NodePublicKey,
+    prev: &NodeRecord,
+) {
+    if let Some(rec) = inner.nodes.get_mut(&id) {
+        rec.node_key = restored_key;
+        rec.bound_machine_key = prev.bound_machine_key;
+        rec.bootstrap_key_digest = prev.bootstrap_key_digest;
+        rec.expired = prev.expired;
+        rec.tags = prev.tags.clone();
+        rec.static_approved_routes = prev.static_approved_routes.clone();
+        rec.user_id = prev.user_id;
+        rec.ephemeral = prev.ephemeral;
+        rec.cap = prev.cap;
+        rec.advertised_routes = prev.advertised_routes.clone();
+        rec.home_derp = prev.home_derp;
+        rec.hostinfo = prev.hostinfo.clone();
+        rec.has_reported_hostinfo = prev.has_reported_hostinfo;
+        rec.last_seen = prev.last_seen;
+    }
+    drop(recompute_derived(inner));
 }
