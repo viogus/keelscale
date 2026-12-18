@@ -4,7 +4,7 @@
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -1251,11 +1251,23 @@ fn state_file_none_cli_flag_disables_persistence_for_pure_in_memory_mode() {
         ControlCommand::Serve { config, .. } => {
             assert_eq!(
                 config.state_path,
-                Some(PathBuf::from("/var/db/keelscale/control-state.json"))
+                Some(PathBuf::from("/var/db/keelscale/custom-state.json"))
             );
         }
         other => panic!("expected Serve, got {other:?}"),
     }
+
+    assert_eq!(
+        super::persist::default_state_path_for_noise_key(Path::new(
+            "/var/lib/keelscale/control-noise.key"
+        )),
+        PathBuf::from("/var/lib/keelscale/control-state.json")
+    );
+    assert_ne!(
+        super::persist::default_state_path_for_noise_key(Path::new("/var/lib/keelscale/a.key")),
+        super::persist::default_state_path_for_noise_key(Path::new("/var/lib/keelscale/b.key")),
+        "co-located instances with distinct --noise-key-path filenames must not share a state file"
+    );
 }
 
 #[test]
@@ -1786,4 +1798,373 @@ async fn persistence_write_failure_rolls_back_registration_and_flips_health_to_5
 
     let _ = handle.shutdown_tx.send(true);
     drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
+}
+
+#[tokio::test]
+async fn evicting_stage_pool_and_per_machine_quota_resist_distributed_unauth_and_single_machine_floods()
+ {
+    use std::sync::Arc;
+    use super::server::{
+        EvictingStagePool, HandshakeRateLimiter, MachineSessionLimiter,
+    };
+
+    // 1. Saturate a 16-slot unauth stage pool across 8 distinct `/64` prefixes (2 connections each).
+    //    When a single legitimate client arrives from a fresh `/64`, it must immediately acquire a
+    //    slot and evict the oldest connection from a multi-connection bucket (`count > 1`).
+    let pool = Arc::new(EvictingStagePool::new(16, 32, "test-unauth"));
+    let ip_lim = Arc::new(HandshakeRateLimiter::with_token_bucket(4, 16, 4, "test-ip"));
+    let mut held = Vec::new();
+    let mut cancels = Vec::new();
+    for subnet in 1u16..=8 {
+        let ip: IpAddr = format!("2001:db8:{subnet:x}::1").parse().unwrap();
+        for _ in 0..2 {
+            let (guard, cancel_rx) = pool
+                .try_acquire(ip, &ip_lim)
+                .expect("initial unauth slot");
+            held.push(guard);
+            cancels.push(cancel_rx);
+        }
+    }
+
+    let legit_ip: IpAddr = "2001:db8:9999::1".parse().unwrap();
+    let (_legit_guard, mut legit_cancel) = pool
+        .try_acquire(legit_ip, &ip_lim)
+        .expect("legit client must evict oldest stalled attacker instead of being dropped");
+    tokio::time::timeout(Duration::from_millis(50), cancels[0].cancelled())
+        .await
+        .expect("oldest multi-connection attacker slot must be cancelled");
+    let (_extra_guard, _) = pool
+        .try_acquire("2001:db8:2::9".parse().unwrap(), &ip_lim)
+        .expect("multi-conn bucket evicts another multi-conn bucket");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), legit_cancel.cancelled())
+            .await
+            .is_err(),
+        "single-connection legitimate client must be protected while multi-connection attacker buckets exist"
+    );
+    drop(held);
+
+    // 2. Per-`MachinePublicKey` quota: one valid machine opening > 4 authenticated connections
+    //    evicts its own oldest connection and hits the hard ceiling at 8 without affecting other machines.
+    let m_lim = Arc::new(MachineSessionLimiter::new(4, 8));
+    let mk_attacker = NodeState::generate().machine_keys.public;
+    let mk_other = NodeState::generate().machine_keys.public;
+
+    let mut m_guards = Vec::new();
+    let mut m_rxs = Vec::new();
+    for _ in 0..5 {
+        let res = m_lim
+            .try_reserve(mk_attacker)
+            .expect("within hard_max_inflight");
+        let (tx, rx) = watch::channel(false);
+        m_rxs.push(rx);
+        m_guards.push(res.activate(tx));
+    }
+    assert!(
+        *m_rxs[0].borrow(),
+        "5th authenticated session for same machine key must signal oldest session to close"
+    );
+    assert!(!*m_rxs[1].borrow());
+    let r6 = m_lim.try_reserve(mk_attacker).unwrap();
+    let r7 = m_lim.try_reserve(mk_attacker).unwrap();
+    let r8 = m_lim.try_reserve(mk_attacker).unwrap();
+    assert!(
+        m_lim.try_reserve(mk_attacker).is_none(),
+        "single machine key must never exceed HARD_MAX_SESSIONS_PER_MACHINE"
+    );
+    assert!(
+        m_lim.try_reserve(mk_other).is_some(),
+        "other machines must remain unaffected when one machine hits its per-machine cap"
+    );
+    drop((m_guards, m_rxs, r6, r7, r8));
+}
+
+#[tokio::test]
+async fn map_update_and_open_session_reject_with_503_and_zero_mutation_on_persist_failure() {
+    let dir = TempControlDir::new("map-persist-fail");
+    let state_path = dir.path().join("control-state.json");
+    let secret = "keel-map-persist-fixture-secret";
+    let sha = sha256_hex(secret);
+    let dyn_node = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "mappersist.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:edge": ["admin@example.net"] }},
+            "bootstrap_keys": [{{
+                "key_sha256": "{sha}",
+                "tags": ["tag:edge"],
+                "auto_approve_routes": ["10.77.0.0/24"],
+                "ephemeral": false
+            }}],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).unwrap();
+    let state =
+        super::state::ControlState::new_with_state_file(manifest, None, Some(state_path.clone()))
+            .unwrap();
+
+    let (reg_resp, _) = state.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(reg_resp.machine_authorized);
+
+    // Replace `state_path` with a non-empty directory so durable `save_persisted_state` fails.
+    fs::remove_file(&state_path).unwrap();
+    fs::create_dir_all(state_path.join("blocker")).unwrap();
+
+    let new_disco = NodeState::generate().disco_keys.public;
+    let map_req = super::wire::WireMapRequest {
+        version: 115,
+        node_key: Some(dyn_node.node_keys.public),
+        disco_key: Some(new_disco),
+        hostinfo: Some(super::wire::WireHostInfo {
+            routable_ips: vec!["10.77.0.0/24".parse().unwrap()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        state.apply_map_update(dyn_node.machine_keys.public, &map_req),
+        Err(super::state::MapReject::PersistFailed)
+    );
+    let mut stream_req = map_req.clone();
+    stream_req.stream = true;
+    assert_eq!(
+        state
+            .open_map_session(dyn_node.machine_keys.public, &stream_req)
+            .err(),
+        Some(super::state::MapReject::PersistFailed)
+    );
+    assert!(!state.is_persist_healthy());
+
+    let mut seen = std::collections::BTreeSet::new();
+    let snap_before = state.build_map_response_for(1, &mut seen).unwrap();
+    let self_before = snap_before.node.unwrap();
+    assert_eq!(
+        self_before.cap, 109,
+        "failed durable map update must not mutate in-memory cap"
+    );
+    assert_eq!(
+        self_before.disco_key, None,
+        "failed durable map update must not mutate in-memory disco_key"
+    );
+
+    fs::remove_dir_all(&state_path).unwrap();
+    assert!(state.apply_map_update(dyn_node.machine_keys.public, &map_req).is_ok());
+    assert!(state.is_persist_healthy());
+    let reloaded = super::persist::load_persisted_state(&state_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.dynamic_nodes[0].cap, 115);
+    assert_eq!(reloaded.dynamic_nodes[0].disco_key, Some(new_disco));
+}
+
+#[tokio::test]
+async fn dynamic_key_rotation_cleans_up_active_streams_and_static_expiry_reject_preserves_unbound_state()
+ {
+    let secret = "keel-rot-and-expiry-secret";
+    let sha = sha256_hex(secret);
+    let static_legit = NodeState::generate();
+    let attacker_mk = NodeState::generate().machine_keys.public;
+    let dyn_machine = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "rot.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:svc": ["admin@example.net"] }},
+            "nodes": [{{
+                "id": 1,
+                "name": "static-unbound",
+                "node_key": "{}",
+                "ipv4": "100.64.0.1",
+                "tags": ["tag:svc"]
+            }}],
+            "bootstrap_keys": [{{ "key_sha256": "{sha}", "tags": ["tag:svc"], "ephemeral": false }}],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        static_legit.node_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).unwrap();
+    let state = super::state::ControlState::new(manifest, None).unwrap();
+
+    // 1. Rejected past-expiry registration on an unpinned static node must NOT poison `bound_machine_key`!
+    let (bad_exp, _) = state.handle_register(
+        attacker_mk,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(static_legit.node_keys.public),
+            expiry: Some(chrono::Utc::now() - chrono::Duration::seconds(60)),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(!bad_exp.machine_authorized);
+
+    let (good_static, _) = state.handle_register(
+        static_legit.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(static_legit.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(
+        good_static.machine_authorized,
+        "legitimate static node must still bind cleanly after a rejected past-expiry attempt: {good_static:?}"
+    );
+
+    // 2. Enroll dynamic node and rotate `OldNodeKey -> NodeKey` 10 times (> HARD_MAX_INFLIGHT = 6)
+    //    while opening & dropping map streams on every generation.
+    let mut cur_nk = dyn_machine.node_keys.public;
+    let (reg0, _) = state.handle_register(
+        dyn_machine.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(cur_nk),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(reg0.machine_authorized);
+
+    for _ in 0..10 {
+        let (guard, mut ping_rx, _) = state
+            .open_map_session(
+                dyn_machine.machine_keys.public,
+                &super::wire::WireMapRequest {
+                    version: 109,
+                    node_key: Some(cur_nk),
+                    stream: true,
+                    ..Default::default()
+                },
+            )
+            .expect("open stream before rotation");
+
+        let next_nk = NodeState::generate().node_keys.public;
+        let (rot_resp, _) = state.handle_register(
+            dyn_machine.machine_keys.public,
+            super::wire::WireRegisterRequest {
+                version: 109,
+                node_key: Some(next_nk),
+                old_node_key: Some(cur_nk),
+                auth: Some(super::wire::WireRegisterAuth {
+                    auth_key: secret.to_string(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(rot_resp.machine_authorized);
+        assert_eq!(
+            ping_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "key rotation must immediately close old-key map stream ping channel"
+        );
+        drop(guard);
+        cur_nk = next_nk;
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let static_view = state.build_map_response_for(1, &mut seen).unwrap();
+    let dyn_peer = &static_view.peers.as_ref().unwrap()[0];
+    assert_eq!(
+        dyn_peer.online,
+        Some(false),
+        "dropped pre-rotation streams must not leave node permanently online"
+    );
+    let (_final_guard, _, _) = state
+        .open_map_session(
+            dyn_machine.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 109,
+                node_key: Some(cur_nk),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .expect("11th stream after 10 key rotations must succeed cleanly");
+}
+
+#[test]
+fn public_url_https_guard_strict_policy_user_validation_and_special_mode_bits() {
+    assert!(
+        ControlCommand::try_parse_from([
+            "keel-control",
+            "serve",
+            "--manifest",
+            "/tmp/tailnet.hujson",
+            "--allow-insecure-http",
+            "--public-url",
+            "http://control.example.net:8080",
+        ])
+        .is_err(),
+        "plaintext http:// --public-url on non-loopback host must be refused"
+    );
+    assert!(
+        ControlCommand::try_parse_from([
+            "keel-control",
+            "serve",
+            "--manifest",
+            "/tmp/tailnet.hujson",
+            "--allow-insecure-http",
+            "--public-url",
+            "https://control.example.net",
+        ])
+        .is_ok()
+    );
+    assert!(
+        ControlCommand::try_parse_from([
+            "keel-control",
+            "serve",
+            "--manifest",
+            "/tmp/tailnet.hujson",
+            "--allow-insecure-http",
+            "--public-url",
+            "http://127.0.0.1:8080",
+        ])
+        .is_ok()
+    );
+
+    let bad_user_hujson = r#"{
+        "domain": "strictuser.example.net",
+        "users": [{ "id": 1, "login_name": "alice@example.net" }],
+        "acls": [{ "action": "accept", "src": ["typo@example.net"], "dst": ["*:*"] }]
+    }"#;
+    let err = TailnetManifest::parse_and_validate(bad_user_hujson)
+        .expect_err("undeclared user@domain principal must fail manifest validation when 'users' is declared");
+    assert!(err.contains("typo@example.net"), "{err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempControlDir::new("special-bits");
+        let sp = dir.path().join("control-state.json");
+        super::persist::save_persisted_state(&sp, &super::persist::PersistedControlState::default())
+            .unwrap();
+        fs::set_permissions(&sp, fs::Permissions::from_mode(0o1600)).unwrap();
+        assert!(
+            super::persist::load_persisted_state(&sp).is_err(),
+            "sticky/setuid/setgid bits on control-state.json must be refused"
+        );
+    }
 }

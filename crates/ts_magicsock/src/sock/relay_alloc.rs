@@ -313,9 +313,15 @@ impl MagicSock {
                 })
             }
             SelectedUdpLeg::PeerRelay { addr, vni } => {
-                let q = lock(&self.relay_paths)
-                    .get_by_vni(peer, vni)
-                    .and_then(|rp| rp.usable_quality(now))?;
+                let q = {
+                    let relay = lock(&self.relay_paths);
+                    relay
+                        .slots(peer)
+                        .iter()
+                        .find(|rp| rp.usable(now) == Some((addr, vni)))
+                        .or_else(|| relay.best_usable(peer, now))
+                        .and_then(|rp| rp.usable_quality(now))?
+                };
                 let ewma_rtt = q.ewma_rtt().unwrap_or(Duration::ZERO);
                 let (def_cost, hop) = match policy {
                     PathPolicy::RelayPreferred => (650, 0),

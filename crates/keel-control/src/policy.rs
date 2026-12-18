@@ -228,6 +228,16 @@ fn unambiguous_user_lhs(manifest: &ValidatedManifest, candidate_lhs: &str) -> bo
     matches == 1
 }
 
+fn is_syntactically_valid_email_principal(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !token.chars().any(char::is_whitespace)
+}
+
 fn is_known_user_token(manifest: &ValidatedManifest, token: &str) -> bool {
     manifest.users.iter().any(|u| {
         u.login_name.eq_ignore_ascii_case(token)
@@ -622,7 +632,9 @@ fn resolve_principal(
             }
         }
     }
-    if !known_symbol && !token.contains('@') {
+    if !known_symbol
+        && (!manifest.raw.users.is_empty() || !is_syntactically_valid_email_principal(token))
+    {
         return Err(format!(
             "unknown principal, host alias, tag, group, or CIDR '{token}' in policy"
         ));
@@ -1358,6 +1370,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
             referenced_tags.insert(t.clone());
         }
     }
+    let allow_implicit_users = manifest.raw.users.is_empty();
     let mut referenced_users: BTreeSet<String> = manifest
         .users
         .iter()
@@ -1367,7 +1380,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
         for m in members {
             if m.starts_with("tag:") {
                 referenced_tags.insert(m.clone());
-            } else if m.contains('@') {
+            } else if allow_implicit_users && is_syntactically_valid_email_principal(m) {
                 referenced_users.insert(m.clone());
             }
         }
@@ -1376,7 +1389,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
         for s in &rule.src {
             if s.starts_with("tag:") {
                 referenced_tags.insert(s.clone());
-            } else if s.contains('@') {
+            } else if allow_implicit_users && is_syntactically_valid_email_principal(s) {
                 referenced_users.insert(s.clone());
             }
         }
@@ -1384,7 +1397,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
             if let Some((lhs, _)) = d.rsplit_once(':') {
                 if lhs.starts_with("tag:") {
                     referenced_tags.insert(lhs.to_string());
-                } else if lhs.contains('@') {
+                } else if allow_implicit_users && is_syntactically_valid_email_principal(lhs) {
                     referenced_users.insert(lhs.to_string());
                 }
             }
@@ -1394,7 +1407,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
         for entry in grant.src.iter().chain(grant.dst.iter()) {
             if entry.starts_with("tag:") {
                 referenced_tags.insert(entry.clone());
-            } else if entry.contains('@') {
+            } else if allow_implicit_users && is_syntactically_valid_email_principal(entry) {
                 referenced_users.insert(entry.clone());
             }
         }
@@ -1402,14 +1415,14 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
     for t in &manifest.raw.tests {
         if t.src.starts_with("tag:") {
             referenced_tags.insert(t.src.clone());
-        } else if t.src.contains('@') {
+        } else if allow_implicit_users && is_syntactically_valid_email_principal(&t.src) {
             referenced_users.insert(t.src.clone());
         }
         for entry in t.accept.iter().chain(t.deny.iter()) {
             if let Some((lhs, _)) = entry.rsplit_once(':') {
                 if lhs.starts_with("tag:") {
                     referenced_tags.insert(lhs.to_string());
-                } else if lhs.contains('@') {
+                } else if allow_implicit_users && is_syntactically_valid_email_principal(lhs) {
                     referenced_users.insert(lhs.to_string());
                 }
             }

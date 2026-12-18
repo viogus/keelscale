@@ -23,15 +23,34 @@ use crate::sys::{atomic_sibling_tmp_path, ensure_safe_key_parent};
 
 pub const PERSISTED_STATE_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_STATE_FILENAME: &str = "control-state.json";
-const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Derive the default sibling `control-state.json` path alongside `--noise-key-path`.
+/// Derive the default sibling state file path alongside `--noise-key-path`, scoping the filename
+/// to the noise key's stem (`control-noise.key` -> `control-state.json`, `alpha.key` ->
+/// `alpha.state.json`) so multiple `keel-control` instances sharing a directory never overwrite
+/// each other's dynamic nodes or TOFU bindings.
 pub fn default_state_path_for_noise_key(noise_key_path: &Path) -> PathBuf {
     let parent = match noise_key_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let candidate = parent.join(DEFAULT_CONTROL_STATE_FILENAME);
+    let derived_name = match noise_key_path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => {
+            if let Some(prefix) = name.strip_suffix("-noise.key")
+                && !prefix.is_empty()
+            {
+                format!("{prefix}-state.json")
+            } else if let Some(prefix) = name.strip_suffix(".key")
+                && !prefix.is_empty()
+            {
+                format!("{prefix}.state.json")
+            } else {
+                format!("{name}.state.json")
+            }
+        }
+        None => DEFAULT_CONTROL_STATE_FILENAME.to_string(),
+    };
+    let candidate = parent.join(derived_name);
     if candidate == noise_key_path {
         let mut alt = noise_key_path.as_os_str().to_os_string();
         alt.push(".state.json");
@@ -171,9 +190,9 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
                     ));
                 }
                 let mode = fd_meta.permissions().mode();
-                if mode & 0o077 != 0 {
+                if mode & 0o7077 != 0 {
                     return Err(format!(
-                        "control state file {} has overly permissive mode {:04o} (expected 0600)",
+                        "control state file {} has unsafe mode {:04o} (expected 0600 without special bits)",
                         path.display(),
                         mode & 0o7777
                     ));
@@ -264,17 +283,8 @@ pub fn save_persisted_state(path: &Path, state: &PersistedControlState) -> Resul
 
     if let Err(e) = fs::rename(&tmp_path, path) {
         drop(fs::remove_file(&tmp_path));
-        return Err(format!(
-            "rename control state file {}: {e}",
-            path.display()
-        ));
+        return Err(format!("rename control state file {}: {e}", path.display()));
     }
-    let sync_parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if let Ok(dir) = fs::File::open(sync_parent) {
-        drop(dir.sync_all());
-    }
+    super::server::sync_parent_dir(path)?;
     Ok(())
 }

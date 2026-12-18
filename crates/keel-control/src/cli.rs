@@ -140,10 +140,10 @@ Serve Options:
       --key-path <PATH>             PEM TLS private key regular file (SIGHUP/30s reload)
       --allow-insecure-http         Allow outer plaintext HTTP (/key & /ts2021; /machine/* stays Noise_IK)
       --noise-key-path <PATH>       Persistent 0600 Noise server key [default: /var/lib/keelscale/control-noise.key]
-      --state-file <PATH|none>      Persistent 0600 dynamic-node & binding state [default: <noise-key-dir>/control-state.json]
+      --state-file <PATH|none>      Persistent 0600 dynamic-node & binding state [default: <noise-key-stem>-state.json]
       --authorized-keys-out <PATH>  Atomically write allowed `nodekey:<hex>` file for keel-derper
       --derper-pid-file <PATH>      Optional keel-derper PID file to SIGHUP on authorized-keys updates
-      --public-url <URL>            Optional external base URL for off-Noise HA PingRequest callbacks
+      --public-url <URL>            Optional external HTTPS base URL for off-Noise HA PingRequest callbacks
       --log-level <LOG_LEVEL>       Tracing log level filter [default: info]
   -h, --help                        Print help
   -V, --version                     Print version
@@ -325,6 +325,8 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
                     public_url = None;
                 } else {
+                    super::validate_public_url(&raw)
+                        .map_err(|e| CliParseError::invalid(format!("error: {e}\n\n{CONTROL_HELP}")))?;
                     public_url = Some(raw);
                 }
             }

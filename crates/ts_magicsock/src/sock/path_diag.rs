@@ -106,6 +106,7 @@ impl MagicSock {
         let (best_relay_vni, best_relay_q, mut relay_slots) = {
             let relay = lock(&self.relay_paths);
             let winner = relay.best_usable(peer, now);
+            let win_key = winner.map(|w| (w.endpoint.server_disco, w.endpoint.vni));
             let win_vni = winner.map(|w| w.endpoint.vni);
             let win_q = winner.and_then(|w| w.usable_quality(now));
             let slots: Vec<RelaySlotDiag> = relay
@@ -131,7 +132,8 @@ impl MagicSock {
                         lamport_id: rp.endpoint.lamport_id,
                         state,
                         trusted,
-                        is_winner: trusted && win_vni == Some(rp.endpoint.vni),
+                        is_winner: trusted
+                            && win_key == Some((rp.endpoint.server_disco, rp.endpoint.vni)),
                         addr: rp.active_or_answered_addr(),
                         candidate_addrs: rp.endpoint.addr_ports.clone(),
                         ewma_rtt: rq.ewma_rtt(),
@@ -237,9 +239,10 @@ fn explain_path_decision(
             _ => "direct UDP confirmed".to_string(),
         },
         Some(ActiveUdpLeg::PeerRelay) => {
+            let _ = best_relay_vni;
             let rival_note = relay_slots
                 .iter()
-                .find(|s| s.trusted && Some(s.vni) != best_relay_vni)
+                .find(|s| s.trusted && !s.is_winner)
                 .and_then(|r| r.two_hop_raw_score_ms)
                 .map(|r_ms| format!("; beat rival relay {r_ms}ms in 2-hop race"))
                 .unwrap_or_default();

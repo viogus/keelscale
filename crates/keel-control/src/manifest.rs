@@ -1295,6 +1295,54 @@ pub fn export_from_headscale(
         None => ManifestDerpMap::default(),
     };
 
+    // If `users_map` is non-empty, also register any `user@domain` principals referenced in
+    // `groups`, `tagOwners`, `acls`, or `grants` that currently own zero active nodes so strict
+    // manifest principal validation accepts node-less users cleanly.
+    if !users_map.is_empty() {
+        let mut next_uid = users_map.keys().next_back().copied().unwrap_or(0) + 1;
+        let mut extra_tokens = Vec::new();
+        for members in policy.groups.values().chain(policy.tag_owners.values()) {
+            for m in members {
+                extra_tokens.push(m.trim().to_ascii_lowercase());
+            }
+        }
+        for rule in &policy.acls {
+            for s in &rule.src {
+                extra_tokens.push(s.trim().to_ascii_lowercase());
+            }
+            for d in &rule.dst {
+                if let Some((lhs, _)) = d.rsplit_once(':') {
+                    extra_tokens.push(lhs.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        for grant in &policy.grants {
+            for entry in grant.src.iter().chain(grant.dst.iter()) {
+                extra_tokens.push(entry.trim().to_ascii_lowercase());
+            }
+        }
+        for tok in extra_tokens {
+            if let Some((local, dom)) = tok.split_once('@')
+                && !local.is_empty()
+                && !dom.is_empty()
+                && !dom.contains('@')
+                && !tok.chars().any(char::is_whitespace)
+                && used_user_logins.insert(tok.clone())
+            {
+                let uid = next_uid;
+                next_uid += 1;
+                users_map.insert(
+                    uid,
+                    ManifestUser {
+                        id: uid,
+                        login_name: tok,
+                        display_name: None,
+                    },
+                );
+            }
+        }
+    }
+
     let manifest = TailnetManifest {
         domain: clean_domain,
         ipv4_pool: default_v4_pool(),

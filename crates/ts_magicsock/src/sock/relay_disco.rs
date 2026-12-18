@@ -230,7 +230,7 @@ impl MagicSock {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
-            let Some(path) = relay.get_by_vni_mut(&peer, vni) else {
+            let Some(path) = relay.get_slot_mut(&peer, &server, vni) else {
                 return Ok(());
             };
             if challenge.remote_key != peer {
@@ -259,7 +259,8 @@ impl MagicSock {
 
         // The binding is now established as far as the server is concerned; a ping/pong with the
         // peer through it is what proves the whole path actually carries traffic.
-        self.send_relay_ping(peer, from, vni).await?;
+        self.send_relay_ping_for_slot(peer, server, from, vni)
+            .await?;
         Ok(())
     }
 
@@ -293,9 +294,11 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         let binding = {
             let relay = lock(&self.relay_paths);
-            relay.get_by_vni(&sender, vni).map(|path| path.binding())
+            relay
+                .get_for_inbound_ping(&sender, from, vni)
+                .map(|(path, srv)| (path.binding(), srv))
         };
-        let Some(binding) = binding else {
+        let Some((binding, server_disco)) = binding else {
             tracing::trace!(%from, "dropping relayed ping: no handshake with this peer on this VNI");
             m.disco_ping_recv_rejected.inc();
             return Ok(());
@@ -340,7 +343,8 @@ impl MagicSock {
         // challenged us would put an in-flight ping on it, and the pong answering that ping would
         // then confirm a path there.
         if binding == RelayBinding::Handshake(from) {
-            self.send_relay_ping(sender, from, vni).await?;
+            self.send_relay_ping_for_slot(sender, server_disco, from, vni)
+                .await?;
         } else {
             tracing::trace!(
                 %from,
@@ -386,9 +390,10 @@ impl MagicSock {
         m.disco_pong_recv.inc();
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
-        let Some(path) = relay.get_by_vni_mut(&sender, vni) else {
+        let Some(path) = relay.get_for_inbound_pong_mut(&sender, &tx_id, from, vni) else {
             return;
         };
+        let server_disco = path.endpoint.server_disco;
         // Gate on the source before the transaction id, not after: a pong that is not this
         // handshake's must not consume the in-flight record of a ping that is still waiting for
         // its real answer.
@@ -449,7 +454,7 @@ impl MagicSock {
         // WireGuard data is attributed by observed source. Set, not add — this runs on every
         // refresh pong for as long as the path lives, so accumulating would let one peer's relay
         // grow the attribution map without bound by varying its source port.
-        relay.set_confirmed_addrs(sender, [addr, from], vni);
+        relay.set_confirmed_addrs(sender, server_disco, [addr, from], vni);
         drop(relay);
         m.peer_relay_bound.inc();
         if !had_usable {
@@ -467,16 +472,17 @@ impl MagicSock {
     ///
     /// Returns `false` without sending when the endpoint already has the maximum number of pings
     /// outstanding — the anti-amplification bound, since an inbound relayed ping makes us send one.
-    pub(super) async fn send_relay_ping(
+    pub(super) async fn send_relay_ping_for_slot(
         &self,
         peer: DiscoPublicKey,
+        server_disco: DiscoPublicKey,
         addr: SocketAddr,
         vni: u32,
     ) -> Result<bool, Error> {
         let tx_id = disco::random_tx_id();
         let recorded = {
             let mut relay = lock(&self.relay_paths);
-            match relay.get_by_vni_mut(&peer, vni) {
+            match relay.get_slot_mut(&peer, &server_disco, vni) {
                 Some(path) => path.note_ping_sent(tx_id, addr, Instant::now()),
                 None => false,
             }
@@ -493,6 +499,26 @@ impl MagicSock {
         }
         crate::metrics::metrics().disco_ping_sent.inc();
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn send_relay_ping(
+        &self,
+        peer: DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+    ) -> Result<bool, Error> {
+        let srv = {
+            let relay = lock(&self.relay_paths);
+            relay
+                .get_for_inbound_ping(&peer, addr, vni)
+                .map(|(_, srv)| srv)
+        };
+        let Some(server_disco) = srv else {
+            return Ok(false);
+        };
+        self.send_relay_ping_for_slot(peer, server_disco, addr, vni)
+            .await
     }
 
     /// Re-ping every relay path that is due, keeping a confirmed one's trust from lapsing and
@@ -512,14 +538,14 @@ impl MagicSock {
             relay.wanting_ping(now, RELAY_REFRESH_LEAD)
         };
         let mut due = Vec::with_capacity(candidates.len());
-        for (peer, addr, vni, is_confirmed) in candidates {
+        for (peer, srv, addr, vni, is_confirmed) in candidates {
             if !is_confirmed || self.is_peer_active(&peer, now) {
-                due.push((peer, addr, vni));
+                due.push((peer, srv, addr, vni));
             }
         }
         let mut sent = 0;
-        for (peer, addr, vni) in due {
-            match self.send_relay_ping(peer, addr, vni).await {
+        for (peer, srv, addr, vni) in due {
+            match self.send_relay_ping_for_slot(peer, srv, addr, vni).await {
                 Ok(true) => sent += 1,
                 Ok(false) => {}
                 Err(e) => tracing::debug!(error = %e, %addr, "relay refresh ping failed"),

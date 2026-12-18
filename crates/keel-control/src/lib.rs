@@ -170,6 +170,7 @@ pub fn sync_authorized_keys_file(
             out_path.display()
         ));
     }
+    server::sync_parent_dir(out_path)?;
 
     #[cfg(unix)]
     if let Some(pid_path) = derper_pid_file {
@@ -236,6 +237,42 @@ pub(crate) struct RunningControlHandle {
     pub(crate) join: tokio::task::JoinHandle<Result<(), String>>,
 }
 
+pub(crate) fn validate_public_url(pub_url: &str) -> Result<(), String> {
+    let parsed =
+        url::Url::parse(pub_url).map_err(|e| format!("invalid --public-url '{pub_url}': {e}"))?;
+    let Some(raw_host) = parsed.host_str() else {
+        return Err(format!(
+            "invalid --public-url '{pub_url}': expected https://host[:port][/prefix] without credentials, query, or fragment"
+        ));
+    };
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "invalid --public-url '{pub_url}': expected https://host[:port][/prefix] without credentials, query, or fragment"
+        ));
+    }
+    if parsed.scheme() == "http" {
+        let host_clean = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let is_loopback = host_clean.eq_ignore_ascii_case("localhost")
+            || host_clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            return Err(format!(
+                "refusing plaintext http:// --public-url '{pub_url}' on non-loopback host (exposes 128-bit HA probe tokens in cleartext); use https:// or omit --public-url to probe over Noise_IK"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlHandle, String> {
     if cfg.tls_cert_and_key.is_none() && !cfg.allow_insecure_http {
         return Err(
@@ -243,19 +280,7 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
         );
     }
     if let Some(ref pub_url) = cfg.public_url {
-        let parsed = url::Url::parse(pub_url)
-            .map_err(|e| format!("invalid --public-url '{pub_url}': {e}"))?;
-        if !matches!(parsed.scheme(), "https" | "http")
-            || parsed.host_str().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err(format!(
-                "invalid --public-url '{pub_url}': expected http(s)://host[:port][/prefix] without credentials, query, or fragment"
-            ));
-        }
+        validate_public_url(pub_url)?;
     }
 
     let (initial_manifest, initial_stamp) = load_manifest_file(&cfg.manifest_path)?;
