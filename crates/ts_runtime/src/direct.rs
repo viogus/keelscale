@@ -40,68 +40,17 @@ use crate::{
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+mod disco_observer;
 mod path_diag;
 mod relay_driver;
+#[cfg(test)]
+use self::disco_observer::DiscoKeyObservedRx;
+use self::disco_observer::{DiscoKeyObserver, disco_key_observer_channel, run_disco_key_observer};
 pub use self::{
+    disco_observer::DiscoKeyObserved,
     path_diag::{InspectPeerPath, PeerPathReport, RelayCandidateRankReport},
     relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths},
 };
-
-/// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
-/// the key we are currently sending to.
-///
-/// Published by the disco ingress gate ([`verify_binding`]) and consumed by the peer tracker, which
-/// makes that key active (Go [`endpoint.checkAndUpdateDiscoKey`], which compare-and-swaps
-/// `endpointDisco.tsmpActive` and then calls `changedActiveDiscoLocked`). Receiving under a key
-/// proves the peer holds its private half and is what the peer is really using, so it beats what
-/// control last said.
-///
-/// Only frames that have already passed the disco<->node-key binding check are reported, so this
-/// cannot be used by a third party to steer a peer onto a different key. The peer tracker refuses
-/// any key that is neither of the peer's two slots regardless.
-///
-/// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
-#[derive(Debug, Clone, Copy)]
-pub struct DiscoKeyObserved {
-    /// The peer the frame was attributed to.
-    pub peer: PeerId,
-    /// The sender disco key the frame was sealed under — the peer's currently-inactive key.
-    pub key: DiscoPublicKey,
-}
-
-/// The channel the disco ingress gate reports an inactive-key sighting on.
-///
-/// [`verify_binding`] runs inside a synchronous verifier callback on the packet path, so it cannot
-/// `await` a bus publish; it hands the sighting to [`run_disco_key_observer`], which does. Sending
-/// is non-blocking and lossy-by-drop only if the forwarder has stopped, which is shutdown.
-type DiscoKeyObserver = tokio::sync::mpsc::UnboundedSender<DiscoKeyObserved>;
-
-/// Forward inactive-key sightings from the packet path onto the bus for the peer tracker.
-///
-/// The tracker is the sole owner of the two-slot disco state, so the switch itself — and the
-/// republish that makes the direct manager invalidate the path built under the old key — happens
-/// there. Duplicates are expected and harmless: several frames can arrive under the old key before
-/// the switch lands, and the tracker no-ops once the key is already active.
-async fn run_disco_key_observer(
-    mut observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
-    env: Env,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    while !*shutdown.borrow() {
-        let msg = tokio::select! {
-            _ = shutdown.changed() => break,
-            msg = observed.recv() => match msg {
-                Some(msg) => msg,
-                // Every sender is gone: the verifier closure (and so the socket) has been dropped.
-                None => break,
-            },
-        };
-
-        if let Err(e) = env.publish(msg).await {
-            tracing::error!(error = %e, "publishing an observed peer disco key");
-        }
-    }
-}
 
 /// How often to (re)ping candidate endpoints. [`MagicSock::send_pings`] only pings paths that
 /// need (re)confirmation, so this interval just bounds how quickly an expired path
@@ -1951,7 +1900,7 @@ impl Actor for DirectManager {
         // A frame that arrives under the peer's *other* known disco key is accepted too, and the
         // sighting is forwarded to the peer tracker over `observed_tx` so that key becomes the one
         // we send to (Go `endpoint.checkAndUpdateDiscoKey`).
-        let (observed_tx, observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (observed_tx, observed_rx) = disco_key_observer_channel();
         tasks.spawn(run_disco_key_observer(
             observed_rx,
             env.clone(),

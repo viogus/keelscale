@@ -107,10 +107,11 @@ impl<const N_WORDS: usize> Bitset<N_WORDS> {
         let mut out = [empty; M];
 
         let n = if N_WORDS <= M { N_WORDS } else { M };
-
-        // Needed rather than range slicing because Index isn't const
-        let (to_copy, _rest) = self.0.split_at(n);
-        out.copy_from_slice(to_copy);
+        let mut i = 0;
+        while i < n {
+            out[i] = self.0[i];
+            i += 1;
+        }
 
         Bitset(out)
     }
@@ -1113,5 +1114,25 @@ mod test {
             proptest::prop_assert_eq!(left.count_ones(), right.count_ones());
             proptest::prop_assert_eq!(bs | left, bs);
         }
+    }
+
+    #[test]
+    fn bitset_resize_grows_and_shrinks_without_panicking() {
+        let small = Bitset::<1>::EMPTY.with_bits(&[0, 63]);
+        let grown_zero: Bitset<4> = small.resize(false);
+        assert!(grown_zero.test(0));
+        assert!(grown_zero.test(63));
+        assert!(!grown_zero.test(64));
+        assert_eq!(grown_zero.count_ones(), 2);
+
+        let grown_ones: Bitset<2> = small.resize(true);
+        assert!(grown_ones.test(0));
+        assert!(grown_ones.test(63));
+        assert!(grown_ones.test(64));
+        assert!(grown_ones.test(127));
+        assert_eq!(grown_ones.count_ones(), 2 + 64);
+
+        let shrunk: Bitset<1> = grown_ones.resize(false);
+        assert_eq!(shrunk, small);
     }
 }

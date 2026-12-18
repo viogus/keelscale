@@ -151,6 +151,9 @@ pub async fn measure_server_latency(
     server: &ServerConnInfo,
     config: &Config,
 ) -> Result<Duration, Error> {
+    if config.n_samples == 0 || config.n_samples > u32::MAX as usize {
+        return Err(Error::InvalidParam);
+    }
     let client: Http1<EmptyBody> = ts_http_util::http1::connect(conn).await?;
 
     for _ in 0..config.n_warmup {
@@ -178,7 +181,17 @@ pub async fn measure_http_request(
     http_client: impl ts_http_util::Client<EmptyBody>,
     fail_on_status: bool,
 ) -> Result<Duration, Error> {
-    let url: Url = format!("https://{}/derp/latency-check", server.hostname)
+    let host = if server.hostname.contains(':') && !server.hostname.starts_with('[') {
+        format!("[{}]", server.hostname)
+    } else {
+        server.hostname.clone()
+    };
+    let authority = if server.https_port == 0 || server.https_port == 443 {
+        host
+    } else {
+        format!("{host}:{}", server.https_port)
+    };
+    let url: Url = format!("https://{authority}/derp/latency-check")
         .parse()
         .map_err(|_| Error::InvalidParam)?;
 

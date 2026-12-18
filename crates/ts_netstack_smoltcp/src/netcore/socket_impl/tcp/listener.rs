@@ -342,6 +342,7 @@ impl Netstack {
                 // (RST) and drop the oldest half-open to make room — mirroring a kernel/gVisor accept
                 // backlog. Established-but-unaccepted sockets count toward the same bound.
                 self.enforce_listen_backlog(handle);
+                self.enforce_global_unaccepted_backlog();
                 let listener = self
                     .tcp_listeners
                     .get_mut(&handle)
@@ -457,6 +458,51 @@ impl Netstack {
             if self.pending_tcp_closes.len() > 10000 {
                 tracing::warn!("large number of pending closes");
             }
+        }
+    }
+
+    /// Enforce [`Config::max_unaccepted_tcp_sockets`] summed across *all* active TCP listeners so a
+    /// multi-port SYN sweep cannot multiply per-listener backlogs into multi-GiB socket allocations.
+    pub(crate) fn enforce_global_unaccepted_backlog(&mut self) {
+        let global_cap = self.config.max_unaccepted_tcp_sockets.max(1);
+        loop {
+            let total: usize = self
+                .tcp_listeners
+                .values()
+                .map(|l| l.half_open_queue.len() + l.accept_queue.len())
+                .sum();
+            if total < global_cap {
+                return;
+            }
+            // Prefer shedding from the listener holding the most half-open (`SYN-RECEIVED`) sockets;
+            // only if no half-open sockets exist anywhere fall back to the listener holding the most
+            // established-but-unaccepted sockets.
+            let target_lh = self
+                .tcp_listeners
+                .iter()
+                .filter(|(_, l)| !l.half_open_queue.is_empty())
+                .max_by_key(|(_, l)| l.half_open_queue.len())
+                .map(|(lh, _)| *lh)
+                .or_else(|| {
+                    self.tcp_listeners
+                        .iter()
+                        .filter(|(_, l)| !l.accept_queue.is_empty())
+                        .max_by_key(|(_, l)| l.accept_queue.len())
+                        .map(|(lh, _)| *lh)
+                });
+            let Some(lh) = target_lh else {
+                return;
+            };
+            let victim = self.tcp_listeners.get_mut(&lh).and_then(|l| {
+                l.half_open_queue
+                    .pop_front()
+                    .or_else(|| l.accept_queue.pop_front())
+            });
+            let Some(victim) = victim else {
+                return;
+            };
+            self.socket_set.get_mut::<tcp::Socket>(victim).abort();
+            self.pending_tcp_closes.insert(victim);
         }
     }
 }
@@ -1059,5 +1105,46 @@ mod tests {
             }
             other => panic!("client B's connection must be accepted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn p1_4_global_unaccepted_backlog_caps_multi_listener_syn_flood_and_reaps_closed() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 32,
+                max_unaccepted_tcp_sockets: 16,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert_eq!(
+            stack.ingress_budget(),
+            Some(crate::netcore::DEFAULT_INGRESS_BUDGET),
+            "Netstack::new must install a bounded default ingress budget"
+        );
+
+        let listeners: Vec<ListenerHandle> = (0..8u16)
+            .map(|i| register_listener(&mut stack, 9000 + i))
+            .collect();
+
+        // Simulate a multi-port SYN sweep queuing 6 half-open sockets across each of 8 listeners
+        // (48 > global cap 16). Enforcing the global backlog + mid-poll reap must shed down below
+        // 16 and immediately free the aborted `Closed` sockets from `socket_set`.
+        for &lh in &listeners {
+            fill_half_open(&mut stack, lh, 6);
+            stack.enforce_global_unaccepted_backlog();
+            stack.reap_closed_pending_tcp();
+        }
+        let total_queued: usize = listeners.iter().map(|&lh| queue_len(&stack, lh)).sum();
+        assert!(
+            total_queued < 16,
+            "global unaccepted backlog ({total_queued}) must stay below max_unaccepted_tcp_sockets (16)"
+        );
+        assert!(
+            stack.pending_tcp_closes.is_empty(),
+            "reap_closed_pending_tcp must free aborted victims immediately"
+        );
+        // Only the 8 active LISTEN sockets + `total_queued` half-open sockets remain in `socket_set`.
+        assert_eq!(stack.socket_set.iter().count(), 8 + total_queued);
     }
 }

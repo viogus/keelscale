@@ -190,6 +190,7 @@ pub(super) async fn apply_relay_server_config(
     if let Some(existing) = sock.relay_server()
         && existing.port() == target_port
     {
+        existing.set_allow_private_addrs(sock.allow_private_relay_addrs());
         existing.set_static_endpoints(static_endpoints);
         return Ok(());
     }
@@ -524,7 +525,10 @@ pub(super) fn pick_relay_race_pair<'a>(
         }
     }
     let next = ordered[(primary_pos + 1) % n];
-    if next.disco != primary.disco {
+    if next.disco != primary.disco
+        && (degraded_for_target.contains(&primary.disco)
+            || !degraded_for_target.contains(&next.disco))
+    {
         picks.push(next);
     }
     picks
@@ -594,12 +598,14 @@ async fn drive_relay_alloc_round(
     for (target_node, target_disco, target_region) in targets {
         let (healthy_or_inflight, degraded_for_target) =
             sock.relay_server_health_for_target(&target_disco, now);
+        let live_usable = sock.relay_usable_servers_for_target(&target_disco, now);
         let mut eligible_servers: Vec<&RelayServerCandidate> = relay_servers
             .iter()
             .filter(|srv| {
                 srv.node_key != target_node
                     && srv.disco != target_disco
                     && !healthy_or_inflight.contains(&srv.disco)
+                    && !live_usable.contains(&srv.disco)
             })
             .collect();
         if eligible_servers.is_empty() {

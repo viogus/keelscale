@@ -18,6 +18,13 @@ pub(crate) fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Effective GID of the current process.
+pub(crate) fn current_egid() -> u32 {
+    // SAFETY: `libc::getegid()` takes no arguments, has no pointer preconditions,
+    // and reads the calling process's effective GID from the kernel.
+    unsafe { libc::getegid() }
+}
+
 /// Whether an IPC peer or socket/parent owner UID is trusted (root or our own effective UID).
 pub(crate) fn is_authorized_ipc_uid(peer_uid: u32, caller_uid: u32) -> bool {
     peer_uid == 0 || peer_uid == caller_uid

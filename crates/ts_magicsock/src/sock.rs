@@ -313,6 +313,9 @@ pub struct MagicSock {
     /// Bounded recent `(sender, tx_id)` ring for inbound DISCO Pings to drop spoofed/captured
     /// Ping replays before emitting a Pong.
     recent_ping_txids: Mutex<VecDeque<(DiscoPublicKey, disco::TxId)>>,
+    /// Per-peer `(peer, signal_kind)` millitoken rate-limit buckets throttling inbound DERP
+    /// `CallMeMaybe` forced ping sweeps and `CallMeMaybeVia` bind fan-out bursts.
+    derp_signal_buckets: Mutex<HashMap<(DiscoPublicKey, u8), (u32, Instant)>>,
     /// Monotonic source for the bind handshake's `generation` field. Upstream requires a new,
     /// non-zero value per handshake; [`next_handshake_generation`](Self::next_handshake_generation)
     /// skips zero on wrap.
@@ -453,6 +456,7 @@ impl MagicSock {
             path_confirmed_notify: Arc::new(Notify::new()),
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
+            derp_signal_buckets: Default::default(),
             handshake_generation: std::sync::atomic::AtomicU32::new(0),
             relay_server: Mutex::new(None),
             relay_alloc_authorizer: None,
@@ -816,6 +820,11 @@ impl MagicSock {
         // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
         // the new one, so drop them rather than leave them pinned until TTL.
         lock(&self.stun_in_flight).clear();
+        // Relay server `BoundPeer.addr` entries were pinned to our old NAT mapping/port; drop local
+        // relay bindings and active UDP leg selections so active peers immediately re-bind over the
+        // rebound socket instead of stranding traffic on dead bindings.
+        lock(&self.relay_paths).clear_on_rebind();
+        lock(&self.active_udp_legs).clear();
 
         tracing::info!("magicsock rebound underlay socket (link change)");
         Ok(())

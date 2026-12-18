@@ -136,6 +136,15 @@ pub fn parse_persisted_state_bytes(raw: &[u8]) -> Result<PersistedControlState, 
             parsed.version, PERSISTED_STATE_VERSION
         ));
     }
+    for pd in &parsed.dynamic_nodes {
+        if !(1..=super::manifest::MAX_SAFE_ENTITY_ID).contains(&pd.id) {
+            return Err(format!(
+                "invalid persisted dynamic node id {} (expected 1..={})",
+                pd.id,
+                super::manifest::MAX_SAFE_ENTITY_ID
+            ));
+        }
+    }
     Ok(parsed)
 }
 pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>, String> {
@@ -195,6 +204,13 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
                         "control state file {} has unsafe mode {:04o} (expected 0600 without special bits)",
                         path.display(),
                         mode & 0o7777
+                    ));
+                }
+                if fd_meta.nlink() != 1 {
+                    return Err(format!(
+                        "control state file {} has {} hardlinks (expected 1)",
+                        path.display(),
+                        fd_meta.nlink()
                     ));
                 }
                 let euid = crate::sys::current_euid();

@@ -165,6 +165,24 @@ impl Netstack {
         }
     }
 
+    /// Immediately remove any sockets in `pending_tcp_closes` that have already reached `Closed`.
+    pub(crate) fn reap_closed_pending_tcp(&mut self) {
+        let mut pending = core::mem::take(&mut self.pending_tcp_closes);
+        pending.retain(|&handle| {
+            // Covers a removed slot and #297's recycled slot of another socket type.
+            if !self.socket_matches::<tcp::Socket>(handle) {
+                return false;
+            }
+            let should_remove =
+                self.socket_set.get::<tcp::Socket>(handle).state() == tcp::State::Closed;
+            if should_remove {
+                self.remove_socket(handle);
+            }
+            !should_remove
+        });
+        self.pending_tcp_closes = pending;
+    }
+
     /// Drop all TCP sockets that have finished closing.
     #[tracing::instrument(level = "trace", skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self, now: smoltcp::time::Instant) -> bool {
@@ -185,27 +203,8 @@ impl Netstack {
         });
         self.connecting_tcp_sockets = connecting;
 
-        // Take the deduplicated set out to allow removal through the registry wrapper.
-        let mut pending = core::mem::take(&mut self.pending_tcp_closes);
-        pending.retain(|&handle| {
-            // Covers a removed slot and #297's recycled slot of another socket type.
-            if !self.socket_matches::<tcp::Socket>(handle) {
-                return false;
-            }
-
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
-            };
-
-            let should_remove = state == tcp::State::Closed;
-            if should_remove {
-                self.remove_socket(handle);
-            }
-
-            !should_remove
-        });
-        self.pending_tcp_closes = pending;
+        // Reap any queued `pending_tcp_closes` entries that have already reached `Closed`.
+        self.reap_closed_pending_tcp();
 
         // Second pass (tsr-9ue): reap consumer-owned sockets that smoltcp drove to `Closed` on its
         // own (the iter42 idle/keep-alive timeout firing on a dead/idle accepted stream). The first

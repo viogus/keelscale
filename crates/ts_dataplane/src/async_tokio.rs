@@ -38,13 +38,132 @@ pub type DataplaneFromUnderlay = mpsc::Receiver<(PeerId, Vec<PacketMut>)>;
 /// [`crate::InboundResult::learned_disco_keys`].
 pub type LearnedDiscoKey = (PeerId, ts_packet::tsmp::DiscoKeyAdvertisement);
 
-/// Sink the data plane writes TSMP-learned peer disco keys to, installed by the embedder with
-/// [`DataPlane::install_disco_key_sink`]. Go's `tstun.Wrapper` publishes the equivalent event on
-/// its event bus for `wgengine` to consume.
-pub type DataplaneToDiscoKeySink = mpsc::UnboundedSender<LearnedDiscoKey>;
+/// Default maximum number of distinct peers tracked in a bounded [`disco_key_channel`].
+pub const DEFAULT_DISCO_KEY_SINK_CAP: usize = 1024;
 
-/// Read end of a [`DataplaneToDiscoKeySink`].
-pub type DiscoKeysFromDataplane = mpsc::UnboundedReceiver<LearnedDiscoKey>;
+struct DiscoKeyQueueState {
+    order: std::collections::VecDeque<PeerId>,
+    latest: HashMap<PeerId, ts_packet::tsmp::DiscoKeyAdvertisement>,
+    last_emitted: HashMap<PeerId, [u8; 32]>,
+    max_peers: usize,
+}
+
+impl DiscoKeyQueueState {
+    fn pop_next(&mut self) -> Option<LearnedDiscoKey> {
+        let peer = self.order.pop_front()?;
+        let advert = self.latest.remove(&peer)?;
+        if self.last_emitted.len() >= self.max_peers
+            && !self.last_emitted.contains_key(&peer)
+            && let Some(evict) = self.last_emitted.keys().next().copied()
+        {
+            self.last_emitted.remove(&evict);
+        }
+        self.last_emitted.insert(peer, advert.key);
+        Some((peer, advert))
+    }
+}
+
+/// Bounded, per-peer coalescing sink the data plane writes TSMP-learned peer disco keys to,
+/// installed by the embedder with [`DataPlane::install_disco_key_sink`].
+///
+/// Coalesces repeated TSMP advertisements per [`PeerId`] to at most 1 queued slot (and at most
+/// `max_peers` total slots), eliminating unbounded memory growth under TSMP advertisement floods
+/// while never dropping a distinct peer's latest key rotation.
+#[derive(Clone)]
+pub struct DataplaneToDiscoKeySink {
+    state: Arc<std::sync::Mutex<DiscoKeyQueueState>>,
+    wake_tx: mpsc::Sender<()>,
+}
+
+impl DataplaneToDiscoKeySink {
+    /// Non-blocking enqueue/coalesce of `learned`; returns `Err` only if the receiver was dropped.
+    pub fn send(&self, learned: LearnedDiscoKey) -> Result<(), LearnedDiscoKey> {
+        if self.wake_tx.is_closed() {
+            return Err(learned);
+        }
+        let (peer, advert) = learned;
+        let should_wake = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dup_queued = st
+                .latest
+                .get(&peer)
+                .is_some_and(|cur| cur.key == advert.key);
+            let dup_emitted =
+                !st.latest.contains_key(&peer) && st.last_emitted.get(&peer) == Some(&advert.key);
+            if dup_queued || dup_emitted {
+                false
+            } else {
+                if !st.latest.contains_key(&peer) {
+                    if st.order.len() >= st.max_peers
+                        && let Some(evicted) = st.order.pop_front()
+                    {
+                        st.latest.remove(&evicted);
+                    }
+                    st.order.push_back(peer);
+                }
+                st.latest.insert(peer, advert);
+                true
+            }
+        };
+        if !should_wake {
+            return Ok(());
+        }
+        match self.wake_tx.try_send(()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(learned),
+        }
+    }
+}
+
+/// Read end of a bounded, per-peer coalescing [`DataplaneToDiscoKeySink`].
+pub struct DiscoKeysFromDataplane {
+    state: Arc<std::sync::Mutex<DiscoKeyQueueState>>,
+    wake_rx: mpsc::Receiver<()>,
+}
+
+impl DiscoKeysFromDataplane {
+    /// Pop the next coalesced `(PeerId, DiscoKeyAdvertisement)` without waiting, if any.
+    pub fn try_recv(&mut self) -> Option<LearnedDiscoKey> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_next()
+    }
+
+    /// Await the next coalesced `(PeerId, DiscoKeyAdvertisement)`, or `None` when all senders drop.
+    pub async fn recv(&mut self) -> Option<LearnedDiscoKey> {
+        loop {
+            if let Some(item) = self.try_recv() {
+                return Some(item);
+            }
+            if self.wake_rx.recv().await.is_none() {
+                return self.try_recv();
+            }
+        }
+    }
+}
+
+/// Create a bounded, per-peer coalescing `(DataplaneToDiscoKeySink, DiscoKeysFromDataplane)` pair.
+pub fn disco_key_channel(max_peers: usize) -> (DataplaneToDiscoKeySink, DiscoKeysFromDataplane) {
+    let max_peers = max_peers.max(1);
+    let state = Arc::new(std::sync::Mutex::new(DiscoKeyQueueState {
+        order: std::collections::VecDeque::new(),
+        latest: HashMap::new(),
+        last_emitted: HashMap::new(),
+        max_peers,
+    }));
+    let (wake_tx, wake_rx) = mpsc::channel(1);
+    (
+        DataplaneToDiscoKeySink {
+            state: Arc::clone(&state),
+            wake_tx,
+        },
+        DiscoKeysFromDataplane { state, wake_rx },
+    )
+}
 
 // TODO: wire in overlay/underlay transport traits
 
@@ -1104,5 +1223,60 @@ mod tests {
         dp.step().await;
 
         assert_eq!(*recorded.lock().unwrap(), vec![peer_a]);
+    }
+
+    #[tokio::test]
+    async fn p1_3_bounded_disco_key_channel_coalesces_flood_without_dropping_other_peers() {
+        let (tx, mut rx) = disco_key_channel(8);
+        let src: std::net::IpAddr = "100.64.0.9".parse().unwrap();
+        let dst: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+
+        // Flood 5,000 rotating TSMP advertisements from `PeerId(1)` plus 1 advertisement from
+        // `PeerId(2)` while the consumer is not polling at all.
+        for i in 0..5_000u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            tx.send((
+                PeerId(1),
+                ts_packet::tsmp::DiscoKeyAdvertisement { src, dst, key },
+            ))
+            .unwrap();
+        }
+        let mut peer2_key = [0xabu8; 32];
+        peer2_key[0] = 0xcd;
+        tx.send((
+            PeerId(2),
+            ts_packet::tsmp::DiscoKeyAdvertisement {
+                src,
+                dst,
+                key: peer2_key,
+            },
+        ))
+        .unwrap();
+
+        // Queue holds at most 2 entries (`PeerId(1)` latest + `PeerId(2)`), never 5,001!
+        assert_eq!(tx.state.lock().unwrap().order.len(), 2);
+
+        let mut expected_p1_latest = [0u8; 32];
+        expected_p1_latest[..4].copy_from_slice(&4_999u32.to_le_bytes());
+        let first = rx.recv().await.expect("first coalesced item");
+        let second = rx.recv().await.expect("second coalesced item");
+        assert_eq!(first.0, PeerId(1));
+        assert_eq!(first.1.key, expected_p1_latest);
+        assert_eq!(second.0, PeerId(2));
+        assert_eq!(second.1.key, peer2_key);
+        assert!(rx.try_recv().is_none());
+
+        // Re-sending the exact same key for `PeerId(2)` is suppressed in O(1).
+        tx.send((
+            PeerId(2),
+            ts_packet::tsmp::DiscoKeyAdvertisement {
+                src,
+                dst,
+                key: peer2_key,
+            },
+        ))
+        .unwrap();
+        assert!(rx.try_recv().is_none());
     }
 }

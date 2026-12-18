@@ -204,7 +204,8 @@ impl Message<InspectPeerPath> for DirectManager {
                 let winning_srv_disco = active_relay_vni.and_then(|vni| {
                     diag.relay_slots
                         .iter()
-                        .find(|s| s.vni == vni)
+                        .find(|s| s.is_winner && s.vni == vni)
+                        .or_else(|| diag.relay_slots.iter().find(|s| s.vni == vni))
                         .map(|s| s.server_disco)
                 });
 

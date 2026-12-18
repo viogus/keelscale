@@ -68,13 +68,89 @@ const MAX_KEY_FILE_BYTES: u64 = 1024;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
-pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
+#[cfg(unix)]
+pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current_dir for {}: {e}", dir.display()))?
+            .join(dir)
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
+    let euid = crate::ipc::current_euid();
+    let egid = crate::ipc::current_egid();
+
+    let mut cur = abs.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(smeta) => {
+                let dmeta = if smeta.file_type().is_symlink() {
+                    if smeta.uid() != 0 {
+                        return Err(format!(
+                            "refusing non-root symlinked ancestor directory {} (uid {})",
+                            anc.display(),
+                            smeta.uid()
+                        ));
+                    }
+                    fs::metadata(anc)
+                        .map_err(|e| format!("stat resolved ancestor {}: {e}", anc.display()))?
+                } else {
+                    smeta
+                };
+                if !dmeta.is_dir() {
+                    return Err(format!(
+                        "ancestor path {} is not a directory",
+                        anc.display()
+                    ));
+                }
+                if dmeta.uid() != 0 && dmeta.uid() != euid {
+                    return Err(format!(
+                        "refusing ancestor directory {} owned by untrusted uid {} (expected root or uid {euid})",
+                        anc.display(),
+                        dmeta.uid()
+                    ));
+                }
+                let mode = dmeta.permissions().mode();
+                let is_root_sticky = dmeta.uid() == 0 && (mode & 0o1000 != 0);
+                if (mode & 0o002 != 0 && !is_root_sticky)
+                    || (mode & 0o020 != 0
+                        && !is_root_sticky
+                        && dmeta.gid() != 0
+                        && dmeta.gid() != egid)
+                {
+                    return Err(format!(
+                        "refusing unsafe writable ancestor directory {} (mode {:04o})",
+                        anc.display(),
+                        mode & 0o7777
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("stat ancestor directory {}: {e}", anc.display()));
+            }
+        }
+        cur = anc.parent();
     }
+    Ok(())
+}
+
+pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
+    if path.file_name().is_none() {
+        return Err(format!(
+            "refusing directory or root path {} as server key file",
+            path.display()
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    validate_ancestor_chain(parent)?;
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -86,14 +162,20 @@ pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Re
             if !meta.is_dir() {
                 return Err(format!("path {} is not a directory", parent.display()));
             }
+            if crate::state::is_forbidden_shared_state_dir(parent) {
+                return Err(format!(
+                    "refusing shared system directory {} as server key parent",
+                    parent.display()
+                ));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt as _;
 
                 let mode = meta.permissions().mode();
-                if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                if mode & 0o022 != 0 {
                     return Err(format!(
-                        "refusing world-writable non-sticky key directory {} (mode {:o})",
+                        "refusing group- or world-writable key directory {} (mode {:04o})",
                         parent.display(),
                         mode & 0o7777
                     ));
@@ -107,10 +189,7 @@ pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Re
                         euid
                     ));
                 }
-                if create_if_missing
-                    && !crate::state::is_forbidden_shared_state_dir(parent)
-                    && crate::state::is_keel_owned_dir_name(parent)
-                {
+                if create_if_missing && crate::state::is_keel_owned_dir_name(parent) {
                     drop(crate::state::fchmod_private_dir(parent));
                 }
             }
@@ -133,7 +212,10 @@ pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Re
                 .create(parent)
                 .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
             #[cfg(unix)]
-            crate::state::fchmod_private_dir(parent)?;
+            {
+                crate::state::fchmod_private_dir(parent)?;
+                validate_ancestor_chain(parent)?;
+            }
         }
         Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),
     }
@@ -185,7 +267,29 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
                         path.display()
                     ));
                 }
-                drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+                let mode = fd_meta.permissions().mode();
+                if mode & 0o7077 != 0 {
+                    return Err(format!(
+                        "server key {} has unsafe mode {:04o} (expected 0600 without special bits)",
+                        path.display(),
+                        mode & 0o7777
+                    ));
+                }
+                if fd_meta.nlink() != 1 {
+                    return Err(format!(
+                        "server key {} has {} hardlinks (expected 1)",
+                        path.display(),
+                        fd_meta.nlink()
+                    ));
+                }
+                let euid = crate::ipc::current_euid();
+                if fd_meta.uid() != 0 && fd_meta.uid() != euid {
+                    return Err(format!(
+                        "server key {} owned by untrusted uid {} (expected root or uid {euid})",
+                        path.display(),
+                        fd_meta.uid()
+                    ));
+                }
             }
 
             let mut raw = Zeroizing::new(String::new());
@@ -253,10 +357,26 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
         drop(fs::remove_file(&tmp_path));
         return Err(format!("rename server key {}: {e}", path.display()));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(dir) = fs::File::open(parent)
+    let sync_parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
     {
+        let mut dir_opts = fs::OpenOptions::new();
+        dir_opts.read(true);
+        dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let dir = dir_opts
+            .open(sync_parent)
+            .map_err(|e| format!("open parent dir {}: {e}", sync_parent.display()))?;
+        if let Err(err) = dir.sync_all()
+            && err.raw_os_error() != Some(libc::EINVAL)
+        {
+            return Err(format!("fsync parent dir {}: {err}", sync_parent.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    if let Ok(dir) = fs::File::open(sync_parent) {
         drop(dir.sync_all());
     }
     Ok(keypair)

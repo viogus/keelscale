@@ -299,14 +299,33 @@ impl WakingPipeSender {
         self.remote_waker.wake();
     }
 
-    /// Send a packet asynchronously.
+    /// Send a packet asynchronously (cancel-safe: dropping the returned future before the channel
+    /// accepts the packet automatically refunds any reserved `ByteBudget` charge).
     pub async fn send_async(&self, buf: &[u8]) {
+        struct BudgetChargeGuard<'a> {
+            budget: &'a Option<Arc<ByteBudget>>,
+            len: usize,
+            armed: bool,
+        }
+        impl Drop for BudgetChargeGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    release(self.budget, self.len);
+                }
+            }
+        }
+
         charge(&self.budget, buf.len());
+        let mut guard = BudgetChargeGuard {
+            budget: &self.budget,
+            len: buf.len(),
+            armed: true,
+        };
         if let Err(_e) = self.tx.send_async(Bytes::copy_from_slice(buf)).await {
-            release(&self.budget, buf.len());
             tracing::warn!("send dropped: remote end of pipe is gone");
             return;
         }
+        guard.armed = false;
 
         self.remote_waker.wake();
     }
@@ -654,5 +673,30 @@ mod tests {
             assert_eq!(buf.len(), 1280);
             assert_eq!(buf[..4], i.to_be_bytes());
         }
+    }
+
+    #[test]
+    fn cancelling_blocked_send_async_refunds_byte_budget() {
+        let (dev, caller) = WakingPipe::ingress_bounded(1, 100);
+        let mut dev = device(dev);
+
+        // Fill the 1-packet bounded channel with 40 bytes.
+        assert!(caller.tx.try_send(&[1u8; 40]));
+
+        // Poll `send_async` with a 50-byte packet once (it blocks on the full 1-slot channel),
+        // then drop/cancel the future repeatedly — none of the cancelled futures may leak budget!
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..10 {
+            let mut fut = core::pin::pin!(caller.tx.send_async(&[2u8; 50]));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+
+        // Drain the original 40-byte packet: the full 100-byte budget MUST be available again!
+        assert_eq!(device_takes(&mut dev), Some(40));
+        assert!(
+            caller.tx.try_send(&[3u8; 100]),
+            "cancelled send_async futures must refund 100% of their ByteBudget charge"
+        );
     }
 }

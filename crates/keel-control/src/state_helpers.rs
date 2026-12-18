@@ -1,0 +1,761 @@
+//! Pure state records, policy/route synthesis, bootstrap authorization validation, unstreamed
+//! ephemeral node GC, and atomic persistence snapshot builders for [`super::state::ControlState`].
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
+
+use chrono::{DateTime, Utc};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ring::digest::{SHA256, digest};
+use tokio::sync::{mpsc, watch};
+use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
+
+use super::{
+    manifest::{
+        MAX_SAFE_ENTITY_ID, ResolvedBootstrapKey, ValidatedManifest, is_invalid_tailnet_v6,
+        is_reserved_tailnet_v4, validate_dns_label, validate_non_exit_route,
+    },
+    persist::{
+        PERSISTED_STATE_VERSION, PersistedControlState, PersistedDynamicNode, format_sha256_hex,
+    },
+    policy::{
+        CompiledTailnetPolicy, PolicyNode, compile_policy, compute_approved_routes, user_logins_for,
+    },
+    wire::{WireHostInfo, WireMapRequest, WireNode},
+};
+
+pub(crate) const MAX_ENDPOINTS_PER_NODE: usize = 32;
+pub(crate) const MAX_ADVERTISED_ROUTES_PER_NODE: usize = 256;
+/// Global cap on total persisted advertised routes across all dynamic nodes so serialized
+/// `control-state.json` remains strictly bounded well below [`super::persist::MAX_STATE_FILE_BYTES`].
+pub(crate) const MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES: usize = 16_384;
+const MAX_REQUEST_TAGS_PER_NODE: usize = 32;
+const MAX_SERVICES_PER_NODE: usize = 64;
+const MAX_HOSTINFO_STR_BYTES: usize = 128;
+/// Idle grace window (`60s`) before an `ephemeral: true` dynamic node that registered via
+/// `/machine/register` without ever opening `/machine/map` is reaped automatically.
+pub(crate) const UNSTREAMED_EPHEMERAL_TTL_SECS: i64 = 60;
+
+#[derive(Debug, Clone)]
+pub(crate) struct NodeRecord {
+    pub(crate) id: i64,
+    pub(crate) is_static: bool,
+    pub(crate) ephemeral: bool,
+    pub(crate) bootstrap_key_digest: Option<[u8; 32]>,
+    pub(crate) name: String,
+    pub(crate) user_id: i64,
+    pub(crate) node_key: NodePublicKey,
+    pub(crate) pinned_machine_key: Option<MachinePublicKey>,
+    pub(crate) bound_machine_key: Option<MachinePublicKey>,
+    pub(crate) disco_key: Option<DiscoPublicKey>,
+    pub(crate) ipv4: Ipv4Addr,
+    pub(crate) ipv6: Option<Ipv6Addr>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) static_approved_routes: Vec<IpNet>,
+    pub(crate) advertised_routes: Vec<IpNet>,
+    pub(crate) has_reported_hostinfo: bool,
+    pub(crate) hostinfo: WireHostInfo,
+    pub(crate) endpoints: Vec<SocketAddr>,
+    pub(crate) home_derp: Option<u32>,
+    pub(crate) cap: u16,
+    pub(crate) created: DateTime<Utc>,
+    pub(crate) last_seen: Option<DateTime<Utc>>,
+    pub(crate) active_stream_ids: BTreeSet<u64>,
+    pub(crate) persist_in_flight: bool,
+    pub(crate) expired: bool,
+}
+
+impl NodeRecord {
+    pub(crate) fn is_online(&self) -> bool {
+        !self.active_stream_ids.is_empty() && !self.expired
+    }
+
+    pub(crate) fn effective_machine_key(&self) -> Option<MachinePublicKey> {
+        self.pinned_machine_key.or(self.bound_machine_key)
+    }
+
+    pub(crate) fn candidate_approved_routes(&self, manifest: &ValidatedManifest) -> Vec<IpNet> {
+        let base_pn = PolicyNode {
+            id: self.id,
+            is_static: self.is_static,
+            name: self.name.clone(),
+            user_id: self.user_id,
+            user_logins: user_logins_for(manifest, self.user_id),
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            tags: self.tags.clone(),
+            approved_routes: self.static_approved_routes.clone(),
+        };
+        let approved = compute_approved_routes(
+            manifest,
+            &base_pn,
+            &self.static_approved_routes,
+            &self.advertised_routes,
+        );
+        if self.has_reported_hostinfo {
+            approved
+                .into_iter()
+                .filter(|r| self.advertised_routes.contains(r))
+                .collect()
+        } else {
+            // Before a static router's first Hostinfo arrives, advertise only its non-default
+            // static subnet routes so offline exit nodes do not attract default traffic.
+            approved
+                .into_iter()
+                .filter(|r| r.prefix_len() > 0)
+                .collect()
+        }
+    }
+
+    pub(crate) fn to_policy_node(&self, manifest: &ValidatedManifest) -> PolicyNode {
+        PolicyNode {
+            id: self.id,
+            is_static: self.is_static,
+            name: self.name.clone(),
+            user_id: self.user_id,
+            user_logins: user_logins_for(manifest, self.user_id),
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            tags: self.tags.clone(),
+            approved_routes: self.candidate_approved_routes(manifest),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingHaProbe {
+    pub(crate) node_id: i64,
+    pub(crate) deadline: Instant,
+}
+
+pub(crate) struct InnerState {
+    pub(crate) manifest: Arc<ValidatedManifest>,
+    pub(crate) nodes: BTreeMap<i64, NodeRecord>,
+    pub(crate) key_to_id: HashMap<NodePublicKey, i64>,
+    pub(crate) compiled_policy: CompiledTailnetPolicy,
+    pub(crate) primary_owners: BTreeMap<IpNet, i64>,
+    pub(crate) unhealthy_routers: HashSet<i64>,
+    pub(crate) pending_ha_probes: HashMap<String, PendingHaProbe>,
+    pub(crate) last_ha_probe_sent: HashMap<i64, Instant>,
+    pub(crate) stream_ping_senders: BTreeMap<u64, (i64, mpsc::Sender<String>)>,
+    pub(crate) next_stream_id: u64,
+    pub(crate) revision: u64,
+}
+
+pub(crate) fn verify_machine_key(rec: &NodeRecord, client_mk: MachinePublicKey) -> bool {
+    rec.effective_machine_key() == Some(client_mk)
+}
+
+pub(crate) fn bootstrap_principal_matches_record(
+    rec: &NodeRecord,
+    bk: &ResolvedBootstrapKey,
+) -> bool {
+    bk.tags == rec.tags && (!rec.tags.is_empty() || bk.user_id == rec.user_id)
+}
+
+/// Validate that `bk` is permitted to perform initial TOFU `MachinePublicKey` binding on a
+/// declarative static manifest node declared without `machine_key`:
+/// - `bk` must not be `ephemeral` (a static node is durable by definition),
+/// - `bk.tags` and (when untagged) `bk.user_id` must match the static node,
+/// - every route in `orig_rec.static_approved_routes` must be authorized either by
+///   `bk.auto_approve_routes` or by `manifest.autoApprovers` for that principal (`P2-9c`).
+pub(crate) fn validate_static_tofu_bootstrap(
+    manifest: &ValidatedManifest,
+    orig_rec: &NodeRecord,
+    bk: &ResolvedBootstrapKey,
+) -> Result<(), &'static str> {
+    if bk.ephemeral {
+        return Err("ephemeral bootstrap auth key cannot bind a declarative static manifest node");
+    }
+    if !bootstrap_principal_matches_record(orig_rec, bk) {
+        return Err("bootstrap auth key tags/user do not match static manifest node");
+    }
+    if !orig_rec.static_approved_routes.is_empty() {
+        let base_pn = PolicyNode {
+            id: orig_rec.id,
+            is_static: true,
+            name: orig_rec.name.clone(),
+            user_id: orig_rec.user_id,
+            user_logins: user_logins_for(manifest, orig_rec.user_id),
+            ipv4: orig_rec.ipv4,
+            ipv6: orig_rec.ipv6,
+            tags: orig_rec.tags.clone(),
+            approved_routes: Vec::new(),
+        };
+        let covered = compute_approved_routes(
+            manifest,
+            &base_pn,
+            &bk.auto_approve_routes,
+            &orig_rec.static_approved_routes,
+        );
+        if !orig_rec
+            .static_approved_routes
+            .iter()
+            .all(|r| covered.contains(r))
+        {
+            return Err(
+                "bootstrap auth key auto_approve_routes do not cover static manifest node approved_routes",
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn allocate_next_node_id(
+    nodes: &BTreeMap<i64, NodeRecord>,
+    evict_id: Option<i64>,
+) -> Option<i64> {
+    if let Some(tail) = nodes.keys().next_back().copied()
+        && let Some(cand) = tail.checked_add(1)
+        && (1..=MAX_SAFE_ENTITY_ID).contains(&cand)
+    {
+        return Some(cand);
+    }
+    (1..=MAX_SAFE_ENTITY_ID).find(|&cand| Some(cand) == evict_id || !nodes.contains_key(&cand))
+}
+
+/// Purge `ephemeral: true` dynamic nodes that registered via `/machine/register` and remained at
+/// zero open `/machine/map` streams for at least [`UNSTREAMED_EPHEMERAL_TTL_SECS`] (`60s`).
+pub(crate) fn reap_stale_unstreamed_ephemerals(inner: &mut InnerState, now: DateTime<Utc>) -> bool {
+    let stale: Vec<(i64, NodePublicKey)> = inner
+        .nodes
+        .values()
+        .filter(|n| {
+            !n.is_static
+                && n.ephemeral
+                && n.active_stream_ids.is_empty()
+                && !n.persist_in_flight
+                && now
+                    .signed_duration_since(n.last_seen.unwrap_or(n.created))
+                    .num_seconds()
+                    >= UNSTREAMED_EPHEMERAL_TTL_SECS
+        })
+        .map(|n| (n.id, n.node_key))
+        .collect();
+    if stale.is_empty() {
+        return false;
+    }
+    for (nid, nk) in stale {
+        inner.key_to_id.remove(&nk);
+        inner.nodes.remove(&nid);
+        inner.unhealthy_routers.remove(&nid);
+        inner.last_ha_probe_sent.remove(&nid);
+    }
+    true
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let end = s.floor_char_boundary(max_bytes);
+        s.truncate(end);
+    }
+}
+
+pub(crate) fn remaining_dyn_route_budget(
+    inner: &InnerState,
+    exclude_node_id: Option<i64>,
+) -> usize {
+    let used_by_others: usize = inner
+        .nodes
+        .values()
+        .filter(|n| !n.is_static && !n.ephemeral && Some(n.id) != exclude_node_id)
+        .map(|n| n.advertised_routes.len())
+        .sum();
+    MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES
+        .saturating_sub(used_by_others)
+        .min(MAX_ADVERTISED_ROUTES_PER_NODE)
+}
+
+pub(crate) fn commit_cand_onto_live(live: &mut NodeRecord, cand: NodeRecord) {
+    live.node_key = cand.node_key;
+    live.bound_machine_key = cand.bound_machine_key;
+    live.bootstrap_key_digest = cand.bootstrap_key_digest;
+    live.expired = cand.expired;
+    live.tags = cand.tags;
+    live.static_approved_routes = cand.static_approved_routes;
+    live.user_id = cand.user_id;
+    live.ephemeral = cand.ephemeral;
+    live.cap = cand.cap;
+    live.advertised_routes = cand.advertised_routes;
+    live.home_derp = cand.home_derp;
+    live.hostinfo = cand.hostinfo;
+    live.has_reported_hostinfo = cand.has_reported_hostinfo;
+    if cand.last_seen.is_some() {
+        live.last_seen = cand.last_seen;
+    }
+    live.persist_in_flight = false;
+}
+
+pub(crate) fn commit_map_fields_onto_live(live: &mut NodeRecord, cand: NodeRecord) {
+    live.cap = cand.cap;
+    live.disco_key = cand.disco_key;
+    live.endpoints = cand.endpoints;
+    live.advertised_routes = cand.advertised_routes;
+    live.home_derp = cand.home_derp;
+    live.hostinfo = cand.hostinfo;
+    live.has_reported_hostinfo = cand.has_reported_hostinfo;
+    live.persist_in_flight = false;
+}
+
+pub(crate) fn apply_hostinfo_to_record(
+    rec: &mut NodeRecord,
+    mut hi: WireHostInfo,
+    manifest: &ValidatedManifest,
+    dynamic_route_budget: usize,
+) -> bool {
+    let mut changed = !rec.has_reported_hostinfo;
+    rec.has_reported_hostinfo = true;
+
+    truncate_utf8_in_place(&mut hi.ipn_version, MAX_HOSTINFO_STR_BYTES);
+    truncate_utf8_in_place(&mut hi.os, MAX_HOSTINFO_STR_BYTES);
+    truncate_utf8_in_place(&mut hi.os_version, MAX_HOSTINFO_STR_BYTES);
+    if let Some(ref mut hname) = hi.hostname {
+        truncate_utf8_in_place(hname, MAX_HOSTINFO_STR_BYTES);
+    }
+
+    let max_routes = if !rec.is_static && !rec.ephemeral {
+        dynamic_route_budget.min(MAX_ADVERTISED_ROUTES_PER_NODE)
+    } else {
+        MAX_ADVERTISED_ROUTES_PER_NODE
+    };
+    let mut clean_routes = Vec::new();
+    for r in hi.routable_ips {
+        if clean_routes.len() >= max_routes {
+            break;
+        }
+        let tr = r.trunc();
+        let valid = tr.prefix_len() == 0
+            || validate_non_exit_route(tr, manifest.raw.ipv4_pool, manifest.raw.ipv6_pool).is_ok();
+        if valid && !clean_routes.contains(&tr) {
+            clean_routes.push(tr);
+        }
+    }
+    hi.routable_ips = clean_routes;
+
+    hi.request_tags.truncate(MAX_REQUEST_TAGS_PER_NODE);
+    for t in &mut hi.request_tags {
+        truncate_utf8_in_place(t, 64);
+    }
+    hi.services.truncate(MAX_SERVICES_PER_NODE);
+    for svc in &mut hi.services {
+        truncate_utf8_in_place(&mut svc.proto, 32);
+        truncate_utf8_in_place(&mut svc.description, 64);
+    }
+
+    if rec.advertised_routes != hi.routable_ips {
+        rec.advertised_routes = hi.routable_ips.clone();
+        changed = true;
+    }
+    if let Some(rid) = hi
+        .net_info
+        .as_ref()
+        .and_then(|ni| ni.preferred_derp)
+        .filter(|&r| r > 0)
+        && rec.home_derp != Some(rid)
+    {
+        rec.home_derp = Some(rid);
+        changed = true;
+    }
+    if rec.hostinfo != hi {
+        rec.hostinfo = hi;
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn update_record_from_map_req(
+    rec: &mut NodeRecord,
+    req: &WireMapRequest,
+    is_streaming: bool,
+    manifest: &ValidatedManifest,
+    dynamic_route_budget: usize,
+    routes_changed: &mut bool,
+) -> bool {
+    let mut changed = false;
+    if req.version > 0 && rec.cap != req.version {
+        rec.cap = req.version;
+        changed = true;
+    }
+    if let Some(dk) = req.disco_key
+        && dk.to_bytes().iter().any(|&b| b != 0)
+        && rec.disco_key != Some(dk)
+    {
+        rec.disco_key = Some(dk);
+        changed = true;
+    }
+
+    // Per TS2021 cap >= 68, streaming requests (`Stream: true`) do not overwrite live `Hostinfo`
+    // or `Endpoints` once a non-streaming update has been received.
+    let accept_full_state = !is_streaming || !rec.has_reported_hostinfo;
+    if accept_full_state {
+        let mut bounded_eps: Vec<SocketAddr> = Vec::new();
+        for &ep in req.endpoints.iter().take(MAX_ENDPOINTS_PER_NODE) {
+            if !ep.ip().is_unspecified() && ep.port() != 0 && !bounded_eps.contains(&ep) {
+                bounded_eps.push(ep);
+            }
+        }
+        if (!is_streaming || rec.endpoints.is_empty()) && rec.endpoints != bounded_eps {
+            rec.endpoints = bounded_eps;
+            changed = true;
+        }
+        if let Some(ref hi) = req.hostinfo {
+            let prev_has_reported = rec.has_reported_hostinfo;
+            let prev_adv = rec.advertised_routes.clone();
+            if apply_hostinfo_to_record(rec, hi.clone(), manifest, dynamic_route_budget) {
+                changed = true;
+                if rec.advertised_routes != prev_adv
+                    || (!prev_has_reported && !rec.static_approved_routes.is_empty())
+                {
+                    *routes_changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub(crate) fn recompute_derived(inner: &mut InnerState) -> Result<(), String> {
+    let policy_nodes: Vec<PolicyNode> = inner
+        .nodes
+        .values()
+        .filter(|n| !n.expired)
+        .map(|n| n.to_policy_node(&inner.manifest))
+        .collect();
+    inner.compiled_policy = compile_policy(&inner.manifest, &policy_nodes)?;
+    elect_primary_routes(inner);
+    Ok(())
+}
+
+/// Elect sticky single-primary owners for every active non-default subnet prefix (`prefix_len > 0`).
+/// Returns `true` if `primary_owners` changed.
+pub(crate) fn elect_primary_routes(inner: &mut InnerState) -> bool {
+    let mut candidates_by_prefix: BTreeMap<IpNet, Vec<i64>> = BTreeMap::new();
+    for rec in inner.nodes.values().filter(|n| !n.expired) {
+        for route in rec.candidate_approved_routes(&inner.manifest) {
+            if route.prefix_len() > 0 {
+                candidates_by_prefix.entry(route).or_default().push(rec.id);
+            }
+        }
+    }
+
+    let mut next_owners = BTreeMap::new();
+    for (prefix, cands) in candidates_by_prefix {
+        let healthy_online: Vec<i64> = cands
+            .iter()
+            .copied()
+            .filter(|id| {
+                inner.nodes.get(id).is_some_and(NodeRecord::is_online)
+                    && !inner.unhealthy_routers.contains(id)
+            })
+            .collect();
+        let any_online: Vec<i64> = cands
+            .iter()
+            .copied()
+            .filter(|id| inner.nodes.get(id).is_some_and(NodeRecord::is_online))
+            .collect();
+
+        let pool = if !healthy_online.is_empty() {
+            &healthy_online
+        } else if !any_online.is_empty() {
+            &any_online
+        } else {
+            &cands
+        };
+
+        let incumbent = inner.primary_owners.get(&prefix).copied();
+        let winner = match incumbent {
+            Some(inc) if pool.contains(&inc) => inc,
+            _ => match pool.first().copied() {
+                Some(first) => first,
+                None => continue,
+            },
+        };
+        next_owners.insert(prefix, winner);
+    }
+
+    let changed = inner.primary_owners != next_owners;
+    inner.primary_owners = next_owners;
+    changed
+}
+
+pub(crate) fn build_wire_node(inner: &InnerState, rec: &NodeRecord, is_self: bool) -> WireNode {
+    let mut addresses = vec![IpNet::V4(Ipv4Net::from(rec.ipv4))];
+    if let Some(v6) = rec.ipv6 {
+        addresses.push(IpNet::V6(Ipv6Net::from(v6)));
+    }
+
+    let mut allowed_ips = addresses.clone();
+    let mut primary_routes = Vec::new();
+    for route in rec.candidate_approved_routes(&inner.manifest) {
+        if route.prefix_len() == 0 {
+            if !inner.unhealthy_routers.contains(&rec.id) && !allowed_ips.contains(&route) {
+                allowed_ips.push(route);
+            }
+        } else if inner.primary_owners.get(&route) == Some(&rec.id) {
+            if !allowed_ips.contains(&route) {
+                allowed_ips.push(route);
+            }
+            if !primary_routes.contains(&route) {
+                primary_routes.push(route);
+            }
+        }
+    }
+
+    let online = if is_self { None } else { Some(rec.is_online()) };
+    let last_seen = if rec.is_online() { None } else { rec.last_seen };
+
+    let mut wire_hostinfo = rec.hostinfo.clone();
+    if !is_self {
+        wire_hostinfo.request_tags.clear();
+        wire_hostinfo
+            .routable_ips
+            .retain(|r| allowed_ips.contains(r));
+    }
+
+    WireNode {
+        id: rec.id,
+        stable_id: format!("keel-node-{}", rec.id),
+        name: format!("{}.{}.", rec.name, inner.manifest.raw.domain),
+        user: rec.user_id,
+        key: rec.node_key,
+        key_expiry: None,
+        machine: rec.effective_machine_key(),
+        disco_key: rec.disco_key,
+        addresses,
+        allowed_ips,
+        endpoints: rec.endpoints.clone(),
+        legacy_derp: rec.home_derp.map(|rid| format!("127.3.3.40:{rid}")),
+        home_derp: rec.home_derp,
+        hostinfo: wire_hostinfo,
+        created: rec.created,
+        cap: rec.cap,
+        tags: rec.tags.clone(),
+        primary_routes,
+        last_seen,
+        online,
+        machine_authorized: !rec.expired,
+        cap_map: BTreeMap::new(),
+        expired: rec.expired,
+    }
+}
+
+fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+    if a.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub(crate) fn match_bootstrap_key<'a>(
+    manifest: &'a ValidatedManifest,
+    secret: &str,
+) -> Option<&'a ResolvedBootstrapKey> {
+    let actual = digest(&SHA256, secret.as_bytes());
+    let mut matched = None;
+    for bk in &manifest.bootstrap_keys {
+        if ct_eq_32(actual.as_ref(), &bk.digest) && matched.is_none() {
+            matched = Some(bk);
+        }
+    }
+    matched
+}
+
+pub(crate) fn resolve_wire_user(
+    manifest: &ValidatedManifest,
+    user_id: i64,
+    tags: &[String],
+) -> (i64, String, Option<String>) {
+    if !tags.is_empty() || user_id <= 0 {
+        let uid = manifest.users.first().map(|u| u.id).unwrap_or(1);
+        return (
+            uid,
+            format!("tagged-devices@{}", manifest.raw.domain),
+            Some("Tagged Devices".to_string()),
+        );
+    }
+    if let Some(u) = manifest.users.iter().find(|u| u.id == user_id) {
+        return (u.id, u.login_name.clone(), u.display_name.clone());
+    }
+    (user_id, format!("admin@{}", manifest.raw.domain), None)
+}
+
+pub(crate) fn allocate_dynamic_ipv4(
+    inner: &InnerState,
+    exclude_id: Option<i64>,
+) -> Option<Ipv4Addr> {
+    let pool = inner.manifest.raw.ipv4_pool.trunc();
+    let net_u32 = u32::from(pool.network());
+    let bcast_u32 = u32::from(pool.broadcast());
+    let used: HashSet<Ipv4Addr> = inner
+        .nodes
+        .values()
+        .filter(|n| Some(n.id) != exclude_id)
+        .map(|n| n.ipv4)
+        .collect();
+    let max_scan = bcast_u32.saturating_sub(net_u32).min(65_536);
+    for offset in 1..max_scan {
+        let cand = Ipv4Addr::from(net_u32 + offset);
+        if !is_reserved_tailnet_v4(cand) && !used.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub(crate) fn allocate_dynamic_ipv6(
+    inner: &InnerState,
+    exclude_id: Option<i64>,
+) -> Option<Ipv6Addr> {
+    let pool = inner.manifest.raw.ipv6_pool?.trunc();
+    let base = u128::from(pool.network());
+    let used: HashSet<Ipv6Addr> = inner
+        .nodes
+        .values()
+        .filter(|n| Some(n.id) != exclude_id)
+        .filter_map(|n| n.ipv6)
+        .collect();
+    for offset in 1..=65_535u128 {
+        let cand = Ipv6Addr::from(base.wrapping_add(offset));
+        if pool.contains(&cand) && !is_invalid_tailnet_v6(cand) && !used.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub(crate) fn unique_node_name(raw_host: &str, used: &HashSet<String>, fallback_id: i64) -> String {
+    let mut clean: String = raw_host
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while clean.contains("--") {
+        clean = clean.replace("--", "-");
+    }
+    let base = clean.trim_matches('-');
+    let base = if base.is_empty() || validate_dns_label(base).is_err() {
+        format!("node-{fallback_id}")
+    } else if base.len() > 55 {
+        base[..55].trim_end_matches('-').to_string()
+    } else {
+        base.to_string()
+    };
+
+    if !used.contains(&base) {
+        return base;
+    }
+    for idx in 2..10_000 {
+        let cand = format!("{base}-{idx}");
+        if validate_dns_label(&cand).is_ok() && !used.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("node-{fallback_id}")
+}
+
+pub(crate) fn bump_revision(inner: &mut InnerState, rev_tx: &watch::Sender<u64>) {
+    inner.revision = inner.revision.wrapping_add(1);
+    rev_tx.send_replace(inner.revision);
+}
+
+fn push_persisted_record(
+    rec: &NodeRecord,
+    static_machine_bindings: &mut BTreeMap<NodePublicKey, MachinePublicKey>,
+    dynamic_nodes: &mut Vec<PersistedDynamicNode>,
+) {
+    if rec.is_static {
+        if rec.pinned_machine_key.is_none()
+            && let Some(bound_mk) = rec.bound_machine_key
+        {
+            static_machine_bindings.insert(rec.node_key, bound_mk);
+        }
+    } else if !rec.ephemeral
+        && let (Some(bound_mk), Some(digest)) = (rec.bound_machine_key, rec.bootstrap_key_digest)
+    {
+        dynamic_nodes.push(PersistedDynamicNode {
+            id: rec.id,
+            name: rec.name.clone(),
+            node_key: rec.node_key,
+            machine_key: bound_mk,
+            bootstrap_key_sha256: format_sha256_hex(&digest),
+            ipv4: rec.ipv4,
+            ipv6: rec.ipv6,
+            advertised_routes: rec.advertised_routes.clone(),
+            home_derp: rec.home_derp,
+            disco_key: rec.disco_key,
+            cap: rec.cap,
+            created: rec.created,
+            last_seen: rec.last_seen,
+            expired: rec.expired,
+        });
+    }
+}
+
+pub(crate) fn build_persisted_state(inner: &InnerState) -> PersistedControlState {
+    build_persisted_state_with_override(inner, None, None)
+}
+
+pub(crate) fn build_persisted_state_from_nodes(
+    nodes: &BTreeMap<i64, NodeRecord>,
+) -> PersistedControlState {
+    let mut static_machine_bindings = BTreeMap::new();
+    let mut dynamic_nodes = Vec::new();
+    for rec in nodes.values() {
+        push_persisted_record(rec, &mut static_machine_bindings, &mut dynamic_nodes);
+    }
+    PersistedControlState {
+        version: PERSISTED_STATE_VERSION,
+        static_machine_bindings,
+        dynamic_nodes,
+    }
+}
+
+pub(crate) fn build_persisted_state_with_override(
+    inner: &InnerState,
+    override_rec: Option<&NodeRecord>,
+    delete_id: Option<i64>,
+) -> PersistedControlState {
+    let mut static_machine_bindings = BTreeMap::new();
+    let mut dynamic_nodes = Vec::new();
+    let mut wrote_override = false;
+
+    for rec in inner.nodes.values() {
+        if Some(rec.id) == delete_id {
+            continue;
+        }
+        if let Some(ov) = override_rec
+            && ov.id == rec.id
+        {
+            push_persisted_record(ov, &mut static_machine_bindings, &mut dynamic_nodes);
+            wrote_override = true;
+        } else {
+            push_persisted_record(rec, &mut static_machine_bindings, &mut dynamic_nodes);
+        }
+    }
+    if let Some(ov) = override_rec
+        && !wrote_override
+    {
+        push_persisted_record(ov, &mut static_machine_bindings, &mut dynamic_nodes);
+    }
+
+    PersistedControlState {
+        version: PERSISTED_STATE_VERSION,
+        static_machine_bindings,
+        dynamic_nodes,
+    }
+}

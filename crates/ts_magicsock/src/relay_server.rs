@@ -36,6 +36,18 @@ pub const MAX_RELAY_SESSIONS: usize = 512;
 /// Maximum concurrent relay sessions any single client disco key may participate in.
 pub const MAX_RELAY_SESSIONS_PER_CLIENT: usize = 32;
 
+/// Maximum concurrent relay sessions retained for the same unordered client pair `{a, b}`;
+/// allocating an additional session for the same pair evicts that pair's oldest session so one
+/// peer cannot exhaust another peer's [`MAX_RELAY_SESSIONS_PER_CLIENT`] quota.
+pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
+
+/// Pre-decrypt control-plane (`GeneveKind::Disco { control: true }`) token-bucket limits protecting
+/// X25519 `disco::open` from unauthenticated UDP floods targeting active VNIs.
+const GLOBAL_CTRL_BURST: u32 = 256;
+const GLOBAL_CTRL_REFILL_PER_SEC: u32 = 128;
+const SESSION_CTRL_BURST: u32 = 24;
+const SESSION_CTRL_REFILL_PER_SEC: u32 = 12;
+
 /// Lifetime of a newly allocated relay session while waiting for clients to complete the 3-way bind.
 pub const DEFAULT_RELAY_BIND_LIFETIME: Duration = Duration::from_secs(30);
 
@@ -106,11 +118,56 @@ impl ClientSlot {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TokenBucket {
+    millitokens: u64,
+    max_millitokens: u64,
+    refill_per_sec: u32,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(burst: u32, refill_per_sec: u32, now: Instant) -> Self {
+        let max_mt = u64::from(burst).saturating_mul(1000);
+        Self {
+            millitokens: max_mt,
+            max_millitokens: max_mt,
+            refill_per_sec,
+            last_refill: now,
+        }
+    }
+
+    fn try_take(&mut self, now: Instant) -> bool {
+        let raw_elapsed = now.saturating_duration_since(self.last_refill);
+        let raw_ms = raw_elapsed.as_millis();
+        let elapsed_ms = raw_ms.min(60_000) as u64;
+        if elapsed_ms > 0 {
+            let added = elapsed_ms.saturating_mul(u64::from(self.refill_per_sec));
+            self.millitokens = self
+                .millitokens
+                .saturating_add(added)
+                .min(self.max_millitokens);
+            if self.millitokens >= self.max_millitokens || raw_ms >= 60_000 {
+                self.last_refill = now;
+            } else {
+                self.last_refill += Duration::from_millis(elapsed_ms);
+            }
+        }
+        if self.millitokens < 1000 {
+            return false;
+        }
+        self.millitokens -= 1000;
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RelaySession {
+    created_lamport: u64,
     slots: [ClientSlot; 2],
     steady_state_lifetime: Duration,
     expires_at: Instant,
+    ctrl_bucket: TokenBucket,
 }
 
 impl RelaySession {
@@ -127,24 +184,36 @@ impl RelaySession {
     fn involves(&self, disco: &DiscoPublicKey) -> bool {
         self.slot_index(disco).is_some()
     }
+
+    fn matches_pair(&self, a: &DiscoPublicKey, b: &DiscoPublicKey) -> bool {
+        self.involves(a) && self.involves(b)
+    }
+
+    fn both_bound(&self) -> bool {
+        self.slots[0].bound.is_some() && self.slots[1].bound.is_some()
+    }
 }
 
 #[derive(Debug)]
 struct RelayServerState {
     next_lamport_id: u64,
-    vni_cursor: u32,
     static_endpoints: Vec<SocketAddr>,
     sessions_by_vni: HashMap<u32, RelaySession>,
+    global_ctrl_bucket: TokenBucket,
 }
 
 impl RelayServerState {
     fn new(static_endpoints: Vec<SocketAddr>) -> Self {
-        let seed = (rand::rng().next_u32() & MAX_VNI).max(1);
+        let now = Instant::now();
         Self {
             next_lamport_id: 1,
-            vni_cursor: seed,
             static_endpoints,
             sessions_by_vni: HashMap::new(),
+            global_ctrl_bucket: TokenBucket::new(
+                GLOBAL_CTRL_BURST,
+                GLOBAL_CTRL_REFILL_PER_SEC,
+                now,
+            ),
         }
     }
 
@@ -153,10 +222,18 @@ impl RelayServerState {
     }
 
     fn next_free_vni(&mut self) -> Option<u32> {
-        for _ in 0..=MAX_RELAY_SESSIONS {
-            let vni = self.vni_cursor;
-            self.vni_cursor = if vni >= MAX_VNI { 1 } else { vni + 1 };
+        let mut rng = rand::rng();
+        for _ in 0..64 {
+            let vni = rng.next_u32() & MAX_VNI;
             if vni != 0 && !self.sessions_by_vni.contains_key(&vni) {
+                return Some(vni);
+            }
+        }
+        let start = (rng.next_u32() & MAX_VNI).max(1);
+        for step in 0..=MAX_RELAY_SESSIONS as u32 {
+            let raw = start.wrapping_add(step) & MAX_VNI;
+            let vni = if raw == 0 { 1 } else { raw };
+            if !self.sessions_by_vni.contains_key(&vni) {
                 return Some(vni);
             }
         }
@@ -187,6 +264,7 @@ pub struct UdpRelayServer {
     our_disco: DiscoPrivateKey,
     dynamic_ips: DynamicRelayIps,
     allow_loopback: AtomicBool,
+    allow_private_addrs: AtomicBool,
     state: Arc<Mutex<RelayServerState>>,
     pump: Mutex<Option<JoinHandle<()>>>,
 }
@@ -232,6 +310,7 @@ impl UdpRelayServer {
             our_disco,
             dynamic_ips,
             allow_loopback: AtomicBool::new(is_loopback),
+            allow_private_addrs: AtomicBool::new(false),
             state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
             pump: Mutex::new(None),
         });
@@ -256,6 +335,12 @@ impl UdpRelayServer {
     /// Replace static advertised relay `addr:port`s at runtime without rebinding the socket.
     pub fn set_static_endpoints(&self, endpoints: Vec<SocketAddr>) {
         lock_state(&self.state).static_endpoints = endpoints;
+    }
+
+    /// Configure whether RFC 1918 / IPv6 ULA addresses from dynamic host/STUN discovery may be
+    /// advertised when no explicit `static_endpoints` are configured (`P2-11`).
+    pub fn set_allow_private_addrs(&self, allow: bool) {
+        self.allow_private_addrs.store(allow, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -294,6 +379,7 @@ impl UdpRelayServer {
         let port = self.bound_addr.port();
         let sends_v6 = self.bound_addr.is_ipv6();
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
+        let allow_private = self.allow_private_addrs.load(Ordering::Relaxed);
         let dyn_ips = (self.dynamic_ips)();
 
         let mut st = lock_state(&self.state);
@@ -305,6 +391,7 @@ impl UdpRelayServer {
             port,
             sends_v6,
             allow_loopback,
+            allow_private,
         );
         if addr_ports.is_empty() {
             tracing::debug!(
@@ -312,6 +399,31 @@ impl UdpRelayServer {
                 "udp relay server: cannot allocate endpoint with zero routable advertised addresses"
             );
             return None;
+        }
+
+        // Enforce per-pair quota (`MAX_RELAY_SESSIONS_PER_PAIR`) BEFORE per-client quota so one
+        // malicious peer repeatedly requesting allocations for `{attacker, victim}` evicts its own
+        // older `{attacker, victim}` session rather than exhausting victim's 32-session budget.
+        loop {
+            let pair_count = st
+                .sessions_by_vni
+                .values()
+                .filter(|s| s.matches_pair(&a, &b))
+                .count();
+            if pair_count < MAX_RELAY_SESSIONS_PER_PAIR {
+                break;
+            }
+            let evict_vni = st
+                .sessions_by_vni
+                .iter()
+                .filter(|(_, s)| s.matches_pair(&a, &b))
+                .min_by_key(|(_, s)| (s.both_bound(), s.created_lamport))
+                .map(|(&v, _)| v);
+            if let Some(ev) = evict_vni {
+                st.sessions_by_vni.remove(&ev);
+            } else {
+                break;
+            }
         }
 
         if st.sessions_by_vni.len() >= MAX_RELAY_SESSIONS {
@@ -344,9 +456,11 @@ impl UdpRelayServer {
         st.next_lamport_id = st.next_lamport_id.saturating_add(1);
 
         let session = RelaySession {
+            created_lamport: lamport_id,
             slots: [ClientSlot::new(a, b), ClientSlot::new(b, a)],
             steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
             expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
+            ctrl_bucket: TokenBucket::new(SESSION_CTRL_BURST, SESSION_CTRL_REFILL_PER_SEC, now),
         };
         st.sessions_by_vni.insert(vni, session);
 
@@ -467,6 +581,26 @@ impl UdpRelayServer {
         vni: u32,
         now: Instant,
     ) {
+        if vni == 0 || vni > MAX_VNI {
+            return;
+        }
+        // Pre-crypto gate (`P1-2`): verify `vni` belongs to an active, unexpired allocated session
+        // and enforce per-session + global control token-bucket rate limits strictly BEFORE running
+        // expensive X25519/XSalsa20-Poly1305 `disco::open`.
+        {
+            let mut st = lock_state(&self.state);
+            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                return;
+            };
+            if sess.expires_at <= now {
+                st.sessions_by_vni.remove(&vni);
+                return;
+            }
+            if !sess.ctrl_bucket.try_take(now) || !st.global_ctrl_bucket.try_take(now) {
+                return;
+            }
+        }
+
         let msg = match disco::open(&self.our_disco, inner) {
             Ok(msg) => msg,
             Err(_) => return,
@@ -493,10 +627,9 @@ impl UdpRelayServer {
                         return;
                     }
                     if let Some(bound) = slot.bound {
-                        // Reject older-generation replays and duplicate binds from the already-bound address.
-                        if common.generation < bound.generation
-                            || (bound.addr == from && bound.generation == common.generation)
-                        {
+                        // Reject older- or equal-generation replays (`M-3b`) from ANY source address
+                        // so a replayed `0x04` from a spoofed IP cannot reflect `0x05` challenges.
+                        if common.generation <= bound.generation {
                             return;
                         }
                     }
@@ -589,7 +722,14 @@ impl UdpRelayServer {
                         local_ip: rx_local_ip.or(p.local_ip),
                         generation: p.generation,
                     });
-                    sess.expires_at = now + sess.steady_state_lifetime;
+                    // Only promote session TTL to `steady_state_lifetime` (`300s`) once BOTH
+                    // authorized clients have completed their 3-way bind (`H-3c`); a unilateral
+                    // bind stays bounded to `DEFAULT_RELAY_BIND_LIFETIME` (`30s`).
+                    if sess.both_bound() {
+                        sess.expires_at = now + sess.steady_state_lifetime;
+                    } else {
+                        sess.expires_at = sess.expires_at.max(now + DEFAULT_RELAY_BIND_LIFETIME);
+                    }
                     tracing::debug!(
                         %from,
                         vni,
@@ -664,9 +804,11 @@ fn compute_advertised_addrs(
     port: u16,
     sends_v6: bool,
     allow_loopback: bool,
+    allow_private_dynamic: bool,
 ) -> Vec<SocketAddr> {
     let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
-    let candidates: Box<dyn Iterator<Item = SocketAddr> + '_> = if !static_endpoints.is_empty() {
+    let using_dynamic = static_endpoints.is_empty();
+    let candidates: Box<dyn Iterator<Item = SocketAddr> + '_> = if !using_dynamic {
         Box::new(static_endpoints.iter().copied())
     } else {
         Box::new(
@@ -690,14 +832,17 @@ fn compute_advertised_addrs(
                     && !v4.is_link_local()
                     && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
                     && (!v4.is_loopback() || allow_loopback)
+                    && (!using_dynamic || allow_private_dynamic || !v4.is_private())
             }
             IpAddr::V6(v6) => {
+                let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
                 sends_v6
                     && !v6.is_unspecified()
                     && !v6.is_multicast()
                     && !v6.is_unicast_link_local()
                     && !crate::local_addrs::is_tailscale_ula(v6)
                     && (!v6.is_loopback() || allow_loopback)
+                    && (!using_dynamic || allow_private_dynamic || !is_ula)
             }
         };
         if usable && !out.contains(&addr) {
@@ -1259,5 +1404,190 @@ mod tests {
 
         pump_a.abort();
         pump_b.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_2_and_h3_pre_crypto_vni_gate_pair_cap_random_vni_and_dynamic_private_filter() {
+        let r_disco = DiscoPrivateKey::random();
+        let a_disco = DiscoPrivateKey::random();
+        let b_disco = DiscoPrivateKey::random();
+        let c_disco = DiscoPrivateKey::random();
+
+        // Dynamic IP source returning both RFC 1918 `10.20.30.40` and public `198.51.100.77`.
+        let dyn_ips: DynamicRelayIps = Arc::new(|| {
+            vec![
+                "10.20.30.40".parse().unwrap(),
+                "198.51.100.77".parse().unwrap(),
+            ]
+        });
+        let srv = UdpRelayServer::bind_on(
+            "127.0.0.1:0".parse().unwrap(),
+            r_disco.clone(),
+            vec![],
+            dyn_ips,
+        )
+        .await
+        .expect("bind relay server");
+        let relay_port = srv.port();
+
+        // 1. P2-11: By default (`allow_private_addrs == false`), RFC 1918 dynamic IPs are withheld.
+        let ep_victim = srv
+            .allocate_endpoint([a_disco.public_key(), c_disco.public_key()])
+            .expect("allocate victim {A, C}");
+        assert_eq!(
+            ep_victim.addr_ports,
+            vec![SocketAddr::new(
+                "198.51.100.77".parse().unwrap(),
+                relay_port
+            )],
+            "RFC1918 dynamic relay IPs must not be advertised unless allow_private_addrs is enabled"
+        );
+        srv.set_allow_private_addrs(true);
+        let ep_priv = srv
+            .allocate_endpoint([a_disco.public_key(), b_disco.public_key()])
+            .expect("allocate {A, B} #1");
+        assert_eq!(ep_priv.addr_ports.len(), 2);
+
+        // 2. H-3: Pair `{A, B}` flooding 100 allocations MUST be capped to `MAX_RELAY_SESSIONS_PER_PAIR`
+        // (2) and MUST NOT evict `{A, C}`'s session (`ep_victim.vni`)!
+        let mut last_ab_vnis = Vec::new();
+        for _ in 0..40 {
+            let ep = srv
+                .allocate_endpoint([a_disco.public_key(), b_disco.public_key()])
+                .expect("allocate {A, B}");
+            assert_ne!(ep.vni, 0);
+            last_ab_vnis.push(ep.vni);
+        }
+        // VNIs must not be consecutive `1, 2, 3...`
+        assert!(
+            last_ab_vnis.windows(2).any(|w| w[1] != w[0] + 1),
+            "VNIs must be randomly allocated across 24-bit space"
+        );
+        {
+            let st = lock_state(&srv.state);
+            assert!(
+                st.sessions_by_vni.contains_key(&ep_victim.vni),
+                "flooding allocations for pair {{A, B}} must never evict victim pair {{A, C}}'s VNI"
+            );
+            let ab_count = st
+                .sessions_by_vni
+                .values()
+                .filter(|s| s.involves(&a_disco.public_key()) && s.involves(&b_disco.public_key()))
+                .count();
+            assert!(
+                ab_count <= MAX_RELAY_SESSIONS_PER_PAIR,
+                "pair {{A, B}} sessions ({ab_count}) exceeded MAX_RELAY_SESSIONS_PER_PAIR"
+            );
+        }
+
+        // 3. P1-2: Unallocated VNI control packet MUST be rejected pre-crypto without issuing any
+        // challenge or creating state.
+        let unallocated_vni = (1..1000u32)
+            .find(|v| !lock_state(&srv.state).sessions_by_vni.contains_key(v))
+            .unwrap();
+        let relay_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay_port);
+        let attacker_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bogus_bind = disco::seal_relay_bind(
+            &a_disco,
+            &r_disco.public_key(),
+            RelayHandshakeCommon {
+                vni: unallocated_vni,
+                generation: 7,
+                remote_key: b_disco.public_key(),
+                challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap();
+        let wire = disco::geneve_encap_disco(unallocated_vni, true, &bogus_bind);
+        attacker_sock.send_to(&wire, relay_local).await.unwrap();
+        let mut ch_buf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(60),
+                attacker_sock.recv_from(&mut ch_buf)
+            )
+            .await
+            .is_err(),
+            "control frame on unallocated VNI must be dropped pre-crypto with no reply"
+        );
+
+        // 4. H-3 & M-3b: Unilateral bind (`only A binds, B never binds`) must NOT extend session
+        // expiry to `300s`, and re-binding with `generation <= bound.generation` must be ignored.
+        let active_vni = *last_ab_vnis.last().unwrap();
+        let bind_gen_5 = disco::seal_relay_bind(
+            &a_disco,
+            &r_disco.public_key(),
+            RelayHandshakeCommon {
+                vni: active_vni,
+                generation: 5,
+                remote_key: b_disco.public_key(),
+                challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap();
+        attacker_sock
+            .send_to(
+                &disco::geneve_encap_disco(active_vni, true, &bind_gen_5),
+                relay_local,
+            )
+            .await
+            .unwrap();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), attacker_sock.recv_from(&mut ch_buf))
+                .await
+                .expect("challenge timeout")
+                .expect("challenge packet");
+        let (_, _, off) = disco::geneve_prefix(&ch_buf[..n]).unwrap();
+        let mut inner = ch_buf[off..n].to_vec();
+        let Inbound::BindUdpRelayEndpointChallenge { common, .. } =
+            disco::open(&a_disco, &mut inner).unwrap()
+        else {
+            panic!("expected challenge");
+        };
+        let ans = disco::seal_relay_bind_answer(
+            &a_disco,
+            &r_disco.public_key(),
+            RelayHandshakeCommon {
+                vni: active_vni,
+                generation: 5,
+                remote_key: b_disco.public_key(),
+                challenge: common.challenge,
+            },
+        )
+        .unwrap();
+        attacker_sock
+            .send_to(
+                &disco::geneve_encap_disco(active_vni, true, &ans),
+                relay_local,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let st = lock_state(&srv.state);
+            let sess = st.sessions_by_vni.get(&active_vni).expect("active session");
+            assert!(!sess.both_bound());
+            assert!(
+                sess.expires_at.saturating_duration_since(Instant::now())
+                    <= DEFAULT_RELAY_BIND_LIFETIME + Duration::from_secs(1),
+                "unilateral bind must remain bounded by 30s bind_lifetime, not 300s steady_state_lifetime"
+            );
+        }
+
+        // Stale `generation = 5` bind from another socket must NOT issue a challenge once gen 5 is bound.
+        let spoof_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        spoof_sock
+            .send_to(
+                &disco::geneve_encap_disco(active_vni, true, &bind_gen_5),
+                relay_local,
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), spoof_sock.recv_from(&mut ch_buf))
+                .await
+                .is_err(),
+            "re-bind with generation <= bound.generation must be rejected"
+        );
     }
 }

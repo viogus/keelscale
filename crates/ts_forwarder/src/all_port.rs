@@ -93,6 +93,9 @@ const MAX_GLOBAL_UDP_FLOWS: usize = 2048;
 
 /// Bookkeeping for one on-demand per-port listener owned by an all-port manager.
 struct PortEntry {
+    /// Monotonic generation tag distinguishing this listener from a later replacement on the same
+    /// port if an exiting task races with idle reaping.
+    generation: u64,
     /// Aborts the listener task on eviction / manager drop.
     handle: tokio::task::AbortHandle,
     /// Last time an inbound packet for this port was observed (for idle eviction).
@@ -124,10 +127,12 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     // the per-port cap). Bounds the per-port × MAX_PORTS multiplier (see [`MAX_GLOBAL_TCP_SPLICES`]).
     let global_inflight = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
 
-    // (port, exited) channel: a per-port listener task sends its port back when it exits so the
-    // manager removes it from the active set (so a retransmit re-triggers it). See [`#2`].
-    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+    // (port, generation) channel: a per-port listener task sends its `(port, generation)` back when
+    // it exits so the manager removes it from the active set without ever evicting a newer
+    // generation spawned after an idle reap.
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let mut next_gen: u64 = 0;
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -147,6 +152,8 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     continue;
                 }
                 tracing::debug!(%port, "all-port: starting tcp listener on demand");
+                next_gen = next_gen.wrapping_add(1);
+                let generation = next_gen;
                 let channel = channel.clone();
                 let routes = routes.clone();
                 let dialer = dialer.clone();
@@ -159,14 +166,16 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
                     }
-                    let _ = exit_tx.send(port);
+                    let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { handle, last: Instant::now() });
+                ports.insert(port, PortEntry { generation, handle, last: Instant::now() });
             }
-            Some(port) = exit_rx.recv() => {
-                // The listener task exited; drop bookkeeping so the port can re-trigger (#2).
-                ports.remove(&port);
+            Some((port, generation)) = exit_rx.recv() => {
+                // Remove only if the exiting task matches the currently installed generation (#2).
+                if ports.get(&port).is_some_and(|e| e.generation == generation) {
+                    ports.remove(&port);
+                }
             }
             _ = reap.tick() => {
                 let before = ports.len();
@@ -198,8 +207,9 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     // all ports. See [`MAX_GLOBAL_UDP_FLOWS`].
     let global_flows = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
 
-    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let mut next_gen: u64 = 0;
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -219,6 +229,8 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     continue;
                 }
                 tracing::debug!(%port, "all-port: binding udp relay on demand");
+                next_gen = next_gen.wrapping_add(1);
+                let generation = next_gen;
                 let channel = channel.clone();
                 let routes = routes.clone();
                 let dialer = dialer.clone();
@@ -231,13 +243,15 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
                     }
-                    let _ = exit_tx.send(port);
+                    let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { handle, last: Instant::now() });
+                ports.insert(port, PortEntry { generation, handle, last: Instant::now() });
             }
-            Some(port) = exit_rx.recv() => {
-                ports.remove(&port);
+            Some((port, generation)) = exit_rx.recv() => {
+                if ports.get(&port).is_some_and(|e| e.generation == generation) {
+                    ports.remove(&port);
+                }
             }
             _ = reap.tick() => {
                 let before = ports.len();

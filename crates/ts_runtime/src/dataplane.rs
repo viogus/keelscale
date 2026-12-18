@@ -722,7 +722,9 @@ impl Actor for DataplaneActor {
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
-        let (disco_key_tx, mut disco_key_rx) = mpsc::unbounded_channel();
+        let (disco_key_tx, mut disco_key_rx) = ts_dataplane::async_tokio::disco_key_channel(
+            ts_dataplane::async_tokio::DEFAULT_DISCO_KEY_SINK_CAP,
+        );
         dataplane.install_disco_key_sink(Some(disco_key_tx)).await;
 
         let outbound_activity = peer_activity.clone();

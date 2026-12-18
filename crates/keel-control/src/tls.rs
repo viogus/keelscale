@@ -112,9 +112,9 @@ pub fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, TlsErro
     })
 }
 
-/// Read a trusted daemon PID file (`<= max_bytes`), verifying on Unix that both the parent
-/// directory and open file descriptor are owned by `root` or `current_euid()` and are neither
-/// group- nor world-writable (`mode & 0o022 == 0`).
+/// Read a trusted daemon PID file (`<= max_bytes`), verifying on Unix that the ancestor chain,
+/// parent directory, and opened file descriptor (`fstat`) are owned by `root` or `current_euid()`,
+/// have single hardlink count (`nlink == 1`), and are neither group- nor world-writable.
 pub fn read_trusted_pid_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, TlsError> {
     let stamp = read_stamp(path, "derper PID")?;
     #[cfg(unix)]
@@ -125,6 +125,7 @@ pub fn read_trusted_pid_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tls
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
+        crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
         let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
             context: "stat PID parent directory",
             source,
@@ -145,34 +146,43 @@ pub fn read_trusted_pid_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tls
                 pmode & 0o7777
             )));
         }
-
-        let fmeta = fs::symlink_metadata(path).map_err(|source| TlsError::Io {
-            context: "stat PID file",
-            source,
-        })?;
-        if fmeta.uid() != 0 && fmeta.uid() != euid {
-            return Err(TlsError::Policy(format!(
-                "derper PID file {} owned by untrusted uid {} (expected root or uid {euid})",
-                path.display(),
-                fmeta.uid()
-            )));
-        }
-        let fmode = fmeta.permissions().mode();
-        if fmode & 0o022 != 0 {
-            return Err(TlsError::Policy(format!(
-                "derper PID file {} is group- or world-writable (mode {:04o})",
-                path.display(),
-                fmode & 0o7777
-            )));
-        }
     }
-    read_regular_limited(path, stamp, max_bytes, "derper PID")
+    read_regular_limited_checked(path, stamp, max_bytes, "derper PID", 0o7022, true)
 }
+
 pub fn read_regular_limited(
     path: &Path,
     stamp: FileStamp,
     max_bytes: u64,
     label: &'static str,
+) -> Result<Vec<u8>, TlsError> {
+    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7002, false)
+}
+
+fn read_private_key_limited(
+    path: &Path,
+    stamp: FileStamp,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<Vec<u8>, TlsError> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
+    }
+    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7027, true)
+}
+
+fn read_regular_limited_checked(
+    path: &Path,
+    stamp: FileStamp,
+    max_bytes: u64,
+    label: &'static str,
+    forbidden_mode_mask: u32,
+    require_single_link: bool,
 ) -> Result<Vec<u8>, TlsError> {
     if stamp.len > max_bytes {
         return Err(TlsError::Policy(format!(
@@ -203,14 +213,41 @@ pub fn read_regular_limited(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         if fd_meta.dev() != stamp.dev || fd_meta.ino() != stamp.ino {
             return Err(TlsError::Policy(format!(
                 "{label} file {} changed while opening",
                 path.display()
             )));
         }
+        let euid = crate::sys::current_euid();
+        if fd_meta.uid() != 0 && fd_meta.uid() != euid {
+            return Err(TlsError::Policy(format!(
+                "{label} file {} owned by untrusted uid {} (expected root or uid {euid})",
+                path.display(),
+                fd_meta.uid()
+            )));
+        }
+        let mode = fd_meta.permissions().mode();
+        let egid = crate::sys::current_egid();
+        let bad_group_write = (mode & 0o020 != 0) && fd_meta.gid() != 0 && fd_meta.gid() != egid;
+        if mode & forbidden_mode_mask != 0 || bad_group_write {
+            return Err(TlsError::Policy(format!(
+                "{label} file {} has unsafe mode {:04o}",
+                path.display(),
+                mode & 0o7777
+            )));
+        }
+        if require_single_link && fd_meta.nlink() != 1 {
+            return Err(TlsError::Policy(format!(
+                "{label} file {} has {} hardlinks (expected 1)",
+                path.display(),
+                fd_meta.nlink()
+            )));
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (forbidden_mode_mask, require_single_link);
     let mut out = Vec::with_capacity(stamp.len as usize);
     let n = file
         .take(max_bytes + 1)
@@ -278,11 +315,11 @@ impl ReloadableCertResolver {
         let cert_stamp = read_stamp(&cert_path, "TLS")?;
         let key_stamp = read_stamp(&key_path, "TLS")?;
         let cert_pem = read_regular_limited(&cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
-        let key_pem = Zeroizing::new(read_regular_limited(
+        let key_pem = Zeroizing::new(read_private_key_limited(
             &key_path,
             key_stamp,
             MAX_PEM_BYTES,
-            "TLS",
+            "TLS private key",
         )?);
         let ck = certified_key_from_pem(&cert_pem, &key_pem)?;
 
@@ -316,11 +353,11 @@ impl ReloadableCertResolver {
         }
 
         let cert_pem = read_regular_limited(&self.cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
-        let key_pem = Zeroizing::new(read_regular_limited(
+        let key_pem = Zeroizing::new(read_private_key_limited(
             &self.key_path,
             key_stamp,
             MAX_PEM_BYTES,
-            "TLS",
+            "TLS private key",
         )?);
         let next = certified_key_from_pem(&cert_pem, &key_pem)?;
 

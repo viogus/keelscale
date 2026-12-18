@@ -226,17 +226,11 @@ impl MagicSock {
 
         let answer = {
             let mut relay = lock(&self.relay_paths);
-            let Some(peer) = relay.peer_for_server(&server, vni) else {
+            let peer = challenge.remote_key;
+            let Some(path) = relay.get_slot_mut(&peer, &server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
-            let Some(path) = relay.get_slot_mut(&peer, &server, vni) else {
-                return Ok(());
-            };
-            if challenge.remote_key != peer {
-                tracing::debug!(%from, "dropping relay challenge: mismatching remote key");
-                return Ok(());
-            }
             if path.state >= HandshakeState::AnswerSent {
                 return Ok(());
             }
@@ -316,6 +310,11 @@ impl MagicSock {
         };
         if !bound {
             tracing::debug!(%from, "dropping relayed ping: node key not bound to sender disco key");
+            m.disco_ping_recv_rejected.inc();
+            return Ok(());
+        }
+        if self.is_replayed_ping(sender, tx_id) {
+            tracing::trace!(%sender, %from, ?tx_id, vni, "dropping replayed relayed disco ping");
             m.disco_ping_recv_rejected.inc();
             return Ok(());
         }
@@ -734,6 +733,40 @@ impl MagicSock {
         false
     }
 
+    /// Per-peer token-bucket gate (`burst = 6`, `refill = 1/sec`, `<= 512` buckets) protecting the
+    /// host socket against DERP `CallMeMaybe` (`kind = 0`) and `CallMeMaybeVia` (`kind = 1`)
+    /// amplification floods from a compromised peer while admitting instant multi-endpoint bursts.
+    pub(super) fn allow_derp_peer_signal(&self, peer: DiscoPublicKey, kind: u8) -> bool {
+        const BURST_MT: u32 = 6_000;
+        const REFILL_PER_SEC_MT: u64 = 1_000;
+        const MAX_BUCKETS: usize = 512;
+
+        let now = Instant::now();
+        let mut map = lock(&self.derp_signal_buckets);
+        if !map.contains_key(&(peer, kind))
+            && map.len() >= MAX_BUCKETS
+            && let Some(oldest_key) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k)
+        {
+            map.remove(&oldest_key);
+        }
+        let (mt, last) = map.entry((peer, kind)).or_insert((BURST_MT, now));
+        let elapsed_ms = now.saturating_duration_since(*last).as_millis() as u64;
+        if elapsed_ms > 0 {
+            let added = (elapsed_ms.saturating_mul(REFILL_PER_SEC_MT) / 1_000)
+                .min(u64::from(BURST_MT)) as u32;
+            if added > 0 || elapsed_ms >= 60_000 {
+                *mt = mt.saturating_add(added).min(BURST_MT);
+                *last = now;
+            }
+        }
+        if *mt >= 1_000 {
+            *mt -= 1_000;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The next bind-handshake generation: monotonic and never zero, as upstream requires
     /// ("clients must set a new, nonzero value at the start of every handshake").
     pub(super) fn next_handshake_generation(&self) -> u32 {
@@ -1060,9 +1093,14 @@ impl MagicSock {
     /// target: the 96-bit transaction id is the authoritative anti-spoof check, and a STUN reply
     /// can legitimately arrive from a different source under some NAT/hairpin configurations, so
     /// pinning to the server address would reject valid responses without adding real security.
-    pub(super) fn handle_stun_response(&self, _src: SocketAddr, buf: &[u8]) -> bool {
+    pub(super) fn handle_stun_response(&self, src: SocketAddr, buf: &[u8]) -> bool {
         // The transaction id occupies bytes[8..20] of every STUN message.
-        if buf.len() < 20 {
+        if buf.len() < 20
+            || src.port() == 0
+            || src.ip().is_unspecified()
+            || src.ip().is_multicast()
+            || crate::local_addrs::is_tailscale_ip(src.ip())
+        {
             return false;
         }
         let mut tx_id = [0u8; 12];

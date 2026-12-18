@@ -1315,7 +1315,12 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
     let mut used_v4: HashSet<Ipv4Addr> = nodes.iter().map(|n| n.ipv4).collect();
     let mut used_v6: HashSet<Ipv6Addr> = nodes.iter().filter_map(|n| n.ipv6).collect();
     used_v4.insert(Ipv4Addr::new(100, 100, 100, 100));
-    let mut next_synth_id: i64 = nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1000;
+    let mut next_synth_id: i64 = nodes
+        .iter()
+        .map(|n| n.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1000);
     let mut next_offset: u32 = 1;
     let base_u32 = u32::from(manifest.raw.ipv4_pool.network());
     let bcast_u32 = u32::from(manifest.raw.ipv4_pool.broadcast());
@@ -1435,7 +1440,7 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
                 .iter()
                 .any(|n| n.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)))
         {
-            next_synth_id += 1;
+            next_synth_id = next_synth_id.saturating_add(1);
             nodes.push(PolicyNode {
                 id: next_synth_id,
                 is_static: true,
@@ -1450,7 +1455,13 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
         }
     }
 
-    let mut next_synth_uid: i64 = manifest.users.iter().map(|u| u.id).max().unwrap_or(0) + 1000;
+    let mut next_synth_uid: i64 = manifest
+        .users
+        .iter()
+        .map(|u| u.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1000);
     for user_login in referenced_users {
         let already = nodes.iter().any(|n| {
             n.tags.is_empty()
@@ -1459,14 +1470,14 @@ fn build_offline_policy_nodes(manifest: &ValidatedManifest) -> Vec<PolicyNode> {
                     .any(|l| l.eq_ignore_ascii_case(&user_login))
         });
         if !already {
-            next_synth_id += 1;
+            next_synth_id = next_synth_id.saturating_add(1);
             let uid = manifest
                 .users
                 .iter()
                 .find(|u| u.login_name.eq_ignore_ascii_case(&user_login))
                 .map(|u| u.id)
                 .unwrap_or_else(|| {
-                    next_synth_uid += 1;
+                    next_synth_uid = next_synth_uid.saturating_add(1);
                     next_synth_uid
                 });
             let lower = user_login.to_ascii_lowercase();

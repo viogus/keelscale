@@ -19,6 +19,9 @@ const MAGIC_DNS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 const DEFAULT_DOMAIN: &str = "keel.internal";
 const DEFAULT_HA_PROBE_INTERVAL_SECS: u64 = 10;
 const DEFAULT_HA_PROBE_TIMEOUT_SECS: u64 = 3;
+/// Upper bound on valid `user.id` and `node.id` values (`2^31 - 1`), guaranteeing overflow-free
+/// ID allocation and lossless JSON number interoperability across all TS2021 clients.
+pub const MAX_SAFE_ENTITY_ID: i64 = i32::MAX as i64;
 
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -668,7 +671,7 @@ impl TailnetManifest {
         let mut seen_user_ids = HashSet::new();
         let mut seen_user_logins = HashSet::new();
         for u in &users {
-            if u.id <= 0 || !seen_user_ids.insert(u.id) {
+            if u.id <= 0 || u.id > MAX_SAFE_ENTITY_ID || !seen_user_ids.insert(u.id) {
                 return Err(format!("invalid or duplicate user id {} in manifest", u.id));
             }
             let norm_login = u.login_name.trim().to_ascii_lowercase();
@@ -747,8 +750,11 @@ impl TailnetManifest {
         let mut used_ids = HashSet::new();
         for n in &manifest.nodes {
             if let Some(id) = n.id {
-                if id <= 0 {
-                    return Err(format!("node '{}' has non-positive id {id}", n.name));
+                if id <= 0 || id > MAX_SAFE_ENTITY_ID {
+                    return Err(format!(
+                        "node '{}' has out-of-range id {id} (expected 1..={MAX_SAFE_ENTITY_ID})",
+                        n.name
+                    ));
                 }
                 if !used_ids.insert(id) {
                     return Err(format!("duplicate node id {id} in manifest"));
@@ -821,7 +827,10 @@ impl TailnetManifest {
                 Some(id) => id,
                 None => {
                     while used_ids.contains(&next_auto_id) {
-                        next_auto_id += 1;
+                        next_auto_id = next_auto_id
+                            .checked_add(1)
+                            .filter(|&v| v <= MAX_SAFE_ENTITY_ID)
+                            .ok_or_else(|| "exhausted manifest node id space".to_string())?;
                     }
                     used_ids.insert(next_auto_id);
                     next_auto_id
@@ -1116,7 +1125,7 @@ pub fn export_from_headscale(
             .as_i64()
             .or_else(|| hn.id.as_u64().and_then(|u| i64::try_from(u).ok()))
             .or_else(|| hn.id.as_str()?.trim().parse::<i64>().ok())
-            .filter(|&v| v > 0)
+            .filter(|&v| (1..=MAX_SAFE_ENTITY_ID).contains(&v))
             .ok_or_else(|| format!("invalid Headscale node id {}", hn.id))?;
         let raw_name = if !hn.given_name.trim().is_empty() {
             hn.given_name.trim()
@@ -1202,8 +1211,8 @@ pub fn export_from_headscale(
             let uid =
                 u.id.as_ref()
                     .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(1)
-                    .max(1);
+                    .filter(|&v| (1..=MAX_SAFE_ENTITY_ID).contains(&v))
+                    .unwrap_or(1);
             let raw_uname = u
                 .name
                 .as_deref()
@@ -1296,15 +1305,28 @@ pub fn export_from_headscale(
     };
 
     // If `users_map` is non-empty, also register any `user@domain` principals referenced in
-    // `groups`, `tagOwners`, `acls`, or `grants` that currently own zero active nodes so strict
-    // manifest principal validation accepts node-less users cleanly.
+    // `groups`, `tagOwners`, `autoApprovers`, `acls`, or `grants` that currently own zero active
+    // nodes so strict manifest principal validation accepts node-less users cleanly.
     if !users_map.is_empty() {
-        let mut next_uid = users_map.keys().next_back().copied().unwrap_or(0) + 1;
+        let mut next_uid = users_map
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
         let mut extra_tokens = Vec::new();
-        for members in policy.groups.values().chain(policy.tag_owners.values()) {
+        for members in policy
+            .groups
+            .values()
+            .chain(policy.tag_owners.values())
+            .chain(policy.auto_approvers.routes.values())
+        {
             for m in members {
                 extra_tokens.push(m.trim().to_ascii_lowercase());
             }
+        }
+        for m in &policy.auto_approvers.exit_node {
+            extra_tokens.push(m.trim().to_ascii_lowercase());
         }
         for rule in &policy.acls {
             for s in &rule.src {
@@ -1329,8 +1351,17 @@ pub fn export_from_headscale(
                 && !tok.chars().any(char::is_whitespace)
                 && used_user_logins.insert(tok.clone())
             {
+                while users_map.contains_key(&next_uid) {
+                    next_uid = next_uid
+                        .checked_add(1)
+                        .filter(|&v| v <= MAX_SAFE_ENTITY_ID)
+                        .ok_or_else(|| "exhausted exported user id space".to_string())?;
+                }
+                if next_uid > MAX_SAFE_ENTITY_ID {
+                    return Err("exhausted exported user id space".to_string());
+                }
                 let uid = next_uid;
-                next_uid += 1;
+                next_uid = next_uid.saturating_add(1);
                 users_map.insert(
                     uid,
                     ManifestUser {

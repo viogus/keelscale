@@ -91,6 +91,9 @@ type Handler = Arc<dyn Fn(SocketAddr, SocketAddr) -> FallbackDecision + Send + S
 
 /// Bookkeeping for one on-demand per-port fallback listener.
 struct PortEntry {
+    /// Monotonic generation tag distinguishing this listener from a later replacement on the same
+    /// port if an exiting task races with idle reaping.
+    generation: u64,
     /// Aborts the listener task on eviction / observer drop.
     handle: tokio::task::AbortHandle,
     /// Last time an inbound packet for this port was observed (for idle eviction).
@@ -212,10 +215,11 @@ async fn run_observer(
     // The raw observer both suppresses the unmatched-SYN RST and reveals each SYN's dst port.
     let raw = channel.raw_open(true, IpProtocol::Tcp).await?;
 
-    // A per-port listener task sends its port back when it exits so the observer removes it from
-    // the active set (so a retransmit re-triggers it).
-    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+    // A per-port listener task sends its `(port, generation)` back when it exits so the observer
+    // removes it from the active set without evicting a newer generation spawned after reaping.
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let mut next_gen: u64 = 0;
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -249,19 +253,23 @@ async fn run_observer(
                     return Ok(());
                 };
                 tracing::debug!(%port, "fallback-tcp: starting listener on demand");
+                next_gen = next_gen.wrapping_add(1);
+                let generation = next_gen;
                 let channel = channel.clone();
                 let exit_tx = exit_tx.clone();
                 let handle = tokio::spawn(async move {
                     if let Err(e) = run_port(channel, port, inner).await {
                         tracing::warn!(%port, error = %e, "fallback-tcp listener exited");
                     }
-                    let _ = exit_tx.send(port);
+                    let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { handle, last: Instant::now() });
+                ports.insert(port, PortEntry { generation, handle, last: Instant::now() });
             }
-            Some(port) = exit_rx.recv() => {
-                ports.remove(&port);
+            Some((port, generation)) = exit_rx.recv() => {
+                if ports.get(&port).is_some_and(|e| e.generation == generation) {
+                    ports.remove(&port);
+                }
             }
             _ = reap.tick() => {
                 let before = ports.len();

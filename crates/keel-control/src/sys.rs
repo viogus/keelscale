@@ -34,9 +34,135 @@ pub fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Deliver `SIGHUP` to a positive non-init, non-self daemon PID (`pid > 1`), refusing `<= 1` or
-/// `self` so a malformed PID file can never signal PID 1, the caller's process group (`0`),
-/// broadcast (`-1`), or trigger a self-`SIGHUP` reload loop.
+#[cfg(unix)]
+pub fn current_egid() -> u32 {
+    // SAFETY: `libc::getegid()` takes no arguments, has no pointer preconditions,
+    // and reads the calling process's effective GID from the kernel.
+    unsafe { libc::getegid() }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    let mut buf = [0u8; 4096];
+    // SAFETY: `buf` is a valid 4096-byte writable stack buffer passed with its exact byte length.
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return Err(format!(
+            "proc_pidpath({pid}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let path_str = String::from_utf8_lossy(&buf[..(len as usize)]);
+    let base = Path::new(path_str.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !base.starts_with("keel") {
+        return Err(format!(
+            "refusing to send SIGHUP to non-keel process pid {pid} ('{base}')"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let proc_dir = format!("/proc/{pid}");
+    let meta = fs::symlink_metadata(&proc_dir)
+        .map_err(|e| format!("stat {proc_dir} before SIGHUP: {e}"))?;
+    let euid = current_euid();
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(format!(
+            "refusing to send SIGHUP to pid {pid} owned by untrusted uid {} (expected root or uid {euid})",
+            meta.uid()
+        ));
+    }
+    let comm = fs::read_to_string(format!("{proc_dir}/comm"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let cmd0_base = fs::read(format!("{proc_dir}/cmdline"))
+        .ok()
+        .and_then(|raw| {
+            let first = raw.split(|&b| b == 0).next()?;
+            let s = std::str::from_utf8(first).ok()?;
+            Path::new(s)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+        })
+        .unwrap_or_default();
+    if !comm.starts_with("keel") && !cmd0_base.starts_with("keel") {
+        return Err(format!(
+            "refusing to send SIGHUP to non-keel process pid {pid} (comm='{comm}')"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PATHNAME,
+        pid,
+    ];
+    let mut buf = [0u8; 2048];
+    let mut len = buf.len();
+    // SAFETY: `mib` has 4 valid sysctl selectors and `buf`/`len` describe a writable stack buffer.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return Err(format!(
+            "sysctl KERN_PROC_PATHNAME({pid}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let trimmed = buf[..len].split(|&b| b == 0).next().unwrap_or(&[]);
+    let path_str = String::from_utf8_lossy(trimmed);
+    let base = Path::new(path_str.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !base.starts_with("keel") {
+        return Err(format!(
+            "refusing to send SIGHUP to non-keel process pid {pid} ('{base}')"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+))]
+fn verify_keel_daemon_pid(_pid: i32) -> Result<(), String> {
+    Ok(())
+}
+
+/// Deliver `SIGHUP` to a positive non-init, non-self `keel*` daemon PID (`pid > 1`), verifying
+/// process ownership and executable identity before signalling so a recycled or tampered PID file
+/// can never signal unrelated system processes.
 #[cfg(unix)]
 pub fn send_sighup_to_pid(pid: i32) -> Result<(), String> {
     if pid <= 1 {
@@ -47,6 +173,7 @@ pub fn send_sighup_to_pid(pid: i32) -> Result<(), String> {
             "refusing to send SIGHUP to own keel-control pid {pid}"
         ));
     }
+    verify_keel_daemon_pid(pid)?;
     // SAFETY: `libc::kill` takes two plain integer values (`pid > 1` and `SIGHUP`), has no memory
     // or pointer preconditions, and returns `0` on success or `-1` with `errno` set on failure.
     let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
@@ -196,6 +323,80 @@ pub fn atomic_sibling_tmp_path(target: &Path, nonce: u64) -> Result<PathBuf, Str
     Ok(parent.join(tmp_name))
 }
 
+/// Verify every existing ancestor directory above `dir` up to `/` so an unprivileged owner or
+/// group member of a higher directory cannot rename/swap `dir` underneath `O_NOFOLLOW` opens.
+#[cfg(unix)]
+pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current_dir for {}: {e}", dir.display()))?
+            .join(dir)
+    };
+    let euid = current_euid();
+    let egid = current_egid();
+
+    let mut cur = abs.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(smeta) => {
+                let dmeta = if smeta.file_type().is_symlink() {
+                    if smeta.uid() != 0 {
+                        return Err(format!(
+                            "refusing non-root symlinked ancestor directory {} (uid {})",
+                            anc.display(),
+                            smeta.uid()
+                        ));
+                    }
+                    fs::metadata(anc)
+                        .map_err(|e| format!("stat resolved ancestor {}: {e}", anc.display()))?
+                } else {
+                    smeta
+                };
+                if !dmeta.is_dir() {
+                    return Err(format!(
+                        "ancestor path {} is not a directory",
+                        anc.display()
+                    ));
+                }
+                if dmeta.uid() != 0 && dmeta.uid() != euid {
+                    return Err(format!(
+                        "refusing ancestor directory {} owned by untrusted uid {} (expected root or uid {euid})",
+                        anc.display(),
+                        dmeta.uid()
+                    ));
+                }
+                let mode = dmeta.permissions().mode();
+                let is_root_sticky = dmeta.uid() == 0 && (mode & 0o1000 != 0);
+                if (mode & 0o002 != 0 && !is_root_sticky)
+                    || (mode & 0o020 != 0
+                        && !is_root_sticky
+                        && dmeta.gid() != 0
+                        && dmeta.gid() != egid)
+                {
+                    return Err(format!(
+                        "refusing unsafe writable ancestor directory {} (mode {:04o})",
+                        anc.display(),
+                        mode & 0o7777
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("stat ancestor directory {}: {e}", anc.display()));
+            }
+        }
+        cur = anc.parent();
+    }
+    Ok(())
+}
+
 pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err(format!(
@@ -212,6 +413,8 @@ pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<()
     } else {
         parent.to_path_buf()
     };
+    #[cfg(unix)]
+    validate_ancestor_chain(&check_shared)?;
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -273,7 +476,10 @@ pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<()
                 .create(parent)
                 .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
             #[cfg(unix)]
-            fchmod_private_dir(parent)?;
+            {
+                fchmod_private_dir(parent)?;
+                validate_ancestor_chain(&check_shared)?;
+            }
         }
         Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),
     }

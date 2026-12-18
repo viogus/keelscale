@@ -325,8 +325,9 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
                     public_url = None;
                 } else {
-                    super::validate_public_url(&raw)
-                        .map_err(|e| CliParseError::invalid(format!("error: {e}\n\n{CONTROL_HELP}")))?;
+                    super::validate_public_url(&raw).map_err(|e| {
+                        CliParseError::invalid(format!("error: {e}\n\n{CONTROL_HELP}"))
+                    })?;
                     public_url = Some(raw);
                 }
             }

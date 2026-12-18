@@ -46,6 +46,14 @@ use util::NoopCapDev;
 pub use util::{DisplayExt, DisplayToDebug, OptionExt, ResultExt};
 pub use wake_device::AsyncWakeDevice;
 
+/// Default per-poll receive packet budget preventing an inbound packet flood from monopolizing
+/// a single async executor turn or starving pending `drain_tcp_closes` reclamation.
+pub const DEFAULT_INGRESS_BUDGET: usize = 128;
+
+/// Threshold of queued aborted/closed TCP sockets in `pending_tcp_closes` that triggers an
+/// immediate mid-ingress `reap_closed_pending_tcp` pass during SYN floods.
+const PENDING_CLOSE_MID_POLL_REAP_THRESHOLD: usize = 64;
+
 /// Maximum delay from an rx-empty consumer socket reaching Closed to reclamation.
 const ORPHAN_SWEEP_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(100);
 
@@ -142,7 +150,7 @@ impl Netstack {
         };
 
         Netstack {
-            ingress_budget: None,
+            ingress_budget: Some(DEFAULT_INGRESS_BUDGET),
             ingress_budget_exhausted: false,
             metrics: Metrics::new(),
             targeted_replay: targeted_replay::TargetedReplay::from_env(now),
@@ -514,6 +522,11 @@ impl Netstack {
                             changed = true;
                             changed_this_iter = true;
                             self.pump_tcp_accept();
+                            if self.pending_tcp_closes.len()
+                                >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD
+                            {
+                                self.reap_closed_pending_tcp();
+                            }
 
                             tracing::trace!("socket state changed");
                         }
@@ -633,6 +646,9 @@ impl Netstack {
                     processed = true;
                     changed = true;
                     self.pump_tcp_accept();
+                    if self.pending_tcp_closes.len() >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD {
+                        self.reap_closed_pending_tcp();
+                    }
                     tracing::trace!("socket state changed");
                 }
             }

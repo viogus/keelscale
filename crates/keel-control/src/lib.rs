@@ -23,6 +23,8 @@ use crate::{
 };
 
 #[forbid(unsafe_code)]
+mod admission;
+#[forbid(unsafe_code)]
 pub mod cli;
 #[forbid(unsafe_code)]
 pub mod manifest;
@@ -34,12 +36,17 @@ pub mod policy;
 pub mod server;
 #[forbid(unsafe_code)]
 pub mod state;
+#[forbid(unsafe_code)]
+mod state_helpers;
 pub mod sys;
 #[forbid(unsafe_code)]
 pub mod tls;
 #[forbid(unsafe_code)]
 pub mod wire;
 
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod security_tests;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests;
@@ -233,6 +240,8 @@ pub(crate) struct RunningControlHandle {
     pub(crate) state: Arc<state::ControlState>,
     #[cfg(test)]
     pub(crate) session_sem: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    pub(crate) dynamic_session_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) join: tokio::task::JoinHandle<Result<(), String>>,
 }
@@ -358,22 +367,59 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
             return;
         };
         let mut sd = auth_sync_shutdown;
+        let mut retry_delay: Option<Duration> = None;
         loop {
-            tokio::select! {
+            let should_sync = tokio::select! {
                 _ = sd.changed() => {
                     if *sd.borrow() {
                         return;
                     }
+                    false
                 }
-                () = auth_sync_state.auth_keys_notifier().notified() => {
-                    let keys = auth_sync_state.authorized_node_keys();
-                    if let Err(err) = sync_authorized_keys_file(&out_path, &keys, pid_file.as_deref()) {
-                        tracing::error!(
-                            path = %out_path.display(),
-                            error = %err,
-                            "failed to refresh --authorized-keys-out"
-                        );
+                () = auth_sync_state.auth_keys_notifier().notified() => true,
+                () = async {
+                    match retry_delay {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
                     }
+                } => true,
+            };
+            if !should_sync {
+                continue;
+            }
+            let keys = auth_sync_state.authorized_node_keys();
+            let out_clone = out_path.clone();
+            let pid_clone = pid_file.clone();
+            let sync_res = tokio::task::spawn_blocking(move || {
+                sync_authorized_keys_file(&out_clone, &keys, pid_clone.as_deref())
+            })
+            .await;
+            match sync_res {
+                Ok(Ok(())) => {
+                    auth_sync_state.set_auth_keys_healthy(true);
+                    retry_delay = None;
+                }
+                Ok(Err(err)) => {
+                    auth_sync_state.set_auth_keys_healthy(false);
+                    let next_d = retry_delay
+                        .map(|d| (d * 2).min(Duration::from_secs(30)))
+                        .unwrap_or(Duration::from_secs(1));
+                    retry_delay = Some(next_d);
+                    tracing::error!(
+                        path = %out_path.display(),
+                        retry_in_secs = next_d.as_secs(),
+                        error = %err,
+                        "failed to refresh --authorized-keys-out; scheduled retry"
+                    );
+                }
+                Err(join_err) => {
+                    auth_sync_state.set_auth_keys_healthy(false);
+                    retry_delay = Some(Duration::from_secs(5));
+                    tracing::error!(
+                        path = %out_path.display(),
+                        error = %join_err,
+                        "authorized-keys sync worker panicked; scheduled retry"
+                    );
                 }
             }
         }
@@ -403,6 +449,8 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
     let pools = server::ConnectionPools::new();
     #[cfg(test)]
     let test_session_sem = Arc::clone(&pools.session_sem);
+    #[cfg(test)]
+    let test_dynamic_session_sem = Arc::clone(&pools.dynamic_session_sem);
     let accept_state = Arc::clone(&state_for_tasks);
     let accept_shutdown = shutdown_rx;
     let join = tokio::spawn(async move {
@@ -427,6 +475,8 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
         state,
         #[cfg(test)]
         session_sem: test_session_sem,
+        #[cfg(test)]
+        dynamic_session_sem: test_dynamic_session_sem,
         shutdown_tx,
         join,
     })
@@ -542,12 +592,14 @@ async fn watch_control_reloads(
             continue;
         }
 
-        match load_manifest_file(&manifest_path) {
-            Ok((validated, stamp)) => {
+        let load_path = manifest_path.clone();
+        let loaded = tokio::task::spawn_blocking(move || load_manifest_file(&load_path)).await;
+        match loaded {
+            Ok(Ok((validated, stamp))) => {
                 let nodes_len = validated.nodes.len();
                 let acls_len = validated.raw.acls.len();
                 let grants_len = validated.raw.grants.len();
-                match state.reload_manifest(validated) {
+                match state.reload_manifest_async(validated).await {
                     Ok(()) => {
                         last_manifest_stamp = stamp;
                         tracing::info!(
@@ -567,11 +619,18 @@ async fn watch_control_reloads(
                     }
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 tracing::error!(
                     path = %manifest_path.display(),
                     error = %err,
                     "invalid tailnet manifest on reload; retaining previous active manifest"
+                );
+            }
+            Err(join_err) => {
+                tracing::error!(
+                    path = %manifest_path.display(),
+                    error = %join_err,
+                    "manifest reload worker panicked; retaining previous active manifest"
                 );
             }
         }

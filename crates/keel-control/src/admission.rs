@@ -1,0 +1,925 @@
+//! Bounded connection admission, per-IP/prefix-64 token-bucket rate limiting, grace-protected
+//! stage eviction (`preauth` and `unauth-h2`), single-flight unauthenticated RPC gating,
+//! static-reserved authenticated session quotas, and per-`MachinePublicKey` session limits.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use ts_keys::MachinePublicKey;
+
+use crate::sys::{MAX_HANDSHAKES_PER_IP, MAX_SESSIONS_PER_IP, MAX_UNAUTH_H2_PER_IP};
+
+use super::state::PreflightAuth;
+
+pub const MAX_PREAUTH_HANDSHAKES: usize = 512;
+pub(crate) const MAX_PREAUTH_HARD_INFLIGHT: usize = 640;
+pub const MAX_UNAUTH_H2_SESSIONS: usize = 512;
+pub(crate) const MAX_UNAUTH_H2_HARD_INFLIGHT: usize = 640;
+pub const MAX_ACTIVE_NOISE_SESSIONS: usize = 1024;
+/// Dedicated authenticated Noise HTTP/2 slots reserved exclusively for declarative static
+/// `tailnet.hujson` nodes so dynamic `bootstrap_keys` enrollments (`<= 896`) can never starve
+/// static infrastructure nodes.
+pub const STATIC_RESERVED_NOISE_SESSIONS: usize = 128;
+pub const MAX_DYNAMIC_NOISE_SESSIONS: usize =
+    MAX_ACTIVE_NOISE_SESSIONS - STATIC_RESERVED_NOISE_SESSIONS;
+pub const MAX_SESSIONS_PER_MACHINE: usize = 4;
+pub const HARD_MAX_SESSIONS_PER_MACHINE: usize = 8;
+/// Tight body size cap (`32 KiB`) enforced while a Noise HTTP/2 connection is still in the
+/// unauthenticated quarantine stage (upgraded to `256 KiB` once authenticated).
+pub const MAX_UNAUTH_RPC_BODY_BYTES: usize = 32 * 1024;
+/// Global concurrent unauthenticated RPC body budget (`512 * 32 KiB = 16 MiB` total RAM ceiling).
+pub const MAX_CONCURRENT_UNAUTH_BODY_READS: usize = 512;
+/// Minimum grace window (`1.5s`) during which a newly admitted single-connection `/64` bucket
+/// cannot be evicted by other single-connection `/64` buckets, defeating `/48` handshake churn DoS
+/// while still evicting multi-connection buckets immediately and stalled connections after `1.5s`.
+pub const MIN_STAGE_EVICT_GRACE: Duration = Duration::from_millis(1500);
+pub const MAX_UNAUTH_FAILURES_PER_CONN: u8 = 2;
+
+const MAX_TRACKED_IP_BUCKETS: usize = 4096;
+const BUCKET_IDLE_TTL: Duration = Duration::from_secs(60);
+const PREAUTH_BURST_PER_IP: u32 = 48;
+const PREAUTH_REFILL_PER_SEC: u32 = 16;
+const UNAUTH_H2_BURST_PER_IP: u32 = 16;
+const UNAUTH_H2_REFILL_PER_SEC: u32 = 4;
+const BUCKET_WARN_INTERVAL_SECS: u64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IpBucket {
+    V4([u8; 4]),
+    V6Prefix64([u8; 8]),
+}
+
+impl IpBucket {
+    pub(crate) fn from_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4.octets()),
+            IpAddr::V6(v6) => {
+                let oct = v6.octets();
+                let mut pfx = [0u8; 8];
+                pfx.copy_from_slice(&oct[..8]);
+                Self::V6Prefix64(pfx)
+            }
+        }
+    }
+}
+
+struct BucketEntry {
+    active: usize,
+    millitokens: u64,
+    last_refill: Instant,
+}
+
+#[derive(Default)]
+struct HandshakeLimiterInner {
+    per_bucket: HashMap<IpBucket, BucketEntry>,
+    dropped_total: u64,
+    last_warn: Option<Instant>,
+}
+
+pub(crate) struct HandshakeRateLimiter {
+    limit: usize,
+    max_millitokens: u64,
+    refill_per_sec: u32,
+    label: &'static str,
+    inner: Mutex<HandshakeLimiterInner>,
+}
+
+pub(crate) struct BucketGuard {
+    limiter: Arc<HandshakeRateLimiter>,
+    bucket: IpBucket,
+}
+
+impl Drop for BucketGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .limiter
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove_now = if let Some(entry) = g.per_bucket.get_mut(&self.bucket) {
+            entry.active = entry.active.saturating_sub(1);
+            entry.active == 0
+                && (self.limiter.refill_per_sec == 0
+                    || entry.millitokens >= self.limiter.max_millitokens)
+        } else {
+            false
+        };
+        if remove_now {
+            g.per_bucket.remove(&self.bucket);
+        }
+    }
+}
+
+impl HandshakeRateLimiter {
+    pub(crate) fn new(limit: usize, label: &'static str) -> Self {
+        Self::with_token_bucket(limit, 0, 0, label)
+    }
+
+    pub(crate) fn with_token_bucket(
+        limit: usize,
+        burst: u32,
+        refill_per_sec: u32,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            limit,
+            max_millitokens: u64::from(burst).saturating_mul(1000),
+            refill_per_sec,
+            label,
+            inner: Mutex::new(HandshakeLimiterInner::default()),
+        }
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<BucketGuard> {
+        self.try_acquire_at(peer_ip, Instant::now())
+    }
+
+    pub(crate) fn try_acquire_at(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        now: Instant,
+    ) -> Option<BucketGuard> {
+        let bucket = IpBucket::from_ip(peer_ip);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if !g.per_bucket.contains_key(&bucket) && g.per_bucket.len() >= MAX_TRACKED_IP_BUCKETS {
+            g.per_bucket.retain(|_, st| {
+                st.active > 0 || now.saturating_duration_since(st.last_refill) < BUCKET_IDLE_TTL
+            });
+            if g.per_bucket.len() >= MAX_TRACKED_IP_BUCKETS {
+                // Evict the stalest idle bucket (oldest `last_refill`) rather than arbitrary hash order.
+                if let Some(idle_key) = g
+                    .per_bucket
+                    .iter()
+                    .filter(|(_, st)| st.active == 0)
+                    .min_by_key(|(_, st)| st.last_refill)
+                    .map(|(&k, _)| k)
+                {
+                    g.per_bucket.remove(&idle_key);
+                } else {
+                    Self::note_drop(&mut g, peer_ip, self.limit, self.label, now);
+                    return None;
+                }
+            }
+        }
+
+        let max_mt = self.max_millitokens;
+        let refill_rate = self.refill_per_sec;
+        let limit = self.limit;
+        let entry = g.per_bucket.entry(bucket).or_insert(BucketEntry {
+            active: 0,
+            millitokens: max_mt,
+            last_refill: now,
+        });
+
+        if refill_rate > 0 {
+            let raw_elapsed = now.saturating_duration_since(entry.last_refill);
+            let raw_ms = raw_elapsed.as_millis();
+            let elapsed_ms = raw_ms.min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = elapsed_ms.saturating_mul(u64::from(refill_rate));
+                entry.millitokens = entry.millitokens.saturating_add(added).min(max_mt);
+                if entry.millitokens >= max_mt || raw_ms >= 60_000 {
+                    entry.last_refill = now;
+                } else {
+                    entry.last_refill += Duration::from_millis(elapsed_ms);
+                }
+            }
+        }
+
+        let over_concurrent = entry.active >= limit;
+        let over_rate = refill_rate > 0 && entry.millitokens < 1000;
+        if over_concurrent || over_rate {
+            let drop_idle = entry.active == 0 && (refill_rate == 0 || entry.millitokens >= max_mt);
+            if drop_idle {
+                g.per_bucket.remove(&bucket);
+            }
+            Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+            return None;
+        }
+
+        if refill_rate > 0 {
+            entry.millitokens -= 1000;
+        }
+        entry.active += 1;
+        Some(BucketGuard {
+            limiter: Arc::clone(self),
+            bucket,
+        })
+    }
+
+    fn note_drop(
+        g: &mut HandshakeLimiterInner,
+        peer_ip: IpAddr,
+        limit: usize,
+        label: &'static str,
+        now: Instant,
+    ) {
+        g.dropped_total = g.dropped_total.saturating_add(1);
+        let should_warn = g.last_warn.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_secs(BUCKET_WARN_INTERVAL_SECS)
+        });
+        if should_warn {
+            g.last_warn = Some(now);
+            tracing::warn!(
+                %peer_ip,
+                dropped_total = g.dropped_total,
+                limit,
+                stage = label,
+                "rate-limited TS2021 control connections from IP bucket"
+            );
+        }
+    }
+}
+
+struct StageSlotEntry {
+    bucket: IpBucket,
+    is_loopback: bool,
+    inserted_at: Instant,
+    cancel_tx: watch::Sender<bool>,
+}
+
+struct EvictingPoolInner {
+    next_id: u64,
+    slots: BTreeMap<u64, StageSlotEntry>,
+    bucket_counts: HashMap<IpBucket, usize>,
+    evicted_total: u64,
+    last_warn: Option<Instant>,
+}
+
+/// Bounded unauthenticated stage admission pool (`preauth` and `unauth-h2`) that prevents BOTH
+/// distributed `/64` slot-holding DoS and `/48` rapid-eviction churn:
+/// 1. Acquires `hard_sem` *before* `ip_limiter` so FD-backstop saturation never burns per-IP tokens.
+/// 2. When `live_capacity` is full, evicts the oldest multi-connection bucket (`count > 1`) first;
+///    otherwise evicts the oldest slot that has exceeded [`MIN_STAGE_EVICT_GRACE`] (`1.5s`),
+///    protecting fresh `< 1.5s` in-flight TLS/`Noise_IK` handshakes from rapid churn (while always
+///    admitting loopback `127.0.0.1`/`[::1]` health/admin probes).
+pub(crate) struct EvictingStagePool {
+    live_capacity: usize,
+    hard_sem: Arc<Semaphore>,
+    label: &'static str,
+    inner: Mutex<EvictingPoolInner>,
+}
+
+pub(crate) struct StageCancelRx(watch::Receiver<bool>);
+
+impl StageCancelRx {
+    pub(crate) async fn cancelled(&mut self) {
+        if *self.0.borrow() {
+            return;
+        }
+        while self.0.changed().await.is_ok() {
+            if *self.0.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+pub(crate) struct StageSlotGuard {
+    pool: Arc<EvictingStagePool>,
+    slot_id: u64,
+    _hard_permit: OwnedSemaphorePermit,
+    _ip_guard: BucketGuard,
+}
+
+impl Drop for StageSlotGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .pool
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(removed) = g.slots.remove(&self.slot_id)
+            && let Some(cnt) = g.bucket_counts.get_mut(&removed.bucket)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                g.bucket_counts.remove(&removed.bucket);
+            }
+        }
+    }
+}
+
+impl EvictingStagePool {
+    pub(crate) fn new(live_capacity: usize, hard_inflight: usize, label: &'static str) -> Self {
+        Self {
+            live_capacity: live_capacity.max(1),
+            hard_sem: Arc::new(Semaphore::new(hard_inflight.max(live_capacity).max(1))),
+            label,
+            inner: Mutex::new(EvictingPoolInner {
+                next_id: 1,
+                slots: BTreeMap::new(),
+                bucket_counts: HashMap::new(),
+                evicted_total: 0,
+                last_warn: None,
+            }),
+        }
+    }
+
+    pub(crate) fn try_acquire(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        ip_limiter: &Arc<HandshakeRateLimiter>,
+    ) -> Option<(StageSlotGuard, StageCancelRx)> {
+        self.try_acquire_at(peer_ip, ip_limiter, Instant::now())
+    }
+
+    pub(crate) fn try_acquire_at(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        ip_limiter: &Arc<HandshakeRateLimiter>,
+        now: Instant,
+    ) -> Option<(StageSlotGuard, StageCancelRx)> {
+        // Acquire `hard_sem` BEFORE `ip_limiter` so hitting the FD backstop never consumes
+        // legitimate clients' per-IP token-bucket allowance.
+        let hard_permit = Arc::clone(&self.hard_sem).try_acquire_owned().ok()?;
+        let ip_guard = ip_limiter.try_acquire_at(peer_ip, now)?;
+        let is_loopback = peer_ip.to_canonical().is_loopback();
+        let bucket = IpBucket::from_ip(peer_ip);
+        let (slot_id, cancel_rx, evicted_tx) = {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut victim_cancel = None;
+            if g.slots.len() >= self.live_capacity {
+                let multi_non_loop = g.slots.iter().find_map(|(&id, entry)| {
+                    (!entry.is_loopback
+                        && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
+                        .then_some(id)
+                });
+                let multi_any = multi_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1).then_some(id)
+                    })
+                });
+                let aged_non_loop = multi_any.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && now.saturating_duration_since(entry.inserted_at)
+                                >= MIN_STAGE_EVICT_GRACE)
+                            .then_some(id)
+                    })
+                });
+                let aged_any = aged_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (now.saturating_duration_since(entry.inserted_at) >= MIN_STAGE_EVICT_GRACE)
+                            .then_some(id)
+                    })
+                });
+                let loopback_emergency = if aged_any.is_none() && is_loopback {
+                    g.slots
+                        .iter()
+                        .find_map(|(&id, entry)| (!entry.is_loopback).then_some(id))
+                        .or_else(|| g.slots.keys().next().copied())
+                } else {
+                    None
+                };
+                let Some(vid) = aged_any.or(loopback_emergency) else {
+                    // All live slots belong to distinct single-connection buckets still within
+                    // their 1.5s handshake grace window; drop incoming churn instead of killing
+                    // in-flight handshakes.
+                    return None;
+                };
+                if let Some(evicted) = g.slots.remove(&vid) {
+                    if let Some(cnt) = g.bucket_counts.get_mut(&evicted.bucket) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            g.bucket_counts.remove(&evicted.bucket);
+                        }
+                    }
+                    g.evicted_total = g.evicted_total.saturating_add(1);
+                    let should_warn = g.last_warn.is_none_or(|t| {
+                        now.saturating_duration_since(t)
+                            >= Duration::from_secs(BUCKET_WARN_INTERVAL_SECS)
+                    });
+                    if should_warn {
+                        g.last_warn = Some(now);
+                        tracing::warn!(
+                            stage = self.label,
+                            live_capacity = self.live_capacity,
+                            evicted_total = g.evicted_total,
+                            "evicted oldest stalled unauthenticated control connection under pool pressure"
+                        );
+                    }
+                    victim_cancel = Some(evicted.cancel_tx);
+                }
+            }
+            let id = g.next_id;
+            g.next_id = g.next_id.wrapping_add(1);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            g.slots.insert(
+                id,
+                StageSlotEntry {
+                    bucket,
+                    is_loopback,
+                    inserted_at: now,
+                    cancel_tx,
+                },
+            );
+            *g.bucket_counts.entry(bucket).or_insert(0) += 1;
+            (id, cancel_rx, victim_cancel)
+        };
+        if let Some(tx) = evicted_tx {
+            tx.send_replace(true);
+        }
+        Some((
+            StageSlotGuard {
+                pool: Arc::clone(self),
+                slot_id,
+                _hard_permit: hard_permit,
+                _ip_guard: ip_guard,
+            },
+            StageCancelRx(cancel_rx),
+        ))
+    }
+}
+
+struct MachineSlotState {
+    inflight_total: usize,
+    active_slots: BTreeMap<u64, watch::Sender<bool>>,
+}
+
+struct MachineLimiterInner {
+    next_id: u64,
+    by_machine: HashMap<MachinePublicKey, MachineSlotState>,
+}
+
+/// Per-`MachinePublicKey` quota for authenticated Noise HTTP/2 connections so no single valid
+/// machine can exhaust `MAX_ACTIVE_NOISE_SESSIONS` (`1024`) across multiple `/64`s.
+pub(crate) struct MachineSessionLimiter {
+    max_active: usize,
+    hard_max_inflight: usize,
+    inner: Mutex<MachineLimiterInner>,
+}
+
+pub(crate) struct MachineReservation {
+    limiter: Arc<MachineSessionLimiter>,
+    machine_key: MachinePublicKey,
+    activated: bool,
+}
+
+impl Drop for MachineReservation {
+    fn drop(&mut self) {
+        if self.activated {
+            return;
+        }
+        let mut g = self
+            .limiter
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+            st.inflight_total = st.inflight_total.saturating_sub(1);
+            st.inflight_total == 0 && st.active_slots.is_empty()
+        } else {
+            false
+        };
+        if remove {
+            g.by_machine.remove(&self.machine_key);
+        }
+    }
+}
+
+pub(crate) struct MachineSessionGuard {
+    limiter: Arc<MachineSessionLimiter>,
+    machine_key: MachinePublicKey,
+    slot_id: u64,
+}
+
+impl Drop for MachineSessionGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .limiter
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+            st.active_slots.remove(&self.slot_id);
+            st.inflight_total = st.inflight_total.saturating_sub(1);
+            st.inflight_total == 0 && st.active_slots.is_empty()
+        } else {
+            false
+        };
+        if remove {
+            g.by_machine.remove(&self.machine_key);
+        }
+    }
+}
+
+impl MachineSessionLimiter {
+    pub(crate) fn new(max_active: usize, hard_max_inflight: usize) -> Self {
+        Self {
+            max_active: max_active.max(1),
+            hard_max_inflight: hard_max_inflight.max(max_active).max(1),
+            inner: Mutex::new(MachineLimiterInner {
+                next_id: 1,
+                by_machine: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn try_reserve(
+        self: &Arc<Self>,
+        machine_key: MachinePublicKey,
+    ) -> Option<MachineReservation> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = g
+            .by_machine
+            .entry(machine_key)
+            .or_insert_with(|| MachineSlotState {
+                inflight_total: 0,
+                active_slots: BTreeMap::new(),
+            });
+        if st.inflight_total >= self.hard_max_inflight {
+            tracing::warn!(
+                %machine_key,
+                hard_max = self.hard_max_inflight,
+                "per-machine authenticated Noise HTTP/2 hard in-flight session cap reached"
+            );
+            return None;
+        }
+        st.inflight_total += 1;
+        Some(MachineReservation {
+            limiter: Arc::clone(self),
+            machine_key,
+            activated: false,
+        })
+    }
+}
+
+impl MachineReservation {
+    pub(crate) fn activate(mut self, cancel_tx: watch::Sender<bool>) -> MachineSessionGuard {
+        self.activated = true;
+        let (slot_id, evicted_tx) = {
+            let mut g = self
+                .limiter
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = g.next_id;
+            g.next_id = g.next_id.wrapping_add(1);
+            let mut evicted = None;
+            if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+                while st.active_slots.len() >= self.limiter.max_active {
+                    let Some(oldest_id) = st.active_slots.keys().next().copied() else {
+                        break;
+                    };
+                    if let Some(tx) = st.active_slots.remove(&oldest_id) {
+                        evicted = Some(tx);
+                        break;
+                    }
+                }
+                st.active_slots.insert(id, cancel_tx);
+            }
+            (id, evicted)
+        };
+        if let Some(tx) = evicted_tx {
+            tx.send_replace(true);
+        }
+        MachineSessionGuard {
+            limiter: Arc::clone(&self.limiter),
+            machine_key: self.machine_key,
+            slot_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectionPools {
+    pub(crate) preauth_pool: Arc<EvictingStagePool>,
+    pub(crate) preauth_ip_limiter: Arc<HandshakeRateLimiter>,
+    pub(crate) unauth_h2_pool: Arc<EvictingStagePool>,
+    pub(crate) unauth_h2_ip_limiter: Arc<HandshakeRateLimiter>,
+    pub(crate) unauth_body_sem: Arc<Semaphore>,
+    pub(crate) session_sem: Arc<Semaphore>,
+    pub(crate) dynamic_session_sem: Arc<Semaphore>,
+    pub(crate) session_ip_limiter: Arc<HandshakeRateLimiter>,
+    pub(crate) machine_limiter: Arc<MachineSessionLimiter>,
+}
+
+impl ConnectionPools {
+    pub(crate) fn new() -> Self {
+        Self {
+            preauth_pool: Arc::new(EvictingStagePool::new(
+                MAX_PREAUTH_HANDSHAKES,
+                MAX_PREAUTH_HARD_INFLIGHT,
+                "preauth",
+            )),
+            preauth_ip_limiter: Arc::new(HandshakeRateLimiter::with_token_bucket(
+                MAX_HANDSHAKES_PER_IP,
+                PREAUTH_BURST_PER_IP,
+                PREAUTH_REFILL_PER_SEC,
+                "preauth",
+            )),
+            unauth_h2_pool: Arc::new(EvictingStagePool::new(
+                MAX_UNAUTH_H2_SESSIONS,
+                MAX_UNAUTH_H2_HARD_INFLIGHT,
+                "unauth-h2",
+            )),
+            unauth_h2_ip_limiter: Arc::new(HandshakeRateLimiter::with_token_bucket(
+                MAX_UNAUTH_H2_PER_IP,
+                UNAUTH_H2_BURST_PER_IP,
+                UNAUTH_H2_REFILL_PER_SEC,
+                "unauth-h2",
+            )),
+            unauth_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UNAUTH_BODY_READS)),
+            session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
+            dynamic_session_sem: Arc::new(Semaphore::new(MAX_DYNAMIC_NOISE_SESSIONS)),
+            session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
+                MAX_SESSIONS_PER_IP,
+                "authed-noise-h2",
+            )),
+            machine_limiter: Arc::new(MachineSessionLimiter::new(
+                MAX_SESSIONS_PER_MACHINE,
+                HARD_MAX_SESSIONS_PER_MACHINE,
+            )),
+        }
+    }
+}
+
+enum ConnPermitStage {
+    Unauthed {
+        _unauth_slot: StageSlotGuard,
+    },
+    Authed {
+        _session_permit: OwnedSemaphorePermit,
+        _dynamic_permit: Option<OwnedSemaphorePermit>,
+        _session_ip_guard: BucketGuard,
+        _machine_guard: MachineSessionGuard,
+    },
+    Closed,
+}
+
+pub(crate) enum AuthReservation {
+    AlreadyAuthed,
+    Reserved {
+        session_permit: OwnedSemaphorePermit,
+        dynamic_permit: Option<OwnedSemaphorePermit>,
+        session_ip_guard: BucketGuard,
+        machine_res: MachineReservation,
+    },
+}
+
+struct GateInner {
+    stage: ConnPermitStage,
+    unauth_rpc_inflight: bool,
+    failed_attempts: u8,
+}
+
+/// Per-connection lifecycle and single-flight unauthenticated RPC gate for post-`101` Noise HTTP/2.
+///
+/// Guarantees:
+/// - At most **one** unauthenticated RPC can execute at a time on an unauthenticated connection
+///   (defeating HTTP/2 stream-multiplexed memory & reservation amplification).
+/// - After [`MAX_UNAUTH_FAILURES_PER_CONN`] (`2`) failed auth attempts, signals immediate H2 close.
+/// - [`Self::close_on_disconnect`] immediately drops the held stage permit (`_unauth_slot` or
+///   `_session_permit`) when `handle_outer_stream` exits so detached Hyper stream tasks can never
+///   pin `hard_sem` or late-promote a closed connection.
+pub(crate) struct ConnAuthTracker {
+    peer_ip: IpAddr,
+    client_machine_key: MachinePublicKey,
+    authed: AtomicBool,
+    authed_cancel_tx: watch::Sender<bool>,
+    gate: Mutex<GateInner>,
+    unauth_body_sem: Arc<Semaphore>,
+    session_sem: Arc<Semaphore>,
+    dynamic_session_sem: Arc<Semaphore>,
+    session_ip_limiter: Arc<HandshakeRateLimiter>,
+    machine_limiter: Arc<MachineSessionLimiter>,
+}
+
+pub(crate) enum RpcFlightTicket {
+    AlreadyAuthed,
+    Unauthed {
+        tracker: Arc<ConnAuthTracker>,
+        _body_permit: Option<OwnedSemaphorePermit>,
+        succeeded: bool,
+    },
+}
+
+impl RpcFlightTicket {
+    pub(crate) fn mark_succeeded(&mut self) {
+        if let Self::Unauthed { succeeded, .. } = self {
+            *succeeded = true;
+        }
+    }
+}
+
+impl Drop for RpcFlightTicket {
+    fn drop(&mut self) {
+        if let Self::Unauthed {
+            tracker, succeeded, ..
+        } = self
+        {
+            tracker.finish_unauth_rpc(*succeeded);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnauthFlightReject {
+    BusyOrClosed,
+    BodyBudgetExhausted,
+}
+
+impl ConnAuthTracker {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        peer_ip: IpAddr,
+        client_machine_key: MachinePublicKey,
+        unauth_slot: StageSlotGuard,
+        authed_cancel_tx: watch::Sender<bool>,
+        pools: &ConnectionPools,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            peer_ip,
+            client_machine_key,
+            authed: AtomicBool::new(false),
+            authed_cancel_tx,
+            gate: Mutex::new(GateInner {
+                stage: ConnPermitStage::Unauthed {
+                    _unauth_slot: unauth_slot,
+                },
+                unauth_rpc_inflight: false,
+                failed_attempts: 0,
+            }),
+            unauth_body_sem: Arc::clone(&pools.unauth_body_sem),
+            session_sem: Arc::clone(&pools.session_sem),
+            dynamic_session_sem: Arc::clone(&pools.dynamic_session_sem),
+            session_ip_limiter: Arc::clone(&pools.session_ip_limiter),
+            machine_limiter: Arc::clone(&pools.machine_limiter),
+        })
+    }
+
+    pub(crate) fn is_authed(&self) -> bool {
+        self.authed.load(Ordering::Acquire)
+    }
+
+    /// Acquire the single-flight unauthenticated RPC ticket (and optional `32 KiB` body memory
+    /// permit from the global `16 MiB` unauth budget) if this connection is not yet authenticated.
+    pub(crate) fn begin_rpc(
+        self: &Arc<Self>,
+        needs_body_budget: bool,
+    ) -> Result<RpcFlightTicket, UnauthFlightReject> {
+        if self.is_authed() {
+            let g = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(g.stage, ConnPermitStage::Closed) {
+                return Err(UnauthFlightReject::BusyOrClosed);
+            }
+            return Ok(RpcFlightTicket::AlreadyAuthed);
+        }
+
+        let body_permit = if needs_body_budget {
+            let Ok(p) = Arc::clone(&self.unauth_body_sem).try_acquire_owned() else {
+                return Err(UnauthFlightReject::BodyBudgetExhausted);
+            };
+            Some(p)
+        } else {
+            None
+        };
+
+        let mut g = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match g.stage {
+            ConnPermitStage::Authed { .. } => Ok(RpcFlightTicket::AlreadyAuthed),
+            ConnPermitStage::Closed => Err(UnauthFlightReject::BusyOrClosed),
+            ConnPermitStage::Unauthed { .. } => {
+                if g.unauth_rpc_inflight || g.failed_attempts >= MAX_UNAUTH_FAILURES_PER_CONN {
+                    return Err(UnauthFlightReject::BusyOrClosed);
+                }
+                g.unauth_rpc_inflight = true;
+                Ok(RpcFlightTicket::Unauthed {
+                    tracker: Arc::clone(self),
+                    _body_permit: body_permit,
+                    succeeded: false,
+                })
+            }
+        }
+    }
+
+    fn finish_unauth_rpc(&self, succeeded: bool) {
+        let mut trip_close = false;
+        {
+            let mut g = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.unauth_rpc_inflight = false;
+            if !succeeded && matches!(g.stage, ConnPermitStage::Unauthed { .. }) {
+                g.failed_attempts = g.failed_attempts.saturating_add(1);
+                if g.failed_attempts >= MAX_UNAUTH_FAILURES_PER_CONN {
+                    trip_close = true;
+                }
+            }
+        }
+        if trip_close {
+            self.authed_cancel_tx.send_replace(true);
+        }
+    }
+
+    /// Reserve global (plus dynamic-tier when `tier == PreflightAuth::Dynamic`), per-IP, and
+    /// per-`MachinePublicKey` capacity *after* preflight validation succeeds and *before* mutating
+    /// or persisting control-plane state.
+    pub(crate) fn try_reserve(&self, tier: PreflightAuth) -> Option<AuthReservation> {
+        {
+            let g = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match g.stage {
+                ConnPermitStage::Closed => return None,
+                ConnPermitStage::Authed { .. } => return Some(AuthReservation::AlreadyAuthed),
+                ConnPermitStage::Unauthed { .. } => {}
+            }
+        }
+        let dynamic_permit = match tier {
+            PreflightAuth::Static => None,
+            PreflightAuth::Dynamic => {
+                let Ok(p) = Arc::clone(&self.dynamic_session_sem).try_acquire_owned() else {
+                    tracing::warn!(
+                        "dynamic authenticated Noise HTTP/2 session cap reached (static reserve preserved)"
+                    );
+                    return None;
+                };
+                Some(p)
+            }
+        };
+        let Ok(session_permit) = Arc::clone(&self.session_sem).try_acquire_owned() else {
+            tracing::warn!("active authenticated Noise HTTP/2 session cap reached");
+            return None;
+        };
+        let machine_res = self.machine_limiter.try_reserve(self.client_machine_key)?;
+        let session_ip_guard = self.session_ip_limiter.try_acquire(self.peer_ip)?;
+        Some(AuthReservation::Reserved {
+            session_permit,
+            dynamic_permit,
+            session_ip_guard,
+            machine_res,
+        })
+    }
+
+    pub(crate) fn commit(&self, reservation: AuthReservation) -> bool {
+        let mut g = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match g.stage {
+            ConnPermitStage::Closed => false,
+            ConnPermitStage::Authed { .. } => {
+                self.authed.store(true, Ordering::Release);
+                true
+            }
+            ConnPermitStage::Unauthed { .. } => {
+                if let AuthReservation::Reserved {
+                    session_permit,
+                    dynamic_permit,
+                    session_ip_guard,
+                    machine_res,
+                } = reservation
+                {
+                    let machine_guard = machine_res.activate(self.authed_cancel_tx.clone());
+                    g.stage = ConnPermitStage::Authed {
+                        _session_permit: session_permit,
+                        _dynamic_permit: dynamic_permit,
+                        _session_ip_guard: session_ip_guard,
+                        _machine_guard: machine_guard,
+                    };
+                    self.authed.store(true, Ordering::Release);
+                }
+                true
+            }
+        }
+    }
+
+    /// Immediately release all stage/session permits when the outer H2 connection loop terminates.
+    pub(crate) fn close_on_disconnect(&self) {
+        let mut g = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.stage = ConnPermitStage::Closed;
+        g.unauth_rpc_inflight = false;
+    }
+}

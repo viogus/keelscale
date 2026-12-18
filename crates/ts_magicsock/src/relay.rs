@@ -206,6 +206,10 @@ pub(crate) struct RelayPath {
     answered_addr: Option<SocketAddr>,
     /// Rolling EWMA RTT + 8-probe delivery bitmap for this relay endpoint.
     quality: ProbeQuality,
+    /// Set whenever a ping to the active/answered relay target expires past `RELAY_PING_TIMEOUT`
+    /// and cleared on the next confirming pong, so `server_health_for_peer` recognizes stalled
+    /// slots even after `note_ping_sent` has pruned the timed-out entry from `in_flight`.
+    last_probe_timed_out: bool,
     /// When this `RelayPath` entry was installed (used to bound simultaneous cross-server
     /// handshake tie-breaking).
     created_at: Instant,
@@ -228,6 +232,7 @@ impl RelayPath {
             confirmed: None,
             answered_addr: None,
             quality: ProbeQuality::default(),
+            last_probe_timed_out: false,
             created_at: now,
         }
     }
@@ -284,10 +289,12 @@ impl RelayPath {
     pub(crate) fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, now: Instant) -> bool {
         let active_target = self.confirmed.map(|c| c.addr).or(self.answered_addr);
         let quality = &mut self.quality;
+        let last_probe_timed_out = &mut self.last_probe_timed_out;
         self.in_flight.retain(|_, (addr, sent)| {
             let alive = now.saturating_duration_since(*sent) < RELAY_PING_TIMEOUT;
             if !alive && active_target == Some(*addr) {
                 quality.record_loss();
+                *last_probe_timed_out = true;
             }
             alive
         });
@@ -332,6 +339,7 @@ impl RelayPath {
                     latency,
                     trust_until: now + TRUST_DURATION,
                 });
+                self.last_probe_timed_out = false;
                 self.quality.record_pong(latency);
             }
         }
@@ -440,6 +448,33 @@ impl RelayPaths {
         generation: u32,
         now: Instant,
     ) -> bool {
+        // On any honest relay server, a VNI is allocated exclusively to one 2-peer `client_disco`
+        // pair (`[us, peer]`). Refuse cross-peer `(server_disco, vni)` collisions after pruning
+        // expired slots so another peer can never squat or hijack an active `(server_disco, vni)`.
+        let conflicting_peers: Vec<DiscoPublicKey> = self
+            .by_peer
+            .iter()
+            .filter(|(other_peer, slots)| {
+                **other_peer != peer
+                    && slots.iter().any(|s| {
+                        s.endpoint.server_disco == endpoint.server_disco
+                            && s.endpoint.vni == endpoint.vni
+                    })
+            })
+            .map(|(other_peer, _)| *other_peer)
+            .collect();
+        for other_peer in conflicting_peers {
+            self.prune_stale_slots_for_peer(&other_peer, now);
+            if self.by_peer.get(&other_peer).is_some_and(|slots| {
+                slots.iter().any(|s| {
+                    s.endpoint.server_disco == endpoint.server_disco
+                        && s.endpoint.vni == endpoint.vni
+                })
+            }) {
+                return false;
+            }
+        }
+
         if let Some(existing_idx) = self.by_peer.get(&peer).and_then(|slots| {
             slots
                 .iter()
@@ -507,6 +542,7 @@ impl RelayPaths {
     }
 
     /// The peer whose relay handshake is with `server_disco` on `vni`, if any.
+    #[cfg(test)]
     pub(crate) fn peer_for_server(
         &self,
         server_disco: &DiscoPublicKey,
@@ -559,7 +595,8 @@ impl RelayPaths {
     }
 
     /// Disambiguated slot lookup for an inbound relayed `Ping` from `from` on `vni`: prefers a
-    /// slot whose bound/confirmed/advertised address matches `from` before falling back to VNI.
+    /// slot whose confirmed/answered address matches `from`, then advertised `addr_ports`, before
+    /// falling back to VNI.
     pub(crate) fn get_for_inbound_ping(
         &self,
         peer: &DiscoPublicKey,
@@ -567,13 +604,17 @@ impl RelayPaths {
         vni: u32,
     ) -> Option<(&RelayPath, DiscoPublicKey)> {
         let slots = self.by_peer.get(peer)?;
-        let by_addr = slots.iter().find(|p| {
+        let by_bound = slots.iter().find(|p| {
             p.endpoint.vni == vni
-                && (p.confirmed.is_some_and(|c| c.addr == from)
-                    || p.answered_addr == Some(from)
-                    || p.endpoint.addr_ports.contains(&from))
+                && (p.confirmed.is_some_and(|c| c.addr == from) || p.answered_addr == Some(from))
         });
-        let found = by_addr.or_else(|| slots.iter().find(|p| p.endpoint.vni == vni))?;
+        let found = by_bound
+            .or_else(|| {
+                slots
+                    .iter()
+                    .find(|p| p.endpoint.vni == vni && p.endpoint.addr_ports.contains(&from))
+            })
+            .or_else(|| slots.iter().find(|p| p.endpoint.vni == vni))?;
         Some((found, found.endpoint.server_disco))
     }
 
@@ -595,9 +636,13 @@ impl RelayPaths {
                 slots.iter().position(|p| {
                     p.endpoint.vni == vni
                         && (p.confirmed.is_some_and(|c| c.addr == from)
-                            || p.answered_addr == Some(from)
-                            || p.endpoint.addr_ports.contains(&from))
+                            || p.answered_addr == Some(from))
                 })
+            })
+            .or_else(|| {
+                slots
+                    .iter()
+                    .position(|p| p.endpoint.vni == vni && p.endpoint.addr_ports.contains(&from))
             })
             .or_else(|| slots.iter().position(|p| p.endpoint.vni == vni))?;
         Some(&mut slots[idx])
@@ -806,11 +851,12 @@ impl RelayPaths {
                     // ping sent prior to `c.trust_until`, and any post-expiry wake-up ping still
                     // `< RELAY_PING_TIMEOUT`) from an active relay whose pre-expiry refresh or
                     // wake-up ping went unanswered.
-                    let refresh_stalled = slot.in_flight.values().any(|&(to, sent)| {
-                        to == c.addr
-                            && (sent < c.trust_until
-                                || now.saturating_duration_since(sent) >= RELAY_PING_TIMEOUT)
-                    });
+                    let refresh_stalled = slot.last_probe_timed_out
+                        || slot.in_flight.values().any(|&(to, sent)| {
+                            to == c.addr
+                                && (sent < c.trust_until
+                                    || now.saturating_duration_since(sent) >= RELAY_PING_TIMEOUT)
+                        });
                     if refresh_stalled {
                         degraded_or_stalled.push(srv);
                     } else {
@@ -824,9 +870,28 @@ impl RelayPaths {
         (healthy_or_inflight, degraded_or_stalled)
     }
 
+    /// Relay servers currently holding a live (`usable(now).is_some()`) slot for `peer`.
+    pub(crate) fn usable_servers_for_peer(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Vec<DiscoPublicKey> {
+        self.by_peer
+            .get(peer)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .filter(|s| s.usable(now).is_some())
+                    .map(|s| s.endpoint.server_disco)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Make `addrs` on `vni` attribute inbound datagrams to `peer` for `server_disco`'s slot
     /// (replacing any prior addresses recorded for that specific `(peer, server_disco, vni)` slot
-    /// while leaving a parallel racing slot's attribution untouched even on VNI collision).
+    /// while refusing to overwrite any `(addr, vni)` entry actively owned by another peer or
+    /// parallel racing server slot).
     pub(crate) fn set_confirmed_addrs(
         &mut self,
         peer: DiscoPublicKey,
@@ -836,8 +901,30 @@ impl RelayPaths {
     ) {
         self.forget_slot_addrs(&peer, &server_disco, vni);
         for addr in addrs {
+            if addr.port() == 0
+                || addr.ip().is_unspecified()
+                || addr.ip().is_multicast()
+                || crate::local_addrs::is_tailscale_ip(addr.ip())
+            {
+                continue;
+            }
+            if let Some(&(owner_peer, owner_srv)) = self.by_addr_vni.get(&(addr, vni))
+                && (owner_peer != peer || owner_srv != server_disco)
+                && self.get_slot(&owner_peer, &owner_srv, vni).is_some()
+            {
+                continue;
+            }
             self.by_addr_vni.insert((addr, vni), (peer, server_disco));
         }
+    }
+
+    /// Clear all relay slots and `(addr, VNI)` attributions after the underlay socket rebinds to a
+    /// new network/NAT mapping so server-side VNI bindings are freshly established from the new
+    /// socket address.
+    pub(crate) fn clear_on_rebind(&mut self) {
+        self.by_peer.clear();
+        self.by_addr_vni.clear();
+        self.incumbent_slot.clear();
     }
 
     /// Drop a peer's relay paths entirely (it left the netmap, or the caller is tearing it down).
@@ -899,9 +986,10 @@ impl RelayPaths {
         server_disco: &DiscoPublicKey,
         slot_vni: u32,
     ) {
-        self.by_addr_vni.retain(|&(_, vni), (owner_peer, owner_srv)| {
-            !(owner_peer == peer && owner_srv == server_disco && vni == slot_vni)
-        });
+        self.by_addr_vni
+            .retain(|&(_, vni), (owner_peer, owner_srv)| {
+                !(owner_peer == peer && owner_srv == server_disco && vni == slot_vni)
+            });
     }
 
     /// Remove every `(addr, vni)` attribution belonging to `peer`.
@@ -1443,7 +1531,8 @@ mod tests {
     }
 
     #[test]
-    fn colliding_vni_across_two_relay_servers_and_stalled_refresh_classification_and_wire_clamping() {
+    fn colliding_vni_across_two_relay_servers_and_stalled_refresh_classification_and_wire_clamping()
+    {
         let t0 = Instant::now();
         let peer = key(2);
         let addr_a: SocketAddr = "192.0.2.10:40000".parse().unwrap();
@@ -1463,7 +1552,10 @@ mod tests {
         {
             let pa = paths.get_slot_mut(&peer, &key(4), 77).unwrap();
             assert!(pa.note_ping_sent([1u8; 12], addr_a, t0));
-            assert!(pa.note_pong([1u8; 12], t0 + Duration::from_millis(50)).is_some());
+            assert!(
+                pa.note_pong([1u8; 12], t0 + Duration::from_millis(50))
+                    .is_some()
+            );
         }
         paths.set_confirmed_addrs(peer, key(4), [addr_a], 77);
         paths.set_confirmed_addrs(peer, key(8), [addr_b], 77);
@@ -1475,7 +1567,10 @@ mod tests {
         {
             let pa = paths.get_slot_mut(&peer, &key(4), 77).unwrap();
             assert!(pa.note_ping_sent([2u8; 12], addr_a, t_refresh));
-            assert!(pa.note_pong([2u8; 12], t_refresh + Duration::from_millis(50)).is_some());
+            assert!(
+                pa.note_pong([2u8; 12], t_refresh + Duration::from_millis(50))
+                    .is_some()
+            );
         }
         let t_prune = t0 + Duration::from_secs(31);
         paths.prune_stale_slots(t_prune);
@@ -1532,5 +1627,94 @@ mod tests {
             clamped.steady_state_lifetime,
             MAX_RELAY_STEADY_STATE_LIFETIME
         );
+    }
+
+    #[test]
+    fn h2_cross_peer_vni_collision_confirmed_addr_hijack_stalled_timeout_and_rebind_clear() {
+        let t0 = Instant::now();
+        let peer_a = key(2);
+        let peer_b = key(3);
+        let srv_1 = key(9);
+        let srv_2 = key(8);
+        let honest_addr: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let evil_addr: SocketAddr = "198.51.100.20:41641".parse().unwrap();
+
+        let mut paths = RelayPaths::default();
+        let ep_a = RelayServerEndpoint {
+            server_disco: srv_1,
+            client_disco: [key(1), peer_a],
+            lamport_id: 1,
+            vni: 555,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![honest_addr],
+        };
+        assert!(paths.insert_at(peer_a, ep_a, 1, t0));
+
+        // 1. P2-2 / H-2a: Distinct peer_b claiming the SAME `(srv_1, vni = 555)` MUST be rejected!
+        let ep_b_collide_srv = RelayServerEndpoint {
+            server_disco: srv_1,
+            client_disco: [key(1), peer_b],
+            lamport_id: 99,
+            vni: 555,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![evil_addr],
+        };
+        assert!(
+            !paths.insert_at(peer_b, ep_b_collide_srv, 2, t0),
+            "cross-peer duplicate (server_disco, vni) must be rejected while peer_a's slot is live"
+        );
+
+        // 2. Review 2 #3 / H-2b: peer_b uses a DIFFERENT `server_disco = srv_2` with the same
+        // `vni = 555`, then attempts to overwrite `(honest_addr, 555)` in `set_confirmed_addrs`.
+        let ep_b_other_srv = RelayServerEndpoint {
+            server_disco: srv_2,
+            client_disco: [key(1), peer_b],
+            lamport_id: 1,
+            vni: 555,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![evil_addr],
+        };
+        assert!(paths.insert_at(peer_b, ep_b_other_srv, 3, t0));
+        paths.set_confirmed_addrs(peer_a, srv_1, [honest_addr], 555);
+        assert_eq!(paths.peer_for_addr(honest_addr, 555), Some(peer_a));
+
+        // Evil peer tries to register `[evil_addr, honest_addr]` on `vni = 555`: `honest_addr` MUST
+        // stay attributed to `peer_a`!
+        paths.set_confirmed_addrs(peer_b, srv_2, [evil_addr, honest_addr], 555);
+        assert_eq!(
+            paths.peer_for_addr(honest_addr, 555),
+            Some(peer_a),
+            "another peer/server slot must never hijack an active (addr, vni) attribution"
+        );
+        assert_eq!(paths.peer_for_addr(evil_addr, 555), Some(peer_b));
+
+        // 3. Review 2 #7: Confirm `peer_a`'s slot, let `trust_until` lapse, send a wake-up ping that
+        // times out and gets pruned by a subsequent `note_ping_sent` to another address — slot must
+        // still be reported in `degraded_or_stalled` via `last_probe_timed_out`.
+        {
+            let pa = paths.get_slot_mut(&peer_a, &srv_1, 555).unwrap();
+            assert!(pa.note_ping_sent([1u8; 12], honest_addr, t0));
+            assert!(
+                pa.note_pong([1u8; 12], t0 + Duration::from_millis(20))
+                    .is_some()
+            );
+            // Post-expiry wake-up ping at t0 + 7s...
+            assert!(pa.note_ping_sent([2u8; 12], honest_addr, t0 + Duration::from_secs(7)));
+            // Prune `[2u8; 12]` by sending to an alternate addr after `RELAY_PING_TIMEOUT` (t0 + 13s).
+            assert!(pa.note_ping_sent([3u8; 12], evil_addr, t0 + Duration::from_secs(13)));
+        }
+        let (healthy, degraded) =
+            paths.server_health_for_peer(&peer_a, t0 + Duration::from_secs(13));
+        assert!(healthy.is_empty());
+        assert_eq!(degraded, vec![srv_1]);
+
+        // 4. P2-4: `clear_on_rebind` clears all bound slots and `(addr, vni)` attributions.
+        paths.clear_on_rebind();
+        assert!(paths.slots(&peer_a).is_empty());
+        assert_eq!(paths.peer_for_addr(honest_addr, 555), None);
+        assert_eq!(paths.peer_for_addr(evil_addr, 555), None);
     }
 }

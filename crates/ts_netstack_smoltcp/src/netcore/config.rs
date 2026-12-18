@@ -81,6 +81,15 @@ pub struct Config {
     /// tcp_buffer_size` allocation, so a large backlog × the buffer size is the worst-case pin.
     pub tcp_listen_backlog: usize,
 
+    /// Global ceiling on total not-yet-accepted TCP connections (half-open `SYN-RECEIVED` +
+    /// established-but-unaccepted) summed across *all* active TCP listeners on this stack.
+    ///
+    /// Caps aggregate memory pinned by multi-port SYN floods (e.g. when up to 1,024 on-demand
+    /// forwarder listeners exist simultaneously, preventing `1,024 × tcp_listen_backlog × 2 ×
+    /// tcp_buffer_size` multi-GiB expansion before application `accept()` backpressure runs).
+    /// Defaults to `512` (treated as `>= 1`).
+    pub max_unaccepted_tcp_sockets: usize,
+
     /// The default size of buffer allocated for each raw socket.
     pub raw_buffer_size: usize,
     /// The default number of pending messages supported for each raw socket.
@@ -104,6 +113,7 @@ impl Default for Config {
             tcp_keep_alive_interval: Some(Duration::from_secs(60)),
             tcp_timeout: Some(Duration::from_secs(120)),
             tcp_listen_backlog: 128,
+            max_unaccepted_tcp_sockets: 512,
 
             raw_buffer_size: 1024 * 4,
             raw_message_count: 32,

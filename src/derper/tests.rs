@@ -62,6 +62,11 @@ impl TempDirGuard {
         let path = std::env::temp_dir().join(format!("{prefix}_{}_{n}", std::process::id()));
         drop(fs::remove_dir_all(&path));
         fs::create_dir_all(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self { path }
     }
 }
@@ -81,6 +86,12 @@ fn generate_cert_pair(dir: &Path, name_prefix: &str) -> (PathBuf, PathBuf, [u8; 
     let key_path = dir.join(format!("{name_prefix}.key"));
     fs::write(&crt_path, cert_pem).unwrap();
     fs::write(&key_path, key_pem).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&crt_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let hash: [u8; 32] = digest(&SHA256, &der).as_ref().try_into().unwrap();
     (crt_path, key_path, hash, der)
 }

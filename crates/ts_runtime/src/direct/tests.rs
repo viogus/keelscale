@@ -155,11 +155,8 @@ fn db_with_inactive_key(node: Node, inactive: DiscoPublicKey) -> Arc<RwLock<Opti
 }
 
 /// An observer channel plus its receiver, for driving [`verify_binding`] in tests.
-fn observer() -> (
-    DiscoKeyObserver,
-    tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
-) {
-    tokio::sync::mpsc::unbounded_channel()
+fn observer() -> (DiscoKeyObserver, DiscoKeyObservedRx) {
+    disco_key_observer_channel()
 }
 
 /// A Ping whose claimed node key matches the netmap binding is accepted; a mismatched node key

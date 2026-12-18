@@ -1138,9 +1138,8 @@ fn startup_reconciliation_revokes_persisted_dynamic_nodes_when_bootstrap_key_rem
         }}"#
     );
     let m1 = TailnetManifest::parse_and_validate(&with_bk).unwrap();
-    let st1 =
-        super::state::ControlState::new_with_state_file(m1, None, Some(state_path.clone()))
-            .unwrap();
+    let st1 = super::state::ControlState::new_with_state_file(m1, None, Some(state_path.clone()))
+        .unwrap();
     let (resp1, _) = st1.handle_register(
         dyn_node.machine_keys.public,
         super::wire::WireRegisterRequest {
@@ -1153,7 +1152,10 @@ fn startup_reconciliation_revokes_persisted_dynamic_nodes_when_bootstrap_key_rem
         },
     );
     assert!(resp1.machine_authorized);
-    assert!(st1.authorized_node_keys().contains(&dyn_node.node_keys.public));
+    assert!(
+        st1.authorized_node_keys()
+            .contains(&dyn_node.node_keys.public)
+    );
     drop(st1);
 
     // Operator removes `bootstrap_keys` from `tailnet.hujson` before restarting `keel-control`.
@@ -1164,10 +1166,12 @@ fn startup_reconciliation_revokes_persisted_dynamic_nodes_when_bootstrap_key_rem
         "acls": [{ "action": "accept", "src": ["*"], "dst": ["*:*"] }]
     }"#;
     let m2 = TailnetManifest::parse_and_validate(without_bk).unwrap();
-    let st2 =
-        super::state::ControlState::new_with_state_file(m2, None, Some(state_path.clone()))
-            .unwrap();
-    assert!(!st2.authorized_node_keys().contains(&dyn_node.node_keys.public));
+    let st2 = super::state::ControlState::new_with_state_file(m2, None, Some(state_path.clone()))
+        .unwrap();
+    assert!(
+        !st2.authorized_node_keys()
+            .contains(&dyn_node.node_keys.public)
+    );
     let (resp2, _) = st2.handle_register(
         dyn_node.machine_keys.public,
         super::wire::WireRegisterRequest {
@@ -1276,10 +1280,7 @@ fn token_bucket_rate_limiter_throttles_rapid_connect_close_loops_and_refills() {
     use std::time::Instant;
 
     let lim = Arc::new(super::server::HandshakeRateLimiter::with_token_bucket(
-        4,
-        6,
-        2,
-        "test-tb",
+        4, 6, 2, "test-tb",
     ));
     let t0 = Instant::now();
     let v4: IpAddr = "198.51.100.42".parse().unwrap();
@@ -1298,7 +1299,9 @@ fn token_bucket_rate_limiter_throttles_rapid_connect_close_loops_and_refills() {
 
     // After 500ms at 2 tokens/sec, exactly 1 token refills.
     let t1 = t0 + Duration::from_millis(500);
-    let g1 = lim.try_acquire_at(v4, t1).expect("1 refilled token at +500ms");
+    let g1 = lim
+        .try_acquire_at(v4, t1)
+        .expect("1 refilled token at +500ms");
     drop(g1);
     assert!(lim.try_acquire_at(v4, t1).is_none());
 
@@ -1514,9 +1517,15 @@ async fn per_node_map_stream_cap_evicts_stale_streams_and_enforces_hard_ceiling(
     );
 
     // Holding 6 un-dropped guards hits `HARD_MAX_INFLIGHT_STREAMS_PER_NODE`, returning `TooManyStreams`.
-    let (g4, _, _) = state.open_map_session(n1.machine_keys.public, &map_req).unwrap();
-    let (g5, _, _) = state.open_map_session(n1.machine_keys.public, &map_req).unwrap();
-    let (g6, _, _) = state.open_map_session(n1.machine_keys.public, &map_req).unwrap();
+    let (g4, _, _) = state
+        .open_map_session(n1.machine_keys.public, &map_req)
+        .unwrap();
+    let (g5, _, _) = state
+        .open_map_session(n1.machine_keys.public, &map_req)
+        .unwrap();
+    let (g6, _, _) = state
+        .open_map_session(n1.machine_keys.public, &map_req)
+        .unwrap();
     assert_eq!(
         state
             .open_map_session(n1.machine_keys.public, &map_req)
@@ -1530,7 +1539,10 @@ async fn per_node_map_stream_cap_evicts_stale_streams_and_enforces_hard_ceiling(
 fn outer_http1_head_parser_handles_partial_pipelined_oversized_and_duplicate_handshake_headers() {
     use super::server::{MAX_HTTP_HEADER_BYTES, OuterH1ParseError, parse_outer_h1_head};
 
-    assert_eq!(parse_outer_h1_head(b"GET /key HTTP/1.1\r\nHost: x"), Ok(None));
+    assert_eq!(
+        parse_outer_h1_head(b"GET /key HTTP/1.1\r\nHost: x"),
+        Ok(None)
+    );
 
     let oversized = vec![b'A'; MAX_HTTP_HEADER_BYTES];
     assert!(matches!(
@@ -1803,10 +1815,8 @@ async fn persistence_write_failure_rolls_back_registration_and_flips_health_to_5
 #[tokio::test]
 async fn evicting_stage_pool_and_per_machine_quota_resist_distributed_unauth_and_single_machine_floods()
  {
+    use super::server::{EvictingStagePool, HandshakeRateLimiter, MachineSessionLimiter};
     use std::sync::Arc;
-    use super::server::{
-        EvictingStagePool, HandshakeRateLimiter, MachineSessionLimiter,
-    };
 
     // 1. Saturate a 16-slot unauth stage pool across 8 distinct `/64` prefixes (2 connections each).
     //    When a single legitimate client arrives from a fresh `/64`, it must immediately acquire a
@@ -1818,9 +1828,7 @@ async fn evicting_stage_pool_and_per_machine_quota_resist_distributed_unauth_and
     for subnet in 1u16..=8 {
         let ip: IpAddr = format!("2001:db8:{subnet:x}::1").parse().unwrap();
         for _ in 0..2 {
-            let (guard, cancel_rx) = pool
-                .try_acquire(ip, &ip_lim)
-                .expect("initial unauth slot");
+            let (guard, cancel_rx) = pool.try_acquire(ip, &ip_lim).expect("initial unauth slot");
             held.push(guard);
             cancels.push(cancel_rx);
         }
@@ -1962,7 +1970,11 @@ async fn map_update_and_open_session_reject_with_503_and_zero_mutation_on_persis
     );
 
     fs::remove_dir_all(&state_path).unwrap();
-    assert!(state.apply_map_update(dyn_node.machine_keys.public, &map_req).is_ok());
+    assert!(
+        state
+            .apply_map_update(dyn_node.machine_keys.public, &map_req)
+            .is_ok()
+    );
     assert!(state.is_persist_healthy());
     let reloaded = super::persist::load_persisted_state(&state_path)
         .unwrap()
@@ -2150,8 +2162,9 @@ fn public_url_https_guard_strict_policy_user_validation_and_special_mode_bits() 
         "users": [{ "id": 1, "login_name": "alice@example.net" }],
         "acls": [{ "action": "accept", "src": ["typo@example.net"], "dst": ["*:*"] }]
     }"#;
-    let err = TailnetManifest::parse_and_validate(bad_user_hujson)
-        .expect_err("undeclared user@domain principal must fail manifest validation when 'users' is declared");
+    let err = TailnetManifest::parse_and_validate(bad_user_hujson).expect_err(
+        "undeclared user@domain principal must fail manifest validation when 'users' is declared",
+    );
     assert!(err.contains("typo@example.net"), "{err}");
 
     #[cfg(unix)]
@@ -2159,8 +2172,11 @@ fn public_url_https_guard_strict_policy_user_validation_and_special_mode_bits() 
         use std::os::unix::fs::PermissionsExt as _;
         let dir = TempControlDir::new("special-bits");
         let sp = dir.path().join("control-state.json");
-        super::persist::save_persisted_state(&sp, &super::persist::PersistedControlState::default())
-            .unwrap();
+        super::persist::save_persisted_state(
+            &sp,
+            &super::persist::PersistedControlState::default(),
+        )
+        .unwrap();
         fs::set_permissions(&sp, fs::Permissions::from_mode(0o1600)).unwrap();
         assert!(
             super::persist::load_persisted_state(&sp).is_err(),

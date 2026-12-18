@@ -1630,7 +1630,7 @@ docker exec -e KEEL_AUTHKEY="$E2E_BOOTSTRAP_SECRET" e2e-b \
 wait_for "e2e-b dynamically enrolled via bootstrap_keys on keel-control" 20 node_running e2e-b
 B_DYN_IP=$(docker exec e2e-b keel ip -4 | tr -d ' \r\n')
 wait_for "control-state.json persisted dynamic e2e-b (0600)" 10 \
-  docker exec e2e-derp test -f /var/lib/keelscale/control-state.json
+  docker exec e2e-derp sh -eu -c 'test "$(stat -c %a /var/lib/keelscale/control-state.json 2>/dev/null)" = "600"'
 wait_for "ICMP a -> dynamic b before keel-control restart" 20 icmp_ok e2e-a "$B_DYN_IP"
 
 # Kill and restart `keel-control` process completely, then bounce `e2e-b` session WITH NO KEEL_AUTHKEY.

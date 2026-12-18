@@ -125,6 +125,9 @@ impl MagicSock {
 
     /// Attach (or detach) a running [`UdpRelayServer`] on this node.
     pub fn set_relay_server(&self, server: Option<Arc<UdpRelayServer>>) {
+        if let Some(srv) = &server {
+            srv.set_allow_private_addrs(self.allow_private_relay_addrs());
+        }
         *lock(&self.relay_server) = server;
     }
 
@@ -134,11 +137,36 @@ impl MagicSock {
     }
 
     /// Routable host + reflexive IP addresses suitable for dynamic `UdpRelayServer` advertisement.
+    ///
+    /// Excludes RFC 1918 private IPv4 and IPv6 ULA addresses unless
+    /// [`allow_private_relay_addrs`](Self::allow_private_relay_addrs) is explicitly enabled.
     pub fn dynamic_relay_ips(&self) -> Vec<IpAddr> {
+        let allow_private = self.allow_private_relay_addrs();
         let mut out = Vec::new();
         for ep in self.self_endpoints() {
             let ip = ep.addr.ip().to_canonical();
-            if !out.contains(&ip) {
+            let usable = match ip {
+                IpAddr::V4(v4) => {
+                    !v4.is_loopback()
+                        && !v4.is_link_local()
+                        && !v4.is_unspecified()
+                        && !v4.is_multicast()
+                        && !v4.is_broadcast()
+                        && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
+                        && (allow_private || !v4.is_private())
+                }
+                IpAddr::V6(v6) => {
+                    let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
+                    let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                    !v6.is_loopback()
+                        && !is_link_local
+                        && !v6.is_unspecified()
+                        && !v6.is_multicast()
+                        && !crate::local_addrs::is_tailscale_ip(IpAddr::V6(v6))
+                        && (allow_private || !is_ula)
+                }
+            };
+            if usable && !out.contains(&ip) {
                 out.push(ip);
             }
         }
@@ -190,6 +218,9 @@ impl MagicSock {
     pub fn set_allow_private_relay_addrs(&self, allow: bool) {
         self.allow_private_relay_addrs
             .store(allow, Ordering::Relaxed);
+        if let Some(srv) = self.relay_server() {
+            srv.set_allow_private_addrs(allow);
+        }
     }
 
     /// Whether RFC 1918 private LAN/VPC addresses are permitted as Peer Relay candidates.
@@ -428,6 +459,15 @@ impl MagicSock {
         lock(&self.relay_paths).server_health_for_peer(target_peer, now)
     }
 
+    /// Relay servers currently holding a live (`usable(now).is_some()`) slot for `target_peer`.
+    pub fn relay_usable_servers_for_target(
+        &self,
+        target_peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Vec<DiscoPublicKey> {
+        lock(&self.relay_paths).usable_servers_for_peer(target_peer, now)
+    }
+
     /// Mint and seal an `AllocateUDPRelayEndpointRequest` (`0x08`) to `relay_server_disco` over
     /// DERP for `[our_disco, target_peer_disco]`, recording the pending allocation so the matching
     /// `0x09` response triggers our 3-way bind handshake and queues a `CallMeMaybeVia` (`0x07`) to
@@ -595,10 +635,26 @@ impl MagicSock {
         self.start_relay_handshake(pending.target_peer_disco, endpoint.clone())
             .await;
 
-        // Seal `CallMeMaybeVia` (0x07) to the remote peer and queue it for DERP delivery.
-        let Ok(frame) =
-            disco::seal_call_me_maybe_via(&self.our_disco, &pending.target_peer_disco, &endpoint)
-        else {
+        // Sanitize advertised relay addresses before sealing `CallMeMaybeVia` (0x07) to the remote
+        // peer so disallowed local/private addresses are never forwarded.
+        let sanitized_addrs: Vec<SocketAddr> = endpoint
+            .addr_ports
+            .iter()
+            .copied()
+            .filter(|addr| self.relay_addr_allowed(addr))
+            .collect();
+        if sanitized_addrs.is_empty() {
+            return;
+        }
+        let sanitized_endpoint = RelayServerEndpoint {
+            addr_ports: sanitized_addrs,
+            ..endpoint
+        };
+        let Ok(frame) = disco::seal_call_me_maybe_via(
+            &self.our_disco,
+            &pending.target_peer_disco,
+            &sanitized_endpoint,
+        ) else {
             return;
         };
         {

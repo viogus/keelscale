@@ -811,17 +811,12 @@ impl MagicSock {
                 if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
                     m.disco_call_me_maybe_recv.inc();
                     self.add_peer_endpoints(sender, endpoints);
-                    // Force an immediate ping of every candidate, bypassing the 5s discovery floor.
-                    // The relayed CallMeMaybe is the canonical hard-NAT hole-punch: both peers are
-                    // behind NAT, so this "ping me now" signal arriving over DERP is precisely when
-                    // a prompt simultaneous-open matters most. Non-fatal on send error (the periodic
-                    // prober retries while the peer is active); the frame is still consumed either
-                    // way.
-                    //
-                    // Not gated on activity, and it does not make the peer active: Go's
-                    // `handleCallMeMaybe` pings an idle endpoint too, but leaves `lastSendExt` (and
-                    // so the heartbeat) alone.
-                    if let Err(e) = self.send_pings_to_peer_now(&sender).await {
+                    // Force an immediate ping of every candidate, bypassing the 5s discovery floor,
+                    // subject to a per-peer token bucket (`burst = 6`, `1/sec` sustained) so a
+                    // DERP CallMeMaybe flood cannot amplify into unbounded UDP probe storms.
+                    if self.allow_derp_peer_signal(sender, 0)
+                        && let Err(e) = self.send_pings_to_peer_now(&sender).await
+                    {
                         tracing::debug!(error = %e, "relayed call-me-maybe immediate ping failed");
                     }
                 } else {
@@ -834,6 +829,7 @@ impl MagicSock {
                 // capable before its disco binding is even looked at.
                 if self.derp_sender_is_relay_capable(derp_node_src)
                     && self.call_me_maybe_sender_allowed(&sender, derp_node_src)
+                    && self.allow_derp_peer_signal(sender, 1)
                 {
                     self.start_relay_handshake(sender, endpoint).await;
                 } else {
