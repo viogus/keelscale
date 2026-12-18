@@ -33,6 +33,7 @@ pub enum IpcRequest {
     Up(UpParams),
     Set(SetParams),
     WhoIs { target: String },
+    PathDiag { target: String, probe: bool },
     AclDrops { clear: bool },
     Down,
 }
@@ -227,6 +228,7 @@ pub enum ResponsePayload {
         admitted: bool,
     },
     WhoIs(WhoIsPayload),
+    PathDiag(Box<PathDiagPayload>),
     AclDrops(AclDropsPayload),
 }
 
@@ -358,6 +360,84 @@ pub struct PingPayload {
     pub peer_relay: Option<String>,
     pub rtt_ms: f64,
     pub method: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathDiagPayload {
+    pub node_id: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub tailscale_ips: Vec<String>,
+    pub online: Option<bool>,
+    pub peer_derp_region: Option<u32>,
+    pub peer_derp_code: Option<String>,
+    pub peer_derp_latency_ms: Option<f64>,
+    pub path_policy: String,
+    pub effective_relay_cost_permille: u32,
+    pub relay_hop_overhead_ms: u64,
+    pub allow_private_relay_addrs: bool,
+    pub only_tcp_443: bool,
+    pub session_active: bool,
+    pub active_duration_ms: Option<u64>,
+    pub cold_start_grace_ms: u64,
+    pub wants_relay_standby: bool,
+    pub selected_transport: String,
+    pub selected_endpoint: Option<String>,
+    pub selected_relay_server: Option<String>,
+    pub selected_vni: Option<u32>,
+    pub selected_score_ms: Option<u64>,
+    pub decision_reason: String,
+    pub remembered_direct_score_ms: Option<u64>,
+    pub direct_candidates: Vec<DirectCandPayload>,
+    pub relay_slots: Vec<RelaySlotPayload>,
+    pub candidate_relays: Vec<RelayCandidatePayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectCandPayload {
+    pub addr: String,
+    pub source: String,
+    pub local_ip: Option<String>,
+    pub is_best_trusted: bool,
+    pub last_rtt_ms: Option<u64>,
+    pub ewma_rtt_ms: Option<u64>,
+    pub loss_pct: u8,
+    pub sample_count: u8,
+    pub effective_score_ms: Option<u64>,
+    pub is_degraded: bool,
+    pub gso_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySlotPayload {
+    pub server_name: String,
+    pub server_derp_region: Option<u32>,
+    pub vni: u32,
+    pub lamport_id: u64,
+    pub state: String,
+    pub trusted: bool,
+    pub is_winner: bool,
+    pub addr: Option<String>,
+    pub candidate_addrs: Vec<String>,
+    pub ewma_rtt_ms: Option<u64>,
+    pub loss_pct: u8,
+    pub sample_count: u8,
+    pub two_hop_raw_score_ms: Option<u64>,
+    pub weighted_score_ms: Option<u64>,
+    pub is_degraded: bool,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCandidatePayload {
+    pub rank: usize,
+    pub in_initial_race: bool,
+    pub node_id: String,
+    pub hostname: String,
+    pub derp_region: Option<u32>,
+    pub first_hop_source: String,
+    pub first_hop_score_ms: Option<u64>,
+    pub status: String,
 }
 
 pub fn request_timeout(req: &IpcRequest) -> std::time::Duration {

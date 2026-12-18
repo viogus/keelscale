@@ -54,14 +54,16 @@ pub use disco::{
 };
 pub use endpoint::{SelfEndpoint, SelfEndpointType};
 pub use error::{DiscoError, Error};
-pub use path::{LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURATION};
+pub use path::{
+    DirectCandidateDiag, LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURATION,
+};
 pub use quality::{ActiveUdpLeg, PathPolicy, ProbeQuality, choose_udp_leg};
 /// Bounded kernel receive batch counters (Apple recvmsg_x / Linux recvmmsg).
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};
 pub use relay::RelayServerEndpoint;
 pub use relay_server::{DynamicRelayIps, UdpRelayServer};
 pub use sock::{
-    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup,
-    PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelayedDisco, SelectedUdpLeg,
-    ViaAnnouncement,
+    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, PeerPathDiag,
+    PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelaySlotDiag, RelayedDisco,
+    SelectedUdpLeg, ViaAnnouncement,
 };

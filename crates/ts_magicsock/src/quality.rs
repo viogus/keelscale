@@ -25,6 +25,10 @@ pub const DEFAULT_RELAY_HOP_OVERHEAD_MS: u64 = 5;
 /// already-active `Direct` leg to `PeerRelay` in `Auto` mode.
 pub const DIRECT_TO_RELAY_HYSTERESIS_MS: u64 = 15;
 
+/// Minimum virtual score advantage (`12 ms`) required for a challenger `PeerRelay` slot to unseat
+/// an already-incumbent usable `PeerRelay` slot during dual-relay 2-hop racing.
+pub const RELAY_SWITCH_HYSTERESIS_MS: u64 = 12;
+
 /// Minimum relative score ratio (`80%`, i.e. >= 20% better) required before switching away from
 /// an already-active `Direct` leg to `PeerRelay` in `Auto` mode.
 pub const DIRECT_TO_RELAY_RATIO_PCT: u64 = 80;
@@ -160,6 +164,11 @@ impl ProbeQuality {
     /// Smoothed round-trip time, if at least one pong has been observed.
     pub fn ewma_rtt(&self) -> Option<Duration> {
         self.ewma_rtt_us.map(Duration::from_micros)
+    }
+
+    /// Number of probe outcomes (`0..=8`) accumulated in the rolling quality window.
+    pub const fn sample_count(&self) -> u8 {
+        self.probe_samples
     }
 
     /// Rolling packet-loss percentage (`0..=100`) over the last up-to-8 completed probes.

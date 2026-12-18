@@ -40,8 +40,12 @@ use crate::{
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+mod path_diag;
 mod relay_driver;
-pub use self::relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths};
+pub use self::{
+    path_diag::{InspectPeerPath, PeerPathReport, RelayCandidateRankReport},
+    relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths},
+};
 
 /// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
 /// the key we are currently sending to.

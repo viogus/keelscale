@@ -8,7 +8,8 @@ use std::{
 use super::DaemonCtx;
 use crate::{
     ipc::{
-        AclDropEntryPayload, AclDropsPayload, NetcheckPayload, PingPayload, RegionLatencyPayload,
+        AclDropEntryPayload, AclDropsPayload, DirectCandPayload, NetcheckPayload, PathDiagPayload,
+        PingPayload, RegionLatencyPayload, RelayCandidatePayload, RelaySlotPayload,
         StatusNodePayload, StatusPayload, WhoIsCapPayload, WhoIsPayload, WhoIsUserPayload,
     },
     state::DEFAULT_TUN_MTU,
@@ -724,4 +725,248 @@ fn parse_icmp_ping_ms(stdout: &str) -> Option<f64> {
         .split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .next()?;
     num.parse::<f64>().ok()
+}
+
+pub(super) async fn handle_path_diag(
+    ctx: &Arc<DaemonCtx>,
+    target: &str,
+    probe: bool,
+) -> Result<PathDiagPayload, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("target peer hostname, node ID, or tailnet IP is required".to_string());
+    }
+    let qh = {
+        let guard = ctx.device.read().await;
+        let Some(ref running) = *guard else {
+            return Err("keelscaled is stopped; run `keel up` first".to_string());
+        };
+        running.device.query_handle()
+    };
+
+    let mut report = qh.inspect_peer_path(trimmed.to_string(), probe).await?;
+    if probe {
+        let deadline = Instant::now() + Duration::from_millis(4400);
+        let mut relay_first_seen: Option<Instant> = None;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            report = qh.inspect_peer_path(trimmed.to_string(), false).await?;
+            let Some(ref diag) = report.diag else {
+                break;
+            };
+            match diag.selected_leg {
+                Some(keelscale_engine::SelectedUdpLeg::Direct { .. }) => {
+                    let best_healthy = diag
+                        .direct_candidates
+                        .iter()
+                        .any(|c| c.is_best_trusted && !c.is_degraded && c.sample_count >= 1);
+                    if best_healthy {
+                        break;
+                    }
+                }
+                Some(keelscale_engine::SelectedUdpLeg::PeerRelay { .. }) => {
+                    let first = *relay_first_seen.get_or_insert_with(Instant::now);
+                    let trusted_slots = diag.relay_slots.iter().filter(|s| s.trusted).count();
+                    let total_slots = diag.relay_slots.len();
+                    if (total_slots <= 1 && trusted_slots >= 1)
+                        || trusted_slots >= 2
+                        || first.elapsed() >= Duration::from_millis(900)
+                    {
+                        break;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    let st = qh.status().await.ok();
+    let peer_derp_code = st.and_then(|s| {
+        s.peers
+            .into_iter()
+            .find(|p| p.stable_id.0 == report.node_id)
+            .and_then(|p| p.relay)
+    });
+    let peer_derp_latency_ms = match (report.peer_derp_region, qh.netcheck().await.ok()) {
+        (Some(rid), Some(nc)) => nc
+            .region_latencies
+            .iter()
+            .find(|r| r.region_id == rid)
+            .map(|r| r.latency.as_secs_f64() * 1000.0),
+        _ => None,
+    };
+
+    let map_server_info = |disco: &ts_keys::DiscoPublicKey| -> (String, Option<u32>) {
+        report
+            .relay_server_names
+            .iter()
+            .find(|(d, _, _)| d == disco)
+            .map(|(_, name, reg)| (name.clone(), *reg))
+            .unwrap_or_else(|| (disco.to_string(), None))
+    };
+
+    let candidate_relays = report
+        .candidate_relays
+        .into_iter()
+        .map(|c| RelayCandidatePayload {
+            rank: c.rank,
+            in_initial_race: c.in_initial_race,
+            node_id: c.node_id,
+            hostname: c.hostname,
+            derp_region: c.derp_region,
+            first_hop_source: c.first_hop_source.to_string(),
+            first_hop_score_ms: c.first_hop_score_ms,
+            status: c.status.to_string(),
+        })
+        .collect();
+
+    let Some(diag) = report.diag else {
+        return Ok(PathDiagPayload {
+            node_id: report.node_id,
+            hostname: report.hostname,
+            dns_name: report.dns_name,
+            tailscale_ips: report
+                .tailscale_ips
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect(),
+            online: report.online,
+            peer_derp_region: report.peer_derp_region,
+            peer_derp_code: peer_derp_code.clone(),
+            peer_derp_latency_ms,
+            path_policy: "auto".to_string(),
+            effective_relay_cost_permille: 1150,
+            relay_hop_overhead_ms: 5,
+            allow_private_relay_addrs: false,
+            only_tcp_443: true,
+            session_active: false,
+            active_duration_ms: None,
+            cold_start_grace_ms: 2500,
+            wants_relay_standby: false,
+            selected_transport: "derp".to_string(),
+            selected_endpoint: peer_derp_code,
+            selected_relay_server: None,
+            selected_vni: None,
+            selected_score_ms: None,
+            decision_reason: "DERP-only mode (underlay UDP socket unavailable)".to_string(),
+            remembered_direct_score_ms: None,
+            direct_candidates: Vec::new(),
+            relay_slots: Vec::new(),
+            candidate_relays,
+        });
+    };
+
+    let (selected_transport, selected_endpoint, selected_relay_server, selected_vni) =
+        match diag.selected_leg {
+            Some(keelscale_engine::SelectedUdpLeg::Direct { addr, .. }) => {
+                ("direct".to_string(), Some(addr.to_string()), None, None)
+            }
+            Some(keelscale_engine::SelectedUdpLeg::PeerRelay { addr, vni }) => {
+                let srv_name = diag
+                    .relay_slots
+                    .iter()
+                    .find(|s| s.vni == vni)
+                    .map(|s| map_server_info(&s.server_disco).0);
+                (
+                    "peer-relay".to_string(),
+                    Some(addr.to_string()),
+                    srv_name,
+                    Some(vni),
+                )
+            }
+            None => {
+                let ep = peer_derp_code
+                    .clone()
+                    .or_else(|| report.peer_derp_region.map(|rid| format!("region-{rid}")));
+                ("derp".to_string(), ep, None, None)
+            }
+        };
+
+    let direct_candidates = diag
+        .direct_candidates
+        .into_iter()
+        .map(|c| DirectCandPayload {
+            addr: c.addr.to_string(),
+            source: c.source.to_string(),
+            local_ip: c.local_ip.map(|ip| ip.to_string()),
+            is_best_trusted: c.is_best_trusted,
+            last_rtt_ms: c
+                .last_rtt
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            ewma_rtt_ms: c
+                .ewma_rtt
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            loss_pct: c.loss_pct,
+            sample_count: c.sample_count,
+            effective_score_ms: c.effective_score_ms,
+            is_degraded: c.is_degraded,
+            gso_disabled: c.gso_disabled,
+        })
+        .collect();
+
+    let relay_slots = diag
+        .relay_slots
+        .into_iter()
+        .map(|s| {
+            let (server_name, server_derp_region) = map_server_info(&s.server_disco);
+            RelaySlotPayload {
+                server_name,
+                server_derp_region,
+                vni: s.vni,
+                lamport_id: s.lamport_id,
+                state: s.state.to_string(),
+                trusted: s.trusted,
+                is_winner: s.is_winner,
+                addr: s.addr.map(|a| a.to_string()),
+                candidate_addrs: s
+                    .candidate_addrs
+                    .into_iter()
+                    .map(|a| a.to_string())
+                    .collect(),
+                ewma_rtt_ms: s
+                    .ewma_rtt
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                loss_pct: s.loss_pct,
+                sample_count: s.sample_count,
+                two_hop_raw_score_ms: s.two_hop_raw_score_ms,
+                weighted_score_ms: s.weighted_score_ms,
+                is_degraded: s.is_degraded,
+                age_ms: s.age_ms,
+            }
+        })
+        .collect();
+
+    Ok(PathDiagPayload {
+        node_id: report.node_id,
+        hostname: report.hostname,
+        dns_name: report.dns_name,
+        tailscale_ips: report
+            .tailscale_ips
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+        online: report.online,
+        peer_derp_region: report.peer_derp_region,
+        peer_derp_code,
+        peer_derp_latency_ms,
+        path_policy: diag.path_policy.to_string(),
+        effective_relay_cost_permille: diag.effective_relay_cost_permille,
+        relay_hop_overhead_ms: diag.relay_hop_overhead_ms,
+        allow_private_relay_addrs: diag.allow_private_relay_addrs,
+        only_tcp_443: diag.only_tcp_443,
+        session_active: diag.session_active,
+        active_duration_ms: diag.active_duration_ms,
+        cold_start_grace_ms: diag.cold_start_grace_ms,
+        wants_relay_standby: diag.wants_relay_standby,
+        selected_transport,
+        selected_endpoint,
+        selected_relay_server,
+        selected_vni,
+        selected_score_ms: diag.selected_score_ms,
+        decision_reason: diag.decision_reason,
+        remembered_direct_score_ms: diag.remembered_direct_score_ms,
+        direct_candidates,
+        relay_slots,
+        candidate_relays,
+    })
 }

@@ -30,6 +30,7 @@ use crate::{
 
 mod bind;
 mod io;
+mod path_diag;
 mod relay_alloc;
 mod relay_disco;
 
@@ -37,6 +38,7 @@ pub(crate) use self::bind::{canonical_socket_addr, try_set_so_mark, tune_socket_
 pub use self::{
     bind::ReceivedData,
     io::DirectTransport,
+    path_diag::{PeerPathDiag, RelaySlotDiag},
     relay_alloc::{PeerUdpPathSummary, RelayAllocAuthorizer, SelectedUdpLeg, ViaAnnouncement},
 };
 #[allow(unused_imports)]

@@ -30,7 +30,16 @@ use std::{collections::HashMap, time::Instant};
 
 use ts_keys::DiscoPublicKey;
 
-use crate::{disco::TxId, path::TRUST_DURATION, quality::ProbeQuality};
+use crate::{
+    disco::TxId,
+    path::TRUST_DURATION,
+    quality::{DEFAULT_DIRECT_COST_PERMILLE, ProbeQuality, RELAY_SWITCH_HYSTERESIS_MS},
+};
+
+/// Maximum concurrent `RelayPath` slots tracked per target peer across *distinct* relay servers
+/// (`server_disco`), allowing parallel Top-2 2-hop end-to-end RTT/loss racing without tearing down
+/// the incumbent transit leg during comparison.
+pub const MAX_RELAY_SLOTS_PER_PEER: usize = 2;
 
 /// Maximum number of relay `addr:port`s accepted from one `CallMeMaybeVia`.
 ///
@@ -337,6 +346,28 @@ impl RelayPath {
         Some(self.quality)
     }
 
+    /// Unfiltered rolling probe quality metrics (`ProbeQuality`) for diagnostics and racing.
+    pub(crate) fn raw_quality(&self) -> ProbeQuality {
+        self.quality
+    }
+
+    /// Confirmed or answered target address for diagnostics, if any.
+    pub(crate) fn active_or_answered_addr(&self) -> Option<SocketAddr> {
+        self.confirmed.map(|c| c.addr).or(self.answered_addr)
+    }
+
+    /// Unweighted 2-hop virtual latency score (`ewma_rtt_ms + loss_pct * 6`) once confirmed and
+    /// trusted as of `now`.
+    pub(crate) fn two_hop_score_ms(&self, now: Instant) -> Option<u64> {
+        self.usable_quality(now)?
+            .effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0)
+    }
+
+    /// Age since this `RelayPath` slot was installed.
+    pub(crate) fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.created_at)
+    }
+
     /// Whether the path should be re-pinged now to keep (or regain) its trust.
     ///
     /// Unconfirmed-but-answered endpoints are re-pinged so a lost ping or pong does not strand the
@@ -350,27 +381,31 @@ impl RelayPath {
     }
 }
 
-/// Every peer's relay path, plus the reverse lookup the data path needs.
+/// Every peer's relay path slots (`<= MAX_RELAY_SLOTS_PER_PEER` distinct `server_disco`s per peer),
+/// plus the reverse `(addr, VNI)` lookup the data path needs and per-peer incumbent hysteresis.
 #[derive(Debug, Default)]
 pub(crate) struct RelayPaths {
-    by_peer: HashMap<DiscoPublicKey, RelayPath>,
+    by_peer: HashMap<DiscoPublicKey, Vec<RelayPath>>,
     /// `(relay addr, VNI)` → peer, so an inbound Geneve-wrapped WireGuard datagram can be
-    /// attributed without opening anything. Kept in lockstep with `by_peer`.
+    /// attributed without opening anything. Scoped per `(peer, vni)` slot so concurrent racing
+    /// slots never clobber each other's inbound WireGuard attribution.
     by_addr_vni: HashMap<(SocketAddr, u32), DiscoPublicKey>,
+    /// VNI of the currently elected winning `RelayPath` for `peer`, applying
+    /// [`RELAY_SWITCH_HYSTERESIS_MS`] anti-flap hysteresis across close 2-hop races.
+    incumbent_vni: HashMap<DiscoPublicKey, u32>,
 }
 
 impl RelayPaths {
-    /// Install (or replace) a peer's relay path.
+    /// Install (or replace) a peer's relay path slot.
     ///
-    /// - Same relay server (`endpoint.server_disco == existing.endpoint.server_disco`): ordered by
+    /// - Same relay server (`endpoint.server_disco == slot.endpoint.server_disco`): ordered by
     ///   that server's monotonic `lamport_id`; an older or equal id is stale or duplicated.
-    /// - Different relay server (`endpoint.server_disco != existing.endpoint.server_disco`): each
-    ///   server maintains an independent Lamport counter, so `lamport_id` is incomparable across
-    ///   servers. If `existing` is still an active unconfirmed handshake younger than
-    ///   [`CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW`], both peers break ties deterministically on
-    ///   `server_disco` so simultaneous bidirectional `CallMeMaybeVia` announcements converge on
-    ///   the same server; otherwise (expired, timed-out handshake, or re-selection away from a
-    ///   confirmed path) the new server's allocation supersedes `existing`.
+    /// - Different relay server with `< MAX_RELAY_SLOTS_PER_PEER` slots occupied: installed in
+    ///   parallel so both transit paths can complete their 3-way bind and race on true 2-hop RTT.
+    /// - Different relay server with `MAX_RELAY_SLOTS_PER_PEER` slots already occupied: keeps the
+    ///   stronger/winning slot intact and replaces the weaker non-incumbent slot (subject to
+    ///   deterministic `server_disco` tie-breaking when all slots are simultaneous `< 3s`
+    ///   unconfirmed handshakes).
     #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
@@ -388,30 +423,75 @@ impl RelayPaths {
         generation: u32,
         now: Instant,
     ) -> bool {
-        if let Some(existing) = self.by_peer.get(&peer) {
-            if endpoint.server_disco == existing.endpoint.server_disco {
-                if endpoint.lamport_id <= existing.endpoint.lamport_id {
+        if let Some(existing_idx) = self.by_peer.get(&peer).and_then(|slots| {
+            slots
+                .iter()
+                .position(|s| s.endpoint.server_disco == endpoint.server_disco)
+        }) {
+            let old_vni = {
+                let Some(slots) = self.by_peer.get(&peer) else {
+                    return false;
+                };
+                if endpoint.lamport_id <= slots[existing_idx].endpoint.lamport_id {
                     return false;
                 }
-            } else if existing.confirmed.is_none()
-                && now.saturating_duration_since(existing.created_at)
-                    < CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW
-                && endpoint.server_disco < existing.endpoint.server_disco
-            {
-                return false;
+                slots[existing_idx].endpoint.vni
+            };
+            self.forget_slot_addrs(&peer, old_vni);
+            if self.incumbent_vni.get(&peer) == Some(&old_vni) {
+                self.incumbent_vni.remove(&peer);
             }
+            if let Some(slots) = self.by_peer.get_mut(&peer) {
+                slots[existing_idx] = RelayPath::new_at(endpoint, generation, now);
+            }
+            return true;
         }
-        self.forget_addrs(&peer);
-        self.by_peer
-            .insert(peer, RelayPath::new_at(endpoint, generation, now));
+
+        let cur_len = self.by_peer.get(&peer).map_or(0, Vec::len);
+        if cur_len < MAX_RELAY_SLOTS_PER_PEER {
+            self.by_peer
+                .entry(peer)
+                .or_default()
+                .push(RelayPath::new_at(endpoint, generation, now));
+            return true;
+        }
+
+        // All slots occupied by distinct relay servers: pick the weakest non-winning slot as victim.
+        let best_vni = self.best_usable(&peer, now).map(|p| p.endpoint.vni);
+        let (victim_idx, victim_vni, reject_tiebreak) = {
+            let Some(slots) = self.by_peer.get(&peer) else {
+                return false;
+            };
+            let all_fresh_unconfirmed = slots.iter().all(|s| {
+                s.confirmed.is_none() && s.age(now) < CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW
+            });
+            let Some((v_idx, v_slot)) = slots.iter().enumerate().min_by_key(|(_, s)| {
+                let is_best = Some(s.endpoint.vni) == best_vni;
+                let is_usable = s.usable(now).is_some();
+                let inv_score =
+                    u64::MAX.saturating_sub(s.two_hop_score_ms(now).unwrap_or(u64::MAX));
+                (is_best, is_usable, inv_score, s.endpoint.server_disco)
+            }) else {
+                return false;
+            };
+            let reject =
+                all_fresh_unconfirmed && endpoint.server_disco < v_slot.endpoint.server_disco;
+            (v_idx, v_slot.endpoint.vni, reject)
+        };
+        if reject_tiebreak {
+            return false;
+        }
+        self.forget_slot_addrs(&peer, victim_vni);
+        if self.incumbent_vni.get(&peer) == Some(&victim_vni) {
+            self.incumbent_vni.remove(&peer);
+        }
+        if let Some(slots) = self.by_peer.get_mut(&peer) {
+            slots[victim_idx] = RelayPath::new_at(endpoint, generation, now);
+        }
         true
     }
 
     /// The peer whose relay handshake is with `server_disco` on `vni`, if any.
-    ///
-    /// A relay server's challenge names neither the peer nor us, so this pairing — the sender's
-    /// disco key plus the cleartext Geneve VNI — is the only thing that binds a challenge to the
-    /// handshake it belongs to. Matches Go's `handshakeWorkByServerDiscoVNI`.
     pub(crate) fn peer_for_server(
         &self,
         server_disco: &DiscoPublicKey,
@@ -419,8 +499,10 @@ impl RelayPaths {
     ) -> Option<DiscoPublicKey> {
         self.by_peer
             .iter()
-            .find(|(_, path)| {
-                path.endpoint.server_disco == *server_disco && path.endpoint.vni == vni
+            .find(|(_, slots)| {
+                slots.iter().any(|path| {
+                    path.endpoint.server_disco == *server_disco && path.endpoint.vni == vni
+                })
             })
             .map(|(peer, _)| *peer)
     }
@@ -430,59 +512,158 @@ impl RelayPaths {
         self.by_addr_vni.get(&(addr, vni)).copied()
     }
 
-    /// Mutable access to a peer's relay path.
+    /// Read-only access to all tracked relay slots for `peer`.
+    pub(crate) fn slots(&self, peer: &DiscoPublicKey) -> &[RelayPath] {
+        self.by_peer.get(peer).map_or(&[], Vec::as_slice)
+    }
+
+    /// Exact slot lookup by `(peer, vni)`.
+    pub(crate) fn get_by_vni(&self, peer: &DiscoPublicKey, vni: u32) -> Option<&RelayPath> {
+        self.by_peer
+            .get(peer)?
+            .iter()
+            .find(|p| p.endpoint.vni == vni)
+    }
+
+    /// Exact mutable slot lookup by `(peer, vni)`.
+    pub(crate) fn get_by_vni_mut(
+        &mut self,
+        peer: &DiscoPublicKey,
+        vni: u32,
+    ) -> Option<&mut RelayPath> {
+        self.by_peer
+            .get_mut(peer)?
+            .iter_mut()
+            .find(|p| p.endpoint.vni == vni)
+    }
+
+    /// Evaluate which currently usable (`confirmed` & trusted as of `now`) `RelayPath` slot wins
+    /// for `peer`, applying [`RELAY_SWITCH_HYSTERESIS_MS`] incumbent stickiness and deterministic
+    /// `server_disco` tie-breaking when 2-hop scores are equal.
+    pub(crate) fn best_usable(&self, peer: &DiscoPublicKey, now: Instant) -> Option<&RelayPath> {
+        let slots = self.by_peer.get(peer)?;
+        let incumbent = self.incumbent_vni.get(peer).copied();
+        let mut winner: Option<(&RelayPath, u64)> = None;
+        for slot in slots {
+            let Some(score) = slot.two_hop_score_ms(now) else {
+                continue;
+            };
+            match winner {
+                None => winner = Some((slot, score)),
+                Some((cur, cur_score)) => {
+                    let cur_is_inc = incumbent == Some(cur.endpoint.vni);
+                    let new_is_inc = incumbent == Some(slot.endpoint.vni);
+                    let take_new = if cur_is_inc && !new_is_inc {
+                        score.saturating_add(RELAY_SWITCH_HYSTERESIS_MS) < cur_score
+                    } else if new_is_inc && !cur_is_inc {
+                        score <= cur_score.saturating_add(RELAY_SWITCH_HYSTERESIS_MS)
+                    } else if score != cur_score {
+                        score < cur_score
+                    } else {
+                        slot.endpoint.server_disco > cur.endpoint.server_disco
+                    };
+                    if take_new {
+                        winner = Some((slot, score));
+                    }
+                }
+            }
+        }
+        winner.map(|(slot, _)| slot)
+    }
+
+    /// Elect and record the winning usable `RelayPath` slot for `peer` as of `now`, updating
+    /// `incumbent_vni` hysteresis state.
+    pub(crate) fn select_best_usable(
+        &mut self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Option<&RelayPath> {
+        let chosen_vni = self.best_usable(peer, now).map(|p| p.endpoint.vni);
+        match chosen_vni {
+            Some(vni) => {
+                self.incumbent_vni.insert(*peer, vni);
+                self.get_by_vni(peer, vni)
+            }
+            None => {
+                self.incumbent_vni.remove(peer);
+                None
+            }
+        }
+    }
+
+    /// Mutable access to `peer`'s primary/first relay slot (retained for single-slot unit tests).
+    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, peer: &DiscoPublicKey) -> Option<&mut RelayPath> {
-        self.by_peer.get_mut(peer)
+        let best_vni = self
+            .best_usable(peer, Instant::now())
+            .map(|p| p.endpoint.vni);
+        if let Some(vni) = best_vni {
+            return self.get_by_vni_mut(peer, vni);
+        }
+        self.by_peer.get_mut(peer)?.first_mut()
     }
 
-    /// Read-only access to a peer's relay path.
+    /// Read-only access to `peer`'s best usable relay slot (or most recently preferred unconfirmed
+    /// slot if none is confirmed yet).
+    #[cfg(test)]
     pub(crate) fn get(&self, peer: &DiscoPublicKey) -> Option<&RelayPath> {
-        self.by_peer.get(peer)
+        let now = Instant::now();
+        self.best_usable(peer, now).or_else(|| {
+            self.by_peer
+                .get(peer)?
+                .iter()
+                .max_by_key(|s| (s.state, s.endpoint.server_disco))
+        })
     }
 
-    /// Make `addrs` on `vni` — and nothing else — attribute inbound datagrams to `peer`.
-    ///
-    /// Called once a relayed pong confirms a path, with the address we send through and the source
-    /// the pong actually arrived from (a relay may legitimately answer from a different port than
-    /// it listens on).
-    ///
-    /// # Why a source that differs from the address we send to is still attributed
-    ///
-    /// It has to be, for the data path to work at all: inbound relayed WireGuard is attributed by
-    /// the source it arrives from, and a relay that answers a ping from one port sends data from
-    /// that port too. Drop the differing source and a path that is confirmed and live carries
-    /// nothing inbound.
-    ///
-    /// Nothing is ever *sent* to it, so a wrong entry cannot aim a datagram anywhere: it decides
-    /// only which peer an inbound Geneve datagram is offered to, and that datagram still has to
-    /// satisfy WireGuard's own crypto afterwards. And a source only reaches here on a pong this
-    /// endpoint accepted: while the handshake was outstanding, from the address that challenged us
-    /// (see [`RelayPath::accepts_pong_from`]); afterwards, on a refresh pong sealed by the peer
-    /// carrying a transaction id from a ping this node sent to an already-sanitized address. An
-    /// off-path sender can produce neither. Growth is bounded by replacing rather than
-    /// accumulating, as below.
-    ///
-    /// Replacing rather than accumulating is what bounds the map. A confirming pong arrives on
-    /// every refresh, roughly every [`TRUST_DURATION`] for as long as the path lives, so a relay
-    /// that answers from a varying source port would otherwise add an entry every few seconds and
-    /// never drop one: growth for a single peer, driven from the wire, with nothing to stop it
-    /// short of the path being replaced or removed. Only the addresses currently in use can carry
-    /// data, so only those are kept.
+    /// Relay servers that currently hold a healthy (usable + non-degraded) or fresh in-flight
+    /// (`< RELAY_PING_TIMEOUT`) slot for `peer`, vs servers whose slot for `peer` degraded or
+    /// stalled without confirming.
+    pub(crate) fn server_health_for_peer(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> (Vec<DiscoPublicKey>, Vec<DiscoPublicKey>) {
+        let mut healthy_or_inflight = Vec::new();
+        let mut degraded_or_stalled = Vec::new();
+        if let Some(slots) = self.by_peer.get(peer) {
+            for slot in slots {
+                let srv = slot.endpoint.server_disco;
+                if let Some(q) = slot.usable_quality(now) {
+                    if q.is_relay_degraded() {
+                        degraded_or_stalled.push(srv);
+                    } else {
+                        healthy_or_inflight.push(srv);
+                    }
+                } else if slot.confirmed.is_none() && slot.age(now) < RELAY_PING_TIMEOUT {
+                    healthy_or_inflight.push(srv);
+                } else {
+                    degraded_or_stalled.push(srv);
+                }
+            }
+        }
+        (healthy_or_inflight, degraded_or_stalled)
+    }
+
+    /// Make `addrs` on `vni` attribute inbound datagrams to `peer` (replacing any prior addresses
+    /// recorded for that specific `(peer, vni)` slot while leaving a parallel racing slot's
+    /// attribution untouched).
     pub(crate) fn set_confirmed_addrs(
         &mut self,
         peer: DiscoPublicKey,
         addrs: impl IntoIterator<Item = SocketAddr>,
         vni: u32,
     ) {
-        self.forget_addrs(&peer);
+        self.forget_slot_addrs(&peer, vni);
         for addr in addrs {
             self.by_addr_vni.insert((addr, vni), peer);
         }
     }
 
-    /// Drop a peer's relay path entirely (it left the netmap, or its endpoint was superseded).
+    /// Drop a peer's relay paths entirely (it left the netmap, or the caller is tearing it down).
     pub(crate) fn remove(&mut self, peer: &DiscoPublicKey) {
         self.forget_addrs(peer);
+        self.incumbent_vni.remove(peer);
         self.by_peer.remove(peer);
     }
 
@@ -491,22 +672,52 @@ impl RelayPaths {
         self.by_peer.keys().copied().collect()
     }
 
-    /// Every peer that currently wants a relayed ping, with `(peer, addr, vni, is_confirmed)`.
+    /// Every peer slot that currently wants a relayed ping, with `(peer, addr, vni, is_confirmed)`.
+    ///
+    /// Once a 2-relay race produces a settled healthy winner (`>= 2` pongs and `!is_relay_degraded()`),
+    /// any losing confirmed challenger slot that has already reported at least one pong stops
+    /// refreshing so its unused server VNI expires quietly without doubling steady-state heartbeats.
     pub(crate) fn wanting_ping(
         &self,
         now: Instant,
         refresh_lead: Duration,
     ) -> Vec<(DiscoPublicKey, SocketAddr, u32, bool)> {
-        self.by_peer
-            .iter()
-            .filter(|(_, path)| path.wants_ping(now, refresh_lead))
-            .filter_map(|(peer, path)| {
-                // Re-ping the confirmed address when there is one, else the address whose
-                // challenge we answered — never a candidate we have heard nothing from.
-                let addr = path.confirmed.map(|c| c.addr).or(path.answered_addr)?;
-                Some((*peer, addr, path.endpoint.vni, path.confirmed.is_some()))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (peer, slots) in &self.by_peer {
+            let settled_winner = self.best_usable(peer, now).and_then(|w| {
+                let q = w.usable_quality(now)?;
+                if q.sample_count() >= 2 && !q.is_relay_degraded() {
+                    Some((w.endpoint.vni, w.two_hop_score_ms(now).unwrap_or(u64::MAX)))
+                } else {
+                    None
+                }
+            });
+            for path in slots {
+                if !path.wants_ping(now, refresh_lead) {
+                    continue;
+                }
+                if path.confirmed.is_some()
+                    && let Some((win_vni, win_score)) = settled_winner
+                    && path.endpoint.vni != win_vni
+                    && path.quality.sample_count() >= 1
+                {
+                    let slot_score = path.two_hop_score_ms(now).unwrap_or(u64::MAX);
+                    if slot_score >= win_score {
+                        continue;
+                    }
+                }
+                if let Some(addr) = path.confirmed.map(|c| c.addr).or(path.answered_addr) {
+                    out.push((*peer, addr, path.endpoint.vni, path.confirmed.is_some()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Remove `(addr, vni)` attributions belonging to one specific `(peer, slot_vni)` slot.
+    fn forget_slot_addrs(&mut self, peer: &DiscoPublicKey, slot_vni: u32) {
+        self.by_addr_vni
+            .retain(|&(_, vni), owner| !(owner == peer && vni == slot_vni));
     }
 
     /// Remove every `(addr, vni)` attribution belonging to `peer`.
@@ -731,56 +942,100 @@ mod tests {
     }
 
     #[test]
-    fn cross_server_lamport_clocks_converge_during_handshake_and_supersede_when_confirmed_or_stale()
-    {
+    fn dual_relay_slots_race_end_to_end_apply_hysteresis_and_quiet_losing_slot() {
         let t0 = Instant::now();
         let peer = key(2);
-        let mut ep_low_srv = endpoint(100, 10, "192.0.2.10:40000");
-        ep_low_srv.server_disco = key(3);
-        let mut ep_high_srv = endpoint(1, 20, "192.0.2.20:40000");
-        ep_high_srv.server_disco = key(9);
+        let addr_slow: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let addr_fast: SocketAddr = "192.0.2.20:40000".parse().unwrap();
+        let mut ep_slow = endpoint(100, 10, "192.0.2.10:40000");
+        ep_slow.server_disco = key(3);
+        let mut ep_fast = endpoint(1, 20, "192.0.2.20:40000");
+        ep_fast.server_disco = key(9);
 
-        // 1. Simultaneous (<3s) unconfirmed handshakes on two different servers must converge on
-        // the higher `server_disco` regardless of arrival order or independent `lamport_id`s.
-        let mut side_a = RelayPaths::default();
-        assert!(side_a.insert_at(peer, ep_low_srv.clone(), 1, t0));
-        assert!(
-            side_a.insert_at(
-                peer,
-                ep_high_srv.clone(),
-                2,
-                t0 + Duration::from_millis(100)
-            ),
-            "higher server_disco with lower lamport_id=1 must win simultaneous tie-break"
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at(peer, ep_slow, 1, t0));
+        assert!(paths.insert_at(peer, ep_fast, 2, t0 + Duration::from_millis(50)));
+        assert_eq!(
+            paths.slots(&peer).len(),
+            2,
+            "both relay servers must coexist during 2-hop race"
         );
-        assert_eq!(side_a.get(&peer).unwrap().endpoint.vni, 20);
 
-        let mut side_b = RelayPaths::default();
-        assert!(side_b.insert_at(peer, ep_high_srv.clone(), 1, t0));
-        assert!(
-            !side_b.insert_at(peer, ep_low_srv.clone(), 2, t0 + Duration::from_millis(100)),
-            "lower server_disco must lose simultaneous tie-break on the opposite peer too"
-        );
-        assert_eq!(side_b.get(&peer).unwrap().endpoint.vni, 20);
-
-        // 2. Once confirmed (or past the 3s handshake tie-break window), a fresh allocation on a
-        // different relay server with a lower `lamport_id` must supersede (e.g. re-selecting away
-        // from a degraded relay server whose local Lamport counter happened to be higher).
-        let relay_addr: SocketAddr = "192.0.2.20:40000".parse().unwrap();
+        // Slow relay confirms first at 190ms; fast relay confirms 20ms later at 72ms.
         {
-            let p = side_b.get_mut(&peer).unwrap();
-            assert!(p.note_ping_sent([7u8; 12], relay_addr, t0 + Duration::from_millis(200)));
+            let p_slow = paths.get_by_vni_mut(&peer, 10).unwrap();
+            assert!(p_slow.note_ping_sent([1u8; 12], addr_slow, t0));
             assert!(
-                p.note_pong([7u8; 12], t0 + Duration::from_millis(250))
+                p_slow
+                    .note_pong([1u8; 12], t0 + Duration::from_millis(190))
                     .is_some()
             );
         }
-        let mut ep_replacement = endpoint(1, 30, "192.0.2.30:40000");
-        ep_replacement.server_disco = key(3);
-        assert!(
-            side_b.insert_at(peer, ep_replacement, 3, t0 + Duration::from_millis(300)),
-            "fresh cross-server replacement must not be blocked by previous server's higher lamport_id"
+        paths.set_confirmed_addrs(peer, [addr_slow], 10);
+        assert_eq!(
+            paths
+                .select_best_usable(&peer, t0 + Duration::from_millis(190))
+                .unwrap()
+                .endpoint
+                .vni,
+            10
         );
-        assert_eq!(side_b.get(&peer).unwrap().endpoint.vni, 30);
+
+        {
+            let p_fast = paths.get_by_vni_mut(&peer, 20).unwrap();
+            assert!(p_fast.note_ping_sent([2u8; 12], addr_fast, t0 + Duration::from_millis(50)));
+            assert!(
+                p_fast
+                    .note_pong([2u8; 12], t0 + Duration::from_millis(122))
+                    .is_some()
+            );
+        }
+        paths.set_confirmed_addrs(peer, [addr_fast], 20);
+
+        // Both VNIs remain independently attributed for inbound WireGuard during handoff!
+        assert_eq!(paths.peer_for_addr(addr_slow, 10), Some(peer));
+        assert_eq!(paths.peer_for_addr(addr_fast, 20), Some(peer));
+
+        // Fast 72ms 2-hop relay beats 190ms incumbent by >12ms hysteresis and takes over.
+        let t_race = t0 + Duration::from_millis(200);
+        assert_eq!(
+            paths
+                .select_best_usable(&peer, t_race)
+                .unwrap()
+                .endpoint
+                .vni,
+            20
+        );
+
+        // Deliver a 2nd pong on the fast winner (`sample_count >= 2`): refresh scheduler must now
+        // keep pinging ONLY the winning VNI 20 and stop refreshing losing VNI 10.
+        {
+            let p_fast = paths.get_by_vni_mut(&peer, 20).unwrap();
+            assert!(p_fast.note_ping_sent([3u8; 12], addr_fast, t0 + Duration::from_millis(500)));
+            assert!(
+                p_fast
+                    .note_pong([3u8; 12], t0 + Duration::from_millis(570))
+                    .is_some()
+            );
+        }
+        let t_refresh = t0 + TRUST_DURATION - Duration::from_millis(500);
+        let due = paths.wanting_ping(t_refresh, Duration::from_secs(2));
+        let due_vnis: Vec<u32> = due.iter().map(|(_, _, vni, _)| *vni).collect();
+        assert_eq!(
+            due_vnis,
+            vec![20],
+            "settled 2-hop winner must quiet the losing relay slot so unused VNI expires cleanly"
+        );
+
+        // When a 3rd relay server arrives later, it evicts the weaker losing slot (VNI 10) while
+        // keeping the winning slot (VNI 20) untouched.
+        let mut ep_third = endpoint(1, 30, "192.0.2.30:40000");
+        ep_third.server_disco = key(5);
+        assert!(paths.insert_at(peer, ep_third, 3, t_refresh));
+        assert!(paths.get_by_vni(&peer, 20).is_some());
+        assert!(paths.get_by_vni(&peer, 30).is_some());
+        assert!(paths.get_by_vni(&peer, 10).is_none());
+        assert_eq!(paths.peer_for_addr(addr_slow, 10), None);
+        assert_eq!(paths.peer_for_addr(addr_fast, 20), Some(peer));
     }
 }

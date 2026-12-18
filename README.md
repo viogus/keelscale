@@ -117,7 +117,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.9.1 \
+  --version 0.9.2 \
   --release 1 \
   --out-dir dist
 ```
@@ -171,6 +171,7 @@ keel set [--hostname <name>] [--advertise-tags <tags|none>] [--advertise-routes 
 
 keel down
 keel status [--json]
+keel path [--probe] [--json] <peer-or-ip>
 keel ip [-4|--ipv4] [-6|--ipv6] [-1|--one] [--json] [peer]
 keel whois [--json] <ip[:port]>
 keel debug drops [--json] [--clear]

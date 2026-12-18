@@ -74,6 +74,7 @@ use std::{
 pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
+pub use ts_runtime::{PeerPathReport, RelayCandidateRankReport, SelectedUdpLeg};
 // Re-exported so a downstream crate depending only on `tailscale` can name the auth-key secret type
 // for [`Device::new_with_secret`] without taking a separate, version-pinned dependency on `secrecy`
 // (which would risk a `SecretString`-type mismatch if the two `secrecy` majors diverged). Callers
@@ -175,6 +176,14 @@ impl DeviceQueryHandle {
 
     pub async fn status(&self) -> Result<Status, Error> {
         self.runtime.status().await.map_err(Into::into)
+    }
+
+    pub async fn inspect_peer_path(
+        &self,
+        target: String,
+        wake_probe: bool,
+    ) -> Result<PeerPathReport, String> {
+        self.runtime.inspect_peer_path(target, wake_probe).await
     }
 
     pub async fn whois_or_self(&self, addr: SocketAddr) -> Result<Option<(WhoIs, bool)>, Error> {
@@ -1337,6 +1346,18 @@ impl Device {
         &self,
     ) -> Result<tokio::sync::watch::Receiver<Vec<StatusNode>>, Error> {
         self.runtime.watch_netmap().await.map_err(Into::into)
+    }
+
+    /// Inspect detailed path selection diagnostics (`Direct`, parallel `PeerRelay` slots,
+    /// ranked transit candidates, and selection explanation) for `target`.
+    pub async fn inspect_peer_path(
+        &self,
+        target: String,
+        wake_probe: bool,
+    ) -> Result<PeerPathReport, String> {
+        self.query_handle()
+            .inspect_peer_path(target, wake_probe)
+            .await
     }
 
     /// The current device connection-[`DeviceState`] (`Connecting` / `Running` / `NeedsLogin` /

@@ -247,6 +247,21 @@ struct Candidate {
     quality: ProbeQuality,
 }
 
+/// Read-only diagnostic snapshot of a single direct UDP candidate endpoint for `keel path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectCandidateDiag {
+    pub addr: SocketAddr,
+    pub source: &'static str,
+    pub local_ip: Option<core::net::IpAddr>,
+    pub is_best_trusted: bool,
+    pub last_rtt: Option<Duration>,
+    pub ewma_rtt: Option<Duration>,
+    pub loss_pct: u8,
+    pub sample_count: u8,
+    pub effective_score_ms: Option<u64>,
+    pub is_degraded: bool,
+    pub gso_disabled: bool,
+}
 /// The outcome of adding learned candidates: the addresses now in the candidate set, and the
 /// learned addresses evicted to keep the set within `MAX_LEARNED_CANDIDATES_PER_PEER`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -666,6 +681,46 @@ impl PeerPaths {
     /// All candidate endpoints currently known, for sending disco pings.
     pub fn candidate_addrs(&self) -> Vec<SocketAddr> {
         self.candidates.keys().copied().collect()
+    }
+
+    /// Snapshot every known direct UDP candidate endpoint for `keel path` diagnostics, ordered
+    /// with the currently trusted `best` first, then lowest virtual score, then socket address.
+    pub fn direct_candidates_diag(&self, now: Instant) -> Vec<DirectCandidateDiag> {
+        let trusted_best = self.best_addr(now);
+        let mut out: Vec<DirectCandidateDiag> = self
+            .candidates
+            .iter()
+            .map(|(&addr, c)| {
+                let source = match c.source {
+                    CandidateSource::Netmap => "netmap",
+                    CandidateSource::Learned => "learned",
+                };
+                let score = c
+                    .quality
+                    .effective_score_ms(crate::quality::DEFAULT_DIRECT_COST_PERMILLE, 0);
+                DirectCandidateDiag {
+                    addr,
+                    source,
+                    local_ip: c.local_ip,
+                    is_best_trusted: trusted_best == Some(addr),
+                    last_rtt: c.latency,
+                    ewma_rtt: c.quality.ewma_rtt(),
+                    loss_pct: c.quality.loss_pct(),
+                    sample_count: c.quality.sample_count(),
+                    effective_score_ms: score,
+                    is_degraded: c.quality.sample_count() > 0 && c.quality.is_degraded(),
+                    gso_disabled: c.gso_disabled,
+                }
+            })
+            .collect();
+        out.sort_by_key(|d| {
+            (
+                !d.is_best_trusted,
+                d.effective_score_ms.unwrap_or(u64::MAX),
+                d.addr,
+            )
+        });
+        out
     }
 
     /// Whether to run a *full discovery sweep* of every candidate this cycle, mirroring Go magicsock

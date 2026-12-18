@@ -1410,6 +1410,17 @@ case "$PING_PR_OUT" in
     ;;
 esac
 
+if docker exec e2e-a keel path --json "$B_IP" \
+  | DERP_IP="$DERP_IP" python3 -c 'import json,os,sys
+d=json.load(sys.stdin)
+assert d.get("selected_transport")=="peer-relay", d
+assert (d.get("selected_endpoint") or "").startswith(os.environ["DERP_IP"]+":40000"), d
+assert any(s.get("is_winner") and s.get("trusted") for s in (d.get("relay_slots") or [])), d'; then
+  say "ok: keel path --json reports winning 2-hop peer-relay slot & candidate ranking"
+else
+  bad "keel path --json did not report winning peer-relay diagnostic for $B_IP"
+fi
+
 # Remove underlay blackholes and switch `--path-policy=auto`: smart path scoring must upgrade back
 # to low-cost direct UDP (`172.28.0.11:41641`) once direct Disco probes confirm RTT/loss parity.
 docker exec e2e-a ip route del blackhole 172.28.0.11/32
@@ -1426,6 +1437,15 @@ p=next((p for p in st.get("peers") or [] if os.environ["B_IP"] in (p.get("tailsc
 sys.exit(0 if (p.get("cur_addr") or "").startswith("172.28.0.11:") and not p.get("peer_relay") else 1)'
 }
 wait_for "smart path policy=auto upgrades e2e-a -> e2e-b back to direct UDP" 35 a_to_b_direct_restored
+if docker exec e2e-a keel path --json "$B_IP" \
+  | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+assert d.get("selected_transport")=="direct", d
+assert any(c.get("is_best_trusted") for c in (d.get("direct_candidates") or [])), d'; then
+  say "ok: keel path --json reports restored trusted direct UDP leg"
+else
+  bad "keel path --json did not report restored direct UDP leg for $B_IP"
+fi
 docker exec e2e-derp keel set --relay-server-port=none --relay-server-static-endpoints=none >/dev/null
 docker exec e2e-a keel set --allow-private-relay-addrs=false >/dev/null
 docker exec e2e-b keel set --allow-private-relay-addrs=false >/dev/null

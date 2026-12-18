@@ -1,4 +1,6 @@
-//! `keel` CLI subcommands (`up`, `set`, `down`, `status`, `ip`, `whois`, `debug`, `netcheck`, `ping`, `migrate-state`, `cleanup-net`, `version`).
+//! `keel` CLI subcommands (`up`, `set`, `down`, `status`, `path`, `ip`, `whois`, `debug`, `netcheck`, `ping`, `migrate-state`, `cleanup-net`, `version`).
+
+mod path_cmd;
 
 use std::{
     fmt,
@@ -151,6 +153,7 @@ Commands:
   set            Update runtime preferences without resetting unspecified flags
   down           Disconnect from the tailnet cleanly while leaving keelscaled running
   status         Show node identity, tunnel paths, peer status, and ACL drop count
+  path           Inspect direct UDP, 2-hop Geneve relay race, and smart path scoring for a peer
   ip             Show tailnet IP addresses for this node or a peer
   whois          Look up owning node, user, and capabilities for a tailnet IP
   debug          Inspect runtime debugging counters and ring buffers
@@ -248,6 +251,7 @@ Options:
   -h, --help
 "
         }
+        "path" => path_cmd::PATH_HELP,
         "ip" => {
             "\
 Show tailnet IP addresses for this node or a peer
@@ -411,6 +415,15 @@ pub enum CliCommand {
         /// Output machine-readable JSON.
         json: bool,
     },
+    /// Inspect detailed path selection diagnostics (`Direct`, 2-hop `PeerRelay` race, and `DERP`) for a peer.
+    Path {
+        /// Peer hostname, FQDN, node ID, or tailnet IP.
+        target: String,
+        /// Wake an idle peer and run live direct / dual-relay 2-hop probing before reporting.
+        probe: bool,
+        /// Output machine-readable JSON.
+        json: bool,
+    },
     /// Inspect inbound ACL / shields-up packet drops retained in the ring buffer.
     DebugDrops {
         /// Output machine-readable JSON.
@@ -567,6 +580,7 @@ impl CliArgs {
                 "set" => "set",
                 "down" => "down",
                 "status" => "status",
+                "path" => "path",
                 "ip" => "ip",
                 "whois" => "whois",
                 "debug" => "debug",
@@ -605,6 +619,7 @@ impl CliArgs {
             "status" => CliCommand::Status {
                 json: parse_status(&args, &mut idx, &mut socket)?,
             },
+            "path" => path_cmd::parse_path(&args, &mut idx, &mut socket)?,
             "ip" => parse_ip(&args, &mut idx, &mut socket)?,
             "whois" => parse_whois(&args, &mut idx, &mut socket)?,
             "debug" => parse_debug(&args, &mut idx, &mut socket)?,
@@ -656,6 +671,7 @@ fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf)
                 "up" | "set"
                     | "down"
                     | "status"
+                    | "path"
                     | "ip"
                     | "whois"
                     | "debug"
@@ -687,7 +703,7 @@ fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf)
     CliParseError::help(topic.map_or(KEEL_HELP, subcommand_help))
 }
 
-fn check_global_or_help(
+pub(super) fn check_global_or_help(
     args: &[String],
     idx: &mut usize,
     socket: &mut PathBuf,
@@ -1515,6 +1531,11 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             peer,
         } => run_ip(&socket, ipv4, ipv6, one, json, peer.as_deref()).await,
         CliCommand::WhoIs { target, json } => run_whois(&socket, &target, json).await,
+        CliCommand::Path {
+            target,
+            probe,
+            json,
+        } => path_cmd::run_path(&socket, &target, probe, json).await,
         CliCommand::DebugDrops { json, clear } => run_debug_drops(&socket, json, clear).await,
     }
 }

@@ -628,3 +628,42 @@ fn parses_relay_smart_path_and_auto_exit_flags_on_up_and_set() {
         _ => panic!("expected Set subcommand"),
     }
 }
+
+#[test]
+fn parse_path_subcommand_flags_and_help() {
+    let basic = CliArgs::try_parse_from(["keel", "path", "peer-sg"]).unwrap();
+    match basic.command {
+        CliCommand::Path {
+            target,
+            probe,
+            json,
+        } => {
+            assert_eq!(target, "peer-sg");
+            assert!(!probe);
+            assert!(!json);
+        }
+        _ => panic!("expected Path subcommand"),
+    }
+
+    let full =
+        CliArgs::try_parse_from(["keel", "path", "--probe", "--json", "100.64.0.9"]).unwrap();
+    match full.command {
+        CliCommand::Path {
+            target,
+            probe,
+            json,
+        } => {
+            assert_eq!(target, "100.64.0.9");
+            assert!(probe);
+            assert!(json);
+        }
+        _ => panic!("expected Path subcommand"),
+    }
+
+    let help_err = CliArgs::try_parse_from(["keel", "help", "path"]).unwrap_err();
+    assert_eq!(help_err.kind(), CliErrorKind::DisplayHelp);
+    assert!(help_err.to_string().contains("Usage: keel path"));
+
+    let missing_err = CliArgs::try_parse_from(["keel", "path", "--json"]).unwrap_err();
+    assert_eq!(missing_err.kind(), CliErrorKind::InvalidArgs);
+}

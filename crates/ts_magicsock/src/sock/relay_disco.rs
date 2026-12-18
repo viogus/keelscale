@@ -230,7 +230,7 @@ impl MagicSock {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
-            let Some(path) = relay.get_mut(&peer) else {
+            let Some(path) = relay.get_by_vni_mut(&peer, vni) else {
                 return Ok(());
             };
             if challenge.remote_key != peer {
@@ -293,10 +293,7 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         let binding = {
             let relay = lock(&self.relay_paths);
-            relay
-                .get(&sender)
-                .filter(|path| path.endpoint.vni == vni)
-                .map(|path| path.binding())
+            relay.get_by_vni(&sender, vni).map(|path| path.binding())
         };
         let Some(binding) = binding else {
             tracing::trace!(%from, "dropping relayed ping: no handshake with this peer on this VNI");
@@ -389,10 +386,7 @@ impl MagicSock {
         m.disco_pong_recv.inc();
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
-        let Some(path) = relay
-            .get_mut(&sender)
-            .filter(|path| path.endpoint.vni == vni)
-        else {
+        let Some(path) = relay.get_by_vni_mut(&sender, vni) else {
             return;
         };
         // Gate on the source before the transaction id, not after: a pong that is not this
@@ -482,7 +476,7 @@ impl MagicSock {
         let tx_id = disco::random_tx_id();
         let recorded = {
             let mut relay = lock(&self.relay_paths);
-            match relay.get_mut(&peer) {
+            match relay.get_by_vni_mut(&peer, vni) {
                 Some(path) => path.note_ping_sent(tx_id, addr, Instant::now()),
                 None => false,
             }
@@ -541,14 +535,16 @@ impl MagicSock {
     /// CallMeMaybe-signaled, take priority over CallMeMaybeVia paths"), so
     /// [`send_wireguard`](Self::send_wireguard) consults [`best_addr`](Self::best_addr) first.
     pub fn relay_path(&self, peer: &DiscoPublicKey) -> Option<(SocketAddr, u32)> {
-        lock(&self.relay_paths).get(peer)?.usable(Instant::now())
+        let now = Instant::now();
+        lock(&self.relay_paths).best_usable(peer, now)?.usable(now)
     }
 
     /// The last measured round-trip latency over `peer`\'s confirmed relay path, if any.
     pub fn relay_latency(&self, peer: &DiscoPublicKey) -> Option<Duration> {
+        let now = Instant::now();
         let relay = lock(&self.relay_paths);
-        let path = relay.get(peer)?;
-        path.usable(Instant::now())?;
+        let path = relay.best_usable(peer, now)?;
+        path.usable(now)?;
         path.latency()
     }
 

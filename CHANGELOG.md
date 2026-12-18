@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-18
+
+### Added
+- **Dual-Relay 2-Hop End-to-End Racing (`ts_magicsock::relay`, `ts_runtime::direct::relay_driver`)**: Upgraded `RelayPaths` to track up to 2 parallel `RelayPath` slots per target peer across distinct relay servers (`MAX_RELAY_SLOTS_PER_PEER = 2`) with independent `(addr, VNI)` WireGuard attribution, `12 ms` anti-flap incumbent hysteresis (`RELAY_SWITCH_HYSTERESIS_MS`), and automatic loser heartbeat quiescence once a healthy 2-hop winner settles (`>= 2` pongs, allowing the slower server's VNI to expire cleanly after `6.5s`). `RelayAllocDriver` now pairs the `#1` 1st-hop relay with a diverse `#2` challenger (preferring the target peer's home DERP region or a distinct transit region) so cross-region peers select the fastest true 2-hop transit path even when 1st-hop RTT diverges from 2nd-hop carrier routing.
+- **Smart Path Diagnostics CLI (`keel path [--probe] [--json] <target>`)**: Added `keel path` (IPC `PathDiag`, `MagicSock::peer_path_diagnostic`, `DirectManager::InspectPeerPath`) inspecting the active path decision & human-readable reason, all direct UDP candidates (`ewma_rtt`, `last_rtt`, rolling 8-probe loss, virtual score, trust/degradation flags), parallel 2-hop `PeerRelay` slots, and ranked tailnet transit relay candidates (marking the `[Top-2 Race]` pair), with optional `--probe` on-demand wake & convergence measurement.
+
 ## [0.9.1] - 2026-12-18
 
 ### Fixed

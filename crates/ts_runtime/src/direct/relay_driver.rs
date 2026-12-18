@@ -358,20 +358,28 @@ async fn flush_via_announcements(sock: &MagicSock, relay: &impl DiscoRelay) {
     }
 }
 
-#[derive(Clone)]
-struct RelayServerCandidate {
-    node_key: NodePublicKey,
-    disco: DiscoPublicKey,
-    derp_region: Option<ts_derp::RegionId>,
-    score_ms: u64,
+#[derive(Clone, Debug)]
+pub(crate) struct RelayServerCandidate {
+    pub(crate) id: String,
+    pub(crate) hostname: String,
+    pub(crate) node_key: NodePublicKey,
+    pub(crate) disco: DiscoPublicKey,
+    pub(crate) derp_region: Option<ts_derp::RegionId>,
+    pub(crate) score_ms: u64,
+    pub(crate) score_source: &'static str,
 }
+
+/// Number of distinct candidate relay servers probed in parallel per allocation round so `MagicSock`
+/// can compare true 2-hop end-to-end RTT/loss across top transit hubs instead of relying solely on
+/// 1st-hop (`client -> relay`) RTT.
+const RELAY_RACE_WIDTH: usize = 2;
 
 const UNSCORED_SAME_REGION_SCORE_MS: u64 = u64::MAX / 4;
 const UNSCORED_CROSS_REGION_SCORE_MS: u64 = u64::MAX / 2;
 
 /// Deterministic FNV-1a tie-breaker across `(my_node_key, target_disco, server_node_key)` so
 /// unscored relay servers never suffer from raw `NodePublicKey` alphabetical bias (`0262...`).
-fn relay_tiebreak_hash(
+pub(crate) fn relay_tiebreak_hash(
     my_key: Option<&NodePublicKey>,
     target_disco: &DiscoPublicKey,
     server_key: &NodePublicKey,
@@ -391,27 +399,135 @@ fn relay_tiebreak_hash(
     mix(h, &server_key.to_bytes())
 }
 
-fn rank_relay_server_score(
+pub(crate) fn rank_relay_server_score(
     sock: &MagicSock,
     disco: &DiscoPublicKey,
     srv_region: Option<ts_derp::RegionId>,
     my_region: Option<ts_derp::RegionId>,
-) -> (u64, bool) {
+) -> (u64, bool, &'static str) {
     if let Some(live) = sock
         .peer_udp_path_summary(disco)
         .filter(|s| s.leg == ts_magicsock::ActiveUdpLeg::Direct)
     {
-        return (live.effective_score_ms, true);
+        return (live.effective_score_ms, true, "live-direct");
     }
     if let Some(rem) = sock.remembered_direct_score_ms(disco) {
-        return (rem, true);
+        return (rem, true, "remembered-direct");
     }
-    let fallback = if my_region.is_some() && srv_region == my_region {
-        UNSCORED_SAME_REGION_SCORE_MS
+    if my_region.is_some() && srv_region == my_region {
+        (UNSCORED_SAME_REGION_SCORE_MS, false, "unscored-same-region")
     } else {
-        UNSCORED_CROSS_REGION_SCORE_MS
-    };
-    (fallback, false)
+        (UNSCORED_CROSS_REGION_SCORE_MS, false, "unscored")
+    }
+}
+
+/// Collect all eligible relay servers in `db` authorized for `me`.
+pub(crate) fn collect_relay_server_candidates(
+    sock: &MagicSock,
+    db: &PeerDb,
+    me: Option<&ts_control::Node>,
+    grants: &[ts_packetfilter::serde_state::CapGrant],
+) -> (Vec<RelayServerCandidate>, Vec<DiscoPublicKey>) {
+    let my_region = me.and_then(|n| n.derp_region);
+    let any_explicit_peer_relay = db
+        .peers()
+        .values()
+        .any(|n| !n.expired && n.online != Some(false) && n.is_peer_relay());
+
+    let mut unscored = Vec::new();
+    let servers = db
+        .peers()
+        .values()
+        .filter_map(|node| {
+            if node.expired || node.online == Some(false) || !node.cap.is_relay_capable() {
+                return None;
+            }
+            let disco = node.disco_key?;
+            if any_explicit_peer_relay && !node.is_peer_relay() {
+                return None;
+            }
+            let has_relay_target_cap = me.is_some_and(|me_node| {
+                node_grants_cap(grants, node, me_node, PeerCapName::RELAY_TARGET.as_ref())
+                    || node_grants_cap(grants, me_node, node, PeerCapName::RELAY.as_ref())
+            });
+            if !node.is_peer_relay() && !has_relay_target_cap {
+                return None;
+            }
+            let (score_ms, has_direct_score, score_source) =
+                rank_relay_server_score(sock, &disco, node.derp_region, my_region);
+            if !has_direct_score {
+                unscored.push(disco);
+            }
+            Some(RelayServerCandidate {
+                id: node.stable_id.0.clone(),
+                hostname: node.hostname.clone(),
+                node_key: node.node_key,
+                disco,
+                derp_region: node.derp_region,
+                score_ms,
+                score_source,
+            })
+        })
+        .collect();
+    (servers, unscored)
+}
+
+/// Choose up to `RELAY_RACE_WIDTH` (`2`) diverse relay servers for `target_disco`:
+/// - Primary: best-ranked candidate at `attempt_idx % len`.
+/// - Challenger: when `>= 2` servers exist, prefers a non-degraded server in `target_region`
+///   (if different from Primary), else a server in a distinct `derp_region` from Primary, else the
+///   next highest-ranked server — ensuring cross-region 2-hop paths race against 1st-hop closest.
+pub(super) fn pick_relay_race_pair<'a>(
+    ordered: &[&'a RelayServerCandidate],
+    degraded_for_target: &[DiscoPublicKey],
+    target_region: Option<ts_derp::RegionId>,
+    attempt_idx: usize,
+) -> Vec<&'a RelayServerCandidate> {
+    if ordered.is_empty() {
+        return Vec::new();
+    }
+    let primary_pos = attempt_idx % ordered.len();
+    let primary = ordered[primary_pos];
+    let mut picks = vec![primary];
+    if ordered.len() < 2 || RELAY_RACE_WIDTH < 2 {
+        return picks;
+    }
+
+    // 1. On initial race (`attempt_idx == 0`), if a non-degraded candidate sits in the target
+    //    peer's own home DERP region (and isn't already Primary), race Primary vs Target-Region!
+    if attempt_idx == 0
+        && let Some(t_reg) = target_region
+        && primary.derp_region != Some(t_reg)
+        && let Some(&challenger) = ordered.iter().find(|c| {
+            c.disco != primary.disco
+                && c.derp_region == Some(t_reg)
+                && !degraded_for_target.contains(&c.disco)
+        })
+    {
+        picks.push(challenger);
+        return picks;
+    }
+
+    // 2. Otherwise prefer the highest-ranked non-degraded server in a distinct DERP region from
+    //    Primary (starting from `(primary_pos + 1) % len`), falling back to `(primary_pos + 1) % len`.
+    let n = ordered.len();
+    if primary.derp_region.is_some() {
+        for step in 1..n {
+            let cand = ordered[(primary_pos + step) % n];
+            if cand.disco != primary.disco
+                && cand.derp_region != primary.derp_region
+                && !degraded_for_target.contains(&cand.disco)
+            {
+                picks.push(cand);
+                return picks;
+            }
+        }
+    }
+    let next = ordered[(primary_pos + 1) % n];
+    if next.disco != primary.disco {
+        picks.push(next);
+    }
+    picks
 }
 
 async fn drive_relay_alloc_round(
@@ -425,7 +541,6 @@ async fn drive_relay_alloc_round(
     let now = discovery_now();
     let grants = cap_grants_rx.borrow().clone();
     let me = poisoned_read(self_node).clone();
-    let my_region = me.as_ref().and_then(|n| n.derp_region);
     let my_key = me.as_ref().map(|n| n.node_key);
 
     let (relay_servers, unscored_discos, targets) = {
@@ -435,44 +550,7 @@ async fn drive_relay_alloc_round(
             return;
         };
 
-        let any_explicit_peer_relay = db
-            .peers()
-            .values()
-            .any(|n| !n.expired && n.online != Some(false) && n.is_peer_relay());
-
-        let mut unscored = Vec::new();
-        let servers: Vec<RelayServerCandidate> = db
-            .peers()
-            .values()
-            .filter_map(|node| {
-                if node.expired || node.online == Some(false) || !node.cap.is_relay_capable() {
-                    return None;
-                }
-                let disco = node.disco_key?;
-                if any_explicit_peer_relay && !node.is_peer_relay() {
-                    return None;
-                }
-                let has_relay_target_cap = me.as_ref().is_some_and(|me_node| {
-                    node_grants_cap(&grants, node, me_node, PeerCapName::RELAY_TARGET.as_ref())
-                        || node_grants_cap(&grants, me_node, node, PeerCapName::RELAY.as_ref())
-                });
-                if !node.is_peer_relay() && !has_relay_target_cap {
-                    return None;
-                }
-                let (score_ms, has_direct_score) =
-                    rank_relay_server_score(sock, &disco, node.derp_region, my_region);
-                if !has_direct_score {
-                    unscored.push(disco);
-                }
-                Some(RelayServerCandidate {
-                    node_key: node.node_key,
-                    disco,
-                    derp_region: node.derp_region,
-                    score_ms,
-                })
-            })
-            .collect();
-
+        let (servers, unscored) = collect_relay_server_candidates(sock, db, me.as_ref(), &grants);
         if servers.is_empty() {
             attempts_by_target.clear();
             return;
@@ -514,41 +592,58 @@ async fn drive_relay_alloc_round(
     }
 
     for (target_node, target_disco, target_region) in targets {
+        let (healthy_or_inflight, degraded_for_target) =
+            sock.relay_server_health_for_target(&target_disco, now);
         let mut eligible_servers: Vec<&RelayServerCandidate> = relay_servers
             .iter()
-            .filter(|srv| srv.node_key != target_node && srv.disco != target_disco)
+            .filter(|srv| {
+                srv.node_key != target_node
+                    && srv.disco != target_disco
+                    && !healthy_or_inflight.contains(&srv.disco)
+            })
             .collect();
         if eligible_servers.is_empty() {
             continue;
         }
         eligible_servers.sort_by_key(|s| {
             (
+                degraded_for_target.contains(&s.disco),
                 s.score_ms,
                 relay_tiebreak_hash(my_key.as_ref(), &target_disco, &s.node_key),
             )
         });
 
         let attempt_idx = attempts_by_target.get(&target_disco).copied().unwrap_or(0);
-        let chosen = eligible_servers[attempt_idx % eligible_servers.len()];
-
+        let picks = pick_relay_race_pair(
+            &eligible_servers,
+            &degraded_for_target,
+            target_region,
+            attempt_idx,
+        );
         let target_region_u32 = target_region.map(|r| r.0.get());
-        let frame = match sock.prepare_relay_alloc_request(
-            chosen.disco,
-            target_disco,
-            target_node,
-            target_region_u32,
-        ) {
-            Ok(Some(f)) => f,
-            Ok(None) | Err(_) => continue,
-        };
-        attempts_by_target.insert(target_disco, attempt_idx.wrapping_add(1));
 
-        let srv_region = match chosen.derp_region {
-            Some(r) => Some(r),
-            None => relay.region_for_node(chosen.node_key).await,
-        };
-        if let Some(region) = srv_region {
-            relay.send_disco(chosen.node_key, region, frame).await;
+        let mut sent_any = 0usize;
+        for chosen in picks {
+            let frame = match sock.prepare_relay_alloc_request(
+                chosen.disco,
+                target_disco,
+                target_node,
+                target_region_u32,
+            ) {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => continue,
+            };
+            sent_any += 1;
+            let srv_region = match chosen.derp_region {
+                Some(r) => Some(r),
+                None => relay.region_for_node(chosen.node_key).await,
+            };
+            if let Some(region) = srv_region {
+                relay.send_disco(chosen.node_key, region, frame).await;
+            }
+        }
+        if sent_any > 0 {
+            attempts_by_target.insert(target_disco, attempt_idx.wrapping_add(sent_any));
         }
     }
 }
@@ -733,8 +828,9 @@ mod tests {
 
         sock.note_peer_activity(&target_disco, discovery_now());
 
-        // Attempt 0 MUST pick same-region `srv_tw` (`[0xfe; 32]`) ahead of cross-region `srv_sg`
-        // (`[0x01; 32]`), proving alphabetical `node_key` bias is eliminated.
+        // Round 0 MUST pick same-region `srv_tw` (`[0xfe; 32]`) as Primary #1 ahead of
+        // alphabetically smaller `srv_sg` (`[0x01; 32]`), AND race target-region `srv_sg` as
+        // Challenger #2 in parallel so true 2-hop end-to-end RTT decides the winner.
         drive_relay_alloc_round(
             &sock,
             &peer_db,
@@ -746,9 +842,10 @@ mod tests {
         .await;
         {
             let sent = relay.sent.lock().unwrap();
-            assert_eq!(sent.len(), 1);
+            assert_eq!(sent.len(), 2);
             assert_eq!(sent[0], (srv_tw.node_key, reg_tw));
+            assert_eq!(sent[1], (srv_sg.node_key, reg_sg));
         }
-        assert_eq!(attempts.get(&target_disco).copied(), Some(1));
+        assert_eq!(attempts.get(&target_disco).copied(), Some(2));
     }
 }

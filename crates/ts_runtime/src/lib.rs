@@ -54,7 +54,9 @@ mod forwarder_actor;
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
 mod magic_dns;
+pub use direct::{PeerPathReport, RelayCandidateRankReport};
 pub use magic_dns::DnsQueryResult;
+pub use ts_magicsock::SelectedUdpLeg;
 mod multiderp;
 /// OS network-link-change supervisor (opt-in `network-monitor` feature): re-binds + re-probes
 /// connectivity on a link change. Compiled out entirely when the feature is off.
@@ -906,6 +908,19 @@ impl RuntimeQueryHandle {
             .ask(control_runner::Netcheck)
             .await
             .map_err(Into::into)
+    }
+
+    pub async fn inspect_peer_path(
+        &self,
+        target: String,
+        wake_probe: bool,
+    ) -> Result<PeerPathReport, String> {
+        self.direct
+            .upgrade()
+            .ok_or_else(|| "direct underlay manager stopped".to_string())?
+            .ask(direct::InspectPeerPath { target, wake_probe })
+            .await
+            .map_err(|e| format!("{e}"))
     }
 
     pub async fn status(&self) -> Result<Status, Error> {

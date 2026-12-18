@@ -17,6 +17,7 @@ use crate::{
         ActiveUdpLeg, DEFAULT_DIRECT_COST_PERMILLE, DEFAULT_RELAY_COST_PERMILLE,
         DEFAULT_RELAY_HOP_OVERHEAD_MS, PathPolicy, ProbeQuality, choose_udp_leg,
     },
+    relay::MAX_RELAY_SLOTS_PER_PEER,
     relay_server::UdpRelayServer,
 };
 
@@ -92,10 +93,16 @@ pub struct PeerUdpPathSummary {
     pub effective_score_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct TargetAllocWindow {
+    window_start: Instant,
+    servers: Vec<DiscoPublicKey>,
+}
+
 #[derive(Default)]
 pub(super) struct RelayAllocState {
     pending_by_gen: HashMap<u32, PendingRelayAlloc>,
-    last_attempt_by_target: HashMap<DiscoPublicKey, Instant>,
+    attempts_by_target: HashMap<DiscoPublicKey, TargetAllocWindow>,
     ready_via: VecDeque<ViaAnnouncement>,
 }
 
@@ -104,8 +111,8 @@ impl RelayAllocState {
         self.pending_by_gen
             .retain(|_, p| now.saturating_duration_since(p.sent_at) < PENDING_RELAY_ALLOC_TTL);
         let attempt_ttl = PENDING_RELAY_ALLOC_TTL.max(RELAY_RESELECT_COOLDOWN);
-        self.last_attempt_by_target
-            .retain(|_, t| now.saturating_duration_since(*t) < attempt_ttl);
+        self.attempts_by_target
+            .retain(|_, w| now.saturating_duration_since(w.window_start) < attempt_ttl);
     }
 }
 
@@ -230,8 +237,8 @@ impl MagicSock {
             };
 
         let relay_snap: Option<(SocketAddr, u32, ProbeQuality)> = {
-            let relay = lock(&self.relay_paths);
-            relay.get(peer).and_then(|rp| {
+            let mut relay = lock(&self.relay_paths);
+            relay.select_best_usable(peer, now).and_then(|rp| {
                 let (addr, vni) = rp.usable(now)?;
                 let quality = rp.usable_quality(now).unwrap_or_default();
                 Some((addr, vni, quality))
@@ -307,7 +314,7 @@ impl MagicSock {
             }
             SelectedUdpLeg::PeerRelay { addr, vni } => {
                 let q = lock(&self.relay_paths)
-                    .get(peer)
+                    .get_by_vni(peer, vni)
                     .and_then(|rp| rp.usable_quality(now))?;
                 let ewma_rtt = q.ewma_rtt().unwrap_or(Duration::ZERO);
                 let (def_cost, hop) = match policy {
@@ -352,7 +359,7 @@ impl MagicSock {
         }
         let policy = self.path_policy();
         let relay_usable_q = lock(&self.relay_paths)
-            .get(peer)
+            .best_usable(peer, now)
             .and_then(|rp| rp.usable_quality(now));
         if let Some(rq) = relay_usable_q {
             if !rq.is_relay_degraded() {
@@ -370,9 +377,11 @@ impl MagicSock {
                 }
             }
             let in_reselect_cooldown = lock(&self.relay_alloc)
-                .last_attempt_by_target
+                .attempts_by_target
                 .get(peer)
-                .is_some_and(|last| now.saturating_duration_since(*last) < RELAY_RESELECT_COOLDOWN);
+                .is_some_and(|w| {
+                    now.saturating_duration_since(w.window_start) < RELAY_RESELECT_COOLDOWN
+                });
             return !in_reselect_cooldown;
         }
 
@@ -403,13 +412,24 @@ impl MagicSock {
         }
     }
 
+    /// Classify relay servers currently holding a slot for `target_peer`:
+    /// `(healthy_or_inflight_servers, degraded_or_stalled_servers)`.
+    pub fn relay_server_health_for_target(
+        &self,
+        target_peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> (Vec<DiscoPublicKey>, Vec<DiscoPublicKey>) {
+        lock(&self.relay_paths).server_health_for_peer(target_peer, now)
+    }
+
     /// Mint and seal an `AllocateUDPRelayEndpointRequest` (`0x08`) to `relay_server_disco` over
     /// DERP for `[our_disco, target_peer_disco]`, recording the pending allocation so the matching
     /// `0x09` response triggers our 3-way bind handshake and queues a `CallMeMaybeVia` (`0x07`) to
     /// `target_peer_node`.
     ///
-    /// Returns `Ok(None)` when an allocation attempt for `target_peer_disco` is still within its
-    /// cooldown window or the pending table is full.
+    /// Permits up to `MAX_RELAY_SLOTS_PER_PEER` (`2`) *distinct* `relay_server_disco`s per
+    /// `target_peer_disco` within a single `RELAY_ALLOC_COOLDOWN` (`5s`) window so Top-2
+    /// candidate relay servers can race end-to-end in parallel.
     pub fn prepare_relay_alloc_request(
         &self,
         relay_server_disco: DiscoPublicKey,
@@ -428,15 +448,26 @@ impl MagicSock {
             if st.pending_by_gen.len() >= MAX_PENDING_RELAY_ALLOCS {
                 return Ok(None);
             }
-            if st
-                .last_attempt_by_target
-                .get(&target_peer_disco)
-                .is_some_and(|last| now.saturating_duration_since(*last) < RELAY_ALLOC_COOLDOWN)
-            {
-                return Ok(None);
+            match st.attempts_by_target.get_mut(&target_peer_disco) {
+                Some(w) if now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN => {
+                    if w.servers.len() >= MAX_RELAY_SLOTS_PER_PEER
+                        || w.servers.contains(&relay_server_disco)
+                    {
+                        return Ok(None);
+                    }
+                    w.servers.push(relay_server_disco);
+                }
+                _ => {
+                    st.attempts_by_target.insert(
+                        target_peer_disco,
+                        TargetAllocWindow {
+                            window_start: now,
+                            servers: vec![relay_server_disco],
+                        },
+                    );
+                }
             }
             let generation = self.next_handshake_generation();
-            st.last_attempt_by_target.insert(target_peer_disco, now);
             st.pending_by_gen.insert(
                 generation,
                 PendingRelayAlloc {

@@ -464,6 +464,11 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::WhoIs(payload))),
             Err(message) => IpcResponse::Error { message },
         },
+        IpcRequest::PathDiag { target, probe } => match handle_path_diag(ctx, &target, probe).await
+        {
+            Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::PathDiag(Box::new(payload)))),
+            Err(message) => IpcResponse::Error { message },
+        },
         IpcRequest::AclDrops { clear } => match handle_acl_drops(ctx, clear).await {
             Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::AclDrops(payload))),
             Err(message) => IpcResponse::Error { message },
