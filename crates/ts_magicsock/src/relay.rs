@@ -465,13 +465,11 @@ impl RelayPaths {
             let all_fresh_unconfirmed = slots.iter().all(|s| {
                 s.confirmed.is_none() && s.age(now) < CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW
             });
-            let Some((v_idx, v_slot)) = slots.iter().enumerate().min_by_key(|(_, s)| {
-                let is_best = Some(s.endpoint.vni) == best_vni;
-                let is_usable = s.usable(now).is_some();
-                let inv_score =
-                    u64::MAX.saturating_sub(s.two_hop_score_ms(now).unwrap_or(u64::MAX));
-                (is_best, is_usable, inv_score, s.endpoint.server_disco)
-            }) else {
+            let Some((v_idx, v_slot)) = slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| slot_strength_key(s, best_vni, now))
+            else {
                 return false;
             };
             let reject =
@@ -572,12 +570,13 @@ impl RelayPaths {
     }
 
     /// Elect and record the winning usable `RelayPath` slot for `peer` as of `now`, updating
-    /// `incumbent_vni` hysteresis state.
+    /// `incumbent_vni` hysteresis state and pruning expired loser/stalled slots.
     pub(crate) fn select_best_usable(
         &mut self,
         peer: &DiscoPublicKey,
         now: Instant,
     ) -> Option<&RelayPath> {
+        self.prune_stale_slots_for_peer(peer, now);
         let chosen_vni = self.best_usable(peer, now).map(|p| p.endpoint.vni);
         match chosen_vni {
             Some(vni) => {
@@ -588,6 +587,72 @@ impl RelayPaths {
                 self.incumbent_vni.remove(peer);
                 None
             }
+        }
+    }
+
+    /// VNI of `peer`'s settled healthy winner (`>= 2` pongs and `!is_relay_degraded()`), if any.
+    fn settled_winner_vni(&self, peer: &DiscoPublicKey, now: Instant) -> Option<u32> {
+        let w = self.best_usable(peer, now)?;
+        let q = w.usable_quality(now)?;
+        (q.sample_count() >= 2 && !q.is_relay_degraded()).then_some(w.endpoint.vni)
+    }
+
+    /// Prune expired quieted loser slots and long-expired unconfirmed/lapsed slots across all peers.
+    pub(crate) fn prune_stale_slots(&mut self, now: Instant) {
+        let peers: Vec<DiscoPublicKey> = self.by_peer.keys().copied().collect();
+        for peer in peers {
+            self.prune_stale_slots_for_peer(&peer, now);
+        }
+    }
+
+    /// Prune stale slots for one `peer`:
+    /// - Confirmed healthy loser slots whose `trust_until` has lapsed while a settled winner is
+    ///   active are removed immediately so their stale `(addr, VNI)` attribution is dropped and
+    ///   their server is never misclassified as `degraded_or_stalled`.
+    /// - Unconfirmed slots older than `bind_lifetime` (`30s`) and lapsed confirmed slots
+    ///   `>= steady_state_lifetime` (`300s`) past `trust_until` are reclaimed once the server-side
+    ///   bind or steady-state session window has expired.
+    pub(crate) fn prune_stale_slots_for_peer(&mut self, peer: &DiscoPublicKey, now: Instant) {
+        let settled_win = self.settled_winner_vni(peer, now);
+        let Some(slots) = self.by_peer.get(peer) else {
+            return;
+        };
+        let mut evict_vnis = Vec::new();
+        for slot in slots {
+            let vni = slot.endpoint.vni;
+            let should_evict = match slot.confirmed {
+                Some(c) if c.trust_until <= now => {
+                    let quieted_healthy_loser = settled_win.is_some_and(|win| win != vni)
+                        && !slot.quality.is_relay_degraded();
+                    let long_lapsed = now.saturating_duration_since(c.trust_until)
+                        >= slot.endpoint.steady_state_lifetime;
+                    quieted_healthy_loser || long_lapsed
+                }
+                None => slot.age(now) >= slot.endpoint.bind_lifetime,
+                Some(_) => false,
+            };
+            if should_evict {
+                evict_vnis.push(vni);
+            }
+        }
+        if evict_vnis.is_empty() {
+            return;
+        }
+        for vni in &evict_vnis {
+            self.forget_slot_addrs(peer, *vni);
+            if self.incumbent_vni.get(peer) == Some(vni) {
+                self.incumbent_vni.remove(peer);
+            }
+        }
+        let remove_peer = if let Some(slots) = self.by_peer.get_mut(peer) {
+            slots.retain(|s| !evict_vnis.contains(&s.endpoint.vni));
+            slots.is_empty()
+        } else {
+            false
+        };
+        if remove_peer {
+            self.incumbent_vni.remove(peer);
+            self.by_peer.remove(peer);
         }
     }
 
@@ -626,6 +691,7 @@ impl RelayPaths {
     ) -> (Vec<DiscoPublicKey>, Vec<DiscoPublicKey>) {
         let mut healthy_or_inflight = Vec::new();
         let mut degraded_or_stalled = Vec::new();
+        let settled_win = self.settled_winner_vni(peer, now);
         if let Some(slots) = self.by_peer.get(peer) {
             for slot in slots {
                 let srv = slot.endpoint.server_disco;
@@ -637,6 +703,12 @@ impl RelayPaths {
                     }
                 } else if slot.confirmed.is_none() && slot.age(now) < RELAY_PING_TIMEOUT {
                     healthy_or_inflight.push(srv);
+                } else if slot.confirmed.is_some()
+                    && settled_win.is_some_and(|win| win != slot.endpoint.vni)
+                    && !slot.quality.is_relay_degraded()
+                {
+                    // Intentionally quieted healthy loser slot whose 6.5s client trust lapsed:
+                    // do not penalize this server as degraded/stalled on future re-selections.
                 } else {
                     degraded_or_stalled.push(srv);
                 }
@@ -674,9 +746,10 @@ impl RelayPaths {
 
     /// Every peer slot that currently wants a relayed ping, with `(peer, addr, vni, is_confirmed)`.
     ///
-    /// Once a 2-relay race produces a settled healthy winner (`>= 2` pongs and `!is_relay_degraded()`),
-    /// any losing confirmed challenger slot that has already reported at least one pong stops
-    /// refreshing so its unused server VNI expires quietly without doubling steady-state heartbeats.
+    /// Once a 2-relay race produces a settled healthy winner (`>= 2` pongs and `!is_relay_degraded()`,
+    /// including an incumbent retained via [`RELAY_SWITCH_HYSTERESIS_MS`]), every other confirmed
+    /// slot for that peer that has already reported at least one pong stops refreshing so steady-state
+    /// heartbeats are never doubled and the unused server VNI expires after its idle timeout.
     pub(crate) fn wanting_ping(
         &self,
         now: Instant,
@@ -684,27 +757,17 @@ impl RelayPaths {
     ) -> Vec<(DiscoPublicKey, SocketAddr, u32, bool)> {
         let mut out = Vec::new();
         for (peer, slots) in &self.by_peer {
-            let settled_winner = self.best_usable(peer, now).and_then(|w| {
-                let q = w.usable_quality(now)?;
-                if q.sample_count() >= 2 && !q.is_relay_degraded() {
-                    Some((w.endpoint.vni, w.two_hop_score_ms(now).unwrap_or(u64::MAX)))
-                } else {
-                    None
-                }
-            });
+            let settled_win_vni = self.settled_winner_vni(peer, now);
             for path in slots {
                 if !path.wants_ping(now, refresh_lead) {
                     continue;
                 }
                 if path.confirmed.is_some()
-                    && let Some((win_vni, win_score)) = settled_winner
+                    && let Some(win_vni) = settled_win_vni
                     && path.endpoint.vni != win_vni
                     && path.quality.sample_count() >= 1
                 {
-                    let slot_score = path.two_hop_score_ms(now).unwrap_or(u64::MAX);
-                    if slot_score >= win_score {
-                        continue;
-                    }
+                    continue;
                 }
                 if let Some(addr) = path.confirmed.map(|c| c.addr).or(path.answered_addr) {
                     out.push((*peer, addr, path.endpoint.vni, path.confirmed.is_some()));
@@ -724,6 +787,24 @@ impl RelayPaths {
     fn forget_addrs(&mut self, peer: &DiscoPublicKey) {
         self.by_addr_vni.retain(|_, owner| owner != peer);
     }
+}
+
+/// Strength ordering tuple for `RelayPath` slots: larger tuple = stronger slot
+/// (`is_best` > `is_usable` > lower 2-hop score > higher `server_disco`, matching [`RelayPaths::best_usable`]).
+fn slot_strength_key(
+    slot: &RelayPath,
+    best_vni: Option<u32>,
+    now: Instant,
+) -> (bool, bool, core::cmp::Reverse<u64>, DiscoPublicKey) {
+    let is_best = Some(slot.endpoint.vni) == best_vni;
+    let is_usable = slot.usable(now).is_some();
+    let score = slot.two_hop_score_ms(now).unwrap_or(u64::MAX);
+    (
+        is_best,
+        is_usable,
+        core::cmp::Reverse(score),
+        slot.endpoint.server_disco,
+    )
 }
 
 #[cfg(test)]
@@ -1037,5 +1118,128 @@ mod tests {
         assert!(paths.get_by_vni(&peer, 10).is_none());
         assert_eq!(paths.peer_for_addr(addr_slow, 10), None);
         assert_eq!(paths.peer_for_addr(addr_fast, 20), Some(peer));
+    }
+
+    #[test]
+    fn hysteresis_retained_incumbent_still_quiets_slightly_faster_challenger_and_prunes_it() {
+        let t0 = Instant::now();
+        let peer = key(2);
+        let addr_inc: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let addr_chal: SocketAddr = "192.0.2.20:40000".parse().unwrap();
+        let mut ep_inc = endpoint(1, 10, "192.0.2.10:40000");
+        ep_inc.server_disco = key(4);
+        let mut ep_chal = endpoint(1, 20, "192.0.2.20:40000");
+        ep_chal.server_disco = key(8);
+
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at(peer, ep_inc, 1, t0));
+        assert!(paths.insert_at(peer, ep_chal, 2, t0));
+
+        // Incumbent settles with 2 pongs at 80ms (`incumbent_vni = 10`).
+        for (tx, send_off) in [([1u8; 12], 0u64), ([2u8; 12], 200u64)] {
+            let p = paths.get_by_vni_mut(&peer, 10).unwrap();
+            let sent = t0 + Duration::from_millis(send_off);
+            assert!(p.note_ping_sent(tx, addr_inc, sent));
+            assert!(p.note_pong(tx, sent + Duration::from_millis(80)).is_some());
+        }
+        paths.set_confirmed_addrs(peer, [addr_inc], 10);
+        assert_eq!(
+            paths
+                .select_best_usable(&peer, t0 + Duration::from_millis(300))
+                .unwrap()
+                .endpoint
+                .vni,
+            10
+        );
+
+        // Challenger reports 74ms (6ms faster, strictly within 12ms hysteresis): incumbent VNI 10
+        // must remain winner, AND challenger VNI 20 must still quiet its refresh heartbeat!
+        {
+            let p = paths.get_by_vni_mut(&peer, 20).unwrap();
+            let sent = t0 + Duration::from_millis(220);
+            assert!(p.note_ping_sent([3u8; 12], addr_chal, sent));
+            assert!(p.note_pong(tx_id_3(), sent + Duration::from_millis(74)).is_some());
+        }
+        paths.set_confirmed_addrs(peer, [addr_chal], 20);
+        assert_eq!(
+            paths
+                .select_best_usable(&peer, t0 + Duration::from_millis(350))
+                .unwrap()
+                .endpoint
+                .vni,
+            10
+        );
+
+        let t_due = t0 + Duration::from_millis(280) + TRUST_DURATION - Duration::from_secs(1);
+        let due_vnis: Vec<u32> = paths
+            .wanting_ping(t_due, Duration::from_secs(2))
+            .into_iter()
+            .map(|(_, _, vni, _)| vni)
+            .collect();
+        assert_eq!(
+            due_vnis,
+            vec![10],
+            "challenger inside the 12ms hysteresis band must also stop refreshing once incumbent is settled"
+        );
+
+        // Keep incumbent refreshed past challenger's 6.5s trust expiry: pruning must reclaim the
+        // quieted challenger slot and drop its `(addr, VNI)` mapping without marking key(8) degraded.
+        {
+            let p = paths.get_by_vni_mut(&peer, 10).unwrap();
+            assert!(p.note_ping_sent([4u8; 12], addr_inc, t_due));
+            assert!(p.note_pong([4u8; 12], t_due + Duration::from_millis(80)).is_some());
+        }
+        let t_after_chal_expiry = t0 + Duration::from_millis(350) + TRUST_DURATION;
+        paths.prune_stale_slots(t_after_chal_expiry);
+        assert!(paths.get_by_vni(&peer, 10).is_some());
+        assert!(paths.get_by_vni(&peer, 20).is_none());
+        assert_eq!(paths.peer_for_addr(addr_chal, 20), None);
+        let (healthy, degraded) = paths.server_health_for_peer(&peer, t_after_chal_expiry);
+        assert_eq!(healthy, vec![key(4)]);
+        assert!(
+            !degraded.contains(&key(8)),
+            "intentionally quieted healthy loser server must not be blacklisted as degraded"
+        );
+    }
+
+    fn tx_id_3() -> TxId {
+        [3u8; 12]
+    }
+
+    #[test]
+    fn equal_score_tiebreak_prefers_higher_server_disco_consistently_in_selection_and_eviction() {
+        let t0 = Instant::now();
+        let peer = key(2);
+        let mut ep_lo = endpoint(1, 10, "192.0.2.10:40000");
+        ep_lo.server_disco = key(3);
+        let mut ep_hi = endpoint(1, 20, "192.0.2.20:40000");
+        ep_hi.server_disco = key(9);
+        let mut ep_mid = endpoint(1, 30, "192.0.2.30:40000");
+        ep_mid.server_disco = key(6);
+
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at(peer, ep_lo, 1, t0));
+        assert!(paths.insert_at(peer, ep_hi, 2, t0));
+        for (vni, addr, tx) in [
+            (10u32, "192.0.2.10:40000".parse::<SocketAddr>().unwrap(), [1u8; 12]),
+            (20u32, "192.0.2.20:40000".parse::<SocketAddr>().unwrap(), [2u8; 12]),
+        ] {
+            let p = paths.get_by_vni_mut(&peer, vni).unwrap();
+            assert!(p.note_ping_sent(tx, addr, t0));
+            assert!(p.note_pong(tx, t0 + Duration::from_millis(100)).is_some());
+        }
+        assert_eq!(
+            paths
+                .best_usable(&peer, t0 + Duration::from_millis(100))
+                .unwrap()
+                .endpoint
+                .server_disco,
+            key(9)
+        );
+        // Inserting a 3rd server must evict `key(3)` (smaller `server_disco`) and keep `key(9)`.
+        assert!(paths.insert_at(peer, ep_mid, 3, t0 + Duration::from_millis(100)));
+        assert!(paths.get_by_vni(&peer, 20).is_some());
+        assert!(paths.get_by_vni(&peer, 30).is_some());
+        assert!(paths.get_by_vni(&peer, 10).is_none());
     }
 }

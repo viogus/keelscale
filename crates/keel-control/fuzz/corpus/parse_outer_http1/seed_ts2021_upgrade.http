@@ -1,0 +1,6 @@
+POST /ts2021 HTTP/1.1
+Host: control.example.net
+Connection: Upgrade
+Upgrade: tailscale-control-protocol
+X-Tailscale-Handshake: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+

@@ -15,6 +15,7 @@ use crate::{
 use super::{
     ControlConfig, load_manifest_file,
     manifest::{TailnetManifest, export_from_headscale},
+    persist::default_state_path_for_noise_key,
     policy::check_manifest_with_summary,
 };
 
@@ -139,6 +140,7 @@ Serve Options:
       --key-path <PATH>             PEM TLS private key regular file (SIGHUP/30s reload)
       --allow-insecure-http         Allow outer plaintext HTTP (/key & /ts2021; /machine/* stays Noise_IK)
       --noise-key-path <PATH>       Persistent 0600 Noise server key [default: /var/lib/keelscale/control-noise.key]
+      --state-file <PATH|none>      Persistent 0600 dynamic-node & binding state [default: <noise-key-dir>/control-state.json]
       --authorized-keys-out <PATH>  Atomically write allowed `nodekey:<hex>` file for keel-derper
       --derper-pid-file <PATH>      Optional keel-derper PID file to SIGHUP on authorized-keys updates
       --public-url <URL>            Optional external base URL for off-Noise HA PingRequest callbacks
@@ -231,6 +233,7 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
     let mut listen_v4_fallback = true;
     let mut manifest_path: Option<PathBuf> = None;
     let mut noise_key_path = PathBuf::from(DEFAULT_NOISE_KEY_PATH);
+    let mut explicit_state_path: Option<Option<PathBuf>> = None;
     let mut cert_path: Option<PathBuf> = None;
     let mut key_path: Option<PathBuf> = None;
     let mut allow_insecure_http = false;
@@ -293,6 +296,14 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 noise_key_path =
                     PathBuf::from(take_value(&args, &mut idx, "--noise-key-path", inline)?);
             }
+            "--state-file" => {
+                let raw = take_value(&args, &mut idx, "--state-file", inline)?;
+                if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                    explicit_state_path = Some(None);
+                } else {
+                    explicit_state_path = Some(Some(PathBuf::from(raw)));
+                }
+            }
             "--authorized-keys-out" => {
                 let raw = take_value(&args, &mut idx, "--authorized-keys-out", inline)?;
                 if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
@@ -351,12 +362,18 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
         }
     };
 
+    let state_path = match explicit_state_path {
+        Some(custom) => custom,
+        None => Some(default_state_path_for_noise_key(&noise_key_path)),
+    };
+
     Ok(ControlCommand::Serve {
         config: ControlConfig {
             listen,
             listen_v4_fallback,
             manifest_path,
             noise_key_path,
+            state_path,
             tls_cert_and_key,
             allow_insecure_http,
             authorized_keys_out,

@@ -1,0 +1,40 @@
+# cargo-fuzz crate for keel-control HuJSON manifest/policy parsing, outer HTTP/1.1 upgrade framing,
+# and TS2021 RegisterRequest/MapRequest state-machine handling.
+[package]
+name = "keel-control-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+keel-control = { path = ".." }
+keelscale_keys = { path = "../../ts_keys" }
+serde_json = "1"
+
+[workspace]
+
+[patch.crates-io]
+idna_adapter = { path = "../../../vendor/idna_adapter" }
+
+[[bin]]
+name = "parse_hujson_manifest"
+path = "fuzz_targets/parse_hujson_manifest.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_outer_http1"
+path = "fuzz_targets/parse_outer_http1.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_control_wire_rpc"
+path = "fuzz_targets/parse_control_wire_rpc.rs"
+test = false
+doc = false

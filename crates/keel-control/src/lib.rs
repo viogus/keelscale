@@ -27,6 +27,8 @@ pub mod cli;
 #[forbid(unsafe_code)]
 pub mod manifest;
 #[forbid(unsafe_code)]
+pub mod persist;
+#[forbid(unsafe_code)]
 pub mod policy;
 #[forbid(unsafe_code)]
 pub mod server;
@@ -71,6 +73,10 @@ pub struct ControlConfig {
     pub manifest_path: PathBuf,
     /// Persistent `0600` TS2021 `Noise_IK` static `MachineKeyPair` file (`privkey:<64hex>`).
     pub noise_key_path: PathBuf,
+    /// Optional persistent `0600` JSON file recording non-ephemeral `bootstrap_keys` enrollments
+    /// and TOFU `MachinePublicKey` bindings across `keel-control` restarts (`None` runs purely
+    /// in-memory so dynamic nodes become restart-ephemeral).
+    pub state_path: Option<PathBuf>,
     /// Optional `(cert_pem_path, key_pem_path)` for TLS termination. Required unless
     /// [`Self::allow_insecure_http`] is explicitly enabled.
     pub tls_cert_and_key: Option<(PathBuf, PathBuf)>,
@@ -275,7 +281,11 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
         }
     };
 
-    let state = state::ControlState::new(initial_manifest, cfg.public_url.clone())?;
+    let state = state::ControlState::new_with_state_file(
+        initial_manifest,
+        cfg.public_url.clone(),
+        cfg.state_path.clone(),
+    )?;
     if let Some(ref out_path) = cfg.authorized_keys_out {
         let keys = state.authorized_node_keys();
         sync_authorized_keys_file(out_path, &keys, cfg.derper_pid_file.as_deref())?;

@@ -21,7 +21,10 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 /// Maximum concurrent in-flight pre-auth handshakes per `/32` IPv4 or `/64` IPv6 bucket.
 pub const MAX_HANDSHAKES_PER_IP: usize = 16;
 
-/// Maximum concurrent active post-upgrade Noise HTTP/2 sessions per `/32` IPv4 or `/64` IPv6 bucket.
+/// Maximum concurrent unauthenticated post-`101` Noise HTTP/2 connections per `/32` or `/64` bucket.
+pub const MAX_UNAUTH_H2_PER_IP: usize = 4;
+
+/// Maximum concurrent authenticated Noise HTTP/2 sessions per `/32` IPv4 or `/64` IPv6 bucket.
 pub const MAX_SESSIONS_PER_IP: usize = 64;
 
 #[cfg(unix)]

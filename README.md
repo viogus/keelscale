@@ -17,11 +17,11 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
   - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies.
   - Embedded pure-Rust Tailscale DERP v2 (`:8443` `rustls` HTTP/1.1 upgrade) + RFC 5389 STUN (`:3478/udp`) relay server with non-symlink TLS certificate/key reload (`SIGHUP` and 30s poll) and fail-closed client admission via `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`.
 - **Standalone Zero-Database Declarative (GitOps) TS2021 Control Plane (`keel-control`)**:
-  - Pure-Rust TS2021 `Noise_IK` + HTTP/2 coordination server (`#[forbid(unsafe_code)]` across protocol/policy/CLI/TLS modules) driven entirely by a single HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation, `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
+  - Pure-Rust TS2021 `Noise_IK` + HTTP/2 coordination server (`#[forbid(unsafe_code)]` across protocol/policy/CLI/TLS/persistence modules) driven by a single declarative HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation (atomically persisted to `0600` `control-state.json` across `keel-control` restarts and reconciled against `tailnet.hujson`, or `--state-file none` for pure in-memory restart-ephemeral mode), `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
   - Atomic `SIGHUP` + 30s `(mtime, len, dev, ino)` live reload streaming zstd-compressed `MapResponse` updates without dropping HTTP/2 long-polls (failing closed while retaining the previous active manifest on errors), URL-only `PingRequest` HA subnet/exit router health probing & automatic `PrimaryRoutes` failover, offline `keel-control check`, and `keel-control export-headscale` for zero-reauth live Headscale migration.
 - **Linux Policy Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
   - Loop-prevention `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`) across control HTTP, DNS, STUN, outbound forwarder dials, and PeerAPI DoH.
-  - Pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`) policy routing (`table 5280`, RPDB priorities `5240..=5267`), sub-second `HostTamperSocket` self-healing, `--exit-node-allow-lan-access` (`rule 5260`), fail-closed IPv6 `blackhole ::/1` & `8000::/1` (plus `5267 unreachable` fallback when loopback IPv6 is disabled), and pure-Rust `keel cleanup-net`.
+  - Pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`) policy routing (`table 5280`, RPDB priorities `5240..=5267`), sub-second `HostTamperSocket` self-healing, `--exit-node-allow-lan-access` (`table 5280` `RTN_THROW` exemptions without `rule 5260`), fail-closed IPv6 `blackhole ::/1` & `8000::/1` (plus `5267 unreachable` fallback when loopback IPv6 is disabled), and pure-Rust `keel cleanup-net`.
   - Host Split-DNS for `systemd-resolved` (`resolvectl`) and OpenWrt `dnsmasq` (`--conf-dir`), TUN-bound Exit-Node PeerAPI DoH (`:53880`) with tailnet namespace isolation, control-pushed RFC 8484 encrypted DoH upstreams (`https://.../dns-query` + `SO_MARK` bootstrap lookup), and custom CA bundle support via `KEEL_EXTRA_CA_PEM`.
 
 ## Architecture & Repository Layout
@@ -54,7 +54,7 @@ keelscale/
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
 │   ├── ci-asan.sh              # AddressSanitizer test runner for FFI/syscall crates
-│   ├── ci-fuzz.sh              # libFuzzer + ASan runner for 14 fuzz targets
+│   ├── ci-fuzz.sh              # libFuzzer + ASan runner for 17 fuzz targets
 │   ├── ci-miri.sh              # Miri UB/data-race runner for pure-Rust `unsafe` crates
 │   ├── fleet.env.example       # Template for external fleet inventory (`scripts/fleet.env` or `private/fleet.env`)
 │   ├── tailnet-smoke.sh        # Multi-host tailnet health, DERP/STUN, RSS & audit gate
@@ -226,6 +226,7 @@ sudo keel-control \
   --cert-path /etc/keelscale/certs/control.example.net.crt \
   --key-path /etc/keelscale/certs/control.example.net.key \
   --noise-key-path /var/lib/keelscale/control-noise.key \
+  --state-file /var/lib/keelscale/control-state.json \
   --authorized-keys-out /etc/derper/authorized_keys \
   --derper-pid-file /run/keel-derper.pid
 

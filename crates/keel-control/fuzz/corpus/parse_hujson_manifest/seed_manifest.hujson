@@ -1,0 +1,22 @@
+{
+  // HuJSON seed with URL '//' inside string literal, block comment, and trailing commas
+  "domain": "seed.example.net", /* block comment */
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{ "id": 1, "login_name": "admin@example.net", }],
+  "tagOwners": { "tag:node": ["admin@example.net"], },
+  "nodes": [
+    {
+      "id": 1,
+      "name": "gw-a",
+      "node_key": "nodekey:1111111111111111111111111111111111111111111111111111111111111111",
+      "machine_key": "mkey:1111111111111111111111111111111111111111111111111111111111111111",
+      "ipv4": "100.64.0.1",
+      "tags": ["tag:node"],
+    },
+  ],
+  "dns": {
+    "resolvers": ["https://doh.example.net/dns-query"],
+  },
+  "acls": [{ "action": "accept", "src": ["*"], "dst": ["*:*"], }],
+  "tests": [{ "src": "tag:node", "accept": ["100.64.0.1:443"], }],
+}

@@ -1,0 +1,7 @@
+GET /key?v=109 HTTP/1.1
+Host: control.example.net
+
+GET /health HTTP/1.1
+Host: control.example.net
+Connection: close
+

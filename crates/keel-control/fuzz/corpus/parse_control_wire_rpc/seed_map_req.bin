@@ -1,0 +1,1 @@
+11111111111111111111111111111111{"Version":109,"NodeKey":"nodekey:1111111111111111111111111111111111111111111111111111111111111111","Hostinfo":{"Hostname":"edge-1","OS":"linux","RoutableIPs":["10.20.0.0/24"]},"Endpoints":["198.51.100.10:41641"],"Compress":"zstd","Stream":false}

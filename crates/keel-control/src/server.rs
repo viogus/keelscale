@@ -31,8 +31,8 @@ use ts_keys::{MachineKeyPair, MachinePrivateKey, MachinePublicKey};
 use zeroize::Zeroizing;
 
 use crate::sys::{
-    MAX_HANDSHAKES_PER_IP, MAX_SESSIONS_PER_IP, PrefixedIo, atomic_sibling_tmp_path,
-    ensure_safe_key_parent,
+    MAX_HANDSHAKES_PER_IP, MAX_SESSIONS_PER_IP, MAX_UNAUTH_H2_PER_IP, PrefixedIo,
+    atomic_sibling_tmp_path, ensure_safe_key_parent,
 };
 
 use super::{
@@ -44,13 +44,21 @@ use super::{
 };
 
 const MAX_KEY_FILE_BYTES: u64 = 1024;
-const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_KEEPALIVE_REQUESTS: usize = 16;
 const MAX_PREAUTH_HANDSHAKES: usize = 256;
+const MAX_UNAUTH_H2_SESSIONS: usize = 256;
 const MAX_ACTIVE_NOISE_SESSIONS: usize = 1024;
+const MAX_H2_STREAMS_PER_CONN: u32 = 8;
+const MAX_TRACKED_IP_BUCKETS: usize = 4096;
+const BUCKET_IDLE_TTL: Duration = Duration::from_secs(60);
+const PREAUTH_BURST_PER_IP: u32 = 48;
+const PREAUTH_REFILL_PER_SEC: u32 = 16;
+const UNAUTH_H2_BURST_PER_IP: u32 = 16;
+const UNAUTH_H2_REFILL_PER_SEC: u32 = 4;
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(10);
-const POST_UPGRADE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+pub const POST_UPGRADE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
 const BUCKET_WARN_INTERVAL_SECS: u64 = 10;
 
@@ -76,15 +84,23 @@ impl IpBucket {
     }
 }
 
+struct BucketEntry {
+    active: usize,
+    millitokens: u64,
+    last_refill: Instant,
+}
+
 #[derive(Default)]
 struct HandshakeLimiterInner {
-    per_bucket: HashMap<IpBucket, usize>,
+    per_bucket: HashMap<IpBucket, BucketEntry>,
     dropped_total: u64,
     last_warn: Option<Instant>,
 }
 
 pub(crate) struct HandshakeRateLimiter {
     limit: usize,
+    max_millitokens: u64,
+    refill_per_sec: u32,
     label: &'static str,
     inner: Mutex<HandshakeLimiterInner>,
 }
@@ -101,54 +117,137 @@ impl Drop for BucketGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cnt) = g.per_bucket.get_mut(&self.bucket) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                g.per_bucket.remove(&self.bucket);
-            }
+        let remove_now = if let Some(entry) = g.per_bucket.get_mut(&self.bucket) {
+            entry.active = entry.active.saturating_sub(1);
+            entry.active == 0
+                && (self.limiter.refill_per_sec == 0
+                    || entry.millitokens >= self.limiter.max_millitokens)
+        } else {
+            false
+        };
+        if remove_now {
+            g.per_bucket.remove(&self.bucket);
         }
     }
 }
 
 impl HandshakeRateLimiter {
     pub(crate) fn new(limit: usize, label: &'static str) -> Self {
+        Self::with_token_bucket(limit, 0, 0, label)
+    }
+
+    pub(crate) fn with_token_bucket(
+        limit: usize,
+        burst: u32,
+        refill_per_sec: u32,
+        label: &'static str,
+    ) -> Self {
         Self {
             limit,
+            max_millitokens: u64::from(burst).saturating_mul(1000),
+            refill_per_sec,
             label,
             inner: Mutex::new(HandshakeLimiterInner::default()),
         }
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<BucketGuard> {
+        self.try_acquire_at(peer_ip, Instant::now())
+    }
+
+    pub(crate) fn try_acquire_at(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        now: Instant,
+    ) -> Option<BucketGuard> {
         let bucket = IpBucket::from_ip(peer_ip);
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cur = g.per_bucket.get(&bucket).copied().unwrap_or(0);
-        if cur >= self.limit {
-            g.dropped_total = g.dropped_total.saturating_add(1);
-            let now = Instant::now();
-            let should_warn = g.last_warn.is_none_or(|t| {
-                now.duration_since(t) >= Duration::from_secs(BUCKET_WARN_INTERVAL_SECS)
+
+        if !g.per_bucket.contains_key(&bucket) && g.per_bucket.len() >= MAX_TRACKED_IP_BUCKETS {
+            g.per_bucket.retain(|_, st| {
+                st.active > 0 || now.saturating_duration_since(st.last_refill) < BUCKET_IDLE_TTL
             });
-            if should_warn {
-                g.last_warn = Some(now);
-                tracing::warn!(
-                    %peer_ip,
-                    dropped_total = g.dropped_total,
-                    limit = self.limit,
-                    stage = self.label,
-                    "rate-limited concurrent TS2021 control connections from IP bucket"
-                );
+            if g.per_bucket.len() >= MAX_TRACKED_IP_BUCKETS {
+                if let Some(idle_key) = g
+                    .per_bucket
+                    .iter()
+                    .find_map(|(&k, st)| (st.active == 0).then_some(k))
+                {
+                    g.per_bucket.remove(&idle_key);
+                } else {
+                    Self::note_drop(&mut g, peer_ip, self.limit, self.label, now);
+                    return None;
+                }
             }
+        }
+
+        let max_mt = self.max_millitokens;
+        let refill_rate = self.refill_per_sec;
+        let limit = self.limit;
+        let entry = g.per_bucket.entry(bucket).or_insert(BucketEntry {
+            active: 0,
+            millitokens: max_mt,
+            last_refill: now,
+        });
+
+        if refill_rate > 0 {
+            let elapsed_ms = now
+                .saturating_duration_since(entry.last_refill)
+                .as_millis()
+                .min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = elapsed_ms.saturating_mul(u64::from(refill_rate));
+                entry.millitokens = entry.millitokens.saturating_add(added).min(max_mt);
+                entry.last_refill += Duration::from_millis(elapsed_ms);
+            }
+        }
+
+        let over_concurrent = entry.active >= limit;
+        let over_rate = refill_rate > 0 && entry.millitokens < 1000;
+        if over_concurrent || over_rate {
+            let drop_idle =
+                entry.active == 0 && (refill_rate == 0 || entry.millitokens >= max_mt);
+            if drop_idle {
+                g.per_bucket.remove(&bucket);
+            }
+            Self::note_drop(&mut g, peer_ip, limit, self.label, now);
             return None;
         }
-        g.per_bucket.insert(bucket, cur + 1);
+
+        if refill_rate > 0 {
+            entry.millitokens -= 1000;
+        }
+        entry.active += 1;
         Some(BucketGuard {
             limiter: Arc::clone(self),
             bucket,
         })
+    }
+
+    fn note_drop(
+        g: &mut HandshakeLimiterInner,
+        peer_ip: IpAddr,
+        limit: usize,
+        label: &'static str,
+        now: Instant,
+    ) {
+        g.dropped_total = g.dropped_total.saturating_add(1);
+        let should_warn = g.last_warn.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_secs(BUCKET_WARN_INTERVAL_SECS)
+        });
+        if should_warn {
+            g.last_warn = Some(now);
+            tracing::warn!(
+                %peer_ip,
+                dropped_total = g.dropped_total,
+                limit,
+                stage = label,
+                "rate-limited TS2021 control connections from IP bucket"
+            );
+        }
     }
 }
 
@@ -286,6 +385,64 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
     }
 }
 
+#[derive(Clone)]
+struct ConnectionPools {
+    unauth_h2_sem: Arc<Semaphore>,
+    unauth_h2_ip_limiter: Arc<HandshakeRateLimiter>,
+    session_sem: Arc<Semaphore>,
+    session_ip_limiter: Arc<HandshakeRateLimiter>,
+}
+
+enum ConnPermitStage {
+    Unauthed {
+        _unauth_permit: OwnedSemaphorePermit,
+        _unauth_ip_guard: BucketGuard,
+    },
+    Authed {
+        _session_permit: OwnedSemaphorePermit,
+        _session_ip_guard: BucketGuard,
+    },
+}
+
+struct ConnAuthTracker {
+    peer_ip: IpAddr,
+    authed: AtomicBool,
+    stage: Mutex<ConnPermitStage>,
+    session_sem: Arc<Semaphore>,
+    session_ip_limiter: Arc<HandshakeRateLimiter>,
+}
+
+impl ConnAuthTracker {
+    fn promote_on_auth(&self) -> bool {
+        if self.authed.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut stage = self
+            .stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*stage, ConnPermitStage::Authed { .. }) {
+            self.authed.store(true, Ordering::Release);
+            return true;
+        }
+        let Some(sess_ip_guard) = self.session_ip_limiter.try_acquire(self.peer_ip) else {
+            return false;
+        };
+        let Ok(sess_permit) = Arc::clone(&self.session_sem).try_acquire_owned() else {
+            tracing::warn!("active authenticated Noise HTTP/2 session cap reached");
+            return false;
+        };
+        // Replacing `ConnPermitStage::Unauthed` immediately drops the unauthenticated semaphore
+        // and IP-bucket permits so legitimate authenticating peers hold them only for milliseconds.
+        *stage = ConnPermitStage::Authed {
+            _session_permit: sess_permit,
+            _session_ip_guard: sess_ip_guard,
+        };
+        self.authed.store(true, Ordering::Release);
+        true
+    }
+}
+
 /// Accept loop driving outer TCP (+ optional rustls TLS) connections into TS2021 HTTP/1.1 &
 /// `Noise_IK` HTTP/2 sessions until `shutdown_rx` signals `true`.
 pub(crate) async fn serve_accept_loop(
@@ -296,9 +453,26 @@ pub(crate) async fn serve_accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_HANDSHAKES));
-    let session_sem = Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS));
-    let bucket_limiter = Arc::new(HandshakeRateLimiter::new(MAX_HANDSHAKES_PER_IP, "preauth"));
-    let session_ip_limiter = Arc::new(HandshakeRateLimiter::new(MAX_SESSIONS_PER_IP, "noise-h2"));
+    let bucket_limiter = Arc::new(HandshakeRateLimiter::with_token_bucket(
+        MAX_HANDSHAKES_PER_IP,
+        PREAUTH_BURST_PER_IP,
+        PREAUTH_REFILL_PER_SEC,
+        "preauth",
+    ));
+    let pools = ConnectionPools {
+        unauth_h2_sem: Arc::new(Semaphore::new(MAX_UNAUTH_H2_SESSIONS)),
+        unauth_h2_ip_limiter: Arc::new(HandshakeRateLimiter::with_token_bucket(
+            MAX_UNAUTH_H2_PER_IP,
+            UNAUTH_H2_BURST_PER_IP,
+            UNAUTH_H2_REFILL_PER_SEC,
+            "unauth-h2",
+        )),
+        session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
+        session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
+            MAX_SESSIONS_PER_IP,
+            "authed-noise-h2",
+        )),
+    };
 
     loop {
         let accepted = tokio::select! {
@@ -331,8 +505,7 @@ pub(crate) async fn serve_accept_loop(
         let tls = tls_acceptor.clone();
         let keys = Arc::clone(&noise_keys);
         let st = Arc::clone(&state);
-        let sess_sem = Arc::clone(&session_sem);
-        let sess_ip_lim = Arc::clone(&session_ip_limiter);
+        let conn_pools = pools.clone();
         let conn_shutdown = shutdown_rx.clone();
 
         tokio::spawn(async move {
@@ -344,8 +517,7 @@ pub(crate) async fn serve_accept_loop(
                 st,
                 preauth_permit,
                 bucket_guard,
-                sess_sem,
-                sess_ip_lim,
+                conn_pools,
                 conn_shutdown,
             )
             .await;
@@ -362,8 +534,7 @@ async fn handle_incoming_tcp(
     state: Arc<ControlState>,
     preauth_permit: OwnedSemaphorePermit,
     bucket_guard: BucketGuard,
-    session_sem: Arc<Semaphore>,
-    session_ip_limiter: Arc<HandshakeRateLimiter>,
+    pools: ConnectionPools,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     match tls {
@@ -380,8 +551,7 @@ async fn handle_incoming_tcp(
                 state,
                 preauth_permit,
                 bucket_guard,
-                session_sem,
-                session_ip_limiter,
+                pools,
                 shutdown_rx,
             )
             .await;
@@ -394,8 +564,7 @@ async fn handle_incoming_tcp(
                 state,
                 preauth_permit,
                 bucket_guard,
-                session_sem,
-                session_ip_limiter,
+                pools,
                 shutdown_rx,
             )
             .await;
@@ -419,8 +588,7 @@ async fn handle_outer_stream<S>(
     state: Arc<ControlState>,
     preauth_permit: OwnedSemaphorePermit,
     bucket_guard: BucketGuard,
-    session_sem: Arc<Semaphore>,
-    session_ip_limiter: Arc<HandshakeRateLimiter>,
+    pools: ConnectionPools,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -443,25 +611,55 @@ async fn handle_outer_stream<S>(
         return;
     };
 
-    let Some(_session_ip_guard) = session_ip_limiter.try_acquire(peer_ip) else {
-        return;
-    };
-    let Ok(_session_permit) = session_sem.try_acquire_owned() else {
-        tracing::warn!("active Noise HTTP/2 session cap reached; closing new connection");
-        return;
+    // Returning nodes whose `MachinePublicKey` is already bound in `ControlState` cryptographically
+    // proved possession of a registered tailnet `MachinePrivateKey` during `Noise_IK` and bypass
+    // the small unauthenticated H2 pool (while still enforcing `POST_UPGRADE_AUTH_TIMEOUT` for
+    // inner `/machine/register` or `/machine/map` RPC verification). Unknown `MachinePublicKey`s
+    // stay strictly quarantined in `unauth_h2_sem` + `unauth_h2_ip_limiter` until an inner RPC
+    // authenticates them, so unauthenticated floods can never consume `session_sem`.
+    let initial_stage = if state.is_known_machine_key(&client_machine_key) {
+        let Some(sess_ip_guard) = pools.session_ip_limiter.try_acquire(peer_ip) else {
+            return;
+        };
+        let Ok(sess_permit) = Arc::clone(&pools.session_sem).try_acquire_owned() else {
+            tracing::warn!("active authenticated Noise HTTP/2 session cap reached; closing connection");
+            return;
+        };
+        ConnPermitStage::Authed {
+            _session_permit: sess_permit,
+            _session_ip_guard: sess_ip_guard,
+        }
+    } else {
+        let Some(unauth_ip_guard) = pools.unauth_h2_ip_limiter.try_acquire(peer_ip) else {
+            return;
+        };
+        let Ok(unauth_permit) = Arc::clone(&pools.unauth_h2_sem).try_acquire_owned() else {
+            tracing::warn!("unauthenticated post-101 Noise HTTP/2 cap reached; dropping connection");
+            return;
+        };
+        ConnPermitStage::Unauthed {
+            _unauth_permit: unauth_permit,
+            _unauth_ip_guard: unauth_ip_guard,
+        }
     };
 
-    let authed = Arc::new(AtomicBool::new(false));
-    let svc_authed = Arc::clone(&authed);
+    let auth_tracker = Arc::new(ConnAuthTracker {
+        peer_ip,
+        authed: AtomicBool::new(false),
+        stage: Mutex::new(initial_stage),
+        session_sem: pools.session_sem,
+        session_ip_limiter: pools.session_ip_limiter,
+    });
+    let svc_tracker = Arc::clone(&auth_tracker);
     let svc_state = Arc::clone(&state);
     let svc_shutdown = shutdown_rx.clone();
     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&svc_state);
         let sd = svc_shutdown.clone();
-        let auth_flag = Arc::clone(&svc_authed);
+        let tracker = Arc::clone(&svc_tracker);
         async move {
             Ok::<_, Infallible>(
-                handle_noise_h2_request(req, client_machine_key, st, sd, auth_flag).await,
+                handle_noise_h2_request(req, client_machine_key, st, sd, tracker).await,
             )
         }
     });
@@ -469,7 +667,7 @@ async fn handle_outer_stream<S>(
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder
         .timer(hyper_util::rt::TokioTimer::new())
-        .max_concurrent_streams(32)
+        .max_concurrent_streams(MAX_H2_STREAMS_PER_CONN)
         .max_frame_size(65_536)
         .keep_alive_interval(Some(Duration::from_secs(45)))
         .keep_alive_timeout(Duration::from_secs(20));
@@ -479,7 +677,7 @@ async fn handle_outer_stream<S>(
         _ = conn_fut => {}
         _ = async {
             tokio::time::sleep(POST_UPGRADE_AUTH_TIMEOUT).await;
-            if authed.load(Ordering::Acquire) {
+            if auth_tracker.authed.load(Ordering::Acquire) {
                 std::future::pending::<()>().await;
             }
         } => {
@@ -495,6 +693,102 @@ async fn handle_outer_stream<S>(
     }
 }
 
+/// Classification of outer HTTP/1.1 request head parse errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OuterH1ParseError {
+    Malformed,
+    HeadersTooLarge,
+}
+
+/// Parsed outer HTTP/1.1 request metadata extracted from a complete header block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedOuterH1 {
+    pub header_end: usize,
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub is_http10: bool,
+    pub close_requested: bool,
+    pub is_ts2021_upgrade: bool,
+    pub init_hdr: Option<String>,
+    pub bad_handshake_hdr: bool,
+    pub bad_body: bool,
+}
+
+/// Parse one outer HTTP/1.1 request head from `buf` without side effects.
+/// Returns `Ok(None)` when `buf` is a valid partial prefix shorter than [`MAX_HTTP_HEADER_BYTES`].
+pub fn parse_outer_h1_head(buf: &[u8]) -> Result<Option<ParsedOuterH1>, OuterH1ParseError> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
+    let mut req = httparse::Request::new(&mut headers);
+    let header_end = match req.parse(buf) {
+        Ok(httparse::Status::Complete(offset)) => offset,
+        Ok(httparse::Status::Partial) => {
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(OuterH1ParseError::HeadersTooLarge);
+            }
+            return Ok(None);
+        }
+        Err(_) => return Err(OuterH1ParseError::Malformed),
+    };
+
+    let method = req.method.unwrap_or("").to_string();
+    let raw_target = req.path.unwrap_or("/");
+    let origin_target = normalize_h1_request_target(raw_target);
+    let (path, query) = match origin_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (origin_target.to_string(), None),
+    };
+    let is_http10 = req.version == Some(0);
+    let close_hdr = header_has_token(req.headers, "connection", "close");
+    let keep_hdr = header_has_token(req.headers, "connection", "keep-alive");
+    let close_requested = close_hdr || (is_http10 && !keep_hdr);
+    let is_ts2021_upgrade = header_has_token(req.headers, "connection", "upgrade")
+        && header_has_token(req.headers, "upgrade", "tailscale-control-protocol");
+
+    let mut init_hdr: Option<String> = None;
+    let mut bad_handshake_hdr = false;
+    let mut saw_hs = false;
+    for h in req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("x-tailscale-handshake"))
+    {
+        if saw_hs {
+            init_hdr = None;
+            bad_handshake_hdr = true;
+            break;
+        }
+        saw_hs = true;
+        match std::str::from_utf8(h.value) {
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    bad_handshake_hdr = true;
+                } else {
+                    init_hdr = Some(trimmed.to_owned());
+                }
+            }
+            Err(_) => {
+                bad_handshake_hdr = true;
+            }
+        }
+    }
+    let bad_body = has_nonzero_body(req.headers);
+
+    Ok(Some(ParsedOuterH1 {
+        header_end,
+        method,
+        path,
+        query,
+        is_http10,
+        close_requested,
+        is_ts2021_upgrade,
+        init_hdr,
+        bad_handshake_hdr,
+        bad_body,
+    }))
+}
+
 async fn serve_outer_http1<S>(
     mut stream: S,
     noise_keys: &MachineKeyPair,
@@ -508,23 +802,10 @@ where
     let mut served = 0usize;
 
     loop {
-        let header_end = loop {
-            let mut headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
-            let mut req = httparse::Request::new(&mut headers);
-            match req.parse(&buf) {
-                Ok(httparse::Status::Complete(offset)) => break offset,
-                Ok(httparse::Status::Partial) => {
-                    if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                        write_h1_simple(
-                            &mut stream,
-                            "431 Request Header Fields Too Large",
-                            "text/plain",
-                            b"",
-                            true,
-                        )
-                        .await?;
-                        return Ok(OuterOutcome::Closed);
-                    }
+        let parsed = loop {
+            match parse_outer_h1_head(&buf) {
+                Ok(Some(head)) => break head,
+                Ok(None) => {
                     let cap = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
                     let n = stream.read(&mut tmp[..cap]).await?;
                     if n == 0 {
@@ -532,7 +813,18 @@ where
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                Err(_) => {
+                Err(OuterH1ParseError::HeadersTooLarge) => {
+                    write_h1_simple(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        "text/plain",
+                        b"",
+                        true,
+                    )
+                    .await?;
+                    return Ok(OuterOutcome::Closed);
+                }
+                Err(OuterH1ParseError::Malformed) => {
                     write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true)
                         .await?;
                     return Ok(OuterOutcome::Closed);
@@ -540,70 +832,17 @@ where
             }
         };
 
-        let (
-            method,
-            raw_target,
-            is_http10,
-            close_requested,
-            is_ts2021_upgrade,
-            init_hdr,
-            bad_handshake_hdr,
-            bad_body,
-        ) = {
-            let mut headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
-            let mut req = httparse::Request::new(&mut headers);
-            if !matches!(
-                req.parse(&buf[..header_end]),
-                Ok(httparse::Status::Complete(_))
-            ) {
-                return Ok(OuterOutcome::Closed);
-            }
-            let m = req.method.unwrap_or("").to_string();
-            let t = req.path.unwrap_or("/").to_string();
-            let h10 = req.version == Some(0);
-            let close_hdr = header_has_token(req.headers, "connection", "close");
-            let keep_hdr = header_has_token(req.headers, "connection", "keep-alive");
-            let close_req = close_hdr || (h10 && !keep_hdr);
-            let ts2021 = header_has_token(req.headers, "connection", "upgrade")
-                && header_has_token(req.headers, "upgrade", "tailscale-control-protocol");
-            let hs_headers: Vec<&httparse::Header<'_>> = req
-                .headers
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case("x-tailscale-handshake"))
-                .collect();
-            let (handshake_b64, hs_invalid) = match hs_headers.as_slice() {
-                [] => (None, false),
-                [single] => match std::str::from_utf8(single.value) {
-                    Ok(s) => {
-                        let trimmed = s.trim();
-                        if trimmed.is_empty() {
-                            (None, true)
-                        } else {
-                            (Some(trimmed.to_owned()), false)
-                        }
-                    }
-                    Err(_) => (None, true),
-                },
-                _ => (None, true),
-            };
-            let has_body = has_nonzero_body(req.headers);
-            (
-                m,
-                t,
-                h10,
-                close_req,
-                ts2021,
-                handshake_b64,
-                hs_invalid,
-                has_body,
-            )
-        };
-
-        let origin_target = normalize_h1_request_target(&raw_target);
-        let (path, query) = match origin_target.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (origin_target, None),
-        };
+        let header_end = parsed.header_end;
+        let method = parsed.method;
+        let path_owned = parsed.path;
+        let path = path_owned.as_str();
+        let query = parsed.query.as_deref();
+        let is_http10 = parsed.is_http10;
+        let close_requested = parsed.close_requested;
+        let is_ts2021_upgrade = parsed.is_ts2021_upgrade;
+        let init_hdr = parsed.init_hdr;
+        let bad_handshake_hdr = parsed.bad_handshake_hdr;
+        let bad_body = parsed.bad_body;
 
         if bad_body || bad_handshake_hdr {
             write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true).await?;
@@ -769,7 +1008,7 @@ async fn handle_noise_h2_request(
     client_machine_key: MachinePublicKey,
     state: Arc<ControlState>,
     shutdown_rx: watch::Receiver<bool>,
-    authed: Arc<AtomicBool>,
+    auth_tracker: Arc<ConnAuthTracker>,
 ) -> Response<RpcBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -779,8 +1018,9 @@ async fn handle_noise_h2_request(
         (&Method::HEAD | &Method::GET | &Method::POST, "/machine/ping-response") => {
             if let Some(ref q) = query
                 && let Some(id) = extract_query_param(q, "id")
+                && state.record_ha_pong(id, Some(client_machine_key))
             {
-                let _ = state.record_ha_pong(id, Some(client_machine_key));
+                let _ = auth_tracker.promote_on_auth();
             }
             empty_response(StatusCode::OK)
         }
@@ -799,8 +1039,12 @@ async fn handle_noise_h2_request(
             if reg_resp.machine_authorized
                 && !reg_resp.node_key_expired
                 && reg_resp.error.is_empty()
+                && !auth_tracker.promote_on_auth()
             {
-                authed.store(true, Ordering::Release);
+                return text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authenticated session capacity reached",
+                );
             }
             match serde_json::to_vec(&reg_resp) {
                 Ok(json) => json_response(StatusCode::OK, Bytes::from(json)),
@@ -832,8 +1076,19 @@ async fn handle_noise_h2_request(
                     Err(MapReject::BadRequest) => {
                         return text_response(StatusCode::BAD_REQUEST, "missing NodeKey");
                     }
+                    Err(MapReject::TooManyStreams) => {
+                        return text_response(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "too many concurrent map streams for node",
+                        );
+                    }
                 };
-                authed.store(true, Ordering::Release);
+                if !auth_tracker.promote_on_auth() {
+                    return text_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authenticated session capacity reached",
+                    );
+                }
                 if map_req.omit_peers && map_req.read_only != Some(true) {
                     return empty_response(StatusCode::OK);
                 }
@@ -859,8 +1114,20 @@ async fn handle_noise_h2_request(
                     Err(MapReject::BadRequest) => {
                         return text_response(StatusCode::BAD_REQUEST, "missing NodeKey");
                     }
+                    Err(MapReject::TooManyStreams) => {
+                        return text_response(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "too many concurrent map streams for node",
+                        );
+                    }
                 };
-            authed.store(true, Ordering::Release);
+            if !auth_tracker.promote_on_auth() {
+                drop(session_guard);
+                return text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authenticated session capacity reached",
+                );
+            }
 
             let stream_body = build_map_stream_body(
                 Arc::clone(&state),

@@ -391,7 +391,10 @@ async fn ts2021_e2e_static_zero_reauth_bootstrap_sighup_reload_and_ha_failover()
         listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         listen_v4_fallback: false,
         manifest_path: manifest_path.clone(),
-        noise_key_path,
+        noise_key_path: noise_key_path.clone(),
+        state_path: Some(super::persist::default_state_path_for_noise_key(
+            &noise_key_path,
+        )),
         tls_cert_and_key: None,
         allow_insecure_http: true,
         authorized_keys_out: Some(auth_keys_out.clone()),
@@ -833,4 +836,695 @@ fn security_regressions_wire_derp_route_clamping_relay_visibility_and_machine_bi
         },
     );
     assert!(!rot_static_resp.machine_authorized);
+}
+
+#[tokio::test]
+async fn dynamic_bootstrap_nodes_and_tofu_static_bindings_survive_control_restart() {
+    let dir = TempControlDir::new("restart-persistence");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let state_path = super::persist::default_state_path_for_noise_key(&noise_key_path);
+    let auth_keys_1 = dir.path().join("authorized_1.keys");
+    let auth_keys_2 = dir.path().join("authorized_2.keys");
+
+    let static_pinned = NodeState::generate();
+    let static_unpinned = NodeState::generate();
+    let dyn_durable = NodeState::generate();
+    let dyn_ephemeral = NodeState::generate();
+    let impersonator = NodeState::generate();
+
+    let durable_secret = "keel-restart-durable-fixture-secret";
+    let durable_sha = sha256_hex(durable_secret);
+    let ephem_secret = "keel-restart-ephemeral-fixture-secret";
+    let ephem_sha = sha256_hex(ephem_secret);
+
+    let hujson = format!(
+        r#"{{
+            "domain": "persist.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "ipv6_pool": "fd7a:115c:a1e0::/48",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{
+                "tag:core": ["admin@example.net"],
+                "tag:edge": ["admin@example.net"],
+                "tag:ephem": ["admin@example.net"]
+            }},
+            "nodes": [
+                {{
+                    "id": 1,
+                    "name": "pinned-core",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.1",
+                    "ipv6": "fd7a:115c:a1e0::1",
+                    "tags": ["tag:core"]
+                }},
+                {{
+                    "id": 2,
+                    "name": "unpinned-core",
+                    "node_key": "{}",
+                    "ipv4": "100.64.0.2",
+                    "ipv6": "fd7a:115c:a1e0::2",
+                    "tags": ["tag:core"]
+                }}
+            ],
+            "bootstrap_keys": [
+                {{
+                    "name": "core-tofu",
+                    "key_sha256": "{}",
+                    "tags": ["tag:core"],
+                    "ephemeral": false
+                }},
+                {{
+                    "name": "ephem-ci",
+                    "key_sha256": "{}",
+                    "tags": ["tag:ephem"],
+                    "ephemeral": true
+                }}
+            ],
+            "autoApprovers": {{
+                "routes": {{
+                    "10.77.0.0/24": ["tag:core"]
+                }}
+            }},
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "local",
+                    "region_name": "Local Test DERP",
+                    "nodes": [{{ "name": "999a", "hostname": "127.0.0.1", "ipv4": "127.0.0.1", "disable_ipv6": true }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        static_pinned.node_keys.public,
+        static_pinned.machine_keys.public,
+        static_unpinned.node_keys.public,
+        durable_sha,
+        ephem_sha,
+    );
+    fs::write(&manifest_path, &hujson).expect("write manifest");
+
+    // Generation 1: onboard durable dynamic node, TOFU-bind unpinned static node, and onboard ephemeral node.
+    let dyn_v4: Ipv4Addr;
+    let dyn_route: IpNet = "10.77.0.0/24".parse().unwrap();
+    {
+        let h1 = spawn_control_server(ControlConfig {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            listen_v4_fallback: false,
+            manifest_path: manifest_path.clone(),
+            noise_key_path: noise_key_path.clone(),
+            state_path: Some(state_path.clone()),
+            tls_cert_and_key: None,
+            allow_insecure_http: true,
+            authorized_keys_out: Some(auth_keys_1.clone()),
+            derper_pid_file: None,
+            public_url: None,
+        })
+        .expect("spawn control #1");
+        let url1: url::Url = format!("http://{}/", h1.bound_addr).parse().unwrap();
+
+        // 1a. TOFU-bind `static_unpinned` using `durable_secret`.
+        let cfg_unpinned = ts_control::Config {
+            server_url: url1.clone(),
+            hostname: Some("unpinned-core".to_string()),
+            allow_http_key_fetch: true,
+            ..ts_control::Config::default()
+        };
+        let (tx_u, _) = watch::channel(None);
+        let (_cu, su) = AsyncControlClient::connect(
+            &cfg_unpinned,
+            &static_unpinned,
+            Some(durable_secret),
+            tx_u,
+        )
+        .await
+        .expect("initial TOFU bind for unpinned static node");
+        let mut su = core::pin::pin!(su);
+        let first_u = tokio::time::timeout(Duration::from_secs(5), su.next())
+            .await
+            .expect("unpinned netmap")
+            .expect("unpinned update");
+        assert_eq!(
+            first_u.node.as_ref().unwrap().tailnet_address.ipv4.addr(),
+            Ipv4Addr::new(100, 64, 0, 2)
+        );
+
+        // 1b. Dynamically onboard `dyn_durable` with auto-approved subnet route `10.77.0.0/24`.
+        let cfg_dyn = ts_control::Config {
+            server_url: url1.clone(),
+            hostname: Some("durable-router".to_string()),
+            allow_http_key_fetch: true,
+            advertise_routes: vec![dyn_route],
+            ephemeral: false,
+            ..ts_control::Config::default()
+        };
+        let (tx_d, _) = watch::channel(None);
+        let (_cd, sd) =
+            AsyncControlClient::connect(&cfg_dyn, &dyn_durable, Some(durable_secret), tx_d)
+                .await
+                .expect("onboard durable dynamic node");
+        let mut sd = core::pin::pin!(sd);
+        let first_d = tokio::time::timeout(Duration::from_secs(5), sd.next())
+            .await
+            .expect("durable dyn netmap")
+            .expect("durable dyn update");
+        let self_d = first_d.node.as_ref().expect("self node");
+        dyn_v4 = self_d.tailnet_address.ipv4.addr();
+        assert!(self_d.accepted_routes.contains(&dyn_route));
+
+        // 1c. Connect an `ephemeral: true` node and verify it is NOT written to `control-state.json`.
+        let cfg_eph = ts_control::Config {
+            server_url: url1.clone(),
+            hostname: Some("ephem-runner".to_string()),
+            allow_http_key_fetch: true,
+            ephemeral: true,
+            ..ts_control::Config::default()
+        };
+        let (tx_e, _) = watch::channel(None);
+        let (_ce, se) =
+            AsyncControlClient::connect(&cfg_eph, &dyn_ephemeral, Some(ephem_secret), tx_e)
+                .await
+                .expect("onboard ephemeral node");
+        let mut se = core::pin::pin!(se);
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), se.next())
+                .await
+                .expect("ephemeral netmap"),
+        );
+
+        let persisted_raw = fs::read_to_string(&state_path).expect("read control-state.json");
+        assert!(persisted_raw.contains(&dyn_durable.node_keys.public.to_string()));
+        assert!(persisted_raw.contains(&static_unpinned.machine_keys.public.to_string()));
+        assert!(
+            !persisted_raw.contains(&dyn_ephemeral.node_keys.public.to_string()),
+            "ephemeral bootstrap nodes must never be persisted to disk"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "control-state.json must be strictly 0600");
+        }
+
+        let _ = h1.shutdown_tx.send(true);
+        drop(tokio::time::timeout(Duration::from_secs(5), h1.join).await);
+    }
+
+    // Generation 2: fresh `keel-control` process restart — clients reconnect WITH NO AUTH KEY.
+    let h2 = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path: manifest_path.clone(),
+        noise_key_path: noise_key_path.clone(),
+        state_path: Some(state_path.clone()),
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: Some(auth_keys_2.clone()),
+        derper_pid_file: None,
+        public_url: None,
+    })
+    .expect("spawn control #2 after restart");
+    let url2: url::Url = format!("http://{}/", h2.bound_addr).parse().unwrap();
+
+    // `--authorized-keys-out` must immediately include the persisted dynamic node at startup!
+    let boot_auth_keys = fs::read_to_string(&auth_keys_2).expect("read boot authorized keys");
+    assert!(boot_auth_keys.contains(&dyn_durable.node_keys.public.to_string()));
+    assert!(!boot_auth_keys.contains(&dyn_ephemeral.node_keys.public.to_string()));
+
+    // Durable dynamic node reconnects with `auth_key = None` and preserves IP + subnet route.
+    let cfg_dyn_re = ts_control::Config {
+        server_url: url2.clone(),
+        hostname: Some("durable-router".to_string()),
+        allow_http_key_fetch: true,
+        advertise_routes: vec![dyn_route],
+        ephemeral: false,
+        ..ts_control::Config::default()
+    };
+    let (tx_dr, _) = watch::channel(None);
+    let (_cdr, sdr) = AsyncControlClient::connect(&cfg_dyn_re, &dyn_durable, None, tx_dr)
+        .await
+        .expect("durable dynamic node must reconnect after restart with zero auth key");
+    let mut sdr = core::pin::pin!(sdr);
+    let re_d_upd = tokio::time::timeout(Duration::from_secs(5), sdr.next())
+        .await
+        .expect("reconnected dynamic netmap")
+        .expect("reconnected dynamic update");
+    let re_d = re_d_upd.node.as_ref().expect("self node");
+    assert_eq!(re_d.tailnet_address.ipv4.addr(), dyn_v4);
+    assert!(re_d.accepted_routes.contains(&dyn_route));
+
+    // Unpinned static node reconnects with `auth_key = None` using its persisted TOFU MachineKey.
+    let cfg_unpinned_re = ts_control::Config {
+        server_url: url2.clone(),
+        hostname: Some("unpinned-core".to_string()),
+        allow_http_key_fetch: true,
+        ..ts_control::Config::default()
+    };
+    let (tx_ur, _) = watch::channel(None);
+    let (_cur, sur) = AsyncControlClient::connect(&cfg_unpinned_re, &static_unpinned, None, tx_ur)
+        .await
+        .expect("unpinned static node must reconnect after restart with persisted TOFU binding");
+    let mut sur = core::pin::pin!(sur);
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), sur.next())
+            .await
+            .expect("reconnected unpinned static netmap"),
+    );
+
+    // Impersonator knowing `static_unpinned`'s `node_key` but a different `MachineKey` must fail!
+    let (hijack_resp, _) = h2.state.handle_register(
+        impersonator.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(static_unpinned.node_keys.public),
+            ..Default::default()
+        },
+    );
+    assert!(!hijack_resp.machine_authorized);
+
+    // Ephemeral node trying to reconnect after restart without `auth_key` must be rejected!
+    let (eph_resp, _) = h2.state.handle_register(
+        dyn_ephemeral.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_ephemeral.node_keys.public),
+            ..Default::default()
+        },
+    );
+    assert!(!eph_resp.machine_authorized);
+
+    let _ = h2.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), h2.join).await);
+}
+
+#[test]
+fn startup_reconciliation_revokes_persisted_dynamic_nodes_when_bootstrap_key_removed() {
+    let dir = TempControlDir::new("revoke-on-restart");
+    let state_path = dir.path().join("control-state.json");
+    let secret = "keel-revoke-restart-fixture-secret";
+    let sha = sha256_hex(secret);
+    let dyn_node = NodeState::generate();
+
+    let with_bk = format!(
+        r#"{{
+            "domain": "rev.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:ops": ["admin@example.net"] }},
+            "bootstrap_keys": [{{ "key_sha256": "{sha}", "tags": ["tag:ops"], "ephemeral": false }}],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#
+    );
+    let m1 = TailnetManifest::parse_and_validate(&with_bk).unwrap();
+    let st1 =
+        super::state::ControlState::new_with_state_file(m1, None, Some(state_path.clone()))
+            .unwrap();
+    let (resp1, _) = st1.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(resp1.machine_authorized);
+    assert!(st1.authorized_node_keys().contains(&dyn_node.node_keys.public));
+    drop(st1);
+
+    // Operator removes `bootstrap_keys` from `tailnet.hujson` before restarting `keel-control`.
+    let without_bk = r#"{
+        "domain": "rev.example.net",
+        "ipv4_pool": "100.64.0.0/24",
+        "users": [{ "id": 1, "login_name": "admin@example.net" }],
+        "acls": [{ "action": "accept", "src": ["*"], "dst": ["*:*"] }]
+    }"#;
+    let m2 = TailnetManifest::parse_and_validate(without_bk).unwrap();
+    let st2 =
+        super::state::ControlState::new_with_state_file(m2, None, Some(state_path.clone()))
+            .unwrap();
+    assert!(!st2.authorized_node_keys().contains(&dyn_node.node_keys.public));
+    let (resp2, _) = st2.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_node.node_keys.public),
+            ..Default::default()
+        },
+    );
+    assert!(!resp2.machine_authorized);
+    let scrubbed = fs::read_to_string(&state_path).unwrap();
+    assert!(!scrubbed.contains(&dyn_node.node_keys.public.to_string()));
+}
+
+#[test]
+fn corrupt_or_world_readable_state_file_fails_closed_at_startup() {
+    let dir = TempControlDir::new("corrupt-state");
+    let state_path = dir.path().join("control-state.json");
+    let base = r#"{
+        "domain": "fc.example.net",
+        "users": [{ "id": 1, "login_name": "admin@example.net" }],
+        "acls": [{ "action": "accept", "src": ["*"], "dst": ["*:*"] }]
+    }"#;
+
+    fs::write(&state_path, "{ broken_json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let m = TailnetManifest::parse_and_validate(base).unwrap();
+    assert!(
+        super::state::ControlState::new_with_state_file(m.clone(), None, Some(state_path.clone()))
+            .is_err(),
+        "corrupt control-state.json must fail closed rather than silently wiping dynamic nodes"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(&state_path, "{\"version\":1}\n").unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            super::state::ControlState::new_with_state_file(m, None, Some(state_path)).is_err(),
+            "0644 control-state.json must be refused"
+        );
+    }
+}
+
+#[test]
+fn state_file_none_cli_flag_disables_persistence_for_pure_in_memory_mode() {
+    let parsed = ControlCommand::try_parse_from([
+        "keel-control",
+        "serve",
+        "--manifest",
+        "/etc/keelscale/tailnet.hujson",
+        "--allow-insecure-http",
+        "--noise-key-path",
+        "/var/lib/keelscale/control-noise.key",
+        "--state-file",
+        "none",
+    ])
+    .expect("parse --state-file none");
+    match parsed {
+        ControlCommand::Serve { config, .. } => {
+            assert_eq!(config.state_path, None);
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    let default_parsed = ControlCommand::try_parse_from([
+        "keel-control",
+        "serve",
+        "--manifest",
+        "/etc/keelscale/tailnet.hujson",
+        "--allow-insecure-http",
+        "--noise-key-path",
+        "/var/db/keelscale/custom-noise.key",
+    ])
+    .expect("parse default --state-file");
+    match default_parsed {
+        ControlCommand::Serve { config, .. } => {
+            assert_eq!(
+                config.state_path,
+                Some(PathBuf::from("/var/db/keelscale/control-state.json"))
+            );
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+}
+
+#[test]
+fn token_bucket_rate_limiter_throttles_rapid_connect_close_loops_and_refills() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let lim = Arc::new(super::server::HandshakeRateLimiter::with_token_bucket(
+        4,
+        6,
+        2,
+        "test-tb",
+    ));
+    let t0 = Instant::now();
+    let v4: IpAddr = "198.51.100.42".parse().unwrap();
+
+    // Burst of 6 rapid connect+close cycles (`active == 0` after each drop) succeeds, then 7th fails!
+    for i in 0..6 {
+        let g = lim
+            .try_acquire_at(v4, t0)
+            .unwrap_or_else(|| panic!("burst token {i} should succeed"));
+        drop(g);
+    }
+    assert!(
+        lim.try_acquire_at(v4, t0).is_none(),
+        "depleted token bucket must persist across BucketGuard drop and throttle 7th rapid reconnect"
+    );
+
+    // After 500ms at 2 tokens/sec, exactly 1 token refills.
+    let t1 = t0 + Duration::from_millis(500);
+    let g1 = lim.try_acquire_at(v4, t1).expect("1 refilled token at +500ms");
+    drop(g1);
+    assert!(lim.try_acquire_at(v4, t1).is_none());
+
+    // IPv6 addresses within the same `/64` prefix share the same rate-limit bucket.
+    let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+    let v6_b: IpAddr = "2001:db8:abcd:1234::9999".parse().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(lim.try_acquire_at(v6_a, t0).expect("v6_a slot"));
+        held.push(lim.try_acquire_at(v6_b, t0).expect("v6_b slot"));
+    }
+    assert!(
+        lim.try_acquire_at(v6_b, t0).is_none(),
+        "concurrent cap 4 must apply across the shared IPv6 /64 prefix"
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes() {
+    let dir = TempControlDir::new("unauth-h2-isolation");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let legit = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "dos.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:prod": ["admin@example.net"] }},
+            "nodes": [{{
+                "id": 1,
+                "name": "prod-1",
+                "node_key": "{}",
+                "machine_key": "{}",
+                "ipv4": "100.64.0.1",
+                "tags": ["tag:prod"]
+            }}],
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "local",
+                    "region_name": "Local Test DERP",
+                    "nodes": [{{ "name": "999a", "hostname": "127.0.0.1", "ipv4": "127.0.0.1", "disable_ipv6": true }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        legit.node_keys.public, legit.machine_keys.public,
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    let handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path,
+        noise_key_path,
+        state_path: None,
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+    })
+    .expect("spawn control server");
+
+    // Flood post-`101` upgraded `Noise_IK` connections with random unregistered `MachineKeyPair`s
+    // that never send `/machine/register` (saturating `MAX_UNAUTH_H2_PER_IP = 4` on `127.0.0.1`).
+    let cap_ver = ts_capability::CapabilityVersion::CURRENT;
+    let prologue = format!("Tailscale Control Protocol v{}", u16::from(cap_ver));
+    let mut attacker_sockets = Vec::new();
+    for _ in 0..10 {
+        let random_mk = ts_keys::MachineKeyPair::new();
+        let (_hs, b64) = ts_control::noise::Handshake::initialize(
+            &prologue,
+            &random_mk.private,
+            &handle.control_public_key,
+            cap_ver,
+        )
+        .expect("init noise handshake");
+        if let Ok(mut tcp) = TcpStream::connect(handle.bound_addr).await {
+            let req = format!(
+                "POST /ts2021 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: {b64}\r\n\r\n"
+            );
+            drop(tcp.write_all(req.as_bytes()).await);
+            let mut resp_buf = [0u8; 256];
+            drop(tokio::time::timeout(Duration::from_millis(100), tcp.read(&mut resp_buf)).await);
+            attacker_sockets.push(tcp);
+        }
+    }
+
+    // While all attacker sockets are held open from `127.0.0.1`, our registered static node from
+    // `127.0.0.1` must still connect, register, and stream `/machine/map` immediately!
+    let cfg_legit = ts_control::Config {
+        server_url: format!("http://{}/", handle.bound_addr).parse().unwrap(),
+        hostname: Some("prod-1".to_string()),
+        allow_http_key_fetch: true,
+        ..ts_control::Config::default()
+    };
+    let (tx, _) = watch::channel(None);
+    let (_client, stream) = AsyncControlClient::connect(&cfg_legit, &legit, None, tx)
+        .await
+        .expect("registered node must bypass saturated unauth H2 pool without starvation");
+    let mut stream = core::pin::pin!(stream);
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("legit netmap timeout")
+        .expect("legit netmap");
+    assert_eq!(
+        first.node.as_ref().unwrap().tailnet_address.ipv4.addr(),
+        Ipv4Addr::new(100, 64, 0, 1)
+    );
+
+    drop(attacker_sockets);
+    let _ = handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
+}
+
+#[tokio::test]
+async fn per_node_map_stream_cap_evicts_stale_streams_and_enforces_hard_ceiling() {
+    let n1 = NodeState::generate();
+    let hujson = format!(
+        r#"{{
+            "domain": "streams.example.net",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:svc": ["admin@example.net"] }},
+            "nodes": [{{
+                "id": 1,
+                "name": "svc-1",
+                "node_key": "{}",
+                "machine_key": "{}",
+                "ipv4": "100.64.0.1",
+                "tags": ["tag:svc"]
+            }}],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        n1.node_keys.public, n1.machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).unwrap();
+    let state = super::state::ControlState::new(manifest, None).unwrap();
+    let map_req = super::wire::WireMapRequest {
+        version: 109,
+        node_key: Some(n1.node_keys.public),
+        stream: true,
+        ..Default::default()
+    };
+
+    let (g1, mut rx1, _) = state
+        .open_map_session(n1.machine_keys.public, &map_req)
+        .expect("stream 1");
+    let (g2, mut rx2, _) = state
+        .open_map_session(n1.machine_keys.public, &map_req)
+        .expect("stream 2");
+    // Opening stream 3 (> MAX_MAP_STREAMS_PER_NODE = 2) must evict stream 1's ping channel!
+    let (g3, mut rx3, _) = state
+        .open_map_session(n1.machine_keys.public, &map_req)
+        .expect("stream 3");
+    assert_eq!(
+        rx1.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+        "oldest map stream must be signalled to close when MAX_MAP_STREAMS_PER_NODE is exceeded"
+    );
+    assert_eq!(
+        rx2.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    assert_eq!(
+        rx3.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+
+    // Holding 6 un-dropped guards hits `HARD_MAX_INFLIGHT_STREAMS_PER_NODE`, returning `TooManyStreams`.
+    let (g4, _, _) = state.open_map_session(n1.machine_keys.public, &map_req).unwrap();
+    let (g5, _, _) = state.open_map_session(n1.machine_keys.public, &map_req).unwrap();
+    let (g6, _, _) = state.open_map_session(n1.machine_keys.public, &map_req).unwrap();
+    assert_eq!(
+        state
+            .open_map_session(n1.machine_keys.public, &map_req)
+            .err(),
+        Some(super::state::MapReject::TooManyStreams)
+    );
+    drop((g1, g2, g3, g4, g5, g6));
+}
+
+#[test]
+fn outer_http1_head_parser_handles_partial_pipelined_oversized_and_duplicate_handshake_headers() {
+    use super::server::{MAX_HTTP_HEADER_BYTES, OuterH1ParseError, parse_outer_h1_head};
+
+    assert_eq!(parse_outer_h1_head(b"GET /key HTTP/1.1\r\nHost: x"), Ok(None));
+
+    let oversized = vec![b'A'; MAX_HTTP_HEADER_BYTES];
+    assert!(matches!(
+        parse_outer_h1_head(&oversized),
+        Err(OuterH1ParseError::HeadersTooLarge)
+    ));
+
+    let abs = parse_outer_h1_head(b"GET http://ctl.example.net:8443/key?v=109 HTTP/1.0\r\n\r\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(abs.path, "/key");
+    assert_eq!(abs.query.as_deref(), Some("v=109"));
+    assert!(abs.is_http10);
+    assert!(abs.close_requested);
+
+    let dup_hs = parse_outer_h1_head(
+        b"POST /ts2021 HTTP/1.1\r\nHost: ctl\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: AAA=\r\nX-Tailscale-Handshake: BBB=\r\n\r\n",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(dup_hs.is_ts2021_upgrade);
+    assert!(dup_hs.bad_handshake_hdr);
+    assert_eq!(dup_hs.init_hdr, None);
+
+    let chunked = parse_outer_h1_head(
+        b"POST /ts2021 HTTP/1.1\r\nHost: ctl\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(chunked.bad_body);
+}
+
+#[test]
+fn hujson_stripper_differential_edge_cases_escaped_quotes_block_comments_and_unterminated() {
+    let tricky = r#"{
+        "a": "string with // line and /* block */ and ,} and \\\" escaped quote",
+        "b": "ends-with-backslash\\", // comment immediately after escaped backslash
+        "c": [1, 2, /* comment between trailing comma and bracket */ ]
+    }"#;
+    let stripped = strip_hujson(tricky).expect("strip tricky hujson");
+    let v: serde_json::Value = serde_json::from_str(&stripped).expect("parse stripped json");
+    assert_eq!(
+        v["a"],
+        "string with // line and /* block */ and ,} and \\\" escaped quote"
+    );
+    assert_eq!(v["b"], "ends-with-backslash\\");
+    assert_eq!(v["c"], serde_json::json!([1, 2]));
+
+    assert!(strip_hujson("{\"unterminated\": \"abc").is_err());
+    assert!(strip_hujson("{\"unterminated_comment\": 1 /* no end").is_err());
 }

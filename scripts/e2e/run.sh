@@ -1603,6 +1603,75 @@ docker exec e2e-derp sh -eu -c 'cp /var/lib/keelscale/tailnet.hujson.open /var/l
 wait_for "SIGHUP restored open ACL allows ICMP a -> b" 20 icmp_ok e2e-a "$B_IP"
 wait_for "SIGHUP restored open ACL allows TCP 18081 a -> b" 15 port_answers e2e-a "$B_IP" 18081 "deny-18081"
 
+# Dynamic `bootstrap_keys` onboarding + `keel-control` full process restart persistence verification:
+# Remove `e2e-b` from static `nodes`, enroll `e2e-b` dynamically via `bootstrap_keys` (`ephemeral: false`),
+# restart `keel-control` completely, and verify `e2e-b` reconnects WITH ZERO AUTH KEY (`control-state.json`).
+E2E_BOOTSTRAP_SECRET="keel-e2e-bootstrap-fixture-secret"
+E2E_BOOTSTRAP_SHA=$(printf '%s' "$E2E_BOOTSTRAP_SECRET" | python3 -c 'import hashlib, sys; print("sha256:" + hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+docker exec e2e-derp cat /var/lib/keelscale/tailnet.hujson.open \
+  | python3 -c '
+import json, sys
+bk_sha = sys.argv[1]
+m = json.load(sys.stdin)
+m["nodes"] = [n for n in m.get("nodes", []) if n.get("name") != "e2e-b"]
+m.setdefault("tagOwners", {})["tag:e2e-dyn"] = ["admin@e2e.test"]
+if not m.get("users"):
+    m["users"] = [{"id": 1, "login_name": "admin@e2e.test"}]
+else:
+    m["tagOwners"]["tag:e2e-dyn"] = [m["users"][0]["login_name"]]
+m["bootstrap_keys"] = [{"name": "e2e-b-dyn", "key_sha256": bk_sha, "tags": ["tag:e2e-dyn"], "ephemeral": false if False else False}]
+json.dump(m, sys.stdout, indent=2)
+' "$E2E_BOOTSTRAP_SHA" | docker exec -i e2e-derp sh -eu -c 'cat > /var/lib/keelscale/tailnet.hujson'
+docker exec e2e-derp /usr/local/bin/keel-control check --manifest /var/lib/keelscale/tailnet.hujson >/dev/null
+docker exec e2e-derp sh -eu -c 'kill -HUP "$(cat /var/run/keelscale/control.pid)"'
+
+docker exec -e KEEL_AUTHKEY="$E2E_BOOTSTRAP_SECRET" e2e-b \
+  keel up --login-server "$KEEL_CTL" --hostname e2e-b --force-reauth >/dev/null
+wait_for "e2e-b dynamically enrolled via bootstrap_keys on keel-control" 20 node_running e2e-b
+B_DYN_IP=$(docker exec e2e-b keel ip -4 | tr -d ' \r\n')
+wait_for "control-state.json persisted dynamic e2e-b (0600)" 10 \
+  docker exec e2e-derp test -f /var/lib/keelscale/control-state.json
+wait_for "ICMP a -> dynamic b before keel-control restart" 20 icmp_ok e2e-a "$B_DYN_IP"
+
+# Kill and restart `keel-control` process completely, then bounce `e2e-b` session WITH NO KEEL_AUTHKEY.
+# Note: container PID 1 is `keelscaled` (not an init reaper), so an exited `docker exec` child stays
+# in `State: Z (zombie)` where `kill -0` still returns 0; check `/proc/$OLD_PID/status` for `Z`.
+docker exec e2e-derp sh -eu -c '
+  OLD_PID=$(cat /var/run/keelscale/control.pid)
+  kill -TERM "$OLD_PID" 2>/dev/null || true
+  i=0
+  while [ -r "/proc/$OLD_PID/status" ] && ! grep -q "^State:[[:space:]]*Z" "/proc/$OLD_PID/status" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge 50 ]; then
+      kill -KILL "$OLD_PID" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1
+  done
+  /usr/local/bin/keel-control \
+    --manifest /var/lib/keelscale/tailnet.hujson \
+    --listen 0.0.0.0:8081 \
+    --allow-insecure-http \
+    --noise-key-path /var/lib/keelscale/control-noise.key \
+    --authorized-keys-out /var/lib/keelscale/derp-authorized.keys \
+    --derper-pid-file /var/run/keelscale/derper.pid \
+    --log-level debug </dev/null >> /var/log/keel-control.log 2>&1 &
+  echo $! > /var/run/keelscale/control.pid
+'
+wait_for "restarted keel-control answers /health" 15 \
+  docker exec e2e-a curl -sf "$KEEL_CTL/health"
+docker exec e2e-b keel down >/dev/null
+docker exec e2e-b keel up --login-server "$KEEL_CTL" --hostname e2e-b >/dev/null
+wait_for "dynamic e2e-b reconnects after keel-control restart with zero auth key" 20 node_running e2e-b
+B_DYN_IP_AFTER=$(docker exec e2e-b keel ip -4 | tr -d ' \r\n')
+if [ "$B_DYN_IP_AFTER" = "$B_DYN_IP" ]; then
+  say "ok: dynamic bootstrap node preserved tailnet IP ($B_DYN_IP) across keel-control process restart"
+else
+  bad "dynamic bootstrap node IP changed across keel-control restart: $B_DYN_IP -> $B_DYN_IP_AFTER"
+fi
+wait_for "ICMP a -> dynamic b after keel-control restart" 20 icmp_ok e2e-a "$B_DYN_IP"
+wait_for "TCP 18080 a -> dynamic b after keel-control restart" 15 port_answers e2e-a "$B_DYN_IP" 18080 "allow-18080"
+
 # ---- Resource Footprint & FD Leak Gate (`VmRSS` & `/proc/<pid>/fd`) ----
 E2E_MAX_RSS_KB="${E2E_MAX_RSS_KB:-32768}"
 E2E_MAX_DERP_RSS_KB="${E2E_MAX_DERP_RSS_KB:-24576}"

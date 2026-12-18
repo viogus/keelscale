@@ -1137,6 +1137,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "keelscale_capability",
  "keelscale_control",
  "keelscale_control_serde",
  "keelscale_derp",

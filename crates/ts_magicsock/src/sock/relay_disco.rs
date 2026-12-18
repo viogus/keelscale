@@ -507,7 +507,8 @@ impl MagicSock {
     /// `SESSION_ACTIVE_TIMEOUT`, allowing idle server VNIs to expire cleanly.
     pub(super) async fn send_relay_pings_at(&self, now: Instant) -> Result<usize, Error> {
         let candidates = {
-            let relay = lock(&self.relay_paths);
+            let mut relay = lock(&self.relay_paths);
+            relay.prune_stale_slots(now);
             relay.wanting_ping(now, RELAY_REFRESH_LEAD)
         };
         let mut due = Vec::with_capacity(candidates.len());

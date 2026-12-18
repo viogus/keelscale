@@ -43,6 +43,7 @@ zeroize.workspace = true
 zrip.workspace = true
 
 [dev-dependencies]
+ts_capability.workspace = true
 ts_control_serde.workspace = true
 ts_derp.workspace = true
 

@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -20,8 +21,12 @@ use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
 use super::{
     manifest::{
-        ValidatedManifest, is_invalid_tailnet_v6, is_reserved_tailnet_v4, validate_dns_label,
-        validate_non_exit_route,
+        ValidatedManifest, is_invalid_tailnet_v6, is_reserved_tailnet_v4, parse_sha256_hex,
+        validate_dns_label, validate_non_exit_route,
+    },
+    persist::{
+        PERSISTED_STATE_VERSION, PersistedControlState, PersistedDynamicNode, format_sha256_hex,
+        load_persisted_state, save_persisted_state,
     },
     policy::{
         CompiledTailnetPolicy, PolicyNode, compile_policy, compute_approved_routes, user_logins_for,
@@ -40,11 +45,18 @@ const MAX_REQUEST_TAGS_PER_NODE: usize = 32;
 const MAX_SERVICES_PER_NODE: usize = 64;
 const MAX_HOSTINFO_STR_BYTES: usize = 128;
 const MAX_PENDING_HA_PROBES: usize = 512;
+/// Maximum concurrent active `/machine/map` (`Stream: true`) sessions retained per node; opening
+/// an additional stream evicts the oldest stream so half-open TCP sockets after NAT rebinds close
+/// promptly without allowing unbounded per-node stream fan-out.
+pub const MAX_MAP_STREAMS_PER_NODE: usize = 2;
+/// Hard ceiling on in-flight `/machine/map` (`Stream: true`) guards per node before async body drop.
+const HARD_MAX_INFLIGHT_STREAMS_PER_NODE: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapReject {
     Unauthorized,
     BadRequest,
+    TooManyStreams,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +162,7 @@ struct InnerState {
     stream_ping_senders: BTreeMap<u64, (i64, mpsc::UnboundedSender<String>)>,
     next_stream_id: u64,
     revision: u64,
+    persist_seq: u64,
 }
 
 pub struct ControlState {
@@ -157,6 +170,8 @@ pub struct ControlState {
     rev_tx: watch::Sender<u64>,
     auth_keys_notify: Notify,
     external_base_url: Option<String>,
+    state_path: Option<PathBuf>,
+    persist_lock: Mutex<u64>,
     rng: SystemRandom,
 }
 
@@ -196,12 +211,33 @@ impl ControlState {
         manifest: ValidatedManifest,
         external_base_url: Option<String>,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_state_file(manifest, external_base_url, None)
+    }
+
+    pub fn new_with_state_file(
+        manifest: ValidatedManifest,
+        external_base_url: Option<String>,
+        state_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>, String> {
+        let loaded_state = match state_path.as_deref() {
+            Some(path) => load_persisted_state(path)?,
+            None => None,
+        };
         let now = Utc::now();
         let manifest_arc = Arc::new(manifest);
         let mut nodes = BTreeMap::new();
         let mut key_to_id = HashMap::new();
+        let mut used_v4 = HashSet::new();
+        let mut used_v6 = HashSet::new();
+        let mut used_names = HashSet::new();
 
         for sn in &manifest_arc.nodes {
+            let restored_bound_mk = sn.machine_key.or_else(|| {
+                loaded_state
+                    .as_ref()
+                    .and_then(|ps| ps.static_machine_bindings.get(&sn.node_key).copied())
+                    .filter(|mk| mk.to_bytes().iter().any(|&b| b != 0))
+            });
             let rec = NodeRecord {
                 id: sn.id,
                 is_static: true,
@@ -211,7 +247,7 @@ impl ControlState {
                 user_id: sn.user_id,
                 node_key: sn.node_key,
                 pinned_machine_key: sn.machine_key,
-                bound_machine_key: sn.machine_key,
+                bound_machine_key: restored_bound_mk,
                 disco_key: None,
                 ipv4: sn.ipv4,
                 ipv6: sn.ipv6,
@@ -228,8 +264,128 @@ impl ControlState {
                 active_streams: 0,
                 expired: false,
             };
+            used_v4.insert(rec.ipv4);
+            if let Some(v6) = rec.ipv6 {
+                used_v6.insert(v6);
+            }
+            used_names.insert(rec.name.clone());
             key_to_id.insert(rec.node_key, rec.id);
             nodes.insert(rec.id, rec);
+        }
+
+        if let Some(ref ps) = loaded_state {
+            let active_bk_by_digest: HashMap<[u8; 32], &super::manifest::ResolvedBootstrapKey> =
+                manifest_arc
+                    .bootstrap_keys
+                    .iter()
+                    .map(|bk| (bk.digest, bk))
+                    .collect();
+            let mut next_id = nodes.keys().next_back().copied().unwrap_or(0) + 1;
+            let mut restored_dynamic = 0usize;
+
+            for pd in &ps.dynamic_nodes {
+                if restored_dynamic >= MAX_DYNAMIC_NODES {
+                    break;
+                }
+                if pd.node_key.to_bytes().iter().all(|&b| b == 0)
+                    || pd.machine_key.to_bytes().iter().all(|&b| b == 0)
+                {
+                    continue;
+                }
+                let Ok(digest) = parse_sha256_hex(&pd.bootstrap_key_sha256) else {
+                    continue;
+                };
+                let Some(bk) = active_bk_by_digest.get(&digest) else {
+                    continue;
+                };
+                if bk.ephemeral {
+                    continue;
+                }
+                if key_to_id.contains_key(&pd.node_key)
+                    || is_reserved_tailnet_v4(pd.ipv4)
+                    || used_v4.contains(&pd.ipv4)
+                    || !manifest_arc.raw.ipv4_pool.trunc().contains(&pd.ipv4)
+                    || pd.ipv6.is_some_and(|v6| {
+                        is_invalid_tailnet_v6(v6)
+                            || used_v6.contains(&v6)
+                            || manifest_arc
+                                .raw
+                                .ipv6_pool
+                                .is_some_and(|pool6| !pool6.trunc().contains(&v6))
+                    })
+                {
+                    continue;
+                }
+
+                let id = if pd.id > 0 && !nodes.contains_key(&pd.id) {
+                    next_id = next_id.max(pd.id + 1);
+                    pd.id
+                } else {
+                    let assigned = next_id;
+                    next_id += 1;
+                    assigned
+                };
+                let name = unique_node_name(&pd.name, &used_names, id);
+                let mut clean_routes = Vec::new();
+                for r in &pd.advertised_routes {
+                    if clean_routes.len() >= MAX_ADVERTISED_ROUTES_PER_NODE {
+                        break;
+                    }
+                    let tr = r.trunc();
+                    let valid = tr.prefix_len() == 0
+                        || validate_non_exit_route(
+                            tr,
+                            manifest_arc.raw.ipv4_pool,
+                            manifest_arc.raw.ipv6_pool,
+                        )
+                        .is_ok();
+                    if valid && !clean_routes.contains(&tr) {
+                        clean_routes.push(tr);
+                    }
+                }
+                let disco_key = pd
+                    .disco_key
+                    .filter(|dk| dk.to_bytes().iter().any(|&b| b != 0));
+                let home_derp = pd.home_derp.filter(|&r| r > 0);
+                let has_routes = !clean_routes.is_empty();
+                let rec = NodeRecord {
+                    id,
+                    is_static: false,
+                    ephemeral: false,
+                    bootstrap_key_digest: Some(digest),
+                    name: name.clone(),
+                    user_id: bk.user_id,
+                    node_key: pd.node_key,
+                    pinned_machine_key: None,
+                    bound_machine_key: Some(pd.machine_key),
+                    disco_key,
+                    ipv4: pd.ipv4,
+                    ipv6: pd.ipv6,
+                    tags: bk.tags.clone(),
+                    static_approved_routes: bk.auto_approve_routes.clone(),
+                    advertised_routes: clean_routes.clone(),
+                    has_reported_hostinfo: has_routes,
+                    hostinfo: WireHostInfo {
+                        routable_ips: clean_routes,
+                        ..WireHostInfo::default()
+                    },
+                    endpoints: Vec::new(),
+                    home_derp,
+                    cap: if pd.cap > 0 { pd.cap } else { DEFAULT_NODE_CAP },
+                    created: pd.created,
+                    last_seen: pd.last_seen,
+                    active_streams: 0,
+                    expired: pd.expired,
+                };
+                used_v4.insert(rec.ipv4);
+                if let Some(v6) = rec.ipv6 {
+                    used_v6.insert(v6);
+                }
+                used_names.insert(name);
+                key_to_id.insert(rec.node_key, rec.id);
+                nodes.insert(rec.id, rec);
+                restored_dynamic += 1;
+            }
         }
 
         let mut inner = InnerState {
@@ -244,17 +400,54 @@ impl ControlState {
             stream_ping_senders: BTreeMap::new(),
             next_stream_id: 1,
             revision: 1,
+            persist_seq: 0,
         };
         recompute_derived(&mut inner)?;
 
+        if let (Some(path), Some(old_ps)) = (state_path.as_deref(), loaded_state.as_ref()) {
+            let reconciled = build_persisted_state(&inner);
+            if &reconciled != old_ps {
+                inner.persist_seq = 1;
+                save_persisted_state(path, &reconciled)?;
+            }
+        }
+
+        let initial_persisted_seq = inner.persist_seq;
         let (rev_tx, _) = watch::channel(inner.revision);
         Ok(Arc::new(Self {
             inner: Mutex::new(inner),
             rev_tx,
             auth_keys_notify: Notify::new(),
             external_base_url,
+            state_path,
+            persist_lock: Mutex::new(initial_persisted_seq),
             rng: SystemRandom::new(),
         }))
+    }
+
+    fn flush_persist_snapshot(&self, snap: Option<(u64, PersistedControlState)>) {
+        let (Some(path), Some((seq, doc))) = (self.state_path.as_deref(), snap) else {
+            return;
+        };
+        let mut last_seq = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last_seq >= seq {
+            return;
+        }
+        match save_persisted_state(path, &doc) {
+            Ok(()) => {
+                *last_seq = seq;
+            }
+            Err(err) => {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to persist control-plane dynamic node state"
+                );
+            }
+        }
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
@@ -273,6 +466,17 @@ impl ControlState {
 
     pub fn auth_keys_notifier(&self) -> &Notify {
         &self.auth_keys_notify
+    }
+
+    /// Whether `mk` matches the pinned or bound `MachinePublicKey` of any currently non-expired
+    /// tailnet node. Used by the Noise HTTP/2 accept path so returning registered nodes cannot be
+    /// starved by unauthenticated random-key `Noise_IK` floods.
+    pub fn is_known_machine_key(&self, mk: &MachinePublicKey) -> bool {
+        let guard = self.lock_inner();
+        guard
+            .nodes
+            .values()
+            .any(|n| !n.expired && n.effective_machine_key() == Some(*mk))
     }
 
     /// Sorted, deduplicated list of currently authorized `NodePublicKey`s for `--authorized-keys-out`.
@@ -467,7 +671,12 @@ impl ControlState {
         guard.compiled_policy = candidate_policy;
         elect_primary_routes(&mut guard);
         bump_revision(&mut guard, &self.rev_tx);
+        let persist_snap = self
+            .state_path
+            .is_some()
+            .then(|| take_persist_snapshot(&mut guard));
         drop(guard);
+        self.flush_persist_snapshot(persist_snap);
         self.auth_keys_notify.notify_one();
         Ok(())
     }
@@ -512,6 +721,7 @@ impl ControlState {
                     false,
                 );
             };
+            let mut bound_new_static_mk = false;
             if let Some(pinned) = rec.pinned_machine_key {
                 if pinned != client_machine_key {
                     return (
@@ -552,6 +762,7 @@ impl ControlState {
                     );
                 }
                 rec.bound_machine_key = Some(client_machine_key);
+                bound_new_static_mk = true;
             }
 
             let (uid, login, _display) = resolve_wire_user(&manifest, rec.user_id, &rec.tags);
@@ -565,11 +776,16 @@ impl ControlState {
                     );
                 }
                 let was_expired = rec.expired;
+                let durable_dyn = !rec.ephemeral;
                 rec.expired = true;
                 rec.last_seen = Some(now);
                 drop(recompute_derived(&mut guard));
                 bump_revision(&mut guard, &self.rev_tx);
+                let persist_snap = (self.state_path.is_some()
+                    && (bound_new_static_mk || (!was_expired && durable_dyn)))
+                    .then(|| take_persist_snapshot(&mut guard));
                 drop(guard);
+                self.flush_persist_snapshot(persist_snap);
                 if !was_expired {
                     self.auth_keys_notify.notify_one();
                 }
@@ -577,6 +793,7 @@ impl ControlState {
             }
 
             let mut unexpired = false;
+            let was_durable_dyn = !rec.is_static && !rec.ephemeral;
             if rec.expired {
                 if let Some(ref bk) = matched_bk {
                     rec.expired = false;
@@ -589,24 +806,45 @@ impl ControlState {
                         rec.ephemeral = bk.ephemeral || req.ephemeral;
                     }
                 } else {
+                    let persist_snap = (self.state_path.is_some() && bound_new_static_mk)
+                        .then(|| take_persist_snapshot(&mut guard));
+                    drop(guard);
+                    self.flush_persist_snapshot(persist_snap);
                     return (WireRegisterResponse::expired(uid, &login), false);
                 }
             }
 
             let (uid, login, display) = resolve_wire_user(&manifest, rec.user_id, &rec.tags);
             let mut changed = unexpired;
+            let mut durable_changed = bound_new_static_mk
+                || (unexpired && (was_durable_dyn || (!rec.is_static && !rec.ephemeral)));
             if req.version > 0 && rec.cap != req.version {
                 rec.cap = req.version;
                 changed = true;
+                if !rec.is_static && !rec.ephemeral {
+                    durable_changed = true;
+                }
             }
             if let Some(hi) = req.hostinfo {
-                changed |= apply_hostinfo_to_record(rec, hi, &manifest);
+                let prev_routes = rec.advertised_routes.clone();
+                let prev_derp = rec.home_derp;
+                let hi_changed = apply_hostinfo_to_record(rec, hi, &manifest);
+                changed |= hi_changed;
+                if !rec.is_static
+                    && !rec.ephemeral
+                    && (rec.advertised_routes != prev_routes || rec.home_derp != prev_derp)
+                {
+                    durable_changed = true;
+                }
             }
             if changed {
                 drop(recompute_derived(&mut guard));
                 bump_revision(&mut guard, &self.rev_tx);
             }
+            let persist_snap = (self.state_path.is_some() && durable_changed)
+                .then(|| take_persist_snapshot(&mut guard));
             drop(guard);
+            self.flush_persist_snapshot(persist_snap);
             if unexpired {
                 self.auth_keys_notify.notify_one();
             }
@@ -663,6 +901,7 @@ impl ControlState {
                     false,
                 );
             };
+            let was_durable_dyn = !rec.ephemeral;
             rec.node_key = node_key;
             rec.bound_machine_key = Some(client_machine_key);
             rec.bootstrap_key_digest = Some(bk.digest);
@@ -677,11 +916,15 @@ impl ControlState {
             if let Some(hi) = req.hostinfo {
                 let _ = apply_hostinfo_to_record(rec, hi, &manifest);
             }
+            let now_durable_dyn = !rec.ephemeral;
             let (uid, login, display) = resolve_wire_user(&manifest, rec.user_id, &rec.tags);
             guard.key_to_id.insert(node_key, existing_id);
             drop(recompute_derived(&mut guard));
             bump_revision(&mut guard, &self.rev_tx);
+            let persist_snap = (self.state_path.is_some() && (was_durable_dyn || now_durable_dyn))
+                .then(|| take_persist_snapshot(&mut guard));
             drop(guard);
+            self.flush_persist_snapshot(persist_snap);
             self.auth_keys_notify.notify_one();
             return (
                 WireRegisterResponse::authorized(uid, &login, display.as_deref()),
@@ -754,12 +997,16 @@ impl ControlState {
             let manifest = Arc::clone(&guard.manifest);
             let _ = apply_hostinfo_to_record(&mut rec, hi, &manifest);
         }
+        let is_durable_dyn = !rec.ephemeral;
         let (uid, login, display) = resolve_wire_user(&guard.manifest, rec.user_id, &rec.tags);
         guard.key_to_id.insert(node_key, new_id);
         guard.nodes.insert(new_id, rec);
         drop(recompute_derived(&mut guard));
         bump_revision(&mut guard, &self.rev_tx);
+        let persist_snap = (self.state_path.is_some() && is_durable_dyn)
+            .then(|| take_persist_snapshot(&mut guard));
         drop(guard);
+        self.flush_persist_snapshot(persist_snap);
         self.auth_keys_notify.notify_one();
         (
             WireRegisterResponse::authorized(uid, &login, display.as_deref()),
@@ -790,8 +1037,17 @@ impl ControlState {
 
         let mut changed = false;
         let mut routes_changed = false;
+        let mut durable_changed = false;
         if req.read_only != Some(true) {
+            let prev_disco = rec.disco_key;
+            let prev_derp = rec.home_derp;
             changed |= update_record_from_map_req(rec, req, false, &manifest, &mut routes_changed);
+            if !rec.is_static
+                && !rec.ephemeral
+                && (routes_changed || rec.disco_key != prev_disco || rec.home_derp != prev_derp)
+            {
+                durable_changed = true;
+            }
         }
         if routes_changed {
             drop(recompute_derived(&mut guard));
@@ -799,6 +1055,10 @@ impl ControlState {
         if changed || routes_changed {
             bump_revision(&mut guard, &self.rev_tx);
         }
+        let persist_snap = (self.state_path.is_some() && durable_changed)
+            .then(|| take_persist_snapshot(&mut guard));
+        drop(guard);
+        self.flush_persist_snapshot(persist_snap);
         Ok(node_id)
     }
 
@@ -829,6 +1089,9 @@ impl ControlState {
         if rec.expired || !verify_machine_key(rec, client_machine_key) {
             return Err(MapReject::Unauthorized);
         }
+        if rec.active_streams >= HARD_MAX_INFLIGHT_STREAMS_PER_NODE {
+            return Err(MapReject::TooManyStreams);
+        }
 
         let was_online = rec.is_online();
         rec.active_streams = rec.active_streams.saturating_add(1);
@@ -836,8 +1099,32 @@ impl ControlState {
 
         let mut routes_changed = false;
         let mut changed = !was_online;
+        let mut durable_changed = false;
         if req.read_only != Some(true) {
+            let prev_disco = rec.disco_key;
+            let prev_derp = rec.home_derp;
             changed |= update_record_from_map_req(rec, req, true, &manifest, &mut routes_changed);
+            if !rec.is_static
+                && !rec.ephemeral
+                && (routes_changed || rec.disco_key != prev_disco || rec.home_derp != prev_derp)
+            {
+                durable_changed = true;
+            }
+        }
+
+        // Evict the oldest `/machine/map` stream(s) for `node_id` once `MAX_MAP_STREAMS_PER_NODE`
+        // would be exceeded so half-open NAT-rebind sockets close immediately without unbounded
+        // per-node stream accumulation.
+        let existing_sids: Vec<u64> = guard
+            .stream_ping_senders
+            .iter()
+            .filter_map(|(&sid, &(nid, _))| (nid == node_id).then_some(sid))
+            .collect();
+        if existing_sids.len() >= MAX_MAP_STREAMS_PER_NODE {
+            let evict_n = existing_sids.len() + 1 - MAX_MAP_STREAMS_PER_NODE;
+            for sid in existing_sids.into_iter().take(evict_n) {
+                guard.stream_ping_senders.remove(&sid);
+            }
         }
 
         let stream_id = guard.next_stream_id;
@@ -854,6 +1141,10 @@ impl ControlState {
             bump_revision(&mut guard, &self.rev_tx);
         }
         let rev_rx = self.rev_tx.subscribe();
+        let persist_snap = (self.state_path.is_some() && durable_changed)
+            .then(|| take_persist_snapshot(&mut guard));
+        drop(guard);
+        self.flush_persist_snapshot(persist_snap);
         Ok((
             MapSessionGuard {
                 state: Arc::clone(self),
@@ -1499,4 +1790,50 @@ fn unique_node_name(raw_host: &str, used: &HashSet<String>, fallback_id: i64) ->
 fn bump_revision(inner: &mut InnerState, rev_tx: &watch::Sender<u64>) {
     inner.revision = inner.revision.wrapping_add(1);
     rev_tx.send_replace(inner.revision);
+}
+
+fn build_persisted_state(inner: &InnerState) -> PersistedControlState {
+    let mut static_machine_bindings = BTreeMap::new();
+    let mut dynamic_nodes = Vec::new();
+
+    for rec in inner.nodes.values() {
+        if rec.is_static {
+            if rec.pinned_machine_key.is_none()
+                && let Some(bound_mk) = rec.bound_machine_key
+            {
+                static_machine_bindings.insert(rec.node_key, bound_mk);
+            }
+        } else if !rec.ephemeral
+            && let (Some(bound_mk), Some(digest)) =
+                (rec.bound_machine_key, rec.bootstrap_key_digest)
+        {
+            dynamic_nodes.push(PersistedDynamicNode {
+                id: rec.id,
+                name: rec.name.clone(),
+                node_key: rec.node_key,
+                machine_key: bound_mk,
+                bootstrap_key_sha256: format_sha256_hex(&digest),
+                ipv4: rec.ipv4,
+                ipv6: rec.ipv6,
+                advertised_routes: rec.advertised_routes.clone(),
+                home_derp: rec.home_derp,
+                disco_key: rec.disco_key,
+                cap: rec.cap,
+                created: rec.created,
+                last_seen: rec.last_seen,
+                expired: rec.expired,
+            });
+        }
+    }
+
+    PersistedControlState {
+        version: PERSISTED_STATE_VERSION,
+        static_machine_bindings,
+        dynamic_nodes,
+    }
+}
+
+fn take_persist_snapshot(inner: &mut InnerState) -> (u64, PersistedControlState) {
+    inner.persist_seq = inner.persist_seq.wrapping_add(1);
+    (inner.persist_seq, build_persisted_state(inner))
 }

@@ -69,5 +69,6 @@ run_crate ts_derp parse_derp_frames
 run_crate ts_packetfilter parse_filter_rules diff_filter_match
 run_crate ts_tunnel wireguard_handshake
 run_crate ts_host_net parse_netlink
+run_crate keel-control parse_hujson_manifest parse_outer_http1 parse_control_wire_rpc
 
-echo "[ci-fuzz] PASS: all 14 fuzz targets built, replayed seeds, and completed ${FUZZ_RUNS} runs each"
+echo "[ci-fuzz] PASS: all 17 fuzz targets built, replayed seeds, and completed ${FUZZ_RUNS} runs each"
