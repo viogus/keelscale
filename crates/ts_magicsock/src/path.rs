@@ -299,6 +299,10 @@ pub struct PeerPaths {
     /// until the first one. Discovery and the heartbeat run only while this is within
     /// [`SESSION_ACTIVE_TIMEOUT`]; see [`pings_due`](Self::pings_due).
     last_active: Option<Instant>,
+    /// When the current continuous active session started (stamped on each idle -> active edge).
+    /// Gives direct Disco probes a brief cold-start head start before allocating a standby
+    /// `PeerRelay` under `PathPolicy::Auto`.
+    active_since: Option<Instant>,
     /// Peer's secondary known disco key (the inactive slot from `EndpointDisco`, e.g. a control
     /// key superseded by an earlier TSMP advertisement that became stale after peer restart).
     inactive_disco: Option<DiscoPublicKey>,
@@ -469,6 +473,9 @@ impl PeerPaths {
     /// the next pinger tick, as Go's `endpoint.send` does when it has no trusted direct path.
     pub fn note_active(&mut self, now: Instant) -> bool {
         let was_active = self.is_active(now);
+        if !was_active {
+            self.active_since = Some(now);
+        }
         self.last_active = Some(self.last_active.map_or(now, |t| t.max(now)));
         !was_active
     }
@@ -478,6 +485,21 @@ impl PeerPaths {
     pub fn is_active(&self, now: Instant) -> bool {
         self.last_active
             .is_some_and(|t| now.saturating_duration_since(t) <= SESSION_ACTIVE_TIMEOUT)
+    }
+
+    /// Elapsed duration since this peer transitioned from idle to active in the current session,
+    /// or `None` when the peer is currently idle.
+    pub fn active_duration(&self, now: Instant) -> Option<Duration> {
+        if !self.is_active(now) {
+            return None;
+        }
+        let start = self.active_since.or(self.last_active)?;
+        Some(now.saturating_duration_since(start))
+    }
+
+    /// Whether at least one direct candidate endpoint is known for this peer.
+    pub fn has_candidates(&self) -> bool {
+        !self.candidates.is_empty()
     }
 
     /// The candidates the periodic pinger should ping now: Go magicsock's `endpoint.heartbeat`.
@@ -1001,6 +1023,29 @@ impl PeerPaths {
     pub fn best_quality(&self, now: Instant) -> Option<ProbeQuality> {
         let best = self.best_addr(now)?;
         self.candidates.get(&best).map(|c| c.quality)
+    }
+
+    /// Last-measured direct `ProbeQuality` retained across `TRUST_DURATION` idle windows.
+    ///
+    /// Never used to route datagrams directly without fresh pong confirmation; used only as a
+    /// non-binding historical hint for ranking idle relay servers and skipping the cold-start
+    /// direct grace window on peers already known to have degraded direct paths.
+    pub fn remembered_direct_quality(&self) -> Option<ProbeQuality> {
+        if let Some(best) = self.best
+            && let Some(cand) = self.candidates.get(&best)
+            && cand.quality.ewma_rtt().is_some()
+        {
+            return Some(cand.quality);
+        }
+        self.candidates
+            .values()
+            .filter(|c| c.quality.ewma_rtt().is_some())
+            .min_by_key(|c| {
+                c.quality
+                    .effective_score_ms(crate::quality::DEFAULT_DIRECT_COST_PERMILLE, 0)
+                    .unwrap_or(u64::MAX)
+            })
+            .map(|c| c.quality)
     }
 
     /// Record an explicit synthetic loss sample against `addr` (used by deterministic smart-path

@@ -84,7 +84,7 @@ Usage: $0 --ssh <target> --name <hostname> [options]
   --control-host SSH         Control host to mint key / sync (default: HS_PRIMARY_HOST)
   --login-server URL         Headscale HTTPS URL (default: https://\$HS_DOMAIN)
   --auth-key-env             Use KEEL_AUTHKEY or TS_AUTHKEY from environment
-  --version TAG              Release tag (v0.9.0 | 0.9.0 | latest; default: Cargo.toml)
+  --version TAG              Release tag (v0.9.1 | 0.9.1 | latest; default: Cargo.toml)
   --bin PATH                 Prebuilt local keelscaled binary (systemd/openrc/freebsd-rc)
   --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk)
   --accept-routes[=BOOL]     Accept peer subnet routes (default: true)

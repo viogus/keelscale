@@ -35,6 +35,11 @@ pub const DIRECT_TO_RELAY_RATIO_PCT: u64 = 80;
 pub const DEGRADED_DIRECT_LOSS_PCT: u8 = 15;
 pub const DEGRADED_DIRECT_RTT: Duration = Duration::from_millis(180);
 
+/// EWMA RTT threshold (`320 ms`) at which an already-active `PeerRelay` leg is considered
+/// high-latency enough (alongside `>= DEGRADED_DIRECT_LOSS_PCT` loss) to periodically probe an
+/// alternate relay server for a better transit route.
+pub const DEGRADED_RELAY_RTT: Duration = Duration::from_millis(320);
+
 /// Operator policy governing how `MagicSock` chooses between confirmed `Direct` UDP, confirmed
 /// `PeerRelay` UDP, and fallback `DERP`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -180,6 +185,13 @@ impl ProbeQuality {
             || self
                 .ewma_rtt()
                 .is_some_and(|rtt| rtt >= DEGRADED_DIRECT_RTT)
+    }
+
+    /// Whether an active `PeerRelay` leg itself suffers from packet loss (`>= 15%`) or excessive
+    /// detour RTT (`>= 320 ms`) warranting an alternate relay server probe.
+    pub fn is_relay_degraded(&self) -> bool {
+        self.loss_pct() >= DEGRADED_DIRECT_LOSS_PCT
+            || self.ewma_rtt().is_some_and(|rtt| rtt >= DEGRADED_RELAY_RTT)
     }
 
     /// Virtual path cost score in milliseconds: `(ewma_rtt_ms + loss_pct * 6) * cost_permille / 1000 + hop_overhead_ms`.

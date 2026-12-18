@@ -1809,7 +1809,7 @@ impl MagicSock {
         };
         // Peer-relay paths refresh on the same cadence; a relay path that is not re-pinged lapses
         // back to DERP exactly like a direct one.
-        let relayed = self.send_relay_pings().await?;
+        let relayed = self.send_relay_pings_at(now).await?;
         Ok(direct + relayed)
     }
 

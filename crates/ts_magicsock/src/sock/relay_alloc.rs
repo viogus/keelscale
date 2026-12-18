@@ -40,6 +40,15 @@ const PENDING_RELAY_ALLOC_TTL: Duration = Duration::from_secs(10);
 /// Per-target-peer cooldown between successive outbound `AllocateUDPRelayEndpointRequest`s.
 const RELAY_ALLOC_COOLDOWN: Duration = Duration::from_secs(5);
 
+/// Minimum cooldown between re-selection attempts when a peer already holds a confirmed
+/// `PeerRelay` leg that has degraded (`>= 15%` loss or `>= 320 ms` RTT).
+const RELAY_RESELECT_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// Brief cold-start head start (`2.5s`) given to direct Disco probes on an idle-to-active edge
+/// under `PathPolicy::Auto` / `DirectFirst` before requesting a `PeerRelay` allocation (skipped
+/// when the peer has no direct candidates or its remembered direct path was already degraded).
+pub(crate) const COLD_START_DIRECT_GRACE: Duration = Duration::from_millis(2500);
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingRelayAlloc {
     pub(super) relay_server_disco: DiscoPublicKey,
@@ -94,8 +103,9 @@ impl RelayAllocState {
     fn prune(&mut self, now: Instant) {
         self.pending_by_gen
             .retain(|_, p| now.saturating_duration_since(p.sent_at) < PENDING_RELAY_ALLOC_TTL);
+        let attempt_ttl = PENDING_RELAY_ALLOC_TTL.max(RELAY_RESELECT_COOLDOWN);
         self.last_attempt_by_target
-            .retain(|_, t| now.saturating_duration_since(*t) < PENDING_RELAY_ALLOC_TTL);
+            .retain(|_, t| now.saturating_duration_since(*t) < attempt_ttl);
     }
 }
 
@@ -319,30 +329,77 @@ impl MagicSock {
         }
     }
 
-    /// Whether `peer` is active, lacks a trusted `PeerRelay` path, and wants an outbound relay
-    /// allocation right now (because direct UDP is unconfirmed, degraded by packet loss / high RTT,
-    /// or `PathPolicy` prefers/requires relay).
+    /// Last-measured direct UDP quality score (`effective_score_ms`) for `peer`, retained across
+    /// `TRUST_DURATION` idle lapses so `DirectManager` can rank idle relay servers by real
+    /// historical RTT/loss rather than falling back to `NodePublicKey` sort order.
+    pub fn remembered_direct_score_ms(&self, peer: &DiscoPublicKey) -> Option<u64> {
+        if !self.path_policy().allows_direct() {
+            return None;
+        }
+        lock(&self.paths)
+            .get(peer)
+            .and_then(|pp| pp.remembered_direct_quality())
+            .and_then(|q| q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0))
+    }
+
+    /// Whether `peer` is active and wants an outbound `PeerRelay` allocation right now (because
+    /// direct UDP is unconfirmed past the cold-start grace window, direct UDP is degraded by packet
+    /// loss / high RTT, `PathPolicy` prefers/requires relay, or the currently confirmed `PeerRelay`
+    /// leg itself has degraded past `RELAY_RESELECT_COOLDOWN`).
     pub fn wants_relay_standby(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
         if self.only_tcp_443() || !self.is_peer_active(peer, now) {
             return false;
         }
-        if lock(&self.relay_paths)
-            .get(peer)
-            .and_then(|rp| rp.usable(now))
-            .is_some()
-        {
-            return false;
-        }
         let policy = self.path_policy();
+        let relay_usable_q = lock(&self.relay_paths)
+            .get(peer)
+            .and_then(|rp| rp.usable_quality(now));
+        if let Some(rq) = relay_usable_q {
+            if !rq.is_relay_degraded() {
+                return false;
+            }
+            // If a healthy non-degraded direct path already exists under Auto/DirectFirst,
+            // `select_udp_leg` will already prefer Direct without needing a new relay allocation.
+            if !policy.always_wants_relay_standby() {
+                let has_healthy_direct = lock(&self.paths)
+                    .get(peer)
+                    .and_then(|pp| pp.best_quality(now))
+                    .is_some_and(|dq| policy == PathPolicy::DirectFirst || !dq.is_degraded());
+                if has_healthy_direct {
+                    return false;
+                }
+            }
+            let in_reselect_cooldown = lock(&self.relay_alloc)
+                .last_attempt_by_target
+                .get(peer)
+                .is_some_and(|last| now.saturating_duration_since(*last) < RELAY_RESELECT_COOLDOWN);
+            return !in_reselect_cooldown;
+        }
+
         if policy.always_wants_relay_standby() {
             return true;
         }
-        let direct_q = lock(&self.paths)
-            .get(peer)
-            .and_then(|pp| pp.best_quality(now));
+        let (direct_q, has_cands, active_dur, remembered_q) = {
+            let paths = lock(&self.paths);
+            match paths.get(peer) {
+                Some(pp) => (
+                    pp.best_quality(now),
+                    pp.has_candidates(),
+                    pp.active_duration(now),
+                    pp.remembered_direct_quality(),
+                ),
+                None => (None, false, None, None),
+            }
+        };
         match direct_q {
-            None => true,
             Some(q) => policy == PathPolicy::Auto && q.is_degraded(),
+            None => {
+                let remembered_degraded =
+                    remembered_q.is_some_and(|q| policy == PathPolicy::Auto && q.is_degraded());
+                !(has_cands
+                    && !remembered_degraded
+                    && active_dur.is_some_and(|d| d < COLD_START_DIRECT_GRACE))
+            }
         }
     }
 

@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-18
+
+### Fixed
+- **Multi-relay Smart Path Selection & idle lifecycle tuning (`ts_magicsock`, `ts_runtime`)**:
+  - Added a `2.5s` cold-start direct Disco head-start window (`COLD_START_DIRECT_GRACE`) under `PathPolicy::Auto` / `DirectFirst` (bypassed immediately when a peer's remembered direct path is already known degraded or under `RelayPreferred` / `RelayOnly`), preventing 2-hop `PeerRelay` allocations from pre-empting healthy low-RTT direct peers on idle-to-active transitions.
+  - Ranked candidate UDP Peer Relay servers by live and remembered historical direct RTT across `6.5s` idle windows (with one-shot non-activity-extending direct RTT probes when unscored, same-`derp_region` preference, deterministic FNV-1a tie-breaking eliminating `NodePublicKey` alphabetical bias, and per-target retry stepping `#1 -> #2 -> ...`).
+  - Scoped `RelayPaths` Lamport ordering per `server_disco` with a deterministic `3s` cross-server simultaneous handshake tie-breaker, and enabled cooldown-gated (`15s`) alternate-relay re-selection when an active `PeerRelay` leg degrades (`>= 15%` loss or `>= 320 ms` EWMA RTT).
+  - Stopped periodic keepalive heartbeats on confirmed `RelayPath`s once a peer session has been idle past `SESSION_ACTIVE_TIMEOUT` (`45s`), matching direct-path idle behavior and letting unused server VNIs expire cleanly.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

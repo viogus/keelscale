@@ -57,6 +57,11 @@ const MAX_RELAY_PINGS_IN_FLIGHT: usize = 10;
 /// equivalent bound.
 const RELAY_PING_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Window during which two simultaneous unconfirmed relay allocations from *different* relay
+/// servers break ties deterministically by `server_disco`, so two peers that each initiated an
+/// allocation on a different server at the same instant always converge on the same server.
+const CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW: Duration = Duration::from_secs(3);
+
 /// A relay endpoint a peer told us about (upstream `disco.UDPRelayEndpoint`, itself a mirror of
 /// `net/udprelay/endpoint.ServerEndpoint`), in owned host-order form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,11 +185,20 @@ pub(crate) struct RelayPath {
     answered_addr: Option<SocketAddr>,
     /// Rolling EWMA RTT + 8-probe delivery bitmap for this relay endpoint.
     quality: ProbeQuality,
+    /// When this `RelayPath` entry was installed (used to bound simultaneous cross-server
+    /// handshake tie-breaking).
+    created_at: Instant,
 }
 
 impl RelayPath {
     /// Start tracking a freshly-advertised endpoint, in the `BindSent` state.
+    #[cfg(test)]
     pub(crate) fn new(endpoint: RelayServerEndpoint, generation: u32) -> Self {
+        Self::new_at(endpoint, generation, Instant::now())
+    }
+
+    /// Start tracking a freshly-advertised endpoint as of `now`, in the `BindSent` state.
+    pub(crate) fn new_at(endpoint: RelayServerEndpoint, generation: u32, now: Instant) -> Self {
         Self {
             endpoint,
             generation,
@@ -193,6 +207,7 @@ impl RelayPath {
             confirmed: None,
             answered_addr: None,
             quality: ProbeQuality::default(),
+            created_at: now,
         }
     }
 
@@ -249,7 +264,7 @@ impl RelayPath {
         let active_target = self.confirmed.map(|c| c.addr).or(self.answered_addr);
         let quality = &mut self.quality;
         self.in_flight.retain(|_, (addr, sent)| {
-            let alive = now.duration_since(*sent) < RELAY_PING_TIMEOUT;
+            let alive = now.saturating_duration_since(*sent) < RELAY_PING_TIMEOUT;
             if !alive && active_target == Some(*addr) {
                 quality.record_loss();
             }
@@ -347,23 +362,48 @@ pub(crate) struct RelayPaths {
 impl RelayPaths {
     /// Install (or replace) a peer's relay path.
     ///
-    /// Returns `false` without changing anything when `endpoint` does not supersede what we
-    /// already have: upstream orders competing allocations for a peer pair by the relay server's
-    /// Lamport id, and an older or equal id is a stale or duplicated announcement.
+    /// - Same relay server (`endpoint.server_disco == existing.endpoint.server_disco`): ordered by
+    ///   that server's monotonic `lamport_id`; an older or equal id is stale or duplicated.
+    /// - Different relay server (`endpoint.server_disco != existing.endpoint.server_disco`): each
+    ///   server maintains an independent Lamport counter, so `lamport_id` is incomparable across
+    ///   servers. If `existing` is still an active unconfirmed handshake younger than
+    ///   [`CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW`], both peers break ties deterministically on
+    ///   `server_disco` so simultaneous bidirectional `CallMeMaybeVia` announcements converge on
+    ///   the same server; otherwise (expired, timed-out handshake, or re-selection away from a
+    ///   confirmed path) the new server's allocation supersedes `existing`.
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         peer: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
         generation: u32,
     ) -> bool {
-        if let Some(existing) = self.by_peer.get(&peer)
-            && endpoint.lamport_id <= existing.endpoint.lamport_id
-        {
-            return false;
+        self.insert_at(peer, endpoint, generation, Instant::now())
+    }
+
+    pub(crate) fn insert_at(
+        &mut self,
+        peer: DiscoPublicKey,
+        endpoint: RelayServerEndpoint,
+        generation: u32,
+        now: Instant,
+    ) -> bool {
+        if let Some(existing) = self.by_peer.get(&peer) {
+            if endpoint.server_disco == existing.endpoint.server_disco {
+                if endpoint.lamport_id <= existing.endpoint.lamport_id {
+                    return false;
+                }
+            } else if existing.confirmed.is_none()
+                && now.saturating_duration_since(existing.created_at)
+                    < CROSS_SERVER_HANDSHAKE_TIEBREAK_WINDOW
+                && endpoint.server_disco < existing.endpoint.server_disco
+            {
+                return false;
+            }
         }
         self.forget_addrs(&peer);
         self.by_peer
-            .insert(peer, RelayPath::new(endpoint, generation));
+            .insert(peer, RelayPath::new_at(endpoint, generation, now));
         true
     }
 
@@ -451,12 +491,12 @@ impl RelayPaths {
         self.by_peer.keys().copied().collect()
     }
 
-    /// Every peer that currently wants a relayed ping, with the address and VNI to ping through.
+    /// Every peer that currently wants a relayed ping, with `(peer, addr, vni, is_confirmed)`.
     pub(crate) fn wanting_ping(
         &self,
         now: Instant,
         refresh_lead: Duration,
-    ) -> Vec<(DiscoPublicKey, SocketAddr, u32)> {
+    ) -> Vec<(DiscoPublicKey, SocketAddr, u32, bool)> {
         self.by_peer
             .iter()
             .filter(|(_, path)| path.wants_ping(now, refresh_lead))
@@ -464,7 +504,7 @@ impl RelayPaths {
                 // Re-ping the confirmed address when there is one, else the address whose
                 // challenge we answered — never a candidate we have heard nothing from.
                 let addr = path.confirmed.map(|c| c.addr).or(path.answered_addr)?;
-                Some((*peer, addr, path.endpoint.vni))
+                Some((*peer, addr, path.endpoint.vni, path.confirmed.is_some()))
             })
             .collect()
     }
@@ -688,5 +728,59 @@ mod tests {
         assert_eq!(paths.peer_for_server(&key(9), 7), Some(key(2)));
         assert_eq!(paths.peer_for_server(&key(9), 8), None);
         assert_eq!(paths.peer_for_server(&key(8), 7), None);
+    }
+
+    #[test]
+    fn cross_server_lamport_clocks_converge_during_handshake_and_supersede_when_confirmed_or_stale()
+    {
+        let t0 = Instant::now();
+        let peer = key(2);
+        let mut ep_low_srv = endpoint(100, 10, "192.0.2.10:40000");
+        ep_low_srv.server_disco = key(3);
+        let mut ep_high_srv = endpoint(1, 20, "192.0.2.20:40000");
+        ep_high_srv.server_disco = key(9);
+
+        // 1. Simultaneous (<3s) unconfirmed handshakes on two different servers must converge on
+        // the higher `server_disco` regardless of arrival order or independent `lamport_id`s.
+        let mut side_a = RelayPaths::default();
+        assert!(side_a.insert_at(peer, ep_low_srv.clone(), 1, t0));
+        assert!(
+            side_a.insert_at(
+                peer,
+                ep_high_srv.clone(),
+                2,
+                t0 + Duration::from_millis(100)
+            ),
+            "higher server_disco with lower lamport_id=1 must win simultaneous tie-break"
+        );
+        assert_eq!(side_a.get(&peer).unwrap().endpoint.vni, 20);
+
+        let mut side_b = RelayPaths::default();
+        assert!(side_b.insert_at(peer, ep_high_srv.clone(), 1, t0));
+        assert!(
+            !side_b.insert_at(peer, ep_low_srv.clone(), 2, t0 + Duration::from_millis(100)),
+            "lower server_disco must lose simultaneous tie-break on the opposite peer too"
+        );
+        assert_eq!(side_b.get(&peer).unwrap().endpoint.vni, 20);
+
+        // 2. Once confirmed (or past the 3s handshake tie-break window), a fresh allocation on a
+        // different relay server with a lower `lamport_id` must supersede (e.g. re-selecting away
+        // from a degraded relay server whose local Lamport counter happened to be higher).
+        let relay_addr: SocketAddr = "192.0.2.20:40000".parse().unwrap();
+        {
+            let p = side_b.get_mut(&peer).unwrap();
+            assert!(p.note_ping_sent([7u8; 12], relay_addr, t0 + Duration::from_millis(200)));
+            assert!(
+                p.note_pong([7u8; 12], t0 + Duration::from_millis(250))
+                    .is_some()
+            );
+        }
+        let mut ep_replacement = endpoint(1, 30, "192.0.2.30:40000");
+        ep_replacement.server_disco = key(3);
+        assert!(
+            side_b.insert_at(peer, ep_replacement, 3, t0 + Duration::from_millis(300)),
+            "fresh cross-server replacement must not be blocked by previous server's higher lamport_id"
+        );
+        assert_eq!(side_b.get(&peer).unwrap().endpoint.vni, 30);
     }
 }

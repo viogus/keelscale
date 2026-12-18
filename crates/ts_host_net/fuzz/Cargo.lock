@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_host_net"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "if-addrs",
  "ipnet",

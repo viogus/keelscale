@@ -90,7 +90,7 @@ impl MagicSock {
         };
         {
             let mut relay = lock(&self.relay_paths);
-            if !relay.insert(peer, endpoint, generation) {
+            if !relay.insert_at(peer, endpoint, generation, Instant::now()) {
                 tracing::trace!(%peer, "ignoring superseded relay endpoint allocation");
                 m.disco_call_me_maybe_via_recv_rejected.inc();
                 return;
@@ -504,14 +504,24 @@ impl MagicSock {
     /// Re-ping every relay path that is due, keeping a confirmed one's trust from lapsing and
     /// retrying one whose handshake completed but whose ping or pong was lost.
     ///
-    /// Called from [`send_pings`](Self::send_pings) on the same cadence as the direct prober, and
-    /// on the same schedule: a confirmed relay path is refreshed once it is within
-    /// [`RELAY_REFRESH_LEAD`] of expiry, comfortably inside [`TRUST_DURATION`][crate::TRUST_DURATION].
-    pub(super) async fn send_relay_pings(&self) -> Result<usize, Error> {
-        let due = {
+    /// Re-ping every relay path that is due, keeping a confirmed one's trust from lapsing while
+    /// the peer session is active (`SESSION_ACTIVE_TIMEOUT`) and retrying one whose handshake
+    /// completed (`AnswerSent`) but whose initial ping or pong was lost.
+    ///
+    /// Called from [`send_pings`](Self::send_pings) on the same cadence as the direct prober:
+    /// confirmed relay paths quiet down symmetrically with direct paths once traffic stops for
+    /// `SESSION_ACTIVE_TIMEOUT`, allowing idle server VNIs to expire cleanly.
+    pub(super) async fn send_relay_pings_at(&self, now: Instant) -> Result<usize, Error> {
+        let candidates = {
             let relay = lock(&self.relay_paths);
-            relay.wanting_ping(Instant::now(), RELAY_REFRESH_LEAD)
+            relay.wanting_ping(now, RELAY_REFRESH_LEAD)
         };
+        let mut due = Vec::with_capacity(candidates.len());
+        for (peer, addr, vni, is_confirmed) in candidates {
+            if !is_confirmed || self.is_peer_active(&peer, now) {
+                due.push((peer, addr, vni));
+            }
+        }
         let mut sent = 0;
         for (peer, addr, vni) in due {
             match self.send_relay_ping(peer, addr, vni).await {

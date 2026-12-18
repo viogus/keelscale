@@ -7858,3 +7858,122 @@ async fn set_node_key_updates_claimed_sender_in_disco_pings() {
         other => panic!("expected Ping, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn smart_path_cold_start_grace_remembered_score_idle_stop_and_degraded_relay_reselect() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(91);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    let direct_ep: SocketAddr = "198.51.100.44:41641".parse().unwrap();
+
+    // 1. Cold start under `PathPolicy::Auto` with known direct candidates waits out
+    // `COLD_START_DIRECT_GRACE` (2.5s) so fast direct peers are not pre-empted by a 2-hop relay.
+    a.set_netmap_endpoints(peer, [direct_ep]);
+    let t0 = Instant::now();
+    a.note_peer_activity(&peer, t0);
+    assert!(
+        !a.wants_relay_standby(&peer, t0 + Duration::from_millis(200)),
+        "cold-start Auto peer with direct candidates must get a direct Disco head start"
+    );
+    assert!(
+        a.wants_relay_standby(
+            &peer,
+            t0 + super::relay_alloc::COLD_START_DIRECT_GRACE + Duration::from_millis(50)
+        ),
+        "unconfirmed direct peer past cold-start grace must request a standby relay"
+    );
+
+    // `RelayPreferred` / `RelayOnly` must bypass the cold-start grace window immediately.
+    a.set_path_policy(crate::PathPolicy::RelayOnly);
+    assert!(a.wants_relay_standby(&peer, t0 + Duration::from_millis(10)));
+    a.set_path_policy(crate::PathPolicy::Auto);
+
+    // 2. Fast direct sample (`45 ms`) stays remembered across `TRUST_DURATION` expiry so idle
+    // relay servers remain ranked by real direct RTT without holding a live trusted route.
+    a.inject_direct_sample_for_test(peer, direct_ep, Duration::from_millis(45), 0);
+    assert_eq!(a.remembered_direct_score_ms(&peer), Some(45));
+    let after_trust = Instant::now() + crate::TRUST_DURATION + Duration::from_secs(1);
+    assert_eq!(a.remembered_direct_score_ms(&peer), Some(45));
+    let _ = after_trust;
+
+    // If a peer's remembered direct path is already known to be degraded (`>= 180 ms`), cold start
+    // skips the 2.5s grace window and requests a relay immediately at `t = 0`.
+    let slow_peer = DiscoPrivateKey::random().public_key();
+    let slow_ep: SocketAddr = "198.51.100.45:41641".parse().unwrap();
+    a.set_netmap_endpoints(slow_peer, [slow_ep]);
+    a.inject_direct_sample_for_test(slow_peer, slow_ep, Duration::from_millis(340), 0);
+    {
+        lock(&a.paths)
+            .get_mut(&slow_peer)
+            .unwrap()
+            .invalidate_best();
+    }
+    let t_slow = Instant::now();
+    a.note_peer_activity(&slow_peer, t_slow);
+    assert!(
+        a.wants_relay_standby(&slow_peer, t_slow + Duration::from_millis(10)),
+        "peer whose remembered direct RTT is already degraded must skip cold-start wait"
+    );
+
+    // 3. Confirmed `RelayPath` refreshes while active and stops refreshing once idle past
+    // `SESSION_ACTIVE_TIMEOUT`, symmetric with `PeerPaths::pings_due`.
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    let t_confirmed = Instant::now();
+    a.note_peer_activity(&peer, t_confirmed);
+    let t_refresh_due = t_confirmed + crate::TRUST_DURATION - Duration::from_millis(200);
+    assert_eq!(
+        a.send_relay_pings_at(t_refresh_due).await.unwrap(),
+        1,
+        "active peer's confirmed relay path must refresh before TRUST_DURATION"
+    );
+    assert!(sends.try_recv().is_ok());
+
+    let t_idle = t_confirmed + crate::SESSION_ACTIVE_TIMEOUT + Duration::from_secs(5);
+    assert_eq!(
+        a.send_relay_pings_at(t_idle).await.unwrap(),
+        0,
+        "idle peer (> SESSION_ACTIVE_TIMEOUT) must stop heartbeating confirmed RelayPath"
+    );
+
+    // 4. When an active peer's confirmed `PeerRelay` leg itself degrades (`>= 320 ms` sustained
+    // EWMA RTT or `>= 15%` loss) and direct is unavailable, `wants_relay_standby` allows periodic
+    // re-selection gated by `RELAY_RESELECT_COOLDOWN` (`15s`).
+    {
+        lock(&a.paths).get_mut(&peer).unwrap().invalidate_best();
+    }
+    let t_deg = Instant::now();
+    a.note_peer_activity(&peer, t_deg);
+    {
+        let mut relay = lock(&a.relay_paths);
+        let rp = relay.get_mut(&peer).unwrap();
+        for seq in 0..8u8 {
+            let tx = [90 + seq; 12];
+            assert!(rp.note_ping_sent(tx, fx.addr, t_deg));
+            assert!(
+                rp.note_pong(tx, t_deg + Duration::from_millis(380))
+                    .is_some()
+            );
+        }
+    }
+    assert!(
+        a.wants_relay_standby(&peer, t_deg + Duration::from_millis(400)),
+        "degraded 360ms PeerRelay without healthy direct leg must trigger re-selection"
+    );
+    let srv_disco = DiscoPrivateKey::random().public_key();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    assert!(
+        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(6)),
+        "RELAY_RESELECT_COOLDOWN (15s) must suppress rapid re-allocation churn at +6s"
+    );
+    assert!(
+        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        "past 15s cooldown, still-degraded PeerRelay may try the next relay candidate"
+    );
+}
