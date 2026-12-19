@@ -270,79 +270,15 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             }),
         };
 
-        const LAN_ALLOW_V4: [Ipv4Net; 4] = [
-            Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
-            Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
-            Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 0, 0), 16),
-            Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
-        ];
-        const LAN_ALLOW_V6: [Ipv6Net; 1] = [Ipv6Net::new_assert(
-            core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
-            10,
-        )];
-
-        let desired_throws: Vec<Ipv4Net> = if has_exit_v4 {
-            let mut out = Vec::new();
-            let attached_v4 = if routes.exit_node_allow_lan_access {
-                self.probe.attached_lan_v4(&routes.if_name)
-            } else {
-                Vec::new()
-            };
-            let lan_v4_iter = routes.local_subnets.iter().copied().chain(
-                routes
-                    .exit_node_allow_lan_access
-                    .then(|| {
-                        LAN_ALLOW_V4
-                            .iter()
-                            .copied()
-                            .chain(attached_v4.iter().copied())
-                    })
-                    .into_iter()
-                    .flatten(),
-            );
-            for raw in lan_v4_iter {
-                let net = raw.trunc();
-                if net.prefix_len() > 1 && !desired.contains(&net) && !out.contains(&net) {
-                    out.push(net);
-                }
-            }
-            out
-        } else {
-            Vec::new()
-        };
-        let desired_throws_v6: Vec<Ipv6Net> = if kernel_has_ipv6
-            && lo_has_ipv6
-            && !self.v6_rules_unsupported
-            && (effective_exit_v6 || need_v6_blackhole)
-        {
-            let mut out = Vec::new();
-            let attached_v6 = if routes.exit_node_allow_lan_access {
-                self.probe.attached_lan_v6(&routes.if_name)
-            } else {
-                Vec::new()
-            };
-            let lan_v6_iter = routes.local_subnets_v6.iter().copied().chain(
-                routes
-                    .exit_node_allow_lan_access
-                    .then(|| {
-                        LAN_ALLOW_V6
-                            .iter()
-                            .copied()
-                            .chain(attached_v6.iter().copied())
-                    })
-                    .into_iter()
-                    .flatten(),
-            );
-            for raw in lan_v6_iter {
-                let net = raw.trunc();
-                if net.prefix_len() > 1 && !desired_v6.contains(&net) && !out.contains(&net) {
-                    out.push(net);
-                }
-            }
-            out
-        } else {
-            Vec::new()
-        };
+        let desired_throws = self.compute_desired_throws_v4(routes, has_exit_v4, &desired);
+        let desired_throws_v6 = self.compute_desired_throws_v6(
+            routes,
+            kernel_has_ipv6
+                && lo_has_ipv6
+                && !self.v6_rules_unsupported
+                && (effective_exit_v6 || need_v6_blackhole),
+            &desired_v6,
+        );
 
         let table_init = self.table_initialized;
         // Always inspect live `table 5280` routes and interface IPv4 addresses BEFORE mutating so
@@ -403,9 +339,9 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         // the new `/32` here before deleting the old `/32` post-commit keeps `in_dev->ifa_list`
         // non-empty so Linux `fib_inetaddr_event(NETDEV_DOWN)` never purges `table 5280` routes.
         self.backend.link_set_up(if_index)?;
-        let preserve_pre_crash_v4_addr = !self.apply_committed
-            && (v4_had_pre_crash_rules
-                || pre_v4_routes
+        let preserve_pre_crash_v4_addr = (!self.apply_committed && v4_had_pre_crash_rules)
+            || (self.if_index.is_none()
+                && pre_v4_routes
                     .iter()
                     .any(|(_, a)| *a == RouteAction::Unicast { oif: if_index }));
         let has_surviving_routes_on_if = preserve_pre_crash_v4_addr
@@ -1830,6 +1766,451 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             self.apply_committed = false;
             self.if_index = None;
         }
+    }
+
+    fn compute_desired_throws_v4(
+        &self,
+        routes: &HostRoutes,
+        active: bool,
+        excluded: &[Ipv4Net],
+    ) -> Vec<Ipv4Net> {
+        const LAN_ALLOW_V4: [Ipv4Net; 4] = [
+            Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
+            Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
+            Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 0, 0), 16),
+            Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
+        ];
+        if !active {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let attached_v4 = if routes.exit_node_allow_lan_access {
+            self.probe.attached_lan_v4(&routes.if_name)
+        } else {
+            Vec::new()
+        };
+        let lan_v4_iter = routes.local_subnets.iter().copied().chain(
+            routes
+                .exit_node_allow_lan_access
+                .then(|| {
+                    LAN_ALLOW_V4
+                        .iter()
+                        .copied()
+                        .chain(attached_v4.iter().copied())
+                })
+                .into_iter()
+                .flatten(),
+        );
+        for raw in lan_v4_iter {
+            let net = raw.trunc();
+            if net.prefix_len() > 1 && !excluded.contains(&net) && !out.contains(&net) {
+                out.push(net);
+            }
+        }
+        out
+    }
+
+    fn compute_desired_throws_v6(
+        &self,
+        routes: &HostRoutes,
+        active: bool,
+        excluded: &[Ipv6Net],
+    ) -> Vec<Ipv6Net> {
+        const LAN_ALLOW_V6: [Ipv6Net; 1] = [Ipv6Net::new_assert(
+            core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+            10,
+        )];
+        if !active {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let attached_v6 = if routes.exit_node_allow_lan_access {
+            self.probe.attached_lan_v6(&routes.if_name)
+        } else {
+            Vec::new()
+        };
+        let lan_v6_iter = routes.local_subnets_v6.iter().copied().chain(
+            routes
+                .exit_node_allow_lan_access
+                .then(|| {
+                    LAN_ALLOW_V6
+                        .iter()
+                        .copied()
+                        .chain(attached_v6.iter().copied())
+                })
+                .into_iter()
+                .flatten(),
+        );
+        for raw in lan_v6_iter {
+            let net = raw.trunc();
+            if net.prefix_len() > 1 && !excluded.contains(&net) && !out.contains(&net) {
+                out.push(net);
+            }
+        }
+        out
+    }
+
+    fn rollback_pre_tun_staged<T: Copy + Eq>(
+        backend: &mut B,
+        pre_routes: &[(T, RouteAction)],
+        staged: &[(T, RouteAction)],
+        to_prefix: fn(T) -> IpPrefix,
+    ) -> bool {
+        let mut all_ok = true;
+        for &(net, staged_action) in staged.iter().rev() {
+            if let Some((_, prior_action)) = pre_routes.iter().find(|(p, _)| *p == net) {
+                if *prior_action != staged_action
+                    && backend
+                        .route_replace(KEEL_ROUTE_TABLE_ID, to_prefix(net), *prior_action)
+                        .is_err()
+                {
+                    all_ok = false;
+                }
+            } else if backend
+                .route_del(KEEL_ROUTE_TABLE_ID, to_prefix(net), staged_action)
+                .is_err()
+            {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    /// Install a fail-closed Linux exit-node kill-switch (`table 5280` `/1` blackholes, LAN
+    /// `RTN_THROW` carve-outs, and RPDB rules `5240..5267`) BEFORE the TUN interface exists or
+    /// `self_v4` has been learned from control.
+    ///
+    /// Leaves `self.table_initialized == false` and `self.if_index == None` so the subsequent
+    /// [`Self::apply_routes`] call on the first `StateUpdate` atomically upgrades `0.0.0.0/1` and
+    /// `128.0.0.0/1` from `RouteAction::Blackhole` to `RouteAction::Unicast { oif }` (or prunes
+    /// them if exit mode was cleared) without any transient leak gap.
+    pub(crate) fn install_pre_tun_exit_killswitch(
+        &mut self,
+        routes: &HostRoutes,
+    ) -> Result<(), HostNetError> {
+        if !routes.exit_node_configured {
+            return Ok(());
+        }
+        if !valid_if_name(&routes.if_name) {
+            return Err(HostNetError::Route(format!(
+                "invalid interface name: {:?}",
+                routes.if_name
+            )));
+        }
+
+        let want_v4_suppress =
+            should_suppress_main_non_default(true, routes.exit_node_allow_lan_access);
+        let kernel_has_ipv6 = self.probe.kernel_ipv6_enabled();
+        let lo_has_ipv6 = kernel_has_ipv6 && self.probe.lo_ipv6_enabled();
+        let need_v6_blackhole = kernel_has_ipv6 && lo_has_ipv6;
+        let need_v6_rpdb_guard = kernel_has_ipv6 && !lo_has_ipv6;
+        let (want_v6_suppress, want_v6_post_table_5266) = if need_v6_rpdb_guard {
+            (false, routes.exit_node_allow_lan_access)
+        } else {
+            let sup = should_suppress_main_non_default(true, routes.exit_node_allow_lan_access);
+            (sup, !sup)
+        };
+
+        let existing_v4 = match self.backend.list_rules(IpFamily::V4)? {
+            RuleDump::Supported(rules) => {
+                Self::preflight_ensure_policy_rules(&rules, IpFamily::V4, want_v4_suppress, true)
+                    .map_err(|(e, _)| e)?;
+                rules
+            }
+            RuleDump::Unsupported => {
+                return Err(HostNetError::Route(
+                    "kernel lacks IPv4 policy routing (CONFIG_IP_MULTIPLE_TABLES); refusing to write table 5280 into main"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let existing_v6 = if !kernel_has_ipv6 {
+            None
+        } else if self.v6_rules_unsupported {
+            return Err(HostNetError::Route(
+                "kernel lacks IPv6 policy routing (CONFIG_IPV6_MULTIPLE_TABLES); refusing exit mode without IPv6 isolation"
+                    .to_owned(),
+            ));
+        } else {
+            match self.backend.list_rules(IpFamily::V6)? {
+                RuleDump::Unsupported => {
+                    self.v6_rules_unsupported = true;
+                    return Err(HostNetError::Route(
+                        "kernel lacks IPv6 policy routing (CONFIG_IPV6_MULTIPLE_TABLES); refusing exit mode without IPv6 isolation"
+                            .to_owned(),
+                    ));
+                }
+                RuleDump::Supported(rules) => {
+                    Self::preflight_ensure_policy_rules(
+                        &rules,
+                        IpFamily::V6,
+                        want_v6_suppress,
+                        want_v6_post_table_5266,
+                    )
+                    .map_err(|(e, _)| e)?;
+                    Some(rules)
+                }
+            }
+        };
+
+        let v4_had_pre_crash_rules = existing_v4.iter().any(|r| {
+            r.matches(&rule_post_table_unreachable(IpFamily::V4))
+                || r.matches(&rule_lookup_table(IpFamily::V4))
+        });
+        let v6_had_pre_crash_rules = existing_v6.as_ref().is_some_and(|rules| {
+            rules.iter().any(|r| {
+                r.matches(&rule_post_table_unreachable(IpFamily::V6))
+                    || r.matches(&rule_lookup_table(IpFamily::V6))
+            })
+        });
+
+        let v4_halves = [crate::IPV4_LOW_HALF, crate::IPV4_HIGH_HALF];
+        let [v6_low, v6_high] = ipv6_blackhole_prefixes();
+        let desired_throws = self.compute_desired_throws_v4(routes, true, &v4_halves);
+        let desired_throws_v6 =
+            self.compute_desired_throws_v6(routes, need_v6_blackhole, &[v6_low, v6_high]);
+
+        let pre_v4_routes: Vec<(Ipv4Net, RouteAction)> = self
+            .backend
+            .list_table_routes(IpFamily::V4, KEEL_ROUTE_TABLE_ID)?
+            .iter()
+            .filter_map(dumped_route_to_v4_entry)
+            .collect();
+        let pre_v6_routes: Vec<(Ipv6Net, RouteAction)> = if need_v6_blackhole {
+            self.backend
+                .list_table_routes(IpFamily::V6, KEEL_ROUTE_TABLE_ID)?
+                .iter()
+                .filter_map(dumped_route_to_v6_entry)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut staged_v4: Vec<(Ipv4Net, RouteAction)> = Vec::new();
+        for prefix in v4_halves {
+            if !pre_v4_routes.contains(&(prefix, RouteAction::Blackhole))
+                && let Err(e) = self.backend.route_replace(
+                    KEEL_ROUTE_TABLE_ID,
+                    IpPrefix::V4(prefix),
+                    RouteAction::Blackhole,
+                )
+            {
+                staged_v4.push((prefix, RouteAction::Blackhole));
+                let v4_ok = Self::rollback_pre_tun_staged(
+                    &mut self.backend,
+                    &pre_v4_routes,
+                    &staged_v4,
+                    IpPrefix::V4,
+                );
+                self.mark_dirty_from_rollback(
+                    v4_ok,
+                    true,
+                    v4_had_pre_crash_rules,
+                    v6_had_pre_crash_rules,
+                );
+                return Err(e);
+            }
+            staged_v4.push((prefix, RouteAction::Blackhole));
+        }
+        for &net in &desired_throws {
+            if !pre_v4_routes.contains(&(net, RouteAction::Throw))
+                && let Err(e) = self.backend.route_replace(
+                    KEEL_ROUTE_TABLE_ID,
+                    IpPrefix::V4(net),
+                    RouteAction::Throw,
+                )
+            {
+                staged_v4.push((net, RouteAction::Throw));
+                let v4_ok = Self::rollback_pre_tun_staged(
+                    &mut self.backend,
+                    &pre_v4_routes,
+                    &staged_v4,
+                    IpPrefix::V4,
+                );
+                self.mark_dirty_from_rollback(
+                    v4_ok,
+                    true,
+                    v4_had_pre_crash_rules,
+                    v6_had_pre_crash_rules,
+                );
+                return Err(e);
+            }
+            staged_v4.push((net, RouteAction::Throw));
+        }
+
+        let mut staged_v6: Vec<(Ipv6Net, RouteAction)> = Vec::new();
+        if need_v6_blackhole {
+            for prefix in [v6_low, v6_high] {
+                if !pre_v6_routes.contains(&(prefix, RouteAction::Blackhole))
+                    && let Err(e) = self.backend.route_replace(
+                        KEEL_ROUTE_TABLE_ID,
+                        IpPrefix::V6(prefix),
+                        RouteAction::Blackhole,
+                    )
+                {
+                    staged_v6.push((prefix, RouteAction::Blackhole));
+                    let v6_ok = Self::rollback_pre_tun_staged(
+                        &mut self.backend,
+                        &pre_v6_routes,
+                        &staged_v6,
+                        IpPrefix::V6,
+                    );
+                    let v4_ok = Self::rollback_pre_tun_staged(
+                        &mut self.backend,
+                        &pre_v4_routes,
+                        &staged_v4,
+                        IpPrefix::V4,
+                    );
+                    self.mark_dirty_from_rollback(
+                        v4_ok,
+                        v6_ok,
+                        v4_had_pre_crash_rules,
+                        v6_had_pre_crash_rules,
+                    );
+                    return Err(e);
+                }
+                staged_v6.push((prefix, RouteAction::Blackhole));
+            }
+            for &net in &desired_throws_v6 {
+                if !pre_v6_routes.contains(&(net, RouteAction::Throw))
+                    && let Err(e) = self.backend.route_replace(
+                        KEEL_ROUTE_TABLE_ID,
+                        IpPrefix::V6(net),
+                        RouteAction::Throw,
+                    )
+                {
+                    staged_v6.push((net, RouteAction::Throw));
+                    let v6_ok = Self::rollback_pre_tun_staged(
+                        &mut self.backend,
+                        &pre_v6_routes,
+                        &staged_v6,
+                        IpPrefix::V6,
+                    );
+                    let v4_ok = Self::rollback_pre_tun_staged(
+                        &mut self.backend,
+                        &pre_v4_routes,
+                        &staged_v4,
+                        IpPrefix::V4,
+                    );
+                    self.mark_dirty_from_rollback(
+                        v4_ok,
+                        v6_ok,
+                        v4_had_pre_crash_rules,
+                        v6_had_pre_crash_rules,
+                    );
+                    return Err(e);
+                }
+                staged_v6.push((net, RouteAction::Throw));
+            }
+        }
+
+        let mut v6_rule_delta: Option<PolicyRuleDelta> = None;
+        let mut next_v6_fallback = None;
+        if let Some(rules_v6) = existing_v6 {
+            match Self::ensure_policy_rules_from_snapshot(
+                &mut self.backend,
+                IpFamily::V6,
+                want_v6_suppress,
+                want_v6_post_table_5266,
+                rules_v6,
+            ) {
+                Ok(delta) => {
+                    next_v6_fallback = Some(Self::compute_teardown_fallback_from_committed(
+                        IpFamily::V6,
+                        want_v6_suppress,
+                        want_v6_post_table_5266,
+                        &delta.pre_existing,
+                        delta.post_snapshot.as_deref(),
+                    ));
+                    v6_rule_delta = Some(delta);
+                }
+                Err(rule_err) => {
+                    self.record_rule_rollback_state(IpFamily::V6, &rule_err.rollback);
+                    let v6_ok = Self::rollback_pre_tun_staged(
+                        &mut self.backend,
+                        &pre_v6_routes,
+                        &staged_v6,
+                        IpPrefix::V6,
+                    );
+                    let v4_ok = Self::rollback_pre_tun_staged(
+                        &mut self.backend,
+                        &pre_v4_routes,
+                        &staged_v4,
+                        IpPrefix::V4,
+                    );
+                    self.mark_dirty_from_rollback(
+                        v4_ok,
+                        v6_ok,
+                        v4_had_pre_crash_rules,
+                        v6_had_pre_crash_rules,
+                    );
+                    return Err(rule_err.err);
+                }
+            }
+        }
+
+        let v4_delta = match Self::ensure_policy_rules_from_snapshot(
+            &mut self.backend,
+            IpFamily::V4,
+            want_v4_suppress,
+            true,
+            existing_v4,
+        ) {
+            Ok(delta) => delta,
+            Err(v4_err) => {
+                self.record_rule_rollback_state(IpFamily::V4, &v4_err.rollback);
+                if let Some(delta) = v6_rule_delta {
+                    let v6_rb = delta.rollback_state::<B, P>(&mut self.backend, IpFamily::V6);
+                    self.record_rule_rollback_state(IpFamily::V6, &v6_rb);
+                }
+                let v6_ok = Self::rollback_pre_tun_staged(
+                    &mut self.backend,
+                    &pre_v6_routes,
+                    &staged_v6,
+                    IpPrefix::V6,
+                );
+                let v4_ok = Self::rollback_pre_tun_staged(
+                    &mut self.backend,
+                    &pre_v4_routes,
+                    &staged_v4,
+                    IpPrefix::V4,
+                );
+                self.mark_dirty_from_rollback(
+                    v4_ok,
+                    v6_ok,
+                    v4_had_pre_crash_rules,
+                    v6_had_pre_crash_rules,
+                );
+                return Err(v4_err.err);
+            }
+        };
+
+        self.apply_committed = true;
+        self.v4_table_dirty = true;
+        self.rules_v4_installed = true;
+        self.rules_v4_suppress_main = Some(want_v4_suppress);
+        self.v4_teardown_fallback = Some(Self::compute_teardown_fallback_from_committed(
+            IpFamily::V4,
+            want_v4_suppress,
+            true,
+            &v4_delta.pre_existing,
+            v4_delta.post_snapshot.as_deref(),
+        ));
+        self.installed_throws = desired_throws;
+        if v6_rule_delta.is_some() {
+            self.rules_v6_installed = true;
+            self.rules_v6_suppress_main = Some(want_v6_suppress);
+            self.v6_teardown_fallback = next_v6_fallback;
+            self.v6_orphans_cleaned = true;
+        }
+        if need_v6_blackhole {
+            self.v6_table_dirty = true;
+            self.installed_v6_blackholes = vec![v6_low, v6_high];
+            self.installed_throws_v6 = desired_throws_v6;
+        }
+        self.if_name = routes.if_name.clone();
+        Ok(())
     }
 }
 

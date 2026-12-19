@@ -871,7 +871,7 @@ impl Actor for TunActor {
                         &env.advertised_routes(),
                         env.enable_ipv6,
                     );
-                    match pre_host.apply_routes(&pre_routes) {
+                    match pre_host.install_pre_tun_exit_killswitch(&pre_routes) {
                         Ok(()) => Some(HostGuard::new(pre_host)),
                         Err(e) => {
                             tracing::warn!(

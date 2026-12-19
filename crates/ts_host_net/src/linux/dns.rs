@@ -994,6 +994,13 @@ pub(super) mod imp {
             self.core.apply_routes(routes)
         }
 
+        fn install_pre_tun_exit_killswitch(
+            &mut self,
+            routes: &HostRoutes,
+        ) -> Result<(), HostNetError> {
+            self.core.install_pre_tun_exit_killswitch(routes)
+        }
+
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
             let res = self.apply_dns_inner(dns);
             if res.is_ok() {

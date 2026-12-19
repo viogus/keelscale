@@ -231,15 +231,18 @@ pub fn is_permitted_derp_dial_ip(ip: IpAddr, hostname: &str) -> bool {
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
-            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
                 || is_nat64
                 || is_v4_compat
                 || is_ts_ula
+                || is_aws_imds_v6
             {
                 return false;
             }

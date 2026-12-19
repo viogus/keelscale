@@ -22,6 +22,7 @@ use tokio::{
 
 use crate::{Client, Error};
 
+#[cfg(test)]
 /// "Chunked" value of the [`Transfer-Encoding HTTP header`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Transfer-Encoding).
 const ENCODING_CHUNKED: HeaderValue = HeaderValue::from_static("chunked");
 
@@ -194,6 +195,50 @@ fn parse_request_parts(buf: &[u8]) -> Result<(Parts, usize), Error> {
     Ok((parts, body_offset))
 }
 
+/// Returns `true` iff `block` (`*(trailer-field CRLF)`, excluding the final empty-line `CRLF`)
+/// consists exclusively of syntactically valid HTTP header lines (`field-name ":" OWS field-value OWS CRLF`).
+fn valid_chunked_trailers(mut block: &[u8]) -> bool {
+    if block.is_empty() {
+        return false;
+    }
+    while !block.is_empty() {
+        let Some(crlf_pos) = block.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let line = &block[..crlf_pos];
+        // Reject obs-fold (`SP` / `HTAB` continuation) and bare lines without `field-name ":"`.
+        if line.is_empty() || matches!(line[0], b' ' | b'\t') {
+            return false;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        if HeaderName::from_bytes(&line[..colon]).is_err() {
+            return false;
+        }
+        let mut val = &line[colon + 1..];
+        while let Some((&first, rest)) = val.split_first() {
+            if first == b' ' || first == b'\t' {
+                val = rest;
+            } else {
+                break;
+            }
+        }
+        while let Some((&last, rest)) = val.split_last() {
+            if last == b' ' || last == b'\t' {
+                val = rest;
+            } else {
+                break;
+            }
+        }
+        if HeaderValue::from_bytes(val).is_err() {
+            return false;
+        }
+        block = &block[crlf_pos + 2..];
+    }
+    true
+}
+
 /// Parses the given `body` of an HTTP/1.1 request, transparently handling chunked transfer
 /// encoding.
 ///
@@ -201,58 +246,74 @@ fn parse_request_parts(buf: &[u8]) -> Result<(Parts, usize), Error> {
 /// full HTTP request. Transfer encodings other than "chunked", such as "compress", "deflate", or
 /// "gzip", are not currently handled and will result in an error.
 fn parse_body(headers: &HeaderMap, body: &[u8]) -> Result<Bytes, Error> {
-    match headers.get("transfer-encoding") {
-        None => Ok(Bytes::copy_from_slice(body)),
-        Some(encoding) if encoding == ENCODING_CHUNKED => {
-            let mut idx = 0usize;
-            let mut bytes = bytes::BytesMut::new();
-            let mut saw_terminator = false;
-            while idx < body.len() {
-                match httparse::parse_chunk_size(&body[idx..]) {
-                    Ok(httparse::Status::Complete((start_offset, chunk_size))) => {
-                        let start_idx = idx.checked_add(start_offset).ok_or(Error::InvalidInput)?;
-                        if chunk_size == 0 {
-                            // RFC 7230 §4.1: `last-chunk *(trailer-field CRLF) CRLF`.
-                            let tail = body.get(start_idx..).ok_or(Error::InvalidInput)?;
-                            if !(tail.starts_with(b"\r\n")
-                                || tail.windows(4).any(|w| w == b"\r\n\r\n"))
-                            {
-                                return Err(Error::InvalidInput);
-                            }
-                            saw_terminator = true;
-                            break;
-                        }
-                        let chunk_len =
-                            usize::try_from(chunk_size).map_err(|_| Error::InvalidInput)?;
-                        let end_idx = start_idx
-                            .checked_add(chunk_len)
-                            .ok_or(Error::InvalidInput)?;
-                        let crlf_end = end_idx.checked_add(2).ok_or(Error::InvalidInput)?;
-                        let Some(chunk) = body.get(start_idx..end_idx) else {
-                            return Err(Error::InvalidInput);
-                        };
-                        if body.get(end_idx..crlf_end) != Some(b"\r\n") {
-                            return Err(Error::InvalidInput);
-                        }
-                        tracing::trace!(start_idx, end_idx, ?chunk, "parsed chunk");
-                        bytes.extend_from_slice(chunk);
-                        idx = crlf_end;
-                    }
-                    Ok(httparse::Status::Partial) | Err(_) => {
+    let mut te_iter = headers.get_all("transfer-encoding").iter();
+    let Some(encoding) = te_iter.next() else {
+        return Ok(Bytes::copy_from_slice(body));
+    };
+    // RFC 9112 §6.1 / §6.3: reject `Transfer-Encoding` combined with `Content-Length` or
+    // duplicate `Transfer-Encoding` headers to prevent CL/TE desync smuggling.
+    if te_iter.next().is_some() || headers.contains_key("content-length") {
+        return Err(Error::InvalidInput);
+    }
+    let Ok(te_str) = encoding.to_str() else {
+        return Err(Error::InvalidInput);
+    };
+    if !te_str.trim().eq_ignore_ascii_case("chunked") {
+        tracing::trace!(?encoding, "unsupported transfer encoding");
+        return Err(Error::InvalidInput);
+    }
+
+    let mut idx = 0usize;
+    let mut bytes = bytes::BytesMut::new();
+    let mut saw_terminator = false;
+    while idx < body.len() {
+        match httparse::parse_chunk_size(&body[idx..]) {
+            Ok(httparse::Status::Complete((start_offset, chunk_size))) => {
+                let start_idx = idx.checked_add(start_offset).ok_or(Error::InvalidInput)?;
+                if chunk_size == 0 {
+                    // RFC 9112 §7.1: `last-chunk *(trailer-field CRLF) CRLF`, with zero
+                    // trailing bytes permitted after the terminating empty line.
+                    let tail = body.get(start_idx..).ok_or(Error::InvalidInput)?;
+                    let valid_end = if tail == b"\r\n" {
+                        true
+                    } else if !tail.starts_with(b"\r\n")
+                        && tail.len() >= 6
+                        && tail.windows(4).position(|w| w == b"\r\n\r\n") == Some(tail.len() - 4)
+                    {
+                        valid_chunked_trailers(&tail[..tail.len() - 2])
+                    } else {
+                        false
+                    };
+                    if !valid_end {
                         return Err(Error::InvalidInput);
                     }
+                    saw_terminator = true;
+                    break;
                 }
+                let chunk_len = usize::try_from(chunk_size).map_err(|_| Error::InvalidInput)?;
+                let end_idx = start_idx
+                    .checked_add(chunk_len)
+                    .ok_or(Error::InvalidInput)?;
+                let crlf_end = end_idx.checked_add(2).ok_or(Error::InvalidInput)?;
+                let Some(chunk) = body.get(start_idx..end_idx) else {
+                    return Err(Error::InvalidInput);
+                };
+                if body.get(end_idx..crlf_end) != Some(b"\r\n") {
+                    return Err(Error::InvalidInput);
+                }
+                tracing::trace!(start_idx, end_idx, ?chunk, "parsed chunk");
+                bytes.extend_from_slice(chunk);
+                idx = crlf_end;
             }
-            if !saw_terminator {
+            Ok(httparse::Status::Partial) | Err(_) => {
                 return Err(Error::InvalidInput);
             }
-            Ok(bytes.freeze())
-        }
-        Some(encoding) => {
-            tracing::trace!(?encoding, "unsupported transfer encoding");
-            Err(Error::InvalidInput)
         }
     }
+    if !saw_terminator {
+        return Err(Error::InvalidInput);
+    }
+    Ok(bytes.freeze())
 }
 
 /// Parses the given byte slice into an HTTP/1.1 request with a [`String`] body, or returns an
@@ -314,6 +375,39 @@ mod tests {
                 "truncated or malformed chunked body must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn parse_body_chunked_rejects_smuggled_tail_and_cl_te_conflicts_while_accepting_trailers() {
+        // Case-insensitive `Transfer-Encoding: Chunked` and well-formed trailers succeed.
+        let mut mixed_te = HeaderMap::new();
+        mixed_te.insert("transfer-encoding", HeaderValue::from_static(" Chunked "));
+        let with_trailers = b"5\r\nhello\r\n0\r\nX-Checksum: abc123\r\nX-Second: ok\r\n\r\n";
+        let out = parse_body(&mixed_te, with_trailers).expect("case-insensitive chunked + trailer");
+        assert_eq!(out.as_ref(), b"hello");
+
+        // Any trailing bytes after `0\r\n\r\n` or malformed trailer lines must be rejected.
+        for smuggled in [
+            &b"5\r\nhello\r\n0\r\n\r\nSMUGGLED"[..],
+            &b"5\r\nhello\r\n0\r\n\r\nGET /evil HTTP/1.1\r\n\r\n"[..],
+            &b"5\r\nhello\r\n0\r\nX-Tr: 1\r\n\r\nEXTRA\r\n\r\n"[..],
+            &b"5\r\nhello\r\n0\r\nnot-a-header-line\r\n\r\n"[..],
+            &b"5\r\nhello\r\n0\r\n folded: 1\r\n\r\n"[..],
+        ] {
+            assert!(
+                parse_body(&chunked_headers(), smuggled).is_err(),
+                "trailing bytes or invalid chunked trailer must fail closed: {smuggled:?}"
+            );
+        }
+
+        // `Content-Length` + `Transfer-Encoding` or duplicate `Transfer-Encoding` headers must fail.
+        let mut cl_te = chunked_headers();
+        cl_te.insert("content-length", HeaderValue::from_static("5"));
+        assert!(parse_body(&cl_te, b"5\r\nhello\r\n0\r\n\r\n").is_err());
+
+        let mut dup_te = chunked_headers();
+        dup_te.append("transfer-encoding", ENCODING_CHUNKED);
+        assert!(parse_body(&dup_te, b"5\r\nhello\r\n0\r\n\r\n").is_err());
     }
 
     #[tokio::test]

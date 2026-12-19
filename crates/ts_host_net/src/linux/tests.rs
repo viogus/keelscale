@@ -6009,3 +6009,122 @@ fn exit_global_dns_programs_default_route_tilde_dot_and_dnsmasq_no_resolv() {
     let rendered_split = super::dns::render_dnsmasq_split_dns_conf(&split_only, false).unwrap();
     assert!(!rendered_split.contains("no-resolv\n"));
 }
+
+#[test]
+fn d_h04_pre_tun_exit_killswitch_installs_before_iface_exists_and_upgrades_on_apply() {
+    // 1. Before `keel0` exists (`FakeBackend::default()` has NO `keel0` entry, so `if_index` would
+    //    return `Err`), `install_pre_tun_exit_killswitch` with `self_v4 = 0.0.0.0/0` must install
+    //    `table 5280` `/1` blackholes (V4 + V6), LAN `throw` carve-outs, and RPDB rules `5240..5267`.
+    let backend = FakeBackend::default();
+    let probe = StaticProbe {
+        kernel_v6: true,
+        iface_v6: true,
+    };
+    let mut core = LinuxHostNetCore::new(backend.clone(), probe);
+    let pre_routes = HostRoutes {
+        if_name: "keel0".to_owned(),
+        exit_node_configured: true,
+        exit_node_allow_lan_access: true,
+        local_subnets: vec!["198.51.100.0/24".parse().unwrap()],
+        ..Default::default()
+    };
+    core.install_pre_tun_exit_killswitch(&pre_routes)
+        .expect("pre-TUN kill-switch must succeed before TUN interface exists");
+
+    assert!(
+        !backend.ops().iter().any(|op| matches!(op, Op::IfIndex(_))),
+        "pre-TUN kill-switch must not query if_nametoindex before TUN creation"
+    );
+    let pre_table = backend.routes_in_table(5280);
+    assert!(pre_table.contains(&(IpPrefix::V4(crate::IPV4_LOW_HALF), RouteAction::Blackhole)));
+    assert!(pre_table.contains(&(IpPrefix::V4(crate::IPV4_HIGH_HALF), RouteAction::Blackhole)));
+    assert!(pre_table.contains(&(
+        IpPrefix::V4("192.168.0.0/16".parse().unwrap()),
+        RouteAction::Throw
+    )));
+    assert!(pre_table.contains(&(
+        IpPrefix::V4("198.51.100.0/24".parse().unwrap()),
+        RouteAction::Throw
+    )));
+    let [v6_low, v6_high] = ipv6_blackhole_prefixes();
+    assert!(pre_table.contains(&(IpPrefix::V6(v6_low), RouteAction::Blackhole)));
+    assert!(pre_table.contains(&(IpPrefix::V6(v6_high), RouteAction::Blackhole)));
+    for fam in [IpFamily::V4, IpFamily::V6] {
+        assert!(
+            backend
+                .rules()
+                .iter()
+                .any(|r| r.matches(&rule_lookup_table(fam)))
+        );
+        assert!(
+            backend
+                .rules()
+                .iter()
+                .any(|r| r.matches(&rule_post_table_unreachable(fam)))
+        );
+        assert!(
+            !backend
+                .rules()
+                .iter()
+                .any(|r| r.matches(&rule_suppress_main(fam)))
+        );
+    }
+
+    // 2. Now `TunActor` creates `keel0` (`if_index = 9`) on the first `StateUpdate` and calls
+    //    `apply_routes` on the SAME `LinuxHostNetCore` instance: `0.0.0.0/1` and `128.0.0.0/1`
+    //    must atomically upgrade from `Blackhole` to `Unicast { oif: 9 }` without rule churn.
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .if_indices
+        .insert("keel0".to_owned(), 9);
+    backend.clear_ops();
+    let live_routes = HostRoutes {
+        if_name: "keel0".to_owned(),
+        self_v4: "100.64.0.2/32".parse().unwrap(),
+        routed: vec![
+            "100.64.0.0/10".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+        ],
+        exit_node_configured: true,
+        exit_node_allow_lan_access: true,
+        local_subnets: vec!["198.51.100.0/24".parse().unwrap()],
+        ..Default::default()
+    };
+    core.apply_routes(&live_routes)
+        .expect("apply_routes after pre-TUN kill-switch must upgrade cleanly");
+
+    let post_table = backend.routes_in_table(5280);
+    assert!(post_table.contains(&(
+        IpPrefix::V4(crate::IPV4_LOW_HALF),
+        RouteAction::Unicast { oif: 9 }
+    )));
+    assert!(post_table.contains(&(
+        IpPrefix::V4(crate::IPV4_HIGH_HALF),
+        RouteAction::Unicast { oif: 9 }
+    )));
+    assert!(!post_table.contains(&(IpPrefix::V4(crate::IPV4_LOW_HALF), RouteAction::Blackhole)));
+    assert!(!post_table.contains(&(IpPrefix::V4(crate::IPV4_HIGH_HALF), RouteAction::Blackhole)));
+
+    // 3. Also verify direct teardown before `StateUpdate` cleans up all rules and `table 5280`
+    //    routes, and partial failure on a clean host rolls back cleanly.
+    let backend2 = FakeBackend::default();
+    let mut core2 = LinuxHostNetCore::new(backend2.clone(), probe);
+    core2
+        .install_pre_tun_exit_killswitch(&pre_routes)
+        .expect("pre-TUN kill-switch on second instance");
+    core2.teardown_routes();
+    assert!(backend2.rules().is_empty());
+    assert!(backend2.routes_in_table(5280).is_empty());
+
+    let backend3 = FakeBackend::default();
+    backend3.0.lock().unwrap().fail_rule_add = Some(Box::new(|_, spec| {
+        spec.family == IpFamily::V4 && spec.priority == 5267
+    }));
+    let mut core3 = LinuxHostNetCore::new(backend3.clone(), probe);
+    assert!(core3.install_pre_tun_exit_killswitch(&pre_routes).is_err());
+    core3.teardown_routes();
+    assert!(backend3.rules().is_empty());
+    assert!(backend3.routes_in_table(5280).is_empty());
+}

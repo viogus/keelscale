@@ -270,7 +270,7 @@ impl MagicSock {
                     && !ip.is_unicast_link_local()
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
-                    && !crate::local_addrs::is_tailscale_ula(ip)
+                    && !crate::local_addrs::is_forbidden_v6_special(ip)
             }
         }
     }

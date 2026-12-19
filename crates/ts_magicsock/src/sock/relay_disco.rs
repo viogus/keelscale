@@ -149,7 +149,7 @@ impl MagicSock {
             }
             return;
         }
-        if !self.try_take_udp_disco_token() {
+        if !self.try_take_udp_disco_token_for(claimed_sender) {
             return;
         }
         let bx = self.get_or_cache_disco_box(claimed_sender);
@@ -700,13 +700,14 @@ impl MagicSock {
         self.is_pingable_candidate(addr) || self.is_allowed_private_relay_addr(addr)
     }
 
+    const MAX_DISCO_AUX_ENTRIES: usize = 1024;
+
     /// Look up or populate a cached X25519 [`ts_disco_protocol::SalsaBox`] for `peer` (capped at
     /// `1024` entries so even churning keys remain memory-bounded) (`[M-10]`).
     pub(super) fn get_or_cache_disco_box(
         &self,
         peer: DiscoPublicKey,
     ) -> Arc<ts_disco_protocol::SalsaBox> {
-        const MAX_CACHED_DISCO_BOXES: usize = 1024;
         {
             let boxes = lock(&self.disco_boxes);
             if let Some(bx) = boxes.get(&peer) {
@@ -715,7 +716,7 @@ impl MagicSock {
         }
         let computed = Arc::new(disco::precompute_box(&self.our_disco, &peer));
         let mut boxes = lock(&self.disco_boxes);
-        if boxes.len() >= MAX_CACHED_DISCO_BOXES
+        if boxes.len() >= Self::MAX_DISCO_AUX_ENTRIES
             && !boxes.contains_key(&peer)
             && let Some(evict) = boxes.keys().next().copied()
         {
@@ -724,20 +725,19 @@ impl MagicSock {
         Arc::clone(boxes.entry(peer).or_insert(computed))
     }
 
-    /// Pre-decrypt UDP disco token bucket (`burst = 512`, `refill = 256/s`) bounding worst-case
-    /// receive-pump symmetric/asymmetric disco verification work (`[M-10]`).
-    pub(super) fn try_take_udp_disco_token(&self) -> bool {
-        const BURST_MT: u64 = 512_000;
-        const REFILL_PER_SEC: u64 = 256;
-        let now = Instant::now();
-        let mut guard = lock(&self.udp_disco_bucket);
-        let (ref mut mt, ref mut last) = *guard;
+    fn refill_and_take_mt(
+        entry: &mut (u64, Instant),
+        now: Instant,
+        burst_mt: u64,
+        refill_per_sec: u64,
+    ) -> bool {
+        let (ref mut mt, ref mut last) = *entry;
         let raw_ms = now.saturating_duration_since(*last).as_millis();
         let elapsed_ms = raw_ms.min(60_000) as u64;
         if elapsed_ms > 0 {
-            let added = elapsed_ms.saturating_mul(REFILL_PER_SEC);
-            *mt = (*mt).saturating_add(added).min(BURST_MT);
-            if *mt >= BURST_MT || raw_ms >= 60_000 {
+            let added = elapsed_ms.saturating_mul(refill_per_sec);
+            *mt = (*mt).saturating_add(added).min(burst_mt);
+            if *mt >= burst_mt || raw_ms >= 60_000 {
                 *last = now;
             } else {
                 *last += Duration::from_millis(elapsed_ms);
@@ -750,12 +750,38 @@ impl MagicSock {
         true
     }
 
-    /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`).
+    /// Per-sender (`burst = 64`, `refill = 32/s`) + global (`burst = 2048`, `refill = 1024/s`)
+    /// post-precheck UDP/Geneve disco token bucket (`[M-10]`, `[D-H01]`).
+    ///
+    /// Executed strictly AFTER `allowed_pre_dh` / `expects_disco_sender` so unauthenticated
+    /// off-tailnet floods never debit any bucket, and per-sender isolation stops a noisy peer from
+    /// starving other peers' direct or Geneve relay Disco frames.
+    pub(super) fn try_take_udp_disco_token_for(&self, sender: DiscoPublicKey) -> bool {
+        const SENDER_BURST_MT: u64 = 64_000;
+        const SENDER_REFILL_PER_SEC: u64 = 32;
+        const GLOBAL_BURST_MT: u64 = 2_048_000;
+        const GLOBAL_REFILL_PER_SEC: u64 = 1024;
+        let now = Instant::now();
+        {
+            let mut senders = lock(&self.udp_disco_sender_buckets);
+            if senders.len() >= Self::MAX_DISCO_AUX_ENTRIES
+                && !senders.contains_key(&sender)
+                && let Some(evict) = senders.keys().next().copied()
+            {
+                senders.remove(&evict);
+            }
+            let entry = senders.entry(sender).or_insert((SENDER_BURST_MT, now));
+            if !Self::refill_and_take_mt(entry, now, SENDER_BURST_MT, SENDER_REFILL_PER_SEC) {
+                return false;
+            }
+        }
+        let mut global = lock(&self.udp_disco_bucket);
+        Self::refill_and_take_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC)
+    }
+
+    /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`, `[D-H01]`).
     pub(super) fn open_udp_disco_prechecked(&self, datagram: &mut [u8]) -> Option<Inbound> {
         let claimed_sender = disco::peek_sender_pub(datagram)?;
-        if !self.try_take_udp_disco_token() {
-            return None;
-        }
         let known_in_paths = {
             let paths = lock(&self.paths);
             paths.contains_key(&claimed_sender)
@@ -777,6 +803,9 @@ impl MagicSock {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
             return None;
         }
+        if !self.try_take_udp_disco_token_for(claimed_sender) {
+            return None;
+        }
         let bx = self.get_or_cache_disco_box(claimed_sender);
         match disco::open_with_box(&bx, datagram) {
             Ok(msg) => Some(msg),
@@ -788,11 +817,15 @@ impl MagicSock {
     }
 
     /// Open a DERP-relayed disco frame, reusing a cached `SalsaBox` if one already exists for
-    /// `claimed_sender` without invoking `binding_verifier` ahead of capability checks (`[M-10]`).
+    /// `claimed_sender` without invoking `binding_verifier` ahead of capability checks (`[M-10]`),
+    /// and rate-limiting uncached X25519 DH misses per DERP source node (`[D-L02]`).
     pub(super) fn open_derp_disco_cached(
         &self,
         frame: &mut [u8],
+        derp_src: &NodePublicKey,
     ) -> Result<Inbound, crate::error::DiscoError> {
+        const DERP_UNCACHED_DH_BURST_MT: u64 = 32_000;
+        const DERP_UNCACHED_DH_REFILL_PER_SEC: u64 = 8;
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
             return Err(crate::error::DiscoError::Malformed);
         };
@@ -804,6 +837,28 @@ impl MagicSock {
             let bx = self.get_or_cache_disco_box(claimed_sender);
             disco::open_with_box(&bx, frame)
         } else {
+            let now = Instant::now();
+            let allowed = {
+                let mut buckets = lock(&self.derp_uncached_dh_buckets);
+                if buckets.len() >= Self::MAX_DISCO_AUX_ENTRIES
+                    && !buckets.contains_key(derp_src)
+                    && let Some(evict) = buckets.keys().next().copied()
+                {
+                    buckets.remove(&evict);
+                }
+                let entry = buckets
+                    .entry(*derp_src)
+                    .or_insert((DERP_UNCACHED_DH_BURST_MT, now));
+                Self::refill_and_take_mt(
+                    entry,
+                    now,
+                    DERP_UNCACHED_DH_BURST_MT,
+                    DERP_UNCACHED_DH_REFILL_PER_SEC,
+                )
+            };
+            if !allowed {
+                return Err(crate::error::DiscoError::Malformed);
+            }
             disco::open(&self.our_disco, frame)
         }
     }

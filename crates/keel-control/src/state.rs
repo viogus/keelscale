@@ -260,7 +260,7 @@ impl ControlState {
                 let Some(bk) = active_bk_by_digest.get(&digest) else {
                     continue;
                 };
-                if bk.ephemeral {
+                if bk.ephemeral || !bootstrap_key_allows_node_key(bk, pd.node_key) {
                     continue;
                 }
                 if key_to_id.contains_key(&pd.node_key)
@@ -665,6 +665,9 @@ impl ControlState {
             let Some(bk) = active_bk_by_digest.get(&digest) else {
                 continue;
             };
+            if !bootstrap_key_allows_node_key(bk, dyn_rec.node_key) {
+                continue;
+            }
             // If an offline durable node's bootstrap key is switched to `ephemeral: true` on
             // `SIGHUP` while it has zero open streams, purge it immediately rather than stranding
             // an unstreamed ephemeral zombie in memory.
@@ -1622,13 +1625,17 @@ impl ControlState {
         })
     }
 
-    /// Async wrapper for [`Self::apply_map_update`] serialized via `async_write_lock` +
-    /// `spawn_blocking` when disk persistence is enabled.
+    /// Async wrapper for [`Self::apply_map_update`]. Pure `ReadOnly: true` polls enforce the
+    /// per-node poll rate limit without acquiring `async_write_lock` or `spawn_blocking` so
+    /// read-only pollers cannot starve writers (`[D-H03]`).
     pub async fn apply_map_update_async(
         self: &Arc<Self>,
         client_machine_key: MachinePublicKey,
         req: WireMapRequest,
     ) -> Result<i64, MapReject> {
+        if req.read_only == Some(true) {
+            return self.authorize_readonly_map_poll(client_machine_key, &req);
+        }
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
@@ -1638,6 +1645,30 @@ impl ControlState {
         } else {
             self.apply_map_update(client_machine_key, &req)
         }
+    }
+
+    fn authorize_readonly_map_poll(
+        &self,
+        client_machine_key: MachinePublicKey,
+        req: &WireMapRequest,
+    ) -> Result<i64, MapReject> {
+        let Some(node_key) = req.node_key else {
+            return Err(MapReject::BadRequest);
+        };
+        let mut guard = self.lock_inner();
+        let Some(&node_id) = guard.key_to_id.get(&node_key) else {
+            return Err(MapReject::Unauthorized);
+        };
+        let Some(orig_rec) = guard.nodes.get(&node_id) else {
+            return Err(MapReject::Unauthorized);
+        };
+        if orig_rec.expired || !verify_machine_key(orig_rec, client_machine_key) {
+            return Err(MapReject::Unauthorized);
+        }
+        if !guard.allow_map_mutation(node_id, Instant::now()) {
+            return Err(MapReject::RateLimited);
+        }
+        Ok(node_id)
     }
 
     /// Apply a non-streaming `/machine/map` update (`Stream: false`).
@@ -1663,7 +1694,7 @@ impl ControlState {
             return Err(MapReject::Unauthorized);
         }
         let mut cand = orig_rec.clone();
-        if req.read_only != Some(true) && !guard.allow_map_mutation(node_id, Instant::now()) {
+        if !guard.allow_map_mutation(node_id, Instant::now()) {
             return Err(MapReject::RateLimited);
         }
         let mut changed = false;
@@ -1770,8 +1801,10 @@ impl ControlState {
         if orig_rec.active_stream_ids.len() >= HARD_MAX_INFLIGHT_STREAMS_PER_NODE {
             return Err(MapReject::TooManyStreams);
         }
-
         let mut cand = orig_rec.clone();
+        if !guard.allow_map_stream_open(node_id, Instant::now()) {
+            return Err(MapReject::RateLimited);
+        }
         cand.last_seen = Some(Utc::now());
         let mut routes_changed = false;
         let mut map_changed = false;

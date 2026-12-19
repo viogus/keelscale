@@ -7,7 +7,7 @@ Conflicts=tailscaled.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/keelscaled --state-dir /var/lib/keelscale --socket /var/run/keelscale/keelscaled.sock --tun keel0 --port 41641
-ExecStopPost=/bin/sh -c 'if [ "${SERVICE_RESULT:-success}" != "success" ] && grep -q "\"exit_node\"[[:space:]]*:[[:space:]]*\"" /var/lib/keelscale/state.json 2>/dev/null; then exit 0; fi; if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q cleanup-net; then /usr/local/bin/keelscaled cleanup-net --tun keel0 || true; elif command -v ip >/dev/null 2>&1; then for p in 5267 5266 5265 5260 5245 5240; do while ip -4 rule del pref "$p" 2>/dev/null; do :; done; while ip -6 rule del pref "$p" 2>/dev/null; do :; done; done; ip -4 route flush table 5280 2>/dev/null || true; ip -6 route flush table 5280 2>/dev/null || true; ip link del keel0 2>/dev/null || true; fi'
+ExecStopPost=/bin/sh -c 'if [ "$${SERVICE_RESULT:-success}" != "success" ] && grep -Eq "^[[:space:]]*[^_[:alnum:][:space:]]exit_node[^_[:alnum:][:space:]][[:space:]]*:[[:space:]]*[^_[:alnum:][:space:]][[:alnum:]:]" /var/lib/keelscale/state.json 2>/dev/null; then exit 0; fi; if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q cleanup-net; then /usr/local/bin/keelscaled cleanup-net --tun keel0 || true; elif command -v ip >/dev/null 2>&1; then for p in 5267 5266 5265 5260 5245 5240; do while ip -4 rule del pref "$$p" 2>/dev/null; do :; done; while ip -6 rule del pref "$$p" 2>/dev/null; do :; done; done; ip -4 route flush table 5280 2>/dev/null || true; ip -6 route flush table 5280 2>/dev/null || true; ip link del keel0 2>/dev/null || true; fi'
 Restart=on-failure
 RestartSec=2
 RuntimeDirectory=keelscale

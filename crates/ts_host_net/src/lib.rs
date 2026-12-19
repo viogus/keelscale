@@ -109,6 +109,19 @@ pub trait HostNet: Send + Sync {
     /// installed before returning.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
+    /// Install a fail-closed Linux exit-node kill-switch (`table 5280` `/1` blackholes, optional
+    /// LAN `RTN_THROW` carve-outs, and RPDB rules `5240..5267`) BEFORE the TUN interface exists or
+    /// `self_v4` is known from control.
+    ///
+    /// No-op (`Ok(())`) on non-Linux platforms. On error the implementation MUST roll back any
+    /// partial state it staged while preserving pre-existing crash-recovery rules.
+    fn install_pre_tun_exit_killswitch(
+        &mut self,
+        _routes: &HostRoutes,
+    ) -> Result<(), HostNetError> {
+        Ok(())
+    }
+
     /// Program the system resolver for the TUN interface.
     ///
     /// On error the implementation MUST roll back any partial state it

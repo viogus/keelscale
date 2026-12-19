@@ -216,6 +216,18 @@ fn mask_v6(ip: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
 /// itself bound to loopback, which only a same-host peer can use; this matches Go, which
 /// advertises a concrete bind address as it is (`magicsock.go` `determineEndpoints`) and never
 /// takes loopback from interface enumeration while any other address exists.
+/// Whether `v6` is a forbidden overlay/translation/IMDS IPv6 target (`fd7a:115c:a1e0::/48`,
+/// AWS EC2 IPv6 IMDS `fd00:ec2::254`, well-known NAT64 `64:ff9b::/96`, RFC 8215 local NAT64
+/// `64:ff9b:1::/48`, or IPv4-compatible `::/96` excluding `::1` and `::`).
+pub(crate) fn is_forbidden_v6_special(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
+    let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified();
+    let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    is_tailscale_ula(v6) || is_nat64 || is_v4_compat || is_aws_imds_v6
+}
+
 pub(crate) fn is_advertisable(ip: IpAddr, bound_to_loopback: bool) -> bool {
     let ip = ip.to_canonical();
     match ip {
@@ -235,15 +247,10 @@ pub(crate) fn is_advertisable(ip: IpAddr, bound_to_loopback: bool) -> bool {
             !v4.is_loopback() || bound_to_loopback
         }
         IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
-            let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback();
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
-                || is_tailscale_ula(v6)
-                || is_nat64
-                || is_v4_compat
+                || is_forbidden_v6_special(v6)
             {
                 return false;
             }

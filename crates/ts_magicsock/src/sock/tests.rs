@@ -8178,3 +8178,84 @@ async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poiso
         "poisoned STUN XOR-MAPPED-ADDRESS classes must be rejected"
     );
 }
+
+#[tokio::test]
+async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejected() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let honest_disco = DiscoPrivateKey::random();
+    let honest_pub = honest_disco.public_key();
+    let honest_node = ts_keys::NodePrivateKey::random().public_key();
+    let noisy_disco = DiscoPrivateKey::random();
+    let noisy_pub = noisy_disco.public_key();
+    let noisy_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let verifier: BindingVerifier = Arc::new(move |d, _n| *d == honest_pub || *d == noisy_pub);
+    let mut sock = MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier);
+    sock.enable_ipv6 = true;
+
+    // [D-H01] 2,500 unauthenticated off-tailnet `TS💬` frames + 200 frames from `noisy_disco`
+    // MUST NOT starve `honest_disco`!
+    for i in 0..2_500u32 {
+        let mut fake = Vec::with_capacity(80);
+        fake.extend_from_slice(b"TS\xf0\x9f\x92\xac");
+        let mut rnd_key = [0u8; 32];
+        rnd_key[0..4].copy_from_slice(&i.to_le_bytes());
+        rnd_key[31] = 0xEE;
+        fake.extend_from_slice(&rnd_key);
+        fake.extend_from_slice(&[0x42; 42]);
+        assert!(sock.open_udp_disco_prechecked(&mut fake).is_none());
+    }
+    for i in 0..200u8 {
+        let mut spam =
+            disco::seal_ping(&noisy_disco, noisy_node, &our_disco.public_key(), [i; 12]).unwrap();
+        drop(sock.open_udp_disco_prechecked(&mut spam));
+    }
+
+    let mut honest_ping = disco::seal_ping(
+        &honest_disco,
+        honest_node,
+        &our_disco.public_key(),
+        [0x77; 12],
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            sock.open_udp_disco_prechecked(&mut honest_ping),
+            Some(Inbound::Ping { sender, .. }) if sender == honest_pub
+        ),
+        "unauthenticated + single-peer floods must never starve another honest peer's Disco"
+    );
+
+    // [D-H02] `!reuse_port` failed gap transitions `try_sock()` cleanly to `NotConnected` without lost wakeup.
+    sock.sock.send_replace(None);
+    sock.rebind_gap.send_replace(true);
+    let sock_arc = Arc::new(sock);
+    let waiter = {
+        let s = Arc::clone(&sock_arc);
+        tokio::spawn(async move { s.try_sock().await })
+    };
+    tokio::task::yield_now().await;
+    sock_arc.rebind_gap.send_replace(false);
+    let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("try_sock must never hang on rebind_gap false transition")
+        .unwrap();
+    assert!(
+        res.is_err(),
+        "unbound socket after failed rebind must return NotConnected"
+    );
+
+    // [D-M04] AWS EC2 IPv6 IMDS (`fd00:ec2::254`) and RFC 8215 NAT64 (`64:ff9b:1::1`) rejected.
+    assert!(!crate::local_addrs::is_advertisable(
+        "fd00:ec2::254".parse().unwrap(),
+        false
+    ));
+    assert!(!crate::local_addrs::is_advertisable(
+        "64:ff9b:1::1".parse().unwrap(),
+        false
+    ));
+}

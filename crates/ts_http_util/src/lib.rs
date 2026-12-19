@@ -152,7 +152,8 @@ pub fn make_upgrade_req(
     // and strict HTTP/1.1 servers never reject absolute-form request lines or portless `Host`.
     let (host_hdr_name, host_hdr_val) = host_header(u).ok_or(Error::InvalidInput)?;
     let origin_target = {
-        let raw = &u[url::Position::BeforePath..];
+        // RFC 9112 §3.2.1: `origin-form = absolute-path [ "?" query ]` (never send `#fragment`).
+        let raw = &u[url::Position::BeforePath..url::Position::AfterQuery];
         if raw.is_empty() { "/" } else { raw }
     };
     let mut req = Request::post(origin_target)
@@ -1248,5 +1249,17 @@ mod tests {
         // Punycode ContextJ joiners (U+200C ZWNJ / U+200D ZWJ) must also fail closed.
         assert!(url::Url::parse("https://xn--a-sgn.example/").is_err());
         assert!(url::Url::parse("https://xn--a-ugn.example/").is_err());
+    }
+
+    #[test]
+    fn make_upgrade_req_strips_url_fragment_and_preserves_query() {
+        let u = url::Url::parse("https://derp.example.com:8443/derp?region=1#ignored-frag")
+            .expect("valid URL with query and fragment");
+        let req = make_upgrade_req(&u, "DERP", None).expect("upgrade request");
+        assert_eq!(req.uri().to_string(), "/derp?region=1");
+        assert_eq!(
+            req.headers().get(HOST).and_then(|v| v.to_str().ok()),
+            Some("derp.example.com:8443")
+        );
     }
 }

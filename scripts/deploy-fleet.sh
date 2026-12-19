@@ -461,6 +461,18 @@ run_node_root_cmd() {
   fi
 }
 
+local_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+  else
+    die "Neither sha256sum, shasum, nor python3 is available locally"
+  fi
+}
+
 validate_binary() {
   # $1 = path, $2 = expected_arch (x86_64|aarch64)
   local path="$1" arch="$2" sz finfo sha
@@ -474,18 +486,6 @@ validate_binary() {
     x86_64)  printf '%s' "$finfo" | grep -q 'x86-64' || die "$path arch mismatch: $finfo" ;;
     aarch64) printf '%s' "$finfo" | grep -q 'aarch64' || die "$path arch mismatch: $finfo" ;;
   esac
-local_sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
-  else
-    die "Neither sha256sum, shasum, nor python3 is available locally"
-  fi
-}
-
   sha=$(local_sha256 "$path")
   log "Artifact OK ($arch): ${sz}B sha256=${sha}"
 }

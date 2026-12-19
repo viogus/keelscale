@@ -804,7 +804,7 @@ impl MagicSock {
     pub async fn handle_relayed_disco(&self, frame: &mut [u8], src: DerpSource) -> RelayedDisco {
         // Go's `derpNodeSrc`, the one identity a CallMeMaybe{Via} can be bound to.
         let derp_node_src = &src.node_key;
-        match self.open_derp_disco_cached(frame) {
+        match self.open_derp_disco_cached(frame, derp_node_src) {
             Ok(Inbound::Ping { sender, tx_id, .. }) => self.answer_derp_ping(sender, tx_id, src),
             Ok(Inbound::CallMeMaybe { sender, endpoints }) => {
                 let m = crate::metrics::metrics();

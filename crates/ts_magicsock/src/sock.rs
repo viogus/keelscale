@@ -337,15 +337,16 @@ pub struct MagicSock {
     active_udp_legs: Mutex<HashMap<DiscoPublicKey, crate::quality::ActiveUdpLeg>>,
     /// Opt-in gate permitting RFC 1918 private IPv4 and IPv6 ULA addresses as Peer Relay candidates.
     allow_private_relay_addrs: AtomicBool,
-    /// True only while `rebind()` is actively swapping the underlay socket (`[M-13]`).
-    rebind_gap: AtomicBool,
-    /// Woken when `rebind_gap` transitions back to `false` (`[M-13]`).
-    rebind_gap_notify: Notify,
+    /// True only while `!reuse_port` `rebind()` is actively swapping the underlay socket (`[D-H02]`).
+    rebind_gap: tokio::sync::watch::Sender<bool>,
     /// Bounded precomputed X25519 `SalsaBox` cache keyed by verified/known peer `DiscoPublicKey` (`[M-10]`).
     disco_boxes: Mutex<HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>>,
-    /// Pre-decrypt UDP disco token bucket (`(millitokens, last_refill)`) protecting the receive
-    /// coroutine against unauthenticated UDP disco floods (`[M-10]`).
+    /// Global post-precheck UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
+    /// Per-sender post-precheck UDP/Geneve disco token buckets (`[D-H01]`).
+    udp_disco_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
+    /// Per-DERP-source uncached X25519 DH token buckets throttling bogus `claimed_sender` frames (`[D-L02]`).
+    derp_uncached_dh_buckets: Mutex<HashMap<NodePublicKey, (u64, Instant)>>,
     /// Short-TTL (`5s`) cache for `dynamic_relay_ips()` avoiding repeated `getifaddrs()` walks on
     /// inbound `0x08` allocation bursts (`[H-04]`).
     cached_dynamic_relay_ips: Mutex<Option<(Instant, bool, Vec<IpAddr>)>>,
@@ -480,10 +481,11 @@ impl MagicSock {
             relay_cost_permille: std::sync::atomic::AtomicU32::new(0),
             active_udp_legs: Mutex::default(),
             allow_private_relay_addrs: AtomicBool::new(false),
-            rebind_gap: AtomicBool::new(false),
-            rebind_gap_notify: Notify::new(),
+            rebind_gap: tokio::sync::watch::Sender::new(false),
             disco_boxes: Mutex::default(),
-            udp_disco_bucket: Mutex::new((512_000, now_init)),
+            udp_disco_bucket: Mutex::new((2_048_000, now_init)),
+            udp_disco_sender_buckets: Mutex::default(),
+            derp_uncached_dh_buckets: Mutex::default(),
             cached_dynamic_relay_ips: Mutex::new(None),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
@@ -536,19 +538,19 @@ impl MagicSock {
     }
 
     /// Return the currently bound underlay socket for outbound sends: waits across an active
-    /// `rebind()` swap gap, but fails closed immediately with `NotConnected` if a prior `rebind()`
-    /// failed and left no socket bound (`[M-13]`).
+    /// `rebind()` swap gap via a state-based `watch` channel (no lost wakeups), and fails closed
+    /// immediately with `NotConnected` if a prior `rebind()` failed (`[M-13]`, `[D-H02]`).
     pub(super) async fn try_sock(&self) -> Result<Arc<UdpSocket>, Error> {
         if let Some(s) = self.sock.borrow().clone() {
             return Ok(s);
         }
         let mut rx = self.sock.subscribe();
+        let mut gap_rx = self.rebind_gap.subscribe();
         loop {
-            let notified = self.rebind_gap_notify.notified();
             if let Some(s) = rx.borrow_and_update().clone() {
                 return Ok(s);
             }
-            if !self.rebind_gap.load(Ordering::Acquire) {
+            if !*gap_rx.borrow_and_update() {
                 if let Some(s) = rx.borrow().clone() {
                     return Ok(s);
                 }
@@ -559,7 +561,7 @@ impl MagicSock {
             }
             tokio::select! {
                 _ = rx.changed() => {}
-                _ = notified => {}
+                _ = gap_rx.changed() => {}
             }
         }
     }
@@ -703,16 +705,10 @@ impl MagicSock {
                 if !self.sends_ipv6() {
                     return false;
                 }
-                let seg = ip.segments();
-                let is_nat64_well_known =
-                    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
-                let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback();
                 if ip.is_unspecified()
                     || ip.is_multicast()
                     || ip.is_unicast_link_local()
-                    || crate::local_addrs::is_tailscale_ula(ip)
-                    || is_nat64_well_known
-                    || is_v4_compat
+                    || crate::local_addrs::is_forbidden_v6_special(ip)
                 {
                     return false;
                 }
@@ -825,6 +821,13 @@ impl MagicSock {
         let current_port = lock(&self.bound_addr).port();
         let want_v6 = self.enable_ipv6;
         let reuse_port = lock(&self.connected).enabled();
+        struct RebindGapGuard<'a>(&'a MagicSock);
+        impl Drop for RebindGapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.rebind_gap.send_replace(false);
+            }
+        }
+        let mut gap_guard: Option<RebindGapGuard<'_>> = None;
         let (new_sock, udp_gro) = if reuse_port {
             // `SO_REUSEPORT`: the same port binds beside the old socket, so the swap needs no gap
             // and the old socket keeps serving until the new one is published.
@@ -836,15 +839,8 @@ impl MagicSock {
                 }
             }
         } else {
-            struct RebindGapGuard<'a>(&'a MagicSock);
-            impl Drop for RebindGapGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.rebind_gap.store(false, Ordering::Release);
-                    self.0.rebind_gap_notify.notify_waiters();
-                }
-            }
-            self.rebind_gap.store(true, Ordering::Release);
-            let _gap_guard = RebindGapGuard(self);
+            self.rebind_gap.send_replace(true);
+            gap_guard = Some(RebindGapGuard(self));
             // Two-phase, as Go's `bindSocket`: close the old socket, then listen on the same port.
             if let Some(old) = self.sock.send_replace(None) {
                 self.wait_for_release(old).await;
@@ -867,14 +863,14 @@ impl MagicSock {
 
         tune_socket_buffers(&new_sock);
 
-        // Publish the new socket: every later `sock()` call, and a receive waiting out the gap,
-        // picks it up. With connected sockets on, this is also what wakes the receive parked on
-        // the old socket, which closes once its last clone is released.
+        // Publish the new socket BEFORE clearing `rebind_gap` (`[D-H02]`): every waiter woken by
+        // `sock` or `rebind_gap` sees `Some(new_sock)` immediately with zero spurious `NotConnected`.
         if let Ok(addr) = new_sock.local_addr() {
             *lock(&self.bound_addr) = addr;
         }
         self.udp_gro_active.store(udp_gro, Ordering::Release);
         self.sock.send_replace(Some(Arc::new(new_sock)));
+        drop(gap_guard);
         self.invalidate_on_rebind();
 
         tracing::info!("magicsock rebound underlay socket (link change)");
@@ -1109,17 +1105,11 @@ impl MagicSock {
                 if !self.enable_ipv6 || !self.sends_ipv6() {
                     return false;
                 }
-                let seg = ip.segments();
-                let is_nat64_well_known =
-                    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
-                let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback();
                 !(ip.is_unspecified()
                     || (ip.is_loopback() && !allow_loopback)
                     || ip.is_multicast()
                     || ip.is_unicast_link_local()
-                    || crate::local_addrs::is_tailscale_ula(ip)
-                    || is_nat64_well_known
-                    || is_v4_compat)
+                    || crate::local_addrs::is_forbidden_v6_special(ip))
             }
         }
     }
@@ -1954,6 +1944,10 @@ impl MagicSock {
         {
             let mut boxes = lock(&self.disco_boxes);
             boxes.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
+        }
+        {
+            let mut sb = lock(&self.udp_disco_sender_buckets);
+            sb.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
         }
 
         if let Some(srv) = self.relay_server() {

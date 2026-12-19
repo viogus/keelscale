@@ -58,6 +58,13 @@ impl PolicyNode {
         self.approved_routes.iter().any(|r| r.prefix_len() == 0)
     }
 
+    pub fn is_exit_node_for_family(&self, is_v6: bool) -> bool {
+        self.approved_routes.iter().any(|r| {
+            r.prefix_len() == 0
+                && matches!((r, is_v6), (IpNet::V4(_), false) | (IpNet::V6(_), true))
+        })
+    }
+
     pub fn owns_host_prefix(&self, target: &IpNet) -> bool {
         self.host_prefixes()
             .iter()
@@ -66,7 +73,8 @@ impl PolicyNode {
 
     pub fn routes_or_owns_prefix(&self, target: &IpNet) -> bool {
         if target.prefix_len() == 0 {
-            return self.is_exit_node() || self.owns_host_prefix(target);
+            return self.is_exit_node_for_family(matches!(target, IpNet::V6(_)))
+                || self.owns_host_prefix(target);
         }
         self.owns_host_prefix(target)
             || self
@@ -614,9 +622,18 @@ fn resolve_principal(
 
     // Host alias or explicit IP / CIDR
     if let Ok(net) = resolve_ip_or_host_net(manifest, token) {
+        let overlaps_public_internet = is_dst
+            && net.prefix_len() > 0
+            && internet_nets
+                .iter()
+                .any(|inet| prefixes_overlap(inet, &net));
+        let want_v6 = matches!(net, IpNet::V6(_));
         let ids: BTreeSet<i64> = nodes
             .iter()
-            .filter(|n| n.routes_or_owns_prefix(&net))
+            .filter(|n| {
+                n.routes_or_owns_prefix(&net)
+                    || (overlaps_public_internet && n.is_exit_node_for_family(want_v6))
+            })
             .map(|n| n.id)
             .collect();
         let host_ids: BTreeSet<i64> = nodes

@@ -2778,3 +2778,63 @@ fn h13_m11_m17_persistent_keepalive_rotates_session_cancels_reactive_keepalive_a
         "per-peer responder handshake bucket must throttle initiation flood (got {accepted_responses})"
     );
 }
+
+#[test]
+fn d_m05_replayed_handshake_initiations_do_not_drain_responder_rate_bucket() {
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"init");
+
+    // 1. Force a rekey initiation from A to B and deliver it once to B (consumes another 1/8 token).
+    a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+    if let SessionState::Active { send, .. } = &a_ep.peers.get(&a_peer).unwrap().session {
+        send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES);
+    }
+    let captured_init = only_to_peer(
+        &a_ep
+            .send(HashMap::from([(
+                a_peer,
+                vec![PacketMut::from(&b"hello"[..])],
+            )]))
+            .to_peers,
+        a_peer,
+        "A initial msg1",
+    );
+    let first_resp = b_ep.recv_from(Some(b_peer), captured_init.clone());
+    assert_eq!(
+        first_resp.to_peers.get(&b_peer).map(Vec::len),
+        Some(1),
+        "first initiation must succeed"
+    );
+
+    // 2. Replay the exact captured msg1 32 times (4x B's burst=8): every replay must be dropped at
+    //    the TAI64N timestamp check BEFORE debiting B's responder initiation token bucket.
+    for _ in 0..32 {
+        let replay_out = b_ep.recv_from(Some(b_peer), captured_init.clone());
+        assert!(
+            !replay_out.to_peers.contains_key(&b_peer),
+            "replayed initiation must produce no response"
+        );
+    }
+
+    // 3. Immediately emit a fresh initiation from A with a strictly newer TAI64N timestamp: B must
+    //    still have responder quota and answer right away without waiting for bucket refill.
+    a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+    if let SessionState::Active { send, .. } = &a_ep.peers.get(&a_peer).unwrap().session {
+        send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES);
+    }
+    let fresh_init = only_to_peer(
+        &a_ep
+            .send(HashMap::from([(
+                a_peer,
+                vec![PacketMut::from(&b"fresh"[..])],
+            )]))
+            .to_peers,
+        a_peer,
+        "A fresh msg1",
+    );
+    let fresh_resp = b_ep.recv_from(Some(b_peer), fresh_init);
+    assert_eq!(
+        fresh_resp.to_peers.get(&b_peer).map(Vec::len),
+        Some(1),
+        "fresh initiation after 32 replays must not be starved by responder rate limit"
+    );
+}

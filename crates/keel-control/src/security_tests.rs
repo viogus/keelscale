@@ -1145,3 +1145,230 @@ fn m01_m02_export_headscale_skips_rfc3339_expired_and_rejects_unsupported_grant_
         .expect_err("must reject unsupported srcPosture restriction instead of silently dropping");
     assert!(err.contains("srcPosture"), "unexpected error: {err}");
 }
+
+#[test]
+fn d_h03_m02_m03_m04_readonly_and_stream_rate_limit_selective_exit_acl_and_allowed_keys_reload() {
+    let exit_n = NodeState::generate();
+    let client_n = NodeState::generate();
+    let peer_n = NodeState::generate();
+    let dyn_keep = NodeState::generate();
+    let dyn_revoked = NodeState::generate();
+    let secret = "delta-bk-secret";
+    let sha = sha256_hex(secret);
+
+    let make_manifest = |allowed_keys_json: &str| {
+        format!(
+            r#"{{
+                "domain": "delta.example.net",
+                "users": [
+                    {{ "id": 1, "login_name": "alice@delta.example.net" }},
+                    {{ "id": 2, "login_name": "bob@delta.example.net" }}
+                ],
+                "tagOwners": {{
+                    "tag:exit": ["alice@delta.example.net"],
+                    "tag:ci": ["alice@delta.example.net"]
+                }},
+                "nodes": [
+                    {{
+                        "id": 1,
+                        "name": "exit-v4",
+                        "node_key": "{}",
+                        "machine_key": "{}",
+                        "ipv4": "100.64.0.1",
+                        "tags": ["tag:exit"],
+                        "approved_routes": ["0.0.0.0/0"]
+                    }},
+                    {{
+                        "id": 2,
+                        "name": "ci-client",
+                        "node_key": "{}",
+                        "machine_key": "{}",
+                        "ipv4": "100.64.0.2",
+                        "tags": ["tag:ci"]
+                    }},
+                    {{
+                        "id": 3,
+                        "name": "bob-host",
+                        "node_key": "{}",
+                        "machine_key": "{}",
+                        "ipv4": "100.64.0.3",
+                        "user": "bob@delta.example.net"
+                    }}
+                ],
+                "bootstrap_keys": [{{
+                    "name": "ci-bk",
+                    "key_sha256": "{sha}",
+                    "tags": ["tag:ci"],
+                    "ephemeral": false,
+                    "allowed_node_keys": {allowed_keys_json}
+                }}],
+                "acls": [
+                    {{ "action": "accept", "src": ["tag:ci"], "dst": ["1.1.1.1:53"] }},
+                    {{ "action": "accept", "src": ["bob-host"], "dst": ["[2001:4860:4860::8888]:53"] }},
+                    {{ "action": "accept", "src": ["autogroup:members"], "dst": ["autogroup:self:*"] }}
+                ]
+            }}"#,
+            exit_n.node_keys.public,
+            exit_n.machine_keys.public,
+            client_n.node_keys.public,
+            client_n.machine_keys.public,
+            peer_n.node_keys.public,
+            peer_n.machine_keys.public,
+        )
+    };
+
+    let both_allowed = format!(
+        r#"["{}", "{}"]"#,
+        dyn_keep.node_keys.public, dyn_revoked.node_keys.public
+    );
+    let m1 = TailnetManifest::parse_and_validate(&make_manifest(&both_allowed)).unwrap();
+    let state = ControlState::new(m1, None).unwrap();
+
+    // Activate `exit-v4`'s IPv4 default route (`0.0.0.0/0`).
+    state
+        .apply_map_update(
+            exit_n.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(exit_n.node_keys.public),
+                hostinfo: Some(WireHostInfo {
+                    routable_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // [D-M02] Selective public-IP egress (`dst: ["1.1.1.1:53"]`) must make `exit-v4` visible to
+    // `ci-client` and push `1.1.1.1/32` port 53 to `exit-v4`'s PacketFilter, while an IPv6 public
+    // rule (`[2001:4860:4860::8888]:53`) must NOT match IPv4-only `exit-v4` (`bob-host` stays unseen).
+    {
+        let mut seen_exit = std::collections::BTreeSet::new();
+        let exit_map = state.build_map_response_for(1, &mut seen_exit).unwrap();
+        let pf_json = serde_json::to_string(&exit_map.packet_filter).unwrap();
+        assert!(
+            pf_json.contains("1.1.1.1") && pf_json.contains("53"),
+            "exit node must receive compiled PacketFilter rule for 1.1.1.1:53, got: {pf_json}"
+        );
+        assert!(
+            !pf_json.contains("2001:4860:4860::8888"),
+            "IPv4-only exit node must not match IPv6 selective public egress: {pf_json}"
+        );
+        let g = state.lock_inner();
+        let exit_pol = &g.compiled_policy.per_node[&1];
+        let client_pol = &g.compiled_policy.per_node[&2];
+        assert!(
+            client_pol.visible_peer_ids.contains(&1),
+            "selective public IP rule must connect client to IPv4 exit node"
+        );
+        assert!(
+            !client_pol.visible_peer_ids.contains(&3) && !exit_pol.visible_peer_ids.contains(&3),
+            "IPv4-only exit node must remain isolated from bob-host"
+        );
+    }
+
+    // [D-H03] `ReadOnly: true` `/machine/map` polls AND rapid `Stream: true` open/close flapping must both rate-limit.
+    let mut ro_limited = false;
+    for _ in 0..32 {
+        let res = state.apply_map_update(
+            client_n.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(client_n.node_keys.public),
+                read_only: Some(true),
+                ..Default::default()
+            },
+        );
+        if res == Err(super::state::MapReject::RateLimited) {
+            ro_limited = true;
+            break;
+        }
+    }
+    assert!(
+        ro_limited,
+        "ReadOnly: true /machine/map flood must be rate-limited"
+    );
+
+    let mut stream_limited = false;
+    for _ in 0..24 {
+        match state.open_map_session(
+            peer_n.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(peer_n.node_keys.public),
+                stream: true,
+                ..Default::default()
+            },
+        ) {
+            Ok((guard, _, _)) => drop(guard),
+            Err(super::state::MapReject::RateLimited) => {
+                stream_limited = true;
+                break;
+            }
+            Err(other) => panic!("unexpected stream reject: {other:?}"),
+        }
+    }
+    assert!(
+        stream_limited,
+        "rapid Stream: true open/close flapping must be rate-limited"
+    );
+
+    // [D-M04] AWS EC2 IPv6 IMDS (`fd00:ec2::254`) and RFC 8215 NAT64 (`64:ff9b:1::1`) rejected in endpoints.
+    state
+        .apply_map_update(
+            exit_n.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(exit_n.node_keys.public),
+                endpoints: vec![
+                    "[fd00:ec2::254]:80".parse().unwrap(),
+                    "[64:ff9b:1::c000:201]:41641".parse().unwrap(),
+                    "[2001:db8::5]:41641".parse().unwrap(),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        state.lock_inner().nodes[&1].endpoints,
+        vec!["[2001:db8::5]:41641".parse::<SocketAddr>().unwrap()]
+    );
+
+    // [D-M03] Narrowing `allowed_node_keys` on SIGHUP reload AND startup state load evicts removed dynamic node.
+    for dn in [&dyn_keep, &dyn_revoked] {
+        let (resp, _) = state.handle_register(
+            dn.machine_keys.public,
+            WireRegisterRequest {
+                version: 109,
+                node_key: Some(dn.node_keys.public),
+                auth: Some(WireRegisterAuth {
+                    auth_key: secret.to_string(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(resp.machine_authorized);
+    }
+    let persisted = super::state_helpers::build_persisted_state(&state.lock_inner());
+    let only_keep = format!(r#"["{}"]"#, dyn_keep.node_keys.public);
+    let m2 = TailnetManifest::parse_and_validate(&make_manifest(&only_keep)).unwrap();
+    state.reload_manifest(m2.clone()).unwrap();
+    {
+        let g = state.lock_inner();
+        assert!(g.key_to_id.contains_key(&dyn_keep.node_keys.public));
+        assert!(
+            !g.key_to_id.contains_key(&dyn_revoked.node_keys.public),
+            "SIGHUP reload must evict dynamic node removed from allowed_node_keys"
+        );
+    }
+    let restored = ControlState::new_with_loaded_state(m2, None, Some(persisted)).unwrap();
+    {
+        let g = restored.lock_inner();
+        assert!(g.key_to_id.contains_key(&dyn_keep.node_keys.public));
+        assert!(
+            !g.key_to_id.contains_key(&dyn_revoked.node_keys.public),
+            "startup state load must skip persisted dynamic node removed from allowed_node_keys"
+        );
+    }
+}

@@ -815,6 +815,7 @@ impl Peer {
         &mut self,
         endpoint: &mut EndpointState,
         handshake: ReceivedHandshake,
+        now: Instant,
         out: &mut RecvResult,
     ) {
         if let Some(timestamp) = self.last_seen_timestamp
@@ -830,6 +831,16 @@ impl Peer {
             // a legitimate retransmit always carries a strictly-greater timestamp and is accepted;
             // only a byte-replayed initiation collides at `==` and is now correctly rejected.
             tracing::warn!("handshake replay detected, bailing out");
+            return;
+        }
+        // Debit the per-peer responder initiation token bucket ONLY after the TAI64N replay check
+        // succeeds, so an on-path/relay observer replaying a captured `HandshakeInitiation` cannot
+        // drain the victim peer's responder bucket before a legitimate rekey arrives.
+        if !self.allow_handshake_initiation(now) {
+            tracing::debug!(
+                peer_id = ?self.id,
+                "throttling excessive handshake initiations from peer"
+            );
             return;
         }
         self.last_seen_timestamp = Some(handshake.timestamp);
@@ -1482,15 +1493,8 @@ impl Endpoint {
             tracing::error!(?peer_id, "no peer entry for peer id");
             return;
         };
-        if !peer.allow_handshake_initiation(now) {
-            tracing::debug!(
-                ?peer_id,
-                "throttling excessive handshake initiations from peer"
-            );
-            return;
-        }
 
-        peer.respond_to_handshake(&mut self.state, handshake, out)
+        peer.respond_to_handshake(&mut self.state, handshake, now, out)
     }
 
     /// Queue a cookie reply to `from` in answer to `init` (wireguard-go

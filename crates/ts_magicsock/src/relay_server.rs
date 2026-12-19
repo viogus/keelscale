@@ -41,8 +41,15 @@ pub const MAX_RELAY_SESSIONS_PER_CLIENT: usize = 32;
 /// peer cannot exhaust another peer's [`MAX_RELAY_SESSIONS_PER_CLIENT`] quota.
 pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 
-/// Pre-decrypt control-plane (`GeneveKind::Disco { control: true }`) token-bucket limits protecting
-/// X25519 `disco::open` from unauthenticated UDP floods targeting active VNIs (`[H-04]`, `[M-10]`).
+/// Control-plane (`GeneveKind::Disco { control: true }`) token-bucket limits (`[H-04]`, `[D-M01]`):
+/// - `GLOBAL_PRE_AEAD_*` & `SESSION_PRE_AEAD_*` bound cached-`SalsaBox` Poly1305 MAC checks per VNI
+///   without touching `client_ctrl_buckets` on unauthenticated/spoofed cleartext `sender_pub`.
+/// - `CLIENT_CTRL_*`, `SESSION_CTRL_*`, and `GLOBAL_CTRL_*` apply strictly AFTER AEAD verification
+///   proves the sender holds `sender_pub`'s private key, preventing cross-peer bucket starvation.
+const GLOBAL_PRE_AEAD_BURST: u32 = 4096;
+const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 2048;
+const SESSION_PRE_AEAD_BURST: u32 = 64;
+const SESSION_PRE_AEAD_REFILL_PER_SEC: u32 = 32;
 const GLOBAL_CTRL_BURST: u32 = 1024;
 const GLOBAL_CTRL_REFILL_PER_SEC: u32 = 512;
 const CLIENT_CTRL_BURST: u32 = 48;
@@ -169,6 +176,7 @@ struct RelaySession {
     slots: [ClientSlot; 2],
     steady_state_lifetime: Duration,
     expires_at: Instant,
+    pre_aead_bucket: TokenBucket,
     ctrl_bucket: TokenBucket,
 }
 
@@ -202,6 +210,7 @@ struct RelayServerState {
     sessions_by_vni: HashMap<u32, RelaySession>,
     client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
+    global_pre_aead_bucket: TokenBucket,
     global_ctrl_bucket: TokenBucket,
 }
 
@@ -214,6 +223,11 @@ impl RelayServerState {
             sessions_by_vni: HashMap::new(),
             client_ctrl_buckets: HashMap::new(),
             disco_boxes: HashMap::new(),
+            global_pre_aead_bucket: TokenBucket::new(
+                GLOBAL_PRE_AEAD_BURST,
+                GLOBAL_PRE_AEAD_REFILL_PER_SEC,
+                now,
+            ),
             global_ctrl_bucket: TokenBucket::new(
                 GLOBAL_CTRL_BURST,
                 GLOBAL_CTRL_REFILL_PER_SEC,
@@ -493,6 +507,11 @@ impl UdpRelayServer {
             slots: [ClientSlot::new(a, b), ClientSlot::new(b, a)],
             steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
             expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
+            pre_aead_bucket: TokenBucket::new(
+                SESSION_PRE_AEAD_BURST,
+                SESSION_PRE_AEAD_REFILL_PER_SEC,
+                now,
+            ),
             ctrl_bucket: TokenBucket::new(SESSION_CTRL_BURST, SESSION_CTRL_REFILL_PER_SEC, now),
         };
         st.sessions_by_vni.insert(vni, session);
@@ -641,6 +660,25 @@ impl UdpRelayServer {
             if !sess.involves(&claimed_sender) {
                 return;
             }
+            if !sess.pre_aead_bucket.try_take(now) || !st.global_pre_aead_bucket.try_take(now) {
+                return;
+            }
+            Arc::clone(st.disco_boxes.entry(claimed_sender).or_insert_with(|| {
+                Arc::new(disco::precompute_box(&self.our_disco, &claimed_sender))
+            }))
+        };
+
+        // Verify AEAD BEFORE charging `client_ctrl_buckets` (`[D-M01]`) so an attacker sharing a
+        // VNI with `victim` cannot spoof cleartext `sender_pub = victim` to drain `victim`'s quota.
+        let msg = match disco::open_with_box(&cached_box, inner) {
+            Ok(msg) => msg,
+            Err(_) => return,
+        };
+        {
+            let mut st = lock_state(&self.state);
+            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                return;
+            };
             if !sess.ctrl_bucket.try_take(now) {
                 return;
             }
@@ -654,15 +692,7 @@ impl UdpRelayServer {
             if !client_ok || !st.global_ctrl_bucket.try_take(now) {
                 return;
             }
-            Arc::clone(st.disco_boxes.entry(claimed_sender).or_insert_with(|| {
-                Arc::new(disco::precompute_box(&self.our_disco, &claimed_sender))
-            }))
-        };
-
-        let msg = match disco::open_with_box(&cached_box, inner) {
-            Ok(msg) => msg,
-            Err(_) => return,
-        };
+        }
         match msg {
             Inbound::BindUdpRelayEndpoint { sender, common } => {
                 if common.vni != vni || common.generation == 0 {
@@ -675,6 +705,7 @@ impl UdpRelayServer {
                     };
                     if sess.expires_at <= now {
                         st.sessions_by_vni.remove(&vni);
+                        st.prune_aux_tables();
                         return;
                     }
                     let Some(idx) = sess.slot_index(&sender) else {
@@ -750,6 +781,7 @@ impl UdpRelayServer {
                 };
                 if sess.expires_at <= now {
                     st.sessions_by_vni.remove(&vni);
+                    st.prune_aux_tables();
                     return;
                 }
                 let Some(idx) = sess.slot_index(&sender) else {
@@ -1737,5 +1769,57 @@ mod tests {
             .expect("honest client must NOT be starved by another client's control flood")
             .unwrap();
         assert!(n > 20);
+
+        // [D-M01] Attacker sharing a VNI with `honest_a` spoofs `sender_pub = honest_a` on 120
+        // corrupted control frames; `honest_a`'s `client_ctrl_buckets` must NOT be drained so
+        // `honest_a` can still bind a brand-new VNI with `honest_b`.
+        let shared_ep = srv
+            .allocate_endpoint([attacker.public_key(), honest_a.public_key()])
+            .expect("shared VNI");
+        let spoof_template = disco::seal_relay_bind(
+            &honest_a,
+            &srv_key.public_key(),
+            RelayHandshakeCommon {
+                vni: shared_ep.vni,
+                generation: 1,
+                remote_key: attacker.public_key(),
+                challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap();
+        let mut spoof_wire = disco::geneve_encap_disco(shared_ep.vni, true, &spoof_template);
+        let slast = spoof_wire.len() - 1;
+        spoof_wire[slast] ^= 0xa5;
+        for _ in 0..120 {
+            flood_sock.send_to(&spoof_wire, relay_local).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let honest_ep2 = srv
+            .allocate_endpoint([honest_a.public_key(), honest_b.public_key()])
+            .expect("second honest VNI");
+        let honest_bind2 = disco::seal_relay_bind(
+            &honest_a,
+            &srv_key.public_key(),
+            RelayHandshakeCommon {
+                vni: honest_ep2.vni,
+                generation: 2,
+                remote_key: honest_b.public_key(),
+                challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap();
+        honest_sock
+            .send_to(
+                &disco::geneve_encap_disco(honest_ep2.vni, true, &honest_bind2),
+                relay_local,
+            )
+            .await
+            .unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(1), honest_sock.recv_from(&mut buf))
+            .await
+            .expect("spoofed victim sender_pub must not starve victim client_ctrl_buckets")
+            .unwrap();
+        assert!(n2 > 20);
     }
 }

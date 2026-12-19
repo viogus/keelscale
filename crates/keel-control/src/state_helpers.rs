@@ -41,30 +41,57 @@ const MAX_HOSTINFO_STR_BYTES: usize = 128;
 pub(crate) const UNSTREAMED_EPHEMERAL_TTL_SECS: i64 = 60;
 const MAP_UPDATE_BURST_MILLITOKENS: u64 = 16_000;
 const MAP_UPDATE_REFILL_PER_SEC: u64 = 4;
+const MAP_STREAM_OPEN_BURST_MILLITOKENS: u64 = 12_000;
+const MAP_STREAM_OPEN_REFILL_PER_SEC: u64 = 2;
 
 pub(crate) struct NodeMapRateBucket {
     millitokens: u64,
+    stream_open_mt: u64,
     last_refill: Instant,
 }
 
 impl NodeMapRateBucket {
-    pub(crate) fn try_acquire(&mut self, now: Instant) -> bool {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            millitokens: MAP_UPDATE_BURST_MILLITOKENS,
+            stream_open_mt: MAP_STREAM_OPEN_BURST_MILLITOKENS,
+            last_refill: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
         let elapsed_ms = now
             .saturating_duration_since(self.last_refill)
             .as_millis()
             .min(60_000) as u64;
         if elapsed_ms > 0 {
-            let added = elapsed_ms.saturating_mul(MAP_UPDATE_REFILL_PER_SEC);
             self.millitokens = self
                 .millitokens
-                .saturating_add(added)
+                .saturating_add(elapsed_ms.saturating_mul(MAP_UPDATE_REFILL_PER_SEC))
                 .min(MAP_UPDATE_BURST_MILLITOKENS);
+            self.stream_open_mt = self
+                .stream_open_mt
+                .saturating_add(elapsed_ms.saturating_mul(MAP_STREAM_OPEN_REFILL_PER_SEC))
+                .min(MAP_STREAM_OPEN_BURST_MILLITOKENS);
             self.last_refill = now;
         }
+    }
+
+    pub(crate) fn try_acquire(&mut self, now: Instant) -> bool {
+        self.refill(now);
         if self.millitokens < 1000 {
             return false;
         }
         self.millitokens -= 1000;
+        true
+    }
+
+    pub(crate) fn try_acquire_stream_open(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        if self.stream_open_mt < 1000 {
+            return false;
+        }
+        self.stream_open_mt -= 1000;
         true
     }
 }
@@ -180,14 +207,17 @@ pub(crate) struct InnerState {
 
 impl InnerState {
     pub(crate) fn allow_map_mutation(&mut self, node_id: i64, now: Instant) -> bool {
-        let bucket = self
-            .map_update_buckets
+        self.map_update_buckets
             .entry(node_id)
-            .or_insert(NodeMapRateBucket {
-                millitokens: MAP_UPDATE_BURST_MILLITOKENS,
-                last_refill: now,
-            });
-        bucket.try_acquire(now)
+            .or_insert_with(|| NodeMapRateBucket::new(now))
+            .try_acquire(now)
+    }
+
+    pub(crate) fn allow_map_stream_open(&mut self, node_id: i64, now: Instant) -> bool {
+        self.map_update_buckets
+            .entry(node_id)
+            .or_insert_with(|| NodeMapRateBucket::new(now))
+            .try_acquire_stream_open(now)
     }
 }
 
@@ -454,16 +484,19 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr) -> bool {
         }
         std::net::IpAddr::V6(v6) => {
             let seg = v6.segments();
-            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             !(v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
                 || is_nat64
                 || is_v4_compat
-                || is_ts_ula)
+                || is_ts_ula
+                || is_aws_imds_v6)
         }
     }
 }
