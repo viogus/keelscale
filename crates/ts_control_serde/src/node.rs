@@ -51,8 +51,8 @@ pub struct StableNodeId<'a>(#[serde(borrow)] pub &'a str);
 /// semantics untouched. The path-qualified `ts_capability::node::Map` rule is required because the
 /// `cap_map` field is written with that full path — a bare `Map` token would not match it.
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    ts_capability::node::Map => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec      => #[serde(default, deserialize_with = "crate::util::node_vec_null_to_default")],
+    ts_capability::node::Map => #[serde(default, deserialize_with = "crate::util::node_cap_map_null_to_default")],
 )]
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -110,7 +110,11 @@ pub struct Node<'a> {
     /// As of [`CapabilityVersion::V112`], this may be null/undefined on the wire to indicate the
     /// value is the same as [`Node::addresses`]. Once deserialized, it must always be populated,
     /// even if those values are identical to [`Node::addresses`].
-    #[serde(rename = "AllowedIPs")]
+    #[serde(
+        rename = "AllowedIPs",
+        default,
+        deserialize_with = "crate::util::node_opt_allowed_ips"
+    )]
     pub allowed_ips: Option<Vec<ipnet::IpNet>>,
     /// IP addresses/ports that this node can be reached directly on.
     ///
@@ -167,7 +171,7 @@ pub struct Node<'a> {
     /// - `tag:prod`
     /// - `tag:database`
     /// - `tag:lab-1`
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "crate::util::node_opt_small_vec")]
     pub tags: Option<Vec<&'a str>>,
 
     /// The routes from [`Node::allowed_ips`] that this node is currently the primary subnet router

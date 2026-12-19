@@ -65,6 +65,49 @@ pub(crate) fn standby_exit_host_routes(
     Some(routes)
 }
 
+/// Configure `device` to downgrade `table 5280` in-place to standby exit kill-switch rules when
+/// shutting down during a live rebuild or failed startup abort (`[H-04]`).
+pub(crate) fn configure_device_standby_on_shutdown(
+    device: &keelscale_engine::Device,
+    args: &DaemonArgs,
+    prefs: Option<&PersistedPrefs>,
+) {
+    let plan = prefs
+        .and_then(|p| standby_exit_host_routes(args, p))
+        .map(|r| {
+            (
+                r.if_name,
+                r.exit_node_allow_lan_access,
+                r.local_subnets,
+                r.local_subnets_v6,
+            )
+        });
+    device.set_preserve_exit_killswitch_on_shutdown(plan);
+}
+
+/// Choose the standby exit-guard preferences to keep armed across `shutdown_device` during a
+/// live rebuild: prefer `next_prefs` if it enables an exit node; otherwise preserve `prev_prefs`'s
+/// exit kill-switch until `next_prefs` actually reaches `Running` (so a failed rebuild that rolls
+/// back to `prev_prefs` never opens an unencrypted leak window) (`[H-04]`).
+pub(crate) fn transition_standby_prefs(
+    prev_running_exit: Option<(&str, bool, &[ipnet::IpNet])>,
+    next_prefs: &PersistedPrefs,
+) -> Option<PersistedPrefs> {
+    if !next_prefs.advertise_exit_node && next_prefs.exit_node.is_some() {
+        let mut p = next_prefs.clone();
+        p.want_running = true;
+        return Some(p);
+    }
+    let (prev_exit, prev_allow_lan, prev_routes) = prev_running_exit?;
+    let mut p = next_prefs.clone();
+    p.want_running = true;
+    p.advertise_exit_node = false;
+    p.exit_node = Some(prev_exit.to_owned());
+    p.exit_node_allow_lan_access = prev_allow_lan;
+    p.advertise_routes = prev_routes.to_vec();
+    Some(p)
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(crate) struct DaemonExitGuard {

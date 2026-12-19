@@ -139,6 +139,7 @@ pub(crate) async fn serve(
     filter_rx: LiveFilterRx,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
+    exit_proxy: Option<ts_forwarder::ProxyConfig>,
 ) {
     use std::net::Ipv4Addr;
 
@@ -188,6 +189,7 @@ pub(crate) async fn serve(
         let channel = OverlayChannel::Ready(channel.clone());
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
+        let exit_proxy = exit_proxy.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _peer_guard = peer_guard;
@@ -200,6 +202,8 @@ pub(crate) async fn serve(
                     &filter_rx,
                     forward_exit_egress,
                     host_resolver,
+                    exit_proxy.as_ref(),
+                    Some(port),
                 ),
             )
             .await
@@ -220,7 +224,7 @@ pub(crate) async fn serve_host(
     filter_rx: LiveFilterRx,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
-    exit_proxy_active: bool,
+    exit_proxy: Option<ts_forwarder::ProxyConfig>,
 ) {
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -258,18 +262,18 @@ pub(crate) async fn serve_host(
             continue;
         };
 
-        let channel = if exit_proxy_active {
-            // When `exit_proxy` is active, never route peerAPI DoH over raw `TunHost` sockets;
-            // route through the `Forwarder` netstack so egress uses the configured proxy (`[H-10]`).
-            OverlayChannel::Lazy(channel.clone())
-        } else {
-            match bind_addr {
-                SocketAddr::V4(v4) => OverlayChannel::TunHost(*v4.ip()),
-                SocketAddr::V6(_) => OverlayChannel::Lazy(channel.clone()),
-            }
+        // Keep `OverlayChannel::TunHost` on IPv4 binds even when `exit_proxy` is configured:
+        // `ForwarderActor`'s netstack has no self tailnet IPv4 and never loops self-originated
+        // dials through `PortGate` (`[H-01]`). `peerapi_doh::resolve` tunnels non-overlay DNS/DoH
+        // hops directly through `ProxyExitDialer` while forbidding raw `UnderlayHost` sockets.
+        let channel = match bind_addr {
+            SocketAddr::V4(v4) => OverlayChannel::TunHost(*v4.ip()),
+            SocketAddr::V6(_) => OverlayChannel::Lazy(channel.clone()),
         };
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
+        let exit_proxy = exit_proxy.clone();
+        let expected_port = bind_addr.port();
         tokio::spawn(async move {
             let _permit = permit;
             let _peer_guard = peer_guard;
@@ -282,6 +286,8 @@ pub(crate) async fn serve_host(
                     &filter_rx,
                     forward_exit_egress,
                     host_resolver,
+                    exit_proxy.as_ref(),
+                    Some(expected_port),
                 ),
             )
             .await
@@ -306,6 +312,8 @@ async fn route_conn<S: PeerStream>(
     filter_rx: &LiveFilterRx,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
+    exit_proxy: Option<&ts_forwarder::ProxyConfig>,
+    expected_port: Option<u16>,
 ) -> std::io::Result<()> {
     let (seed, header_end) = match timeout(HEADER_READ_TIMEOUT, read_headers(&mut stream))
         .await
@@ -331,7 +339,7 @@ async fn route_conn<S: PeerStream>(
 
     // Validate the request as a genuine peerAPI call (no browser Referer/Origin; Host is `peer` or a
     // self address) BEFORE dispatch, guarding against DNS-rebinding / cross-origin drive-by.
-    let valid = validate_peerapi_request(&req, &view_rx.borrow());
+    let valid = validate_peerapi_request_for_port(&req, &view_rx.borrow(), expected_port);
     if !valid {
         tracing::debug!(
             peer = %stream.peer_remote_addr(),
@@ -349,6 +357,7 @@ async fn route_conn<S: PeerStream>(
         filter_rx,
         forward_exit_egress,
         host_resolver,
+        exit_proxy,
     )
     .await
 }
@@ -381,13 +390,25 @@ async fn read_headers<S: tokio::io::AsyncRead + Unpin>(
 }
 
 fn is_self_address(view: &DnsView, addr: std::net::IpAddr) -> bool {
+    if addr.is_unspecified() {
+        return false;
+    }
     view.self_node.as_ref().is_some_and(|n| {
         std::net::IpAddr::from(n.tailnet_address.ipv4.addr()) == addr
             || std::net::IpAddr::from(n.tailnet_address.ipv6.addr()) == addr
     })
 }
 
+#[cfg(test)]
 fn validate_peerapi_request(req: &httparse::Request<'_, '_>, view: &DnsView) -> bool {
+    validate_peerapi_request_for_port(req, view, None)
+}
+
+fn validate_peerapi_request_for_port(
+    req: &httparse::Request<'_, '_>,
+    view: &DnsView,
+    expected_port: Option<u16>,
+) -> bool {
     // Inspect raw header names and bytes directly (`[M-17]`):
     // 1. Reject ANY `Referer`, `Origin`, or `Sec-Fetch-*` browser header regardless of value
     //    (even empty, duplicate, or invalid UTF-8 bytes that `std::str::from_utf8` would skip).
@@ -418,9 +439,9 @@ fn validate_peerapi_request(req: &httparse::Request<'_, '_>, view: &DnsView) -> 
     }
     match host_val {
         Some("peer") => true,
-        Some(host) => host
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|sa| is_self_address(view, sa.ip())),
+        Some(host) => host.parse::<std::net::SocketAddr>().is_ok_and(|sa| {
+            is_self_address(view, sa.ip()) && expected_port.is_none_or(|p| sa.port() == p)
+        }),
         None => false,
     }
 }

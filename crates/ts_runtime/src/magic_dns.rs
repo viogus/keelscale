@@ -208,17 +208,14 @@ pub(crate) struct DnsView {
     /// resolvers.
     pub(crate) host_fallback_resolvers: Vec<DnsResolver>,
     /// Whether peer-advertised subnet routes are accepted on this node (`Env::accept_routes`).
-    #[cfg(feature = "tun")]
     pub(crate) accept_routes: bool,
     /// Whether an exit node is currently configured (`Env::exit_node().is_some()`), independent of
     /// whether that peer is online or exposes peerAPI DoH. Used to keep DNS fail-closed inside
     /// the overlay/kill-switch whenever an exit node is selected.
-    #[cfg(feature = "tun")]
     pub(crate) exit_node_configured: bool,
     /// `true` when `exit_node_configured` is `true` yet no peer currently advertises an approved
     /// IPv4 default route (`/0`). Forces recursive DNS queries to fail closed (`SERVFAIL`) rather
     /// than emitting unmarked host traffic into the main routing table or a non-exit peer.
-    #[cfg(feature = "tun")]
     pub(crate) exit_node_unsatisfied: bool,
     /// Active tailnet IPv4 bound on the OS TUN interface (`keel0`), used as the explicit local bind
     /// address for unmarked overlay/exit-node DNS & DoH host sockets.
@@ -226,21 +223,13 @@ pub(crate) struct DnsView {
     pub(crate) tun_overlay_bind_v4: Option<Ipv4Addr>,
     /// Locally advertised private LAN IPv4 subnets excluded from overlay routing (mirrors Linux
     /// `table 5280` `RTN_THROW` exceptions).
-    #[cfg(feature = "tun")]
     pub(crate) local_subnets_v4: Vec<ipnet::Ipv4Net>,
 }
 
 impl DnsView {
     #[inline]
     fn is_exit_node_configured(&self) -> bool {
-        #[cfg(feature = "tun")]
-        {
-            self.exit_node_configured
-        }
-        #[cfg(not(feature = "tun"))]
-        {
-            false
-        }
+        self.exit_node_configured
     }
 
     /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
@@ -357,6 +346,9 @@ impl DnsView {
 
     /// Find the node (peer or self) that owns the tailnet IP `ip`.
     fn node_by_ip(&self, ip: IpAddr) -> Option<Node> {
+        if ip.is_unspecified() {
+            return None;
+        }
         if let Some(node) = self
             .peers
             .as_ref()
@@ -456,7 +448,6 @@ impl DnsView {
     }
 }
 
-#[cfg(feature = "tun")]
 fn overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
     peers.peers().values().any(|peer| {
         let is_peer_v4_host = |net: &ipnet::IpNet| {
@@ -629,7 +620,6 @@ impl UpstreamTarget {
     }
 }
 
-#[cfg(feature = "tun")]
 pub(crate) fn peer_satisfies_exit_v4(
     peer: &Node,
     accept_routes: bool,
@@ -1344,6 +1334,26 @@ pub(crate) fn forward_plan(
 ) -> RecursivePlan {
     if recursive {
         recursive_plan(view, upstreams)
+    } else if view.exit_node_configured && view.exit_node_unsatisfied {
+        // `[M-17]`: When an exit node is configured on ANY platform (Linux, macOS, FreeBSD, or
+        // userspace) and is currently unsatisfied, block non-recursive split-DNS queries aimed at
+        // public/off-tunnel resolvers so DNS cannot leak outside the unsatisfied exit tunnel. Only
+        // explicit split-DNS resolvers on attached LAN subnets or active non-exit overlay routes
+        // remain reachable.
+        let allowed = upstreams
+            .into_iter()
+            .filter(|target| match target {
+                UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
+                    let ip = *v4.ip();
+                    view.local_subnets_v4.iter().any(|net| net.contains(&ip))
+                        || view.peers.as_ref().is_some_and(|peers| {
+                            overlay_routed_by_peers_v4(peers, view.accept_routes, ip)
+                        })
+                }
+                _ => false,
+            })
+            .collect();
+        RecursivePlan::Upstreams(allowed)
     } else {
         RecursivePlan::Upstreams(upstreams)
     }
@@ -1740,11 +1750,13 @@ impl Actor for MagicDnsActor {
         // is preserved, while `accept_dns` is re-read live from `Env` on every rebuild (it is
         // runtime-settable). The seed value is moot — no query is served before the first
         // StateUpdate — but seeding it keeps the pre-update view internally consistent.
-        let (view_tx, view_rx) = watch::channel(Arc::new(DnsView {
+        let mut seed_view = DnsView {
             enable_ipv6: env.enable_ipv6,
             accept_dns: env.accept_dns(),
             ..DnsView::default()
-        }));
+        };
+        refresh_routing_fields(&env, &mut seed_view, None);
+        let (view_tx, view_rx) = watch::channel(Arc::new(seed_view));
 
         let mut joinset = JoinSet::new();
         let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_FORWARDS));
@@ -1782,6 +1794,7 @@ impl Actor for MagicDnsActor {
                 filter_rx,
                 forward_exit_egress,
                 env.exit_host_resolver(),
+                env.exit_proxy.clone(),
             ));
         }
 
@@ -1921,6 +1934,45 @@ impl Message<Query> for MagicDnsActor {
     }
 }
 
+fn local_private_subnets_v4(locally_advertised: &[ipnet::IpNet]) -> Vec<ipnet::Ipv4Net> {
+    let mut out = Vec::new();
+    for route in locally_advertised {
+        let route = route.trunc();
+        if ts_control::is_forbidden_non_exit_prefix(&route) {
+            continue;
+        }
+        if let ipnet::IpNet::V4(v4) = route
+            && v4.prefix_len() >= 8
+            && v4.network().is_private()
+            && v4.broadcast().is_private()
+            && !out.contains(&v4)
+        {
+            out.push(v4);
+        }
+    }
+    out
+}
+
+fn refresh_routing_fields(env: &Env, next: &mut DnsView, active_node_known: Option<bool>) {
+    next.accept_routes = env.accept_routes();
+    next.exit_node_configured = env.exit_node().is_some();
+    next.local_subnets_v4 = local_private_subnets_v4(&env.advertised_routes());
+    next.exit_node_unsatisfied = if !next.exit_node_configured {
+        false
+    } else if let Some(has_active) = active_node_known {
+        !has_active
+    } else {
+        !next.peers.as_ref().is_some_and(|peers| {
+            let Some(id) = env.resolve_exit_node(peers.peers().values()) else {
+                return false;
+            };
+            peers.peers().values().any(|peer| {
+                peer.stable_id == id && peer_satisfies_exit_v4(peer, next.accept_routes, &id)
+            })
+        })
+    };
+}
+
 impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
     type Reply = ();
 
@@ -1932,6 +1984,7 @@ impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
         // Re-read the live accept-dns cell on every rebuild (it is runtime-settable via
         // `Device::set_accept_dns`); `enable_ipv6` is preserved from the seed (set once at spawn).
         let accept_dns = self.env.accept_dns();
+        let env = self.env.clone();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             // Most responses are deltas that carry neither the DNS config nor the self node; keep
@@ -1945,6 +1998,7 @@ impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
                 next.self_node = Some(node.clone());
             }
             next.accept_dns = accept_dns;
+            refresh_routing_fields(&env, &mut next, None);
             *view = Arc::new(next);
         });
     }
@@ -1958,10 +2012,12 @@ impl Message<Arc<PeerState>> for MagicDnsActor {
         // `RepublishState` that lands here, so this is the path that re-applies the gate after a
         // runtime toggle (covers the netstack responder AND the peerAPI DoH server sharing the view).
         let accept_dns = self.env.accept_dns();
+        let env = self.env.clone();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             next.peers = Some(state.peers.clone());
             next.accept_dns = accept_dns;
+            refresh_routing_fields(&env, &mut next, None);
             *view = Arc::new(next);
         });
     }
@@ -1980,9 +2036,12 @@ impl Message<crate::route_updater::ActiveExitNode> for MagicDnsActor {
         // the address here — once, from the route updater's authoritative selection — means the
         // serve loop never re-resolves the selector.
         let exit_doh = active.node.as_ref().and_then(|n| n.peerapi_doh_addr());
+        let has_active = active.node.is_some();
+        let env = self.env.clone();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             next.exit_doh = exit_doh;
+            refresh_routing_fields(&env, &mut next, Some(has_active));
             *view = Arc::new(next);
         });
     }

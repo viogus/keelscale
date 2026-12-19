@@ -266,9 +266,9 @@ mod endpoint_serde {
 /// token would NOT match it (the field is written with its full path), which is why each alias
 /// spelling that appears on the struct needs its own rule.
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    ts_packetfilter::wire::Map => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec      => #[serde(default, deserialize_with = "crate::util::netmap_vec_null_to_default")],
+    BTreeMap => #[serde(default, deserialize_with = "crate::util::netmap_btreemap_null_to_default")],
+    ts_packetfilter::wire::Map => #[serde(default, deserialize_with = "crate::util::bounded_packet_filter_map")],
 )]
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -327,14 +327,17 @@ pub struct MapResponse<'a> {
     /// values in this field.
     ///
     /// This list will always be sorted by [`Node::id`] in ascending order.
+    #[serde(borrow, default, deserialize_with = "crate::util::netmap_opt_peers")]
     pub peers: Option<Vec<Node<'a>>>,
     /// The Tailscale nodes in the Tailnet that have changed or been added since the last
     /// [`MapResponse`] sent to this node. Do not use this field if [`MapResponse::peers`] is
     /// populated.
     ///
     /// This list will always be sorted by [`Node::id`] in ascending order.
+    #[serde(borrow, default, deserialize_with = "crate::util::netmap_opt_peers")]
     pub peers_changed: Option<Vec<Node<'a>>>,
     /// IDs of Tailscale nodes that are no longer in the peer list for the Tailnet.
+    #[serde(default, deserialize_with = "crate::util::netmap_opt_peer_ids")]
     pub peers_removed: Option<Vec<NodeId>>,
 
     /// If present, the indicated nodes have changed.
@@ -387,7 +390,11 @@ pub struct MapResponse<'a> {
     ///
     /// See [`packet_filters`][MapResponse::packet_filters] for the newer way to send
     /// `packet_filter` updates.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::netmap_opt_packet_filter"
+    )]
     pub packet_filter: Option<ts_packetfilter::wire::Ruleset<'a>>,
 
     /// `packet_filters` encodes incremental packet filter updates to the client
@@ -423,7 +430,7 @@ pub struct MapResponse<'a> {
     /// `Some([])` clears prior control health warnings, and `Some([...])` replaces the control
     /// health warnings with the supplied list. Either this or
     /// [`display_messages`][MapResponse::display_messages] is set, but not both.
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "crate::util::node_opt_small_vec")]
     pub health: Option<Vec<Cow<'a, str>>>,
 
     /// Structured health/display messages from the control plane (Go capver 117).
@@ -544,10 +551,11 @@ pub struct PeerChange<'a> {
     pub cap: Option<CapabilityVersion>,
 
     /// If present, the node's capability map has changed.
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "crate::util::node_opt_cap_map")]
     pub cap_map: Option<ts_capability::node::Map<'a>>,
 
     /// If present, the node's UDP endpoints have changed to the new value.
+    #[serde(default, deserialize_with = "crate::util::node_opt_slice")]
     pub endpoints: Option<Vec<SocketAddr>>,
 
     /// If present, the node's wireguard public key has changed.

@@ -10,12 +10,11 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use chrono::Utc;
-use ipnet::IpNet;
-use ring::rand::{SecureRandom as _, SystemRandom};
+use ring::rand::SystemRandom;
 use tokio::sync::{Notify, mpsc, watch};
 use ts_keys::{MachinePublicKey, NodePublicKey};
 
@@ -29,16 +28,20 @@ use super::{
     },
     policy::{CompiledTailnetPolicy, PolicyNode, compile_policy},
     state_helpers::{
-        InnerState, MAX_ACTIVE_DYN_NODES_PER_BOOTSTRAP_KEY, MAX_ACTIVE_DYN_NODES_PER_MACHINE_KEY,
-        MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, PendingHaProbe,
-        UNSTREAMED_EPHEMERAL_TTL_SECS, allocate_dynamic_ipv4, allocate_dynamic_ipv6,
-        allocate_next_node_id, apply_hostinfo_to_record, bootstrap_key_allows_node_key,
-        bootstrap_principal_matches_record, build_persisted_state,
-        build_persisted_state_from_nodes, build_persisted_state_with_override, build_wire_node,
-        bump_revision, bump_revision_for_node, commit_cand_onto_live, commit_map_fields_onto_live,
-        elect_primary_routes, filter_advertised_routes_for_record, match_bootstrap_key,
+        FastMapOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES,
+        MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS,
+        allocate_dynamic_ipv4, allocate_dynamic_ipv6, allocate_next_node_id,
+        apply_hostinfo_to_record, bootstrap_key_allows_node_key,
+        bootstrap_principal_matches_record, build_map_response_checked_inner,
+        build_persisted_state, build_persisted_state_from_nodes,
+        build_persisted_state_with_override, bump_revision, bump_revision_for_node,
+        check_dyn_active_quotas, clear_ha_probe_state, commit_cand_onto_live,
+        commit_map_fields_onto_live, elect_primary_routes, evict_stream_signal,
+        filter_advertised_routes_for_record, match_bootstrap_key_digest,
         reap_stale_unstreamed_ephemerals, recompute_derived, remaining_dyn_route_budget,
-        resolve_wire_user, router_has_approved_exit_route, unique_node_name,
+        resolve_wire_user, router_has_approved_exit_route, select_expired_dyn_eviction,
+        sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
+        try_open_map_session_fast, try_register_existing_fast, unique_node_name,
         update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
@@ -88,6 +91,8 @@ pub struct ControlState {
     state_path: Option<PathBuf>,
     persist_healthy: AtomicBool,
     auth_keys_healthy: AtomicBool,
+    reload_in_flight: AtomicBool,
+    pending_reloads: std::sync::atomic::AtomicUsize,
     rng: SystemRandom,
 }
 
@@ -99,6 +104,8 @@ pub struct MapSessionGuard {
     node_key: NodePublicKey,
     client_machine_key: MachinePublicKey,
     stream_id: u64,
+    cancel_rx: watch::Receiver<bool>,
+    dropped_flag: Arc<AtomicBool>,
 }
 
 impl MapSessionGuard {
@@ -113,10 +120,19 @@ impl MapSessionGuard {
     pub fn client_machine_key(&self) -> MachinePublicKey {
         self.client_machine_key
     }
+
+    pub fn cancelled_rx(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+
+    pub fn dropped_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dropped_flag)
+    }
 }
 
 impl Drop for MapSessionGuard {
     fn drop(&mut self) {
+        self.dropped_flag.store(true, Ordering::Release);
         self.state
             .close_map_session(self.node_id, self.node_key, self.stream_id);
     }
@@ -367,7 +383,9 @@ impl ControlState {
             unhealthy_routers: HashSet::new(),
             pending_ha_probes: HashMap::new(),
             last_ha_probe_sent: HashMap::new(),
+            ha_probe_cursor: 0,
             stream_ping_senders: BTreeMap::new(),
+            stream_cancels: BTreeMap::new(),
             map_update_buckets: HashMap::new(),
             register_machine_buckets: HashMap::new(),
             register_bk_buckets: HashMap::new(),
@@ -395,6 +413,8 @@ impl ControlState {
             state_path,
             persist_healthy: AtomicBool::new(true),
             auth_keys_healthy: AtomicBool::new(true),
+            reload_in_flight: AtomicBool::new(false),
+            pending_reloads: std::sync::atomic::AtomicUsize::new(0),
             rng: SystemRandom::new(),
         }))
     }
@@ -474,8 +494,7 @@ impl ControlState {
                 if let Some(nk) = purge_key {
                     rb.key_to_id.remove(&nk);
                     rb.nodes.remove(&id);
-                    rb.unhealthy_routers.remove(&id);
-                    rb.last_ha_probe_sent.remove(&id);
+                    clear_ha_probe_state(&mut rb, id, true);
                     drop(recompute_derived(&mut rb));
                     bump_revision(&mut rb, &self.rev_tx);
                     notify_auth_keys = true;
@@ -525,10 +544,18 @@ impl ControlState {
     /// active Noise/HTTP2 `/machine/map` streams, then push delta/full netmaps to all connected
     /// nodes.
     pub fn reload_manifest(&self, next: ValidatedManifest) -> Result<(), String> {
+        struct ReloadFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for ReloadFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         let _tx = self.lock_write();
         let now = Utc::now();
         let next_arc = Arc::new(next);
         let mut guard = self.lock_inner();
+        self.reload_in_flight.store(true, Ordering::Release);
+        let _reload_guard = ReloadFlagGuard(&self.reload_in_flight);
 
         // Snapshot dynamic nodes (active first, then expired, matching `build_from_loaded_state`)
         // so `bootstrap_keys` enrollments survive `SIGHUP` consistently when their enrolling
@@ -809,6 +836,22 @@ impl ControlState {
         guard
             .stream_ping_senders
             .retain(|_, (nid, _)| id_remap.get(nid).copied() == Some(*nid));
+        let stale_cancel_sids: Vec<u64> = guard
+            .stream_cancels
+            .iter()
+            .filter_map(|(&sid, &(nid, _))| {
+                let keep = id_remap.get(&nid).copied() == Some(nid)
+                    && new_nodes
+                        .get(&nid)
+                        .is_some_and(|n| !n.expired && n.active_stream_ids.contains(&sid));
+                (!keep).then_some(sid)
+            })
+            .collect();
+        for sid in stale_cancel_sids {
+            if let Some((_, tx)) = guard.stream_cancels.remove(&sid) {
+                tx.send_replace(true);
+            }
+        }
         guard
             .unhealthy_routers
             .retain(|nid| id_remap.get(nid).copied() == Some(*nid));
@@ -846,6 +889,14 @@ impl ControlState {
         self: &Arc<Self>,
         next: ValidatedManifest,
     ) -> Result<(), String> {
+        struct PendingReloadGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for PendingReloadGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.pending_reloads.fetch_add(1, Ordering::AcqRel);
+        let _pending = PendingReloadGuard(&self.pending_reloads);
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
@@ -854,6 +905,12 @@ impl ControlState {
                 .map_err(|e| format!("reload_manifest blocking task failed: {e}"))?
         } else {
             self.reload_manifest(next)
+        }
+    }
+
+    async fn yield_for_pending_reload(&self) {
+        if self.pending_reloads.load(Ordering::Acquire) > 0 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -878,15 +935,25 @@ impl ControlState {
         }
         let now = Utc::now();
         let is_past_expiry = req.expiry.is_some_and(|exp| exp <= now);
-        let supplied_auth = req
+        let supplied_auth = match req
             .auth
             .as_ref()
             .map(|a| a.auth_key.trim())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) if s.len() > MAX_REGISTER_AUTH_KEY_BYTES => {
+                return Err(WireRegisterResponse::rejected(
+                    "RegisterRequest auth key exceeds maximum length",
+                ));
+            }
+            other => other,
+        };
+        let supplied_digest = supplied_auth.map(sha256_auth_secret);
 
         let guard = self.lock_inner();
-        let matched_bk = supplied_auth
-            .and_then(|secret| match_bootstrap_key(&guard.manifest, secret))
+        let matched_bk = supplied_digest
+            .as_ref()
+            .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
             .cloned();
 
         if let Some(old_key) = req.old_node_key
@@ -936,13 +1003,22 @@ impl ControlState {
             }
             if orig_rec.expired {
                 if let Some(ref bk) = matched_bk {
-                    if !orig_rec.is_static
-                        && (!bootstrap_principal_matches_record(orig_rec, bk)
-                            || !bootstrap_key_allows_node_key(bk, node_key))
-                    {
-                        return Err(WireRegisterResponse::rejected(
-                            "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
-                        ));
+                    if !orig_rec.is_static {
+                        if !bootstrap_principal_matches_record(orig_rec, bk)
+                            || !bootstrap_key_allows_node_key(bk, node_key)
+                        {
+                            return Err(WireRegisterResponse::rejected(
+                                "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
+                            ));
+                        }
+                        check_dyn_active_quotas(
+                            &guard,
+                            MAX_DYNAMIC_NODES,
+                            bk.digest,
+                            client_machine_key,
+                            Some(existing_id),
+                        )
+                        .map_err(WireRegisterResponse::rejected)?;
                     }
                 } else if !needs_tofu_write {
                     let (uid, login, _) =
@@ -991,6 +1067,16 @@ impl ControlState {
                     "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
                 ));
             }
+            if orig_rec.expired || orig_rec.bootstrap_key_digest != Some(bk.digest) {
+                check_dyn_active_quotas(
+                    &guard,
+                    MAX_DYNAMIC_NODES,
+                    bk.digest,
+                    client_machine_key,
+                    Some(existing_id),
+                )
+                .map_err(WireRegisterResponse::rejected)?;
+            }
             return Ok(PreflightAuth::Dynamic);
         }
 
@@ -1015,23 +1101,20 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: &WireRegisterRequest,
     ) -> bool {
+        let supplied_auth = req
+            .auth
+            .as_ref()
+            .map(|a| a.auth_key.trim())
+            .filter(|s| !s.is_empty());
+        if supplied_auth.is_some_and(|s| s.len() > MAX_REGISTER_AUTH_KEY_BYTES) {
+            return false;
+        }
+        let supplied_digest = supplied_auth.map(sha256_auth_secret);
         let mut guard = self.lock_inner();
-        let is_existing = req
-            .node_key
-            .is_some_and(|nk| guard.key_to_id.contains_key(&nk))
-            || req
-                .old_node_key
-                .is_some_and(|ok| guard.key_to_id.contains_key(&ok));
-        let bk_digest = if is_existing {
-            None
-        } else {
-            req.auth
-                .as_ref()
-                .map(|a| a.auth_key.trim())
-                .filter(|s| !s.is_empty())
-                .and_then(|secret| match_bootstrap_key(&guard.manifest, secret))
-                .map(|bk| bk.digest)
-        };
+        let bk_digest = supplied_digest
+            .as_ref()
+            .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
+            .map(|bk| bk.digest);
         guard.allow_register_rpc(client_machine_key, bk_digest, Instant::now())
     }
 
@@ -1057,6 +1140,20 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: WireRegisterRequest,
     ) -> (WireRegisterResponse, bool) {
+        {
+            let mut guard = self.lock_inner();
+            if let Some(fast) = try_register_existing_fast(
+                &mut guard,
+                &self.rev_tx,
+                self.state_path.is_some(),
+                self.reload_in_flight.load(Ordering::Acquire),
+                client_machine_key,
+                &req,
+            ) {
+                return fast;
+            }
+        }
+        self.yield_for_pending_reload().await;
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
@@ -1109,18 +1206,32 @@ impl ControlState {
             );
         }
 
-        let _tx = self.lock_write();
-        let now = Utc::now();
-        let is_past_expiry = req.expiry.is_some_and(|exp| exp <= now);
-        let supplied_auth = req
+        let supplied_auth = match req
             .auth
             .as_ref()
             .map(|a| a.auth_key.trim())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) if s.len() > MAX_REGISTER_AUTH_KEY_BYTES => {
+                return (
+                    WireRegisterResponse::rejected(
+                        "RegisterRequest auth key exceeds maximum length",
+                    ),
+                    false,
+                );
+            }
+            other => other,
+        };
+        let supplied_digest = supplied_auth.map(sha256_auth_secret);
+
+        let _tx = self.lock_write();
+        let now = Utc::now();
+        let is_past_expiry = req.expiry.is_some_and(|exp| exp <= now);
 
         let mut guard = self.lock_inner();
-        let matched_bk = supplied_auth
-            .and_then(|secret| match_bootstrap_key(&guard.manifest, secret))
+        let matched_bk = supplied_digest
+            .as_ref()
+            .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
             .cloned();
 
         // Reject `OldNodeKey` -> `NodeKey` collisions up-front whenever `old_key` is still active
@@ -1231,6 +1342,7 @@ impl ControlState {
                 if let Some(live) = guard.nodes.get_mut(&existing_id) {
                     commit_cand_onto_live(live, cand);
                 }
+                clear_ha_probe_state(&mut guard, existing_id, true);
                 drop(recompute_derived(&mut guard));
                 bump_revision(&mut guard, &self.rev_tx);
                 drop(guard);
@@ -1244,16 +1356,27 @@ impl ControlState {
             let was_durable_dyn = !cand.is_static && !cand.ephemeral;
             if cand.expired {
                 if let Some(ref bk) = matched_bk {
-                    if !cand.is_static
-                        && (!bootstrap_principal_matches_record(&cand, bk)
-                            || !bootstrap_key_allows_node_key(bk, node_key))
-                    {
-                        return (
-                            WireRegisterResponse::rejected(
-                                "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
-                            ),
-                            false,
-                        );
+                    if !cand.is_static {
+                        if !bootstrap_principal_matches_record(&cand, bk)
+                            || !bootstrap_key_allows_node_key(bk, node_key)
+                        {
+                            return (
+                                WireRegisterResponse::rejected(
+                                    "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
+                                ),
+                                false,
+                            );
+                        }
+                        let _ = reap_stale_unstreamed_ephemerals(&mut guard, now);
+                        if let Err(msg) = check_dyn_active_quotas(
+                            &guard,
+                            MAX_DYNAMIC_NODES,
+                            bk.digest,
+                            client_machine_key,
+                            Some(existing_id),
+                        ) {
+                            return (WireRegisterResponse::rejected(msg), false);
+                        }
                     }
                     cand.expired = false;
                     cand.last_seen = Some(now);
@@ -1432,8 +1555,22 @@ impl ControlState {
                 );
             }
 
+            let orig_was_expired = orig_rec.expired;
+            let orig_bk_digest = orig_rec.bootstrap_key_digest;
             let was_durable_dyn = !orig_rec.ephemeral;
             let mut cand = orig_rec.clone();
+            if orig_was_expired || orig_bk_digest != Some(bk.digest) {
+                let _ = reap_stale_unstreamed_ephemerals(&mut guard, now);
+                if let Err(msg) = check_dyn_active_quotas(
+                    &guard,
+                    MAX_DYNAMIC_NODES,
+                    bk.digest,
+                    client_machine_key,
+                    Some(existing_id),
+                ) {
+                    return (WireRegisterResponse::rejected(msg), false);
+                }
+            }
             cand.node_key = node_key;
             cand.bound_machine_key = Some(client_machine_key);
             cand.bootstrap_key_digest = Some(bk.digest);
@@ -1499,9 +1636,7 @@ impl ControlState {
 
             guard.key_to_id.remove(&old_key);
             guard.key_to_id.insert(node_key, existing_id);
-            guard
-                .stream_ping_senders
-                .retain(|_, (nid, _)| *nid != existing_id);
+            clear_ha_probe_state(&mut guard, existing_id, true);
             if let Some(live) = guard.nodes.get_mut(&existing_id) {
                 live.active_stream_ids.clear();
                 commit_cand_onto_live(live, cand);
@@ -1538,52 +1673,24 @@ impl ControlState {
         // enforcing dynamic node capacity or IPv4 pool limits (`H-4b`).
         let _ = reap_stale_unstreamed_ephemerals(&mut guard, now);
 
-        let active_dyn_count = guard
-            .nodes
-            .values()
-            .filter(|n| !n.is_static && !n.expired)
-            .count();
-        if active_dyn_count >= MAX_DYNAMIC_NODES {
-            return (
-                WireRegisterResponse::rejected("dynamic bootstrap node limit reached"),
-                false,
-            );
+        if let Err(msg) = check_dyn_active_quotas(
+            &guard,
+            MAX_DYNAMIC_NODES,
+            bk.digest,
+            client_machine_key,
+            None,
+        ) {
+            return (WireRegisterResponse::rejected(msg), false);
         }
-        let active_bk_count = guard
-            .nodes
-            .values()
-            .filter(|n| !n.is_static && !n.expired && n.bootstrap_key_digest == Some(bk.digest))
-            .count();
-        if active_bk_count >= MAX_ACTIVE_DYN_NODES_PER_BOOTSTRAP_KEY {
-            return (
-                WireRegisterResponse::rejected("per-bootstrap-key dynamic node limit reached"),
-                false,
-            );
-        }
-        let active_mk_count = guard
-            .nodes
-            .values()
-            .filter(|n| {
-                !n.is_static && !n.expired && n.effective_machine_key() == Some(client_machine_key)
-            })
-            .count();
-        if active_mk_count >= MAX_ACTIVE_DYN_NODES_PER_MACHINE_KEY {
-            return (
-                WireRegisterResponse::rejected("per-machine dynamic node limit reached"),
-                false,
-            );
-        }
-
-        let total_dyn_count = guard.nodes.values().filter(|n| !n.is_static).count();
-        let oldest_expired = guard
-            .nodes
-            .values()
-            .filter(|n| !n.is_static && n.expired)
-            .min_by_key(|n| (n.last_seen, n.created, n.id))
-            .map(|n| (n.id, n.node_key, !n.ephemeral));
-        let mut evict_expired = (total_dyn_count >= MAX_DYNAMIC_NODES)
-            .then_some(oldest_expired)
-            .flatten();
+        let (mut evict_expired, oldest_expired) = match select_expired_dyn_eviction(
+            &guard,
+            MAX_DYNAMIC_NODES,
+            bk.digest,
+            client_machine_key,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => return (WireRegisterResponse::rejected(msg), false),
+        };
 
         let ipv4 = match allocate_dynamic_ipv4(&guard, evict_expired.map(|(id, _, _)| id)) {
             Some(ip) => ip,
@@ -1670,7 +1777,9 @@ impl ControlState {
                 );
             };
             guard = reacquired;
-            if guard.key_to_id.contains_key(&node_key) || guard.nodes.contains_key(&new_id) {
+            if guard.key_to_id.contains_key(&node_key)
+                || (evict_id != Some(new_id) && guard.nodes.contains_key(&new_id))
+            {
                 return (
                     WireRegisterResponse::rejected(
                         "concurrent node registration conflicted during state persistence",
@@ -1682,6 +1791,7 @@ impl ControlState {
         if let Some((eid, enk, _)) = evict_expired {
             guard.key_to_id.remove(&enk);
             guard.nodes.remove(&eid);
+            clear_ha_probe_state(&mut guard, eid, true);
             guard.map_update_buckets.remove(&eid);
         }
         guard.key_to_id.insert(node_key, new_id);
@@ -1737,6 +1847,20 @@ impl ControlState {
         if req.read_only == Some(true) {
             return self.authorize_readonly_map_poll(client_machine_key, &req);
         }
+        {
+            let mut guard = self.lock_inner();
+            if let FastMapOutcome::Done(res) = try_apply_map_update_fast(
+                &mut guard,
+                &self.rev_tx,
+                self.state_path.is_some(),
+                self.reload_in_flight.load(Ordering::Acquire),
+                client_machine_key,
+                &req,
+            ) {
+                return res;
+            }
+        }
+        self.yield_for_pending_reload().await;
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
@@ -1859,6 +1983,38 @@ impl ControlState {
         ),
         MapReject,
     > {
+        {
+            let mut guard = self.lock_inner();
+            if let FastMapOutcome::Done(res) = try_open_map_session_fast(
+                &mut guard,
+                &self.rev_tx,
+                self.state_path.is_some(),
+                self.reload_in_flight.load(Ordering::Acquire),
+                client_machine_key,
+                &req,
+                MAX_MAP_STREAMS_PER_NODE,
+                HARD_MAX_INFLIGHT_STREAMS_PER_NODE,
+                MAX_QUEUED_HA_PINGS_PER_STREAM,
+            ) {
+                return res.map(|(node_id, node_key, stream_id, ping_rx, cancel_rx)| {
+                    let rev_rx = self.rev_tx.subscribe();
+                    (
+                        MapSessionGuard {
+                            state: Arc::clone(self),
+                            node_id,
+                            node_key,
+                            client_machine_key,
+                            stream_id,
+                            cancel_rx,
+                            dropped_flag: Arc::new(AtomicBool::new(false)),
+                        },
+                        ping_rx,
+                        rev_rx,
+                    )
+                });
+            }
+        }
+        self.yield_for_pending_reload().await;
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
@@ -1973,14 +2129,16 @@ impl ControlState {
         if existing_sids.len() >= MAX_MAP_STREAMS_PER_NODE {
             let evict_n = existing_sids.len() + 1 - MAX_MAP_STREAMS_PER_NODE;
             for sid in existing_sids.into_iter().take(evict_n) {
-                guard.stream_ping_senders.remove(&sid);
+                evict_stream_signal(&mut guard, sid);
             }
         }
 
         let (ping_tx, ping_rx) = mpsc::channel(MAX_QUEUED_HA_PINGS_PER_STREAM);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         guard
             .stream_ping_senders
             .insert(stream_id, (node_id, ping_tx));
+        guard.stream_cancels.insert(stream_id, (node_id, cancel_tx));
 
         if !was_online || routes_changed {
             drop(recompute_derived(&mut guard));
@@ -1996,6 +2154,8 @@ impl ControlState {
                 node_key,
                 client_machine_key,
                 stream_id,
+                cancel_rx,
+                dropped_flag: Arc::new(AtomicBool::new(false)),
             },
             ping_rx,
             rev_rx,
@@ -2005,6 +2165,7 @@ impl ControlState {
     fn close_map_session(&self, node_id: i64, expected_node_key: NodePublicKey, stream_id: u64) {
         let mut guard = self.lock_inner();
         guard.stream_ping_senders.remove(&stream_id);
+        guard.stream_cancels.remove(&stream_id);
         let mut went_offline = false;
         let mut remove_ephemeral_key = None;
         if let Some(rec) = guard.nodes.get_mut(&node_id)
@@ -2027,10 +2188,10 @@ impl ControlState {
             guard.key_to_id.remove(&k);
             guard.nodes.remove(&node_id);
             guard.map_update_buckets.remove(&node_id);
+            clear_ha_probe_state(&mut guard, node_id, false);
         }
         if went_offline {
-            guard.unhealthy_routers.remove(&node_id);
-            guard.last_ha_probe_sent.remove(&node_id);
+            clear_ha_probe_state(&mut guard, node_id, false);
             drop(recompute_derived(&mut guard));
             bump_revision(&mut guard, &self.rev_tx);
         }
@@ -2099,221 +2260,22 @@ impl ControlState {
         prev_visible_peers: &mut BTreeSet<i64>,
     ) -> Option<WireMapResponse> {
         let guard = self.lock_inner();
-        let me = guard.nodes.get(&recipient_id)?;
-        if me.expired {
-            return None;
-        }
-        if let Some((exp_nk, exp_mk)) = expected_identity
-            && (me.node_key != exp_nk || me.effective_machine_key() != Some(exp_mk))
-        {
-            return None;
-        }
-        let node_policy = guard
-            .compiled_policy
-            .per_node
-            .get(&recipient_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let self_wire = build_wire_node(&guard, me, true);
-        let mut peers = Vec::with_capacity(node_policy.visible_peer_ids.len());
-        let mut current_visible = BTreeSet::new();
-        for &pid in &node_policy.visible_peer_ids {
-            if pid == recipient_id {
-                continue;
-            }
-            if let Some(peer_rec) = guard.nodes.get(&pid)
-                && !peer_rec.expired
-            {
-                current_visible.insert(pid);
-                peers.push(build_wire_node(&guard, peer_rec, false));
-            }
-        }
-
-        let removed: Vec<i64> = prev_visible_peers
-            .difference(&current_visible)
-            .copied()
-            .collect();
-        *prev_visible_peers = current_visible;
-
-        let (peers_field, peers_removed_field) = if !peers.is_empty() {
-            (
-                Some(peers),
-                if removed.is_empty() {
-                    None
-                } else {
-                    Some(removed)
-                },
-            )
-        } else if !removed.is_empty() {
-            (None, Some(removed))
-        } else {
-            (None, None)
-        };
-
-        Some(WireMapResponse {
-            keep_alive: None,
-            ping_request: None,
-            node: Some(self_wire),
-            derp_map: Some(guard.manifest.wire_derp_map.clone()),
-            peers: peers_field,
-            peers_changed: None,
-            peers_removed: peers_removed_field,
-            online_change: BTreeMap::new(),
-            peer_seen_change: BTreeMap::new(),
-            dns_config: Some(guard.manifest.wire_dns_config.clone()),
-            domain: Some(guard.manifest.raw.domain.clone()),
-            packet_filter: Some(node_policy.packet_filter),
-            user_profiles: guard.manifest.wire_user_profiles.clone(),
-            control_time: Some(Utc::now()),
-            health: Some(Vec::new()),
-        })
+        build_map_response_checked_inner(
+            &guard,
+            recipient_id,
+            expected_identity,
+            prev_visible_peers,
+        )
     }
 
     /// Expire timed-out HA router probes (triggering immediate `PrimaryRoutes` failover), reap
     /// stale unstreamed `ephemeral` registrations, and dispatch fresh `PingRequest` probe IDs.
     pub fn tick_ha_probes(&self) {
-        let now = Instant::now();
-        let utc_now = Utc::now();
-        let mut guard = self.lock_inner();
-        let probe_timeout = Duration::from_secs(guard.manifest.raw.ha_probe_timeout_secs);
-
-        // 0. Reap unstreamed `ephemeral: true` registrations older than 60s (`H-4b`).
-        let reaped_ephemerals = reap_stale_unstreamed_ephemerals(&mut guard, utc_now);
-        if reaped_ephemerals {
-            drop(recompute_derived(&mut guard));
-            bump_revision(&mut guard, &self.rev_tx);
-        }
-
-        // 1. Expire overdue probes and mark silent/frozen routers unhealthy.
-        let mut newly_unhealthy = false;
-        let mut exit_health_changed = false;
-        let expired_tokens: Vec<(String, i64)> = guard
-            .pending_ha_probes
-            .iter()
-            .filter(|(_, p)| now >= p.deadline)
-            .map(|(tok, p)| (tok.clone(), p.node_id))
-            .collect();
-        for (tok, nid) in expired_tokens {
-            guard.pending_ha_probes.remove(&tok);
-            if guard.unhealthy_routers.insert(nid) {
-                tracing::warn!(
-                    node_id = nid,
-                    "HA router missed PingRequest deadline; failing over PrimaryRoutes"
-                );
-                newly_unhealthy = true;
-                exit_health_changed |= router_has_approved_exit_route(&guard, nid);
-            }
-        }
-        if newly_unhealthy {
-            let shifted = elect_primary_routes(&mut guard);
-            if shifted || exit_health_changed {
-                bump_revision(&mut guard, &self.rev_tx);
-            }
-        }
-
-        // 2. Identify online routers participating in any shared subnet route or exit-node pool.
-        let mut route_counts: BTreeMap<IpNet, Vec<i64>> = BTreeMap::new();
-        for rec in guard.nodes.values().filter(|n| !n.expired) {
-            for r in rec.candidate_approved_routes(&guard.manifest) {
-                route_counts.entry(r).or_default().push(rec.id);
-            }
-        }
-        let mut ha_router_ids: BTreeSet<i64> = route_counts
-            .values()
-            .filter(|owners| owners.len() >= 2)
-            .flat_map(|owners| owners.iter().copied())
-            .filter(|id| guard.nodes.get(id).is_some_and(NodeRecord::is_online))
-            .collect();
-        // Keep probing any online router currently marked unhealthy even if sibling routers left
-        // the pool (`owners.len() == 1`), so a sole remaining exit node can recover immediately.
-        for &unhealthy_id in &guard.unhealthy_routers {
-            if guard
-                .nodes
-                .get(&unhealthy_id)
-                .is_some_and(NodeRecord::is_online)
-            {
-                ha_router_ids.insert(unhealthy_id);
-            }
-        }
-
-        if !ha_router_ids.is_empty() && guard.pending_ha_probes.len() < MAX_PENDING_HA_PROBES {
-            let probe_interval = Duration::from_secs(guard.manifest.raw.ha_probe_interval_secs);
-            let mut wedged_streams = Vec::new();
-            let mut wedged_unhealthy = false;
-            let mut wedged_exit_changed = false;
-            for nid in ha_router_ids {
-                if guard.pending_ha_probes.len() >= MAX_PENDING_HA_PROBES {
-                    break;
-                }
-                if guard.pending_ha_probes.values().any(|p| p.node_id == nid) {
-                    continue;
-                }
-                if guard
-                    .last_ha_probe_sent
-                    .get(&nid)
-                    .is_some_and(|last| now.duration_since(*last) < probe_interval)
-                {
-                    continue;
-                }
-                let mut rand_bytes = [0u8; 16];
-                if self.rng.fill(&mut rand_bytes).is_err() {
-                    continue;
-                }
-                let mut token = String::with_capacity(32);
-                for b in rand_bytes {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut token, "{b:02x}");
-                }
-                let mut delivered = false;
-                let mut saw_full = false;
-                for (&sid, (stream_nid, tx)) in &guard.stream_ping_senders {
-                    if *stream_nid == nid {
-                        match tx.try_send(token.clone()) {
-                            Ok(()) => {
-                                delivered = true;
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                wedged_streams.push(sid);
-                                saw_full = true;
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                wedged_streams.push(sid);
-                            }
-                        }
-                    }
-                }
-                if delivered {
-                    guard.last_ha_probe_sent.insert(nid, now);
-                    guard.pending_ha_probes.insert(
-                        token,
-                        PendingHaProbe {
-                            node_id: nid,
-                            deadline: now + probe_timeout,
-                        },
-                    );
-                } else if saw_full && guard.unhealthy_routers.insert(nid) {
-                    tracing::warn!(
-                        node_id = nid,
-                        "HA router map stream ping queue saturated; failing over PrimaryRoutes and closing wedged stream"
-                    );
-                    wedged_unhealthy = true;
-                    wedged_exit_changed |= router_has_approved_exit_route(&guard, nid);
-                }
-            }
-            for sid in wedged_streams {
-                guard.stream_ping_senders.remove(&sid);
-            }
-            if wedged_unhealthy {
-                let shifted = elect_primary_routes(&mut guard);
-                if shifted || wedged_exit_changed {
-                    bump_revision(&mut guard, &self.rev_tx);
-                }
-            }
-        }
-
-        drop(guard);
-        if reaped_ephemerals {
+        let reaped = {
+            let mut guard = self.lock_inner();
+            tick_ha_probes_inner(&mut guard, &self.rev_tx, &self.rng, MAX_PENDING_HA_PROBES)
+        };
+        if reaped {
             self.auth_keys_notify.notify_one();
         }
     }

@@ -155,19 +155,37 @@ pub fn permits_unlocked_nodes<'r>(
     rules: impl IntoIterator<Item = &'r Rule>,
     unlocked_allowed_ips: &[ipnet::IpNet],
 ) -> bool {
-    // Go returns early when no peer is unlocked. Nothing below would report `true` for an empty
-    // set anyway; this keeps the common case (no unlocked peers at all) free of the rule walk.
-    if unlocked_allowed_ips.is_empty() {
+    permits_unlocked_nodes_with_caps(rules, unlocked_allowed_ips, &[])
+}
+
+/// Variant of [`permits_unlocked_nodes`] that also checks whether any [`Rule`] grants access via
+/// [`SrcMatch::caps`] to capabilities held by an unlocked (`UnsignedPeerAPIOnly`) peer (`[H-03]`).
+pub fn permits_unlocked_nodes_with_caps<'r>(
+    rules: impl IntoIterator<Item = &'r Rule>,
+    unlocked_allowed_ips: &[ipnet::IpNet],
+    unlocked_caps: &[String],
+) -> bool {
+    if unlocked_allowed_ips.is_empty() && unlocked_caps.is_empty() {
         return false;
     }
 
     rules.into_iter().any(|rule| {
-        !rule.dst.is_empty()
+        if rule.dst.is_empty() {
+            return false;
+        }
+        let pfx_match = !unlocked_allowed_ips.is_empty()
             && rule.src.pfxs.iter().any(|src| {
                 unlocked_allowed_ips
                     .iter()
                     .any(|allowed| prefixes_overlap(src, allowed))
-            })
+            });
+        let cap_match = !unlocked_caps.is_empty()
+            && rule
+                .src
+                .caps
+                .iter()
+                .any(|c| unlocked_caps.iter().any(|uc| uc == c));
+        pfx_match || cap_match
     })
 }
 

@@ -1789,6 +1789,9 @@ fn session_establishment_advertises_our_disco_key_to_the_peer() {
         },
     )));
 
+    // B has moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    b.set_packet_filter(Arc::new(DenyAll));
+
     // B attributes A's tailnet address to the WireGuard peer that carries it, as the runtime's
     // source filter does — without that, B drops the advertisement before parsing it.
     let mut src_filter = ts_bart::Table::default();
@@ -1890,6 +1893,8 @@ fn the_advertisement_leads_the_traffic_released_by_the_same_establishment() {
     let mut src_filter = ts_bart::Table::default();
     src_filter.insert(ipnet::IpNet::from(a_addr), peer);
     b.src_filter_in = Arc::new(src_filter);
+    // B has moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    b.set_packet_filter(Arc::new(DenyAll));
 
     // Everything B decrypts, in arrival order, before any filtering runs.
     let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
@@ -2180,6 +2185,8 @@ fn host_written_tsmp_is_dropped_while_our_own_advertisement_still_goes_out() {
     let mut src_filter = ts_bart::Table::default();
     src_filter.insert(ipnet::IpNet::from(a_addr), peer);
     b.src_filter_in = Arc::new(src_filter);
+    // B has moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    b.set_packet_filter(Arc::new(DenyAll));
 
     // Everything B decrypts, in arrival order, before any filtering runs.
     let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
@@ -3532,8 +3539,10 @@ fn a_refused_dial_is_answered_over_the_wire_and_understood() {
         dp.src_filter_in = Arc::new(src_filter);
     }
 
+    // Both peers have moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL.
     // B refuses everything: this is the ACL drop the message exists to explain.
-    b.packet_filter = Arc::new(DenyAll);
+    a.set_packet_filter(Arc::new(DenyAll));
+    b.set_packet_filter(Arc::new(DenyAll));
 
     let take = |out: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>| {
         out.into_values().flatten().collect::<Vec<_>>()
@@ -3894,6 +3903,56 @@ fn lockdown_filter_blocks_tcp_non_syn_icmp_error_and_later_fragments() {
         pre_netmap_pkts.is_empty(),
         "DropAllFilter must fail closed in lockdown mode ahead of TCP non-SYN carve-outs"
     );
+
+    // `[L-06]`: Lockdown filters must also drop inbound TSMP control messages without harvesting.
+    let disco_adv = ts_packet::tsmp::DiscoKeyAdvertisement {
+        src: IPV4_FIXTURE_SRC.into(),
+        dst: IPV4_FIXTURE_DST.into(),
+        key: SELF_DISCO_KEY,
+    }
+    .marshal()
+    .expect("disco advertisement marshals");
+    let reject_hdr = ts_packet::tsmp::TailscaleRejectedHeader {
+        ip_src: IPV4_FIXTURE_SRC.into(),
+        ip_dst: IPV4_FIXTURE_DST.into(),
+        src: std::net::SocketAddr::new(IPV4_FIXTURE_DST.into(), 41234),
+        dst: std::net::SocketAddr::new(IPV4_FIXTURE_SRC.into(), 22),
+        proto: IPPROTO_TCP_BYTE,
+        reason: ts_packet::tsmp::RejectReason::ACLS,
+        maybe_broken: false,
+    }
+    .marshal()
+    .expect("reject header marshals");
+    for lockdown_filter in [
+        &ts_packetfilter::LockdownFilter as &(dyn ts_packetfilter::Filter + Send + Sync),
+        &ts_packetfilter::DropAllFilter as &(dyn ts_packetfilter::Filter + Send + Sync),
+    ] {
+        let mut tsmp_pkts = vec![
+            PacketMut::from(disco_adv.clone()),
+            PacketMut::from(reject_hdr.clone()),
+        ];
+        let mut tsmp_harvest = InboundHarvest::default();
+        filter_inbound_from_peer_with_counters(
+            lockdown_filter,
+            &mut flows,
+            PeerId(4),
+            &mut tsmp_pkts,
+            RejectConfig::default(),
+            &mut tsmp_harvest,
+            None,
+            None,
+            None,
+        );
+        assert!(tsmp_pkts.is_empty(), "lockdown must drop TSMP packets");
+        assert!(
+            tsmp_harvest.learned_disco_keys.is_empty(),
+            "lockdown must not harvest TSMP disco-key advertisements"
+        );
+        assert!(
+            tsmp_harvest.rejected_flows.is_empty(),
+            "lockdown must not harvest TSMP rejected-connection messages"
+        );
+    }
 
     // `[M-19]`: `DataPlane::set_packet_filter` clears cached UDP reverse flows, and `peer_caps`
     // threads `Node::cap_map` keys into `SrcIp::NodeCap` rules.

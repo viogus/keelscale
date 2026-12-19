@@ -11,9 +11,9 @@ use serde::{Deserializer, Serializer};
 /// `MapResponse::dns_config` is `Some`, i.e. a present DNS snapshot; a `null` inner slice means "no
 /// resolvers / no domains / …" (empty), never "unchanged" (that is the parent `Option` being `None`).
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    Map      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec      => #[serde(default, deserialize_with = "crate::util::dns_extra_records_null_to_default")],
+    Map      => #[serde(default, deserialize_with = "crate::util::dns_btreemap_null_to_default")],
+    BTreeMap => #[serde(default, deserialize_with = "crate::util::dns_btreemap_null_to_default")],
 )]
 #[derive(serde::Deserialize, Debug, Clone, Default)]
 #[serde(default, rename_all = "PascalCase")]
@@ -86,7 +86,7 @@ pub struct Config<'a> {
 /// wire `null` (Go marshals an empty `omitempty` slice as `null`; see
 /// [`crate::util::null_to_default`]) and auto-covers any `Vec` field added later.
 #[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec => #[serde(default, deserialize_with = "crate::util::node_vec_null_to_default")],
 )]
 #[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
 #[serde(rename_all = "PascalCase")]

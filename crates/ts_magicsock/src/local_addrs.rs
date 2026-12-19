@@ -218,14 +218,26 @@ fn mask_v6(ip: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
 /// takes loopback from interface enumeration while any other address exists.
 /// Whether `v6` is a forbidden overlay/translation/IMDS IPv6 target (`fd7a:115c:a1e0::/48`,
 /// AWS EC2 IPv6 IMDS `fd00:ec2::254`, well-known NAT64 `64:ff9b::/96`, RFC 8215 local NAT64
-/// `64:ff9b:1::/48`, or IPv4-compatible `::/96` excluding `::1` and `::`).
+/// `64:ff9b:1::/48`, SIIT IPv4-translated `::ffff:0:0:0/96`, Teredo `2001::/32`, 6to4 `2002::/16`,
+/// RFC 6666 discard `100::/64`, or IPv4-compatible `::/96` excluding `::1` and `::`) (`[M-14]`).
 pub(crate) fn is_forbidden_v6_special(v6: Ipv6Addr) -> bool {
     let seg = v6.segments();
     let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
         || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
     let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified();
+    let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_6to4 = seg[0] == 0x2002;
+    let is_discard = seg[..4] == [0x0100, 0, 0, 0];
     let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-    is_tailscale_ula(v6) || is_nat64 || is_v4_compat || is_aws_imds_v6
+    is_tailscale_ula(v6)
+        || is_nat64
+        || is_v4_compat
+        || is_siit
+        || is_teredo
+        || is_6to4
+        || is_discard
+        || is_aws_imds_v6
 }
 
 pub(crate) fn is_advertisable(ip: IpAddr, bound_to_loopback: bool) -> bool {

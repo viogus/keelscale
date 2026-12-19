@@ -155,9 +155,10 @@ fn valid_dns_label(label: &str) -> bool {
 }
 
 fn dedup_ips(ips: &[IpAddr]) -> Vec<IpAddr> {
-    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::with_capacity(ips.len());
+    let mut out = Vec::with_capacity(ips.len());
     for &ip in ips {
-        if !out.contains(&ip) {
+        if seen.insert(ip) {
             out.push(ip);
         }
     }

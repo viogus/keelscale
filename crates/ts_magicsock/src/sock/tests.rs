@@ -8358,7 +8358,7 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
         "confirming Pong must clear cached 0x06 bind answer"
     );
 
-    // [L-07a] STUN response arriving past `STUN_TX_TTL` (`10s`) must be rejected.
+    // [L-07a] STUN response arriving past `STUN_TX_TTL` (`5s`) must be rejected.
     let stale_tx = [0x6B; 12];
     sock.stun_in_flight
         .lock()

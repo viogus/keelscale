@@ -2,10 +2,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::unix::fs::{
-        DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
-        PermissionsExt as _,
-    },
+    os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -74,6 +71,7 @@ struct DaemonCtx {
     lifecycle_lock: AsyncMutex<()>,
     starting: AtomicBool,
     auto_boot_cancelled: AtomicBool,
+    env_auto_boot_active: AtomicBool,
     ipc_sem: Arc<Semaphore>,
     exit_guard: crate::daemon_exit_guard::DaemonExitGuard,
     shutdown_rx: watch::Receiver<bool>,
@@ -131,6 +129,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(false),
+        env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(64)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx: shutdown_rx.clone(),
@@ -153,6 +152,9 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     };
 
     if (has_logged_in && want_running) || (!has_logged_in && env_auth.is_some()) {
+        if !has_logged_in && env_auth.is_some() {
+            ctx.env_auto_boot_active.store(true, Ordering::Release);
+        }
         boot_prefs.want_running = true;
         if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &boot_prefs) {
             tracing::error!(error = %err, "arming boot Linux exit-node standby kill-switch failed");
@@ -486,6 +488,7 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
         },
         IpcRequest::Down => {
             ctx.auto_boot_cancelled.store(true, Ordering::Release);
+            ctx.env_auto_boot_active.store(false, Ordering::Release);
             let _lifecycle = ctx.lifecycle_lock.lock().await;
             {
                 let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
@@ -1134,10 +1137,12 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
 
     let has_running = ctx.device.read().await.is_some();
     if !has_running {
-        // Persist edits offline without changing `want_running` or starting the tunnel.
-        commit_prefs_to_state(ctx, &next_prefs).await?;
-        if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs) {
-            tracing::warn!(error = %err, "updating offline Linux exit-node standby kill-switch failed");
+        // `[M-07]`: Arm or update the offline Linux exit-node standby kill-switch BEFORE committing
+        // `next_prefs` to disk, failing closed if the kernel refuses the kill-switch.
+        ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs)?;
+        if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
+            drop(ctx.exit_guard.ensure_standby(&ctx.args, &prev_prefs));
+            return Err(err);
         }
     } else if need_rebuild {
         rebuild_device_with_rollback(ctx, true, &prev_prefs, &next_prefs, None, false).await?;
@@ -1406,7 +1411,6 @@ async fn start_or_replace_device_with_prefs(
     rotate_for_reauth: bool,
 ) -> Result<(), String> {
     let _starting = StartingGuard::new(&ctx.starting);
-    shutdown_device(ctx).await;
 
     let (initial_keys, prefs, switching_existing_server) = {
         let st = ctx
@@ -1422,15 +1426,6 @@ async fn start_or_replace_device_with_prefs(
         (st.keys.clone(), active, switching)
     };
 
-    // When switching `--login-server` away from a server that already holds a registered identity
-    // or unconfirmed Window-B key, isolate the old server's `state.json` keys until the new server
-    // session reaches `Running` and commits `(latest_keys, next_prefs)` atomically.
-    // - If an auth key or `--force-reauth` is supplied (joining a new tailnet), mint a fresh
-    //   `node_key` (`old_node_key = None`) so the prior tailnet's identity is not reused.
-    // - If neither an auth key nor `--force-reauth` is supplied (zero-reauth server URL migration,
-    //   e.g. `keel-control export-headscale` cutover to `keel-control`), preserve `node_key` while
-    //   clearing `old_node_key` so pre-exported static `node_key`s authenticate seamlessly without
-    //   touching `state.json` on failure.
     let mut engine_keys = initial_keys;
     let engine_force_reauth = if switching_existing_server {
         if auth_key.is_some() || rotate_for_reauth {
@@ -1443,16 +1438,39 @@ async fn start_or_replace_device_with_prefs(
         rotate_for_reauth
     };
 
-    // Validate engine configuration (URL syntax, exit-node selector, etc.) BEFORE touching any
-    // durable key state so malformed flags fail cleanly without modifying `state.json`.
+    // `[H-04]`: Validate engine configuration BEFORE shutting down an existing live device so
+    // malformed flags never tear down an active exit-node tunnel or kill-switch!
     let mut cfg = build_engine_config(&ctx.args, &engine_keys, &prefs)?;
     cfg.force_reauth = engine_force_reauth;
     if let Some(tun) = &ctx.args.tun_name {
         cfg = cfg.use_tun(Some(tun.clone()), Some(ctx.args.tun_mtu));
     }
-    let mut standby_prefs = prefs.clone();
-    standby_prefs.want_running = true;
-    ctx.exit_guard.ensure_standby(&ctx.args, &standby_prefs)?;
+
+    let transition_standby = {
+        let running_guard = ctx.device.read().await;
+        let prev_exit = running_guard.as_ref().and_then(|r| {
+            (!r.advertise_exit_node)
+                .then_some(r.exit_node.as_deref())
+                .flatten()
+                .map(|ex| {
+                    (
+                        ex,
+                        r.exit_node_allow_lan_access,
+                        r.advertise_routes.as_slice(),
+                    )
+                })
+        });
+        crate::daemon_exit_guard::transition_standby_prefs(prev_exit, &prefs)
+    };
+    if let Some(ref sb) = transition_standby {
+        ctx.exit_guard.ensure_standby(&ctx.args, sb)?;
+    }
+    shutdown_device_preserving(ctx, transition_standby.as_ref()).await;
+    if let Some(ref sb) = transition_standby {
+        ctx.exit_guard.ensure_standby(&ctx.args, sb)?;
+    } else {
+        ctx.exit_guard.teardown();
+    }
 
     // Always subscribe `PersistSync` (`PERSIST_EVER_SUBSCRIBED_BIT = 1`) and spawn
     // `spawn_key_persist_watcher` BEFORE spawning the engine so NO rotated node key can ever be
@@ -1490,7 +1508,25 @@ async fn start_or_replace_device_with_prefs(
         if let Some((cancel_tx, ack, task)) = pre_watcher {
             stop_key_persist_watcher(&cancel_tx, &ack, task).await;
         }
+        let shutting_down =
+            *ctx.shutdown_rx.borrow() || ctx.auto_boot_cancelled.load(Ordering::Acquire);
+        let standby_after_abort = (!shutting_down)
+            .then(|| {
+                ctx.state.lock().ok().map(|st| {
+                    let mut persisted = st.prefs.clone();
+                    if ctx.env_auto_boot_active.load(Ordering::Acquire) {
+                        persisted.want_running = true;
+                    }
+                    persisted
+                })
+            })
+            .flatten();
         if let Some(dev) = device {
+            crate::daemon_exit_guard::configure_device_standby_on_shutdown(
+                &dev,
+                &ctx.args,
+                standby_after_abort.as_ref(),
+            );
             if switching_existing_server {
                 let _ = dev.shutdown(Some(Duration::from_secs(3))).await;
             } else {
@@ -1503,14 +1539,12 @@ async fn start_or_replace_device_with_prefs(
                 .await;
             }
         }
-        if *ctx.shutdown_rx.borrow() || ctx.auto_boot_cancelled.load(Ordering::Acquire) {
+        if shutting_down {
             ctx.exit_guard.teardown();
-        } else if let Ok(st) = ctx.state.lock() {
-            let persisted = st.prefs.clone();
-            drop(st);
-            if let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted) {
-                tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
-            }
+        } else if let Some(persisted) = standby_after_abort
+            && let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted)
+        {
+            tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
         }
     }
 
@@ -1592,13 +1626,32 @@ async fn start_or_replace_device_with_prefs(
             "exit node is enabled while --accept-dns=false: host DNS queries will use local OS resolvers instead of the exit node (pass --accept-dns=true for full exit-node DNS capture)"
         );
     }
+    let tun_dns_handled = device.tun_dns_handled();
     if let Err(err) = resolv::apply_dns_with_tun_split_dns(
         &ctx.args.state_dir,
         prefs.accept_dns,
         magic_suffix.as_deref(),
-        device.tun_dns_handled(),
+        tun_dns_handled,
         prefs.exit_node.is_some(),
     ) {
+        if prefs.exit_node.is_some()
+            && !prefs.advertise_exit_node
+            && prefs.accept_dns
+            && !tun_dns_handled
+        {
+            abort_startup(
+                ctx,
+                switching_existing_server,
+                &prefs.control_url,
+                pre_watcher.take(),
+                Some(device),
+            )
+            .await;
+            drop(resolv::restore_dns(&ctx.args.state_dir));
+            return Err(format!(
+                "configuring exit-node resolv.conf failed (fail-closed): {err}"
+            ));
+        }
         tracing::warn!(error = %err, "updating resolv.conf failed");
     }
 
@@ -1703,7 +1756,15 @@ async fn start_or_replace_device_with_prefs(
         exit_node: prefs.exit_node,
         exit_node_allow_lan_access: prefs.exit_node_allow_lan_access,
     });
-    ctx.exit_guard.disarm_handoff_to_running_device();
+    ctx.env_auto_boot_active.store(false, Ordering::Release);
+    if !guard
+        .as_ref()
+        .is_some_and(|r| !r.advertise_exit_node && r.exit_node.is_some())
+    {
+        ctx.exit_guard.teardown();
+    } else {
+        ctx.exit_guard.disarm_handoff_to_running_device();
+    }
     Ok(())
 }
 
@@ -1859,123 +1920,7 @@ fn parse_exit_node_dns_from_text(raw: &str) -> Option<SocketAddr> {
         .next()
 }
 
-/// Verify `/run/systemd/resolve` is a real directory under root-owned non-writable `/run` and
-/// `/run/systemd`, returning its `(dev, ino, uid)` so `systemd-resolve`-owned resolv files can
-/// be trusted alongside `root`.
-fn trusted_systemd_resolve_dir() -> Option<(u64, u64, u32)> {
-    for anc in [Path::new("/run"), Path::new("/run/systemd")] {
-        let meta = std::fs::symlink_metadata(anc).ok()?;
-        if !meta.is_dir()
-            || meta.file_type().is_symlink()
-            || meta.uid() != 0
-            || (meta.permissions().mode() & 0o022) != 0
-        {
-            return None;
-        }
-    }
-    let meta = std::fs::symlink_metadata("/run/systemd/resolve").ok()?;
-    if !meta.is_dir() || meta.file_type().is_symlink() || (meta.permissions().mode() & 0o022) != 0 {
-        return None;
-    }
-    Some((meta.dev(), meta.ino(), meta.uid()))
-}
-
-fn read_trusted_resolv_file(path: &Path, allow_sticky_after_symlink: bool) -> Option<String> {
-    use std::io::Read as _;
-
-    const MAX_RESOLV_BYTES: usize = 64 * 1024;
-    // SAFETY: `geteuid()` reads the process effective UID with no pointers or memory side effects.
-    let euid = unsafe { libc::geteuid() };
-    let systemd_resolve = trusted_systemd_resolve_dir();
-    let owner_ok = |uid: u32| uid == 0 || uid == euid;
-    let resolved_dir_match = |m: &std::fs::Metadata| {
-        systemd_resolve.is_some_and(|(d, i, u)| (m.dev(), m.ino()) == (d, i) && m.uid() == u)
-    };
-
-    let mut cur = path.to_path_buf();
-    let mut final_lmeta = None;
-    for hop in 0..8 {
-        let parent = cur
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let pmeta = std::fs::symlink_metadata(parent).ok()?;
-        let pmode = pmeta.permissions().mode();
-        let allow_sticky_now = hop > 0 && allow_sticky_after_symlink;
-        let parent_is_resolved = resolved_dir_match(&pmeta);
-        if !pmeta.is_dir()
-            || pmeta.file_type().is_symlink()
-            || !(owner_ok(pmeta.uid()) || parent_is_resolved)
-            || ((pmode & 0o022) != 0 && !(allow_sticky_now && (pmode & 0o1000) != 0))
-        {
-            return None;
-        }
-        let lmeta = std::fs::symlink_metadata(&cur).ok()?;
-        let l_resolved_ok =
-            parent_is_resolved && systemd_resolve.is_some_and(|(_, _, u)| lmeta.uid() == u);
-        if !(owner_ok(lmeta.uid()) || l_resolved_ok) {
-            return None;
-        }
-        if lmeta.file_type().is_symlink() {
-            let target = std::fs::read_link(&cur).ok()?;
-            cur = if target.is_absolute() {
-                target
-            } else {
-                parent.join(target)
-            };
-            continue;
-        }
-        if !lmeta.file_type().is_file() || (lmeta.permissions().mode() & 0o022) != 0 {
-            return None;
-        }
-        final_lmeta = Some(lmeta);
-        break;
-    }
-    let lmeta = final_lmeta?;
-
-    // Every (canonicalized) ancestor directory of the resolved file must be root/daemon-owned (or
-    // the verified `/run/systemd/resolve` directory) and not group/world-writable unless sticky
-    // (covers multi-segment relative symlink targets).
-    let final_parent = cur
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let canon_parent = std::fs::canonicalize(final_parent).ok()?;
-    for anc in canon_parent.ancestors() {
-        let ameta = std::fs::symlink_metadata(anc).ok()?;
-        let amode = ameta.permissions().mode();
-        if !ameta.is_dir()
-            || !(owner_ok(ameta.uid()) || resolved_dir_match(&ameta))
-            || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
-        {
-            return None;
-        }
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(&cur).ok()?;
-    let fmeta = file.metadata().ok()?;
-    if !fmeta.file_type().is_file()
-        || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino())
-        || fmeta.uid() != lmeta.uid()
-        || (fmeta.permissions().mode() & 0o022) != 0
-    {
-        return None;
-    }
-
-    let mut buf = Vec::new();
-    if file
-        .take(MAX_RESOLV_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() > MAX_RESOLV_BYTES
-    {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
+use crate::resolv::read_trusted_resolv_file;
 
 fn parse_host_fallback_resolvers_from_text(raw: &str) -> Vec<SocketAddr> {
     let mut out = Vec::new();
@@ -2325,6 +2270,13 @@ fn spawn_key_persist_watcher(
 }
 
 async fn shutdown_device(ctx: &Arc<DaemonCtx>) {
+    shutdown_device_preserving(ctx, None).await;
+}
+
+async fn shutdown_device_preserving(
+    ctx: &Arc<DaemonCtx>,
+    preserve_standby: Option<&PersistedPrefs>,
+) {
     let old = {
         let mut guard = ctx.device.write().await;
         guard.take()
@@ -2339,6 +2291,11 @@ async fn shutdown_device(ctx: &Arc<DaemonCtx>) {
         if let Err(err) = resolv::restore_dns(&ctx.args.state_dir) {
             tracing::warn!(error = %err, "restoring resolv.conf on shutdown failed");
         }
+        crate::daemon_exit_guard::configure_device_standby_on_shutdown(
+            &running.device,
+            &ctx.args,
+            preserve_standby,
+        );
         // Sync after `device.shutdown` completes so any registration confirmation or rollback
         // finalized during runner teardown is captured on disk.
         let clean = shutdown_and_sync_keys(

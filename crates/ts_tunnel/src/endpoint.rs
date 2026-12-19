@@ -664,8 +664,8 @@ impl Peer {
     }
 
     fn recv_cookie_reply(&mut self, packet: &CookieReply) {
-        let Some(handshake_mac1) = self.handshake.mac1() else {
-            tracing::trace!("dropping cookie reply received outside of handshake");
+        let Some(handshake_mac1) = self.handshake.mac1_for_cookie_reply(packet.receiver_id) else {
+            tracing::trace!("dropping cookie reply with no matching in-flight handshake mac1");
             return;
         };
         self.cookie_sender.receive_cookie(packet, handshake_mac1);
@@ -680,20 +680,19 @@ impl Peer {
         packet: &HandshakeResponse,
         out: &mut RecvResult,
     ) {
-        // Count every arriving `HandshakeResponse` toward handshake queue load and enforce the
-        // shared per-batch X25519 ceiling + `mac1` + under-load `mac2` cookie verification before
-        // running Diffie-Hellman in `handshake.finish` (`[M-13]`).
+        // Verify cheap Blake2s `mac1` strictly BEFORE debiting the per-batch handshake budget or
+        // bumping the global `under_load` cookie detector so unauthenticated garbage frames cannot
+        // starve legitimate completions or force permanent cookie mode (`[M-12]`).
+        if !endpoint.my_cookie.verify_macs(packet.as_bytes()) {
+            tracing::trace!("dropping handshake response with an invalid mac1");
+            return;
+        }
         let now = Instant::now();
         let under_load = endpoint.load.record_initiation(now);
         if *handshakes_processed >= max_handshakes {
             return;
         }
         *handshakes_processed += 1;
-
-        if !endpoint.my_cookie.verify_macs(packet.as_bytes()) {
-            tracing::trace!("dropping handshake response with an invalid mac1");
-            return;
-        }
         if under_load && let Some(from) = from {
             let binding = cookie_binding(from);
             if !endpoint
@@ -1451,9 +1450,18 @@ impl Endpoint {
         let now_batch = Instant::now();
         let mut handshakes_processed = 0usize;
         for packet in handshakes {
+            let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
+                tracing::debug!("message parsing failed");
+                continue;
+            };
+            // Verify `mac1` BEFORE counting toward `MAX_HANDSHAKES_PER_RECV_BATCH` or bumping
+            // `state.load` so forged packets without our public key cannot starve valid handshakes
+            // or trigger permanent `under_load` cookie mode (`[M-12]`).
+            if !self.state.my_cookie.verify_macs(init.as_bytes()) {
+                tracing::trace!("dropping handshake initiation with an invalid mac1");
+                continue;
+            }
             if handshakes_processed >= MAX_HANDSHAKES_PER_RECV_BATCH {
-                // Still register the flood packet toward `under_load` cookie mode while bounding
-                // synchronous X25519 work per `recv_from` call (`[M-11]`).
                 let _ = self.state.load.record_initiation(now_batch);
                 continue;
             }
@@ -1511,21 +1519,14 @@ impl Endpoint {
             return;
         };
 
-        // Every arriving initiation counts toward the load signal, authenticated or not — the
-        // sans-io stand-in for wireguard-go's handshake *queue depth*, which likewise counts
-        // packets it has not yet looked at (`device.IsUnderLoad`).
-        let now = Instant::now();
-        let under_load = self.state.load.record_initiation(now);
-
-        // mac1 is the cheap authenticator and is checked first, in Go's order
-        // (`device/receive.go`: `CheckMAC1`, then `IsUnderLoad`, then `CheckMAC2`, then the
-        // expensive handshake). `ReceivedHandshake::new` re-checks it below and keeps that
-        // guarantee for its own callers; a second keyed Blake2s over 148 bytes is noise next to
-        // the X25519 it guards.
+        // `mac1` is checked first so unauthenticated frames without knowledge of our node public
+        // key cannot trip `under_load` cookie mode (`[M-12]`).
         if !self.state.my_cookie.verify_macs(init.as_bytes()) {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
             return;
         }
+        let now = Instant::now();
+        let under_load = self.state.load.record_initiation(now);
 
         // Under load an initiation must prove return routability: it has to carry a `mac2`
         // derived from a cookie we issued to this same underlay peer. Anything else is answered

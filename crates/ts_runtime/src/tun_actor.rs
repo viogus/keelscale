@@ -169,7 +169,14 @@ pub struct TunActor {
     /// backend such as `systemd-resolved`, OpenWrt `dnsmasq`, macOS `scutil`, or FreeBSD
     /// `openresolv`, or cleanly disabled) vs. deferred (`Some(false)`) to `/etc/resolv.conf`.
     tun_dns_handled_tx: watch::Sender<Option<bool>>,
+    /// Optional standby pre-TUN exit kill-switch routes to preserve in-place on `HostGuard::drop`
+    /// during live daemon rebuilds / failed-startup rollbacks (`[H-04]`).
+    preserve_standby: StandbyExitPreserveCell,
 }
+
+/// Shared cell allowing the daemon to downgrade `HostGuard` in-place to standby exit kill-switch
+/// rules on shutdown instead of tearing down `table 5280` and opening a transient leak window.
+pub type StandbyExitPreserveCell = Arc<std::sync::Mutex<Option<ts_host_net::HostRoutes>>>;
 
 #[cfg(target_os = "linux")]
 struct TamperWatcherGuard(tokio::task::AbortHandle);
@@ -184,11 +191,14 @@ impl Drop for TamperWatcherGuard {
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
 /// [`TunActor::host_guard`] alongside the device pump tasks in `_joinset`, so when the actor is
 /// dropped the interface is torn down and its host-FIB/resolver state is reversed together.
-struct HostGuard(Option<Box<dyn ts_host_net::HostNet>>);
+struct HostGuard(
+    Option<Box<dyn ts_host_net::HostNet>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] StandbyExitPreserveCell,
+);
 
 impl HostGuard {
-    fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
-        Self(Some(host))
+    fn new(host: Box<dyn ts_host_net::HostNet>, preserve: StandbyExitPreserveCell) -> Self {
+        Self(Some(host), preserve)
     }
 
     #[cfg(target_os = "linux")]
@@ -231,6 +241,19 @@ impl HostGuard {
 impl Drop for HostGuard {
     fn drop(&mut self) {
         if let Some(mut host) = self.0.take() {
+            #[cfg(target_os = "linux")]
+            if let Some(standby_routes) = self.1.lock().ok().and_then(|g| g.clone()) {
+                drop(host.apply_dns(&ts_host_net::HostDns {
+                    if_name: standby_routes.if_name.clone(),
+                    ..Default::default()
+                }));
+                if host
+                    .install_pre_tun_exit_killswitch(&standby_routes)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
             host.teardown();
         }
     }
@@ -808,6 +831,7 @@ impl Actor for TunActor {
         watch::Sender<Option<String>>,
         watch::Sender<Option<bool>>,
         crate::packetfilter::LiveFilterRx,
+        StandbyExitPreserveCell,
     );
     type Error = Error;
 
@@ -822,6 +846,7 @@ impl Actor for TunActor {
             tun_dns_warning_tx,
             tun_dns_handled_tx,
             live_filter_rx,
+            preserve_standby,
         ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
@@ -901,7 +926,7 @@ impl Actor for TunActor {
                     target_actor: None,
                 });
             }
-            Some(HostGuard::new(pre_host))
+            Some(HostGuard::new(pre_host, preserve_standby.clone()))
         } else {
             None
         };
@@ -931,6 +956,7 @@ impl Actor for TunActor {
             tun_error_tx,
             tun_dns_warning_tx,
             tun_dns_handled_tx,
+            preserve_standby,
         })
     }
 }
@@ -1103,7 +1129,6 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
             self.tun_error_tx
                 .send_replace(Some(format!("TUN host route programming failed: {e}")));
-            host.teardown();
             #[cfg(target_os = "linux")]
             if routes.exit_node_configured {
                 let pre_routes = ts_host_net::HostRoutes {
@@ -1114,11 +1139,22 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                     local_subnets_v6: routes.local_subnets_v6.clone(),
                     ..Default::default()
                 };
+                // Downgrade `host` IN-PLACE to the pre-TUN exit kill-switch first so RPDB rules
+                // `5240..5267` and `table 5280` blackholes never disappear (`[H-04]`).
+                if host.install_pre_tun_exit_killswitch(&pre_routes).is_ok() {
+                    self.pre_tun_exit_guard =
+                        Some(HostGuard::new(host, self.preserve_standby.clone()));
+                    return;
+                }
+                host.teardown();
                 match ts_host_net::host_net() {
                     Ok(mut fallback_host) => {
                         match fallback_host.install_pre_tun_exit_killswitch(&pre_routes) {
                             Ok(()) => {
-                                self.pre_tun_exit_guard = Some(HostGuard::new(fallback_host));
+                                self.pre_tun_exit_guard = Some(HostGuard::new(
+                                    fallback_host,
+                                    self.preserve_standby.clone(),
+                                ));
                             }
                             Err(ks_err) => {
                                 tracing::error!(
@@ -1136,7 +1172,9 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                         );
                     }
                 }
+                return;
             }
+            host.teardown();
             return; // device drops here -> interface torn down; overlay halves kept for retry.
         }
         let (Some(up), Some(down)) = (
@@ -1191,7 +1229,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             .first()
             .copied()
             .unwrap_or_else(|| self_node.tailnet_address.ipv4.addr());
-        self.host_guard = Some(HostGuard::new(host));
+        self.host_guard = Some(HostGuard::new(host, self.preserve_standby.clone()));
         #[cfg(target_os = "linux")]
         if let Some((sock, state)) = pending_tamper_sock {
             self.tamper_guard = spawn_linux_tamper_watcher(
@@ -1485,7 +1523,7 @@ impl TunActor {
         let filter_rx = self.live_filter_rx.clone();
         let forward_exit_egress = self.env.forward_exit_egress;
         let host_resolver = self.env.exit_host_resolver();
-        let exit_proxy_active = self.env.exit_proxy.is_some();
+        let exit_proxy = self.env.exit_proxy.clone();
         let bind_lock = self.peerapi_bind_lock.clone();
         let abort_handle = self._joinset.spawn(async move {
             let guard = bind_lock.lock().await;
@@ -1497,7 +1535,7 @@ impl TunActor {
                     filter_rx,
                     forward_exit_egress,
                     host_resolver,
-                    exit_proxy_active,
+                    exit_proxy,
                 )
                 .await;
             }

@@ -461,6 +461,9 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
+                || v4.is_documentation()
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
                 || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
                 || v4 == Ipv4Addr::new(168, 63, 129, 16)
         }
@@ -469,7 +472,12 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
             let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
             let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_doc = (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0);
+            let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             v6.is_unspecified()
@@ -478,10 +486,21 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
                 || v6.is_unicast_link_local()
                 || is_nat64
                 || is_v4_compat
+                || is_siit
                 || is_6to4
+                || is_teredo
+                || is_doc
+                || is_discard
                 || is_ts_ula
                 || is_aws_imds_v6
         }
+    }
+}
+
+fn is_private_or_ula(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => v6.is_unique_local(),
     }
 }
 
@@ -570,6 +589,8 @@ fn interleave_address_families(
 async fn connect_validated_same_origin(
     target: &Url,
     tls_enabled: bool,
+    control_peer_ip: Option<IpAddr>,
+    exit_node_configured: bool,
 ) -> Result<ts_http_util::Http1<EmptyBody>, PingError> {
     let host_raw = target.host_str().ok_or(PingError::Url)?;
     let host = strip_ipv6_brackets(host_raw);
@@ -593,7 +614,24 @@ async fn connect_validated_same_origin(
         && addrs
             .iter()
             .all(|addr| addr.ip().to_canonical().is_loopback());
+    let has_rebound_private = !is_ip_literal
+        && !valid_localhost
+        && addrs.iter().any(|addr| {
+            let resolved_ip = addr.ip().to_canonical();
+            if is_private_or_ula(resolved_ip) {
+                match control_peer_ip.map(|ip| ip.to_canonical()) {
+                    Some(peer_ip) => peer_ip != resolved_ip,
+                    None => exit_node_configured || host.contains('.'),
+                }
+            } else {
+                exit_node_configured
+                    && control_peer_ip
+                        .map(|ip| ip.to_canonical())
+                        .is_some_and(|peer_ip| peer_ip != resolved_ip)
+            }
+        });
     if addrs.is_empty()
+        || has_rebound_private
         || (!is_ip_literal
             && !valid_localhost
             && addrs
@@ -602,7 +640,7 @@ async fn connect_validated_same_origin(
     {
         tracing::warn!(
             host,
-            "refusing same-origin HEAD ping resolving to forbidden loopback/IMDS/CGNAT IP"
+            "refusing same-origin HEAD ping resolving to forbidden or DNS-rebound IP"
         );
         return Err(PingError::Url);
     }
@@ -700,15 +738,19 @@ async fn connect_validated_off_origin_https(
 async fn send_external_head_ping(
     target: &Url,
     mode: ExternalHeadMode,
+    control_peer_ip: Option<IpAddr>,
+    exit_node_configured: bool,
     log_success: bool,
 ) -> Result<(), PingError> {
     let outcome = tokio::time::timeout(HEAD_PING_TIMEOUT, async {
         let client = match mode {
             ExternalHeadMode::SameOriginHttp => {
-                connect_validated_same_origin(target, false).await?
+                connect_validated_same_origin(target, false, control_peer_ip, exit_node_configured)
+                    .await?
             }
             ExternalHeadMode::SameOriginHttps => {
-                connect_validated_same_origin(target, true).await?
+                connect_validated_same_origin(target, true, control_peer_ip, exit_node_configured)
+                    .await?
             }
             ExternalHeadMode::OffOriginHttps => connect_validated_off_origin_https(target).await?,
         };
@@ -842,6 +884,7 @@ async fn handle_typed_ping(
 pub(super) async fn dispatch_map_ping(
     state: &StateUpdate,
     control_url: &Url,
+    control_peer_ip: Option<IpAddr>,
     http2_client: &Http2<BytesBody>,
     config: &crate::Config,
     recent_urls: &mut RecentPingUrls,
@@ -862,11 +905,12 @@ pub(super) async fn dispatch_map_ping(
             recent_urls.insert(ping_request.url.as_str());
             return send_noise_head_ping(ping_request, control_url, http2_client).await;
         }
+        let exit_node_configured = config.is_exit_node_configured();
         let mode = validate_external_head_url(
             &ping_request.url,
             control_url,
             config.allow_http_key_fetch,
-            config.is_exit_node_configured(),
+            exit_node_configured,
         )?;
         while head_tasks.try_join_next().is_some() {}
         let Ok(permit) = Arc::clone(head_sem).try_acquire_owned() else {
@@ -881,7 +925,14 @@ pub(super) async fn dispatch_map_ping(
         let log_success = ping_request.log;
         head_tasks.spawn(async move {
             let _permit = permit;
-            let _ = send_external_head_ping(&target, mode, log_success).await;
+            let _ = send_external_head_ping(
+                &target,
+                mode,
+                control_peer_ip,
+                exit_node_configured,
+                log_success,
+            )
+            .await;
         });
         return Ok(());
     }
@@ -917,13 +968,21 @@ pub async fn handle_ping(
         if ping_request.url_is_noise {
             return send_noise_head_ping(ping_request, control_url, http2_client).await;
         }
+        let exit_node_configured = config.is_exit_node_configured();
         let mode = validate_external_head_url(
             &ping_request.url,
             control_url,
             config.allow_http_key_fetch,
-            config.is_exit_node_configured(),
+            exit_node_configured,
         )?;
-        return send_external_head_ping(&ping_request.url, mode, ping_request.log).await;
+        return send_external_head_ping(
+            &ping_request.url,
+            mode,
+            None,
+            exit_node_configured,
+            ping_request.log,
+        )
+        .await;
     }
 
     handle_typed_ping(ping_request, control_url, http2_client, config).await
@@ -1658,6 +1717,7 @@ mod tests {
         dispatch_map_ping(
             &state1,
             &control_url,
+            None,
             &h2,
             &config,
             &mut recent,
@@ -1681,6 +1741,7 @@ mod tests {
         dispatch_map_ping(
             &state1,
             &control_url,
+            None,
             &h2,
             &config,
             &mut recent,
@@ -1808,6 +1869,7 @@ mod tests {
         dispatch_map_ping(
             &state_retry,
             &same_http_ctrl,
+            None,
             &h2,
             &http_cfg,
             &mut recent,

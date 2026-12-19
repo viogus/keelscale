@@ -11,6 +11,35 @@ use serde::{
     },
 };
 
+/// Maximum base64 payload bytes accepted in control wire strings (e.g. `PingRequest.Payload`).
+pub const MAX_WIRE_BASE64_LEN: usize = 256 * 1024;
+/// Maximum comma-separated list length and item count (e.g. `PingRequest.Types`).
+pub const MAX_STRING_LIST_BYTES: usize = 4096;
+/// Maximum items in [`deserialize_string_list`].
+pub const MAX_STRING_LIST_ITEMS: usize = 32;
+/// Maximum decoded TKA `MarshaledSignature` byte length.
+pub const MAX_MARSHALED_SIGNATURE_BYTES: usize = 64 * 1024;
+/// Maximum peer / user-profile / patch elements in a single [`crate::MapResponse`].
+pub const MAX_NETMAP_PEERS: usize = 32_768;
+/// Maximum peer-ID entries in `PeersRemoved` / `OnlineChange` / `PeerSeenChange`.
+pub const MAX_NETMAP_PEER_IDS: usize = 65_536;
+/// Maximum compiled packet-filter rules across a [`crate::MapResponse`].
+pub const MAX_PACKET_FILTER_RULES: usize = 32_768;
+/// Maximum named packet-filter rulesets in `MapResponse.PacketFilters`.
+pub const MAX_PACKET_FILTER_SETS: usize = 256;
+/// Maximum per-node slice items (`Addresses`, `Endpoints`, `Capabilities`, etc.).
+pub const MAX_NODE_SLICE_ITEMS: usize = 1024;
+/// Maximum per-node `AllowedIPs` prefixes.
+pub const MAX_NODE_ALLOWED_IPS: usize = 4096;
+/// Maximum per-node capability keys or tags.
+pub const MAX_NODE_SMALL_ITEMS: usize = 256;
+/// Maximum wire `ControlDialPlan.Candidates` entries.
+pub const MAX_DIAL_PLAN_WIRE_CANDIDATES: usize = 256;
+/// Maximum `DNSConfig` slice/route entries and `ExtraRecords`.
+pub const MAX_DNS_ITEMS: usize = 4096;
+/// Maximum `DNSConfig.ExtraRecords` entries.
+pub const MAX_DNS_EXTRA_RECORDS: usize = 16_384;
+
 /// Deserialize from a string field containing base64 by first decoding the base64, then
 /// invoking a [`BytesDeserializer`] to produce a `T`.
 pub fn deserialize_base64_string<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -25,6 +54,11 @@ where
     if str.is_empty() {
         Ok(None)
     } else {
+        if str.len() > MAX_WIRE_BASE64_LEN {
+            return Err(serde::de::Error::custom(
+                "base64 wire string exceeds maximum permitted length",
+            ));
+        }
         let bytes = STANDARD
             .decode(str.as_bytes())
             .map_err(|e| serde::de::Error::custom(e.to_string()))?;
@@ -44,7 +78,23 @@ where
     if str.is_empty() {
         Ok(Vec::new())
     } else {
-        Ok(Vec::<T>::deserialize(SeqDeserializer::new(str.split(',')))?)
+        if str.len() > MAX_STRING_LIST_BYTES {
+            return Err(serde::de::Error::custom(
+                "comma-delimited string list exceeds maximum byte length",
+            ));
+        }
+        let mut items = Vec::new();
+        for part in str.split(',') {
+            if items.len() >= MAX_STRING_LIST_ITEMS {
+                return Err(serde::de::Error::custom(
+                    "comma-delimited string list exceeds maximum item count",
+                ));
+            }
+            items.push(part);
+        }
+        Ok(Vec::<T>::deserialize(SeqDeserializer::new(
+            items.into_iter(),
+        ))?)
     }
 }
 
@@ -104,11 +154,27 @@ where
             d.deserialize_any(self)
         }
 
-        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v.len() > MAX_MARSHALED_SIGNATURE_BYTES {
+                return Err(E::custom(
+                    "marshaled signature exceeds maximum permitted byte length",
+                ));
+            }
             Ok(Some(Cow::Borrowed(v)))
         }
 
-        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E> {
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v.len() > MAX_MARSHALED_SIGNATURE_BYTES {
+                return Err(E::custom(
+                    "marshaled signature exceeds maximum permitted byte length",
+                ));
+            }
             Ok(Some(Cow::Owned(v.to_vec())))
         }
 
@@ -119,18 +185,39 @@ where
             if v.is_empty() {
                 return Ok(Some(Cow::Borrowed(&[])));
             }
-            STANDARD
+            let max_b64_len = (MAX_MARSHALED_SIGNATURE_BYTES / 3 + 2) * 4;
+            if v.len() > max_b64_len {
+                return Err(E::custom(
+                    "base64 marshaled signature exceeds maximum permitted length",
+                ));
+            }
+            let decoded = STANDARD
                 .decode(v.as_bytes())
-                .map(|b| Some(Cow::Owned(b)))
-                .map_err(|e| E::custom(e.to_string()))
+                .map_err(|e| E::custom(e.to_string()))?;
+            if decoded.len() > MAX_MARSHALED_SIGNATURE_BYTES {
+                return Err(E::custom(
+                    "marshaled signature exceeds maximum permitted byte length",
+                ));
+            }
+            Ok(Some(Cow::Owned(decoded)))
         }
 
         fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
         where
             A: serde::de::SeqAccess<'de>,
         {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+            let mut out = Vec::with_capacity(
+                seq.size_hint()
+                    .unwrap_or(0)
+                    .min(MAX_MARSHALED_SIGNATURE_BYTES)
+                    .min(4096),
+            );
             while let Some(b) = seq.next_element::<u8>()? {
+                if out.len() >= MAX_MARSHALED_SIGNATURE_BYTES {
+                    return Err(serde::de::Error::custom(
+                        "marshaled signature byte array exceeds maximum permitted length",
+                    ));
+                }
                 out.push(b);
             }
             Ok(Some(Cow::Owned(out)))
@@ -234,4 +321,369 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserialize an `Option<Vec<T>>` with a hard streaming element cap `MAX`, preserving `None`
+/// for JSON `null` while rejecting sequences exceeding `MAX` elements before allocating past `MAX`.
+pub fn bounded_opt_vec<'de, D, T, const MAX: usize>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct OptVecVisitor<T, const MAX: usize>(core::marker::PhantomData<T>);
+
+    impl<'de, T, const MAX: usize> serde::de::Visitor<'de> for OptVecVisitor<T, MAX>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null or a bounded sequence")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            d.deserialize_seq(self)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX).min(1024);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<T>()? {
+                if out.len() >= MAX {
+                    return Err(serde::de::Error::custom(
+                        "sequence exceeds maximum permitted element count",
+                    ));
+                }
+                out.push(elem);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    deserializer.deserialize_option(OptVecVisitor::<T, MAX>(core::marker::PhantomData))
+}
+
+/// Deserialize a `Vec<T>` treating JSON `null` as empty and enforcing a hard streaming cap `MAX`.
+pub fn bounded_vec_null_to_default<'de, D, T, const MAX: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(bounded_opt_vec::<D, T, MAX>(deserializer)?.unwrap_or_default())
+}
+
+/// Deserialize an `Option<BTreeMap<K, V>>` with a hard streaming entry cap `MAX`.
+pub fn bounded_opt_btreemap<'de, D, K, V, const MAX: usize>(
+    deserializer: D,
+) -> Result<Option<alloc::collections::BTreeMap<K, V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct OptMapVisitor<K, V, const MAX: usize>(core::marker::PhantomData<(K, V)>);
+
+    impl<'de, K, V, const MAX: usize> serde::de::Visitor<'de> for OptMapVisitor<K, V, MAX>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        type Value = Option<alloc::collections::BTreeMap<K, V>>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null or a bounded map")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            d.deserialize_map(self)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = alloc::collections::BTreeMap::new();
+            let mut count = 0usize;
+            while let Some((k, v)) = map.next_entry::<K, V>()? {
+                if !out.contains_key(&k) && count >= MAX {
+                    return Err(serde::de::Error::custom(
+                        "map exceeds maximum permitted entry count",
+                    ));
+                }
+                if out.insert(k, v).is_none() {
+                    count += 1;
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+
+    deserializer.deserialize_option(OptMapVisitor::<K, V, MAX>(core::marker::PhantomData))
+}
+
+/// Deserialize a `BTreeMap<K, V>` treating JSON `null` as empty and enforcing a hard cap `MAX`.
+pub fn bounded_btreemap_null_to_default<'de, D, K, V, const MAX: usize>(
+    deserializer: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    Ok(bounded_opt_btreemap::<D, K, V, MAX>(deserializer)?.unwrap_or_default())
+}
+
+/// Bounded deserializer for `MapResponse.Peers` / `PeersChanged`.
+pub fn netmap_opt_peers<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_opt_vec::<D, T, MAX_NETMAP_PEERS>(d)
+}
+
+/// Bounded deserializer for `MapResponse.PeersRemoved`.
+pub fn netmap_opt_peer_ids<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_opt_vec::<D, T, MAX_NETMAP_PEER_IDS>(d)
+}
+
+/// Bounded `Vec` (`null` -> empty) for `MapResponse` top-level slices (`PeersChangedPatch`, `UserProfiles`).
+pub fn netmap_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_NETMAP_PEERS>(d)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `MapResponse` top-level maps (`OnlineChange`, `PeerSeenChange`).
+pub fn netmap_btreemap_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_btreemap_null_to_default::<D, K, V, MAX_NETMAP_PEER_IDS>(d)
+}
+
+/// Bounded deserializer for `MapResponse.PacketFilter` (`Option<Ruleset>`).
+pub fn netmap_opt_packet_filter<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_opt_vec::<D, T, MAX_PACKET_FILTER_RULES>(d)
+}
+
+/// Bounded deserializer for `MapResponse.PacketFilters` (`BTreeMap<&str, Option<Ruleset>>`)
+/// enforcing both [`MAX_PACKET_FILTER_SETS`] keys and [`MAX_PACKET_FILTER_RULES`] total rules.
+pub fn bounded_packet_filter_map<'a, 'de: 'a, D>(
+    deserializer: D,
+) -> Result<ts_packetfilter::wire::Map<'a>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct RulesetOpt<'a>(Option<ts_packetfilter::wire::Ruleset<'a>>);
+
+    impl<'de: 'a, 'a> Deserialize<'de> for RulesetOpt<'a> {
+        fn deserialize<D2>(d: D2) -> Result<Self, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            bounded_opt_vec::<D2, ts_packetfilter::wire::FilterRule<'a>, MAX_PACKET_FILTER_RULES>(d)
+                .map(RulesetOpt)
+        }
+    }
+
+    struct FilterMapVisitor<'a>(core::marker::PhantomData<&'a ()>);
+
+    impl<'de: 'a, 'a> serde::de::Visitor<'de> for FilterMapVisitor<'a> {
+        type Value = ts_packetfilter::wire::Map<'a>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null or a bounded map of named packet filter rulesets")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(alloc::collections::BTreeMap::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(alloc::collections::BTreeMap::new())
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            d.deserialize_map(self)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out: ts_packetfilter::wire::Map<'a> = alloc::collections::BTreeMap::new();
+            let mut total_rules = 0usize;
+            while let Some((k, RulesetOpt(v))) = map.next_entry::<&'a str, RulesetOpt<'a>>()? {
+                if !out.contains_key(k) && out.len() >= MAX_PACKET_FILTER_SETS {
+                    return Err(serde::de::Error::custom(
+                        "PacketFilters map exceeds maximum named ruleset count",
+                    ));
+                }
+                if let Some(prev) = out.remove(k)
+                    && let Some(prev_rules) = prev
+                {
+                    total_rules = total_rules.saturating_sub(prev_rules.len());
+                }
+                if let Some(ref rules) = v {
+                    total_rules = total_rules.saturating_add(rules.len());
+                    if total_rules > MAX_PACKET_FILTER_RULES {
+                        return Err(serde::de::Error::custom(
+                            "PacketFilters total rules exceed maximum permitted count",
+                        ));
+                    }
+                }
+                out.insert(k, v);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_option(FilterMapVisitor(core::marker::PhantomData))
+}
+
+/// Bounded `Vec` (`null` -> empty) for per-`Node` slices (`Addresses`, `Endpoints`, etc.).
+pub fn node_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_NODE_SLICE_ITEMS>(d)
+}
+
+/// Bounded `Option<Vec<T>>` for `Node.AllowedIPs`.
+pub fn node_opt_allowed_ips<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_opt_vec::<D, T, MAX_NODE_ALLOWED_IPS>(d)
+}
+
+/// Bounded `Option<Vec<T>>` for `PeerChange.Endpoints` and `HostInfo` slices.
+pub fn node_opt_slice<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_opt_vec::<D, T, MAX_NODE_SLICE_ITEMS>(d)
+}
+
+/// Bounded `Option<Vec<T>>` for small per-node lists (`Tags`, `Health`).
+pub fn node_opt_small_vec<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_opt_vec::<D, T, MAX_NODE_SMALL_ITEMS>(d)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `Node.CapMap`.
+pub fn node_cap_map_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_btreemap_null_to_default::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)
+}
+
+/// Bounded `Option<BTreeMap>` for `PeerChange.CapMap`.
+pub fn node_opt_cap_map<'de, D, K, V>(
+    d: D,
+) -> Result<Option<alloc::collections::BTreeMap<K, V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_opt_btreemap::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)
+}
+
+/// Bounded `Vec` (`null` -> empty) for `ControlDialPlan.Candidates`.
+pub fn dial_plan_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_DIAL_PLAN_WIRE_CANDIDATES>(d)
+}
+
+/// Bounded `Vec` (`null` -> empty) for `DNSConfig` slices.
+pub fn dns_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_DNS_ITEMS>(d)
+}
+
+/// Bounded `Vec` (`null` -> empty) for `DNSConfig.ExtraRecords`.
+pub fn dns_extra_records_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_DNS_EXTRA_RECORDS>(d)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig.Routes`.
+pub fn dns_btreemap_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_btreemap_null_to_default::<D, K, V, MAX_DNS_ITEMS>(d)
 }

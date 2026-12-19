@@ -31,6 +31,8 @@ pub struct Values<'a>(
     #[serde(borrow, deserialize_with = "deserialize_nodecap")] pub Vec<Value<'a>>,
 );
 
+const MAX_NODECAP_VALUES: usize = 256;
+
 fn deserialize_nodecap<'a, 'de, D>(
     deserializer: D,
 ) -> Result<Vec<&'a serde_json::value::RawValue>, D::Error>
@@ -38,10 +40,47 @@ where
     'de: 'a,
     D: serde::Deserializer<'de>,
 {
-    use serde::Deserialize;
+    struct ValuesVisitor<'a>(core::marker::PhantomData<&'a ()>);
 
-    let val = <Option<Vec<&'a serde_json::value::RawValue>>>::deserialize(deserializer)?
-        .unwrap_or_else(Vec::new);
+    impl<'de: 'a, 'a> serde::de::Visitor<'de> for ValuesVisitor<'a> {
+        type Value = Vec<&'a serde_json::value::RawValue>;
 
-    Ok(val)
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null or a bounded sequence of raw capability JSON values")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            d.deserialize_seq(self)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_NODECAP_VALUES).min(64);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<&'a serde_json::value::RawValue>()? {
+                if out.len() >= MAX_NODECAP_VALUES {
+                    return Err(serde::de::Error::custom(
+                        "node capability values exceed maximum permitted length",
+                    ));
+                }
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_option(ValuesVisitor(core::marker::PhantomData))
 }

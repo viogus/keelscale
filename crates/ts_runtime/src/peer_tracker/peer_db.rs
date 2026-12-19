@@ -212,12 +212,20 @@ impl PeerDb {
             |x| &x.tailnet_address,
             &mut self.index_state.ip_idx,
             |old, idx| {
-                delete_ip_if_owned(idx, old.tailnet_address.ipv4.into(), id);
-                delete_ip_if_owned(idx, old.tailnet_address.ipv6.into(), id);
+                if !old.tailnet_address.ipv4.addr().is_unspecified() {
+                    delete_ip_if_owned(idx, old.tailnet_address.ipv4.into(), id);
+                }
+                if !old.tailnet_address.ipv6.addr().is_unspecified() {
+                    delete_ip_if_owned(idx, old.tailnet_address.ipv6.into(), id);
+                }
             },
             |new, idx| {
-                idx.insert(new.tailnet_address.ipv4.into(), id);
-                idx.insert(new.tailnet_address.ipv6.into(), id);
+                if !new.tailnet_address.ipv4.addr().is_unspecified() {
+                    idx.insert(new.tailnet_address.ipv4.into(), id);
+                }
+                if !new.tailnet_address.ipv6.addr().is_unspecified() {
+                    idx.insert(new.tailnet_address.ipv6.into(), id);
+                }
             },
         );
 
@@ -388,8 +396,12 @@ impl IndexState {
         delete_if_owned(&mut self.stableid_idx, &node.stable_id, id);
         delete_if_owned(&mut self.control_idx, &node.id, id);
 
-        delete_ip_if_owned(&mut self.ip_idx, node.tailnet_address.ipv4.into(), id);
-        delete_ip_if_owned(&mut self.ip_idx, node.tailnet_address.ipv6.into(), id);
+        if !node.tailnet_address.ipv4.addr().is_unspecified() {
+            delete_ip_if_owned(&mut self.ip_idx, node.tailnet_address.ipv4.into(), id);
+        }
+        if !node.tailnet_address.ipv6.addr().is_unspecified() {
+            delete_ip_if_owned(&mut self.ip_idx, node.tailnet_address.ipv6.into(), id);
+        }
 
         delete_if_owned(&mut self.name_idx, &canon_name(&node.hostname), id);
 
@@ -680,8 +692,19 @@ mod test {
         let ipv6 = IpAddr::from(node.tailnet_address.ipv6.addr());
         let fqdn = node.fqdn_opt(false);
 
-        let mut keys: Vec<&dyn IndexedField> =
-            vec![&id, &node.node_key, &node.stable_id, &node.id, &ipv4, &ipv6];
+        let mut keys: Vec<&dyn IndexedField> = vec![&id, &node.node_key, &node.stable_id, &node.id];
+
+        if ipv4.is_unspecified() {
+            assert_eq!(ipv4.lookup(db), None);
+        } else {
+            keys.push(&ipv4);
+        }
+
+        if ipv6.is_unspecified() {
+            assert_eq!(ipv6.lookup(db), None);
+        } else {
+            keys.push(&ipv6);
+        }
 
         if let Some(disco) = &node.disco_key {
             keys.push(disco);

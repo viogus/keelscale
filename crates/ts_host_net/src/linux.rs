@@ -275,10 +275,9 @@ pub(crate) trait SysProbe: Send + Sync {
     }
 }
 
-/// Extract safe locally attached IPv4 LAN interface prefixes (`8 <= plen < 32` for RFC 1918 /
-/// link-local `169.254/16`, `24 <= plen < 32` for public subnets to block rogue DHCP supernets,
-/// and excluding loopback, CGNAT overlapping `100.64.0.0/10`, `0/8`, multicast, and `240/4`) for
-/// `RTN_THROW` rules when `--exit-node-allow-lan-access=true`.
+/// Extract safe locally attached IPv4 LAN interface prefixes (`8 <= plen < 32` strictly within
+/// RFC 1918 private space or `169.254.0.0/16` link-local, never public IPv4 prefixes from untrusted
+/// DHCP leases) for `RTN_THROW` rules when `--exit-node-allow-lan-access=true` (`[H-05]`).
 pub(crate) fn attached_lan_v4_from_ifaces(
     ifaces: &[if_addrs::Interface],
     exclude_if_name: &str,
@@ -302,18 +301,7 @@ pub(crate) fn attached_lan_v4_from_ifaces(
         let bcast = net.broadcast();
         let is_private_or_ll = (addr.is_private() && bcast.is_private())
             || (addr.is_link_local() && bcast.is_link_local());
-        if !is_private_or_ll && v4.prefixlen < 24 {
-            continue;
-        }
-        let o0 = addr.octets()[0];
-        if addr.is_loopback()
-            || addr.is_unspecified()
-            || addr.is_multicast()
-            || o0 == 0
-            || o0 >= 240
-            || crate::CGNAT_RANGE.contains(&addr)
-            || net.contains(&crate::CGNAT_RANGE.network())
-        {
+        if !is_private_or_ll {
             continue;
         }
         if !out.contains(&net) {

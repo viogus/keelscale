@@ -341,12 +341,16 @@ pub struct MagicSock {
     rebind_gap: tokio::sync::watch::Sender<bool>,
     /// Bounded precomputed X25519 `SalsaBox` cache keyed by verified/known peer `DiscoPublicKey` (`[M-10]`).
     disco_boxes: Mutex<HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>>,
-    /// Global post-precheck UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
+    /// High-water global pre-AEAD UDP/Geneve disco token bucket bounding total Poly1305 work (`[H-13]`).
+    udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
+    /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
-    /// Per-sender post-precheck UDP/Geneve disco token buckets (`[D-H01]`).
+    /// Per-sender post-AEAD UDP/Geneve disco token buckets (`[D-H01]`).
     udp_disco_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
     /// Per-DERP-source uncached X25519 DH token buckets throttling bogus `claimed_sender` frames (`[D-L02]`).
     derp_uncached_dh_buckets: Mutex<HashMap<NodePublicKey, (u64, Instant)>>,
+    /// Cached host interface IPs refreshed during `self_endpoints` to reject self-hairpin peer candidates (`[M-14]`).
+    cached_self_ips: Mutex<std::collections::HashSet<IpAddr>>,
     /// Short-TTL (`5s`) cache for `dynamic_relay_ips()` avoiding repeated `getifaddrs()` walks on
     /// inbound `0x08` allocation bursts (`[H-04]`).
     cached_dynamic_relay_ips: Mutex<Option<(Instant, bool, Vec<IpAddr>)>>,
@@ -483,9 +487,11 @@ impl MagicSock {
             allow_private_relay_addrs: AtomicBool::new(false),
             rebind_gap: tokio::sync::watch::Sender::new(false),
             disco_boxes: Mutex::default(),
+            udp_pre_aead_disco_bucket: Mutex::new((8_192_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),
             derp_uncached_dh_buckets: Mutex::default(),
+            cached_self_ips: Mutex::default(),
             cached_dynamic_relay_ips: Mutex::new(None),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
@@ -683,6 +689,9 @@ impl MagicSock {
     fn pong_reply_target_allowed(&self, from: &SocketAddr) -> bool {
         let addr = canonical_socket_addr(*from);
         if addr.port() == 0 {
+            return false;
+        }
+        if self.is_own_bound_endpoint(&addr) {
             return false;
         }
         match addr.ip() {
@@ -1015,17 +1024,12 @@ impl MagicSock {
                 if !self.enable_ipv6 || !self.sends_ipv6() {
                     return false;
                 }
-                let seg = ip.segments();
-                let is_nat64_well_known =
-                    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
-                let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_multicast()
                     || ip.is_unique_local()
                     || ip.is_unicast_link_local()
-                    || is_nat64_well_known
-                    || is_v4_compat)
+                    || crate::local_addrs::is_forbidden_v6_special(ip))
             }
         }
     }
@@ -1086,6 +1090,9 @@ impl MagicSock {
     ) -> bool {
         let addr = canonical_socket_addr(*addr);
         if addr.port() == 0 {
+            return false;
+        }
+        if self.is_own_bound_endpoint(&addr) {
             return false;
         }
         match addr.ip() {
@@ -1340,6 +1347,13 @@ impl MagicSock {
         // is evidence for the STUN facts, not an advertised endpoint.)
         let bound_to_loopback = local.is_some_and(|l| l.ip().is_loopback());
         eps.retain(|e| crate::local_addrs::is_advertisable(e.addr.ip(), bound_to_loopback));
+        {
+            let mut self_ips = lock(&self.cached_self_ips);
+            self_ips.clear();
+            for e in &eps {
+                self_ips.insert(e.addr.ip().to_canonical());
+            }
+        }
 
         (eps, all_reflexive)
     }
@@ -1546,10 +1560,22 @@ impl MagicSock {
         // Inserting every filtered `ep` into the reverse map unconditionally (the old behavior) let an authenticated peer flood fresh
         // over-cap addresses that the path set dropped yet the reverse map retained forever — an
         // unbounded per-peer attribution-map leak. Keeping the two in lockstep bounds both.
-        let crate::path::LearnedCandidates { accepted, evicted } = {
+        let (crate::path::LearnedCandidates { accepted, evicted }, live_other_claims) = {
+            let now = Instant::now();
             let mut paths = lock(&self.paths);
-            self.peer_paths_entry(&mut paths, peer)
-                .add_learned_candidates_at(eps, Instant::now())
+            let learned = self
+                .peer_paths_entry(&mut paths, peer)
+                .add_learned_candidates_at(eps, now);
+            let mut other_claims = std::collections::HashSet::new();
+            for &ep in &learned.accepted {
+                if paths
+                    .iter()
+                    .any(|(&other, pp)| other != peer && pp.has_candidate(ep))
+                {
+                    other_claims.insert(ep);
+                }
+            }
+            (learned, other_claims)
         };
 
         tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
@@ -1570,21 +1596,8 @@ impl MagicSock {
             }
         }
         for ep in &accepted {
-            // Don't let a learned (disco-supplied) candidate steal an address already attributed to
-            // a *different* peer: an authenticated-but-malicious peer could otherwise claim a victim
-            // peer's known endpoint and hijack inbound-data attribution. First writer wins for
-            // learned candidates; only the authoritative netmap path ([`set_netmap_endpoints`]) may
-            // reassign an address across peers.
-            //
-            // This is a divergence from Go, whose `peerMap.setNodeKeyForEpAddr`
-            // (wgengine/magicsock/peermap.go:187) is last-writer-wins and is written only from a
-            // ping (magicsock.go:2582) and a solicited pong (endpoint.go:1759); Go never
-            // stores a `CallMeMaybe` endpoint in that map. Attributing data to a `CallMeMaybe`
-            // endpoint here is this tree's own choice. A misattribution costs only the under-load
-            // cookie reply (ts_tunnel `Endpoint::recv_from`) and the silent-disco trust stamp,
-            // because the tunnel routes data by WireGuard session id.
             match a2d.get(ep) {
-                Some(existing) if *existing != peer => {
+                Some(existing) if *existing != peer && live_other_claims.contains(ep) => {
                     tracing::debug!(
                         %ep,
                         "ignoring learned candidate for already-attributed address"
@@ -1659,20 +1672,24 @@ impl MagicSock {
         let now = Instant::now();
         let paths = lock(&self.paths);
         for &addr in addrs {
-            let mut candidate_owner = None;
+            let mut confirmed_owner = None;
+            let mut netmap_owner = None;
+            let mut learned_owner = None;
             for (&other_peer, pp) in paths.iter() {
                 if exclude == Some(&other_peer) {
                     continue;
                 }
                 if pp.best_addr(now) == Some(addr) {
-                    candidate_owner = Some(other_peer);
+                    confirmed_owner = Some(other_peer);
                     break;
                 }
-                if candidate_owner.is_none() && pp.has_candidate(addr) {
-                    candidate_owner = Some(other_peer);
+                if netmap_owner.is_none() && pp.has_netmap_candidate(addr) {
+                    netmap_owner = Some(other_peer);
+                } else if learned_owner.is_none() && pp.has_candidate(addr) {
+                    learned_owner = Some(other_peer);
                 }
             }
-            if let Some(owner) = candidate_owner {
+            if let Some(owner) = confirmed_owner.or(netmap_owner).or(learned_owner) {
                 out.insert(addr, owner);
             }
         }
@@ -1712,15 +1729,15 @@ impl MagicSock {
                 self.peer_paths_entry(&mut paths, peer)
                     .reconcile_netmap_candidates(eps.iter().copied())
             };
-            // Snapshot which of `eps` are ALREADY actively claimed by a *different* live peer in
-            // `paths`, preventing an unconfirmed `MapRequest.Endpoints` spoof from hijacking
-            // another peer's `addr_to_disco` attribution (`[H-02]`).
+            // Snapshot which of `eps` are ALREADY claimed via an authoritative netmap entry or
+            // confirmed `best_addr` by a *different* live peer (`[H-02]`, `[M-13]`). Unconfirmed
+            // `CallMeMaybe` (`Learned`) claims never block an authoritative netmap assignment.
+            let now = Instant::now();
             let mut other_claims = std::collections::HashSet::new();
             for &ep in &eps {
-                if paths
-                    .iter()
-                    .any(|(&other, pp)| other != peer && pp.has_candidate(ep))
-                {
+                if paths.iter().any(|(&other, pp)| {
+                    other != peer && (pp.best_addr(now) == Some(ep) || pp.has_netmap_candidate(ep))
+                }) {
                     other_claims.insert(ep);
                 }
             }

@@ -517,6 +517,7 @@ pub(crate) async fn recheck_verify_socket_with_shutdown(
 
     let mut revoked = Vec::new();
     let mut consecutive_transient = 0usize;
+    let mut processed = 0usize;
 
     while !inflight.is_empty() {
         let step = match shutdown_rx.as_deref_mut() {
@@ -545,6 +546,7 @@ pub(crate) async fn recheck_verify_socket_with_shutdown(
             );
             break;
         };
+        processed += 1;
 
         match outcome {
             super::verify::VerifyOutcome::Denied => {
@@ -573,5 +575,8 @@ pub(crate) async fn recheck_verify_socket_with_shutdown(
         }
     }
 
+    state
+        .recheck_cursor
+        .fetch_add(processed.max(1), std::sync::atomic::Ordering::Relaxed);
     state.evict_keys(&revoked, "revoked by verify-socket")
 }

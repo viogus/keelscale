@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -46,16 +46,15 @@ pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 ///   without touching `client_ctrl_buckets` on unauthenticated/spoofed cleartext `sender_pub`.
 /// - `CLIENT_CTRL_*`, `SESSION_CTRL_*`, and `GLOBAL_CTRL_*` apply strictly AFTER AEAD verification
 ///   proves the sender holds `sender_pub`'s private key, preventing cross-peer bucket starvation.
-const GLOBAL_PRE_AEAD_BURST: u32 = 4096;
-const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 2048;
-const SESSION_PRE_AEAD_BURST: u32 = 64;
-const SESSION_PRE_AEAD_REFILL_PER_SEC: u32 = 32;
+const GLOBAL_PRE_AEAD_BURST: u32 = 8192;
+const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 4096;
 const GLOBAL_CTRL_BURST: u32 = 1024;
 const GLOBAL_CTRL_REFILL_PER_SEC: u32 = 512;
 const CLIENT_CTRL_BURST: u32 = 48;
 const CLIENT_CTRL_REFILL_PER_SEC: u32 = 24;
-const SESSION_CTRL_BURST: u32 = 24;
-const SESSION_CTRL_REFILL_PER_SEC: u32 = 12;
+const SLOT_CTRL_BURST: u32 = 24;
+const SLOT_CTRL_REFILL_PER_SEC: u32 = 12;
+const MAX_RECENT_BIND_NONCES_PER_SLOT: usize = 16;
 
 /// Lifetime of a newly allocated relay session while waiting for clients to complete the 3-way bind.
 pub const DEFAULT_RELAY_BIND_LIFETIME: Duration = Duration::from_secs(30);
@@ -97,16 +96,20 @@ struct ClientSlot {
     bound: Option<BoundPeer>,
     pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
     pending_cursor: usize,
+    ctrl_bucket: TokenBucket,
+    recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
 
 impl ClientSlot {
-    fn new(disco: DiscoPublicKey, remote_disco: DiscoPublicKey) -> Self {
+    fn new(disco: DiscoPublicKey, remote_disco: DiscoPublicKey, now: Instant) -> Self {
         Self {
             disco,
             remote_disco,
             bound: None,
             pending: [None; MAX_PENDING_CHALLENGES_PER_SLOT],
             pending_cursor: 0,
+            ctrl_bucket: TokenBucket::new(SLOT_CTRL_BURST, SLOT_CTRL_REFILL_PER_SEC, now),
+            recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
         }
     }
 
@@ -176,8 +179,6 @@ struct RelaySession {
     slots: [ClientSlot; 2],
     steady_state_lifetime: Duration,
     expires_at: Instant,
-    pre_aead_bucket: TokenBucket,
-    ctrl_bucket: TokenBucket,
 }
 
 impl RelaySession {
@@ -454,7 +455,18 @@ impl UdpRelayServerInner {
         let sends_v6 = self.bound_addr.is_ipv6();
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
         let allow_private = self.allow_private_addrs.load(Ordering::Relaxed);
-        let need_dynamic = lock_state(&self.state).static_endpoints.is_empty();
+        let (need_dynamic, need_box_a, need_box_b) = {
+            let st = lock_state(&self.state);
+            (
+                st.static_endpoints.is_empty(),
+                !st.disco_boxes.contains_key(&a),
+                !st.disco_boxes.contains_key(&b),
+            )
+        };
+        let precomputed_a =
+            need_box_a.then(|| Arc::new(disco::precompute_box(&self.our_disco, &a)));
+        let precomputed_b =
+            need_box_b.then(|| Arc::new(disco::precompute_box(&self.our_disco, &b)));
         let dyn_ips = if need_dynamic {
             (self.dynamic_ips)()
         } else {
@@ -543,17 +555,18 @@ impl UdpRelayServerInner {
         let lamport_id = st.next_lamport_id;
         st.next_lamport_id = st.next_lamport_id.saturating_add(1);
 
+        if let Some(bx) = precomputed_a {
+            st.disco_boxes.entry(a).or_insert(bx);
+        }
+        if let Some(bx) = precomputed_b {
+            st.disco_boxes.entry(b).or_insert(bx);
+        }
+
         let session = RelaySession {
             created_lamport: lamport_id,
-            slots: [ClientSlot::new(a, b), ClientSlot::new(b, a)],
+            slots: [ClientSlot::new(a, b, now), ClientSlot::new(b, a, now)],
             steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
             expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
-            pre_aead_bucket: TokenBucket::new(
-                SESSION_PRE_AEAD_BURST,
-                SESSION_PRE_AEAD_REFILL_PER_SEC,
-                now,
-            ),
-            ctrl_bucket: TokenBucket::new(SESSION_CTRL_BURST, SESSION_CTRL_REFILL_PER_SEC, now),
         };
         st.sessions_by_vni.insert(vni, session);
 
@@ -573,13 +586,22 @@ impl UdpRelayServerInner {
         if addr.port() == 0 {
             return false;
         }
+        let bound = canonical_socket_addr(self.bound_addr);
+        if !bound.ip().is_unspecified() && addr == bound {
+            return false;
+        }
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
         match addr.ip() {
             IpAddr::V4(v4) => {
+                let oct = v4.octets();
                 if v4.is_unspecified()
                     || v4.is_multicast()
                     || v4.is_broadcast()
                     || v4.is_link_local()
+                    || oct[0] == 0
+                    || oct[0] >= 240
+                    || oct == [168, 63, 129, 16]
+                    || oct == [100, 100, 100, 100]
                     || crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
                 {
                     return false;
@@ -593,7 +615,7 @@ impl UdpRelayServerInner {
                 if v6.is_unspecified()
                     || v6.is_multicast()
                     || v6.is_unicast_link_local()
-                    || crate::local_addrs::is_tailscale_ula(v6)
+                    || crate::local_addrs::is_forbidden_v6_special(v6)
                 {
                     return false;
                 }
@@ -698,16 +720,19 @@ impl UdpRelayServerInner {
         vni: u32,
         now: Instant,
     ) {
-        if vni == 0 || vni > MAX_VNI {
+        if vni == 0 || vni > MAX_VNI || inner.len() > RELAY_RECV_BUF || inner.len() < 62 {
             return;
         }
-        // Pre-crypto gate (`P1-2` + `[H-04]` + `[M-10]`): verify `vni` belongs to an active
-        // session AND the cleartext `sender_pub` matches one of the session's two authorized client
-        // disco keys, then enforce per-session + per-client + global control token buckets and
-        // reuse a cached `SalsaBox` strictly BEFORE running decryption.
+        // Pre-crypto gate (`P1-2` + `[H-04]` + `[M-10]` + `[M-15]`): verify `vni` belongs to an
+        // active session AND the cleartext `sender_pub` matches one of the session's two authorized
+        // client disco keys, then enforce the global pre-AEAD Poly1305 ceiling and reuse a cached
+        // `SalsaBox` strictly BEFORE running decryption (without touching per-slot or per-client
+        // buckets until AEAD proves possession of `sender_pub`'s private key).
         let Some(claimed_sender) = disco::peek_sender_pub(inner) else {
             return;
         };
+        let mut rx_nonce = [0u8; 24];
+        rx_nonce.copy_from_slice(&inner[38..62]);
         let cached_box = {
             let mut st = lock_state(&self.state);
             let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
@@ -721,16 +746,28 @@ impl UdpRelayServerInner {
             if !sess.involves(&claimed_sender) {
                 return;
             }
-            if !sess.pre_aead_bucket.try_take(now) || !st.global_pre_aead_bucket.try_take(now) {
+            if !st.global_pre_aead_bucket.try_take(now) {
                 return;
             }
-            Arc::clone(st.disco_boxes.entry(claimed_sender).or_insert_with(|| {
-                Arc::new(disco::precompute_box(&self.our_disco, &claimed_sender))
-            }))
+            st.disco_boxes.get(&claimed_sender).cloned()
+        };
+        let cached_box = match cached_box {
+            Some(bx) => bx,
+            None => {
+                let computed = Arc::new(disco::precompute_box(&self.our_disco, &claimed_sender));
+                let mut st = lock_state(&self.state);
+                if !st
+                    .sessions_by_vni
+                    .get(&vni)
+                    .is_some_and(|s| s.involves(&claimed_sender))
+                {
+                    return;
+                }
+                Arc::clone(st.disco_boxes.entry(claimed_sender).or_insert(computed))
+            }
         };
 
-        // Verify AEAD BEFORE charging `client_ctrl_buckets` (`[D-M01]`) so an attacker sharing a
-        // VNI with `victim` cannot spoof cleartext `sender_pub = victim` to drain `victim`'s quota.
+        // Verify AEAD BEFORE charging per-slot / per-client buckets (`[D-M01]`, `[M-15]`).
         let msg = match disco::open_with_box(&cached_box, inner) {
             Ok(msg) => msg,
             Err(_) => return,
@@ -740,7 +777,10 @@ impl UdpRelayServerInner {
             let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
                 return;
             };
-            if !sess.ctrl_bucket.try_take(now) {
+            let Some(slot_idx) = sess.slot_index(&claimed_sender) else {
+                return;
+            };
+            if !sess.slots[slot_idx].ctrl_bucket.try_take(now) {
                 return;
             }
             let client_ok = st
@@ -782,6 +822,22 @@ impl UdpRelayServerInner {
                         if common.generation <= bound.generation {
                             return;
                         }
+                    }
+                    // Reject cross-source replays of the exact same `0x04` XSalsa20 nonce so an
+                    // attacker replaying a captured bind ciphertext from forged source IPs cannot
+                    // evict the genuine sender's `PendingChallenge` slot (`[M-15]`).
+                    if slot
+                        .recent_bind_nonces
+                        .iter()
+                        .any(|(n, prev_addr)| *n == rx_nonce && *prev_addr != from)
+                    {
+                        return;
+                    }
+                    if !slot.recent_bind_nonces.iter().any(|(n, _)| *n == rx_nonce) {
+                        if slot.recent_bind_nonces.len() >= MAX_RECENT_BIND_NONCES_PER_SLOT {
+                            slot.recent_bind_nonces.pop_front();
+                        }
+                        slot.recent_bind_nonces.push_back((rx_nonce, from));
                     }
                     let existing_pending = slot
                         .pending

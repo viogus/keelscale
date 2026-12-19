@@ -144,6 +144,7 @@ pub(crate) struct FreeBsdHostNet {
     installed_routes_v4: Vec<TrackedRouteV4>,
     installed_routes_v6: Vec<TrackedRouteV6>,
     resolvconf_if: Option<String>,
+    resolvconf_handled: bool,
     if_name: String,
 }
 
@@ -155,6 +156,7 @@ impl FreeBsdHostNet {
             installed_routes_v4: Vec::new(),
             installed_routes_v6: Vec::new(),
             resolvconf_if: None,
+            resolvconf_handled: false,
             if_name: String::new(),
         }
     }
@@ -472,6 +474,31 @@ fn wait_child_with_timeout(
     }
 }
 
+fn run_cmd_stdout(bin: &str, argv: &[String]) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let label = format!("{bin} {}", argv.join(" "));
+    let mut child = Command::new(bin)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{label}: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let status = wait_child_with_timeout(child, &label, FREEBSD_CMD_TIMEOUT)?;
+    if !status.success() {
+        return Err(format!("{label} exited with {status}"));
+    }
+    let mut buf = Vec::new();
+    if let Some(ref mut pipe) = stdout_pipe {
+        pipe.take(8192)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("{label} read stdout: {e}"))?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn run_cmd(bin: &str, argv: &[String]) -> Result<(), String> {
     let label = format!("{bin} {}", argv.join(" "));
     let child = Command::new(bin)
@@ -577,11 +604,87 @@ fn run_resolvconf_del_ignore(if_name: &str) {
     }
 }
 
+/// Verify `route -n get` output belongs to a `keelscaled` loopback `-blackhole` split-default
+/// `/1` route (`flags:` includes `BLACKHOLE`, `gateway:` matches `127.0.0.1` or `::1`, and the
+/// matched prefix is a `/1` rather than a `/0` default fallback) (`[H-06]`).
+pub(crate) fn is_keel_freebsd_blackhole_route_get_output(
+    stdout: &str,
+    expected_gw: &str,
+    is_v6: bool,
+) -> bool {
+    let mut has_blackhole_flag = false;
+    let mut gw_matches = false;
+    let mut is_slash1_mask = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("flags:") {
+            let flags = rest.trim();
+            if flags.contains("BLACKHOLE") {
+                has_blackhole_flag = true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("gateway:") {
+            if rest.trim() == expected_gw {
+                gw_matches = true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("mask:") {
+            let mask = rest.trim();
+            if (!is_v6 && mask == "128.0.0.0")
+                || (is_v6 && (mask.starts_with("8000:") || mask == "8000::"))
+            {
+                is_slash1_mask = true;
+            }
+        } else if is_v6
+            && let Some(rest) = trimmed.strip_prefix("destination:")
+            && rest.trim().ends_with("/1")
+        {
+            is_slash1_mask = true;
+        }
+    }
+    has_blackhole_flag && gw_matches && is_slash1_mask
+}
+
 /// Best-effort crash recovery for `keel cleanup-net` on FreeBSD: remove any stale `openresolv`
-/// fragment and destroy the orphaned `if_tun` clone (caller already validated `valid_tun_cleanup_name`).
+/// fragment, prune orphaned `/1` loopback `-blackhole` exit kill-switch routes (`[H-06]`), and
+/// destroy the orphaned `if_tun` clone (caller already validated `valid_tun_cleanup_name`).
 pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
     if Path::new(RESOLVCONF_BIN).is_file() {
         run_resolvconf_del_ignore(if_name);
+    }
+    if Path::new(ROUTE_BIN).is_file() {
+        for half in [IPV4_LOW_HALF, IPV4_HIGH_HALF] {
+            let get_args = ["-n", "get", "-inet", &half.to_string()]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if let Ok(out) = run_cmd_stdout(ROUTE_BIN, &get_args)
+                && is_keel_freebsd_blackhole_route_get_output(&out, "127.0.0.1", false)
+            {
+                run_route_del_v4_ignore(
+                    if_name,
+                    TrackedRouteV4 {
+                        net: half,
+                        target: RouteTarget::Blackhole,
+                    },
+                );
+            }
+        }
+        for half6 in [IPV6_LOW_HALF, IPV6_HIGH_HALF] {
+            let get_args = ["-n", "get", "-inet6", &half6.to_string()]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if let Ok(out) = run_cmd_stdout(ROUTE_BIN, &get_args)
+                && is_keel_freebsd_blackhole_route_get_output(&out, "::1", true)
+            {
+                run_route_del_v6_ignore(
+                    if_name,
+                    TrackedRouteV6 {
+                        net: half6,
+                        target: RouteTarget::Blackhole,
+                    },
+                );
+            }
+        }
     }
     if Path::new(IFCONFIG_BIN).is_file() {
         run_ifconfig_ignore(&ifconfig_destroy_argv(if_name));
@@ -892,13 +995,28 @@ impl HostNet for FreeBsdHostNet {
             .cloned()
             .collect();
 
+        // Validate every domain fail-closed first so malformed input never passes unnoticed.
+        for d in &dns.match_domains {
+            if !valid_dns_name(d) {
+                return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
+            }
+        }
+
+        // `[M-04]`: When `search_domains` is empty (e.g. only `route_only_domains` / `in-addr.arpa`
+        // existed) and `exit_global_dns` is `false`, `openresolv` without `search` lines would
+        // capture global DNS into `100.100.100.100`! Skip `resolvconf -a` in that case while
+        // recording `resolvconf_handled = resolvconf_available()` so `/etc/resolv.conf` fallback
+        // does not clobber global DNS either.
         let wants_dns =
-            !dns.nameservers.is_empty() && (dns.exit_global_dns || !dns.match_domains.is_empty());
+            !dns.nameservers.is_empty() && (dns.exit_global_dns || !search_domains.is_empty());
 
         if !wants_dns {
             if let Some(prev_if) = self.resolvconf_if.take() {
                 run_resolvconf_del_ignore(&prev_if);
             }
+            self.resolvconf_handled = !dns.nameservers.is_empty()
+                && !dns.match_domains.is_empty()
+                && resolvconf_available();
             return Ok(());
         }
 
@@ -908,20 +1026,13 @@ impl HostNet for FreeBsdHostNet {
                 dns.if_name
             )));
         }
-
-        // Validate every domain fail-closed even when `openresolv` is inactive so malformed input
-        // never passes unnoticed.
-        for d in &dns.match_domains {
-            if !valid_dns_name(d) {
-                return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
-            }
-        }
         let payload = resolvconf_stdin(&dns.nameservers, &search_domains)?;
 
         if !resolvconf_available() {
             if let Some(prev_if) = self.resolvconf_if.take() {
                 run_resolvconf_del_ignore(&prev_if);
             }
+            self.resolvconf_handled = false;
             tracing::debug!(
                 "FreeBSD openresolv unavailable or disabled; deferring to /etc/resolv.conf manager"
             );
@@ -937,6 +1048,7 @@ impl HostNet for FreeBsdHostNet {
 
         run_resolvconf_add(&dns.if_name, dns.exit_global_dns, &payload)?;
         self.resolvconf_if = Some(dns.if_name.clone());
+        self.resolvconf_handled = true;
         Ok(())
     }
 
@@ -948,10 +1060,11 @@ impl HostNet for FreeBsdHostNet {
     }
 
     fn dns_backend_active(&self) -> bool {
-        self.resolvconf_if.is_some()
+        self.resolvconf_if.is_some() || self.resolvconf_handled
     }
 
     fn teardown(&mut self) {
+        self.resolvconf_handled = false;
         if let Some(prev_if) = self.resolvconf_if.take() {
             run_resolvconf_del_ignore(&prev_if);
         }

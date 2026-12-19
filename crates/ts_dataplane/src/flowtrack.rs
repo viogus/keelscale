@@ -68,7 +68,7 @@ fn is_tracked(proto: IpProto) -> bool {
 /// No lock: Go guards its cache with `filterState.mu` because `RunIn`/`RunOut` are called from many
 /// goroutines, while this fork's dataplane step is single-threaded and takes `&mut self`.
 #[derive(Debug, Default)]
-pub(crate) struct FlowCache {
+struct LruPool {
     /// The tracked flows, each mapped to `(recency_stamp, last_seen)`.
     by_tuple: HashMap<Tuple, (u64, Instant)>,
     /// The same flows indexed by that stamp, so the least-recently-used one is the first entry.
@@ -77,40 +77,43 @@ pub(crate) struct FlowCache {
     next_stamp: u64,
 }
 
+/// Partitioned reverse-flow cache isolating host-originated outbound flows (`self_pool`) from
+/// spoofed-source forwarded subnet/exit flows (`transit_pool`) so transit UDP floods cannot evict
+/// host `ShieldsUp` reverse-flow state (`[M-18]`).
+#[derive(Debug, Default)]
+pub(crate) struct FlowCache {
+    self_pool: LruPool,
+    transit_pool: LruPool,
+}
+
 impl FlowCache {
-    /// Record an outbound packet's flow, so the reply to it is admitted — Go
-    /// `Filter.UpdateOutboundFlowState`, which `RunOut` calls on every outbound packet and which
-    /// upstream `e0677ccc7` exported so `net/tstun`'s injected (netstack) path could call it too.
-    ///
-    /// `src`/`dst` are the outbound packet's own, and the stored tuple is the **reverse** of them
-    /// (Go's `flowtrack.MakeTuple(q.IPProto, q.Dst, q.Src)`, commented "src/dst reversed"): what
-    /// is being remembered is the shape the *reply* will have.
-    ///
-    /// A protocol Go does not track is silently ignored, which is Go's switch falling through.
+    #[cfg(test)]
     pub(crate) fn record_outbound(&mut self, proto: IpProto, src: SocketAddr, dst: SocketAddr) {
+        self.record_outbound_classified(proto, src, dst, true);
+    }
+
+    pub(crate) fn record_outbound_classified(
+        &mut self,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        is_self_origin: bool,
+    ) {
         if !is_tracked(proto) {
             return;
         }
-        self.add(Tuple {
+        let tuple = Tuple {
             proto,
             src: dst,
             dst: src,
-        });
+        };
+        if is_self_origin {
+            self.self_pool.add(tuple);
+        } else {
+            self.transit_pool.add(tuple);
+        }
     }
 
-    /// Whether an inbound packet is the reply to a flow this node started — Go `runIn4`/`runIn6`:
-    ///
-    /// ```text
-    /// case ipproto.UDP, ipproto.SCTP:
-    ///     t := flowtrack.MakeTuple(q.IPProto, q.Src, q.Dst)
-    ///     if _, ok := f.state.lru.Get(t); ok {
-    ///         return Accept, "cached"
-    ///     }
-    /// ```
-    ///
-    /// `false` for every protocol Go does not track and for every tuple that was never recorded,
-    /// in which case the caller falls through to the rule match exactly as Go does. A hit refreshes
-    /// the entry's recency, mirroring `lru.Cache.Get`.
     pub(crate) fn admits_inbound(
         &mut self,
         proto: IpProto,
@@ -120,20 +123,28 @@ impl FlowCache {
         if !is_tracked(proto) {
             return false;
         }
-        self.get(&Tuple { proto, src, dst })
+        let tuple = Tuple { proto, src, dst };
+        self.self_pool.get(&tuple) || self.transit_pool.get(&tuple)
     }
 
     /// Drop all cached reverse-flow entries (called whenever a new ACL packet filter is installed
     /// so revoked UDP/SCTP flows cannot persist across policy updates, `[M-19]`).
     pub(crate) fn clear(&mut self) {
-        self.by_tuple.clear();
-        self.by_recency.clear();
+        self.self_pool.clear();
+        self.transit_pool.clear();
     }
 
-    /// How many flows are currently tracked. Never exceeds [`LRU_MAX`].
+    /// How many host-originated flows are currently tracked. Never exceeds [`LRU_MAX`].
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.by_tuple.len()
+        self.self_pool.by_tuple.len()
+    }
+}
+
+impl LruPool {
+    fn clear(&mut self) {
+        self.by_tuple.clear();
+        self.by_recency.clear();
     }
 
     /// The next recency stamp.

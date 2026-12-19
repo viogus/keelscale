@@ -282,6 +282,7 @@ fn decode6_first_fragment(proto: IpProto, sub: &[u8]) -> Ipv6Fragment {
         IpProto::SCTP => ported(SCTP_HEADER_LEN, ts_packetfilter::L4Header::Unknown),
         IpProto::TSMP => portless(MIN_TSMP_SIZE, ts_packetfilter::L4Header::Unknown),
         IPPROTO_FRAGMENT_SENTINEL => Ipv6Fragment::Unknown,
+        p if p == IpProto::new(i64::from(IP6_FRAG_HEADER)) => Ipv6Fragment::Unknown,
         // Go's switch has no default arm: any other protocol keeps its number and port 0, and the
         // ACL matches it IPs-only (`IpProto::is_port_ful`).
         //
@@ -1243,6 +1244,9 @@ fn filter_inbound_from_peer_with_caps(
         if proto == IpProto::TSMP
             && let Some(advert) = ts_packet::tsmp::DiscoKeyAdvertisement::parse(bytes)
         {
+            if filter.is_lockdown() {
+                return false;
+            }
             if advert.key_is_zero() {
                 // Go publishes only `if !discoKeyAdvert.Key.IsZero()`. Still a
                 // well-formed advertisement, so it is still dropped.
@@ -1271,6 +1275,9 @@ fn filter_inbound_from_peer_with_caps(
         if proto == IpProto::TSMP
             && let Some(reject) = ts_packet::tsmp::TailscaleRejectedHeader::parse(bytes)
         {
+            if filter.is_lockdown() {
+                return false;
+            }
             // Go `wgengine/pendopen.go`:
             //     e.logf("open-conn-track: flow %v %v > %v rejected due to %v", ...)
             // Go looks the flow up in its pending-open table first and logs only for a flow it was
@@ -1917,7 +1924,12 @@ impl DataPlane {
         // before `or_out.route` consumes the batch.
         for p in &packets {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
-                self.flows.record_outbound(proto, src, dst);
+                let is_self_origin = self
+                    .disco_advertisement
+                    .as_ref()
+                    .is_none_or(|adv| adv.self_addrs.contains(&src.ip()));
+                self.flows
+                    .record_outbound_classified(proto, src, dst, is_self_origin);
             }
         }
 

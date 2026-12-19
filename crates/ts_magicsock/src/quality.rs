@@ -33,6 +33,10 @@ pub const RELAY_SWITCH_HYSTERESIS_MS: u64 = 12;
 /// an already-active `Direct` leg to `PeerRelay` in `Auto` mode.
 pub const DIRECT_TO_RELAY_RATIO_PCT: u64 = 80;
 
+/// Minimum relative score ratio (`90%`, i.e. >= 10% better) required before switching away from
+/// an already-active `Direct` leg to `PeerRelay` in `RelayPreferred` mode (`[L-05]`).
+pub const DIRECT_TO_RELAY_PREFERRED_RATIO_PCT: u64 = 90;
+
 /// Loss threshold (`15%`) or EWMA RTT threshold (`180 ms`) on a direct path that triggers
 /// proactive Peer Relay standby allocation/probing in `Auto` mode even while `best_addr` is still
 /// within its 6.5s trust window.
@@ -268,14 +272,29 @@ pub fn choose_udp_leg(
                                 Some(ActiveUdpLeg::PeerRelay)
                             }
                         }
-                        // When currently on Direct (or cold start): switch to PeerRelay only if
-                        // Relay beats Direct by both the relative ratio (20% in Auto, 10% in
-                        // RelayPreferred) and the absolute hysteresis margin.
-                        Some(ActiveUdpLeg::Direct) | None => {
+                        // On cold start (`previous == None`) under `RelayPreferred`, pick
+                        // `PeerRelay` whenever its weighted score strictly beats `Direct`; once
+                        // `Direct` is already active, require both the policy's relative ratio
+                        // (20% in `Auto`, 10% in `RelayPreferred`) and `DIRECT_TO_RELAY_HYSTERESIS_MS`
+                        // to prevent route flapping (`[L-05]`).
+                        None => {
                             if policy == PathPolicy::RelayPreferred && r_score < d_score {
                                 return Some(ActiveUdpLeg::PeerRelay);
                             }
                             let threshold = d_score.saturating_mul(DIRECT_TO_RELAY_RATIO_PCT) / 100;
+                            if r_score.saturating_add(DIRECT_TO_RELAY_HYSTERESIS_MS) < threshold {
+                                Some(ActiveUdpLeg::PeerRelay)
+                            } else {
+                                Some(ActiveUdpLeg::Direct)
+                            }
+                        }
+                        Some(ActiveUdpLeg::Direct) => {
+                            let ratio_pct = if policy == PathPolicy::RelayPreferred {
+                                DIRECT_TO_RELAY_PREFERRED_RATIO_PCT
+                            } else {
+                                DIRECT_TO_RELAY_RATIO_PCT
+                            };
+                            let threshold = d_score.saturating_mul(ratio_pct) / 100;
                             if r_score.saturating_add(DIRECT_TO_RELAY_HYSTERESIS_MS) < threshold {
                                 Some(ActiveUdpLeg::PeerRelay)
                             } else {

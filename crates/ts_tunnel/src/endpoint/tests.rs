@@ -1511,6 +1511,18 @@ fn junk_initiation(sender_id: u32) -> PacketMut {
     PacketMut::from(init.as_bytes())
 }
 
+/// A wire-shaped initiation carrying a valid `mac1` for `responder_pub` (so it passes `[M-12]`
+/// pre-load verification and counts toward `HandshakeLoad`) while failing Noise AEAD decryption.
+fn mac1_flood_initiation(sender_id: u32, responder_pub: ts_keys::NodePublicKey) -> PacketMut {
+    let init = crate::messages::HandshakeInitiation {
+        sender_id: SessionId::from(sender_id),
+        ..Default::default()
+    };
+    let mut pkt = PacketMut::from(init.as_bytes());
+    let _ = MACSender::new(&responder_pub).write_macs(pkt.as_mut());
+    pkt
+}
+
 /// Stand up two endpoints that know each other, with A holding B as `a_peer` and B holding A
 /// as `b_peer`.
 fn peered_endpoints(
@@ -1573,7 +1585,9 @@ fn responder_under_load_issues_a_cookie_and_accepts_the_answered_retransmit() {
     // Flood B. Every one of these fails mac1, so they cost B a keyed Blake2s each and are
     // dropped — but they still count as arrivals, exactly as they would sit in wireguard-go's
     // handshake queue.
-    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS)
+        .map(|i| mac1_flood_initiation(i, b_static.public))
+        .collect();
     let dropped = b_ep.recv_from(Some(b_peer), flood);
     assert!(
         dropped.to_peers.is_empty() && dropped.to_local.is_empty(),
@@ -1660,7 +1674,9 @@ fn without_attribution_an_under_load_responder_still_completes_the_handshake() {
     let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
 
     let init = first_initiation(&mut a_ep, a_peer);
-    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS)
+        .map(|i| mac1_flood_initiation(i, b_static.public))
+        .collect();
     b_ep.recv(flood);
 
     let responded = b_ep.recv(init);
@@ -2918,4 +2934,88 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
         Message::try_from(replies[0].as_ref()),
         Ok(Message::CookieReply(_))
     ));
+}
+
+/// `[M-12]`: Invalid-`mac1` initiations must neither trip `under_load` cookie mode nor consume
+/// the per-batch `MAX_HANDSHAKES_PER_RECV_BATCH` budget ahead of a genuine initiation.
+#[test]
+fn m12_invalid_mac1_flood_neither_trips_under_load_nor_starves_valid_initiation() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    let init = first_initiation(&mut a_ep, a_peer);
+    let mut batch: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+    batch.extend(init);
+
+    let res = b_ep.recv_from(Some(b_peer), batch);
+    let response = only_to_peer(&res.to_peers, b_peer, "B's immediate handshake response");
+    assert_eq!(response.len(), 1);
+    assert!(
+        matches!(
+            Message::try_from(response[0].as_ref()),
+            Ok(Message::HandshakeResponse(_))
+        ),
+        "invalid-mac1 junk flood must neither drop nor cookie-challenge a valid initiation"
+    );
+    assert!(!b_ep.state.load.under_load(Instant::now()));
+}
+
+/// `[H-02]`: When an under-load initiator answers a responder's `HandshakeResponse` with a
+/// `CookieReply`, the responder must match `reply.receiver_id` against its last sent
+/// `HandshakeResponse` `mac1`, store the cookie, and stamp a valid `mac2` on its next response.
+#[test]
+fn h02_responder_consumes_cookie_reply_for_challenged_handshake_response() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    let init = first_initiation(&mut a_ep, a_peer);
+    let resp = only_to_peer(
+        &b_ep.recv_from(Some(b_peer), init).to_peers,
+        b_peer,
+        "B's first handshake response",
+    );
+    assert_eq!(
+        &resp[0].as_ref()[76..92],
+        &[0u8; 16],
+        "first response has no mac2 before any cookie"
+    );
+
+    // Put initiator A under load using valid-`mac1` dummy initiations targeting A.
+    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS)
+        .map(|i| mac1_flood_initiation(i, a_static.public))
+        .collect();
+    drop(a_ep.recv_from(Some(a_peer), flood));
+    assert!(a_ep.state.load.under_load(Instant::now()));
+
+    // A challenges B's HandshakeResponse with a CookieReply bound to B's response mac1.
+    let challenged = a_ep.recv_from(Some(a_peer), resp);
+    assert!(challenged.sessions_established.is_empty());
+    let cookie_reply = only_to_peer(&challenged.to_peers, a_peer, "A's cookie reply");
+    assert!(matches!(
+        Message::try_from(cookie_reply[0].as_ref()),
+        Ok(Message::CookieReply(_))
+    ));
+
+    // B accepts the CookieReply against its `Responded` handshake state.
+    b_ep.recv(cookie_reply);
+
+    // A retransmits a fresh initiation; B's new HandshakeResponse must carry non-zero mac2 and
+    // complete the handshake even though A is still under load.
+    let retransmitted =
+        a_ep.dispatch_events(Instant::now() + REKEY_TIMEOUT + Duration::from_secs(1));
+    let init2 = only_to_peer(&retransmitted.to_peers, a_peer, "A's retransmitted init");
+    let resp2 = only_to_peer(
+        &b_ep.recv_from(Some(b_peer), init2).to_peers,
+        b_peer,
+        "B's cookied handshake response",
+    );
+    assert_ne!(
+        &resp2[0].as_ref()[76..92],
+        &[0u8; 16],
+        "responder must attach mac2 derived from the CookieReply to its next HandshakeResponse"
+    );
+    let established = a_ep.recv_from(Some(a_peer), resp2);
+    assert_eq!(established.sessions_established, vec![a_peer]);
 }

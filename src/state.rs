@@ -287,6 +287,28 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             if !meta.is_dir() {
                 return Err(format!("path {} is not a directory", dir.display()));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: `geteuid()` reads the process effective UID with no memory side effects.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid && meta.uid() != 0 {
+                    return Err(format!(
+                        "refusing state directory {} owned by uid {} (expected uid {} or root)",
+                        dir.display(),
+                        meta.uid(),
+                        euid
+                    ));
+                }
+                let mode = meta.permissions().mode();
+                if mode & 0o002 != 0 {
+                    return Err(format!(
+                        "refusing world-writable state directory {} (mode {:o})",
+                        dir.display(),
+                        mode & 0o7777
+                    ));
+                }
+            }
             false
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

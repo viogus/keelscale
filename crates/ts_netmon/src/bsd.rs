@@ -212,8 +212,8 @@ impl LinkMonitor for BsdLinkMonitor {
                     }
                     let mut guard = tokio::select! {
                         biased;
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow() {
                                 break;
                             }
                             continue;
@@ -288,7 +288,10 @@ impl LinkMonitor for BsdLinkMonitor {
                     }
                 }
             };
-            tokio::join!(reader, debouncer);
+            tokio::select! {
+                () = reader => {}
+                () = debouncer => {}
+            }
         });
 
         Ok((out_rx, LinkMonitorHandle::new(task)))

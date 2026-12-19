@@ -58,6 +58,10 @@ where
     async fn send(&self, req: Request<B>) -> Result<Response<Incoming>, Error> {
         let mut client = self.inner.client.lock().await;
 
+        client.ready().await.inspect_err(|e| {
+            tracing::error!(error = %e, "waiting for http1 client readiness");
+        })?;
+
         client
             .send_request(req)
             .await

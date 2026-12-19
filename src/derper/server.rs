@@ -683,6 +683,7 @@ pub(crate) struct DerpServerState {
     last_ip_drop_warn_secs: AtomicU64,
     pub(crate) client_sem: Arc<Semaphore>,
     next_conn_id: AtomicU64,
+    pub(crate) recheck_cursor: std::sync::atomic::AtomicUsize,
     clients: Mutex<ClientSet>,
 }
 
@@ -701,6 +702,7 @@ impl DerpServerState {
             last_ip_drop_warn_secs: AtomicU64::new(0),
             client_sem: Arc::new(Semaphore::new(MAX_ACTIVE_CLIENTS)),
             next_conn_id: AtomicU64::new(1),
+            recheck_cursor: std::sync::atomic::AtomicUsize::new(0),
             clients: Mutex::new(ClientSet::default()),
         }
     }
@@ -898,11 +900,22 @@ impl DerpServerState {
     }
 
     pub(crate) fn connected_keys(&self) -> Vec<NodePublicKey> {
-        let set = self
-            .clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        set.by_key.keys().copied().collect()
+        let mut keys: Vec<NodePublicKey> = {
+            let set = self
+                .clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.by_key.keys().copied().collect()
+        };
+        keys.sort_unstable_by_key(NodePublicKey::to_bytes);
+        if keys.len() > 1 {
+            let offset = self
+                .recheck_cursor
+                .load(std::sync::atomic::Ordering::Relaxed)
+                % keys.len();
+            keys.rotate_left(offset);
+        }
+        keys
     }
 
     pub(crate) fn evict_keys(&self, revoked: &[NodePublicKey], reason: &'static str) -> usize {
@@ -1055,7 +1068,7 @@ async fn handle_tcp_conn(
         }
         res = tokio::time::timeout_at(
             handshake_deadline,
-            perform_derp_handshake(&mut fr, &mut fw, &state),
+            perform_derp_handshake(&mut fr, &mut fw, &state, peer_addr.ip()),
         ) => match res {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
@@ -1407,6 +1420,7 @@ async fn perform_derp_handshake<R, W>(
     fr: &mut FramedRead<R, ServerCodec>,
     fw: &mut FramedWrite<W, Codec>,
     state: &DerpServerState,
+    peer_ip: IpAddr,
 ) -> Result<(NodePublicKey, bool), DerperError>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1473,7 +1487,12 @@ where
         ));
     }
 
-    if !state.verifier.is_admitted(ci.key).await {
+    let source_bucket = handshake_rate_bucket(peer_ip);
+    if !state
+        .verifier
+        .is_admitted_from_ip(ci.key, source_bucket)
+        .await
+    {
         return Err(DerperError::Policy(format!(
             "peer {} rejected by --verify-socket",
             ci.key

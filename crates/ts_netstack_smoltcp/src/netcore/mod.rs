@@ -261,78 +261,38 @@ impl Netstack {
         })
     }
 
-    /// Allocate an unused UDP ephemeral port (`49152..=65535`) for `local_ip`.
+    /// Allocate an unused UDP ephemeral port (`49152..=65535`) for `local_ip` in `O(S + P)` using a
+    /// stack bitmap (`[L-08]`).
     pub(crate) fn allocate_udp_ephemeral_port(&mut self, local_ip: IpAddr) -> Option<u16> {
-        let start = self.next_ephemeral_port;
-        for offset in 0..EPHEMERAL_PORT_COUNT {
-            let candidate = EPHEMERAL_PORT_START
-                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
-                    as u16;
-            if !self.is_udp_port_in_use(local_ip, candidate) {
-                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
-                    EPHEMERAL_PORT_START
-                } else {
-                    candidate + 1
-                };
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    fn is_udp_port_in_use(&self, local_ip: IpAddr, port: u16) -> bool {
+        let mut busy = [0u64; EPHEMERAL_PORT_COUNT / 64];
         for (&slot, entry) in &self.socket_registry {
             if entry.kind != SocketKind::Udp {
                 continue;
             }
             let sock = self.socket_set.get::<smoltcp::socket::udp::Socket>(slot);
-            if !sock.is_open() || sock.endpoint().port != port {
+            if !sock.is_open() {
                 continue;
             }
-            match sock.endpoint().addr {
-                None => return true,
-                Some(bound_ip) => {
-                    if local_ip.is_unspecified() || IpAddr::from(bound_ip) == local_ip {
-                        return true;
-                    }
-                }
+            let port = sock.endpoint().port;
+            if !(EPHEMERAL_PORT_START..=EPHEMERAL_PORT_END).contains(&port) {
+                continue;
+            }
+            let conflicts = match sock.endpoint().addr {
+                None => true,
+                Some(bound_ip) => local_ip.is_unspecified() || IpAddr::from(bound_ip) == local_ip,
+            };
+            if conflicts {
+                let idx = (port - EPHEMERAL_PORT_START) as usize;
+                busy[idx / 64] |= 1u64 << (idx % 64);
             }
         }
-        false
-    }
-
-    /// Allocate an unused TCP ephemeral port (`49152..=65535`) for an outbound connection from
-    /// `local_ip` to `remote_endpoint`.
-    pub(crate) fn allocate_tcp_ephemeral_port(
-        &mut self,
-        local_ip: IpAddr,
-        remote_endpoint: core::net::SocketAddr,
-    ) -> Option<u16> {
         let start = self.next_ephemeral_port;
-        // First pass: prefer a local port not currently bound by any active TCP socket or listener.
         for offset in 0..EPHEMERAL_PORT_COUNT {
             let candidate = EPHEMERAL_PORT_START
                 + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
                     as u16;
-            if !self.is_tcp_local_port_busy(local_ip, candidate) {
-                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
-                    EPHEMERAL_PORT_START
-                } else {
-                    candidate + 1
-                };
-                return Some(candidate);
-            }
-        }
-        // Second pass: all 16,384 ephemeral ports have at least one connection; allow 4-tuple
-        // sharing across distinct remotes as long as no listener owns the port and the exact
-        // 4-tuple `(local_ip, candidate, remote_endpoint)` is unused.
-        for offset in 0..EPHEMERAL_PORT_COUNT {
-            let candidate = EPHEMERAL_PORT_START
-                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
-                    as u16;
-            if !self.is_tcp_listener_port_in_use(local_ip, candidate)
-                && !self.has_conflicting_tcp_4tuple(local_ip, candidate, remote_endpoint)
-            {
+            let idx = (candidate - EPHEMERAL_PORT_START) as usize;
+            if (busy[idx / 64] & (1u64 << (idx % 64))) == 0 {
                 self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
                     EPHEMERAL_PORT_START
                 } else {
@@ -344,19 +304,31 @@ impl Netstack {
         None
     }
 
-    fn is_tcp_listener_port_in_use(&self, local_ip: IpAddr, port: u16) -> bool {
-        self.tcp_listeners.values().any(|l| {
-            l.local_endpoint.port() == port
+    /// Allocate an unused TCP ephemeral port (`49152..=65535`) for an outbound connection from
+    /// `local_ip` to `remote_endpoint` in `O(S + P)` using stack bitmaps (`[L-08]`).
+    pub(crate) fn allocate_tcp_ephemeral_port(
+        &mut self,
+        local_ip: IpAddr,
+        remote_endpoint: core::net::SocketAddr,
+    ) -> Option<u16> {
+        let mut listener_busy = [0u64; EPHEMERAL_PORT_COUNT / 64];
+        let mut local_busy = [0u64; EPHEMERAL_PORT_COUNT / 64];
+        let mut tuple_busy = [0u64; EPHEMERAL_PORT_COUNT / 64];
+
+        for l in self.tcp_listeners.values() {
+            let port = l.local_endpoint.port();
+            if (EPHEMERAL_PORT_START..=EPHEMERAL_PORT_END).contains(&port)
                 && (local_ip.is_unspecified()
                     || l.local_endpoint.ip().is_unspecified()
                     || l.local_endpoint.ip() == local_ip)
-        })
-    }
-
-    fn is_tcp_local_port_busy(&self, local_ip: IpAddr, port: u16) -> bool {
-        if self.is_tcp_listener_port_in_use(local_ip, port) {
-            return true;
+            {
+                let idx = (port - EPHEMERAL_PORT_START) as usize;
+                listener_busy[idx / 64] |= 1u64 << (idx % 64);
+                local_busy[idx / 64] |= 1u64 << (idx % 64);
+            }
         }
+
+        let remote_smol: smoltcp::wire::IpEndpoint = remote_endpoint.into();
         for (&slot, entry) in &self.socket_registry {
             if entry.kind != SocketKind::Tcp {
                 continue;
@@ -366,13 +338,52 @@ impl Netstack {
                 continue;
             }
             if let Some(le) = sock.local_endpoint()
-                && le.port == port
+                && (EPHEMERAL_PORT_START..=EPHEMERAL_PORT_END).contains(&le.port)
                 && (local_ip.is_unspecified() || IpAddr::from(le.addr) == local_ip)
             {
-                return true;
+                let idx = (le.port - EPHEMERAL_PORT_START) as usize;
+                local_busy[idx / 64] |= 1u64 << (idx % 64);
+                if sock.state() != smoltcp::socket::tcp::State::Listen
+                    && sock.remote_endpoint() == Some(remote_smol)
+                {
+                    tuple_busy[idx / 64] |= 1u64 << (idx % 64);
+                }
             }
         }
-        false
+
+        let start = self.next_ephemeral_port;
+        // First pass: prefer a local port not currently bound by any active TCP socket or listener.
+        for offset in 0..EPHEMERAL_PORT_COUNT {
+            let candidate = EPHEMERAL_PORT_START
+                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
+                    as u16;
+            let idx = (candidate - EPHEMERAL_PORT_START) as usize;
+            if (local_busy[idx / 64] & (1u64 << (idx % 64))) == 0 {
+                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
+                    EPHEMERAL_PORT_START
+                } else {
+                    candidate + 1
+                };
+                return Some(candidate);
+            }
+        }
+        // Second pass: allow 4-tuple sharing across distinct remotes when no listener owns the port.
+        for offset in 0..EPHEMERAL_PORT_COUNT {
+            let candidate = EPHEMERAL_PORT_START
+                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
+                    as u16;
+            let idx = (candidate - EPHEMERAL_PORT_START) as usize;
+            let bit = 1u64 << (idx % 64);
+            if (listener_busy[idx / 64] & bit) == 0 && (tuple_busy[idx / 64] & bit) == 0 {
+                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
+                    EPHEMERAL_PORT_START
+                } else {
+                    candidate + 1
+                };
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Return `true` if a live non-`Closed`, non-`Listen` TCP socket already occupies the same
@@ -598,6 +609,24 @@ impl Netstack {
                 tracing::trace!(?listener, "dropping abandoned accept");
                 true
             }
+            Command::TcpListen(tcp::listen::Command::Listen { local_endpoint }) => {
+                tracing::trace!(%local_endpoint, "dropping abandoned listen");
+                true
+            }
+            Command::Udp(command::udp::Command::Bind { endpoint }) => {
+                tracing::trace!(%endpoint, ?handle, "dropping abandoned udp bind");
+                if let Some(handle) = handle {
+                    self.remove_socket(handle);
+                }
+                true
+            }
+            Command::Raw(command::raw::Command::Open { .. }) => {
+                tracing::trace!(?handle, "dropping abandoned raw open");
+                if let Some(handle) = handle {
+                    self.remove_socket(handle);
+                }
+                true
+            }
             Command::TcpStream(tcp::stream::Command::Connect { .. }) => {
                 tracing::trace!(?handle, "aborting abandoned connect");
                 if let Some(handle) = handle {
@@ -609,16 +638,26 @@ impl Netstack {
         }
     }
 
-    /// The caller went away between the check in [`Netstack::execute_cmd`] and the reply. A
-    /// connection in an undelivered reply has no owner, so it is aborted and reclaimed rather than
-    /// left open until its idle timeout.
+    /// The caller went away between the check in [`Netstack::execute_cmd`] and the reply. Any
+    /// newly created socket or listener in an undelivered reply has no owner, so it is aborted or
+    /// removed immediately rather than leaked (`[H-07]`).
     fn reclaim_undelivered(&mut self, resp: &Response) {
-        let handle = match resp {
+        match resp {
             Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
-            | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => *handle,
-            _ => return,
-        };
-        self.abort_and_reclaim_tcp(handle);
+            | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => {
+                self.abort_and_reclaim_tcp(*handle);
+            }
+            Response::TcpListen(tcp::listen::Response::Listening { handle }) => {
+                drop(
+                    self.process_tcp_listen(tcp::listen::Command::Close { handle: *handle }, None),
+                );
+            }
+            Response::Udp(command::udp::Response::Bound { handle, .. })
+            | Response::Raw(command::raw::Response::Opened { handle }) => {
+                self.remove_socket(*handle);
+            }
+            _ => {}
+        }
     }
 
     /// Abort a TCP socket, which sends the peer a RST on the next egress, and queue it for

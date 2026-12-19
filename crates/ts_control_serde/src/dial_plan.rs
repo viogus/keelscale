@@ -8,7 +8,7 @@ use serde::Deserialize;
 /// connection, or if the control server pushes other changes to the node (such as DNS config
 /// updates) that break connectivity.
 #[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec => #[serde(default, deserialize_with = "crate::util::dial_plan_vec_null_to_default")],
 )]
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]

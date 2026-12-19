@@ -40,7 +40,7 @@ pub use super::admission::{
 use super::{
     admission::{ConnAuthTracker, StageCancelRx, StageSlotGuard, UnauthFlightReject},
     state::{ControlState, MapReject, MapSessionGuard},
-    state_helpers::matches_external_ping_response_path,
+    state_helpers::{MAX_REGISTER_AUTH_KEY_BYTES, matches_external_ping_response_path},
     wire::{
         MAX_CONTROL_RPC_BODY_BYTES, WireMapRequest, WireMapResponse, WireRegisterRequest,
         WireRegisterResponse, encode_map_frame,
@@ -909,16 +909,26 @@ async fn handle_noise_h2_request(
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
-            let tier = match state.preflight_register(client_machine_key, &reg_req) {
-                Ok(t) => t,
-                Err(early_resp) => return encode_register_http_response(&early_resp),
-            };
+            if reg_req
+                .auth
+                .as_ref()
+                .is_some_and(|a| a.auth_key.trim().len() > MAX_REGISTER_AUTH_KEY_BYTES)
+            {
+                return text_response(
+                    StatusCode::BAD_REQUEST,
+                    "RegisterRequest auth key exceeds maximum length",
+                );
+            }
             if !state.try_acquire_register_quota(client_machine_key, &reg_req) {
                 return text_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "per-machine register rate limit exceeded",
                 );
             }
+            let tier = match state.preflight_register(client_machine_key, &reg_req) {
+                Ok(t) => t,
+                Err(early_resp) => return encode_register_http_response(&early_resp),
+            };
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1021,6 +1031,47 @@ async fn handle_noise_h2_request(
             }
             ticket.mark_succeeded();
 
+            // Zero-window H2 defense (`[M-10]`): if this map stream is cancelled (revocation on
+            // `SIGHUP`, self-expiry, `OldNodeKey` rotation, `MAX_MAP_STREAMS_PER_NODE` eviction,
+            // or saturated HA ping queue) while the client stalls stream flow-control at
+            // `WINDOW_SIZE = 0`, Hyper stops polling `StreamBody` and would never drop
+            // `MapSessionGuard`. Force-close the Noise H2 connection if the guard has not dropped
+            // within 3s of stream cancellation.
+            {
+                let mut cancel_watch = session_guard.cancelled_rx();
+                let dropped_flag = session_guard.dropped_flag();
+                let tracker_for_reap = Arc::clone(&auth_tracker);
+                let mut shutdown_for_reap = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        if dropped_flag.load(std::sync::atomic::Ordering::Acquire)
+                            || *shutdown_for_reap.borrow()
+                        {
+                            return;
+                        }
+                        if *cancel_watch.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            res = cancel_watch.changed() => {
+                                if res.is_err() {
+                                    return;
+                                }
+                            }
+                            res = shutdown_for_reap.changed() => {
+                                if res.is_err() || *shutdown_for_reap.borrow() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if !dropped_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        tracker_for_reap.force_close_conn();
+                    }
+                });
+            }
+
             let stream_body = build_map_stream_body(
                 Arc::clone(&state),
                 session_guard,
@@ -1066,6 +1117,7 @@ struct MapStreamCtx {
     guard: MapSessionGuard,
     ping_rx: mpsc::Receiver<String>,
     rev_rx: watch::Receiver<u64>,
+    cancel_rx: watch::Receiver<bool>,
     shutdown_rx: watch::Receiver<bool>,
     keepalive: tokio::time::Interval,
     want_keepalive: bool,
@@ -1089,12 +1141,14 @@ fn build_map_stream_body(
         MAP_KEEPALIVE_INTERVAL,
     );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let cancel_rx = guard.cancelled_rx();
 
     let ctx = MapStreamCtx {
         state,
         guard,
         ping_rx,
         rev_rx,
+        cancel_rx,
         shutdown_rx,
         keepalive,
         want_keepalive,
@@ -1116,12 +1170,17 @@ fn build_map_stream_body(
         }
 
         loop {
-            if *ctx.shutdown_rx.borrow() {
+            if *ctx.shutdown_rx.borrow() || *ctx.cancel_rx.borrow() {
                 return None;
             }
             tokio::select! {
                 _ = ctx.shutdown_rx.changed() => {
                     if *ctx.shutdown_rx.borrow() {
+                        return None;
+                    }
+                }
+                res = ctx.cancel_rx.changed() => {
+                    if res.is_err() || *ctx.cancel_rx.borrow() {
                         return None;
                     }
                 }

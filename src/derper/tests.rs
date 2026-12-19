@@ -809,14 +809,21 @@ async fn verify_socket_admission_cache_and_fail_closed() {
     assert!(verifier.is_admitted(allowed).await);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-    // Negative results are NOT cached and fail closed.
+    // Explicit denials are negative-cached within DEFAULT_NEGATIVE_CACHE_TTL and fail closed.
     assert!(!verifier.is_admitted(rogue).await);
+    assert!(!verifier.is_admitted(rogue).await);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // Wait past positive cache TTL (120ms) -> `allowed` re-queries IPC while `rogue` stays
+    // negative-cached (2s TTL).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(verifier.is_admitted(allowed).await);
     assert!(!verifier.is_admitted(rogue).await);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 
-    // Wait past positive cache TTL -> re-queries IPC.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(verifier.is_admitted(allowed).await);
+    // Clearing cache bumps generation and invalidates negative cache entries immediately.
+    verifier.clear_cache();
+    assert!(!verifier.is_admitted(rogue).await);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
 
     // Missing socket fails closed.

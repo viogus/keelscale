@@ -158,21 +158,23 @@ impl RealDialer for DirectDialer {
         class: FlowClass,
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
-        if is_forbidden_cloud_metadata_ip(dst.ip()) {
-            return Err(DialError::ForbiddenDestination(dst));
-        }
         match class {
-            FlowClass::Subnet => connect_underlay_tcp(dst).await,
+            FlowClass::Subnet => {
+                if is_forbidden_subnet_or_metadata_dst(dst) {
+                    return Err(DialError::ForbiddenDestination(dst));
+                }
+                connect_underlay_tcp(dst).await
+            }
             FlowClass::ExitNode => Err(DialError::ExitEgressRefused),
         }
     }
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
-        if is_forbidden_cloud_metadata_ip(dst.ip()) {
-            return Err(DialError::ForbiddenDestination(dst));
-        }
         match class {
             FlowClass::Subnet => {
+                if is_forbidden_subnet_or_metadata_dst(dst) {
+                    return Err(DialError::ForbiddenDestination(dst));
+                }
                 let sock = connect_underlay_udp(dst).await?;
                 Ok(DialedUdp {
                     sock,
@@ -324,6 +326,7 @@ fn refuse_direct_host_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), 
 /// that passed the fixed ranges, so subnet flows and already-refused exit flows never enumerate
 /// interfaces. If the interfaces cannot be read the flow is refused: Go also drops its whole
 /// default route when `interfaceRoutes` fails.
+#[cfg(test)]
 fn refuse_exit_dst_with(
     class: FlowClass,
     dst: SocketAddr,
@@ -332,8 +335,8 @@ fn refuse_exit_dst_with(
     refuse_exit_dst_inner(class, dst, attached, false)
 }
 
-/// Variant of [`refuse_exit_dst_with`] used by [`HostExitDialer`] that also refuses this host's
-/// own non-Tailscale interface addresses (`all_self_ips`).
+/// Variant of [`refuse_exit_dst_inner`] used by [`HostExitDialer`] and [`ProxyExitDialer`] that
+/// also refuses this host's own non-Tailscale interface addresses (`all_self_ips`).
 fn refuse_direct_host_exit_dst_with(
     class: FlowClass,
     dst: SocketAddr,
@@ -377,14 +380,31 @@ fn is_forbidden_cloud_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_forbidden_subnet_or_metadata_dst(dst: SocketAddr) -> bool {
+    if dst.port() == 0 || is_forbidden_cloud_metadata_ip(dst.ip()) {
+        return true;
+    }
+    match dst.ip().to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+                || v4.octets()[0] >= 240
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_unicast_link_local() || v6.is_multicast(),
+    }
+}
+
 fn refuse_exit_dst_inner(
     class: FlowClass,
     dst: SocketAddr,
     attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
     refuse_self_ips: bool,
 ) -> Result<(), DialError> {
-    if is_forbidden_cloud_metadata_ip(dst.ip()) {
-        tracing::debug!(%dst, ?class, "dial refused: cloud metadata endpoint");
+    if is_forbidden_subnet_or_metadata_dst(dst) {
+        tracing::debug!(%dst, ?class, "dial refused: forbidden subnet/metadata destination");
         return Err(DialError::ForbiddenDestination(dst));
     }
     if class != FlowClass::ExitNode {
@@ -664,7 +684,7 @@ impl RealDialer for ProxyExitDialer {
         // is the explicit decision to route all egress via the proxy's IP. SSRF guard: an
         // exit-node flow gets the same internet-only confinement as `HostExitDialer`, checked
         // before the proxy is contacted.
-        refuse_exit_dst_with(class, dst, self.attached)?;
+        refuse_direct_host_exit_dst_with(class, dst, self.attached)?;
 
         match self.connect_through_proxy(dst).await {
             Ok(stream) => {
@@ -681,8 +701,11 @@ impl RealDialer for ProxyExitDialer {
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
         // A forbidden exit destination is refused as such, as in `HostExitDialer`, so the guard
-        // already holds should UDP tunnelling ever be added below.
-        refuse_exit_dst_with(class, dst, self.attached)?;
+        // already holds should UDP tunnelling ever be added below. Subnet UDP still fails closed
+        // with `ProxyUdpUnsupported` before inspecting subnet/address-family guards.
+        if class == FlowClass::ExitNode {
+            refuse_direct_host_exit_dst_with(class, dst, self.attached)?;
+        }
         // Fail closed: no UDP tunnelling is implemented, and a direct UDP dial would leak the
         // real origin IP. See [`DialError::ProxyUdpUnsupported`].
         tracing::debug!(%dst, "proxy UDP dial refused (anti-leak): no UDP tunnel, no direct fallback");
@@ -1665,7 +1688,6 @@ mod tests {
         let dialer = proxy_dialer_on_public_lan(proxy);
         for (class, dst) in [
             (FlowClass::ExitNode, "8.8.8.8:443"),
-            (FlowClass::ExitNode, "198.51.100.5:443"),
             (FlowClass::Subnet, "198.51.100.7:443"),
         ] {
             let dst: SocketAddr = dst.parse().unwrap();
@@ -1680,6 +1702,18 @@ mod tests {
                 "{class:?} {dst}: {udp:?}"
             );
         }
+        // `[M-17]`: Exit flows targeting the exit host's own interface IP (`all_self_ips`) are
+        // refused even on `ProxyExitDialer` so a localhost proxy cannot bounce peers back into
+        // wildcard-bound services on the exit host.
+        let self_dst: SocketAddr = "198.51.100.5:443".parse().unwrap();
+        assert!(matches!(
+            dialer.dial_tcp(FlowClass::ExitNode, self_dst).await,
+            Err(DialError::ForbiddenDestination(d)) if d == self_dst
+        ));
+        assert!(matches!(
+            dialer.dial_udp(FlowClass::ExitNode, self_dst).await,
+            Err(DialError::ForbiddenDestination(d)) if d == self_dst
+        ));
     }
 
     /// Not knowing the host's subnets refuses a proxied exit flow too, before the proxy.

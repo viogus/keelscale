@@ -865,6 +865,10 @@ impl ConnAuthTracker {
         self.authed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn force_close_conn(&self) {
+        self.authed_cancel_tx.send_replace(true);
+    }
+
     /// Acquire the single-flight unauthenticated RPC ticket (and optional `32 KiB` body memory
     /// permit from the global `16 MiB` unauth budget) if this connection is not yet authenticated.
     pub(crate) fn begin_rpc(

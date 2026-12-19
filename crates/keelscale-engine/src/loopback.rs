@@ -61,9 +61,12 @@ const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
 /// SOCKS5 reply: address type not supported.
 const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 /// Upper bound on pre-auth SOCKS5 negotiation (greeting + RFC 1929 auth + request header).
-/// Local `127.0.0.1` clients complete this in sub-millisecond time; bounding pre-auth to 5s keeps
-/// unauthenticated local processes from parking handshake tasks.
-const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Local `127.0.0.1` clients complete this in sub-millisecond time; bounding pre-auth to 1.5s keeps
+/// unauthenticated local processes from parking handshake tasks (`[M-08]`).
+const PREAUTH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Upper bound on waiting for a post-auth splice slot when all [`MAX_CONCURRENT_CONNS`] overlay
+/// connections are busy (`[M-08]`).
+const SPLICE_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on the post-auth overlay dial before splicing begins.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on simultaneous pre-authentication handshakes (isolated from the post-auth splice pool).
@@ -271,6 +274,9 @@ fn gen_cred() -> String {
 /// unbounded overlay sockets and exhausting memory. At the cap the accept loop back-pressures
 /// (stops accepting) until an in-flight connection finishes, which is the desired behavior here.
 const MAX_CONCURRENT_CONNS: usize = 256;
+/// Hard ceiling on total open host loopback FDs (pre-auth + post-auth queued + actively splicing)
+/// preventing unbounded FD accumulation while tasks wait for `splice_sem` (`[M-08]`).
+const MAX_TOTAL_CONNS: usize = MAX_CONCURRENT_CONNS + MAX_PREAUTH_CONNS;
 
 /// Branchless constant-time comparison over `u8`-length-bounded SOCKS5 auth fields (`<= 255` bytes).
 fn ct_eq_bounded(input: &[u8], expected: &[u8]) -> bool {
@@ -292,9 +298,14 @@ fn ct_eq_bounded(input: &[u8], expected: &[u8]) -> bool {
 /// processes cannot starve the [`MAX_CONCURRENT_CONNS`] post-auth overlay splice semaphore, and
 /// transient `accept()` errors back off instead of permanently killing the listener.
 async fn accept_loop(listener: TcpListener, dialer: OverlayDialer, cred: String) {
+    let total_sem = Arc::new(Semaphore::new(MAX_TOTAL_CONNS));
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_CONNS));
     let splice_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
+        let total_permit = match total_sem.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
         let preauth_permit = match preauth_sem.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => return,
@@ -303,6 +314,7 @@ async fn accept_loop(listener: TcpListener, dialer: OverlayDialer, cred: String)
             Ok(pair) => pair,
             Err(e) => {
                 drop(preauth_permit);
+                drop(total_permit);
                 tracing::warn!(error = %e, "loopback SOCKS5 accept failed; backing off");
                 tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
                 continue;
@@ -312,6 +324,7 @@ async fn accept_loop(listener: TcpListener, dialer: OverlayDialer, cred: String)
         let cred = cred.clone();
         let splice_sem = splice_sem.clone();
         tokio::spawn(async move {
+            let _total_permit = total_permit;
             if let Err(e) = handle_conn(sock, dialer, cred, preauth_permit, splice_sem).await {
                 tracing::debug!(error = %e, "loopback SOCKS5 connection ended");
             }
@@ -343,9 +356,16 @@ async fn handle_conn(
         return Ok(());
     };
 
-    let Ok(_splice_permit) = splice_sem.acquire_owned().await else {
-        return Ok(());
-    };
+    let _splice_permit =
+        match tokio::time::timeout(SPLICE_QUEUE_TIMEOUT, splice_sem.acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Ok(()),
+            Err(_elapsed) => {
+                tracing::debug!("loopback SOCKS5 splice queue full; rejecting request");
+                reply_failure(&mut sock, 0x01).await?;
+                return Ok(());
+            }
+        };
 
     let overlay = match tokio::time::timeout(DIAL_TIMEOUT, dialer.dial(&target)).await {
         Ok(Ok(s)) => s,

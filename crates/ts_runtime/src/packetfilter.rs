@@ -48,6 +48,8 @@ pub struct PacketfilterUpdater {
     /// the two have to be judged against each other at the same instant. Mirrors the `nb.peers`
     /// walk in Go's `nodeBackend.unlockedNodesPermitted`.
     unlocked_allowed_ips: std::collections::BTreeMap<ts_control::NodeId, Vec<ipnet::IpNet>>,
+    /// Any `Node::cap_map` capability names carried on `UnsignedPeerAPIOnly` peers (`[H-03]`).
+    unlocked_caps: std::collections::BTreeMap<ts_control::NodeId, Vec<String>>,
     /// Whether the compiled filter currently in [`pf_state`](Self::pf_state) grants one of those
     /// peers network access. While set, the published filter is a deny-all instead of the compiled
     /// one — Go's `packetFilter = nil`. Re-derived on every netmap that moves either side.
@@ -133,6 +135,7 @@ impl Actor for PacketfilterUpdater {
             cap_grants_tx,
             live_filter_tx,
             unlocked_allowed_ips: Default::default(),
+            unlocked_caps: Default::default(),
             unlocked_nodes_permitted: false,
             invalid_filter_tx,
         })
@@ -185,36 +188,71 @@ impl PacketfilterUpdater {
     /// the tracked set changed. A full peer set replaces; a delta upserts and removes. Field-level
     /// `PeerChange` patches are deliberately not consulted: the wire form carries neither
     /// `UnsignedPeerAPIOnly` nor `AllowedIPs`, so a patch can never move either side of this.
+    fn collect_unlocked_peer_claims(peer: &ts_control::Node) -> (Vec<ipnet::IpNet>, Vec<String>) {
+        let mut nets = peer.accepted_routes.clone();
+        for addr in &peer.addresses {
+            if !addr.addr().is_unspecified() && !nets.contains(addr) {
+                nets.push(*addr);
+            }
+        }
+        if !peer.tailnet_address.ipv4.addr().is_unspecified() {
+            let p4 = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
+            if !nets.contains(&p4) {
+                nets.push(p4);
+            }
+        }
+        if !peer.tailnet_address.ipv6.addr().is_unspecified() {
+            let p6 = ipnet::IpNet::V6(peer.tailnet_address.ipv6);
+            if !nets.contains(&p6) {
+                nets.push(p6);
+            }
+        }
+        let caps: Vec<String> = peer.cap_map.keys().cloned().collect();
+        (nets, caps)
+    }
+
     fn track_unlocked_peers(&mut self, state_update: &ts_control::StateUpdate) -> bool {
         let Some(peer_update) = state_update.peer_update.as_ref() else {
             return false;
         };
 
         let before = self.unlocked_allowed_ips.clone();
+        let before_caps = self.unlocked_caps.clone();
         match peer_update {
             ts_control::PeerUpdate::Full(peers) => {
-                self.unlocked_allowed_ips = peers
-                    .iter()
-                    .filter(|peer| peer.unsigned_peer_api_only)
-                    .map(|peer| (peer.id, peer.accepted_routes.clone()))
-                    .collect();
+                self.unlocked_allowed_ips.clear();
+                self.unlocked_caps.clear();
+                for peer in peers.iter().filter(|peer| peer.unsigned_peer_api_only) {
+                    let (nets, caps) = Self::collect_unlocked_peer_claims(peer);
+                    self.unlocked_allowed_ips.insert(peer.id, nets);
+                    if !caps.is_empty() {
+                        self.unlocked_caps.insert(peer.id, caps);
+                    }
+                }
             }
             ts_control::PeerUpdate::Delta { upsert, remove } => {
                 for peer in upsert {
                     if peer.unsigned_peer_api_only {
-                        self.unlocked_allowed_ips
-                            .insert(peer.id, peer.accepted_routes.clone());
+                        let (nets, caps) = Self::collect_unlocked_peer_claims(peer);
+                        self.unlocked_allowed_ips.insert(peer.id, nets);
+                        if caps.is_empty() {
+                            self.unlocked_caps.remove(&peer.id);
+                        } else {
+                            self.unlocked_caps.insert(peer.id, caps);
+                        }
                     } else {
                         // A peer that control has since signed is no longer unlocked.
                         self.unlocked_allowed_ips.remove(&peer.id);
+                        self.unlocked_caps.remove(&peer.id);
                     }
                 }
                 for id in remove {
                     self.unlocked_allowed_ips.remove(id);
+                    self.unlocked_caps.remove(id);
                 }
             }
         }
-        self.unlocked_allowed_ips != before
+        self.unlocked_allowed_ips != before || self.unlocked_caps != before_caps
     }
 
     /// Re-run Go's `unlockedNodesPermitted` and ruleset size bounds over the compiled filter,
@@ -229,14 +267,14 @@ impl PacketfilterUpdater {
             .flatten()
             .copied()
             .collect();
-        let permitted = self
-            .pf_state
-            .0
-            .values()
-            .any(|ruleset| ts_packetfilter::permits_unlocked_nodes(ruleset, &allowed))
-            || self.cap_grants_state.values().any(|grants| {
-                ts_packetfilter::serde_state::cap_grants_permit_unlocked_nodes(grants, &allowed)
-            });
+        let caps: Vec<String> = self.unlocked_caps.values().flatten().cloned().collect();
+        let permitted = self.pf_state.0.values().any(|ruleset| {
+            ts_packetfilter::permits_unlocked_nodes_with_caps(ruleset, &allowed, &caps)
+        }) || self.cap_grants_state.values().any(|grants| {
+            ts_packetfilter::serde_state::cap_grants_permit_unlocked_nodes_with_caps(
+                grants, &allowed, &caps,
+            )
+        });
 
         let total_rules: usize = self.pf_state.0.values().map(Vec::len).sum();
         let total_grants: usize = self.cap_grants_state.values().map(Vec::len).sum();
@@ -290,7 +328,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         let mut self_addrs_changed = false;
         if self.env.block_incoming
             && let Some(self_node) = state_update.node.as_ref()
-            && ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4)
+            && (ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4)
+                || (self.env.enable_ipv6
+                    && ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6)))
         {
             let next_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
             if next_addrs != self.self_addrs {

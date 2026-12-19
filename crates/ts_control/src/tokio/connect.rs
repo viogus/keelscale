@@ -157,8 +157,30 @@ impl fmt::Display for ControlPublicKeys {
     }
 }
 
+const CONTROL_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(20);
+
 #[tracing::instrument(skip_all, fields(%control_url), err)]
 pub async fn connect(
+    control_url: &Url,
+    machine_keys: &MachineKeyPair,
+    allow_http_key_fetch: bool,
+) -> Result<Http2<BytesBody>, ConnectionError> {
+    tokio::time::timeout(
+        CONTROL_CONNECT_TIMEOUT,
+        connect_inner(control_url, machine_keys, allow_http_key_fetch),
+    )
+    .await
+    .map_err(|_| {
+        tracing::error!(%control_url, "control TS2021 handshake timed out");
+        ConnectionError::io_error(
+            "connect",
+            "timeout",
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "control connect timed out"),
+        )
+    })?
+}
+
+async fn connect_inner(
     control_url: &Url,
     machine_keys: &MachineKeyPair,
     allow_http_key_fetch: bool,

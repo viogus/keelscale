@@ -1369,6 +1369,16 @@ impl Device {
         self.runtime.tun_error()
     }
 
+    /// Configure `TunActor` to downgrade `table 5280` in-place to pre-TUN exit kill-switch rules on
+    /// shutdown rather than tearing down RPDB rules (`[H-04]`).
+    pub fn set_preserve_exit_killswitch_on_shutdown(
+        &self,
+        standby: Option<(String, bool, Vec<ipnet::Ipv4Net>, Vec<ipnet::Ipv6Net>)>,
+    ) {
+        self.runtime
+            .set_preserve_exit_killswitch_on_shutdown(standby);
+    }
+
     /// Whether TUN host DNS is actively owned by a native OS split-DNS backend (`systemd-resolved`,
     /// OpenWrt `dnsmasq`, macOS `scutil`, or FreeBSD `openresolv`) or disabled (`true`), vs.
     /// deferred to `/etc/resolv.conf` (`false`).

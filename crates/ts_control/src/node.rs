@@ -1044,6 +1044,8 @@ fn service_vips_from_cap_map(
 ) -> alloc::collections::BTreeMap<String, Vec<IpAddr>> {
     let mut out: alloc::collections::BTreeMap<String, Vec<IpAddr>> =
         alloc::collections::BTreeMap::new();
+    let mut seen_by_svc: alloc::collections::BTreeMap<String, std::collections::HashSet<IpAddr>> =
+        alloc::collections::BTreeMap::new();
     let Some(values) = cap_map.get(ts_control_serde::NODE_ATTR_SERVICE_HOST) else {
         return out;
     };
@@ -1053,14 +1055,16 @@ fn service_vips_from_cap_map(
             continue;
         };
         for (name, addrs) in &mappings.0 {
-            let entry = out.entry((*name).to_string()).or_default();
+            let key = (*name).to_string();
+            let seen = seen_by_svc.entry(key.clone()).or_default();
+            let entry = out.entry(key).or_default();
             for addr in addrs {
                 // Hosted VIPs must be genuine Tailscale-range addresses; never accept loopback,
                 // link-local, LAN/public or in-CGNAT infrastructure IPs from control.
                 if !is_tailscale_ip(*addr) || is_reserved_infra_ip(*addr) {
                     continue;
                 }
-                if !entry.contains(addr) {
+                if seen.insert(*addr) {
                     entry.push(*addr);
                 }
             }
@@ -1154,8 +1158,17 @@ impl From<&ts_control_serde::Node<'_>> for Node {
         let (peerapi_port, peerapi_dns_proxy) =
             peerapi_from_services(value.host_info.services.as_deref());
 
-        let cap_map = cap_map_from_serde(&value.cap_map);
-        let service_vips = service_vips_from_cap_map(&cap_map);
+        let (cap_map, service_vips) = if value.unsigned_peer_api_only {
+            // Defense-in-depth (`[H-03]`): an unsigned Tailnet Lock node is outside TKA coverage
+            // and restricted strictly to PeerAPI key-signing exchange; strip all control-supplied
+            // node capabilities and `service-host` VIP claims so a compromised control plane
+            // cannot smuggle ACL/PeerAPI capability grants or hijack MagicDNS service domains.
+            (NodeCapMap::new(), BTreeMap::new())
+        } else {
+            let cm = cap_map_from_serde(&value.cap_map);
+            let sv = service_vips_from_cap_map(&cm);
+            (cm, sv)
+        };
 
         // `addresses` is a variable-length `Vec<IpNet>` on the wire (Go `[]netip.Prefix`), not a
         // fixed (v4, v6) pair: an IPv6-off tailnet assigns only a v4 prefix. The whole list is kept
@@ -1188,6 +1201,47 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             })
             .unwrap_or(UNSPEC_V6);
 
+        let unsigned_clamped_addrs = if value.unsigned_peer_api_only {
+            let mut clamped = Vec::with_capacity(2);
+            if is_valid_self_v4_prefix(ipv4) {
+                clamped.push(ipnet::IpNet::V4(ipv4));
+            }
+            if is_valid_self_v6_prefix(ipv6) {
+                clamped.push(ipnet::IpNet::V6(ipv6));
+            }
+            Some(clamped)
+        } else {
+            None
+        };
+
+        let (addresses, accepted_routes) = if let Some(clamped) = unsigned_clamped_addrs {
+            // Clamp BOTH `addresses` and `accepted_routes` on `UnsignedPeerAPIOnly` nodes (`[H-03]`
+            // / `[H-12]`): prevents a compromised control server from stuffing another signed
+            // peer's IP into `Node.Addresses` (which would pollute `peer_caps` or `IsRouter`) or
+            // granting exit/subnet routes.
+            (clamped.clone(), clamped)
+        } else {
+            let address_set: std::collections::HashSet<ipnet::IpNet> =
+                value.addresses.iter().copied().collect();
+            let raw_routes = value
+                .allowed_ips
+                .clone()
+                .unwrap_or_else(|| value.addresses.clone());
+            let mut seen = std::collections::HashSet::with_capacity(raw_routes.len());
+            let mut deduped = Vec::with_capacity(raw_routes.len());
+            for r in raw_routes {
+                let norm = if address_set.contains(&r) {
+                    r
+                } else {
+                    r.trunc()
+                };
+                if seen.insert(norm) {
+                    deduped.push(norm);
+                }
+            }
+            (value.addresses.clone(), deduped)
+        };
+
         Self {
             id: value.id,
             stable_id: StableId(value.stable_id.0.to_string()),
@@ -1196,13 +1250,17 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             user_id: value.user,
             tailnet,
 
-            tags: value
-                .tags
-                .as_ref()
-                .map(|x| x.iter().map(|x| x.to_string()).collect())
-                .unwrap_or_default(),
+            tags: if value.unsigned_peer_api_only {
+                Vec::new()
+            } else {
+                value
+                    .tags
+                    .as_ref()
+                    .map(|x| x.iter().map(|x| x.to_string()).collect())
+                    .unwrap_or_default()
+            },
 
-            addresses: value.addresses.clone(),
+            addresses,
             tailnet_address: TailnetAddress { ipv4, ipv6 },
             node_key: value.key,
             node_key_expiry: value.key_expiry,
@@ -1215,50 +1273,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
 
             unsigned_peer_api_only: value.unsigned_peer_api_only,
 
-            // Per capver-112, `AllowedIPs` null/absent means "same as `addresses`". Fall back to the
-            // node's own assigned prefixes verbatim (whatever families the wire carried), not a
-            // synthesized v4+v6 pair.
-            //
-            // `UnsignedPeerAPIOnly` clamps the result back to `addresses` whatever control sent,
-            // mirroring Go's `upgradeNode` (`control/controlclient/map.go`): such a node is outside
-            // tailnet lock's coverage, so a possibly-malicious control server must not be able to
-            // grant it network access by handing it advertised routes (in the limit, `0.0.0.0/0`).
-            // Unconditional, exactly as upstream — it does not depend on tailnet lock being
-            // enabled here.
-            accepted_routes: {
-                if value.unsigned_peer_api_only {
-                    // Defense-in-depth (`[H-12]`): an unsigned Tailnet Lock node must NEVER be
-                    // granted exit routes (`0.0.0.0/0`, `::/0`), subnet routes (`10.0.0.0/8`), or
-                    // arbitrary multi-address `Node.Addresses` entries stuffed by a compromised
-                    // control plane — clamp strictly to at most its single validated Tailscale
-                    // `/32` IPv4 and `/128` IPv6 host prefixes.
-                    let mut clamped = Vec::with_capacity(2);
-                    if is_valid_self_v4_prefix(ipv4) {
-                        clamped.push(ipnet::IpNet::V4(ipv4));
-                    }
-                    if is_valid_self_v6_prefix(ipv6) {
-                        clamped.push(ipnet::IpNet::V6(ipv6));
-                    }
-                    clamped
-                } else {
-                    let raw_routes = value
-                        .allowed_ips
-                        .clone()
-                        .unwrap_or_else(|| value.addresses.clone());
-                    let mut deduped = Vec::with_capacity(raw_routes.len());
-                    for r in raw_routes {
-                        let norm = if value.addresses.contains(&r) {
-                            r
-                        } else {
-                            r.trunc()
-                        };
-                        if !deduped.contains(&norm) {
-                            deduped.push(norm);
-                        }
-                    }
-                    deduped
-                }
-            },
+            accepted_routes,
             underlay_addresses: value.endpoints.clone(),
 
             // legacy_derp_string is still in practical use as of 3/2026

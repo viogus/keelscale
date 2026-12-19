@@ -64,6 +64,10 @@ impl TryFrom<ControlIpCandidate<'_>> for DialCandidate {
     }
 }
 
+/// Hard cap on retained [`DialCandidate`]s so a hostile or buggy `MapResponse.ControlDialPlan`
+/// cannot trap reconnects in a multi-day dead-IP loop before falling back to DNS (`[H-12]`).
+pub const MAX_DIAL_PLAN_CANDIDATES: usize = 32;
+
 impl From<&ControlDialPlan<'_>> for DialPlan {
     fn from(value: &ControlDialPlan<'_>) -> Self {
         let mut plan_candidates = value
@@ -74,6 +78,7 @@ impl From<&ControlDialPlan<'_>> for DialPlan {
 
         // sort in decreasing priority order
         plan_candidates.sort_by(|a, b| a.cmp(b).reverse());
+        plan_candidates.truncate(MAX_DIAL_PLAN_CANDIDATES);
 
         if plan_candidates.is_empty() {
             DialPlan::UseDns
@@ -98,9 +103,9 @@ impl TryFrom<&ControlIpCandidate<'_>> for DialCandidate {
             return Err(());
         };
 
-        const MAX_DIAL_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(60);
+        const MAX_DIAL_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(15);
         const MIN_DIAL_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(250);
-        const MAX_START_DELAY: core::time::Duration = core::time::Duration::from_secs(300);
+        const MAX_START_DELAY: core::time::Duration = core::time::Duration::from_secs(30);
 
         let timeout = if value.dial_timeout_sec.is_zero() {
             core::time::Duration::from_secs(5)

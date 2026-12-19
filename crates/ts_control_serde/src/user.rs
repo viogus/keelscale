@@ -109,7 +109,11 @@ pub struct UserProfile<'a> {
     /// so it decodes to an **empty** list, never a missing profile. `null` (what a non-Go control
     /// plane emits for an empty slice) lands the same way, per the crate-wide `null_to_default`
     /// convention for bare `Vec` fields.
-    #[serde(borrow, default, deserialize_with = "crate::util::null_to_default")]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::node_vec_null_to_default"
+    )]
     pub groups: Vec<Cow<'a, str>>,
 }
 

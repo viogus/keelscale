@@ -85,6 +85,7 @@ struct Inner {
     active: usize,
     max_active: usize,
     open_requests: tokio::sync::mpsc::UnboundedSender<PortRef>,
+    routes: Option<tokio::sync::watch::Receiver<crate::class::RouteTable>>,
 }
 
 /// What the gate did with a packet.
@@ -135,6 +136,7 @@ impl PortGate {
             active: 0,
             max_active,
             open_requests: tx,
+            routes: None,
         };
         (
             Self {
@@ -146,6 +148,13 @@ impl PortGate {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_routes(
+        &self,
+        routes: tokio::sync::watch::Receiver<crate::class::RouteTable>,
+    ) {
+        self.lock().routes = Some(routes);
     }
 
     /// Offer one inbound packet to the forwarder netstack.
@@ -162,9 +171,16 @@ impl PortGate {
     fn ingress_impl(&self, packet: &[u8], admit: Option<AdmissionCallback<'_>>) -> Admit {
         let mut inner = self.lock();
 
-        let Some((proto, port, initiating)) = classify(packet) else {
+        let Some((proto, port, initiating, dst_ip)) = classify(packet) else {
             return inner.pass(packet, admit);
         };
+        if inner.routes.as_ref().is_some_and(|rx| {
+            rx.borrow()
+                .classify(core::net::IpAddr::V4(dst_ip))
+                .is_none()
+        }) {
+            return Admit::Dropped;
+        }
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
@@ -173,9 +189,8 @@ impl PortGate {
                 inner.pass(packet, admit)
             }
             State::Opening | State::Closing if initiating => inner.hold(proto, port, packet),
-            State::Opening | State::Closing | State::Closed if !initiating => {
-                inner.pass(packet, admit)
-            }
+            State::Opening | State::Closing if !initiating => inner.pass(packet, admit),
+            State::Closed if !initiating => inner.pass(packet, admit),
             _ => {
                 if inner.active >= inner.max_active {
                     tracing::debug!(?proto, %port, "port gate: at max active ports; dropping");
@@ -347,7 +362,12 @@ impl Inner {
     fn hold(&mut self, proto: Proto, port: u16, packet: &[u8]) -> Admit {
         let budget_left = MAX_HELD_BYTES - self.held_bytes;
         let held = self.held.entry((proto, port)).or_default();
-        if held.len() >= MAX_HELD_PER_PORT || packet.len() > budget_left {
+        const MAX_HELD_BYTES_PER_PORT: usize = 16 * 1024;
+        let port_bytes: usize = held.iter().map(Vec::len).sum();
+        if held.len() >= MAX_HELD_PER_PORT
+            || packet.len() > budget_left
+            || port_bytes.saturating_add(packet.len()) > MAX_HELD_BYTES_PER_PORT
+        {
             return Admit::Dropped;
         }
         held.push(packet.to_vec());
@@ -356,27 +376,28 @@ impl Inner {
     }
 }
 
-/// `(protocol, destination port, opens a flow)` for an unfragmented IPv4 TCP/UDP packet; `None`
-/// for anything the gate passes through untouched.
-fn classify(packet: &[u8]) -> Option<(Proto, u16, bool)> {
+/// `(protocol, destination port, opens a flow, dst_v4)` for an unfragmented IPv4 TCP/UDP packet;
+/// `None` for anything the gate passes through untouched.
+fn classify(packet: &[u8]) -> Option<(Proto, u16, bool, core::net::Ipv4Addr)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.more_frags() || ip.frag_offset() != 0 {
         return None;
     }
+    let dst_ip = ip.dst_addr();
     match ip.next_header() {
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
             if tcp.dst_port() == 0 {
                 return None;
             }
-            Some((Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack()))
+            Some((Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack(), dst_ip))
         }
         IpProtocol::Udp => {
             let udp = UdpPacket::new_checked(ip.payload()).ok()?;
             if udp.dst_port() == 0 {
                 return None;
             }
-            Some((Proto::Udp, udp.dst_port(), true))
+            Some((Proto::Udp, udp.dst_port(), true, dst_ip))
         }
         _ => None,
     }

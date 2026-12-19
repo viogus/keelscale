@@ -33,7 +33,9 @@ pub use ip_proto::IpProto;
 #[doc(inline)]
 pub use l4::L4Header;
 #[doc(inline)]
-pub use rule::{DstMatch, Rule, Ruleset, SrcMatch, permits_unlocked_nodes};
+pub use rule::{
+    DstMatch, Rule, Ruleset, SrcMatch, permits_unlocked_nodes, permits_unlocked_nodes_with_caps,
+};
 #[doc(inline)]
 pub use state::apply_update;
 

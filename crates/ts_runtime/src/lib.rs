@@ -168,6 +168,8 @@ pub struct Runtime {
     /// Live TUN host-DNS ownership state (`None` until first `TunActor` apply; `Some(true)` when
     /// owned by an OS split-DNS backend or disabled; `Some(false)` when deferred to `/etc/resolv.conf`).
     tun_dns_handled_rx: watch::Receiver<Option<bool>>,
+    #[cfg(feature = "tun")]
+    tun_preserve_standby: tun_actor::StandbyExitPreserveCell,
     /// Live persisted key state (`node_key` + `old_node_key` + `old_node_private_key`), updated
     /// whenever `AsyncControlClient` rotates, confirms, or rolls back the node key.
     persist_keys_rx: watch::Receiver<ts_keys::PersistState>,
@@ -469,6 +471,9 @@ impl Runtime {
         //   mismatch knowable at spawn time). NEVER silently fall back to netstack.
         #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
         let (tun_error_tx, tun_error_rx) = watch::channel::<Option<String>>(None);
+        #[cfg(feature = "tun")]
+        let tun_preserve_standby: tun_actor::StandbyExitPreserveCell =
+            Arc::new(std::sync::Mutex::new(None));
         #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
         let (tun_dns_warning_tx, tun_dns_warning_rx) = watch::channel::<Option<String>>(None);
         #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
@@ -537,6 +542,7 @@ impl Runtime {
                     tun_dns_warning_tx.clone(),
                     tun_dns_handled_tx.clone(),
                     live_filter_rx,
+                    tun_preserve_standby.clone(),
                 ));
                 security.watch(&tun);
                 security.ready(&tun).await?;
@@ -673,6 +679,8 @@ impl Runtime {
             tun_error_rx,
             tun_dns_warning_rx,
             tun_dns_handled_rx,
+            #[cfg(feature = "tun")]
+            tun_preserve_standby,
             persist_keys_rx,
             persist_sync,
             advertise,
@@ -1194,6 +1202,27 @@ impl Runtime {
     /// Any fatal or active TUN device/route error reported by `TunActor`.
     pub fn tun_error(&self) -> Option<String> {
         self.tun_error_rx.borrow().clone()
+    }
+
+    pub fn set_preserve_exit_killswitch_on_shutdown(
+        &self,
+        standby: Option<(String, bool, Vec<ipnet::Ipv4Net>, Vec<ipnet::Ipv6Net>)>,
+    ) {
+        #[cfg(feature = "tun")]
+        if let Ok(mut guard) = self.tun_preserve_standby.lock() {
+            *guard = standby.map(|(if_name, allow_lan, local_subnets, local_subnets_v6)| {
+                ts_host_net::HostRoutes {
+                    if_name,
+                    exit_node_configured: true,
+                    exit_node_allow_lan_access: allow_lan,
+                    local_subnets,
+                    local_subnets_v6,
+                    ..Default::default()
+                }
+            });
+        }
+        #[cfg(not(feature = "tun"))]
+        drop(standby);
     }
 
     pub fn acl_drops(&self) -> u64 {

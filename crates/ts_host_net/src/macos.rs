@@ -45,6 +45,10 @@ pub(crate) struct MacOsHostNet {
     installed_routes_v6: Vec<Ipv6Net>,
     /// Whether a `scutil` DNS dictionary key is currently installed.
     dns_set: bool,
+    /// Whether macOS split-DNS intentionally handled a non-empty `match_domains` request (even
+    /// when `effective_domains` became empty after CGNAT `in-addr.arpa` filtering) so
+    /// `/etc/resolv.conf` fallback does not overwrite global DNS (`[M-05]`).
+    dns_handled: bool,
     /// Interface name of the most recent apply (used for route teardown).
     if_name: String,
 }
@@ -56,6 +60,7 @@ impl MacOsHostNet {
             installed_routes: Vec::new(),
             installed_routes_v6: Vec::new(),
             dns_set: false,
+            dns_handled: false,
             if_name: String::new(),
         }
     }
@@ -415,6 +420,7 @@ impl HostNet for MacOsHostNet {
                 run_scutil(&scutil_teardown_script())?;
                 self.dns_set = false;
             }
+            self.dns_handled = !dns.nameservers.is_empty() && !dns.match_domains.is_empty();
             return Ok(());
         }
         let domains_for_scutil: &[String] = if dns.exit_global_dns {
@@ -425,14 +431,16 @@ impl HostNet for MacOsHostNet {
         let script = scutil_set_script(&dns.nameservers, domains_for_scutil)?;
         run_scutil(&script)?;
         self.dns_set = true;
+        self.dns_handled = true;
         Ok(())
     }
 
     fn dns_backend_active(&self) -> bool {
-        self.dns_set
+        self.dns_set || self.dns_handled
     }
 
     fn teardown(&mut self) {
+        self.dns_handled = false;
         // Revert OS split-DNS BEFORE removing `100.100.100.100/32` and peer routes so
         // `mDNSResponder` never sends tailnet DNS queries onto the underlay default route.
         if self.dns_set {

@@ -18,6 +18,7 @@ pub struct ControlDialer {
     epoch: usize,
     timestamp: Instant,
     attempted_candidates: DynBitset,
+    last_peer_ip: Option<core::net::IpAddr>,
 }
 
 impl Default for ControlDialer {
@@ -27,6 +28,7 @@ impl Default for ControlDialer {
             epoch: 0,
             timestamp: Instant::now(),
             attempted_candidates: Default::default(),
+            last_peer_ip: None,
         }
     }
 }
@@ -76,15 +78,24 @@ impl Debug for ControlTcpDialer<'_> {
     }
 }
 
+const CONTROL_TCP_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+const CONTROL_TLS_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+
 fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bool {
     let trimmed_host = control_host
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']');
+    let parsed_host_ip = trimmed_host
+        .parse::<core::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical());
     let host_is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
-        || trimmed_host
-            .parse::<core::net::IpAddr>()
-            .is_ok_and(|h| h.to_canonical().is_loopback());
+        || parsed_host_ip.is_some_and(|h| h.is_loopback());
+    let host_is_private_or_ula = parsed_host_ip.is_some_and(|h| match h {
+        core::net::IpAddr::V4(v4) => v4.is_private(),
+        core::net::IpAddr::V6(v6) => v6.is_unique_local(),
+    });
 
     match ip.to_canonical() {
         core::net::IpAddr::V4(v4) => {
@@ -92,10 +103,14 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
             let is_wireserver = oct == [168, 63, 129, 16];
+            let is_bench_or_ietf = (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18);
             if v4.is_unspecified()
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
+                || v4.is_documentation()
+                || is_bench_or_ietf
                 || is_this_or_reserved
                 || is_cgnat
                 || is_wireserver
@@ -105,6 +120,9 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             if v4.is_loopback() {
                 return host_is_loopback;
             }
+            if v4.is_private() {
+                return host_is_private_or_ula;
+            }
             true
         }
         core::net::IpAddr::V6(v6) => {
@@ -112,6 +130,12 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
+            let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_doc = (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0);
+            let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             if v6.is_unspecified()
@@ -119,6 +143,11 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
                 || v6.is_unicast_link_local()
                 || is_nat64
                 || is_v4_compat
+                || is_siit
+                || is_6to4
+                || is_teredo
+                || is_doc
+                || is_discard
                 || is_ts_ula
                 || is_aws_imds_v6
             {
@@ -127,7 +156,10 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             if v6.is_loopback() {
                 return host_is_loopback;
             }
-            true
+            if v6.is_unique_local() {
+                return host_is_private_or_ula;
+            }
+            (seg[0] & 0xe000) == 0x2000
         }
     }
 }
@@ -136,7 +168,13 @@ impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
         match self {
             ControlTcpDialer::UseDns => {
-                ts_http_util::connect_host_marked(host, port, None, None).await
+                ts_http_util::connect_host_marked(
+                    host,
+                    port,
+                    None,
+                    Some(CONTROL_TCP_CONNECT_TIMEOUT),
+                )
+                .await
             }
             ControlTcpDialer::Planned {
                 candidate,
@@ -203,6 +241,11 @@ impl ControlDialer {
     /// priority order.
     pub fn clear_attempted(&mut self) {
         self.attempted_candidates.clear_all();
+    }
+
+    /// Remote IP address of the most recently dialed control TCP connection, if known.
+    pub fn last_peer_ip(&self) -> Option<core::net::IpAddr> {
+        self.last_peer_ip
     }
 
     /// Get the next dialer candidate from the dial plan.
@@ -293,6 +336,7 @@ impl ControlDialer {
         })?;
 
         let peer_addr = conn.peer_addr().ok();
+        self.last_peer_ip = peer_addr.map(|sa| sa.ip().to_canonical());
         tracing::debug!(
             remote_endpoint = ?peer_addr,
             "tcp connection to control"
@@ -315,12 +359,19 @@ where
 {
     match url.scheme() {
         "https" => {
-            let conn = ts_http_util::tls::connect(
-                ts_http_util::tls::server_name(url)
-                    .ok_or_else(|| Error::InvalidUrl(url.clone()))?,
-                stream,
+            let conn = tokio::time::timeout(
+                CONTROL_TLS_HANDSHAKE_TIMEOUT,
+                ts_http_util::tls::connect(
+                    ts_http_util::tls::server_name(url)
+                        .ok_or_else(|| Error::InvalidUrl(url.clone()))?,
+                    stream,
+                ),
             )
             .await
+            .map_err(|_| {
+                tracing::error!(%url, "control tls handshake timed out");
+                Error::NetworkError(Operation::ConnectToControlServer)
+            })?
             .map_err(|e| {
                 tracing::error!(error = %e, "establishing tls connection");
                 Error::io_error(e, Operation::ConnectToControlServer)
@@ -355,8 +406,11 @@ where
         crate::tokio::connect::fetch_control_key_over_client(&h1_client, &key_url).await?
     } else if let Some(sa) = peer_addr
         && let Some(kport) = key_url.port_or_known_default()
-        && let Ok(key_tcp) =
-            ts_http_util::connect_tcp_marked(core::net::SocketAddr::new(sa.ip(), kport), None).await
+        && let Ok(key_tcp) = ts_http_util::connect_tcp_marked(
+            core::net::SocketAddr::new(sa.ip(), kport),
+            Some(CONTROL_TCP_CONNECT_TIMEOUT),
+        )
+        .await
         && let Ok(key_h1) = wrap_h1_stream(&key_url, key_tcp).await
     {
         crate::tokio::connect::fetch_control_key_over_client(&key_h1, &key_url).await?
@@ -377,7 +431,7 @@ where
             // Server answered `GET /key` with `Connection: close`; re-dial the exact same
             // `peer_addr` IP (no system DNS) for `/ts2021` using the already-fetched key.
             let sa = peer_addr.expect("checked is_some");
-            let fresh_tcp = ts_http_util::connect_tcp_marked(sa, None)
+            let fresh_tcp = ts_http_util::connect_tcp_marked(sa, Some(CONTROL_TCP_CONNECT_TIMEOUT))
                 .await
                 .map_err(|e| Error::io_error(e, Operation::ConnectToControlServer))?;
             let fresh_h1 = wrap_h1_stream(url, fresh_tcp).await?;

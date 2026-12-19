@@ -212,16 +212,29 @@ impl AsyncControlClient {
         )
         .await?;
 
-        let expired = crate::tokio::register_with_expiry(
+        const CONTROL_STARTUP_REGISTER_TIMEOUT: core::time::Duration =
+            core::time::Duration::from_secs(20);
+
+        let default_carried = CarriedNodeState::default();
+        let register_fut = crate::tokio::register_with_expiry(
             config,
-            &CarriedNodeState::default(),
+            &default_carried,
             control_url,
             auth_key,
             followup,
             node_keys,
             &h2_client,
-        )
-        .await?;
+        );
+        let expired = if followup.is_some() {
+            register_fut.await?
+        } else {
+            tokio::time::timeout(CONTROL_STARTUP_REGISTER_TIMEOUT, register_fut)
+                .await
+                .map_err(|_| {
+                    tracing::error!(%control_url, "non-interactive control register probe timed out");
+                    Error::NetworkError(crate::Operation::Registration)
+                })??
+        };
 
         Ok(expired)
     }
@@ -235,6 +248,9 @@ impl AsyncControlClient {
         auth_key: Option<&str>,
         followup: Option<&Url>,
     ) -> Result<crate::tokio::AuthProbe, Error> {
+        const CONTROL_STARTUP_REGISTER_TIMEOUT: core::time::Duration =
+            core::time::Duration::from_secs(20);
+
         let control_url = &config.server_url;
 
         let h2_client = crate::tokio::connect(
@@ -244,16 +260,26 @@ impl AsyncControlClient {
         )
         .await?;
 
-        let probe = crate::tokio::register_probe(
+        let default_carried = CarriedNodeState::default();
+        let probe_fut = crate::tokio::register_probe(
             config,
-            &CarriedNodeState::default(),
+            &default_carried,
             control_url,
             auth_key,
             followup,
             node_keys,
             &h2_client,
-        )
-        .await?;
+        );
+        let probe = if followup.is_some() {
+            probe_fut.await?
+        } else {
+            tokio::time::timeout(CONTROL_STARTUP_REGISTER_TIMEOUT, probe_fut)
+                .await
+                .map_err(|_| {
+                    tracing::error!(%control_url, "non-interactive control register_probe timed out");
+                    Error::NetworkError(crate::Operation::Registration)
+                })??
+        };
 
         Ok(probe)
     }
@@ -345,16 +371,25 @@ impl AsyncControlClient {
         .await?;
         tracing::info!("connected to control, registering");
 
-        crate::tokio::register(
-            config,
-            &CarriedNodeState::default(),
-            control_url,
-            initial_auth_key,
-            None,
-            &node_keys,
-            &h2_client,
+        const CONTROL_STARTUP_REGISTER_TIMEOUT: core::time::Duration =
+            core::time::Duration::from_secs(20);
+        tokio::time::timeout(
+            CONTROL_STARTUP_REGISTER_TIMEOUT,
+            crate::tokio::register(
+                config,
+                &CarriedNodeState::default(),
+                control_url,
+                initial_auth_key,
+                None,
+                &node_keys,
+                &h2_client,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| {
+            tracing::error!(%control_url, "initial control /machine/register timed out");
+            Error::NetworkError(crate::Operation::Registration)
+        })??;
 
         let had_old_node_key =
             node_keys.old_node_key.is_some() || node_keys.old_node_private_key.is_some();
@@ -1669,6 +1704,7 @@ async fn poll_connection(
                 let _ = dispatch_map_ping(
                     &state_update,
                     control_url,
+                    control_dialer.last_peer_ip(),
                     h2_client,
                     config,
                     &mut recent_pings,
@@ -1677,6 +1713,12 @@ async fn poll_connection(
                 )
                 .await;
                 watchdog.set_phase(PollPhase::ProcessingResponse);
+
+                if !control_url_is_loopback(control_url)
+                    && let Some(ref mut derp_map) = state_update.derp
+                {
+                    sanitize_non_loopback_derp_map(derp_map);
+                }
 
                 if let Some(dial_plan) = &state_update.dial_plan
                     && control_dialer.update_dial_plan(dial_plan)
@@ -1789,6 +1831,60 @@ async fn begin_side_command(
         startup.await;
         *startup_sent = true;
     }
+}
+
+fn control_url_is_loopback(url: &Url) -> bool {
+    let Some(host_raw) = url.host_str() else {
+        return false;
+    };
+    let trimmed = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.eq_ignore_ascii_case("localhost.")
+        || trimmed
+            .parse::<core::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn sanitize_non_loopback_derp_map(derp_map: &mut crate::DerpMap) {
+    for region in derp_map.values_mut() {
+        region.servers.retain_mut(|srv| {
+            let trimmed = srv
+                .hostname
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let host_is_loopback = trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.eq_ignore_ascii_case("localhost.")
+                || trimmed
+                    .parse::<core::net::IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback());
+            if host_is_loopback {
+                tracing::warn!(
+                    hostname = %srv.hostname,
+                    "dropping loopback DERP server pushed by non-loopback control plane"
+                );
+                return false;
+            }
+            if let ts_derp::IpUsage::FixedAddr(v4) = srv.ipv4
+                && v4.is_loopback()
+            {
+                srv.ipv4 = ts_derp::IpUsage::Disable;
+            }
+            if let ts_derp::IpUsage::FixedAddr(v6) = srv.ipv6
+                && core::net::IpAddr::V6(v6).to_canonical().is_loopback()
+            {
+                srv.ipv6 = ts_derp::IpUsage::Disable;
+            }
+            !matches!(
+                (srv.ipv4, srv.ipv6),
+                (ts_derp::IpUsage::Disable, ts_derp::IpUsage::Disable)
+            )
+        });
+    }
+    derp_map.retain(|_, region| !region.servers.is_empty());
 }
 
 fn netmap_stream(

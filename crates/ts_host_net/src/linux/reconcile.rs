@@ -298,6 +298,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 || !desired_v6.is_empty()
                 || !desired_throws_v6.is_empty()
                 || need_v6_blackhole
+                || need_v6_rpdb_guard
+                || self.rules_v6_installed
                 || !self.installed_routes_v6.is_empty()
                 || !self.installed_throws_v6.is_empty()
                 || !self.installed_v6_blackholes.is_empty()
@@ -1977,15 +1979,16 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             .iter()
             .filter_map(dumped_route_to_v4_entry)
             .collect();
-        let pre_v6_routes: Vec<(Ipv6Net, RouteAction)> = if need_v6_blackhole {
-            self.backend
-                .list_table_routes(IpFamily::V6, KEEL_ROUTE_TABLE_ID)?
-                .iter()
-                .filter_map(dumped_route_to_v6_entry)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let pre_v6_routes: Vec<(Ipv6Net, RouteAction)> =
+            if need_v6_blackhole || need_v6_rpdb_guard || self.rules_v6_installed {
+                self.backend
+                    .list_table_routes(IpFamily::V6, KEEL_ROUTE_TABLE_ID)?
+                    .iter()
+                    .filter_map(dumped_route_to_v6_entry)
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let mut staged_v4: Vec<(Ipv4Net, RouteAction)> = Vec::new();
         for prefix in v4_halves {
@@ -2193,17 +2196,6 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         for &net in &desired_throws {
             keep_v4.push((IpPrefix::V4(net), RouteAction::Throw));
         }
-        Self::route_prune_best_effort(&mut self.backend, IpFamily::V4, &keep_v4);
-        if need_v6_blackhole {
-            let mut keep_v6: Vec<(IpPrefix, RouteAction)> = [v6_low, v6_high]
-                .into_iter()
-                .map(|p| (IpPrefix::V6(p), RouteAction::Blackhole))
-                .collect();
-            for &net in &desired_throws_v6 {
-                keep_v6.push((IpPrefix::V6(net), RouteAction::Throw));
-            }
-            Self::route_prune_best_effort(&mut self.backend, IpFamily::V6, &keep_v6);
-        }
 
         self.apply_committed = true;
         self.v4_table_dirty = true;
@@ -2216,6 +2208,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             &v4_delta.pre_existing,
             v4_delta.post_snapshot.as_deref(),
         ));
+        self.installed_routes.clear();
         self.installed_throws = desired_throws;
         if v6_rule_delta.is_some() {
             self.rules_v6_installed = true;
@@ -2225,10 +2218,36 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         }
         if need_v6_blackhole {
             self.v6_table_dirty = true;
+            self.installed_routes_v6.clear();
             self.installed_v6_blackholes = vec![v6_low, v6_high];
-            self.installed_throws_v6 = desired_throws_v6;
+            self.installed_throws_v6 = desired_throws_v6.clone();
+        } else if need_v6_rpdb_guard || self.rules_v6_installed {
+            self.v6_table_dirty = true;
+            self.installed_routes_v6.clear();
+            self.installed_v6_blackholes.clear();
+            self.installed_throws_v6.clear();
         }
         self.if_name = routes.if_name.clone();
+
+        // Fail closed if pruning obsolete unicast or `RTN_THROW` routes from `table 5280` fails
+        // (`[M-06]`), after committing ownership tracking above so a subsequent teardown/retry
+        // cleans up everything we installed.
+        self.backend
+            .route_prune_stale(IpFamily::V4, KEEL_ROUTE_TABLE_ID, &keep_v4)?;
+        if need_v6_blackhole {
+            let mut keep_v6: Vec<(IpPrefix, RouteAction)> = [v6_low, v6_high]
+                .into_iter()
+                .map(|p| (IpPrefix::V6(p), RouteAction::Blackhole))
+                .collect();
+            for &net in &desired_throws_v6 {
+                keep_v6.push((IpPrefix::V6(net), RouteAction::Throw));
+            }
+            self.backend
+                .route_prune_stale(IpFamily::V6, KEEL_ROUTE_TABLE_ID, &keep_v6)?;
+        } else if need_v6_rpdb_guard || self.rules_v6_installed {
+            self.backend
+                .route_prune_stale(IpFamily::V6, KEEL_ROUTE_TABLE_ID, &[])?;
+        }
         Ok(())
     }
 }

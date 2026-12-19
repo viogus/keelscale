@@ -72,26 +72,38 @@ pub async fn dial_region_tls<'c>(
     };
     let remote_addr = conn.peer_addr()?;
 
-    let tls_conn = match &server.tls_validation_config {
-        TlsValidationConfig::InvalidPin => return Err(Error::InvalidParam),
-        TlsValidationConfig::CommonName { common_name } => {
-            tls::connect(parse_derp_server_name(common_name)?, conn).await?
-        }
-        #[cfg(feature = "insecure-for-tests")]
-        TlsValidationConfig::InsecureForTests => {
-            tracing::warn!(%server.hostname, "using insecure TLS for tests");
+    const DERP_TLS_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
 
-            tls::connect_insecure(parse_derp_server_name(&server.hostname)?, conn).await?
-        }
-        TlsValidationConfig::SelfSigned { sha256 } => {
-            // Self-hosted / self-signed DERP (e.g. embedded in a self-hosted control plane): accept
-            // exactly the cert whose DER matches the configured SHA-256 pin. The
-            // SNI still uses the configured hostname (typically an IP literal),
-            // but trust is the pin, not the public PKI. Fail-closed: a mismatched
-            // cert is a hard handshake error, never a downgrade.
-            tls::connect_pinned(parse_derp_server_name(&server.hostname)?, *sha256, conn).await?
+    if matches!(
+        server.tls_validation_config,
+        TlsValidationConfig::InvalidPin
+    ) {
+        return Err(Error::InvalidParam);
+    }
+
+    let tls_fut = async {
+        match &server.tls_validation_config {
+            TlsValidationConfig::InvalidPin => Err(Error::InvalidParam),
+            TlsValidationConfig::CommonName { common_name } => {
+                Ok(tls::connect(parse_derp_server_name(common_name)?, conn).await?)
+            }
+            #[cfg(feature = "insecure-for-tests")]
+            TlsValidationConfig::InsecureForTests => {
+                tracing::warn!(%server.hostname, "using insecure TLS for tests");
+
+                Ok(tls::connect_insecure(parse_derp_server_name(&server.hostname)?, conn).await?)
+            }
+            TlsValidationConfig::SelfSigned { sha256 } => {
+                Ok(
+                    tls::connect_pinned(parse_derp_server_name(&server.hostname)?, *sha256, conn)
+                        .await?,
+                )
+            }
         }
     };
+    let tls_conn = tokio::time::timeout(DERP_TLS_HANDSHAKE_TIMEOUT, tls_fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DERP TLS handshake timed out"))??;
 
     Ok(Some((tls_conn, server, remote_addr)))
 }
@@ -198,14 +210,28 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
 ///   steering `DERPMap` probes into host loopback services under a public hostname.
 #[must_use]
 pub fn is_permitted_derp_dial_ip(ip: IpAddr, hostname: &str) -> bool {
+    is_permitted_derp_dial_ip_with_loopback(ip, hostname, true)
+}
+
+/// Variant of [`is_permitted_derp_dial_ip`] letting callers disallow loopback even when
+/// `hostname` claims `localhost` / `127.0.0.1` / `::1` (used when `DERPMap` originates from a
+/// non-loopback control plane).
+#[must_use]
+pub fn is_permitted_derp_dial_ip_with_loopback(
+    ip: IpAddr,
+    hostname: &str,
+    allow_loopback_host: bool,
+) -> bool {
     let trimmed_host = hostname
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let host_is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
-        || trimmed_host
-            .parse::<IpAddr>()
-            .is_ok_and(|h| h.to_canonical().is_loopback());
+    let host_is_loopback = allow_loopback_host
+        && (trimmed_host.eq_ignore_ascii_case("localhost")
+            || trimmed_host.eq_ignore_ascii_case("localhost.")
+            || trimmed_host
+                .parse::<IpAddr>()
+                .is_ok_and(|h| h.to_canonical().is_loopback()));
 
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -233,6 +259,10 @@ pub fn is_permitted_derp_dial_ip(ip: IpAddr, hostname: &str) -> bool {
             let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
+            let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             if v6.is_unspecified()
@@ -240,6 +270,10 @@ pub fn is_permitted_derp_dial_ip(ip: IpAddr, hostname: &str) -> bool {
                 || v6.is_unicast_link_local()
                 || is_nat64
                 || is_v4_compat
+                || is_siit
+                || is_6to4
+                || is_teredo
+                || is_discard
                 || is_ts_ula
                 || is_aws_imds_v6
             {

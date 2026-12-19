@@ -268,6 +268,7 @@ impl ReceivedHandshake {
     }
 
     /// Finalize the handshake, producing a HandshakeResponse.
+    #[cfg(test)]
     pub fn respond(
         self,
         session_id: SessionId,
@@ -275,6 +276,17 @@ impl ReceivedHandshake {
         macs: &MACSender,
         now: Instant,
     ) -> (SessionPair, PacketMut) {
+        let (pair, pkt, _) = self.respond_with_mac(session_id, psk, macs, now);
+        (pair, pkt)
+    }
+
+    pub(crate) fn respond_with_mac(
+        self,
+        session_id: SessionId,
+        psk: &Psk,
+        macs: &MACSender,
+        now: Instant,
+    ) -> (SessionPair, PacketMut, Mac) {
         let my_ephemeral = x25519_dalek::ReusableSecret::random();
         let my_ephemeral_pub = x25519_dalek::PublicKey::from(&my_ephemeral);
         let mut response = HandshakeResponse {
@@ -301,8 +313,8 @@ impl ReceivedHandshake {
         let send = TransmitSession::new(session_keys.responder_to_initiator, self.send_id, now);
         let recv = ReceiveSession::new(session_keys.initiator_to_responder, session_id, now);
         let mut pkt = PacketMut::from(response.as_bytes());
-        macs.write_macs(pkt.as_mut());
-        (SessionPair { send, recv }, pkt)
+        let mac1 = macs.write_macs(pkt.as_mut());
+        (SessionPair { send, recv }, pkt, mac1)
     }
 
     pub fn peer_static(&self) -> NodePublicKey {
@@ -384,8 +396,9 @@ pub(crate) struct Handshake {
     /// one), and our mac1 (needed to authenticate a cookie reply).
     initiated: Option<(SentHandshake, Handle<Event>, Mac)>,
     /// Responder role: we responded to the peer's [`HandshakeInitiation`] and are awaiting an
-    /// initial transport message to confirm the new session.
-    responded: Option<Box<SessionPair>>,
+    /// initial transport message to confirm the new session, alongside the `mac1` written onto our
+    /// [`HandshakeResponse`] so an under-load [`CookieReply`] targeting `recv.id()` can be opened.
+    responded: Option<(Box<SessionPair>, Mac)>,
 }
 
 impl Handshake {
@@ -456,12 +469,25 @@ impl Handshake {
 
     /// The receive session id of the tentative responder session, if any.
     pub(crate) fn responded_session_id(&self) -> Option<SessionId> {
-        self.responded.as_ref().map(|tentative| tentative.recv.id())
+        self.responded
+            .as_ref()
+            .map(|(tentative, _)| tentative.recv.id())
     }
 
-    /// Our mac1 from the in-flight initiation, needed to authenticate a cookie reply.
-    pub(crate) fn mac1(&self) -> Option<&Mac> {
-        self.initiated.as_ref().map(|(_, _, mac1)| mac1)
+    /// Look up the outbound `mac1` matching `receiver_id` (either our in-flight
+    /// [`HandshakeInitiation`] or our tentative responder [`HandshakeResponse`]) (`[H-02]`).
+    pub(crate) fn mac1_for_cookie_reply(&self, receiver_id: SessionId) -> Option<&Mac> {
+        if let Some((sent, _, mac1)) = self.initiated.as_ref()
+            && sent.id == receiver_id
+        {
+            return Some(mac1);
+        }
+        if let Some((tentative, mac1)) = self.responded.as_ref()
+            && tentative.recv.id() == receiver_id
+        {
+            return Some(mac1);
+        }
+        None
     }
 
     /// Respond to a peer's handshake initiation, storing the tentative responder session to await
@@ -481,11 +507,12 @@ impl Handshake {
         cookie_sender: &MACSender,
         now: Instant,
     ) -> (PacketMut, Option<SessionId>) {
-        let (session, packet) = handshake.respond(session_id, psk, cookie_sender, now);
+        let (session, packet, mac1) =
+            handshake.respond_with_mac(session_id, psk, cookie_sender, now);
         let displaced = self
             .responded
-            .replace(Box::new(session))
-            .map(|old| old.recv.id());
+            .replace((Box::new(session), mac1))
+            .map(|(old, _)| old.recv.id());
         (packet, displaced)
     }
 
@@ -567,7 +594,7 @@ impl Handshake {
         mut packets: Vec<PacketMut>,
         now: Instant,
     ) -> Option<(SessionPair, Vec<PacketMut>)> {
-        let tentative = self.responded.as_mut()?;
+        let (tentative, _) = self.responded.as_mut()?;
 
         if tentative.recv.id() != session_id {
             return None;
@@ -584,7 +611,7 @@ impl Handshake {
             return None;
         }
 
-        let tentative = self.responded.take()?;
+        let (tentative, _) = self.responded.take()?;
 
         Some((*tentative, packets))
     }

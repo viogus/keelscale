@@ -134,6 +134,7 @@ impl<D: RealDialer> Forwarder<D> {
             PortSpec::Ports(vec![]),
         );
         fwd.gated = Some((gate.clone(), requests));
+        gate.set_routes(fwd.routes_rx.clone());
         (fwd, gate)
     }
 

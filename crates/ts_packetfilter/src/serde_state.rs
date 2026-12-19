@@ -175,16 +175,35 @@ pub fn cap_grants_permit_unlocked_nodes<'g>(
     grants: impl IntoIterator<Item = &'g CapGrant>,
     unlocked_allowed_ips: &[ipnet::IpNet],
 ) -> bool {
-    if unlocked_allowed_ips.is_empty() {
+    cap_grants_permit_unlocked_nodes_with_caps(grants, unlocked_allowed_ips, &[])
+}
+
+/// Variant of [`cap_grants_permit_unlocked_nodes`] that also checks [`CapGrant::src_node_caps`]
+/// against any capability names carried on an unlocked (`UnsignedPeerAPIOnly`) peer (`[H-03]`).
+pub fn cap_grants_permit_unlocked_nodes_with_caps<'g>(
+    grants: impl IntoIterator<Item = &'g CapGrant>,
+    unlocked_allowed_ips: &[ipnet::IpNet],
+    unlocked_caps: &[String],
+) -> bool {
+    if unlocked_allowed_ips.is_empty() && unlocked_caps.is_empty() {
         return false;
     }
     grants.into_iter().any(|grant| {
-        !grant.dst_pfxs.is_empty()
+        if grant.dst_pfxs.is_empty() {
+            return false;
+        }
+        let pfx_match = !unlocked_allowed_ips.is_empty()
             && grant.src_pfxs.iter().any(|src| {
                 unlocked_allowed_ips
                     .iter()
                     .any(|allowed| src.contains(allowed) || allowed.contains(src))
-            })
+            });
+        let cap_match = !unlocked_caps.is_empty()
+            && grant
+                .src_node_caps
+                .iter()
+                .any(|c| unlocked_caps.iter().any(|uc| uc == c));
+        pfx_match || cap_match
     })
 }
 

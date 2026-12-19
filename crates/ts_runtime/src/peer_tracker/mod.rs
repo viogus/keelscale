@@ -762,7 +762,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // to the expiry manager as its own event. From here on every expiry comparison is made
         // against control's time, not this host's, so a node with a skewed clock neither expires
         // peers early nor misses that they expired at all.
-        if let Some(control_time) = msg.control_time {
+        let clock_expired_upserts = if let Some(control_time) = msg.control_time {
             let delta = self.expiry.on_control_time(control_time, now);
             if !delta.is_zero() {
                 tracing::debug!(
@@ -770,7 +770,14 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     "control's clock differs from ours; expiry is judged against control's time"
                 );
             }
-        }
+            // Re-evaluate live peers immediately whenever `ControlTime` arrives (`[H-11]`): if
+            // control's clock jumped past a peer's `node_key_expiry` on a keepalive or delta
+            // `MapResponse` without restating that peer, flagging it BEFORE `rearm_expiry_timer`
+            // prevents `next_peer_expiry` from skipping an unflagged past-expiry peer forever.
+            self.reevaluate_expiry(now)
+        } else {
+            HashSet::default()
+        };
 
         // Remember the self node so it can be folded into the next-expiry computation below, exactly as Go
         // folds `nm.SelfNode` into `nextPeerExpiry`. Self is never a peer and is never flagged
@@ -802,15 +809,15 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 self.peer_watch.send_replace(self.status_peers());
             }
 
-            // No peer set or patch this response. If a liveness delta still mutated the netmap,
-            // publish the refreshed snapshot so watchers (and `GetStatus`) see the new online state.
-            if liveness_changed {
+            // No peer set or patch this response. If a liveness delta or `ControlTime` expiry
+            // pass mutated the netmap, publish the refreshed snapshot so watchers see it.
+            if liveness_changed || !clock_expired_upserts.is_empty() {
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 if let Err(e) = self
                     .env
                     .publish(Arc::new(PeerState {
-                        upserts: HashSet::default(),
+                        upserts: clock_expired_upserts,
                         deletions: HashSet::default(),
                         peers: Arc::new(self.peer_db.clone()),
                         silent_disco: self.silent_disco(),
@@ -854,6 +861,12 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             }
             upserts.extend(patch_upserts);
             deletions.extend(patch_deletions);
+        }
+
+        for id in clock_expired_upserts {
+            if !deletions.contains(&id) {
+                upserts.insert(id);
+            }
         }
 
         tracing::debug!(
@@ -1592,7 +1605,9 @@ impl PeerTracker {
             if let Some(cap) = patch.cap {
                 node.cap = cap;
             }
-            if let Some(cap_map) = &patch.cap_map {
+            if !node.unsigned_peer_api_only
+                && let Some(cap_map) = &patch.cap_map
+            {
                 node.cap_map = cap_map.clone();
             }
             // The db entry carries the EFFECTIVE disco key, which may have been learned over TSMP,

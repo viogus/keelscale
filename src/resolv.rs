@@ -167,9 +167,12 @@ fn apply_dns_at_inner(
     const ABSENT_BACKUP_SENTINEL: &[u8] = b"# keelscaled-backup: absent\n";
 
     let mut fallback_source = String::new();
-    match fs::read_to_string(&target) {
+    match read_regular_nofollow(&target).and_then(|bytes| {
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }) {
         Ok(existing) if existing.starts_with(MARKER_PREFIX) => {
-            if let Ok(backed_up) = fs::read_to_string(backup_path)
+            if let Ok(raw_backup) = read_regular_nofollow(backup_path)
+                && let Ok(backed_up) = String::from_utf8(raw_backup)
                 && backed_up.as_bytes() != ABSENT_BACKUP_SENTINEL
             {
                 if tun_split_dns_active && is_systemd_resolved_stub_contents(&backed_up) {
@@ -222,20 +225,11 @@ pub fn restore_dns_at(resolv_path: &Path, backup_path: &Path) -> io::Result<()> 
     if !is_managed_file(resolv_path)? {
         return Ok(());
     }
-    match fs::symlink_metadata(backup_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing non-regular backup file {}", backup_path.display()),
-                ));
-            }
-        }
+    let backup = match read_regular_nofollow(backup_path) {
+        Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
-    }
-
-    let backup = fs::read(backup_path)?;
+    };
     if backup == b"# keelscaled-backup: absent\n" {
         match fs::remove_file(resolv_path) {
             Ok(()) => {}
@@ -273,11 +267,40 @@ fn inspect_resolv_target(resolv_path: &Path) -> io::Result<ResolvTarget> {
     }
 }
 
+fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const MAX_RESOLV_FILE_BYTES: u64 = 64 * 1024;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file {}", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_RESOLV_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_RESOLV_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeds 64 KiB limit", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
 fn is_managed_file(resolv_path: &Path) -> io::Result<bool> {
     match inspect_resolv_target(resolv_path)? {
         ResolvTarget::SystemdResolved(_) | ResolvTarget::UnmanagedSymlink(_) => Ok(false),
-        ResolvTarget::Direct(target) => match fs::read_to_string(&target) {
-            Ok(contents) => Ok(contents.starts_with(MARKER_PREFIX)),
+        ResolvTarget::Direct(target) => match read_regular_nofollow(&target) {
+            Ok(bytes) => Ok(bytes.starts_with(MARKER_PREFIX.as_bytes())),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
         },
@@ -425,6 +448,131 @@ fn write_atomic_mode(target: &Path, contents: &[u8], mode: u32) -> io::Result<()
         return Err(err);
     }
     Ok(())
+}
+
+/// Verify `/run/systemd/resolve` is a real directory under root-owned non-writable `/run` and
+/// `/run/systemd`, returning its `(dev, ino, uid)` so `systemd-resolve`-owned resolv files can
+/// be trusted alongside `root`.
+#[cfg(unix)]
+pub(crate) fn trusted_systemd_resolve_dir() -> Option<(u64, u64, u32)> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    for anc in [Path::new("/run"), Path::new("/run/systemd")] {
+        let meta = std::fs::symlink_metadata(anc).ok()?;
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || meta.uid() != 0
+            || (meta.permissions().mode() & 0o022) != 0
+        {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata("/run/systemd/resolve").ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || (meta.permissions().mode() & 0o022) != 0 {
+        return None;
+    }
+    Some((meta.dev(), meta.ino(), meta.uid()))
+}
+
+#[cfg(unix)]
+pub(crate) fn read_trusted_resolv_file(
+    path: &Path,
+    allow_sticky_after_symlink: bool,
+) -> Option<String> {
+    use std::{
+        io::Read as _,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    };
+
+    const MAX_RESOLV_BYTES: usize = 64 * 1024;
+    // SAFETY: `geteuid()` reads the process effective UID with no pointers or memory side effects.
+    let euid = unsafe { libc::geteuid() };
+    let systemd_resolve = trusted_systemd_resolve_dir();
+    let owner_ok = |uid: u32| uid == 0 || uid == euid;
+    let resolved_dir_match = |m: &std::fs::Metadata| {
+        systemd_resolve.is_some_and(|(d, i, u)| (m.dev(), m.ino()) == (d, i) && m.uid() == u)
+    };
+
+    let mut cur = path.to_path_buf();
+    let mut final_lmeta = None;
+    for hop in 0..8 {
+        let parent = cur
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pmeta = std::fs::symlink_metadata(parent).ok()?;
+        let pmode = pmeta.permissions().mode();
+        let allow_sticky_now = hop > 0 && allow_sticky_after_symlink;
+        let parent_is_resolved = resolved_dir_match(&pmeta);
+        if !pmeta.is_dir()
+            || pmeta.file_type().is_symlink()
+            || !(owner_ok(pmeta.uid()) || parent_is_resolved)
+            || ((pmode & 0o022) != 0 && !(allow_sticky_now && (pmode & 0o1000) != 0))
+        {
+            return None;
+        }
+        let lmeta = std::fs::symlink_metadata(&cur).ok()?;
+        let l_resolved_ok =
+            parent_is_resolved && systemd_resolve.is_some_and(|(_, _, u)| lmeta.uid() == u);
+        if !(owner_ok(lmeta.uid()) || l_resolved_ok) {
+            return None;
+        }
+        if lmeta.file_type().is_symlink() {
+            let target = std::fs::read_link(&cur).ok()?;
+            cur = if target.is_absolute() {
+                target
+            } else {
+                parent.join(target)
+            };
+            continue;
+        }
+        if !lmeta.file_type().is_file() || (lmeta.permissions().mode() & 0o022) != 0 {
+            return None;
+        }
+        final_lmeta = Some(lmeta);
+        break;
+    }
+    let lmeta = final_lmeta?;
+
+    let final_parent = cur
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(final_parent).ok()?;
+    for anc in canon_parent.ancestors() {
+        let ameta = std::fs::symlink_metadata(anc).ok()?;
+        let amode = ameta.permissions().mode();
+        if !ameta.is_dir()
+            || !(owner_ok(ameta.uid()) || resolved_dir_match(&ameta))
+            || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
+        {
+            return None;
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(&cur).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.file_type().is_file()
+        || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino())
+        || fmeta.uid() != lmeta.uid()
+        || (fmeta.permissions().mode() & 0o022) != 0
+    {
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_RESOLV_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > MAX_RESOLV_BYTES
+    {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 #[cfg(test)]

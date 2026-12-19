@@ -635,7 +635,7 @@ async fn query_dns_marked(
         let sock = tokio::net::UdpSocket::from_std(std_sock)?;
         sock.connect((ns, 53)).await?;
         sock.send(&query).await?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(800);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(450);
         let mut buf = [0u8; 1500];
         loop {
             match tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await {
@@ -1008,32 +1008,43 @@ async fn lookup_resolv_marked(
         ));
     }
 
-    for ns in servers.into_iter().take(4) {
-        let (r4, r6) = tokio::join!(
-            query_dns_marked(ns, host, 1),
-            query_dns_marked(ns, host, 28),
-        );
-        let mut addrs = Vec::new();
-        if let Ok(v4s) = r4 {
-            addrs.extend(
-                v4s.into_iter()
-                    .map(|ip| core::net::SocketAddr::new(ip, port)),
+    const MARKED_LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_millis(3800);
+
+    tokio::time::timeout(MARKED_LOOKUP_BUDGET, async move {
+        for ns in servers.into_iter().take(4) {
+            let (r4, r6) = tokio::join!(
+                query_dns_marked(ns, host, 1),
+                query_dns_marked(ns, host, 28),
             );
+            let mut addrs = Vec::new();
+            if let Ok(v4s) = r4 {
+                addrs.extend(
+                    v4s.into_iter()
+                        .map(|ip| core::net::SocketAddr::new(ip, port)),
+                );
+            }
+            if let Ok(v6s) = r6 {
+                addrs.extend(
+                    v6s.into_iter()
+                        .map(|ip| core::net::SocketAddr::new(ip, port)),
+                );
+            }
+            if !addrs.is_empty() {
+                return Ok(addrs);
+            }
         }
-        if let Ok(v6s) = r6 {
-            addrs.extend(
-                v6s.into_iter()
-                    .map(|ip| core::net::SocketAddr::new(ip, port)),
-            );
-        }
-        if !addrs.is_empty() {
-            return Ok(addrs);
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "marked DNS lookup returned no addresses",
-    ))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "marked DNS lookup returned no addresses",
+        ))
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "marked DNS lookup budget exceeded",
+        )
+    })?
 }
 
 /// Resolve `(host, port)` and connect a `SO_MARK`-tagged TCP stream.
@@ -1120,15 +1131,24 @@ async fn dial_tls(
         })?
         .to_owned();
 
+    const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     let conn = dial_tcp(url).await?;
 
-    tls::connect_alpn(server_name, conn, alpn)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "dialing tls connection");
+    tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        tls::connect_alpn(server_name, conn, alpn),
+    )
+    .await
+    .map_err(|_| {
+        tracing::error!(%url, "tls handshake timed out");
+        Error::Io
+    })?
+    .map_err(|e| {
+        tracing::error!(error = %e, "dialing tls connection");
 
-            Error::Io
-        })
+        Error::Io
+    })
 }
 
 #[cfg(test)]

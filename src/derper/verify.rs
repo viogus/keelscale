@@ -21,11 +21,23 @@ use super::{
 use crate::ipc::{IpcRequest, IpcResponse, ResponsePayload, send_request_with_timeout};
 
 const DEFAULT_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const DEFAULT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_CACHE_ENTRIES: usize = 4096;
-const MAX_CONCURRENT_VERIFY_IPC: usize = 16;
+const MAX_NEGATIVE_CACHE_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_ADMISSION_IPC: usize = 8;
+const MAX_CONCURRENT_RECHECK_IPC: usize = 8;
+const MAX_IP_VERIFY_BUCKETS: usize = 4096;
+const IP_VERIFY_RATE_PER_SEC: f64 = 8.0;
+const IP_VERIFY_BURST: f64 = 16.0;
 const VERIFY_IPC_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1024 * 1024;
 const MAX_AUTHORIZED_KEYS_COUNT: usize = 16_384;
+
+#[derive(Clone, Copy, Debug)]
+struct IpVerifyBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VerifyOutcome {
@@ -173,9 +185,12 @@ pub(crate) struct PeerVerifier {
     authorized_keys: Option<Arc<ReloadableAuthorizedKeys>>,
     socket_path: Option<PathBuf>,
     positive_ttl: Duration,
-    ipc_sem: Semaphore,
+    admission_ipc_sem: Semaphore,
+    recheck_ipc_sem: Semaphore,
     generation: AtomicU64,
     cache: Mutex<HashMap<NodePublicKey, (Instant, u64)>>,
+    negative_cache: Mutex<HashMap<NodePublicKey, (Instant, u64)>>,
+    ip_verify_buckets: Mutex<HashMap<std::net::IpAddr, IpVerifyBucket>>,
 }
 
 impl PeerVerifier {
@@ -198,9 +213,12 @@ impl PeerVerifier {
             authorized_keys,
             socket_path,
             positive_ttl,
-            ipc_sem: Semaphore::new(MAX_CONCURRENT_VERIFY_IPC),
+            admission_ipc_sem: Semaphore::new(MAX_CONCURRENT_ADMISSION_IPC),
+            recheck_ipc_sem: Semaphore::new(MAX_CONCURRENT_RECHECK_IPC),
             generation: AtomicU64::new(0),
             cache: Mutex::new(HashMap::new()),
+            negative_cache: Mutex::new(HashMap::new()),
+            ip_verify_buckets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -209,12 +227,52 @@ impl PeerVerifier {
     }
 
     pub(crate) fn clear_cache(&self) {
-        let mut guard = self
+        let mut pos = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut neg = self
+            .negative_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        guard.clear();
+        pos.clear();
+        neg.clear();
+    }
+
+    fn allow_ip_verify_miss(&self, bucket_ip: std::net::IpAddr, now: Instant) -> bool {
+        let mut guard = self
+            .ip_verify_buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains_key(&bucket_ip) && guard.len() >= MAX_IP_VERIFY_BUCKETS {
+            guard.retain(|_, b| {
+                now.saturating_duration_since(b.last_refill) < Duration::from_secs(30)
+            });
+            if guard.len() >= MAX_IP_VERIFY_BUCKETS
+                && let Some(evict_ip) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(ip, _)| *ip)
+            {
+                guard.remove(&evict_ip);
+            }
+        }
+        let entry = guard.entry(bucket_ip).or_insert(IpVerifyBucket {
+            tokens: IP_VERIFY_BURST,
+            last_refill: now,
+        });
+        let elapsed = now
+            .saturating_duration_since(entry.last_refill)
+            .as_secs_f64();
+        entry.tokens = (entry.tokens + elapsed * IP_VERIFY_RATE_PER_SEC).min(IP_VERIFY_BURST);
+        entry.last_refill = now;
+        if entry.tokens >= 1.0 {
+            entry.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 
     /// Synchronous allowlist check used before `SalsaBox` allocation and on post-reload eviction.
@@ -232,6 +290,17 @@ impl PeerVerifier {
         key: NodePublicKey,
         bypass_cache: bool,
     ) -> VerifyOutcome {
+        self.verify_peer_with_ip(key, None, bypass_cache, bypass_cache)
+            .await
+    }
+
+    pub(crate) async fn verify_peer_with_ip(
+        &self,
+        key: NodePublicKey,
+        source_bucket_ip: Option<std::net::IpAddr>,
+        bypass_cache: bool,
+        use_recheck_pool: bool,
+    ) -> VerifyOutcome {
         if !self.check_static(&key) {
             return VerifyOutcome::Denied;
         }
@@ -241,24 +310,56 @@ impl PeerVerifier {
         };
 
         let gen_before = self.generation.load(Ordering::Acquire);
+        let now = Instant::now();
         if !bypass_cache {
-            let now = Instant::now();
-            let mut guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(&(cached_at, cached_gen)) = guard.get(&key) {
-                if cached_gen == gen_before
-                    && now.saturating_duration_since(cached_at) < self.positive_ttl
-                {
-                    return VerifyOutcome::Admitted;
+            {
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(&(cached_at, cached_gen)) = guard.get(&key) {
+                    if cached_gen == gen_before
+                        && now.saturating_duration_since(cached_at) < self.positive_ttl
+                    {
+                        return VerifyOutcome::Admitted;
+                    }
+                    guard.remove(&key);
                 }
-                guard.remove(&key);
+            }
+            {
+                let mut neg = self
+                    .negative_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(&(cached_at, cached_gen)) = neg.get(&key) {
+                    if cached_gen == gen_before
+                        && now.saturating_duration_since(cached_at) < DEFAULT_NEGATIVE_CACHE_TTL
+                    {
+                        return VerifyOutcome::Denied;
+                    }
+                    neg.remove(&key);
+                }
             }
         }
 
-        let Ok(_permit) = tokio::time::timeout(VERIFY_IPC_TIMEOUT, self.ipc_sem.acquire()).await
-        else {
+        if !use_recheck_pool
+            && let Some(bucket_ip) = source_bucket_ip
+            && !self.allow_ip_verify_miss(bucket_ip, now)
+        {
+            tracing::debug!(
+                peer = %key,
+                %bucket_ip,
+                "throttling uncached verify-socket IPC lookup for source IP bucket"
+            );
+            return VerifyOutcome::TransientError;
+        }
+
+        let sem = if use_recheck_pool {
+            &self.recheck_ipc_sem
+        } else {
+            &self.admission_ipc_sem
+        };
+        let Ok(_permit) = tokio::time::timeout(VERIFY_IPC_TIMEOUT, sem.acquire()).await else {
             tracing::warn!(
                 peer = %key,
                 socket = %socket_path.display(),
@@ -320,11 +421,30 @@ impl PeerVerifier {
                 }
             }
             VerifyOutcome::Denied => {
-                let mut guard = self
-                    .cache
+                let now = Instant::now();
+                {
+                    let mut guard = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.remove(&key);
+                }
+                let mut neg = self
+                    .negative_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.remove(&key);
+                if self.generation.load(Ordering::Acquire) == gen_before {
+                    if neg.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
+                        neg.retain(|_, (ts, g)| {
+                            *g == gen_before
+                                && now.saturating_duration_since(*ts) < DEFAULT_NEGATIVE_CACHE_TTL
+                        });
+                        if neg.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
+                            neg.clear();
+                        }
+                    }
+                    neg.insert(key, (now, gen_before));
+                }
             }
             VerifyOutcome::Admitted | VerifyOutcome::TransientError => {}
         }
@@ -333,8 +453,19 @@ impl PeerVerifier {
     }
 
     /// Admit or reject `key`, enforcing `--authorized-keys-file` first and then `--verify-socket`
-    /// IPC (caching positive IPC answers briefly while failing closed on any error/timeout).
+    /// IPC (caching positive/negative IPC answers briefly while failing closed on any error/timeout).
+    #[cfg(test)]
     pub(crate) async fn is_admitted(&self, key: NodePublicKey) -> bool {
         self.verify_peer(key, false).await == VerifyOutcome::Admitted
+    }
+
+    pub(crate) async fn is_admitted_from_ip(
+        &self,
+        key: NodePublicKey,
+        source_bucket_ip: std::net::IpAddr,
+    ) -> bool {
+        self.verify_peer_with_ip(key, Some(source_bucket_ip), false, false)
+            .await
+            == VerifyOutcome::Admitted
     }
 }

@@ -522,6 +522,18 @@ impl PeerPaths {
         self.candidates.contains_key(&addr)
     }
 
+    /// Whether `addr` is tracked as an authoritative control-plane netmap candidate (`[M-13]`).
+    pub fn has_netmap_candidate(&self, addr: SocketAddr) -> bool {
+        self.candidates
+            .get(&addr)
+            .is_some_and(|c| c.source == CandidateSource::Netmap)
+    }
+
+    /// Resolve the destination `SocketAddr` of an in-flight probe matching `tx_id`, if any.
+    pub fn in_flight_target(&self, tx_id: &TxId) -> Option<SocketAddr> {
+        self.in_flight.get(tx_id).map(|i| i.to)
+    }
+
     /// The candidates the periodic pinger should ping now: Go magicsock's `endpoint.heartbeat`.
     ///
     /// Nothing while the peer is idle ([`is_active`](Self::is_active)): Go stops heartbeating a

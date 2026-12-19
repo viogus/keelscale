@@ -333,6 +333,7 @@ async fn resolve_on_host(query: &[u8], host: SocketAddr) -> Vec<u8> {
         &crate::forwarder_actor::OverlayChannel::Ready(netstack.command_channel()),
         true,
         Some(host),
+        None,
     )
     .await
 }
@@ -1390,14 +1391,16 @@ async fn m17_l10_lf_framing_mismatch_returns_bad_request_and_chunked_doh_respons
 
 #[cfg(feature = "tun")]
 #[tokio::test]
-async fn h10_tun_host_refuses_underlay_host_egress_when_host_resolver_is_none() {
-    // Bind a local UDP listener pretending to be an unproxied underlay upstream resolver; with
-    // `OverlayChannel::TunHost` and `host_resolver == None` (e.g. `exit_proxy` configured),
-    // `resolve` must fail closed (`SERVFAIL`) and send ZERO packets to the underlay listener!
-    let fake_underlay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    // Use a public IP-like non-routable port? `UpstreamTarget::from_resolver` rejects loopback, so
-    // verify `resolve` with `9.9.9.9:53` returns SERVFAIL immediately without waiting 5s on a real
-    // socket!
+async fn h01_h10_tun_host_refuses_underlay_when_exit_proxy_configured_and_proxies_tcp_dns() {
+    let dead_proxy_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_proxy_addr = dead_proxy_sock.local_addr().unwrap();
+    drop(dead_proxy_sock);
+    let proxy_cfg = ts_forwarder::ProxyConfig {
+        addr: dead_proxy_addr,
+        scheme: ts_forwarder::ProxyScheme::Socks5,
+        auth: None,
+    };
+
     let v = view(&[]);
     let q = query_for(0x4110, &["public", "example", "com"]);
     let started = tokio::time::Instant::now();
@@ -1407,12 +1410,12 @@ async fn h10_tun_host_refuses_underlay_host_egress_when_host_resolver_is_none() 
         &crate::forwarder_actor::OverlayChannel::TunHost(Ipv4Addr::new(100, 64, 0, 1)),
         true,
         None,
+        Some(&proxy_cfg),
     )
     .await;
     assert_eq!(rcode(&resp), RCODE_SERVFAIL);
     assert!(
-        started.elapsed() < core::time::Duration::from_millis(200),
-        "TunHost with host_resolver=None must immediately drop UnderlayHost hops without dialing"
+        started.elapsed() < core::time::Duration::from_millis(500),
+        "TunHost with exit_proxy configured must fail closed on dead proxy without raw underlay UDP"
     );
-    drop(fake_underlay);
 }

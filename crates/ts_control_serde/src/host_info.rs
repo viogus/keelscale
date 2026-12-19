@@ -134,16 +134,25 @@ pub struct HostInfo<'a> {
 
     /// The set of IP ranges this Tailscale node can route. Wire key `RoutableIPs` (Go's `IPs`
     /// acronym), not the `PascalCase` default `RoutableIps`.
-    #[serde(rename = "RoutableIPs")]
+    #[serde(
+        rename = "RoutableIPs",
+        deserialize_with = "crate::util::node_opt_allowed_ips"
+    )]
     pub routable_ips: Option<Vec<ipnet::IpNet>>,
     /// The set of ACL tags this Tailscale node wants to claim.
+    #[serde(borrow, deserialize_with = "crate::util::node_opt_small_vec")]
     pub request_tags: Option<Vec<&'a str>>,
     /// MAC address(es) to send Wake-on-LAN packets to wake this node. Each address is formatted as
     /// a lowercase hexadecimal string, with each byte of the address separated by colons. Wire key
     /// `WoLMACs` — Go's exact casing (`WoL` + `MACs`), not the `PascalCase` default `WolMacs`.
-    #[serde(rename = "WoLMACs")]
+    #[serde(
+        rename = "WoLMACs",
+        borrow,
+        deserialize_with = "crate::util::node_opt_small_vec"
+    )]
     pub wol_macs: Option<Vec<&'a str>>,
     /// Services running on the Tailscale node's host to advertise to the Tailnet.
+    #[serde(borrow, deserialize_with = "crate::util::node_opt_slice")]
     pub services: Option<Vec<Service<'a>>>,
 
     /// Information about the host's network state and configuration, if available. Includes
@@ -154,7 +163,11 @@ pub struct HostInfo<'a> {
     /// The Tailscale node's SSH host public keys, if advertised. Wire key `sshHostKeys` —
     /// **lowerCamel**, the one HostInfo field with an EXPLICIT Go tag (`json:"sshHostKeys,omitempty"`)
     /// rather than an empty-name tag, so it is NOT PascalCase `SshHostKeys`.
-    #[serde(rename = "sshHostKeys")]
+    #[serde(
+        rename = "sshHostKeys",
+        borrow,
+        deserialize_with = "crate::util::node_opt_small_vec"
+    )]
     pub ssh_host_keys: Option<Vec<&'a str>>,
 
     /// If populated, the name of the cloud provider this Tailscale node is running in, such as

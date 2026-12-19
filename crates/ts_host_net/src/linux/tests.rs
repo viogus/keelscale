@@ -6199,7 +6199,6 @@ fn h07_attached_lan_filters_reject_public_v4_supernets_and_global_v6_pios() {
     assert_eq!(
         got_v4,
         vec![
-            "198.51.100.0/24".parse().unwrap(),
             "10.42.0.0/16".parse().unwrap(),
             "169.254.0.0/16".parse().unwrap(),
         ]
