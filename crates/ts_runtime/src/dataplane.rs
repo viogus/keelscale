@@ -556,6 +556,9 @@ pub struct NewOverlayTransport;
 #[derive(Debug, Clone, Copy)]
 pub struct NewUnderlayTransport;
 
+#[derive(Debug, Clone, Copy)]
+pub struct RemoveUnderlayTransport(pub UnderlayTransportId);
+
 pub struct InstallCapture {
     pub hook: Option<ts_dataplane::CaptureHook>,
 }
@@ -663,6 +666,18 @@ impl Message<NewUnderlayTransport> for DataplaneActor {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.new_underlay_transport().await
+    }
+}
+
+impl Message<RemoveUnderlayTransport> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: RemoveUnderlayTransport,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.dataplane.remove_underlay_transport(msg.0).await;
     }
 }
 

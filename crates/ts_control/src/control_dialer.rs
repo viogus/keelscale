@@ -192,6 +192,7 @@ impl ControlDialer {
         self.plan = plan.clone();
         self.epoch += 1;
         self.timestamp = Instant::now();
+        self.attempted_candidates.clear_all();
 
         true
     }
@@ -243,6 +244,16 @@ impl ControlDialer {
                 let (i, candidate) = match selected_candidate {
                     Some((_prio, i, elem)) => (i, elem),
                     None => {
+                        let any_attempted = candidates.iter().enumerate().any(|(idx, c)| {
+                            !matches!(c.mode, DialMode::Ace { .. })
+                                && self.attempted_candidates.test(idx)
+                        });
+                        if any_attempted {
+                            // Reset `attempted_candidates` after yielding one DNS fallback so the
+                            // subsequent reconnect cycle starts from the top-priority `DialPlan`
+                            // candidate again rather than pinning forever to system DNS (`[H-16]`).
+                            self.attempted_candidates.clear_all();
+                        }
                         tracing::warn!(
                             "no dialer candidates available: falling back to system dns"
                         );
@@ -281,15 +292,111 @@ impl ControlDialer {
             Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
         })?;
 
+        let peer_addr = conn.peer_addr().ok();
         tracing::debug!(
-            remote_endpoint = ?conn.peer_addr(),
+            remote_endpoint = ?peer_addr,
             "tcp connection to control"
         );
 
-        let client = complete_connection(url, machine_keys, conn, allow_http_key_fetch).await?;
+        let client =
+            complete_connection_with_peer(url, machine_keys, conn, peer_addr, allow_http_key_fetch)
+                .await?;
 
         Ok(client)
     }
+}
+
+async fn wrap_h1_stream<Io>(
+    url: &Url,
+    stream: Io,
+) -> Result<ts_http_util::Http1<ts_http_util::EmptyBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    match url.scheme() {
+        "https" => {
+            let conn = ts_http_util::tls::connect(
+                ts_http_util::tls::server_name(url)
+                    .ok_or_else(|| Error::InvalidUrl(url.clone()))?,
+                stream,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "establishing tls connection");
+                Error::io_error(e, Operation::ConnectToControlServer)
+            })?;
+            Ok(ts_http_util::http1::connect(conn).await?)
+        }
+        "http" => Ok(ts_http_util::http1::connect(stream).await?),
+        other => {
+            tracing::error!(invalid_scheme = other);
+            Err(Error::InvalidUrl(url.clone()))
+        }
+    }
+}
+
+async fn complete_connection_with_peer<Io>(
+    url: &Url,
+    machine_keys: &ts_keys::MachineKeyPair,
+    stream: Io,
+    peer_addr: Option<core::net::SocketAddr>,
+    allow_http_key_fetch: bool,
+) -> Result<Http2<BytesBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let h1_client = wrap_h1_stream(url, stream).await?;
+    let key_url = crate::tokio::connect::key_fetch_request_url(url, allow_http_key_fetch)
+        .map_err(|_| Error::InvalidUrl(url.clone()))?;
+
+    let control_public_key = if key_url.scheme() == url.scheme() {
+        // Fetch `GET /key` directly over the already-established `h1_client` stream (`[H-16]`),
+        // honoring `ControlDialPlan` / custom `Io` streams without a second system-DNS dial.
+        crate::tokio::connect::fetch_control_key_over_client(&h1_client, &key_url).await?
+    } else if let Some(sa) = peer_addr
+        && let Some(kport) = key_url.port_or_known_default()
+        && let Ok(key_tcp) =
+            ts_http_util::connect_tcp_marked(core::net::SocketAddr::new(sa.ip(), kport), None).await
+        && let Ok(key_h1) = wrap_h1_stream(&key_url, key_tcp).await
+    {
+        crate::tokio::connect::fetch_control_key_over_client(&key_h1, &key_url).await?
+    } else {
+        crate::tokio::fetch_control_key(url, allow_http_key_fetch).await?
+    };
+
+    let (handshake, init_msg) = crate::noise::Handshake::initialize(
+        &crate::tokio::CONTROL_PROTOCOL_VERSION,
+        &machine_keys.private,
+        &control_public_key,
+        CapabilityVersion::CURRENT,
+    )?;
+
+    let conn = match crate::tokio::upgrade_ts2021(url, &init_msg, handshake, h1_client).await {
+        Ok(c) => c,
+        Err(_) if key_url.scheme() == url.scheme() && peer_addr.is_some() => {
+            // Server answered `GET /key` with `Connection: close`; re-dial the exact same
+            // `peer_addr` IP (no system DNS) for `/ts2021` using the already-fetched key.
+            let sa = peer_addr.expect("checked is_some");
+            let fresh_tcp = ts_http_util::connect_tcp_marked(sa, None)
+                .await
+                .map_err(|e| Error::io_error(e, Operation::ConnectToControlServer))?;
+            let fresh_h1 = wrap_h1_stream(url, fresh_tcp).await?;
+            let (hs2, init2) = crate::noise::Handshake::initialize(
+                &crate::tokio::CONTROL_PROTOCOL_VERSION,
+                &machine_keys.private,
+                &control_public_key,
+                CapabilityVersion::CURRENT,
+            )?;
+            crate::tokio::upgrade_ts2021(url, &init2, hs2, fresh_h1).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let conn = crate::tokio::read_challenge_packet(conn).await?;
+
+    let h2_conn = ts_http_util::http2::connect(conn).await?;
+    tracing::debug!("http2 connection to control established");
+
+    Ok(h2_conn)
 }
 
 /// Complete a connection to control over the supplied I/O `stream`.
@@ -306,42 +413,7 @@ pub async fn complete_connection<Io>(
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let h1_client = match url.scheme() {
-        "https" => {
-            let conn = ts_http_util::tls::connect(
-                ts_http_util::tls::server_name(url)
-                    .ok_or_else(|| Error::InvalidUrl(url.clone()))?,
-                stream,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "establishing tls connection");
-                Error::io_error(e, Operation::ConnectToControlServer)
-            })?;
-            ts_http_util::http1::connect(conn).await?
-        }
-        "http" => ts_http_util::http1::connect(stream).await?,
-        other => {
-            tracing::error!(invalid_scheme = other);
-            return Err(Error::InvalidUrl(url.clone()));
-        }
-    };
-    let control_public_key = crate::tokio::fetch_control_key(url, allow_http_key_fetch).await?;
-
-    let (handshake, init_msg) = crate::noise::Handshake::initialize(
-        &crate::tokio::CONTROL_PROTOCOL_VERSION,
-        &machine_keys.private,
-        &control_public_key,
-        CapabilityVersion::CURRENT,
-    )?;
-
-    let conn = crate::tokio::upgrade_ts2021(url, &init_msg, handshake, h1_client).await?;
-    let conn = crate::tokio::read_challenge_packet(conn).await?;
-
-    let h2_conn = ts_http_util::http2::connect(conn).await?;
-    tracing::debug!("http2 connection to control established");
-
-    Ok(h2_conn)
+    complete_connection_with_peer(url, machine_keys, stream, None, allow_http_key_fetch).await
 }
 
 #[cfg(test)]
@@ -393,5 +465,53 @@ mod tests {
             "127.0.0.1".parse().unwrap(),
             "127.0.0.1"
         ));
+    }
+
+    #[tokio::test]
+    async fn h16_update_dial_plan_and_exhaustion_wraparound_reset_attempted_candidates() {
+        let mut dialer = ControlDialer::default();
+        let c1 = DialCandidate {
+            mode: DialMode::Ip("198.51.100.10".parse().unwrap()),
+            timeout: Duration::from_millis(50),
+            start_delay_sec: Duration::ZERO,
+            priority: 100,
+        };
+        assert!(dialer.update_dial_plan(&DialPlan::Plan(vec![c1.clone()])));
+
+        // Mark `c1` attempted via `attempted_candidates` (simulating `dial` call).
+        if let ControlTcpDialer::Planned {
+            attempted, index, ..
+        } = match &dialer.plan {
+            DialPlan::Plan(c) => ControlTcpDialer::Planned {
+                candidate: &c[0],
+                index: 0,
+                attempted: &mut dialer.attempted_candidates,
+            },
+            DialPlan::UseDns => unreachable!(),
+        } {
+            attempted.set(index);
+        }
+
+        // Next call falls back to DNS once AND resets `attempted_candidates` so the following
+        // reconnect cycle tries `198.51.100.10` again!
+        let fallback = format!("{:?}", dialer.next_dialer());
+        assert_eq!(fallback, "TcpDialer::Dns");
+        let wrapped = format!("{:?}", dialer.next_dialer());
+        assert!(
+            wrapped.contains("198.51.100.10"),
+            "after one DNS fallback, next retry cycle must revisit top DialPlan candidate: {wrapped}"
+        );
+
+        // Updating to a new DialPlan must also clear `attempted_candidates`.
+        dialer.attempted_candidates.set(0);
+        let c2 = DialCandidate {
+            mode: DialMode::Ip("198.51.100.20".parse().unwrap()),
+            timeout: Duration::from_millis(50),
+            start_delay_sec: Duration::ZERO,
+            priority: 200,
+        };
+        assert!(dialer.update_dial_plan(&DialPlan::Plan(vec![c2])));
+        let after_update = format!("{:?}", dialer.next_dialer());
+        assert!(after_update.contains("198.51.100.20"));
     }
 }

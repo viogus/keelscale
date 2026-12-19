@@ -29,14 +29,16 @@ use super::{
     },
     policy::{CompiledTailnetPolicy, PolicyNode, compile_policy},
     state_helpers::{
-        InnerState, MAX_ADVERTISED_ROUTES_PER_NODE, MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES,
-        NodeRecord, PendingHaProbe, UNSTREAMED_EPHEMERAL_TTL_SECS, allocate_dynamic_ipv4,
-        allocate_dynamic_ipv6, allocate_next_node_id, apply_hostinfo_to_record,
-        bootstrap_key_allows_node_key, bootstrap_principal_matches_record, build_persisted_state,
+        InnerState, MAX_ACTIVE_DYN_NODES_PER_BOOTSTRAP_KEY, MAX_ACTIVE_DYN_NODES_PER_MACHINE_KEY,
+        MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, PendingHaProbe,
+        UNSTREAMED_EPHEMERAL_TTL_SECS, allocate_dynamic_ipv4, allocate_dynamic_ipv6,
+        allocate_next_node_id, apply_hostinfo_to_record, bootstrap_key_allows_node_key,
+        bootstrap_principal_matches_record, build_persisted_state,
         build_persisted_state_from_nodes, build_persisted_state_with_override, build_wire_node,
         bump_revision, bump_revision_for_node, commit_cand_onto_live, commit_map_fields_onto_live,
-        elect_primary_routes, match_bootstrap_key, reap_stale_unstreamed_ephemerals,
-        recompute_derived, remaining_dyn_route_budget, resolve_wire_user, unique_node_name,
+        elect_primary_routes, filter_advertised_routes_for_record, match_bootstrap_key,
+        reap_stale_unstreamed_ephemerals, recompute_derived, remaining_dyn_route_budget,
+        resolve_wire_user, router_has_approved_exit_route, unique_node_name,
         update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
@@ -301,32 +303,11 @@ impl ControlState {
                     assigned
                 };
                 let name = unique_node_name(&pd.name, &used_names, id);
-                let per_node_cap = MAX_ADVERTISED_ROUTES_PER_NODE
-                    .min(MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes));
-                let mut clean_routes = Vec::new();
-                for r in &pd.advertised_routes {
-                    if clean_routes.len() >= per_node_cap {
-                        break;
-                    }
-                    let tr = r.trunc();
-                    let valid = tr.prefix_len() == 0
-                        || validate_non_exit_route(
-                            tr,
-                            manifest_arc.raw.ipv4_pool,
-                            manifest_arc.raw.ipv6_pool,
-                        )
-                        .is_ok();
-                    if valid && !clean_routes.contains(&tr) {
-                        clean_routes.push(tr);
-                    }
-                }
-                total_dyn_routes += clean_routes.len();
                 let disco_key = pd
                     .disco_key
                     .filter(|dk| dk.to_bytes().iter().any(|&b| b != 0));
                 let home_derp = pd.home_derp.filter(|&r| r > 0);
-                let has_routes = !clean_routes.is_empty();
-                let rec = NodeRecord {
+                let mut rec = NodeRecord {
                     id,
                     is_static: false,
                     allow_tofu: false,
@@ -342,12 +323,9 @@ impl ControlState {
                     ipv6: pd.ipv6,
                     tags: bk.tags.clone(),
                     static_approved_routes: bk.auto_approve_routes.clone(),
-                    advertised_routes: clean_routes.clone(),
-                    has_reported_hostinfo: has_routes,
-                    hostinfo: WireHostInfo {
-                        routable_ips: clean_routes,
-                        ..WireHostInfo::default()
-                    },
+                    advertised_routes: Vec::new(),
+                    has_reported_hostinfo: false,
+                    hostinfo: WireHostInfo::default(),
                     endpoints: Vec::new(),
                     home_derp,
                     cap: if pd.cap > 0 { pd.cap } else { DEFAULT_NODE_CAP },
@@ -357,6 +335,18 @@ impl ControlState {
                     persist_in_flight: false,
                     expired: pd.expired,
                 };
+                let rem_approved =
+                    MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
+                let clean_routes = filter_advertised_routes_for_record(
+                    &rec,
+                    pd.advertised_routes.iter().copied(),
+                    &manifest_arc,
+                    rem_approved,
+                );
+                rec.has_reported_hostinfo = !clean_routes.is_empty();
+                rec.advertised_routes = clean_routes.clone();
+                rec.hostinfo.routable_ips = clean_routes;
+                total_dyn_routes += rec.candidate_approved_routes(&manifest_arc).len();
                 used_v4.insert(rec.ipv4);
                 if let Some(v6) = rec.ipv6 {
                     used_v6.insert(v6);
@@ -379,6 +369,8 @@ impl ControlState {
             last_ha_probe_sent: HashMap::new(),
             stream_ping_senders: BTreeMap::new(),
             map_update_buckets: HashMap::new(),
+            register_machine_buckets: HashMap::new(),
+            register_bk_buckets: HashMap::new(),
             last_single_node_rev: None,
             next_stream_id: 1,
             revision: 1,
@@ -829,6 +821,9 @@ impl ControlState {
         guard
             .map_update_buckets
             .retain(|nid, _| id_remap.get(nid).copied() == Some(*nid));
+        guard
+            .register_bk_buckets
+            .retain(|d, _| active_bk_by_digest.contains_key(d));
 
         guard.manifest = next_arc;
         guard.nodes = new_nodes;
@@ -1012,6 +1007,34 @@ impl ControlState {
         Ok(PreflightAuth::Dynamic)
     }
 
+    /// Acquire one `/machine/register` rate-limit token for `client_machine_key` (and for the
+    /// enrolling `bootstrap_keys` entry on fresh dynamic enrollments) before acquiring
+    /// `async_write_lock` or `spawn_blocking` (`[H-14]`).
+    pub fn try_acquire_register_quota(
+        &self,
+        client_machine_key: MachinePublicKey,
+        req: &WireRegisterRequest,
+    ) -> bool {
+        let mut guard = self.lock_inner();
+        let is_existing = req
+            .node_key
+            .is_some_and(|nk| guard.key_to_id.contains_key(&nk))
+            || req
+                .old_node_key
+                .is_some_and(|ok| guard.key_to_id.contains_key(&ok));
+        let bk_digest = if is_existing {
+            None
+        } else {
+            req.auth
+                .as_ref()
+                .map(|a| a.auth_key.trim())
+                .filter(|s| !s.is_empty())
+                .and_then(|secret| match_bootstrap_key(&guard.manifest, secret))
+                .map(|bk| bk.digest)
+        };
+        guard.allow_register_rpc(client_machine_key, bk_digest, Instant::now())
+    }
+
     /// Async wrapper for [`Self::handle_register`] serialized via `async_write_lock` +
     /// `spawn_blocking` when disk persistence is enabled.
     pub async fn handle_register_async(
@@ -1019,11 +1042,28 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: WireRegisterRequest,
     ) -> (WireRegisterResponse, bool) {
+        if !self.try_acquire_register_quota(client_machine_key, &req) {
+            return (
+                WireRegisterResponse::rejected("per-machine register rate limit exceeded"),
+                false,
+            );
+        }
+        self.handle_register_prechecked_async(client_machine_key, req)
+            .await
+    }
+
+    pub(crate) async fn handle_register_prechecked_async(
+        self: &Arc<Self>,
+        client_machine_key: MachinePublicKey,
+        req: WireRegisterRequest,
+    ) -> (WireRegisterResponse, bool) {
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
-            match tokio::task::spawn_blocking(move || st.handle_register(client_machine_key, req))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                st.handle_register_inner(client_machine_key, req, true)
+            })
+            .await
             {
                 Ok(res) => res,
                 Err(_) => (
@@ -1032,7 +1072,7 @@ impl ControlState {
                 ),
             }
         } else {
-            self.handle_register(client_machine_key, req)
+            self.handle_register_inner(client_machine_key, req, true)
         }
     }
 
@@ -1041,6 +1081,21 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: WireRegisterRequest,
     ) -> (WireRegisterResponse, bool) {
+        self.handle_register_inner(client_machine_key, req, false)
+    }
+
+    fn handle_register_inner(
+        &self,
+        client_machine_key: MachinePublicKey,
+        req: WireRegisterRequest,
+        quota_prechecked: bool,
+    ) -> (WireRegisterResponse, bool) {
+        if !quota_prechecked && !self.try_acquire_register_quota(client_machine_key, &req) {
+            return (
+                WireRegisterResponse::rejected("per-machine register rate limit exceeded"),
+                false,
+            );
+        }
         let Some(node_key) = req.node_key else {
             return (
                 WireRegisterResponse::rejected("RegisterRequest missing NodeKey"),
@@ -1236,6 +1291,7 @@ impl ControlState {
 
             let (uid, login, display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
             let mut changed = unexpired;
+            let mut effective_routes_changed = false;
             let mut durable_changed = bound_new_static_mk
                 || (unexpired && (was_durable_dyn || (!cand.is_static && !cand.ephemeral)));
             if req.version > 0 && cand.cap != req.version {
@@ -1247,23 +1303,34 @@ impl ControlState {
             }
             if let Some(hi) = req.hostinfo {
                 let prev_routes = cand.advertised_routes.clone();
+                let prev_effective = cand.candidate_approved_routes(&manifest);
                 let prev_derp = cand.home_derp;
                 let hi_changed = apply_hostinfo_to_record(&mut cand, hi, &manifest, route_budget);
                 changed |= hi_changed;
+                effective_routes_changed =
+                    cand.candidate_approved_routes(&manifest) != prev_effective;
                 if !cand.is_static
                     && !cand.ephemeral
                     && (cand.advertised_routes != prev_routes || cand.home_derp != prev_derp)
                 {
                     durable_changed = true;
                 }
-            } else if !cand.is_static
-                && !cand.ephemeral
-                && cand.advertised_routes.len() > route_budget
-            {
-                cand.advertised_routes.truncate(route_budget);
-                cand.hostinfo.routable_ips.truncate(route_budget);
-                changed = true;
-                durable_changed = true;
+            } else if !cand.is_static && !cand.ephemeral {
+                let prev_effective = cand.candidate_approved_routes(&manifest);
+                let filtered = filter_advertised_routes_for_record(
+                    &cand,
+                    cand.advertised_routes.clone(),
+                    &manifest,
+                    route_budget,
+                );
+                if cand.advertised_routes != filtered {
+                    cand.advertised_routes = filtered.clone();
+                    cand.hostinfo.routable_ips = filtered;
+                    effective_routes_changed =
+                        cand.candidate_approved_routes(&manifest) != prev_effective;
+                    changed = true;
+                    durable_changed = true;
+                }
             }
             if self.state_path.is_some() && durable_changed {
                 let Ok(reacquired) = self.persist_override_with_rollback(
@@ -1283,8 +1350,12 @@ impl ControlState {
                 commit_cand_onto_live(live, cand);
             }
             if changed {
-                drop(recompute_derived(&mut guard));
-                bump_revision(&mut guard, &self.rev_tx);
+                if unexpired || effective_routes_changed {
+                    drop(recompute_derived(&mut guard));
+                    bump_revision(&mut guard, &self.rev_tx);
+                } else {
+                    bump_revision_for_node(&mut guard, &self.rev_tx, Some(existing_id));
+                }
             }
             drop(guard);
             if unexpired {
@@ -1380,9 +1451,15 @@ impl ControlState {
             }
             if let Some(hi) = req.hostinfo {
                 let _ = apply_hostinfo_to_record(&mut cand, hi, &manifest, route_budget);
-            } else if !cand.ephemeral && cand.advertised_routes.len() > route_budget {
-                cand.advertised_routes.truncate(route_budget);
-                cand.hostinfo.routable_ips.truncate(route_budget);
+            } else if !cand.ephemeral {
+                let filtered = filter_advertised_routes_for_record(
+                    &cand,
+                    cand.advertised_routes.clone(),
+                    &manifest,
+                    route_budget,
+                );
+                cand.advertised_routes = filtered.clone();
+                cand.hostinfo.routable_ips = filtered;
             }
             let now_durable_dyn = !cand.ephemeral;
             let (uid, login, display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
@@ -1469,6 +1546,30 @@ impl ControlState {
         if active_dyn_count >= MAX_DYNAMIC_NODES {
             return (
                 WireRegisterResponse::rejected("dynamic bootstrap node limit reached"),
+                false,
+            );
+        }
+        let active_bk_count = guard
+            .nodes
+            .values()
+            .filter(|n| !n.is_static && !n.expired && n.bootstrap_key_digest == Some(bk.digest))
+            .count();
+        if active_bk_count >= MAX_ACTIVE_DYN_NODES_PER_BOOTSTRAP_KEY {
+            return (
+                WireRegisterResponse::rejected("per-bootstrap-key dynamic node limit reached"),
+                false,
+            );
+        }
+        let active_mk_count = guard
+            .nodes
+            .values()
+            .filter(|n| {
+                !n.is_static && !n.expired && n.effective_machine_key() == Some(client_machine_key)
+            })
+            .count();
+        if active_mk_count >= MAX_ACTIVE_DYN_NODES_PER_MACHINE_KEY {
+            return (
+                WireRegisterResponse::rejected("per-machine dynamic node limit reached"),
                 false,
             );
         }
@@ -2086,6 +2187,7 @@ impl ControlState {
 
         // 1. Expire overdue probes and mark silent/frozen routers unhealthy.
         let mut newly_unhealthy = false;
+        let mut exit_health_changed = false;
         let expired_tokens: Vec<(String, i64)> = guard
             .pending_ha_probes
             .iter()
@@ -2100,10 +2202,14 @@ impl ControlState {
                     "HA router missed PingRequest deadline; failing over PrimaryRoutes"
                 );
                 newly_unhealthy = true;
+                exit_health_changed |= router_has_approved_exit_route(&guard, nid);
             }
         }
-        if newly_unhealthy && elect_primary_routes(&mut guard) {
-            bump_revision(&mut guard, &self.rev_tx);
+        if newly_unhealthy {
+            let shifted = elect_primary_routes(&mut guard);
+            if shifted || exit_health_changed {
+                bump_revision(&mut guard, &self.rev_tx);
+            }
         }
 
         // 2. Identify online routers participating in any shared subnet route or exit-node pool.
@@ -2135,6 +2241,7 @@ impl ControlState {
             let probe_interval = Duration::from_secs(guard.manifest.raw.ha_probe_interval_secs);
             let mut wedged_streams = Vec::new();
             let mut wedged_unhealthy = false;
+            let mut wedged_exit_changed = false;
             for nid in ha_router_ids {
                 if guard.pending_ha_probes.len() >= MAX_PENDING_HA_PROBES {
                     break;
@@ -2191,13 +2298,17 @@ impl ControlState {
                         "HA router map stream ping queue saturated; failing over PrimaryRoutes and closing wedged stream"
                     );
                     wedged_unhealthy = true;
+                    wedged_exit_changed |= router_has_approved_exit_route(&guard, nid);
                 }
             }
             for sid in wedged_streams {
                 guard.stream_ping_senders.remove(&sid);
             }
-            if wedged_unhealthy && elect_primary_routes(&mut guard) {
-                bump_revision(&mut guard, &self.rev_tx);
+            if wedged_unhealthy {
+                let shifted = elect_primary_routes(&mut guard);
+                if shifted || wedged_exit_changed {
+                    bump_revision(&mut guard, &self.rev_tx);
+                }
             }
         }
 
@@ -2259,6 +2370,9 @@ impl ControlState {
         let Some(rec) = guard.nodes.get(&probe_nid) else {
             return false;
         };
+        if rec.expired {
+            return false;
+        }
         match caller_machine_key {
             Some(caller_mk) => {
                 if rec.effective_machine_key() != Some(caller_mk) {
@@ -2266,17 +2380,13 @@ impl ControlState {
                 }
             }
             None => {
-                if let Some(ip) = caller_ip {
-                    let canon = ip.to_canonical();
-                    if !canon.is_loopback()
-                        && !rec.endpoints.is_empty()
-                        && !rec
-                            .endpoints
-                            .iter()
-                            .any(|ep| ep.ip().to_canonical() == canon)
-                    {
-                        return false;
-                    }
+                // Outer HTTP/1.1 callback via `--public-url` (`external_base_url`): the 128-bit
+                // CSPRNG one-time token in `pending_ha_probes` was delivered exclusively over the
+                // router's authenticated `Noise_IK` H2 `/machine/map` stream, so allow reverse-proxy
+                // and dual-stack TCP source IPs while rejecting invalid unspecified/multicast peers
+                // (`[M-01]`).
+                if caller_ip.is_some_and(|ip| ip.is_unspecified() || ip.is_multicast()) {
+                    return false;
                 }
             }
         }
@@ -2288,7 +2398,9 @@ impl ControlState {
                 node_id = probe.node_id,
                 "HA router recovered PingRequest liveness"
             );
-            if elect_primary_routes(&mut guard) {
+            let has_exit = router_has_approved_exit_route(&guard, probe.node_id);
+            let shifted = elect_primary_routes(&mut guard);
+            if shifted || has_exit {
                 bump_revision(&mut guard, &self.rev_tx);
             }
         }

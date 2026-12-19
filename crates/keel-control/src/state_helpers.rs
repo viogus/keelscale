@@ -30,9 +30,17 @@ use super::{
 
 pub(crate) const MAX_ENDPOINTS_PER_NODE: usize = 32;
 pub(crate) const MAX_ADVERTISED_ROUTES_PER_NODE: usize = 256;
-/// Global cap on total persisted advertised routes across all dynamic nodes so serialized
+/// Global cap on total persisted *approved* routes across all durable dynamic nodes so serialized
 /// `control-state.json` remains strictly bounded well below [`super::persist::MAX_STATE_FILE_BYTES`].
 pub(crate) const MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES: usize = 16_384;
+/// Per-node cap on unapproved advertised routes persisted for a durable dynamic node (`[H-13]`),
+/// preventing low-privilege dynamic nodes from exhausting the global dynamic route budget or
+/// bloating `control-state.json`.
+pub(crate) const MAX_UNAPPROVED_DYN_ROUTES_PER_NODE: usize = 8;
+/// Per-`bootstrap_keys` entry cap on active dynamic nodes (`[H-13]`).
+pub(crate) const MAX_ACTIVE_DYN_NODES_PER_BOOTSTRAP_KEY: usize = 512;
+/// Per-`MachinePublicKey` cap on active dynamic nodes (`[H-13]`).
+pub(crate) const MAX_ACTIVE_DYN_NODES_PER_MACHINE_KEY: usize = 32;
 const MAX_REQUEST_TAGS_PER_NODE: usize = 32;
 const MAX_SERVICES_PER_NODE: usize = 64;
 const MAX_HOSTINFO_STR_BYTES: usize = 128;
@@ -43,6 +51,48 @@ const MAP_UPDATE_BURST_MILLITOKENS: u64 = 16_000;
 const MAP_UPDATE_REFILL_PER_SEC: u64 = 4;
 const MAP_STREAM_OPEN_BURST_MILLITOKENS: u64 = 12_000;
 const MAP_STREAM_OPEN_REFILL_PER_SEC: u64 = 2;
+const REGISTER_MACHINE_BURST_MILLITOKENS: u64 = 24_000;
+const REGISTER_MACHINE_REFILL_PER_SEC: u64 = 4;
+const REGISTER_BK_BURST_MILLITOKENS: u64 = 128_000;
+const REGISTER_BK_REFILL_PER_SEC: u64 = 16;
+const MAX_REGISTER_MACHINE_BUCKETS: usize = 8_192;
+
+pub(crate) struct SimpleRateBucket {
+    millitokens: u64,
+    burst_mt: u64,
+    refill_per_sec: u64,
+    last_refill: Instant,
+}
+
+impl SimpleRateBucket {
+    pub(crate) fn new(burst_mt: u64, refill_per_sec: u64, now: Instant) -> Self {
+        Self {
+            millitokens: burst_mt,
+            burst_mt,
+            refill_per_sec,
+            last_refill: now,
+        }
+    }
+
+    pub(crate) fn try_acquire(&mut self, now: Instant) -> bool {
+        let elapsed_ms = now
+            .saturating_duration_since(self.last_refill)
+            .as_millis()
+            .min(60_000) as u64;
+        if elapsed_ms > 0 {
+            self.millitokens = self
+                .millitokens
+                .saturating_add(elapsed_ms.saturating_mul(self.refill_per_sec))
+                .min(self.burst_mt);
+            self.last_refill = now;
+        }
+        if self.millitokens < 1_000 {
+            return false;
+        }
+        self.millitokens -= 1_000;
+        true
+    }
+}
 
 pub(crate) struct NodeMapRateBucket {
     millitokens: u64,
@@ -200,6 +250,8 @@ pub(crate) struct InnerState {
     pub(crate) last_ha_probe_sent: HashMap<i64, Instant>,
     pub(crate) stream_ping_senders: BTreeMap<u64, (i64, mpsc::Sender<String>)>,
     pub(crate) map_update_buckets: HashMap<i64, NodeMapRateBucket>,
+    pub(crate) register_machine_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
+    pub(crate) register_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
     pub(crate) last_single_node_rev: Option<(u64, i64)>,
     pub(crate) next_stream_id: u64,
     pub(crate) revision: u64,
@@ -218,6 +270,60 @@ impl InnerState {
             .entry(node_id)
             .or_insert_with(|| NodeMapRateBucket::new(now))
             .try_acquire_stream_open(now)
+    }
+
+    pub(crate) fn allow_register_rpc(
+        &mut self,
+        client_mk: MachinePublicKey,
+        bk_digest: Option<[u8; 32]>,
+        now: Instant,
+    ) -> bool {
+        if !self.register_machine_buckets.contains_key(&client_mk)
+            && self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS
+        {
+            self.register_machine_buckets
+                .retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
+            if self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS
+                && let Some(oldest_k) = self
+                    .register_machine_buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+            {
+                self.register_machine_buckets.remove(&oldest_k);
+            }
+        }
+        let mk_ok = self
+            .register_machine_buckets
+            .entry(client_mk)
+            .or_insert_with(|| {
+                SimpleRateBucket::new(
+                    REGISTER_MACHINE_BURST_MILLITOKENS,
+                    REGISTER_MACHINE_REFILL_PER_SEC,
+                    now,
+                )
+            })
+            .try_acquire(now);
+        if !mk_ok {
+            return false;
+        }
+        if let Some(digest) = bk_digest {
+            let bk_ok = self
+                .register_bk_buckets
+                .entry(digest)
+                .or_insert_with(|| {
+                    SimpleRateBucket::new(
+                        REGISTER_BK_BURST_MILLITOKENS,
+                        REGISTER_BK_REFILL_PER_SEC,
+                        now,
+                    )
+                })
+                .try_acquire(now);
+            if !bk_ok {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -265,20 +371,24 @@ pub(crate) fn validate_static_tofu_bootstrap(
         return Err("bootstrap auth key tags/user do not match static manifest node");
     }
     if !orig_rec.static_approved_routes.is_empty() {
-        let base_pn = PolicyNode {
-            id: orig_rec.id,
-            is_static: true,
-            name: orig_rec.name.clone(),
-            user_id: orig_rec.user_id,
-            user_logins: user_logins_for(manifest, orig_rec.user_id),
-            ipv4: orig_rec.ipv4,
-            ipv6: orig_rec.ipv6,
-            tags: orig_rec.tags.clone(),
+        // Evaluate `autoApprovers` strictly against the enrolling `bootstrap_keys` principal
+        // (`tags` / `user_logins`), NEVER against the target static node's `name` or Tailscale IP
+        // (`[M-02]`), so a low-privilege bootstrap key cannot bind an unpinned static router merely
+        // because `autoApprovers` names the static router itself.
+        let bk_pn = PolicyNode {
+            id: 0,
+            is_static: false,
+            name: String::new(),
+            user_id: bk.user_id,
+            user_logins: user_logins_for(manifest, bk.user_id),
+            ipv4: Ipv4Addr::UNSPECIFIED,
+            ipv6: None,
+            tags: bk.tags.clone(),
             approved_routes: Vec::new(),
         };
         let covered = compute_approved_routes(
             manifest,
-            &base_pn,
+            &bk_pn,
             &bk.auto_approve_routes,
             &orig_rec.static_approved_routes,
         );
@@ -354,11 +464,103 @@ pub(crate) fn remaining_dyn_route_budget(
         .nodes
         .values()
         .filter(|n| !n.is_static && !n.ephemeral && Some(n.id) != exclude_node_id)
-        .map(|n| n.advertised_routes.len())
+        .map(|n| n.candidate_approved_routes(&inner.manifest).len())
         .sum();
     MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES
         .saturating_sub(used_by_others)
         .min(MAX_ADVERTISED_ROUTES_PER_NODE)
+}
+
+pub(crate) fn filter_advertised_routes_for_record(
+    rec: &NodeRecord,
+    raw_routes: impl IntoIterator<Item = IpNet>,
+    manifest: &ValidatedManifest,
+    dynamic_approved_budget: usize,
+) -> Vec<IpNet> {
+    let mut valid_deduped = Vec::new();
+    for r in raw_routes {
+        if valid_deduped.len() >= MAX_ADVERTISED_ROUTES_PER_NODE {
+            break;
+        }
+        let tr = r.trunc();
+        let valid = tr.prefix_len() == 0
+            || validate_non_exit_route(tr, manifest.raw.ipv4_pool, manifest.raw.ipv6_pool).is_ok();
+        if valid && !valid_deduped.contains(&tr) {
+            valid_deduped.push(tr);
+        }
+    }
+    if rec.is_static || rec.ephemeral {
+        return valid_deduped;
+    }
+
+    let base_pn = PolicyNode {
+        id: rec.id,
+        is_static: false,
+        name: rec.name.clone(),
+        user_id: rec.user_id,
+        user_logins: user_logins_for(manifest, rec.user_id),
+        ipv4: rec.ipv4,
+        ipv6: rec.ipv6,
+        tags: rec.tags.clone(),
+        approved_routes: rec.static_approved_routes.clone(),
+    };
+    let approved_set = compute_approved_routes(
+        manifest,
+        &base_pn,
+        &rec.static_approved_routes,
+        &valid_deduped,
+    );
+    let max_approved = dynamic_approved_budget.min(MAX_ADVERTISED_ROUTES_PER_NODE);
+    let mut out = Vec::new();
+    let mut approved_kept = 0usize;
+    let mut unapproved_kept = 0usize;
+    for tr in valid_deduped {
+        if out.len() >= MAX_ADVERTISED_ROUTES_PER_NODE {
+            break;
+        }
+        if approved_set.contains(&tr) {
+            if approved_kept < max_approved {
+                out.push(tr);
+                approved_kept += 1;
+            }
+        } else if unapproved_kept < MAX_UNAPPROVED_DYN_ROUTES_PER_NODE {
+            out.push(tr);
+            unapproved_kept += 1;
+        }
+    }
+    out
+}
+
+pub(crate) fn router_has_approved_exit_route(inner: &InnerState, nid: i64) -> bool {
+    inner.nodes.get(&nid).is_some_and(|rec| {
+        !rec.expired
+            && rec
+                .candidate_approved_routes(&inner.manifest)
+                .iter()
+                .any(|r| r.prefix_len() == 0)
+    })
+}
+
+pub(crate) fn matches_external_ping_response_path(
+    path: &str,
+    external_base_url: Option<&str>,
+) -> bool {
+    let Some(raw_base) = external_base_url else {
+        return false;
+    };
+    if path == "/machine/ping-response" {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(raw_base) {
+        let prefix = parsed.path().trim_end_matches('/');
+        if !prefix.is_empty() {
+            let expected = format!("{prefix}/machine/ping-response");
+            if path == expected {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn commit_cand_onto_live(live: &mut NodeRecord, cand: NodeRecord) {
@@ -408,24 +610,8 @@ pub(crate) fn apply_hostinfo_to_record(
         truncate_utf8_in_place(hname, MAX_HOSTINFO_STR_BYTES);
     }
 
-    let max_routes = if !rec.is_static && !rec.ephemeral {
-        dynamic_route_budget.min(MAX_ADVERTISED_ROUTES_PER_NODE)
-    } else {
-        MAX_ADVERTISED_ROUTES_PER_NODE
-    };
-    let mut clean_routes = Vec::new();
-    for r in hi.routable_ips {
-        if clean_routes.len() >= max_routes {
-            break;
-        }
-        let tr = r.trunc();
-        let valid = tr.prefix_len() == 0
-            || validate_non_exit_route(tr, manifest.raw.ipv4_pool, manifest.raw.ipv6_pool).is_ok();
-        if valid && !clean_routes.contains(&tr) {
-            clean_routes.push(tr);
-        }
-    }
-    hi.routable_ips = clean_routes;
+    hi.routable_ips =
+        filter_advertised_routes_for_record(rec, hi.routable_ips, manifest, dynamic_route_budget);
 
     hi.request_tags.truncate(MAX_REQUEST_TAGS_PER_NODE);
     for t in &mut hi.request_tags {

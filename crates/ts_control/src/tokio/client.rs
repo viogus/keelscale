@@ -1545,6 +1545,7 @@ async fn poll_connection(
             }
             *register_succeeded = true;
             *probe_k_new_before_auth = false;
+            control_dialer.clear_attempted();
         }
         Err(e) => {
             let err = Error::from(e);

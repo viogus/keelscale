@@ -6,9 +6,8 @@ use core::{
 };
 
 use bytes::Bytes;
-use smoltcp::iface::SocketHandle;
 
-use crate::netcore::command;
+use crate::netcore::{SocketId, command};
 
 /// The connection was reset or closed.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
@@ -26,7 +25,8 @@ impl From<ConnectionResetOrClosed> for std::io::Error {
 pub enum Command {
     /// Connect from the given local endpoint to the given remote endpoint.
     ///
-    /// Neither endpoint may use an unspecified (zero) port.
+    /// `local_endpoint` may specify an unspecified address (`0.0.0.0` / `::`) and/or port `0`
+    /// (ephemeral port allocated from `49152..=65535`). `remote_endpoint` must be fully specified.
     Connect {
         /// The local endpoint to connect from.
         local_endpoint: SocketAddr,
@@ -114,8 +114,10 @@ impl From<Command> for command::Command {
 pub enum Response {
     /// Connection opened successfully.
     Connected {
-        /// Handle for the newly created socket.
-        handle: SocketHandle,
+        /// Generation-stamped handle for the newly created socket.
+        handle: SocketId,
+        /// Concrete local endpoint bound by the connected socket.
+        local: SocketAddr,
     },
 
     /// Sent `n` bytes over the connection
@@ -146,9 +148,11 @@ impl From<Response> for command::Response {
 impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Connected { handle } => {
-                f.debug_struct("Connected").field("handle", handle).finish()
-            }
+            Self::Connected { handle, local } => f
+                .debug_struct("Connected")
+                .field("handle", handle)
+                .field("local", local)
+                .finish(),
             Self::Sent { n } => f.debug_struct("Sent").field("n", n).finish(),
             Self::Recv { buf } => f.debug_struct("Recv").field("buf_len", &buf.len()).finish(),
             Self::Finished => f.write_str("Finished"),

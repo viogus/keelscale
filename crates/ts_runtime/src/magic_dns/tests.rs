@@ -4177,3 +4177,73 @@ fn h12_exit_global_dns_forwards_in_tun_even_when_control_disables_magic_dns() {
         }
     }
 }
+
+#[test]
+fn m18_ptr_exact_6_labels_cgnat_partial_reverse_nxdomain_and_response_opcode_qdcount_checked() {
+    // 1. `ptr_to_ipv4` rejects > 6 labels (`1.0.64.100.extra.in-addr.arpa`).
+    let seven = crate::dns_wire::Name(vec![
+        "1".into(),
+        "0".into(),
+        "64".into(),
+        "100".into(),
+        "extra".into(),
+        "in-addr".into(),
+        "arpa".into(),
+    ]);
+    assert_eq!(seven.ptr_to_ipv4(), None);
+
+    // 2. `decode_query` rejects `QDCOUNT == 2`.
+    let mut two_q = build_query(0x1818, &["example", "com"], 1, 1);
+    two_q[4..6].copy_from_slice(&2u16.to_be_bytes());
+    assert!(crate::dns_wire::decode_query(&two_q).is_err());
+
+    // 3. Partial CGNAT reverse names (`64.100.in-addr.arpa`, `0.64.100.in-addr.arpa`,
+    //    `100.in-addr.arpa`) must answer locally (`NXDOMAIN`) and NEVER forward upstream even when
+    //    fallback resolvers are configured, while non-CGNAT `1.100.in-addr.arpa` forwards.
+    let mut view = view_with_peer();
+    view.cfg.fallback_resolvers.push(ts_control::DnsResolver {
+        transport: ts_control::ResolverTransport::Udp("9.9.9.9:53".parse().unwrap()),
+        use_with_exit_node: false,
+    });
+    for blocked_labels in [
+        &["64", "100", "in-addr", "arpa"][..],
+        &["0", "64", "100", "in-addr", "arpa"][..],
+        &["100", "in-addr", "arpa"][..],
+    ] {
+        for qtype in [12u16, 2u16, 16u16] {
+            let q = build_query(0x1819, blocked_labels, qtype, 1);
+            match decide(&view, &q).expect("decides") {
+                Decision::Reply(resp) => {
+                    assert_eq!(
+                        parse_header(&resp).1,
+                        3,
+                        "partial CGNAT reverse {blocked_labels:?} qtype={qtype} must NXDOMAIN locally"
+                    );
+                }
+                Decision::Forward { .. } => {
+                    panic!("partial CGNAT reverse {blocked_labels:?} leaked upstream!")
+                }
+            }
+        }
+    }
+    let public_100 = build_query(0x1820, &["1", "100", "in-addr", "arpa"], 12, 1);
+    assert!(matches!(
+        decide(&view, &public_100),
+        Some(Decision::Forward { .. })
+    ));
+
+    // 4. `response_matches_query` rejects mismatched OPCODE or `QDCOUNT != 1`.
+    let q = build_query(0x1821, &["example", "com"], 1, 1);
+    let mut bad_opcode = upstream_response(&q, 0, 1, b"ok");
+    bad_opcode[2] ^= 0x08; // flip OPCODE bit
+    assert!(!crate::magic_dns::forward::response_matches_query(
+        &q,
+        &bad_opcode
+    ));
+
+    let mut bad_qd = upstream_response(&q, 0, 1, b"ok");
+    bad_qd[4..6].copy_from_slice(&2u16.to_be_bytes());
+    assert!(!crate::magic_dns::forward::response_matches_query(
+        &q, &bad_qd
+    ));
+}

@@ -1016,7 +1016,7 @@ deploy_one() {
         TMP_SW=\"\"
         cleanup_rb() { [ -z \"\$TMP_RB\" ] || rm -f \"\$TMP_RB\"; [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
         trap cleanup_rb EXIT
-        if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ]; then
+        if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
           RESTORE_OK=1
           mkdir -p /usr/local/bin /usr/local/sbin /etc/init.d
           if [ -f \"\$RB/keelscaled\" ] && [ ! -L \"\$RB/keelscaled\" ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
@@ -1151,12 +1151,13 @@ deploy_one() {
     chmod 0755 \"\$TMP_SW\"
     rm -rf /var/run/keelscale-deploy
     [ ! -L \"$init_dst\" ] && [ ! -d \"$init_dst\" ]
+    [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]
+    [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]
+    : > \"\$RB/applied\"
     mv -f \"\$TMP_INIT\" \"$init_dst\"
     TMP_INIT=\"\"
-    [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]
     mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh
     TMP_SW=\"\"
-    [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]
     ln -sf keelscaled /usr/local/bin/keel
     mv -f \"\$TMP_BIN\" /usr/local/bin/keelscaled
     TMP_BIN=\"\"
@@ -1195,16 +1196,18 @@ deploy_one() {
     warn "[$stage] $node: failed to reach Running within 30s; attempting automatic rollback to .prev..."
     run_node_root_cmd "$node" "$use_sudo" "
       RB=/var/run/keelscale-rollback
-      if [ -f /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
-        mv -f /usr/local/bin/keelscaled.prev /usr/local/bin/keelscaled
-      fi
-      if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+      if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        if [ -f /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
+          mv -f /usr/local/bin/keelscaled.prev /usr/local/bin/keelscaled
+        fi
         if [ -f \"\$RB/init\" ] && [ ! -L \"\$RB/init\" ] && [ ! -L \"$init_dst\" ] && [ ! -d \"$init_dst\" ]; then cp -fp \"\$RB/init\" \"$init_dst\"; fi
         if [ -f \"\$RB/switch\" ] && [ ! -L \"\$RB/switch\" ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]; then cp -fp \"\$RB/switch\" /usr/local/sbin/keelscale-switch.sh; fi
+        rm -rf \"\$RB\"
+        $rb_reload
+        $restart_cmd || true
+      else
+        rm -rf \"\$RB\"
       fi
-      rm -rf \"\$RB\"
-      $rb_reload
-      $restart_cmd || true
     " || true
     die "[$stage] $node: deployment failed and stopped before continuing"
   fi

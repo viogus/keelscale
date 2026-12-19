@@ -60,10 +60,16 @@ const ATYP_IPV6: u8 = 0x04;
 const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
 /// SOCKS5 reply: address type not supported.
 const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
-/// Upper bound on the SOCKS5 negotiation (greeting + auth + request + overlay dial). A local client
-/// that connects but stalls mid-handshake is dropped rather than parking a task forever. The splice
-/// that follows has no deadline — a proxied connection is legitimately long-lived.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on pre-auth SOCKS5 negotiation (greeting + RFC 1929 auth + request header).
+/// Local `127.0.0.1` clients complete this in sub-millisecond time; bounding pre-auth to 5s keeps
+/// unauthenticated local processes from parking handshake tasks.
+const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on the post-auth overlay dial before splicing begins.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on simultaneous pre-authentication handshakes (isolated from the post-auth splice pool).
+const MAX_PREAUTH_CONNS: usize = 64;
+/// Backoff when `listener.accept()` encounters a transient OS error (e.g. `EMFILE`).
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 /// The fixed SOCKS5 username this proxy requires (Go uses `tsnet`).
 const PROXY_USERNAME: &str = "tsnet";
 
@@ -151,10 +157,8 @@ impl OverlayDialer {
         addr: Ipv4Addr,
         port: u16,
     ) -> Result<crate::netstack::TcpStream, Error> {
-        // TODO(npry): collision checking (matches Device::tcp_connect).
-        let ephemeral_port = rand::random_range(49152..=u16::MAX);
         self.channel
-            .tcp_connect((self.self_ipv4, ephemeral_port).into(), (addr, port).into())
+            .tcp_connect((self.self_ipv4, 0).into(), (addr, port).into())
             .await
             .map_err(Into::into)
     }
@@ -268,59 +272,98 @@ fn gen_cred() -> String {
 /// (stops accepting) until an in-flight connection finishes, which is the desired behavior here.
 const MAX_CONCURRENT_CONNS: usize = 256;
 
-/// Accept loop: one task per connection, capped at [`MAX_CONCURRENT_CONNS`] in flight. Aborting this
-/// task (via [`LoopbackHandle`]) stops accepting new connections; already-spawned connection tasks
-/// keep running until they finish.
+/// Branchless constant-time comparison over `u8`-length-bounded SOCKS5 auth fields (`<= 255` bytes).
+fn ct_eq_bounded(input: &[u8], expected: &[u8]) -> bool {
+    if input.len() > 256 || expected.len() > 256 {
+        return false;
+    }
+    let mut padded_in = [0u8; 256];
+    let mut padded_exp = [0u8; 256];
+    padded_in[..input.len()].copy_from_slice(input);
+    padded_exp[..expected.len()].copy_from_slice(expected);
+    let mut diff: usize = input.len() ^ expected.len();
+    for i in 0..256 {
+        diff |= core::hint::black_box(padded_in[i] ^ padded_exp[i]) as usize;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Accept loop: pre-auth handshakes are gated by [`MAX_PREAUTH_CONNS`] so unauthenticated local
+/// processes cannot starve the [`MAX_CONCURRENT_CONNS`] post-auth overlay splice semaphore, and
+/// transient `accept()` errors back off instead of permanently killing the listener.
 async fn accept_loop(listener: TcpListener, dialer: OverlayDialer, cred: String) {
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_CONNS));
+    let splice_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
-        // Acquire a permit BEFORE accepting so that at the cap the loop stops pulling new
-        // connections off the listener until an in-flight one finishes (back-pressure).
-        let permit = match sem.clone().acquire_owned().await {
+        let preauth_permit = match preauth_sem.clone().acquire_owned().await {
             Ok(permit) => permit,
-            // The semaphore is never closed in this loop; if it somehow is, stop accepting.
             Err(_) => return,
         };
         let (sock, _peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
-                tracing::warn!(error = %e, "loopback SOCKS5 accept failed; stopping accept loop");
-                return;
+                drop(preauth_permit);
+                tracing::warn!(error = %e, "loopback SOCKS5 accept failed; backing off");
+                tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
+                continue;
             }
         };
         let dialer = dialer.clone();
         let cred = cred.clone();
+        let splice_sem = splice_sem.clone();
         tokio::spawn(async move {
-            // Hold the permit for the lifetime of the connection; dropping it on task end frees
-            // the slot for the next accept.
-            let _permit = permit;
-            if let Err(e) = handle_conn(sock, dialer, cred).await {
+            if let Err(e) = handle_conn(sock, dialer, cred, preauth_permit, splice_sem).await {
                 tracing::debug!(error = %e, "loopback SOCKS5 connection ended");
             }
         });
     }
 }
 
-/// Serve one SOCKS5 connection: negotiate (greeting, auth, CONNECT, overlay dial) under a bounded
-/// timeout, then splice without a deadline.
-///
-/// The negotiation phase is wrapped in [`HANDSHAKE_TIMEOUT`] so a local client that connects but
-/// never sends (or stalls mid-handshake) cannot park a task forever. The splice that follows has no
-/// timeout on purpose — a proxied connection is legitimately long-lived.
-async fn handle_conn(sock: TcpStream, dialer: OverlayDialer, cred: String) -> std::io::Result<()> {
-    let negotiated =
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, negotiate(sock, dialer, cred)).await {
-            Ok(res) => res?,
-            Err(_elapsed) => {
-                tracing::debug!("loopback SOCKS5 handshake timed out");
-                return Ok(());
-            }
-        };
-    // `None` means the handshake completed but the connection was rejected/closed (bad method, auth
-    // failure, unsupported request, or dial failure) — nothing left to splice.
-    let Some((mut sock, mut overlay)) = negotiated else {
+/// Serve one SOCKS5 connection: authenticate + parse under [`PREAUTH_TIMEOUT`], acquire a post-auth
+/// splice permit, dial the overlay under [`DIAL_TIMEOUT`], then splice without a deadline.
+async fn handle_conn(
+    sock: TcpStream,
+    dialer: OverlayDialer,
+    cred: String,
+    preauth_permit: tokio::sync::OwnedSemaphorePermit,
+    splice_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    let preauth = match tokio::time::timeout(PREAUTH_TIMEOUT, negotiate_preauth(sock, cred)).await {
+        Ok(res) => res?,
+        Err(_elapsed) => {
+            tracing::debug!("loopback SOCKS5 pre-auth handshake timed out");
+            return Ok(());
+        }
+    };
+    // Release the pre-auth handshake slot immediately before waiting on post-auth splice capacity
+    // or overlay dialing.
+    drop(preauth_permit);
+
+    let Some((mut sock, target)) = preauth else {
         return Ok(());
     };
+
+    let Ok(_splice_permit) = splice_sem.acquire_owned().await else {
+        return Ok(());
+    };
+
+    let overlay = match tokio::time::timeout(DIAL_TIMEOUT, dialer.dial(&target)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            tracing::debug!(?target, error = ?e, "loopback SOCKS5 overlay dial failed");
+            reply_failure(&mut sock, 0x05).await?;
+            return Ok(());
+        }
+        Err(_elapsed) => {
+            tracing::debug!(?target, "loopback SOCKS5 overlay dial timed out");
+            reply_failure(&mut sock, 0x04).await?;
+            return Ok(());
+        }
+    };
+
+    sock.write_all(&[SOCKS5_VER, 0x00, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .await?;
+    let mut overlay = overlay;
 
     // Splice host socket <-> overlay stream (no deadline — proxied connections are long-lived).
     match tokio::io::copy_bidirectional(&mut sock, &mut overlay).await {
@@ -334,15 +377,11 @@ async fn handle_conn(sock: TcpStream, dialer: OverlayDialer, cred: String) -> st
     Ok(())
 }
 
-/// Negotiate one SOCKS5 connection up to (and including) the overlay dial. Returns
-/// `Ok(Some((client_socket, overlay_stream)))` ready to splice on success, or `Ok(None)` when the
-/// connection was cleanly rejected/closed during negotiation (bad version/method, auth failure,
-/// unsupported command/address type, or a dial failure — each already replied to the client).
-async fn negotiate(
+/// Authenticate and parse one SOCKS5 request before touching the overlay dialer or post-auth pool.
+async fn negotiate_preauth(
     mut sock: TcpStream,
-    dialer: OverlayDialer,
     cred: String,
-) -> std::io::Result<Option<(TcpStream, crate::netstack::TcpStream)>> {
+) -> std::io::Result<Option<(TcpStream, Target)>> {
     // 1) Greeting: [VER, NMETHODS, METHODS...].
     let mut head = [0u8; 2];
     sock.read_exact(&mut head).await?;
@@ -353,7 +392,6 @@ async fn negotiate(
     let mut methods = vec![0u8; nmethods];
     sock.read_exact(&mut methods).await?;
     if !methods.contains(&METHOD_USER_PASS) {
-        // No acceptable methods — we require username/password.
         sock.write_all(&[SOCKS5_VER, METHOD_NONE]).await?;
         return Ok(None);
     }
@@ -374,17 +412,17 @@ async fn negotiate(
     let mut passwd = vec![0u8; plen];
     sock.read_exact(&mut passwd).await?;
 
-    let ok = uname.as_slice() == PROXY_USERNAME.as_bytes() && passwd.as_slice() == cred.as_bytes();
-    if !ok {
-        sock.write_all(&[AUTH_VER, 0x01]).await?; // auth failure
+    let user_ok = ct_eq_bounded(uname.as_slice(), PROXY_USERNAME.as_bytes());
+    let pass_ok = ct_eq_bounded(passwd.as_slice(), cred.as_bytes());
+    if !(user_ok & pass_ok) {
+        sock.write_all(&[AUTH_VER, 0x01]).await?;
         return Ok(None);
     }
-    sock.write_all(&[AUTH_VER, 0x00]).await?; // auth success
+    sock.write_all(&[AUTH_VER, 0x00]).await?;
 
     // 3) Request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT].
     let mut rh = [0u8; 4];
     sock.read_exact(&mut rh).await?;
-    // Read the variable address + port into a single buffer so `parse_request` sees the full body.
     let mut req = rh.to_vec();
     match rh[3] {
         ATYP_IPV4 => {
@@ -402,7 +440,6 @@ async fn negotiate(
             req.extend_from_slice(&rest);
         }
         ATYP_IPV6 => {
-            // Drain the 16-byte address + port so the peer isn't left mid-write, then refuse.
             let mut rest = [0u8; 16 + 2];
             drop(sock.read_exact(&mut rest).await);
             reply_failure(&mut sock, REP_ATYP_NOT_SUPPORTED).await?;
@@ -422,21 +459,7 @@ async fn negotiate(
         }
     };
 
-    // 4) Dial INTO the overlay (never a host socket to the destination).
-    let overlay = match dialer.dial(&target).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::debug!(?target, error = ?e, "loopback SOCKS5 overlay dial failed");
-            reply_failure(&mut sock, 0x05).await?; // connection refused
-            return Ok(None);
-        }
-    };
-
-    // Success reply: REP=0x00, ATYP=IPv4, bound addr 0.0.0.0:0 (conventional placeholder).
-    sock.write_all(&[SOCKS5_VER, 0x00, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
-        .await?;
-
-    Ok(Some((sock, overlay)))
+    Ok(Some((sock, target)))
 }
 
 /// Send a SOCKS5 failure reply with code `rep` (ATYP=IPv4, bound addr 0.0.0.0:0) and return.
@@ -493,6 +516,15 @@ mod tests {
             cred.chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
+    }
+
+    #[test]
+    fn constant_time_bounded_eq_checks_content_and_length() {
+        assert!(ct_eq_bounded(b"tsnet", b"tsnet"));
+        assert!(!ct_eq_bounded(b"tsnet", b"tsneX"));
+        assert!(!ct_eq_bounded(b"tsne", b"tsnet"));
+        assert!(!ct_eq_bounded(b"tsnet0", b"tsnet"));
+        assert!(!ct_eq_bounded(&[b'a'; 257], &[b'a'; 257]));
     }
 
     // NOTE: a full end-to-end test (real SOCKS5 client through the proxy into a tailnet peer) needs

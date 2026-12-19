@@ -1,0 +1,217 @@
+//! Daemon-level Linux exit-node standby kill-switch (`[H-08]`).
+//!
+//! Keeps `table 5280` `/1` blackholes + RPDB rules `5240..5267` armed whenever `keelscaled` is
+//! configured for kernel TUN mode with `want_running == true` and `exit_node.is_some()` — even
+//! before `Device` / `TunActor` exists or across control-plane boot/rebuild retries — and hands off
+//! seamlessly to the live `RunningDevice`'s `TunActor` without any transient cleartext leak window.
+
+use core::net::Ipv6Addr;
+
+use ipnet::Ipv6Net;
+
+use crate::{daemon::DaemonArgs, state::PersistedPrefs};
+
+const TAILSCALE_ULA_V6: Ipv6Net =
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
+
+fn is_safe_local_throw_v4(net: ipnet::Ipv4Net) -> bool {
+    net.prefix_len() >= 8 && net.network().is_private() && net.broadcast().is_private()
+}
+
+fn is_safe_local_throw_v6(net: ipnet::Ipv6Net) -> bool {
+    let trunc = net.trunc();
+    let overlaps_ts_ula =
+        trunc.contains(&TAILSCALE_ULA_V6.network()) || TAILSCALE_ULA_V6.contains(&trunc.network());
+    let net_seg = trunc.network().segments()[0] & 0xfe00;
+    let bcast_seg = trunc.broadcast().segments()[0] & 0xfe00;
+    trunc.prefix_len() >= 7 && net_seg == 0xfc00 && bcast_seg == 0xfc00 && !overlaps_ts_ula
+}
+
+/// Build the pre-TUN [`ts_host_net::HostRoutes`] for daemon standby exit-node isolation when
+/// kernel TUN mode, `want_running`, and an exit-node target are active.
+pub(crate) fn standby_exit_host_routes(
+    args: &DaemonArgs,
+    prefs: &PersistedPrefs,
+) -> Option<ts_host_net::HostRoutes> {
+    let tun_name = args.tun_name.as_ref()?;
+    if !prefs.want_running || prefs.advertise_exit_node || prefs.exit_node.is_none() {
+        return None;
+    }
+    let mut routes = ts_host_net::HostRoutes {
+        if_name: tun_name.clone(),
+        exit_node_configured: true,
+        exit_node_allow_lan_access: prefs.exit_node_allow_lan_access,
+        ..Default::default()
+    };
+    for raw in &prefs.advertise_routes {
+        let trunc = raw.trunc();
+        if ts_control::is_forbidden_non_exit_prefix(&trunc) {
+            continue;
+        }
+        match trunc {
+            ipnet::IpNet::V4(v4)
+                if is_safe_local_throw_v4(v4) && !routes.local_subnets.contains(&v4) =>
+            {
+                routes.local_subnets.push(v4);
+            }
+            ipnet::IpNet::V6(v6)
+                if is_safe_local_throw_v6(v6) && !routes.local_subnets_v6.contains(&v6) =>
+            {
+                routes.local_subnets_v6.push(v6);
+            }
+            _ => {}
+        }
+    }
+    Some(routes)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct DaemonExitGuard {
+    host: std::sync::Mutex<Option<Box<dyn ts_host_net::HostNet>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl DaemonExitGuard {
+    /// Install or update the Linux pre-TUN exit-node kill-switch when standby exit protection is
+    /// required, or tear it down when exit mode / `want_running` is cleared.
+    pub(crate) fn ensure_standby(
+        &self,
+        args: &DaemonArgs,
+        prefs: &PersistedPrefs,
+    ) -> Result<(), String> {
+        let Some(routes) = standby_exit_host_routes(args, prefs) else {
+            self.teardown();
+            return Ok(());
+        };
+        let mut guard = self
+            .host
+            .lock()
+            .map_err(|_| "exit guard lock poisoned".to_string())?;
+        if let Some(existing) = guard.as_mut() {
+            return existing
+                .install_pre_tun_exit_killswitch(&routes)
+                .map_err(|e| {
+                    format!("TUN configuration failed: Linux exit-node kill-switch failed: {e}")
+                });
+        }
+        let mut fresh = ts_host_net::host_net().map_err(|e| {
+            format!("TUN configuration failed: Linux exit-node kill-switch unavailable: {e}")
+        })?;
+        if let Err(e) = fresh.install_pre_tun_exit_killswitch(&routes) {
+            fresh.teardown();
+            return Err(format!(
+                "TUN configuration failed: Linux exit-node kill-switch failed: {e}"
+            ));
+        }
+        *guard = Some(fresh);
+        Ok(())
+    }
+
+    /// Hand off ownership of `table 5280` + RPDB rules `5240..5267` to a live `RunningDevice`
+    /// without invoking `teardown()`.
+    pub(crate) fn disarm_handoff_to_running_device(&self) {
+        if let Ok(mut guard) = self.host.lock() {
+            drop(guard.take());
+        }
+    }
+
+    /// Tear down any daemon-held standby kill-switch rules and `table 5280` routes.
+    pub(crate) fn teardown(&self) {
+        let taken = self.host.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut host) = taken {
+            host.teardown();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DaemonExitGuard {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.host.get_mut()
+            && let Some(mut host) = guard.take()
+        {
+            host.teardown();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+pub(crate) struct DaemonExitGuard {
+    _priv: (),
+}
+
+#[cfg(not(target_os = "linux"))]
+impl DaemonExitGuard {
+    pub(crate) fn ensure_standby(
+        &self,
+        args: &DaemonArgs,
+        prefs: &PersistedPrefs,
+    ) -> Result<(), String> {
+        drop(standby_exit_host_routes(args, prefs));
+        Ok(())
+    }
+
+    pub(crate) fn disarm_handoff_to_running_device(&self) {}
+
+    pub(crate) fn teardown(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::state::DEFAULT_TUN_MTU;
+
+    fn tun_args(tun_name: Option<&str>) -> DaemonArgs {
+        DaemonArgs {
+            state_dir: PathBuf::from("/tmp/ks-exit-guard"),
+            socket_path: PathBuf::from("/tmp/ks-exit-guard/k.sock"),
+            tun_name: tun_name.map(str::to_owned),
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 41641,
+            preferred_derp: None,
+        }
+    }
+
+    #[test]
+    fn h08_standby_exit_host_routes_filters_to_tun_running_exit_and_private_throws() {
+        let mut prefs = PersistedPrefs {
+            want_running: true,
+            exit_node: Some("hk-exit".to_owned()),
+            exit_node_allow_lan_access: true,
+            advertise_routes: vec![
+                "192.168.10.0/24".parse().unwrap(),
+                "198.51.100.0/24".parse().unwrap(),
+                "fd12:3456:789a::/64".parse().unwrap(),
+                "2001:db8::/64".parse().unwrap(),
+                "fd7a:115c:a1e0::/64".parse().unwrap(),
+            ],
+            ..PersistedPrefs::default()
+        };
+
+        assert!(standby_exit_host_routes(&tun_args(None), &prefs).is_none());
+
+        let routes = standby_exit_host_routes(&tun_args(Some("keel0")), &prefs).unwrap();
+        assert_eq!(routes.if_name, "keel0");
+        assert!(routes.exit_node_configured);
+        assert!(routes.exit_node_allow_lan_access);
+        assert_eq!(
+            routes.local_subnets,
+            vec!["192.168.10.0/24".parse().unwrap()]
+        );
+        assert_eq!(
+            routes.local_subnets_v6,
+            vec!["fd12:3456:789a::/64".parse().unwrap()]
+        );
+
+        prefs.want_running = false;
+        assert!(standby_exit_host_routes(&tun_args(Some("keel0")), &prefs).is_none());
+
+        prefs.want_running = true;
+        prefs.exit_node = None;
+        assert!(standby_exit_host_routes(&tun_args(Some("keel0")), &prefs).is_none());
+    }
+}

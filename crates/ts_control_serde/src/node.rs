@@ -13,7 +13,7 @@ use crate::{DnsResolver, derp_map::RegionId, host_info::HostInfo, user::UserId};
 /// verify if a signature is valid.
 ///
 /// For more info, see `tka.NodeKeySignature` in the Golang codebase.
-pub type MarshaledSignature<'a> = &'a [u8];
+pub type MarshaledSignature<'a> = Cow<'a, [u8]>;
 
 /// A unique integer ID for a Tailscale node.
 ///
@@ -83,7 +83,11 @@ pub struct Node<'a> {
     pub key_expiry: Option<DateTime<Utc>>,
     /// If populated, a signature of the Tailnet Key Authority (TKA) key authorizing the Tailscale
     /// node to join the Tailnet.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::deserialize_marshaled_signature"
+    )]
     pub key_signature: MarshaledSignature<'a>,
     /// If populated, the public key of the Tailscale node's [`MachineKeyPair`][ts_keys::MachineKeyPair].
     pub machine: Option<MachinePublicKey>,
@@ -144,8 +148,12 @@ pub struct Node<'a> {
     ///
     /// Wire key `Hostinfo` — Go names the field `Hostinfo` (lowercase `i`, tailcfg.go:406), so serde
     /// `PascalCase` (`HostInfo`) is wrong and a strict Go decoder drops it.
-    #[serde(rename = "Hostinfo")]
-    #[serde(borrow)]
+    #[serde(
+        rename = "Hostinfo",
+        borrow,
+        default,
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
     pub created: DateTime<Utc>,

@@ -30,10 +30,10 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
             #[serde(default, deserialize_with = "crate::wire::null_to_default")]
             dsts: Vec<IpNet>,
 
-            #[serde(borrow, default)]
+            #[serde(borrow, default, deserialize_with = "crate::wire::null_to_default")]
             caps: Vec<Name<'a>>,
 
-            #[serde(borrow, default)]
+            #[serde(borrow, default, deserialize_with = "crate::wire::null_to_default")]
             cap_map: BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>,
         }
 
@@ -43,9 +43,12 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
             dsts,
         } = DeserCapGrant::deserialize(deserializer)?;
 
-        let peer_caps = cap_map
+        // Seed bare legacy `Caps` first so richer `CapMap` entries with the same capability name
+        // overwrite the empty argument list rather than being clobbered (`[M-25]`).
+        let peer_caps = caps
             .into_iter()
-            .map(|(cap, val)| {
+            .map(|cap| (cap, Vec::new()))
+            .chain(cap_map.into_iter().map(|(cap, val)| {
                 (
                     cap,
                     val.unwrap_or_default()
@@ -53,8 +56,7 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
                         .map(|x| x.get())
                         .collect(),
                 )
-            })
-            .chain(caps.into_iter().map(|cap| (cap, Vec::new())))
+            }))
             .collect::<BTreeMap<_, _>>();
 
         Ok(Self { dsts, peer_caps })
@@ -192,5 +194,23 @@ mod test {
                 ("d", &[][..]),
             ],
         );
+    }
+
+    #[test]
+    fn m25_cap_map_wins_over_duplicate_bare_caps_and_empty_filter_rule_decodes() {
+        let overlap = r#"{
+            "Dsts": ["100.64.0.1/32"],
+            "Caps": ["example.com/cap/relay"],
+            "CapMap": { "example.com/cap/relay": [{"ports": [443]}] }
+        }"#;
+        let grant = serde_json::from_str::<CapGrant>(overlap).unwrap();
+        assert_eq!(
+            grant.peer_caps[&Name::from("example.com/cap/relay")],
+            alloc::vec!["{\"ports\": [443]}"]
+        );
+
+        let empty_rule = r#"{"SrcIPs": ["*"]}"#;
+        let parsed = serde_json::from_str::<crate::wire::FilterRule>(empty_rule).unwrap();
+        assert!(matches!(parsed, crate::wire::FilterRule::Network(r) if r.dst_ports.is_empty()));
     }
 }

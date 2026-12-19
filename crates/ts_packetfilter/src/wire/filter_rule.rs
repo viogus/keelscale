@@ -68,7 +68,7 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
                 Ok(FilterRule::Application(AppRule { src_ips, cap_grant }))
             }
 
-            (None, dst_ports, ip_proto) if dst_ports.is_some() || ip_proto.is_some() => {
+            (None, dst_ports, ip_proto) => {
                 let mut ip_proto = ip_proto.unwrap_or_else(IpProto::null_defaults);
                 if ip_proto.is_empty() {
                     ip_proto = IpProto::null_defaults();
@@ -81,7 +81,7 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
                 }))
             }
 
-            _otherwise => Err(D::Error::custom("ambiguous filter rule")),
+            (Some(_), _, _) => Err(D::Error::custom("ambiguous filter rule")),
         }
     }
 }

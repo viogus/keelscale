@@ -4,11 +4,8 @@ use core::{
 };
 
 use crate::netcore::{
-    DisplayExt, HasChannel, Response, raw,
-    smoltcp::{
-        iface::SocketHandle,
-        wire::{IpProtocol, IpVersion},
-    },
+    DisplayExt, HasChannel, Response, SocketId, raw,
+    smoltcp::wire::{IpProtocol, IpVersion},
 };
 use bytes::Bytes;
 
@@ -17,7 +14,7 @@ use bytes::Bytes;
 /// This socket type intercepts all traffic for its protocol number, even if there are
 /// protocol-specific sockets connected or listening.
 pub struct RawSocket {
-    handle: SocketHandle,
+    handle: SocketId,
     ip_protocol: IpProtocol,
     ip_version: IpVersion,
     sender: crate::netcore::Channel,
@@ -36,7 +33,7 @@ impl Debug for RawSocket {
 impl RawSocket {
     pub(crate) fn new(
         sender: crate::netcore::Channel,
-        handle: SocketHandle,
+        handle: SocketId,
         ip_protocol: IpProtocol,
         ip_version: IpVersion,
     ) -> Self {

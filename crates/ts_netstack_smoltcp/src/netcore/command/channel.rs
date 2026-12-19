@@ -1,8 +1,8 @@
 use core::borrow::Borrow;
 
-use smoltcp::iface::SocketHandle;
-
-use crate::netcore::{ChannelClosedError, Command, Error, Netstack, Response, command::Request};
+use crate::netcore::{
+    ChannelClosedError, Command, Error, Netstack, Response, SocketId, command::Request,
+};
 
 /// Channel type through which commands to the netstack flow.
 // NOTE(npry): command channels are weak because the netstack holds a strong sender handle
@@ -29,7 +29,7 @@ pub trait HasChannel {
     /// Convenience wrapper around [`request_blocking`][crate::netcore::request_blocking].
     fn request_blocking(
         &self,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         command: impl Into<Command>,
     ) -> Result<Response, ChannelClosedError> {
         crate::netcore::request_blocking(self.borrow_channel().borrow(), handle, command)
@@ -40,7 +40,7 @@ pub trait HasChannel {
     /// Convenience wrapper around [`request`][crate::netcore::request].
     fn request(
         &self,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         command: impl Into<Command>,
     ) -> impl Future<Output = Result<Response, Error>> + Send {
         let ch = self.command_channel();
@@ -57,7 +57,7 @@ pub trait HasChannel {
     /// Convenience wrapper around [`request_nonblocking`][crate::netcore::request_nonblocking].
     fn request_nonblocking(
         &self,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         command: impl Into<Command>,
     ) -> Result<(), ChannelClosedError> {
         crate::netcore::request_nonblocking(self.borrow_channel().borrow(), handle, command)

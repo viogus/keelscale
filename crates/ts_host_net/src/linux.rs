@@ -275,9 +275,10 @@ pub(crate) trait SysProbe: Send + Sync {
     }
 }
 
-/// Extract safe locally attached IPv4 LAN interface prefixes (`8 <= plen < 32`, excluding
-/// loopback, CGNAT overlapping `100.64.0.0/10`, `0/8`, multicast, and `240/4`) for `RTN_THROW`
-/// rules when `--exit-node-allow-lan-access=true`.
+/// Extract safe locally attached IPv4 LAN interface prefixes (`8 <= plen < 32` for RFC 1918 /
+/// link-local `169.254/16`, `24 <= plen < 32` for public subnets to block rogue DHCP supernets,
+/// and excluding loopback, CGNAT overlapping `100.64.0.0/10`, `0/8`, multicast, and `240/4`) for
+/// `RTN_THROW` rules when `--exit-node-allow-lan-access=true`.
 pub(crate) fn attached_lan_v4_from_ifaces(
     ifaces: &[if_addrs::Interface],
     exclude_if_name: &str,
@@ -298,6 +299,12 @@ pub(crate) fn attached_lan_v4_from_ifaces(
         };
         let net = raw.trunc();
         let addr = net.network();
+        let bcast = net.broadcast();
+        let is_private_or_ll = (addr.is_private() && bcast.is_private())
+            || (addr.is_link_local() && bcast.is_link_local());
+        if !is_private_or_ll && v4.prefixlen < 24 {
+            continue;
+        }
         let o0 = addr.octets()[0];
         if addr.is_loopback()
             || addr.is_unspecified()
@@ -316,9 +323,9 @@ pub(crate) fn attached_lan_v4_from_ifaces(
     out
 }
 
-/// Extract safe locally attached IPv6 LAN interface prefixes (`16 <= plen < 128`, excluding
-/// loopback, unspecified, multicast, and Tailscale `fd7a:115c:a1e0::/48`) for `RTN_THROW`
-/// rules when `--exit-node-allow-lan-access=true`.
+/// Extract safe locally attached IPv6 LAN interface prefixes (link-local `fe80::/10` or ULA
+/// `fc00::/7` with `plen < 128`, excluding global unicast `2000::/3` SLAAC PIOs and Tailscale
+/// `fd7a:115c:a1e0::/48`) for `RTN_THROW` rules when `--exit-node-allow-lan-access=true`.
 pub(crate) fn attached_lan_v6_from_ifaces(
     ifaces: &[if_addrs::Interface],
     exclude_if_name: &str,
@@ -333,7 +340,7 @@ pub(crate) fn attached_lan_v6_from_ifaces(
         let if_addrs::IfAddr::V6(v6) = &iface.addr else {
             continue;
         };
-        if v6.prefixlen < 16 || v6.prefixlen >= 128 {
+        if v6.prefixlen < 10 || v6.prefixlen >= 128 {
             continue;
         }
         let Ok(raw) = Ipv6Net::new(v6.ip, v6.prefixlen) else {
@@ -341,6 +348,15 @@ pub(crate) fn attached_lan_v6_from_ifaces(
         };
         let net = raw.trunc();
         let addr = net.network();
+        let bcast = net.broadcast();
+        let is_link_local =
+            v6.prefixlen >= 10 && addr.is_unicast_link_local() && bcast.is_unicast_link_local();
+        let is_ula = v6.prefixlen >= 16
+            && (addr.segments()[0] & 0xfe00) == 0xfc00
+            && (bcast.segments()[0] & 0xfe00) == 0xfc00;
+        if !is_link_local && !is_ula {
+            continue;
+        }
         if addr.is_loopback()
             || addr.is_unspecified()
             || addr.is_multicast()

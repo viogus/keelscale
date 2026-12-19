@@ -421,6 +421,7 @@ async fn handle_up_force_reauth_without_key_preserves_state_and_cancel_latch() {
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
         ipc_sem: Arc::new(Semaphore::new(4)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx,
     });
 
@@ -517,6 +518,7 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
         ipc_sem: Arc::new(Semaphore::new(4)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx,
     });
 
@@ -598,6 +600,7 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
         ipc_sem: Arc::new(Semaphore::new(4)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx: shutdown_rx2,
     });
     let mut p2 = UpParams::default();
@@ -743,6 +746,7 @@ async fn verify_peer_key_ipc_fails_closed_when_device_not_running() {
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(4)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx: rx,
     });
 
@@ -832,6 +836,7 @@ async fn handle_set_offline_updates_and_clears_prefs_without_starting_device() {
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
         ipc_sem: Arc::new(Semaphore::new(4)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx,
     });
 

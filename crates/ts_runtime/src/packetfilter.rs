@@ -287,11 +287,16 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         // Track this node's own addresses (for the shields-up deny set) whenever the netmap carries a
         // self node — independent of the packet-filter ruleset, which may update on a different
         // response. Mirror the self-address set the netstack accepts on.
+        let mut self_addrs_changed = false;
         if self.env.block_incoming
             && let Some(self_node) = state_update.node.as_ref()
             && ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4)
         {
-            self.self_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
+            let next_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
+            if next_addrs != self.self_addrs {
+                self.self_addrs = next_addrs;
+                self_addrs_changed = true;
+            }
         }
 
         // Apply incremental CapGrant updates per ruleset before judging Tailnet-Lock state.
@@ -407,7 +412,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             None => false,
         };
 
-        if !filter_changed && !peers_changed && !grants_changed {
+        if !filter_changed && !peers_changed && !grants_changed && !self_addrs_changed {
             return;
         }
 
@@ -419,7 +424,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             self.cap_grants_tx.send_replace(self.published_cap_grants());
         }
 
-        if !filter_changed && !verdict_changed {
+        if !filter_changed && !verdict_changed && !self_addrs_changed {
             return;
         }
 
@@ -1024,5 +1029,63 @@ mod unlocked_node_tests {
         assert!(!filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
         assert!(!*health_rx.borrow());
         assert_eq!(cap_grants_rx.borrow().len(), MAX_NAMED_RULESETS);
+    }
+
+    #[tokio::test]
+    async fn h11_shields_up_republishes_when_self_addrs_change_without_packetfilter_delta() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut cfg = forwarder_cfg();
+        cfg.block_incoming = true;
+        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
+        let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
+        let (filter_tx, mut filter_rx) = watch::channel(None);
+        let (health_tx, _health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
+
+        // Initial StateUpdate assigns self IP `100.64.0.1` + permissive rule for `100.64.0.0/10`.
+        let mut self_n = peer(1, false);
+        self_n.addresses = vec!["100.64.0.1/32".parse().unwrap()];
+        deliver(
+            &updater,
+            &mut filter_rx,
+            Arc::new(ts_control::StateUpdate {
+                node: Some(self_n.clone()),
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.0/10")]), Default::default())),
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let check_syn_to = |rx: &LiveFilterRx, dst_ip: &str| {
+            let f = rx.borrow().clone().unwrap();
+            let info = ts_packetfilter::PacketInfo {
+                src: "100.64.0.99".parse().unwrap(),
+                dst: dst_ip.parse().unwrap(),
+                ip_proto: ts_packetfilter::IpProto::TCP,
+                port: 80,
+                l4: ts_packetfilter::L4Header::Tcp { flags: 0x02 },
+            };
+            f.0.can_access(&info, std::iter::empty::<&str>())
+        };
+        assert!(!check_syn_to(&filter_rx, "100.64.0.1"));
+
+        // Node-only StateUpdate (`packetfilter: None`) rotates self IP to `100.64.0.55`:
+        // `ShieldsUpFilter` MUST be recompiled and republished immediately!
+        self_n.tailnet_address.ipv4 = "100.64.0.55/32".parse().unwrap();
+        self_n.addresses = vec!["100.64.0.55/32".parse().unwrap()];
+        deliver(
+            &updater,
+            &mut filter_rx,
+            Arc::new(ts_control::StateUpdate {
+                node: Some(self_n),
+                packetfilter: None,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            !check_syn_to(&filter_rx, "100.64.0.55"),
+            "shields-up must block inbound SYNs to updated self IP even without packetfilter delta"
+        );
     }
 }

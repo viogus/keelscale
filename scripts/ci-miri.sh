@@ -26,10 +26,12 @@ FAIL=0
 run() {
   label=$1; shift
   echo "::group::miri $label"
-  set +e
-  cargo "+$NIGHTLY" miri test --locked "$@" 2>&1 | tee "$OUT"
-  rc=$?
-  set -e
+  if cargo "+$NIGHTLY" miri test --locked "$@" >"$OUT" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  cat "$OUT"
   echo "::endgroup::"
 
   if grep -qE 'Undefined Behavior|Data race|data race|FAILED|panicked at' "$OUT"; then
@@ -38,6 +40,11 @@ run() {
     return
   fi
   if [ "$rc" -eq 0 ]; then
+    if grep -q 'test result: ok' "$OUT" && ! grep -q 'test result: FAILED' "$OUT"; then
+      return
+    fi
+    echo "ERROR: miri exited 0 without 'test result: ok' summary for $label" >&2
+    FAIL=1
     return
   fi
   # Non-zero exit: tolerate only the documented singleton-thread message, and only if every test

@@ -220,6 +220,7 @@ pub(crate) async fn serve_host(
     filter_rx: LiveFilterRx,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
+    exit_proxy_active: bool,
 ) {
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -236,8 +237,9 @@ pub(crate) async fn serve_host(
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(error = %e, "peerapi host accept failed, stopping server");
-                return;
+                tracing::warn!(error = %e, "peerapi host accept failed; backing off 50ms");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
         };
 
@@ -256,9 +258,15 @@ pub(crate) async fn serve_host(
             continue;
         };
 
-        let channel = match bind_addr {
-            SocketAddr::V4(v4) => OverlayChannel::TunHost(*v4.ip()),
-            SocketAddr::V6(_) => OverlayChannel::Lazy(channel.clone()),
+        let channel = if exit_proxy_active {
+            // When `exit_proxy` is active, never route peerAPI DoH over raw `TunHost` sockets;
+            // route through the `Forwarder` netstack so egress uses the configured proxy (`[H-10]`).
+            OverlayChannel::Lazy(channel.clone())
+        } else {
+            match bind_addr {
+                SocketAddr::V4(v4) => OverlayChannel::TunHost(*v4.ip()),
+                SocketAddr::V6(_) => OverlayChannel::Lazy(channel.clone()),
+            }
         };
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
@@ -308,14 +316,17 @@ async fn route_conn<S: PeerStream>(
         None => return Ok(()), // peer closed before sending anything
     };
 
-    // Parse just the request line + headers to validate Origin/Referer/Host.
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    // Parse just the request line + headers to validate Origin/Referer/Sec-Fetch-*/Host (`[M-17]`).
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
-    match req.parse(&seed) {
-        Ok(httparse::Status::Complete(_)) => {}
+    let parsed = match req.parse(&seed) {
+        Ok(httparse::Status::Complete(n)) => n,
         Ok(httparse::Status::Partial) | Err(_) => {
             return write_status(&mut stream, "400 Bad Request").await;
         }
+    };
+    if header_end == 0 || parsed != header_end {
+        return write_status(&mut stream, "400 Bad Request").await;
     }
 
     // Validate the request as a genuine peerAPI call (no browser Referer/Origin; Host is `peer` or a
@@ -369,25 +380,6 @@ async fn read_headers<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Look up a request header value case-insensitively.
-fn header_value<'a>(req: &'a httparse::Request<'_, '_>, name: &str) -> Option<&'a str> {
-    req.headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case(name))
-        .and_then(|h| std::str::from_utf8(h.value).ok())
-}
-
-/// Whether `addr` is one of this node's own tailnet addresses, mirroring Go
-/// `peerAPIHandler.isAddressValid` (the `Host`-header destination check). The peerAPI is reachable
-/// only on the node's own overlay IPs, so a request whose `Host` names any other address is not a
-/// genuine peer call to us.
-///
-/// Tracking limitation vs Go: Go's `isAddressValid` first checks the per-peer masquerade addresses
-/// (`SelfNodeV4MasqAddrForThisPeer`/`V6`) and, when set, validates the `Host` against *those* instead
-/// of the node's own addresses. This fork does not thread per-peer masquerade into the runtime
-/// [`Node`][ts_control::Node] (the wire field exists but is unused), so masquerade is not implemented
-/// at all and there is no current divergence. If masquerade is ever added, this check MUST also
-/// accept the masq address, or a masqueraded peer's legitimate request would be wrongly rejected.
 fn is_self_address(view: &DnsView, addr: std::net::IpAddr) -> bool {
     view.self_node.as_ref().is_some_and(|n| {
         std::net::IpAddr::from(n.tailnet_address.ipv4.addr()) == addr
@@ -395,41 +387,40 @@ fn is_self_address(view: &DnsView, addr: std::net::IpAddr) -> bool {
     })
 }
 
-/// Validate a peerAPI request before dispatch, mirroring Go `peerAPIHandler.validatePeerAPIRequest`
-/// (`ipn/ipnlocal/peerapi.go`). The peerAPI is a private, peer-to-peer surface reachable only over
-/// the tailnet; a browser or cross-origin caller must never be able to drive it (a DNS-rebinding /
-/// CSRF guard). Three checks, all of which a genuine peer call passes and a hijacked browser request
-/// fails:
-///
-/// 1. **No `Referer`** — a browser navigation/fetch sets one; a peer client does not.
-/// 2. **No `Origin`** — likewise set by a browser for cross-origin requests.
-/// 3. **`Host` is `peer` or one of our own tailnet addresses** — Go uses the literal `"peer"`
-///    sentinel or an `addr:port` (`netip.ParseAddrPort`) that resolves to a self address
-///    (`isAddressValid`); a rebinding attack arrives with the attacker's `Host`.
-///
-/// Returns `true` if the request is a legitimate peerAPI call. Applied to *every* route (taildrop,
-/// ingress, DoH) at the single `route_conn` chokepoint, exactly as Go runs it in `ServeHTTP` before
-/// any route dispatch.
 fn validate_peerapi_request(req: &httparse::Request<'_, '_>, view: &DnsView) -> bool {
-    // A browser sets Referer/Origin; a peer API client never does. Reject if either is present
-    // (Go: non-empty Referer or Origin → "invalid peerapi request").
-    if header_value(req, "referer").is_some_and(|v| !v.is_empty()) {
-        return false;
+    // Inspect raw header names and bytes directly (`[M-17]`):
+    // 1. Reject ANY `Referer`, `Origin`, or `Sec-Fetch-*` browser header regardless of value
+    //    (even empty, duplicate, or invalid UTF-8 bytes that `std::str::from_utf8` would skip).
+    // 2. Require a single valid UTF-8 `Host` header equal to `"peer"` or `<self_ip>:<port>`.
+    let mut host_val: Option<&str> = None;
+    for h in req.headers.iter() {
+        if h.name.is_empty() {
+            break;
+        }
+        if h.name.eq_ignore_ascii_case("referer")
+            || h.name.eq_ignore_ascii_case("origin")
+            || h.name.eq_ignore_ascii_case("sec-fetch-site")
+            || h.name.eq_ignore_ascii_case("sec-fetch-mode")
+            || h.name.eq_ignore_ascii_case("sec-fetch-dest")
+            || h.name.eq_ignore_ascii_case("sec-fetch-user")
+        {
+            return false;
+        }
+        if h.name.eq_ignore_ascii_case("host") {
+            if host_val.is_some() {
+                return false;
+            }
+            let Ok(s) = std::str::from_utf8(h.value) else {
+                return false;
+            };
+            host_val = Some(s.trim());
+        }
     }
-    if header_value(req, "origin").is_some_and(|v| !v.is_empty()) {
-        return false;
-    }
-    // Host must be the `peer` sentinel or an `addr:port` whose address is one of ours. We require the
-    // `addr:port` form (parse as `SocketAddr`), exactly as Go's `netip.ParseAddrPort(r.Host)` does —
-    // a bare IP with no port is rejected. Every real caller sends one (our own clients emit
-    // `Host: <ip>:<port>`, and a Go peer dials `http://<ip>:<port>`), so this is strict-but-faithful.
-    match header_value(req, "host") {
+    match host_val {
         Some("peer") => true,
         Some(host) => host
             .parse::<std::net::SocketAddr>()
             .is_ok_and(|sa| is_self_address(view, sa.ip())),
-        // A peer client always sends a Host (HTTP/1.1 requires it, and our own peers set it); a
-        // missing Host is not a legitimate peerAPI call.
         None => false,
     }
 }
@@ -544,5 +535,23 @@ mod tests {
             &v
         ));
         assert!(!validates(b"GET /dns-query HTTP/1.1\r\n\r\n", &v));
+        // `[M-17]`: Empty or non-UTF-8 Origin/Referer, Sec-Fetch-* headers, and duplicate Host
+        // headers must all be rejected.
+        assert!(!validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: 100.64.0.1:8080\r\nOrigin:\r\n\r\n",
+            &v
+        ));
+        assert!(!validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: 100.64.0.1:8080\r\nOrigin: \xff\xfe\r\n\r\n",
+            &v
+        ));
+        assert!(!validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: 100.64.0.1:8080\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+            &v
+        ));
+        assert!(!validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: 100.64.0.1:8080\r\nHost: evil.example:80\r\n\r\n",
+            &v
+        ));
     }
 }

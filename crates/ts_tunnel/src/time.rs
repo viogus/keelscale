@@ -66,11 +66,18 @@ impl TAI64N {
         if self > min {
             self
         } else {
-            let (nanos, carry) = u32::from(min.nanos).overflowing_add(WHITEN_INCREMENT);
-            let secs = if carry { min.secs + 1 } else { min.secs };
-            TAI64N {
-                secs,
-                nanos: U32::from(nanos & WHITEN_MASK),
+            const NANOS_PER_SEC: u32 = 1_000_000_000;
+            let next_nanos = (u32::from(min.nanos) & WHITEN_MASK).saturating_add(WHITEN_INCREMENT);
+            if next_nanos >= NANOS_PER_SEC {
+                TAI64N {
+                    secs: U64::new(u64::from(min.secs).saturating_add(1)),
+                    nanos: U32::new(0),
+                }
+            } else {
+                TAI64N {
+                    secs: min.secs,
+                    nanos: U32::new(next_nanos),
+                }
             }
         }
     }
@@ -234,5 +241,18 @@ mod test {
         assert!(t1 < t2);
         assert!(t2 < t3);
         assert!(t3 < t4);
+    }
+
+    #[test]
+    fn m14_clamp_after_carries_nanos_overflow_past_one_second() {
+        let high = TAI64N {
+            secs: U64::new(TAI_BASE + 42),
+            nanos: U32::new(999_999_999),
+        };
+        let clamped = high.clamp_after(high);
+        assert!(clamped > high);
+        assert_eq!(u64::from(clamped.secs), TAI_BASE + 43);
+        assert_eq!(u32::from(clamped.nanos), 0);
+        assert!(u32::from(clamped.nanos) < 1_000_000_000);
     }
 }

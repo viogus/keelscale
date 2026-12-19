@@ -3911,3 +3911,30 @@ fn lockdown_filter_blocks_tcp_non_syn_icmp_error_and_later_fragments() {
         "installing a new packet filter must flush cached UDP/SCTP reverse-flow state"
     );
 }
+
+#[test]
+fn h05_decode6_fragment_clips_to_ipv6_payload_length_against_trailing_padding() {
+    // Craft an IPv6 packet with Next Header = 44 (Fragment) and `Payload Length = 8` (ONLY the
+    // 8-byte Fragment header, 0 bytes of TCP header!), followed by 32 bytes of trailing WireGuard
+    // zero-padding containing a fake TCP header targeting port 443.
+    let mut pkt = vec![0u8; 40 + 8 + 32];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&8u16.to_be_bytes()); // Payload Length = 8 (ends right after Frag hdr)
+    pkt[6] = IP6_FRAG_HEADER; // Next Header = 44
+    pkt[8..24].copy_from_slice(&[
+        0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    ]);
+    pkt[24..40].copy_from_slice(&[
+        0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]);
+    // Fragment header at 40..48: Next Header = TCP (6), frag_ofs = 0, MF = 1.
+    pkt[40] = IPPROTO_TCP_BYTE;
+    pkt[42..44].copy_from_slice(&0x0001u16.to_be_bytes());
+    // Trailing padding at 48..68 pretending to be a valid TCP SYN to port 443:
+    pkt[48..68].copy_from_slice(&tcp_header(54321, 443, TCP_SYN));
+
+    assert!(
+        matches!(decode6_fragment(&pkt), Ipv6Fragment::Unknown),
+        "decode6_fragment must clip to IPv6 Payload Length and reject headerless first fragment despite trailing padding"
+    );
+}

@@ -898,6 +898,58 @@ fn split_default_exit_requires_both_halves_and_truncates_accepted_routes() {
     assert!(!full_sel.contains(&"::/1".parse().unwrap()));
 }
 
+#[test]
+fn h12_unsigned_peer_api_only_clamps_forged_addresses_and_subnet_routes() {
+    let hostile_wire = ts_control_serde::Node {
+        unsigned_peer_api_only: true,
+        addresses: vec![
+            "100.64.0.42/32".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+            "100.64.0.99/32".parse().unwrap(),
+            "fd7a:115c:a1e0::42/128".parse().unwrap(),
+            "fd7a:115c:a1e0::/48".parse().unwrap(),
+        ],
+        allowed_ips: Some(vec![
+            "100.64.0.42/32".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+        ]),
+        ..Default::default()
+    };
+    let parsed: Node = (&hostile_wire).into();
+    assert_eq!(
+        parsed.accepted_routes,
+        vec![
+            "100.64.0.42/32".parse::<ipnet::IpNet>().unwrap(),
+            "fd7a:115c:a1e0::42/128".parse::<ipnet::IpNet>().unwrap(),
+        ],
+        "[H-12] UnsignedPeerAPIOnly must clamp accepted_routes strictly to single validated /32 & /128 host prefixes"
+    );
+    let installed: Vec<_> = parsed
+        .routes_to_install(true, Some(&parsed.stable_id))
+        .copied()
+        .collect();
+    assert_eq!(
+        installed, parsed.accepted_routes,
+        "[H-12] UnsignedPeerAPIOnly node must never install exit or subnet routes"
+    );
+
+    // [M-03] Forbidden non-exit prefix consistency
+    for forbidden in [
+        "168.63.129.16/32",
+        "fd00:ec2::254/128",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "::/96",
+        "2002::/16",
+    ] {
+        assert!(super::is_forbidden_non_exit_prefix(
+            &forbidden.parse().unwrap()
+        ));
+    }
+}
+
 fn exit_node_with(id: &str, ipv4: &str, hostname: &str, tailnet: Option<&str>) -> Node {
     let mut n = node(hostname, tailnet);
     n.stable_id = StableId(id.to_string());

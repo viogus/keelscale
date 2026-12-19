@@ -473,7 +473,7 @@ pub(crate) async fn watch_reloads(
         }
 
         if state.verifier.has_verify_socket() {
-            let evicted = recheck_verify_socket(&state).await;
+            let evicted = recheck_verify_socket_with_shutdown(&state, Some(&mut shutdown_rx)).await;
             if evicted > 0 || trigger_force {
                 tracing::info!(
                     via_sighup = trigger_force,
@@ -485,16 +485,93 @@ pub(crate) async fn watch_reloads(
     }
 }
 
-pub(crate) async fn recheck_verify_socket(state: &super::server::DerpServerState) -> usize {
+#[cfg(test)]
+pub(crate) async fn recheck_verify_socket(
+    state: &std::sync::Arc<super::server::DerpServerState>,
+) -> usize {
+    recheck_verify_socket_with_shutdown(state, None).await
+}
+
+pub(crate) async fn recheck_verify_socket_with_shutdown(
+    state: &std::sync::Arc<super::server::DerpServerState>,
+    mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> usize {
+    use tokio::task::JoinSet;
+
+    const RECHECK_CONCURRENCY: usize = 8;
+    const RECHECK_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    const MAX_CONSECUTIVE_TRANSIENT_ERRORS: usize = 3;
+
     let keys = state.connected_keys();
     if keys.is_empty() {
         return 0;
     }
+
+    let deadline = tokio::time::Instant::now() + RECHECK_SWEEP_BUDGET;
+    let mut iter = keys.into_iter();
+    let mut inflight = JoinSet::new();
+    for key in (&mut iter).take(RECHECK_CONCURRENCY) {
+        let st = std::sync::Arc::clone(state);
+        inflight.spawn(async move { (key, st.verifier.verify_peer(key, true).await) });
+    }
+
     let mut revoked = Vec::new();
-    for key in keys {
-        if state.verifier.verify_peer(key, true).await == super::verify::VerifyOutcome::Denied {
-            revoked.push(key);
+    let mut consecutive_transient = 0usize;
+
+    while !inflight.is_empty() {
+        let step = match shutdown_rx.as_deref_mut() {
+            Some(sd) => {
+                if *sd.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = sd.changed() => {
+                        if *sd.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = tokio::time::timeout_at(deadline, inflight.join_next()) => res,
+                }
+            }
+            None => tokio::time::timeout_at(deadline, inflight.join_next()).await,
+        };
+
+        let Ok(Some(Ok((key, outcome)))) = step else {
+            tracing::warn!(
+                "verify-socket session sweep exceeded {:?} budget; deferring remaining checks",
+                RECHECK_SWEEP_BUDGET
+            );
+            break;
+        };
+
+        match outcome {
+            super::verify::VerifyOutcome::Denied => {
+                consecutive_transient = 0;
+                revoked.push(key);
+            }
+            super::verify::VerifyOutcome::Admitted => {
+                consecutive_transient = 0;
+            }
+            super::verify::VerifyOutcome::TransientError => {
+                consecutive_transient += 1;
+                if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
+                    tracing::warn!(
+                        consecutive_transient,
+                        "verify-socket unresponsive during session sweep; aborting sweep early"
+                    );
+                    break;
+                }
+            }
+        }
+
+        if let Some(next_key) = iter.next() {
+            let st = std::sync::Arc::clone(state);
+            inflight
+                .spawn(async move { (next_key, st.verifier.verify_peer(next_key, true).await) });
         }
     }
+
     state.evict_keys(&revoked, "revoked by verify-socket")
 }

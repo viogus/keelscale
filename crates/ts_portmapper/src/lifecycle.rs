@@ -501,7 +501,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         policy: &PolicyHandle,
         now: Instant,
     ) -> Vec<OwnedRule> {
-        if !policy.lan_sends_allowed() {
+        if self.data.disabled.is_some() || !policy.lan_sends_allowed() {
             return Vec::new();
         }
         self.data.owned.claim_final_releases(now)
@@ -740,7 +740,11 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
     }
 
-    pub(super) fn policy_disabled(&mut self, why: DisableReason) -> bool {
+    pub(super) fn policy_disabled(&mut self, why: DisableReason, policy: &PolicyHandle) -> bool {
+        // Re-assert `lan_sends_allowed = false` inside the state mutex so a concurrent
+        // `Client::enable` interleaving between `Client::disable`'s pre-lock fast-path store and
+        // mutex acquisition can never leave LAN sends enabled while `disabled == Some(_)` (`[M-15]`).
+        policy.set_lan_sends_allowed(false);
         if self.data.disabled == Some(why) {
             return false;
         }
@@ -781,7 +785,8 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         for e in self.data.owned.drop_expired(now) {
             log_left(&e, LeftReason::Expired);
         }
-        if !policy.lan_sends_allowed()
+        if self.data.disabled.is_some()
+            || !policy.lan_sends_allowed()
             || self.data.phase
                 != if closing {
                     Phase::Closing

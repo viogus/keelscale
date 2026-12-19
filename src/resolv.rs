@@ -28,7 +28,7 @@ pub fn apply_dns_with_tun_split_dns(
     tun_split_dns_active: bool,
     exit_node_active: bool,
 ) -> io::Result<()> {
-    apply_dns_at_with_options(
+    apply_dns_at_inner(
         Path::new(DEFAULT_RESOLV_CONF),
         &state_dir.join(BACKUP_FILENAME),
         Path::new("/etc/openwrt_release"),
@@ -36,6 +36,7 @@ pub fn apply_dns_with_tun_split_dns(
         magic_dns_suffix,
         tun_split_dns_active,
         exit_node_active,
+        cfg!(any(target_os = "freebsd", target_os = "macos")),
     )
 }
 
@@ -83,6 +84,7 @@ pub fn apply_dns_at(
     )
 }
 
+#[cfg(test)]
 pub fn apply_dns_at_with_options(
     resolv_path: &Path,
     backup_path: &Path,
@@ -92,6 +94,32 @@ pub fn apply_dns_at_with_options(
     tun_split_dns_active: bool,
     exit_node_active: bool,
 ) -> io::Result<()> {
+    apply_dns_at_inner(
+        resolv_path,
+        backup_path,
+        openwrt_release_path,
+        accept_dns,
+        magic_dns_suffix,
+        tun_split_dns_active,
+        exit_node_active,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parameterized resolver entry point supporting Linux/OpenWrt/macOS/FreeBSD tests"
+)]
+fn apply_dns_at_inner(
+    resolv_path: &Path,
+    backup_path: &Path,
+    openwrt_release_path: &Path,
+    accept_dns: bool,
+    magic_dns_suffix: Option<&str>,
+    tun_split_dns_active: bool,
+    exit_node_active: bool,
+    platform_native_split_dns: bool,
+) -> io::Result<()> {
     if !accept_dns {
         // Hard invariant: never touch `/etc/resolv.conf` unless we previously wrote it.
         if is_managed_file(resolv_path)? {
@@ -99,7 +127,7 @@ pub fn apply_dns_at_with_options(
         }
         return Ok(());
     }
-    if tun_split_dns_active && (openwrt_release_path.is_file() || cfg!(target_os = "freebsd")) {
+    if tun_split_dns_active && (openwrt_release_path.is_file() || platform_native_split_dns) {
         if is_managed_file(resolv_path)? {
             return restore_dns_at(resolv_path, backup_path);
         }
@@ -144,10 +172,16 @@ pub fn apply_dns_at_with_options(
             if let Ok(backed_up) = fs::read_to_string(backup_path)
                 && backed_up.as_bytes() != ABSENT_BACKUP_SENTINEL
             {
+                if tun_split_dns_active && is_systemd_resolved_stub_contents(&backed_up) {
+                    return restore_dns_at(resolv_path, backup_path);
+                }
                 fallback_source = backed_up;
             }
         }
         Ok(existing) => {
+            if tun_split_dns_active && is_systemd_resolved_stub_contents(&existing) {
+                return Ok(());
+            }
             write_atomic_mode(backup_path, existing.as_bytes(), 0o644)?;
             fallback_source = existing;
         }
@@ -248,6 +282,33 @@ fn is_managed_file(resolv_path: &Path) -> io::Result<bool> {
             Err(err) => Err(err),
         },
     }
+}
+
+/// Detect a regular-file `/etc/resolv.conf` pointing solely at `systemd-resolved`'s local stub
+/// listener (`127.0.0.53` / `127.0.0.54`, e.g. container/cloud images that copy rather than
+/// symlink `stub-resolv.conf`) so TUN split-DNS via `resolvectl` is not clobbered (`[M-24]`).
+fn is_systemd_resolved_stub_contents(contents: &str) -> bool {
+    let stub_53 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53));
+    let stub_54 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 54));
+    let mut saw_nameserver = false;
+    for line in contents.lines() {
+        let code = line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = code.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(raw_ip) = parts.next() else {
+            return false;
+        };
+        let Ok(ip) = raw_ip.parse::<IpAddr>() else {
+            return false;
+        };
+        if ip != stub_53 && ip != stub_54 {
+            return false;
+        }
+        saw_nameserver = true;
+    }
+    saw_nameserver
 }
 
 fn extract_fallback_nameservers(contents: &str) -> Vec<String> {
@@ -691,6 +752,54 @@ mod tests {
         assert!(
             !resolv.exists(),
             "managed resolv.conf must be unlinked when none existed originally"
+        );
+        assert!(!backup.exists());
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn m24_tun_split_dns_defers_on_direct_systemd_stub_and_native_macos_freebsd_backends() {
+        let dir = tempfile_dir("resolv_m24_stub_and_native");
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join(BACKUP_FILENAME);
+        let no_openwrt = dir.join("no_openwrt");
+        let stub_file =
+            "# systemd-resolved stub copy\nnameserver 127.0.0.53\noptions edns0 trust-ad\n";
+        fs::write(&resolv, stub_file).unwrap();
+
+        apply_dns_at_with_options(
+            &resolv,
+            &backup,
+            &no_openwrt,
+            true,
+            Some("tailnet.example.net"),
+            true,
+            false,
+        )
+        .expect("regular-file 127.0.0.53 stub must defer when TUN split-DNS is active");
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), stub_file);
+        assert!(!backup.exists());
+
+        // Also test macOS/FreeBSD `platform_native_split_dns = true` on `/etc/resolv.conf -> /var/run/resolv.conf` symlink.
+        let var_run_resolv = dir.join("var_run_resolv.conf");
+        fs::write(&var_run_resolv, "nameserver 192.168.1.1\n").unwrap();
+        fs::remove_file(&resolv).unwrap();
+        std::os::unix::fs::symlink(&var_run_resolv, &resolv).unwrap();
+        apply_dns_at_inner(
+            &resolv,
+            &backup,
+            &no_openwrt,
+            true,
+            Some("tailnet.example.net"),
+            true,
+            false,
+            true,
+        )
+        .expect("macOS/FreeBSD native split-DNS must defer without failing on /var/run/resolv.conf symlink");
+        assert_eq!(
+            fs::read_to_string(&var_run_resolv).unwrap(),
+            "nameserver 192.168.1.1\n"
         );
         assert!(!backup.exists());
 

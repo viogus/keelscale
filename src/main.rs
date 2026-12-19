@@ -4,6 +4,7 @@
 
 mod cli;
 mod daemon;
+mod daemon_exit_guard;
 mod derper;
 mod ipc;
 mod resolv;
@@ -420,6 +421,7 @@ fn detect_dispatch_mode(argv: &[String]) -> DispatchMode {
                 | "status"
                 | "netcheck"
                 | "ping"
+                | "path"
                 | "ip"
                 | "whois"
                 | "debug"
@@ -1190,6 +1192,7 @@ mod tests {
             "status",
             "netcheck",
             "ping",
+            "path",
             "ip",
             "whois",
             "debug",

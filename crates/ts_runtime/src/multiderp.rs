@@ -131,6 +131,7 @@ struct RegionEntry {
     /// DERP client, keyed by the destination peer's node public key. Bounded; a dropped frame
     /// is retried on the next CallMeMaybe cadence.
     disco_tx: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+    abort: tokio::task::AbortHandle,
 }
 
 impl Multiderp {
@@ -180,7 +181,7 @@ impl Multiderp {
         let observed_routes = self.observed_routes.clone();
         let task_env = self.env.clone();
 
-        self.tasks.spawn(async move {
+        let abort = self.tasks.spawn(async move {
             let mut backoff = DerpBackoff::default();
             let mut consecutive_errors: u32 = 0;
             while !*shutdown.borrow() {
@@ -306,6 +307,7 @@ impl Multiderp {
                 home_derp: home_derp_tx,
                 region_tx,
                 disco_tx,
+                abort,
             },
         );
     }
@@ -1293,6 +1295,35 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
         let Some(derp_map) = &msg.derp else {
             return;
         };
+
+        // Prune regions removed from `DERPMap` (`[L-09b]`): abort their background client task,
+        // drop their underlay transport queue from `DataplaneActor`, and clear stale observed routes.
+        let removed_ids: Vec<RegionId> = self
+            .regions
+            .keys()
+            .copied()
+            .filter(|id| !derp_map.contains_key(id))
+            .collect();
+        if !removed_ids.is_empty() {
+            for id in &removed_ids {
+                self.regions.remove(id);
+                if self.current_home_derp == Some(*id) {
+                    self.current_home_derp = None;
+                }
+                if let Some(entry) = self.derps.remove(id) {
+                    entry.abort.abort();
+                    drop(
+                        self.dataplane
+                            .tell(crate::dataplane::RemoveUnderlayTransport(
+                                entry.transport_id,
+                            ))
+                            .await,
+                    );
+                }
+            }
+            poisoned_write(&self.observed_routes).retain(|_, r| derp_map.contains_key(r));
+        }
+        while self.tasks.try_join_next().is_some() {}
 
         for (id, region) in derp_map {
             self.regions.insert(*id, region.clone());

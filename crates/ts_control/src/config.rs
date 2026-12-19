@@ -666,6 +666,12 @@ pub struct Config {
     /// Optional relay cost multiplier override in permille (`1000` = `1.0x`).
     #[serde(default)]
     pub relay_cost_permille: Option<u32>,
+
+    /// Live callback reporting whether an exit node is currently configured at runtime (including
+    /// dynamic `Device::set_exit_node` updates after startup, `[M-04]`). When `None`, falls back
+    /// to `self.exit_node.is_some()`.
+    #[serde(skip, default)]
+    pub live_exit_node_configured: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -698,6 +704,14 @@ pub trait LocalApi: Send + Sync {
 }
 
 impl Config {
+    /// Report whether an exit node is currently configured (consulting the live runtime preference
+    /// callback when present, otherwise falling back to the startup `exit_node` field; `[M-04]`).
+    pub fn is_exit_node_configured(&self) -> bool {
+        self.live_exit_node_configured
+            .as_ref()
+            .map_or(self.exit_node.is_some(), |f| f())
+    }
+
     /// Get the full client name as a string.
     ///
     /// This takes the form `keelscale ({client_name})`, where the parenthetical is only
@@ -946,6 +960,7 @@ impl Default for Config {
             allow_private_relay_addrs: false,
             path_policy: None,
             relay_cost_permille: None,
+            live_exit_node_configured: None,
         }
     }
 }

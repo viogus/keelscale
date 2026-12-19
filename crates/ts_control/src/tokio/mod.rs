@@ -15,7 +15,7 @@ pub use register::AuthProbe;
 use register::{register, register_probe, register_with_expiry};
 
 mod client;
-mod connect;
+pub(crate) mod connect;
 #[cfg(test)]
 mod fake_control;
 mod logout;

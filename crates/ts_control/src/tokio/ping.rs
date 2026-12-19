@@ -456,6 +456,7 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             oct[0] == 0
+                || oct[0] >= 240
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_multicast()
@@ -465,11 +466,21 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
+            let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
+            let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_6to4 = seg[0] == 0x2002;
+            let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
-                || (seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0)
+                || is_nat64
+                || is_v4_compat
+                || is_6to4
+                || is_ts_ula
+                || is_aws_imds_v6
         }
     }
 }
@@ -564,6 +575,8 @@ async fn connect_validated_same_origin(
     let host = strip_ipv6_brackets(host_raw);
     let port = target.port_or_known_default().ok_or(PingError::Url)?;
     let is_ip_literal = host.parse::<IpAddr>().is_ok();
+    let is_explicit_localhost =
+        host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
 
     let addrs = tokio::time::timeout(
         HEAD_PING_CONNECT_TIMEOUT,
@@ -576,8 +589,13 @@ async fn connect_validated_same_origin(
         PingError::NetworkError
     })?;
 
+    let valid_localhost = is_explicit_localhost
+        && addrs
+            .iter()
+            .all(|addr| addr.ip().to_canonical().is_loopback());
     if addrs.is_empty()
         || (!is_ip_literal
+            && !valid_localhost
             && addrs
                 .iter()
                 .any(|addr| is_forbidden_same_origin_rebind_ip(addr.ip())))
@@ -848,7 +866,7 @@ pub(super) async fn dispatch_map_ping(
             &ping_request.url,
             control_url,
             config.allow_http_key_fetch,
-            config.exit_node.is_some(),
+            config.is_exit_node_configured(),
         )?;
         while head_tasks.try_join_next().is_some() {}
         let Ok(permit) = Arc::clone(head_sem).try_acquire_owned() else {
@@ -903,7 +921,7 @@ pub async fn handle_ping(
             &ping_request.url,
             control_url,
             config.allow_http_key_fetch,
-            config.exit_node.is_some(),
+            config.is_exit_node_configured(),
         )?;
         return send_external_head_ping(&ping_request.url, mode, ping_request.log).await;
     }

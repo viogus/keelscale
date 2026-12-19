@@ -379,27 +379,45 @@ fn encode_dns_query(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
-fn skip_dns_name(msg: &[u8], mut offset: usize) -> Option<usize> {
+fn decode_dns_name(msg: &[u8], mut offset: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
     let mut jumped = false;
     let mut end_offset = offset;
-    for _ in 0..128 {
+    for _ in 0..64 {
         let len = *msg.get(offset)?;
         if len == 0 {
             if !jumped {
                 end_offset = offset + 1;
             }
-            return Some(end_offset);
+            return Some((out, end_offset));
         }
         if (len & 0xc0) == 0xc0 {
             let b2 = *msg.get(offset + 1)?;
             let ptr = usize::from(((u16::from(len & 0x3f)) << 8) | u16::from(b2));
+            if ptr >= msg.len() {
+                return None;
+            }
             if !jumped {
                 end_offset = offset + 2;
                 jumped = true;
             }
             offset = ptr;
         } else if (len & 0xc0) == 0 {
-            offset = offset.checked_add(1 + usize::from(len))?;
+            let label_len = usize::from(len);
+            let label_start = offset.checked_add(1)?;
+            let label_end = label_start.checked_add(label_len)?;
+            let label = msg.get(label_start..label_end)?;
+            let label_str = core::str::from_utf8(label).ok()?;
+            if !out.is_empty() {
+                out.push('.');
+            }
+            for ch in label_str.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+            if out.len() > 253 {
+                return None;
+            }
+            offset = label_end;
             if !jumped {
                 end_offset = offset;
             }
@@ -421,70 +439,128 @@ enum DnsWireErr {
 fn decode_dns_response(
     resp: &[u8],
     expected_id: u16,
+    queried_host: &str,
     want_qtype: u16,
 ) -> Result<Vec<core::net::IpAddr>, DnsWireErr> {
-    if resp.len() < 12 || resp[..2] != expected_id.to_be_bytes() || (resp[2] & 0x80) == 0 {
+    if resp.len() < 12
+        || resp[..2] != expected_id.to_be_bytes()
+        || (resp[2] & 0x80) == 0
+        || (resp[2] & 0x78) != 0
+    {
         return Err(DnsWireErr::Invalid);
     }
     if (resp[2] & 0x02) != 0 {
         return Err(DnsWireErr::Truncated);
     }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    if qdcount != 1 {
+        return Err(DnsWireErr::Invalid);
+    }
+    let expected_name = queried_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some((qname, q_next)) = decode_dns_name(resp, 12) else {
+        return Err(DnsWireErr::Invalid);
+    };
+    if q_next + 4 > resp.len() {
+        return Err(DnsWireErr::Invalid);
+    }
+    let qtype = u16::from_be_bytes([resp[q_next], resp[q_next + 1]]);
+    let qclass = u16::from_be_bytes([resp[q_next + 2], resp[q_next + 3]]);
+    if qname != expected_name || qtype != want_qtype || qclass != 1 {
+        return Err(DnsWireErr::Invalid);
+    }
     if (resp[3] & 0x0f) != 0 {
         return Ok(Vec::new());
     }
-    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+
     let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(resp, pos) else {
-            return Err(DnsWireErr::Invalid);
-        };
-        if next + 4 > resp.len() {
-            return Err(DnsWireErr::Invalid);
-        }
-        pos = next + 4;
+    let mut pos = q_next + 4;
+    struct ParsedRr {
+        owner: String,
+        rtype: u16,
+        rclass: u16,
+        rdata_start: usize,
+        rdata_end: usize,
     }
-    let mut out = Vec::new();
+    let mut rrs = Vec::with_capacity(ancount.min(64));
     for _ in 0..ancount {
-        let Some(next) = skip_dns_name(resp, pos) else {
-            break;
+        let Some((owner, next)) = decode_dns_name(resp, pos) else {
+            return Err(DnsWireErr::Invalid);
         };
         if next + 10 > resp.len() {
-            break;
+            return Err(DnsWireErr::Invalid);
         }
         let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
         let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
         let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
         let rdata_start = next + 10;
         let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
-            break;
+            return Err(DnsWireErr::Invalid);
         };
         if rdata_end > resp.len() {
+            return Err(DnsWireErr::Invalid);
+        }
+        rrs.push(ParsedRr {
+            owner,
+            rtype,
+            rclass,
+            rdata_start,
+            rdata_end,
+        });
+        pos = rdata_end;
+    }
+
+    // Follow up to 8 CNAME (`TYPE == 5`) hops starting from `expected_name` so only address RRs
+    // owned by the queried name or its authoritative CNAME chain are accepted (`[M-10]`).
+    let mut target = expected_name;
+    for _ in 0..8 {
+        let Some(cname_rr) = rrs
+            .iter()
+            .find(|rr| rr.rclass == 1 && rr.rtype == 5 && rr.owner == target)
+        else {
+            break;
+        };
+        let Some((cname_target, cname_end)) = decode_dns_name(resp, cname_rr.rdata_start) else {
+            return Err(DnsWireErr::Invalid);
+        };
+        if cname_end != cname_rr.rdata_end || cname_target == target {
             break;
         }
-        if rclass == 1 && rtype == want_qtype {
+        target = cname_target;
+    }
+
+    let mut out = Vec::new();
+    for rr in &rrs {
+        let rdlen = rr.rdata_end - rr.rdata_start;
+        if rr.rclass == 1 && rr.rtype == want_qtype && rr.owner == target {
             if want_qtype == 1 && rdlen == 4 {
                 let ip = core::net::Ipv4Addr::new(
-                    resp[rdata_start],
-                    resp[rdata_start + 1],
-                    resp[rdata_start + 2],
-                    resp[rdata_start + 3],
+                    resp[rr.rdata_start],
+                    resp[rr.rdata_start + 1],
+                    resp[rr.rdata_start + 2],
+                    resp[rr.rdata_start + 3],
                 );
                 out.push(core::net::IpAddr::V4(ip));
             } else if want_qtype == 28 && rdlen == 16 {
                 let mut octets = [0u8; 16];
-                octets.copy_from_slice(&resp[rdata_start..rdata_end]);
+                octets.copy_from_slice(&resp[rr.rdata_start..rr.rdata_end]);
                 out.push(core::net::IpAddr::V6(core::net::Ipv6Addr::from(octets)));
             }
         }
-        pos = rdata_end;
     }
     Ok(out)
 }
 
 #[cfg(test)]
-fn decode_dns_ips(resp: &[u8], expected_id: u16, want_qtype: u16) -> Vec<core::net::IpAddr> {
-    decode_dns_response(resp, expected_id, want_qtype).unwrap_or_default()
+fn decode_dns_ips(
+    resp: &[u8],
+    expected_id: u16,
+    queried_host: &str,
+    want_qtype: u16,
+) -> Vec<core::net::IpAddr> {
+    decode_dns_response(resp, expected_id, queried_host, want_qtype).unwrap_or_default()
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -528,7 +604,7 @@ async fn query_dns_tcp_marked(
         }
         let mut buf = vec![0u8; msg_len];
         stream.read_exact(&mut buf).await?;
-        decode_dns_response(&buf, tx_id, qtype).map_err(|_| {
+        decode_dns_response(&buf, tx_id, host, qtype).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid dns tcp response")
         })
     })
@@ -563,7 +639,7 @@ async fn query_dns_marked(
         let mut buf = [0u8; 1500];
         loop {
             match tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await {
-                Ok(Ok(n)) => match decode_dns_response(&buf[..n], tx_id, qtype) {
+                Ok(Ok(n)) => match decode_dns_response(&buf[..n], tx_id, host, qtype) {
                     Ok(ips) => return Ok(ips),
                     Err(DnsWireErr::Truncated) => {
                         return query_dns_tcp_marked(ns, host, qtype).await;
@@ -586,49 +662,95 @@ async fn query_dns_marked(
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid(2)` takes no arguments, cannot fail, and is thread-safe across Unix.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
 pub(crate) fn trusted_open_flags() -> i32 {
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    // `O_NOFOLLOW | O_NONBLOCK` across Apple, *BSD, and all Linux architectures (including MIPS /
+    // OpenWrt, SPARC, ARM/AArch64, PowerPC, m68k, s390x, RISC-V, LoongArch, and x86/x86_64; `[M-09]`).
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     {
         0x0100 | 0x0004
     }
     #[cfg(all(
         target_os = "linux",
         any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        0x20000 | 0x800
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
             target_arch = "aarch64",
             target_arch = "arm",
-            target_arch = "powerpc64"
+            target_arch = "powerpc64",
+            target_arch = "powerpc",
+            target_arch = "m68k"
         )
     ))]
     {
         0x8000 | 0x800
     }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x20000 | 0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000 | 0x4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc64",
+            target_arch = "powerpc",
+            target_arch = "m68k",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0x20000 | 0x800
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
         target_os = "freebsd",
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc64"
-            )
-        )
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux"
     )))]
     {
         0
@@ -771,11 +893,7 @@ fn read_trusted_resolv_file_with_uid(
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let allowed_uid = std::fs::symlink_metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0);
+    let allowed_uid = current_euid();
     let mut servers = Vec::new();
     let collect = |servers: &mut Vec<core::net::IpAddr>, path: &str, allow_sticky: bool| {
         if let Some(raw) =
@@ -1099,8 +1217,11 @@ mod tests {
         assert_eq!(&q[..2], &[0x12, 0x34]);
 
         // Query packet echoed back (QR == 0) must be rejected as Invalid.
-        assert_eq!(decode_dns_response(&q, 0x1234, 1), Err(DnsWireErr::Invalid));
-        assert!(decode_dns_ips(&q, 0x1234, 1).is_empty());
+        assert_eq!(
+            decode_dns_response(&q, 0x1234, "hs.example.com", 1),
+            Err(DnsWireErr::Invalid)
+        );
+        assert!(decode_dns_ips(&q, 0x1234, "hs.example.com", 1).is_empty());
 
         // Synthesize DNS answer with compressed name pointer 0xc00c -> A 198.51.100.27.
         let mut resp = q.clone();
@@ -1112,20 +1233,59 @@ mod tests {
             27,
         ]);
         assert_eq!(
-            decode_dns_ips(&resp, 0x1234, 1),
+            decode_dns_ips(&resp, 0x1234, "HS.Example.Com.", 1),
             vec!["198.51.100.27".parse::<core::net::IpAddr>().unwrap()]
+        );
+        // [M-10] Mismatched queried host or poisoned out-of-bailiwick Answer owner must be rejected!
+        assert_eq!(
+            decode_dns_response(&resp, 0x1234, "other.example.com", 1),
+            Err(DnsWireErr::Invalid)
+        );
+        let mut unowned_ans = q.clone();
+        unowned_ans[2] = 0x81;
+        unowned_ans[3] = 0x80;
+        unowned_ans[6..8].copy_from_slice(&1u16.to_be_bytes());
+        // Answer owner `evil.tld` (`\x04evil\x03tld\x00`) instead of `hs.example.com`.
+        unowned_ans.extend_from_slice(b"\x04evil\x03tld\x00");
+        unowned_ans.extend_from_slice(&[
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 203, 0, 113, 66,
+        ]);
+        assert!(
+            decode_dns_ips(&unowned_ans, 0x1234, "hs.example.com", 1).is_empty(),
+            "[M-10] out-of-chain Answer RR owner must never be returned"
+        );
+
+        // [M-10] Legitimate CNAME (`hs.example.com` -> `cdn.example.net` -> `198.51.100.88`) succeeds.
+        let mut cname_resp = q.clone();
+        cname_resp[2] = 0x81;
+        cname_resp[3] = 0x80;
+        cname_resp[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT = 2
+        let cname_rdata = b"\x03cdn\x07example\x03net\x00";
+        cname_resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60]);
+        cname_resp.extend_from_slice(&(cname_rdata.len() as u16).to_be_bytes());
+        cname_resp.extend_from_slice(cname_rdata);
+        cname_resp.extend_from_slice(cname_rdata);
+        cname_resp.extend_from_slice(&[
+            0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 198, 51, 100, 88,
+        ]);
+        assert_eq!(
+            decode_dns_ips(&cname_resp, 0x1234, "hs.example.com", 1),
+            vec!["198.51.100.88".parse::<core::net::IpAddr>().unwrap()]
         );
 
         // Non-zero RCODE (e.g., NXDOMAIN = 3) returns empty Ok even if stale RR bytes exist.
         let mut nxdomain = resp.clone();
         nxdomain[3] = 0x83;
-        assert_eq!(decode_dns_response(&nxdomain, 0x1234, 1), Ok(Vec::new()));
+        assert_eq!(
+            decode_dns_response(&nxdomain, 0x1234, "hs.example.com", 1),
+            Ok(Vec::new())
+        );
 
         // TC == 1 triggers TCP fallback error signal.
         let mut truncated = resp;
         truncated[2] = 0x83; // QR=1, TC=1, RD=1
         assert_eq!(
-            decode_dns_response(&truncated, 0x1234, 1),
+            decode_dns_response(&truncated, 0x1234, "hs.example.com", 1),
             Err(DnsWireErr::Truncated)
         );
     }

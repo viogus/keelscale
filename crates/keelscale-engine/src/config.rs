@@ -696,6 +696,7 @@ impl From<&Config> for ts_control::Config {
             allow_private_relay_addrs: value.allow_private_relay_addrs,
             path_policy: value.path_policy.clone(),
             relay_cost_permille: value.relay_cost_permille,
+            live_exit_node_configured: None,
         }
     }
 }

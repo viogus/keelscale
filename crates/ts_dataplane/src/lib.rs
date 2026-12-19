@@ -183,8 +183,9 @@ fn decode6_fragment(b: &[u8]) -> Ipv6Fragment {
         return Ipv6Fragment::Unknown;
     }
 
-    // Go `if len(b) < q.subofs+ip6FragHeaderLength` with `q.subofs == 40`.
-    let Some(frag) = b.get(IP6_HEADER_LEN..) else {
+    // Bound `frag` strictly to the IPv6 header's declared `length`, NOT `b.len()`, so trailing
+    // WireGuard AEAD padding past `Payload Length` can never be misread as L4 header bytes (`[H-05]`).
+    let Some(frag) = b.get(IP6_HEADER_LEN..length) else {
         return Ipv6Fragment::Unknown;
     };
     if frag.len() < IP6_FRAG_HEADER_LEN {

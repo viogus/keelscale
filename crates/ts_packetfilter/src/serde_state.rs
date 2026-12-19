@@ -81,7 +81,7 @@ pub struct CapGrant {
     /// Source **node-capability** names the grant applies to (`SrcIp::NodeCap`, e.g.
     /// `tailscale.com/cap/...`): the grant matches a flow whose SOURCE node holds one of these caps,
     /// in addition to (a union with) the IP-prefix `src_pfxs`. For a `Runtime::whois` query the
-    /// source is this node, so these are matched against our own node cap map.
+    /// source is the queried peer (`addr`), so these are matched against that peer's node cap map.
     pub src_node_caps: Vec<String>,
     /// Destination IP prefixes the grant covers (the flow's destination must fall in one).
     pub dst_pfxs: Vec<ipnet::IpNet>,

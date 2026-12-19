@@ -280,4 +280,11 @@ mod debug_redaction_tests {
         wiped.zeroize();
         assert_eq!(wiped.to_bytes(), [0u8; 32]);
     }
+
+    #[test]
+    fn l02_hex_parser_rejects_plus_sign_bytes() {
+        use core::str::FromStr;
+        let bad = alloc::format!("nodekey:+1{}", "00".repeat(31));
+        assert!(crate::NodePublicKey::from_str(&bad).is_err());
+    }
 }

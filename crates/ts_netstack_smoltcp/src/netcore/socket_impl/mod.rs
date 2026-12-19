@@ -30,18 +30,18 @@ macro_rules! get_socket_mut {
     ($self:expr, $ty:ty, $handle:expr) => {{
         let handle = unwrap_handle!($handle);
 
-        let matches_type = $self.socket_matches::<$ty>(handle);
+        let matches = $self.socket_matches::<$ty>(handle);
 
-        if !matches_type {
+        if !matches {
             tracing::debug!(
                 ?handle,
-                "socket gone or slot reused by another type; dropping command"
+                "socket gone or slot reused by another generation/type; dropping command"
             );
 
             return $crate::netcore::command::Error::missing_socket().into();
         }
 
-        $self.socket_set.get_mut::<$ty>(handle)
+        $self.socket_set.get_mut::<$ty>(handle.slot)
     }};
 }
 

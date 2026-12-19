@@ -68,6 +68,10 @@ pub struct RouteUpdater {
     /// The stable id of the exit node we last published via [`ActiveExitNode`], so an unchanged
     /// recompute doesn't republish it. `None` means we last published "no exit node".
     last_exit_node_id: Option<ts_control::StableNodeId>,
+    /// Last published peerAPI DoH socket address of the active exit node (`[M-16]`), so an in-place
+    /// `peerapi_port` / `peerapi_dns_proxy` / IPv4 change on the same `StableNodeId` triggers an
+    /// immediate `ActiveExitNode` republication.
+    last_exit_doh: Option<core::net::SocketAddr>,
     /// Live cell mirroring the *active* (resolved + fail-closed) exit node's stable id for
     /// [`Runtime::status`](crate::Runtime::status). The route updater is the single authoritative
     /// resolver of [`Env::exit_node`](crate::env::Env::exit_node) against the live peer set, so it is
@@ -168,6 +172,7 @@ impl Actor for RouteUpdater {
             last_self_node: None,
             last_underlay: HashMap::default(),
             last_exit_node_id: None,
+            last_exit_doh: None,
             active_exit_tx,
             auto_exit_tx,
             home_region_rx,
@@ -399,22 +404,35 @@ impl RouteUpdater {
         // node that was actually satisfied (matched a peer advertising a default route) is eligible;
         // a stale/typo'd selector publishes `None` so recursion stays local (fail-closed, no leak).
         let active_exit_id = exit_node_satisfied.then(|| exit_node_id.clone()).flatten();
-        if active_exit_id != self.last_exit_node_id || auto_exit_changed {
+        let active_exit_node = active_exit_id.as_ref().and_then(|id| {
+            state
+                .peers
+                .peers()
+                .values()
+                .find(|peer| &peer.stable_id == id)
+                .cloned()
+                .map(Arc::new)
+        });
+        let active_exit_doh = active_exit_node
+            .as_deref()
+            .and_then(|n| n.peerapi_doh_addr());
+        if active_exit_id != self.last_exit_node_id
+            || active_exit_doh != self.last_exit_doh
+            || auto_exit_changed
+        {
             self.last_exit_node_id = active_exit_id.clone();
+            self.last_exit_doh = active_exit_doh;
             // Mirror the resolved id into the watch cell `Runtime::status` reads. `send_replace`
             // keeps the value current even with no active borrowers (the receiver lives on the
             // Runtime for the whole session).
-            self.active_exit_tx.send_replace(active_exit_id.clone());
-            let node = active_exit_id.and_then(|id| {
-                state
-                    .peers
-                    .peers()
-                    .values()
-                    .find(|peer| peer.stable_id == id)
-                    .cloned()
-                    .map(Arc::new)
-            });
-            if let Err(e) = self.env.publish(ActiveExitNode { node }).await {
+            self.active_exit_tx.send_replace(active_exit_id);
+            if let Err(e) = self
+                .env
+                .publish(ActiveExitNode {
+                    node: active_exit_node,
+                })
+                .await
+            {
                 tracing::error!(error = %e, "publishing active exit node");
             }
         }

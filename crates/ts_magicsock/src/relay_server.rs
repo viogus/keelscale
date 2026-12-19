@@ -290,8 +290,10 @@ fn lock_state(m: &Mutex<RelayServerState>) -> std::sync::MutexGuard<'_, RelaySer
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Built-in Geneve UDP Peer Relay server.
-pub struct UdpRelayServer {
+/// Shared state of a [`UdpRelayServer`] held by both the outer server handle and the background
+/// receive pump (`[H-03]`), avoiding any `Arc<UdpRelayServer>` self-reference cycle so dropping the
+/// last outer `Arc<UdpRelayServer>` always runs `Drop` and releases the UDP port immediately.
+struct UdpRelayServerInner {
     sock: Arc<UdpSocket>,
     bound_addr: SocketAddr,
     our_disco: DiscoPrivateKey,
@@ -299,6 +301,12 @@ pub struct UdpRelayServer {
     allow_loopback: AtomicBool,
     allow_private_addrs: AtomicBool,
     state: Arc<Mutex<RelayServerState>>,
+}
+
+/// Built-in Geneve UDP Peer Relay server.
+pub struct UdpRelayServer {
+    inner: Arc<UdpRelayServerInner>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     pump: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -337,7 +345,7 @@ impl UdpRelayServer {
         let bound_addr = sock.local_addr()?;
         crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
         let is_loopback = bound_addr.ip().to_canonical().is_loopback();
-        let srv = Arc::new(Self {
+        let inner = Arc::new(UdpRelayServerInner {
             sock: Arc::new(sock),
             bound_addr,
             our_disco,
@@ -345,45 +353,62 @@ impl UdpRelayServer {
             allow_loopback: AtomicBool::new(is_loopback),
             allow_private_addrs: AtomicBool::new(false),
             state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
-            pump: Mutex::new(None),
         });
-        let runner = Arc::clone(&srv);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let runner = Arc::clone(&inner);
         let handle = tokio::spawn(async move {
-            runner.run_pump().await;
+            runner.run_pump(shutdown_rx).await;
         });
-        *srv.pump.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        let srv = Arc::new(Self {
+            inner,
+            shutdown_tx,
+            pump: Mutex::new(Some(handle)),
+        });
         Ok(srv)
+    }
+
+    /// Gracefully stop the background Geneve pump task and await its completion so the bound UDP
+    /// port is guaranteed closed and immediately rebindable before returning (`[H-03]`).
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = self.pump.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(h) = handle {
+            h.abort();
+            drop(h.await);
+        }
     }
 
     /// Local `SocketAddr` the relay UDP socket is bound to.
     pub fn local_addr(&self) -> SocketAddr {
-        self.bound_addr
+        self.inner.bound_addr
     }
 
     /// Bound UDP port of this relay server.
     pub fn port(&self) -> u16 {
-        self.bound_addr.port()
+        self.inner.bound_addr.port()
     }
 
     /// Replace static advertised relay `addr:port`s at runtime without rebinding the socket.
     pub fn set_static_endpoints(&self, endpoints: Vec<SocketAddr>) {
-        lock_state(&self.state).static_endpoints = endpoints;
+        lock_state(&self.inner.state).static_endpoints = endpoints;
     }
 
     /// Configure whether RFC 1918 / IPv6 ULA addresses from dynamic host/STUN discovery may be
     /// advertised when no explicit `static_endpoints` are configured (`P2-11`).
     pub fn set_allow_private_addrs(&self, allow: bool) {
-        self.allow_private_addrs.store(allow, Ordering::Relaxed);
+        self.inner
+            .allow_private_addrs
+            .store(allow, Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub(crate) fn allow_loopback_for_test(&self) {
-        self.allow_loopback.store(true, Ordering::Relaxed);
+        self.inner.allow_loopback.store(true, Ordering::Relaxed);
     }
 
     /// Number of currently active (unexpired) relay sessions.
     pub fn active_session_count(&self) -> usize {
-        let mut st = lock_state(&self.state);
+        let mut st = lock_state(&self.inner.state);
         st.gc_expired(Instant::now());
         st.sessions_by_vni.len()
     }
@@ -400,6 +425,22 @@ impl UdpRelayServer {
         self.allocate_endpoint_at(client_disco, Instant::now())
     }
 
+    pub(crate) fn allocate_endpoint_at(
+        &self,
+        client_disco: [DiscoPublicKey; 2],
+        now: Instant,
+    ) -> Option<RelayServerEndpoint> {
+        self.inner.allocate_endpoint_at(client_disco, now)
+    }
+
+    /// Prune active allocated VNI sessions whose `[disco_a, disco_b]` client pair no longer
+    /// satisfies `keep` (e.g. peer removal/expiry or live `tailscale.com/cap/relay` revocation).
+    pub fn retain_sessions(&self, keep: impl FnMut([DiscoPublicKey; 2]) -> bool) {
+        self.inner.retain_sessions(keep);
+    }
+}
+
+impl UdpRelayServerInner {
     pub(crate) fn allocate_endpoint_at(
         &self,
         client_disco: [DiscoPublicKey; 2],
@@ -561,11 +602,24 @@ impl UdpRelayServer {
         }
     }
 
-    async fn run_pump(&self) {
+    async fn run_pump(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         let mut buf = vec![0u8; RELAY_RECV_BUF];
         let mut errors: u32 = 0;
         loop {
-            match crate::pktinfo::recv_from(&self.sock, &mut buf).await {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let recv_res = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = crate::pktinfo::recv_from(&self.sock, &mut buf) => res,
+            };
+            match recv_res {
                 Ok((n, raw_from, local_ip)) => {
                     errors = 0;
                     let from = canonical_socket_addr(raw_from);
@@ -578,7 +632,14 @@ impl UdpRelayServer {
                         tracing::debug!(error = %e, errors, "udp relay server recv error");
                     }
                     let wait_ms = (1u64 << errors.min(10)).min(1000);
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    }
                 }
             }
         }
@@ -845,6 +906,7 @@ impl UdpRelayServer {
             };
             if sess.expires_at <= now {
                 st.sessions_by_vni.remove(&vni);
+                st.prune_aux_tables();
                 return;
             }
             let src_idx = if sess.slots[0].bound_addr() == Some(from) {
@@ -880,6 +942,7 @@ impl UdpRelayServer {
 
 impl Drop for UdpRelayServer {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.pump.lock().unwrap_or_else(|p| p.into_inner()).take() {
             handle.abort();
         }
@@ -1004,7 +1067,7 @@ mod tests {
         let t_expired = t0 + DEFAULT_RELAY_BIND_LIFETIME + Duration::from_secs(1);
         let k3 = DiscoPrivateKey::random().public_key();
         let _ep3 = srv.allocate_endpoint_at([k1, k3], t_expired).unwrap();
-        let mut st = lock_state(&srv.state);
+        let mut st = lock_state(&srv.inner.state);
         st.gc_expired(t_expired);
         assert_eq!(st.sessions_by_vni.len(), 1);
     }
@@ -1552,7 +1615,7 @@ mod tests {
             "VNIs must be randomly allocated across 24-bit space"
         );
         {
-            let st = lock_state(&srv.state);
+            let st = lock_state(&srv.inner.state);
             assert!(
                 st.sessions_by_vni.contains_key(&ep_victim.vni),
                 "flooding allocations for pair {{A, B}} must never evict victim pair {{A, C}}'s VNI"
@@ -1571,7 +1634,7 @@ mod tests {
         // 3. P1-2: Unallocated VNI control packet MUST be rejected pre-crypto without issuing any
         // challenge or creating state.
         let unallocated_vni = (1..1000u32)
-            .find(|v| !lock_state(&srv.state).sessions_by_vni.contains_key(v))
+            .find(|v| !lock_state(&srv.inner.state).sessions_by_vni.contains_key(v))
             .unwrap();
         let relay_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relay_port);
         let attacker_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1652,7 +1715,7 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         {
-            let st = lock_state(&srv.state);
+            let st = lock_state(&srv.inner.state);
             let sess = st.sessions_by_vni.get(&active_vni).expect("active session");
             assert!(!sess.both_bound());
             assert!(
@@ -1821,5 +1884,77 @@ mod tests {
             .expect("spoofed victim sender_pub must not starve victim client_ctrl_buckets")
             .unwrap();
         assert!(n2 > 20);
+    }
+
+    #[tokio::test]
+    async fn h03_m11_drop_udp_relay_server_releases_socket_and_expired_forward_prunes_aux() {
+        let srv_key = DiscoPrivateKey::random();
+        let a_key = DiscoPrivateKey::random();
+        let b_key = DiscoPrivateKey::random();
+
+        let srv = UdpRelayServer::bind_on(
+            "127.0.0.1:0".parse().unwrap(),
+            srv_key.clone(),
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        .unwrap();
+        let bound_addr = srv.local_addr();
+
+        // Populate `disco_boxes` and `client_ctrl_buckets` for `a_key`, then expire the VNI and
+        // hit `forward_steady_state` (`[M-11]`).
+        let ep = srv
+            .allocate_endpoint([a_key.public_key(), b_key.public_key()])
+            .expect("allocated VNI");
+        let mut bind_frame = disco::seal_relay_bind(
+            &a_key,
+            &srv_key.public_key(),
+            RelayHandshakeCommon {
+                vni: ep.vni,
+                generation: 1,
+                remote_key: b_key.public_key(),
+                challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap();
+        let from_a: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        srv.inner
+            .handle_control_disco(&mut bind_frame, from_a, None, ep.vni, Instant::now())
+            .await;
+        {
+            let mut st = lock_state(&srv.inner.state);
+            assert!(st.disco_boxes.contains_key(&a_key.public_key()));
+            assert!(st.client_ctrl_buckets.contains_key(&a_key.public_key()));
+            st.sessions_by_vni.get_mut(&ep.vni).unwrap().expires_at =
+                Instant::now() - Duration::from_secs(1);
+        }
+        let steady_wire = disco::geneve_encap_wireguard(ep.vni, b"expired-steady");
+        srv.inner
+            .forward_steady_state(&steady_wire, from_a, None, ep.vni, Instant::now())
+            .await;
+        {
+            let st = lock_state(&srv.inner.state);
+            assert!(st.sessions_by_vni.is_empty());
+            assert!(
+                st.disco_boxes.is_empty() && st.client_ctrl_buckets.is_empty(),
+                "expired VNI removal in forward_steady_state must prune disco_boxes and client_ctrl_buckets"
+            );
+        }
+
+        // `[H-03]`: Dropping the sole `Arc<UdpRelayServer>` must break any background pump cycle
+        // and immediately release the bound UDP port for rebinding.
+        drop(srv);
+        tokio::task::yield_now().await;
+        let rebound = UdpRelayServer::bind_on(
+            bound_addr,
+            srv_key,
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        .expect("dropping UdpRelayServer must release UDP socket immediately without Arc leak");
+        assert_eq!(rebound.local_addr(), bound_addr);
+        rebound.shutdown().await;
     }
 }

@@ -227,6 +227,13 @@ impl PortGate {
         refused
     }
 
+    /// Return `true` iff `port_ref` is still the current `State::Opening` generation for its slot.
+    pub(crate) fn is_opening(&self, (proto, port, generation): PortRef) -> bool {
+        let mut inner = self.lock();
+        let slot = inner.slots(proto)[port as usize];
+        slot.state == State::Opening && slot.generation == generation
+    }
+
     /// Listener `port_ref` has ended (exited, failed, panicked or was aborted). Ignored unless it
     /// is the port's current generation. If the port was closing and packets arrived meanwhile, it
     /// re-opens right away with a new generation, returned for the manager to start; otherwise the
@@ -359,10 +366,16 @@ fn classify(packet: &[u8]) -> Option<(Proto, u16, bool)> {
     match ip.next_header() {
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            if tcp.dst_port() == 0 {
+                return None;
+            }
             Some((Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack()))
         }
         IpProtocol::Udp => {
             let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+            if udp.dst_port() == 0 {
+                return None;
+            }
             Some((Proto::Udp, udp.dst_port(), true))
         }
         _ => None,
@@ -621,5 +634,29 @@ mod tests {
         // Ending a listener frees its active slot.
         g.listener_ended(first);
         assert_eq!(g.ingress(&tcp(3, true, false)), Admit::Held);
+    }
+
+    #[test]
+    fn port_zero_is_passed_without_opening_and_is_opening_rejects_claimed_request() {
+        let (g, mut reqs, mut ns) = gate(4);
+        assert_eq!(g.ingress(&tcp(0, true, false)), Admit::Passed);
+        assert_eq!(g.ingress(&udp(0)), Admit::Passed);
+        assert!(reqs.0.try_recv().is_err());
+        assert_eq!(drain(&mut ns).len(), 2);
+
+        // [M-21] If `claim_for_teardown` claims an `Opening` slot BEFORE `requests` dequeues it,
+        // `is_opening` returns `false` and `listener_ended` recovers the slot to `Closed`.
+        assert_eq!(g.ingress(&tcp(9100, true, false)), Admit::Held);
+        let claimed = g.claim_for_teardown(Duration::MAX, Duration::ZERO, never_busy);
+        assert_eq!(claimed.len(), 1);
+        let stale_req = reqs.0.try_recv().unwrap();
+        assert_eq!(claimed[0], stale_req);
+        assert!(!g.is_opening(stale_req));
+        assert_eq!(g.listener_ended(stale_req), None);
+        // Port 9100 can now cleanly open again under a fresh generation.
+        assert_eq!(g.ingress(&tcp(9100, true, false)), Admit::Held);
+        let fresh_req = reqs.0.try_recv().unwrap();
+        assert_ne!(fresh_req.2, stale_req.2);
+        assert!(g.is_opening(fresh_req));
     }
 }

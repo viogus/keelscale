@@ -150,7 +150,12 @@ fn classify_auth_probe(resp: &RegisterResponse) -> Result<AuthProbe, Registratio
     // If control challenged registration with `NodeKeySignature` while `MachineAuthorized` is
     // false, fail closed as `Rejected` before checking `AuthURL` or `NodeKeyExpired`, so an
     // un-re-signed rotation under Tailnet Lock never logs in or clears its rollback anchor.
-    if !resp.machine_authorized && resp.node_key_signature.is_some_and(|s| !s.is_empty()) {
+    if !resp.machine_authorized
+        && resp
+            .node_key_signature
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    {
         return Err(RegistrationError::Rejected(
             "control requested Tailnet Lock NodeKeySignature re-signing, which is not supported"
                 .to_owned(),

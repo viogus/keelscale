@@ -5340,18 +5340,41 @@ fn lo_disabled_ipv6_skips_lo_routes_and_omits_5266_when_lan_blocked() {
         RouteAction::Unicast { oif: 7 }
     )));
 
-    // 2. Toggling `exit_node_allow_lan_access = true` installs `5266` ahead of `5267`.
+    // 2. Toggling `exit_node_allow_lan_access = true` MUST ALSO omit IPv6 `5266` when `lo` has
+    //    `disable_ipv6=1` (`[H-06]`): without `/1` blackholes in `table 5280`, `5266 (lookup main
+    //    suppress_prefixlength 0)` would leak non-default global IPv6 prefixes past `5267`.
     let mut allow_lan_exit = strict_exit.clone();
     allow_lan_exit.exit_node_allow_lan_access = true;
     core.apply_routes(&allow_lan_exit).unwrap();
     let v6_rules_lan = backend.rules();
     assert!(
-        v6_rules_lan
+        !v6_rules_lan
             .iter()
-            .any(|r| r.matches(&rule_post_table_suppress_main(IpFamily::V6)))
+            .any(|r| r.matches(&rule_post_table_suppress_main(IpFamily::V6))),
+        "pref 5266 must remain absent when lo IPv6 is disabled even with allow_lan=true"
     );
     assert!(
         v6_rules_lan
+            .iter()
+            .any(|r| r.matches(&rule_post_table_unreachable(IpFamily::V6)))
+    );
+
+    // Pre-TUN exit killswitch must enforce the same invariant when `lo` IPv6 is disabled.
+    let pre_backend = FakeBackend::default();
+    let mut pre_core = LinuxHostNetCore::new(pre_backend.clone(), LoV6OffIfaceV6OnProbe);
+    pre_core
+        .install_pre_tun_exit_killswitch(&allow_lan_exit)
+        .unwrap();
+    assert!(
+        !pre_backend
+            .rules()
+            .iter()
+            .any(|r| r.matches(&rule_post_table_suppress_main(IpFamily::V6))),
+        "pre-TUN killswitch must also omit pref 5266 when lo IPv6 is disabled"
+    );
+    assert!(
+        pre_backend
+            .rules()
             .iter()
             .any(|r| r.matches(&rule_post_table_unreachable(IpFamily::V6)))
     );
@@ -6127,4 +6150,74 @@ fn d_h04_pre_tun_exit_killswitch_installs_before_iface_exists_and_upgrades_on_ap
     core3.teardown_routes();
     assert!(backend3.rules().is_empty());
     assert!(backend3.routes_in_table(5280).is_empty());
+}
+
+#[test]
+fn h07_attached_lan_filters_reject_public_v4_supernets_and_global_v6_pios() {
+    fn mk_v4_iface(name: &str, ip: Ipv4Addr, prefixlen: u8) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: name.to_owned(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip,
+                netmask: Ipv4Net::new(ip, prefixlen).unwrap().netmask(),
+                prefixlen,
+                broadcast: None,
+            }),
+            index: Some(2),
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        }
+    }
+    fn mk_v6_iface(name: &str, ip: Ipv6Addr, prefixlen: u8) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: name.to_owned(),
+            addr: if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                ip,
+                netmask: Ipv6Net::new(ip, prefixlen).unwrap().netmask(),
+                prefixlen,
+                broadcast: None,
+            }),
+            index: Some(2),
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        }
+    }
+
+    let v4_ifaces = vec![
+        mk_v4_iface("eth0", Ipv4Addr::new(8, 8, 8, 8), 8),
+        mk_v4_iface("eth0", Ipv4Addr::new(198, 51, 0, 5), 16),
+        mk_v4_iface("eth0", Ipv4Addr::new(198, 51, 100, 5), 23),
+        mk_v4_iface("eth0", Ipv4Addr::new(198, 51, 100, 5), 24),
+        mk_v4_iface("eth0", Ipv4Addr::new(10, 42, 0, 7), 16),
+        mk_v4_iface("eth0", Ipv4Addr::new(169, 254, 10, 2), 16),
+    ];
+    let got_v4 = super::attached_lan_v4_from_ifaces(&v4_ifaces, "keel0");
+    assert_eq!(
+        got_v4,
+        vec![
+            "198.51.100.0/24".parse().unwrap(),
+            "10.42.0.0/16".parse().unwrap(),
+            "169.254.0.0/16".parse().unwrap(),
+        ]
+    );
+
+    let v6_ifaces = vec![
+        mk_v6_iface("eth0", "2001:db8:abcd::5".parse().unwrap(), 64),
+        mk_v6_iface("eth0", "2606:4700::1".parse().unwrap(), 32),
+        mk_v6_iface("eth0", "fe80::1234".parse().unwrap(), 64),
+        mk_v6_iface("eth0", "fd12:3456:789a::7".parse().unwrap(), 64),
+        mk_v6_iface("eth0", "fd7a:115c:a1e0::9".parse().unwrap(), 64),
+    ];
+    let got_v6 = super::attached_lan_v6_from_ifaces(&v6_ifaces, "keel0");
+    assert_eq!(
+        got_v6,
+        vec![
+            "fe80::/64".parse().unwrap(),
+            "fd12:3456:789a::/64".parse().unwrap(),
+        ]
+    );
 }

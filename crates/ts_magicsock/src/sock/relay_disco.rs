@@ -149,9 +149,9 @@ impl MagicSock {
             }
             return;
         }
-        if !self.try_take_udp_disco_token_for(claimed_sender) {
-            return;
-        }
+        // Verify XSalsa20-Poly1305 AEAD authenticity using the cached `SalsaBox` strictly BEFORE
+        // debiting per-sender / global token buckets so forged `Header::sender_pub` packets cannot
+        // starve a genuine peer's or the node's Disco quota (`[H-02]`).
         let bx = self.get_or_cache_disco_box(claimed_sender);
         let msg = match disco::open_with_box(&bx, frame) {
             Ok(msg) => msg,
@@ -160,6 +160,9 @@ impl MagicSock {
                 return;
             }
         };
+        if !self.try_take_udp_disco_token_for(claimed_sender) {
+            return;
+        }
         // The restriction is on the branches that put a datagram back on the wire at `from`, and
         // only those. Message class decides: a challenge is answered and then pinged at `from`, a
         // relayed ping is ponged at `from`, so for those two `from` is a host-sourced send target
@@ -228,10 +231,10 @@ impl MagicSock {
             return Ok(());
         }
 
-        let answer = {
-            let mut relay = lock(&self.relay_paths);
+        let candidate = {
+            let relay = lock(&self.relay_paths);
             let peer = challenge.remote_key;
-            let Some(path) = relay.get_slot_mut(&peer, &server, vni) else {
+            let Some(path) = relay.get_slot(&peer, &server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
@@ -247,7 +250,6 @@ impl MagicSock {
             if path.state >= HandshakeState::AnswerSent {
                 return Ok(());
             }
-            path.note_answered(from);
             (
                 peer,
                 RelayHandshakeCommon {
@@ -258,10 +260,20 @@ impl MagicSock {
                 },
             )
         };
-        let (peer, common) = answer;
+        let (peer, common) = candidate;
 
         let frame = disco::seal_relay_bind_answer(&self.our_disco, &server, common)?;
         let wire = disco::geneve_encap_disco(vni, true, &frame);
+        {
+            let mut relay = lock(&self.relay_paths);
+            let Some(path) = relay.get_slot_mut(&peer, &server, vni) else {
+                return Ok(());
+            };
+            if path.generation != common.generation || path.state >= HandshakeState::AnswerSent {
+                return Ok(());
+            }
+            path.note_answered_with_wire(from, wire.clone());
+        }
         self.send_relay_datagram(&wire, from).await?;
 
         // The binding is now established as far as the server is concerned; a ping/pong with the
@@ -557,6 +569,20 @@ impl MagicSock {
         }
         let mut sent = 0;
         for (peer, srv, addr, vni) in due {
+            // While the slot is in `AnswerSent` and not yet confirmed by a peer `Pong`, re-emit
+            // the cached `0x06` `BindUdpRelayEndpointAnswer` packet ahead of the retry `Ping` so a
+            // single dropped UDP answer datagram never strands the relay slot for `bind_lifetime`
+            // (`[M-12]`).
+            let cached_answer = {
+                let relay = lock(&self.relay_paths);
+                relay
+                    .get_slot(&peer, &srv, vni)
+                    .and_then(crate::relay::RelayPath::unconfirmed_bind_answer)
+                    .map(<[u8]>::to_vec)
+            };
+            if let Some(answer_wire) = cached_answer {
+                drop(self.send_relay_datagram(&answer_wire, addr).await);
+            }
             match self.send_relay_ping_for_slot(peer, srv, addr, vni).await {
                 Ok(true) => sent += 1,
                 Ok(false) => {}
@@ -803,17 +829,20 @@ impl MagicSock {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
             return None;
         }
+        // Verify XSalsa20-Poly1305 AEAD authenticity via the cached `SalsaBox` strictly BEFORE
+        // debiting per-sender or global token buckets (`[H-02]`).
+        let bx = self.get_or_cache_disco_box(claimed_sender);
+        let msg = match disco::open_with_box(&bx, datagram) {
+            Ok(msg) => msg,
+            Err(e) => {
+                tracing::trace!(error = %e, "ignoring undecodable disco datagram");
+                return None;
+            }
+        };
         if !self.try_take_udp_disco_token_for(claimed_sender) {
             return None;
         }
-        let bx = self.get_or_cache_disco_box(claimed_sender);
-        match disco::open_with_box(&bx, datagram) {
-            Ok(msg) => Some(msg),
-            Err(e) => {
-                tracing::trace!(error = %e, "ignoring undecodable disco datagram");
-                None
-            }
-        }
+        Some(msg)
     }
 
     /// Open a DERP-relayed disco frame, reusing a cached `SalsaBox` if one already exists for
@@ -1317,11 +1346,15 @@ impl MagicSock {
         let mut tx_id = [0u8; 12];
         tx_id.copy_from_slice(&buf[8..20]);
 
-        // Remove the transaction: a response is single-use, and an unknown txid means we never
-        // sent this request (spoof/stale) — let it fall through, learning nothing.
+        // Remove the transaction: a response is single-use, must arrive within `STUN_TX_TTL`
+        // (`[L-07]`), and an unknown/expired txid means we never sent (or already timed out) this
+        // request — let it fall through, learning nothing.
+        let now = Instant::now();
         let known = {
             let mut in_flight = lock(&self.stun_in_flight);
-            in_flight.remove(&tx_id).is_some()
+            in_flight
+                .remove(&tx_id)
+                .is_some_and(|sent| now.saturating_duration_since(sent) < STUN_TX_TTL)
         };
         if !known {
             return false;

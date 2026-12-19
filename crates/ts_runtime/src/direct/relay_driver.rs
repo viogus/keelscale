@@ -180,8 +180,9 @@ pub(super) async fn apply_relay_server_config(
 ) -> Result<(), std::io::Error> {
     let target_port = port.filter(|p| *p != 0);
     let Some(target_port) = target_port else {
-        if sock.relay_server().is_some() {
+        if let Some(prev) = sock.relay_server() {
             sock.set_relay_server(None);
+            prev.shutdown().await;
             tracing::info!("stopped built-in UDP peer relay server");
         }
         return Ok(());
@@ -196,7 +197,10 @@ pub(super) async fn apply_relay_server_config(
     }
 
     // Release any previous socket first so rebinding or switching ports never collides with self.
-    sock.set_relay_server(None);
+    if let Some(prev) = sock.relay_server() {
+        sock.set_relay_server(None);
+        prev.shutdown().await;
+    }
     let weak_sock = Arc::downgrade(sock);
     let dyn_ips: DynamicRelayIps = Arc::new(move || {
         weak_sock

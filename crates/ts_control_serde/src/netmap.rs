@@ -194,10 +194,12 @@ mod endpoint_serde {
 
     use super::*;
 
-    #[derive(serde::Serialize, serde::Deserialize)]
-    #[serde(rename_all = "PascalCase")]
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "PascalCase", default)]
     struct EndpointSerde {
+        #[serde(default, deserialize_with = "crate::util::null_to_default")]
         pub endpoints: Vec<SocketAddr>,
+        #[serde(default, deserialize_with = "crate::util::null_to_default")]
         pub endpoint_types: Vec<EndpointType>,
     }
 
@@ -207,11 +209,14 @@ mod endpoint_serde {
     {
         let result = EndpointSerde::deserialize(de)?;
 
+        let mut tys = result.endpoint_types.into_iter();
         let eps = result
             .endpoints
             .into_iter()
-            .zip(result.endpoint_types)
-            .map(|(endpoint, ty)| Endpoint { endpoint, ty })
+            .map(|endpoint| Endpoint {
+                endpoint,
+                ty: tys.next().unwrap_or(EndpointType::Unknown),
+            })
             .collect();
 
         Ok(eps)
@@ -549,7 +554,11 @@ pub struct PeerChange<'a> {
     pub key: Option<NodePublicKey>,
 
     /// If present, the signature of the node's wireguard public key has changed.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::deserialize_opt_marshaled_signature"
+    )]
     pub key_signature: Option<MarshaledSignature<'a>>,
 
     /// If present, the node's disco key has changed.

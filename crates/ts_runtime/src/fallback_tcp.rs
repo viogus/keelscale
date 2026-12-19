@@ -152,7 +152,7 @@ impl FallbackTcpManager {
         inner.next_id += 1;
         inner.handlers.insert(id, cb);
 
-        if inner.observer.is_none() {
+        if inner.observer.as_ref().is_none_or(|h| h.is_finished()) {
             let channel = inner.channel.clone();
             let weak = Arc::downgrade(&self.inner);
             let task = tokio::spawn(async move {
@@ -358,7 +358,7 @@ fn syn_dst_port(packet: &[u8]) -> Option<u16> {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-    if tcp.syn() && !tcp.ack() {
+    if tcp.syn() && !tcp.ack() && tcp.dst_port() != 0 {
         Some(tcp.dst_port())
     } else {
         None

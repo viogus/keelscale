@@ -75,6 +75,7 @@ struct DaemonCtx {
     starting: AtomicBool,
     auto_boot_cancelled: AtomicBool,
     ipc_sem: Arc<Semaphore>,
+    exit_guard: crate::daemon_exit_guard::DaemonExitGuard,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -131,6 +132,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(64)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
         shutdown_rx: shutdown_rx.clone(),
     });
 
@@ -138,15 +140,23 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     // Once a node has already logged in, respect persisted `want_running` and avoid re-using
     // bootstrap env auth keys across restarts or after explicit `keel down`.
     let env_auth = read_authkey_env();
-    let (has_logged_in, want_running) = {
+    let (has_logged_in, want_running, mut boot_prefs) = {
         let st = ctx
             .state
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
-        (st.prefs.has_logged_in, st.prefs.want_running)
+        (
+            st.prefs.has_logged_in,
+            st.prefs.want_running,
+            st.prefs.clone(),
+        )
     };
 
     if (has_logged_in && want_running) || (!has_logged_in && env_auth.is_some()) {
+        boot_prefs.want_running = true;
+        if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &boot_prefs) {
+            tracing::error!(error = %err, "arming boot Linux exit-node standby kill-switch failed");
+        }
         let auth = if has_logged_in { None } else { env_auth };
         spawn_boot_retry_loop(Arc::clone(&ctx), auth);
     }
@@ -186,6 +196,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
 
     let _lifecycle = ctx.lifecycle_lock.lock().await;
     shutdown_device(&ctx).await;
+    ctx.exit_guard.teardown();
     drop(std::fs::remove_file(&ctx.args.socket_path));
     Ok(())
 }
@@ -510,6 +521,7 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                 }
             }
             shutdown_device(ctx).await;
+            ctx.exit_guard.teardown();
             IpcResponse::Ok(Box::new(ResponsePayload::Message {
                 message: "keelscaled stopped tailnet session".to_string(),
             }))
@@ -1124,6 +1136,9 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
     if !has_running {
         // Persist edits offline without changing `want_running` or starting the tunnel.
         commit_prefs_to_state(ctx, &next_prefs).await?;
+        if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs) {
+            tracing::warn!(error = %err, "updating offline Linux exit-node standby kill-switch failed");
+        }
     } else if need_rebuild {
         rebuild_device_with_rollback(ctx, true, &prev_prefs, &next_prefs, None, false).await?;
     } else {
@@ -1435,6 +1450,9 @@ async fn start_or_replace_device_with_prefs(
     if let Some(tun) = &ctx.args.tun_name {
         cfg = cfg.use_tun(Some(tun.clone()), Some(ctx.args.tun_mtu));
     }
+    let mut standby_prefs = prefs.clone();
+    standby_prefs.want_running = true;
+    ctx.exit_guard.ensure_standby(&ctx.args, &standby_prefs)?;
 
     // Always subscribe `PersistSync` (`PERSIST_EVER_SUBSCRIBED_BIT = 1`) and spawn
     // `spawn_key_persist_watcher` BEFORE spawning the engine so NO rotated node key can ever be
@@ -1483,6 +1501,15 @@ async fn start_or_replace_device_with_prefs(
                     Some(active_control_url),
                 )
                 .await;
+            }
+        }
+        if *ctx.shutdown_rx.borrow() || ctx.auto_boot_cancelled.load(Ordering::Acquire) {
+            ctx.exit_guard.teardown();
+        } else if let Ok(st) = ctx.state.lock() {
+            let persisted = st.prefs.clone();
+            drop(st);
+            if let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted) {
+                tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
             }
         }
     }
@@ -1676,6 +1703,7 @@ async fn start_or_replace_device_with_prefs(
         exit_node: prefs.exit_node,
         exit_node_allow_lan_access: prefs.exit_node_allow_lan_access,
     });
+    ctx.exit_guard.disarm_handoff_to_running_device();
     Ok(())
 }
 

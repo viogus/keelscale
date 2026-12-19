@@ -1,10 +1,10 @@
 use alloc::collections::VecDeque;
 use core::net::SocketAddr;
 
-use smoltcp::{iface::SocketHandle, socket::tcp, wire::IpListenEndpoint};
+use smoltcp::{socket::tcp, wire::IpListenEndpoint};
 
 use crate::netcore::{
-    Netstack,
+    Netstack, SocketId,
     command::{
         Error, Response,
         tcp::listen::{Command as TcpListenCommand, Response as TcpListenResponse},
@@ -42,36 +42,18 @@ pub struct ListenerHandle(usize);
 /// order to accept a new connection.
 pub struct TcpListenerState {
     /// The local endpoint on which this listener is listening.
-    local_endpoint: SocketAddr,
+    pub(crate) local_endpoint: SocketAddr,
 
     /// Socket currently in listening state and waiting for a new connection.
-    ///
-    /// `pub(super)` so the sibling `stream` module's `reap_orphaned_closed_tcp` (tsr-9ue) can read
-    /// the listener-owned handles it must exclude from the orphan reap.
-    pub(super) current_socket_handle: SocketHandle,
+    pub(crate) current_socket_handle: SocketId,
 
     /// Sockets which have transitioned from `LISTEN` to `SYN-RECEIVED` (half-open) and are waiting
-    /// to become `ESTABLISHED`; in other words, the socket received a `SYN` and replied with a
-    /// `SYN-ACK`, and is awaiting an `ACK` to complete the handshake.
-    ///
-    /// Note that sockets in this queue can [transition back to the `LISTEN` state if the remote
-    /// replies with a `RST` rather than an `ACK`](https://www.rfc-editor.org/rfc/rfc793#page-70).
-    /// Sockets that return to `LISTEN` should be removed from this queue/dropped (not `close()`d);
-    /// the listener has already opened a new socket in the `LISTEN` state.
-    ///
-    /// `pub(super)`: see [`Self::current_socket_handle`] (excluded from the tsr-9ue orphan reap).
-    pub(super) half_open_queue: VecDeque<SocketHandle>,
+    /// to become `ESTABLISHED`.
+    pub(crate) half_open_queue: VecDeque<SocketId>,
 
     /// Sockets which have transitioned from `SYN-RECEIVED` (half-open) to `ESTABLISHED`
-    /// (full-open); in other words, the socket has received an `ACK` from the remote completing the
-    /// three-way handshake. Sockets in this queue are waiting for a call to
-    /// [`Netstack::process_tcp_listen()`] with a [`TcpListenCommand::Accept`] command, which will
-    /// dequeue a socket and return it to become a [`TcpStream`].
-    ///
-    /// [`TcpStream`]: [crate::netsock::tcp::stream::TcpStream]
-    ///
-    /// `pub(super)`: see [`Self::current_socket_handle`] (excluded from the tsr-9ue orphan reap).
-    pub(super) accept_queue: VecDeque<SocketHandle>,
+    /// (full-open) and are waiting for an [`TcpListenCommand::Accept`] command.
+    pub(crate) accept_queue: VecDeque<SocketId>,
 }
 
 impl Netstack {
@@ -80,12 +62,15 @@ impl Netstack {
     pub(crate) fn process_tcp_listen(
         &mut self,
         cmd: TcpListenCommand,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
     ) -> Response {
         debug_assert!(handle.is_none());
 
         match cmd {
             TcpListenCommand::Listen { local_endpoint } => {
+                if local_endpoint.port() == 0 {
+                    return Response::Error(Error::unaddressable());
+                }
                 let mut listener = self.new_tcp_socket();
 
                 if let Err(e) = listener.listen(listen_endpoint(local_endpoint)) {
@@ -118,47 +103,31 @@ impl Netstack {
                     return Error::missing_listener().into();
                 }
                 self.prune_reset_half_open(handle);
-                let listener = self
+
+                let half_open_snapshot: alloc::vec::Vec<SocketId> = self
                     .tcp_listeners
                     .get_mut(&handle)
-                    .expect("listener present");
-
-                // A peer may send data and FIN before accept runs, including on the final
-                // handshake ACK. CLOSE-WAIT still has a writable transmit half and buffered RX.
-                // Reset/expired sockets are reclaimed explicitly, even when RX is nonempty.
-                listener.half_open_queue.retain(|half_open| {
-                    let sock = self.socket_set.get_mut::<tcp::Socket>(*half_open);
-                    let state = sock.state();
-                    let _span = tracing::trace_span!(
-                        "half_open_queue",
-                        accept_queue_len = listener.accept_queue.len(),
-                        pending_closes = self.pending_tcp_closes.len(),
-                        ?half_open,
-                        ?state
-                    )
-                    .entered();
-
+                    .map(|l| l.half_open_queue.drain(..).collect())
+                    .unwrap_or_default();
+                for half_open in half_open_snapshot {
+                    if !self.socket_matches::<tcp::Socket>(half_open) {
+                        tracing::warn!(?half_open, "dropping stale half-open socket id");
+                        continue;
+                    }
+                    let state = self.socket_set.get::<tcp::Socket>(half_open.slot).state();
                     match state {
                         tcp::State::SynReceived => {
-                            tracing::trace!("half-open socket unchanged, re-queueing");
-                            true
+                            if let Some(l) = self.tcp_listeners.get_mut(&handle) {
+                                l.half_open_queue.push_back(half_open);
+                            }
                         }
                         tcp::State::Established | tcp::State::CloseWait => {
-                            tracing::trace!(
-                                ?state,
-                                "half-open socket ready, moving to accept queue"
-                            );
-                            listener.accept_queue.push_back(*half_open);
-                            false
+                            if let Some(l) = self.tcp_listeners.get_mut(&handle) {
+                                l.accept_queue.push_back(half_open);
+                            }
                         }
                         tcp::State::Closed => {
-                            tracing::debug!(
-                                ?half_open,
-                                ?state,
-                                "half-open socket closed; reclaiming"
-                            );
-                            self.pending_tcp_closes.insert(*half_open);
-                            false
+                            self.pending_tcp_closes.insert(half_open);
                         }
                         tcp::State::Listen
                         | tcp::State::SynSent
@@ -167,38 +136,39 @@ impl Netstack {
                         | tcp::State::Closing
                         | tcp::State::TimeWait
                         | tcp::State::LastAck => {
-                            // LISTEN is normally removed by prune_reset_half_open. The other
-                            // states require a local close/connect and have no accepting consumer.
                             tracing::warn!(
                                 ?half_open,
                                 ?state,
                                 "half-open socket in unexpected state; aborting and reclaiming"
                             );
-                            sock.abort();
-                            self.pending_tcp_closes.insert(*half_open);
-                            false
+                            self.socket_set
+                                .get_mut::<tcp::Socket>(half_open.slot)
+                                .abort();
+                            self.pending_tcp_closes.insert(half_open);
                         }
                     }
-                });
+                }
 
                 // De-queue a socket in ESTABLISHED or CLOSE-WAIT from the accept queue and
                 // return it to become a `TcpStream`.
-                while let Some(accept) = listener.accept_queue.pop_front() {
-                    let sock = self.socket_set.get_mut::<tcp::Socket>(accept);
+                loop {
+                    let accept = self
+                        .tcp_listeners
+                        .get_mut(&handle)
+                        .and_then(|l| l.accept_queue.pop_front());
+                    let Some(accept) = accept else {
+                        break;
+                    };
+                    if !self.socket_matches::<tcp::Socket>(accept) {
+                        tracing::warn!(?accept, "dropping stale accept-queue socket id");
+                        continue;
+                    }
+                    let sock = self.socket_set.get_mut::<tcp::Socket>(accept.slot);
                     let state = sock.state();
-                    let _span = tracing::trace_span!(
-                        "accept_queue",
-                        half_open_queue_len = listener.half_open_queue.len(),
-                        accept_queue_len = listener.accept_queue.len(),
-                        pending_closes = self.pending_tcp_closes.len(),
-                        ?accept,
-                        ?state
-                    )
-                    .entered();
 
                     match state {
                         tcp::State::Established | tcp::State::CloseWait => {
-                            tracing::trace!(?state, "accept socket accepted, returning")
+                            tracing::trace!(?state, "accept socket accepted, returning");
                         }
                         tcp::State::Closed => {
                             tracing::debug!(?accept, ?state, "accept socket closed; reclaiming");
@@ -259,14 +229,13 @@ impl Netstack {
                     return Error::missing_listener().into();
                 };
 
-                let sock = self
-                    .socket_set
-                    .get_mut::<tcp::Socket>(listener.current_socket_handle);
-
-                sock.close();
-
-                self.pending_tcp_closes
-                    .insert(listener.current_socket_handle);
+                if self.socket_matches::<tcp::Socket>(listener.current_socket_handle) {
+                    self.socket_set
+                        .get_mut::<tcp::Socket>(listener.current_socket_handle.slot)
+                        .close();
+                    self.pending_tcp_closes
+                        .insert(listener.current_socket_handle);
+                }
 
                 let accept_handles = listener
                     .half_open_queue
@@ -274,10 +243,12 @@ impl Netstack {
                     .chain(listener.accept_queue.iter())
                     .copied();
                 for pending_accept in accept_handles {
-                    let sock = self.socket_set.get_mut::<tcp::Socket>(pending_accept);
-                    sock.close();
-
-                    self.pending_tcp_closes.insert(pending_accept);
+                    if self.socket_matches::<tcp::Socket>(pending_accept) {
+                        self.socket_set
+                            .get_mut::<tcp::Socket>(pending_accept.slot)
+                            .close();
+                        self.pending_tcp_closes.insert(pending_accept);
+                    }
                 }
 
                 Response::Ok
@@ -313,13 +284,25 @@ impl Netstack {
     /// backlog, and open a fresh `LISTEN` socket to replace it.
     fn pump_one_tcp_listener(&mut self, handle: ListenerHandle) {
         self.prune_reset_half_open(handle);
-        let Some(listener) = self.tcp_listeners.get_mut(&handle) else {
+        let Some(listener) = self.tcp_listeners.get(&handle) else {
             return;
         };
         let current = listener.current_socket_handle;
         let local_endpoint = listener.local_endpoint;
 
-        let sock = self.socket_set.get_mut::<tcp::Socket>(current);
+        if !self.socket_matches::<tcp::Socket>(current) {
+            tracing::warn!(?current, "listener current socket missing; reopening");
+            let mut new_listener = self.new_tcp_socket();
+            if new_listener.listen(listen_endpoint(local_endpoint)).is_ok() {
+                let socket_handle = self.add_socket(new_listener);
+                if let Some(l) = self.tcp_listeners.get_mut(&handle) {
+                    l.current_socket_handle = socket_handle;
+                }
+            }
+            return;
+        }
+
+        let sock = self.socket_set.get_mut::<tcp::Socket>(current.slot);
         let state = sock.state();
         let _span = tracing::trace_span!(
             "pump_one_tcp_listener",
@@ -361,7 +344,7 @@ impl Netstack {
                     current_socket_state = %state,
                     listening_on = %local_endpoint,
                     "partially-established listening socket reset or closed");
-                self.socket_set.get_mut::<tcp::Socket>(current).close();
+                self.socket_set.get_mut::<tcp::Socket>(current.slot).close();
                 self.pending_tcp_closes.insert(current);
             }
         }
@@ -398,18 +381,24 @@ impl Netstack {
     /// serves. Every listener pump (after each socket-changing packet) removes them, before the
     /// next SYN can arrive.
     fn prune_reset_half_open(&mut self, handle: ListenerHandle) {
-        let Some(listener) = self.tcp_listeners.get_mut(&handle) else {
+        let Some(queued) = self
+            .tcp_listeners
+            .get_mut(&handle)
+            .map(|l| l.half_open_queue.drain(..).collect::<alloc::vec::Vec<_>>())
+        else {
             return;
         };
         let mut reset = alloc::vec::Vec::new();
-        listener.half_open_queue.retain(|&h| {
-            let back_to_listen =
-                self.socket_set.get::<tcp::Socket>(h).state() == tcp::State::Listen;
-            if back_to_listen {
-                reset.push(h);
+        for h in queued {
+            if !self.socket_matches::<tcp::Socket>(h) {
+                continue;
             }
-            !back_to_listen
-        });
+            if self.socket_set.get::<tcp::Socket>(h.slot).state() == tcp::State::Listen {
+                reset.push(h);
+            } else if let Some(l) = self.tcp_listeners.get_mut(&handle) {
+                l.half_open_queue.push_back(h);
+            }
+        }
         for h in reset {
             tracing::trace!(?h, "half-open socket reset back to LISTEN; removing");
             self.remove_socket(h);
@@ -450,8 +439,10 @@ impl Netstack {
             // `abort()` (RST) rather than `close()` (FIN) so the slot frees on the next
             // `drain_tcp_closes` without a `FinWait` lifetime: abort moves the socket to `Closed`
             // synchronously, which is exactly the state `drain_tcp_closes` reaps.
-            self.socket_set.get_mut::<tcp::Socket>(victim).abort();
-            self.pending_tcp_closes.insert(victim);
+            if self.socket_matches::<tcp::Socket>(victim) {
+                self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
+                self.pending_tcp_closes.insert(victim);
+            }
             // Same diagnostic guard as the accept-path close: under a sustained flood every shed
             // victim lands here, and `drain_tcp_closes` only runs once per poll, so a burst can
             // pile up between drains.
@@ -501,8 +492,10 @@ impl Netstack {
             let Some(victim) = victim else {
                 return;
             };
-            self.socket_set.get_mut::<tcp::Socket>(victim).abort();
-            self.pending_tcp_closes.insert(victim);
+            if self.socket_matches::<tcp::Socket>(victim) {
+                self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
+                self.pending_tcp_closes.insert(victim);
+            }
         }
     }
 }
@@ -540,7 +533,7 @@ mod tests {
 
     /// Push `n` freshly-created sockets onto the listener's half-open queue and return their handles
     /// oldest-first, so a test can assert which one the backlog sheds.
-    fn fill_half_open(stack: &mut Netstack, lh: ListenerHandle, n: usize) -> Vec<SocketHandle> {
+    fn fill_half_open(stack: &mut Netstack, lh: ListenerHandle, n: usize) -> Vec<SocketId> {
         let mut handles = Vec::new();
         for _ in 0..n {
             let sock = stack.new_tcp_socket();
@@ -705,22 +698,19 @@ mod tests {
         assert!(stack.pending_tcp_closes.contains(&victim));
         // ...and `abort()` put it in `Closed` synchronously, so the socket is still present now.
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(victim).state(),
+            stack.socket_set.get::<tcp::Socket>(victim.slot).state(),
             tcp::State::Closed,
             "abort() reaches Closed synchronously"
         );
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);
 
-        // After drain, the handle is gone from both the pending list and the socket set (its
-        // buffers are freed). A `get` on a removed handle would panic, so assert via the registry.
         assert!(
             !stack.pending_tcp_closes.contains(&victim),
             "drain removed the victim from the pending list"
         );
-        // `socket_set.get(victim)` would panic on a removed handle, so check membership via `iter`.
         assert!(
-            !stack.socket_set.iter().any(|(h, _)| h == victim),
+            !stack.socket_set.iter().any(|(h, _)| h == victim.slot),
             "drain removed the victim from the socket set (buffers freed)"
         );
     }
@@ -774,7 +764,7 @@ mod tests {
     struct PendingConnection {
         stack: Netstack,
         listener: ListenerHandle,
-        handle: SocketHandle,
+        handle: SocketId,
         phy: crate::netcore::Pipe,
         dev: crate::netcore::PipeDev,
         ack: u32,
@@ -841,7 +831,11 @@ mod tests {
             assert!(matches!(self.accept(), Response::WouldBlock { .. }));
             self.stack.drain_tcp_closes(self.stack.next_orphan_sweep);
             assert!(
-                !self.stack.socket_set.iter().any(|(h, _)| h == self.handle),
+                !self
+                    .stack
+                    .socket_set
+                    .iter()
+                    .any(|(h, _)| h == self.handle.slot),
                 "dequeued socket must release its buffers"
             );
         }
@@ -859,7 +853,7 @@ mod tests {
             // Also tests ACK + data + FIN completing the handshake directly into CLOSE-WAIT.
             c.send(TcpControl::Fin, c.ack, b"request");
             assert_eq!(
-                c.stack.socket_set.get::<tcp::Socket>(c.handle).state(),
+                c.stack.socket_set.get::<tcp::Socket>(c.handle.slot).state(),
                 tcp::State::CloseWait
             );
             assert!(
@@ -867,7 +861,7 @@ mod tests {
                 if handle == c.handle),
                 "CLOSE-WAIT must be accepted"
             );
-            let sock = c.stack.socket_set.get_mut::<tcp::Socket>(c.handle);
+            let sock = c.stack.socket_set.get_mut::<tcp::Socket>(c.handle.slot);
             let mut buf = [0; 32];
             let n = sock.recv_slice(&mut buf).unwrap();
             assert_eq!(&buf[..n], b"request");
@@ -926,10 +920,15 @@ mod tests {
                 .unwrap();
             c.stack.poll_device_io(Instant::ZERO, &mut c.dev);
             assert_eq!(
-                c.stack.socket_set.get::<tcp::Socket>(c.handle).state(),
+                c.stack.socket_set.get::<tcp::Socket>(c.handle.slot).state(),
                 tcp::State::Closed
             );
-            assert!(c.stack.socket_set.get::<tcp::Socket>(c.handle).can_recv());
+            assert!(
+                c.stack
+                    .socket_set
+                    .get::<tcp::Socket>(c.handle.slot)
+                    .can_recv()
+            );
             c.assert_reclaimed();
         }
     }
@@ -953,7 +952,10 @@ mod tests {
                 if state == tcp::State::LastAck {
                     c.send(TcpControl::Fin, c.ack, &[]);
                 }
-                c.stack.socket_set.get_mut::<tcp::Socket>(c.handle).close();
+                c.stack
+                    .socket_set
+                    .get_mut::<tcp::Socket>(c.handle.slot)
+                    .close();
                 match state {
                     tcp::State::FinWait2 => c.send(TcpControl::None, c.ack.wrapping_add(1), &[]),
                     tcp::State::Closing => c.send(TcpControl::Fin, c.ack, &[]),
@@ -961,7 +963,7 @@ mod tests {
                     _ => {}
                 }
                 assert_eq!(
-                    c.stack.socket_set.get::<tcp::Socket>(c.handle).state(),
+                    c.stack.socket_set.get::<tcp::Socket>(c.handle.slot).state(),
                     state
                 );
                 c.assert_reclaimed();
@@ -990,7 +992,7 @@ mod tests {
             Response::WouldBlock { .. }
         ));
         stack.drain_tcp_closes(stack.next_orphan_sweep);
-        assert!(!stack.socket_set.iter().any(|(h, _)| h == handle));
+        assert!(!stack.socket_set.iter().any(|(h, _)| h == handle.slot));
     }
 
     /// A client RST during the handshake sends smoltcp's half-open socket back to `LISTEN`. It

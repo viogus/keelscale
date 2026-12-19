@@ -180,6 +180,7 @@ pub fn autogroup_internet_prefixes(
         Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
         Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
         Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8),
+        Ipv4Net::new_assert(Ipv4Addr::new(168, 63, 129, 16), 32),
         Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
         Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
         Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 0, 0), 24),
@@ -188,9 +189,11 @@ pub fn autogroup_internet_prefixes(
         v4_pool.trunc(),
     ];
     let mut v6_excludes = vec![
-        Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 127),
+        Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 96),
         Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
         Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+        Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+        Ipv6Net::new_assert(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
         Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
         Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
         Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),

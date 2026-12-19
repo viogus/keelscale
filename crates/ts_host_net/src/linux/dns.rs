@@ -298,8 +298,8 @@ pub(crate) fn render_dnsmasq_split_dns_conf(
         if !valid_dns_name(raw) {
             return Err(HostNetError::Dns(format!("invalid match domain: {raw:?}")));
         }
-        let lower = raw.to_ascii_lowercase();
-        if !domains.contains(&lower) {
+        let lower = raw.trim_end_matches('.').to_ascii_lowercase();
+        if !lower.is_empty() && !domains.contains(&lower) {
             domains.push(lower);
         }
     }
@@ -884,6 +884,10 @@ pub(super) mod imp {
         core: LinuxHostNetCore<LinuxNetlinkBackend, LinuxSysProbe>,
         /// Interface a `resolvectl` DNS config was applied to, if any.
         dns_if: Option<String>,
+        /// Whether active `systemd-resolved` intentionally owns/defers split-DNS (including when
+        /// `sanitize_systemd_resolved_dns` stripped CGNAT `.arpa`-only reverse domains so no link
+        /// domains remain to program).
+        systemd_resolved_handled: bool,
         /// OpenWrt `dnsmasq` `--conf-dir` drop-in files managed by this instance.
         dnsmasq_files: Vec<std::path::PathBuf>,
         /// Latches after warning once when neither `systemd-resolved` nor OpenWrt `dnsmasq` is active.
@@ -899,6 +903,7 @@ pub(super) mod imp {
             Self {
                 core: LinuxHostNetCore::new(LinuxNetlinkBackend::new(), LinuxSysProbe),
                 dns_if: None,
+                systemd_resolved_handled: false,
                 dnsmasq_files: Vec::new(),
                 warned_missing_resolvectl: false,
                 reconciled_initial_dns_cleanup: false,
@@ -907,6 +912,9 @@ pub(super) mod imp {
 
         fn apply_dns_inner(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
             let disabled = super::dns_is_disabled(dns);
+            if disabled {
+                self.systemd_resolved_handled = false;
+            }
             let first_disabled_cleanup = disabled && !self.reconciled_initial_dns_cleanup;
 
             if self.dns_if.is_some()
@@ -922,15 +930,19 @@ pub(super) mod imp {
                     )?;
                     let has_other_cgnat = crate::has_cgnat_interface(&dns.if_name).unwrap_or(true);
                     let sanitized = super::sanitize_systemd_resolved_dns(dns, has_other_cgnat);
+                    let sanitized_empty = super::dns_is_disabled(&sanitized);
                     apply_dns_with_warn_flag(
                         &mut self.dns_if,
                         &mut self.warned_missing_resolvectl,
                         &sanitized,
                         run_resolvectl,
                     )?;
-                    if self.dns_if.is_some() {
+                    if self.dns_if.is_some() || sanitized_empty {
+                        self.systemd_resolved_handled = true;
+                        self.warned_missing_resolvectl = false;
                         return Ok(());
                     }
+                    self.systemd_resolved_handled = false;
                 } else if self.dns_if.is_some() {
                     let disable_dns = HostDns {
                         if_name: dns.if_name.clone(),
@@ -1010,12 +1022,13 @@ pub(super) mod imp {
         }
 
         fn dns_backend_active(&self) -> bool {
-            self.dns_if.is_some() || !self.dnsmasq_files.is_empty()
+            self.dns_if.is_some() || self.systemd_resolved_handled || !self.dnsmasq_files.is_empty()
         }
 
         fn teardown(&mut self) {
             // Revert `resolvectl` / OpenWrt `dnsmasq` split-DNS BEFORE tearing down
             // `100.100.100.100/32` and `self_v4` (and while the TUN interface still exists).
+            self.systemd_resolved_handled = false;
             teardown_dns_with(&mut self.dns_if, run_resolvectl);
             teardown_openwrt_dnsmasq_at(&mut self.dnsmasq_files, reload_openwrt_dnsmasq);
             self.core.teardown_routes();

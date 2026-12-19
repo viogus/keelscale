@@ -4942,3 +4942,40 @@ async fn send_evidence_survives_cancellation() {
         }
     }
 }
+
+#[tokio::test]
+async fn m15_disable_reasserts_lan_sends_disallowed_and_blocks_cleanup_and_final_release() {
+    let r = rig().await;
+    r.map().await.unwrap();
+    assert!(r.client.policy().lan_sends_allowed());
+
+    // Simulate a racing `enable()` fast-path flipping `lan_sends_allowed = true` right before
+    // `policy_disabled` runs under the state mutex: `policy_disabled` must force it back to `false`
+    // atomically with `disabled = Some(...)`.
+    {
+        let mut st = r.client.state();
+        r.client.policy().set_lan_sends_allowed(true);
+        assert!(st.policy_disabled(DisableReason::OnlyTcp443, r.client.policy()));
+        assert!(
+            !r.client.policy().lan_sends_allowed(),
+            "policy_disabled must force lan_sends_allowed=false under the state lock"
+        );
+        // Even if `policy_disabled` is called again with the same reason after a stray flip, it
+        // still re-asserts `lan_sends_allowed = false`.
+        r.client.policy().set_lan_sends_allowed(true);
+        assert!(!st.policy_disabled(DisableReason::OnlyTcp443, r.client.policy()));
+        assert!(!r.client.policy().lan_sends_allowed());
+
+        // Even if `lan_sends_allowed` were true while `disabled.is_some()`, `cleanup_started` and
+        // `final_release_started` must refuse to claim any rules for LAN transmission.
+        r.client.policy().set_lan_sends_allowed(true);
+        let now = r.clock.now();
+        assert!(st.cleanup_started(false, r.client.policy(), now).is_empty());
+        assert!(st.final_release_started(r.client.policy(), now).is_empty());
+        r.client.policy().set_lan_sends_allowed(false);
+    }
+
+    assert_eq!(r.client.cleanup().await, 0);
+    assert_eq!(delete_requests(&r.router), 0);
+    r.shutdown().await;
+}

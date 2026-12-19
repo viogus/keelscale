@@ -81,11 +81,11 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         let (want_v6_suppress, want_v6_post_table_5266) = if need_v6_rpdb_guard {
             // When `lo` has `disable_ipv6=1`, IPv6 `RTN_BLACKHOLE`/`RTN_THROW` routes in `table
             // 5280` are rejected by `ip6_route_info_create` (`-ENODEV`), leaving `table 5280`
-            // without `/1` blackholes. We therefore enforce IPv6 exit isolation directly in RPDB
-            // (`5267 unreachable`), installing `5266 (lookup main suppress_prefixlength 0)` ONLY
-            // when `exit_node_allow_lan_access` is `true` so `allow_lan == false` drops 100% of
-            // non-fwmark, non-tailnet IPv6 packets even if another interface enables IPv6 later.
-            (false, routes.exit_node_allow_lan_access)
+            // without `/1` blackholes. Installing `5266 (lookup main suppress_prefixlength 0)`
+            // would leak every non-default (`/1..=/128`, including global `/64` SLAAC PIOs and
+            // rogue RA prefixes) past `5267 unreachable`, so `5266` MUST remain disabled (`false`)
+            // regardless of `exit_node_allow_lan_access`.
+            (false, false)
         } else {
             let sup = should_suppress_main_non_default(
                 effective_exit_v6 || need_v6_blackhole,
@@ -1905,7 +1905,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         let need_v6_blackhole = kernel_has_ipv6 && lo_has_ipv6;
         let need_v6_rpdb_guard = kernel_has_ipv6 && !lo_has_ipv6;
         let (want_v6_suppress, want_v6_post_table_5266) = if need_v6_rpdb_guard {
-            (false, routes.exit_node_allow_lan_access)
+            (false, false)
         } else {
             let sup = should_suppress_main_non_default(true, routes.exit_node_allow_lan_access);
             (sup, !sup)
@@ -2185,6 +2185,25 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 return Err(v4_err.err);
             }
         };
+
+        let mut keep_v4: Vec<(IpPrefix, RouteAction)> = v4_halves
+            .into_iter()
+            .map(|p| (IpPrefix::V4(p), RouteAction::Blackhole))
+            .collect();
+        for &net in &desired_throws {
+            keep_v4.push((IpPrefix::V4(net), RouteAction::Throw));
+        }
+        Self::route_prune_best_effort(&mut self.backend, IpFamily::V4, &keep_v4);
+        if need_v6_blackhole {
+            let mut keep_v6: Vec<(IpPrefix, RouteAction)> = [v6_low, v6_high]
+                .into_iter()
+                .map(|p| (IpPrefix::V6(p), RouteAction::Blackhole))
+                .collect();
+            for &net in &desired_throws_v6 {
+                keep_v6.push((IpPrefix::V6(net), RouteAction::Throw));
+            }
+            Self::route_prune_best_effort(&mut self.backend, IpFamily::V6, &keep_v6);
+        }
 
         self.apply_committed = true;
         self.v4_table_dirty = true;

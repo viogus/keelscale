@@ -32,6 +32,7 @@ const ROUTE_BIN: &str = "/sbin/route";
 const SCUTIL_BIN: &str = "/usr/sbin/scutil";
 /// SCDynamicStore DNS key owned by this fork.
 const DNS_KEY: &str = "State:/Network/Service/keelscale/DNS";
+const MACOS_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// macOS host-networking implementation.
 ///
@@ -185,13 +186,20 @@ pub(crate) fn scutil_set_script(
     script.push_str("d.init\n");
     script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
     if !match_domains.is_empty() {
+        let mut normalized = Vec::with_capacity(match_domains.len());
         for d in match_domains {
             if !valid_dns_name(d) {
                 return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
             }
+            let clean = d.trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() && !normalized.contains(&clean) {
+                normalized.push(clean);
+            }
         }
-        let domains = match_domains.join(" ");
-        script.push_str(&format!("d.add SupplementalMatchDomains * {domains}\n"));
+        if !normalized.is_empty() {
+            let domains = normalized.join(" ");
+            script.push_str(&format!("d.add SupplementalMatchDomains * {domains}\n"));
+        }
     }
     script.push_str(&format!("set {DNS_KEY}\n"));
     script.push_str("quit\n");
@@ -203,16 +211,51 @@ pub(crate) fn scutil_teardown_script() -> String {
     format!("open\nremove {DNS_KEY}\nquit\n")
 }
 
-/// Run `route(8)` with `argv`, returning `Err(Route)` on non-zero exit.
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+                std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(20)));
+            }
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("{label}: {e}"));
+            }
+        }
+    }
+}
+
+/// Run `route(8)` with `argv`, returning `Err(Route)` on non-zero exit or timeout.
 fn run_route(argv: &[String]) -> Result<(), HostNetError> {
-    let status = Command::new(ROUTE_BIN).args(argv).status()?;
+    let label = format!("{ROUTE_BIN} {}", argv.join(" "));
+    let child = Command::new(ROUTE_BIN)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status =
+        wait_child_with_timeout(child, &label, MACOS_CMD_TIMEOUT).map_err(HostNetError::Route)?;
     if status.success() {
         Ok(())
     } else {
-        Err(HostNetError::Route(format!(
-            "{ROUTE_BIN} {} exited with {status}",
-            argv.join(" ")
-        )))
+        Err(HostNetError::Route(format!("{label} exited with {status}")))
     }
 }
 
@@ -223,21 +266,100 @@ fn run_route_ignore(argv: &[String]) {
     }
 }
 
-/// Feed `script` to `scutil` on stdin, mapping failures to `Err(Dns)`.
+/// Feed `script` to `scutil` on stdin, mapping failures/timeouts to `Err(Dns)`.
 fn run_scutil(script: &str) -> Result<(), HostNetError> {
-    let mut child = Command::new(SCUTIL_BIN).stdin(Stdio::piped()).spawn()?;
-    child
+    let mut child = Command::new(SCUTIL_BIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Err(e) = child
         .stdin
         .take()
-        .ok_or_else(|| HostNetError::Dns("scutil stdin unavailable".to_owned()))?
-        .write_all(script.as_bytes())?;
-    let status = child.wait()?;
+        .ok_or_else(|| std::io::Error::other("scutil stdin unavailable"))
+        .and_then(|mut stdin| stdin.write_all(script.as_bytes()))
+    {
+        drop(child.kill());
+        drop(child.wait());
+        return Err(HostNetError::Dns(format!("write scutil stdin: {e}")));
+    }
+    let status =
+        wait_child_with_timeout(child, SCUTIL_BIN, MACOS_CMD_TIMEOUT).map_err(HostNetError::Dns)?;
     if status.success() {
         Ok(())
     } else {
         Err(HostNetError::Dns(format!(
             "{SCUTIL_BIN} exited with {status}"
         )))
+    }
+}
+
+impl MacOsHostNet {
+    fn reconcile_routes_with<F>(
+        &mut self,
+        if_name: &str,
+        desired: &[Ipv4Net],
+        desired_v6: &[Ipv6Net],
+        mut run: F,
+    ) -> Result<(), HostNetError>
+    where
+        F: FnMut(&[String]) -> Result<(), HostNetError>,
+    {
+        let rm_if = if self.if_name.is_empty() {
+            if_name.to_owned()
+        } else {
+            self.if_name.clone()
+        };
+        let same_if = rm_if == if_name;
+
+        // Add newly desired prefixes FIRST; only delete obsolete prefixes once every add succeeds
+        // so a partial `route add` failure rolls back cleanly without having torn down prior routes.
+        let mut added_this_call: Vec<Ipv4Net> = Vec::new();
+        for net in desired {
+            if same_if && self.installed_routes.contains(net) {
+                continue;
+            }
+            if let Err(e) = run(&route_add_argv(if_name, net)) {
+                for done in added_this_call.iter().rev() {
+                    drop(run(&route_del_argv(if_name, done)));
+                }
+                return Err(e);
+            }
+            added_this_call.push(*net);
+        }
+
+        let mut added_v6_this_call: Vec<Ipv6Net> = Vec::new();
+        for net6 in desired_v6 {
+            if same_if && self.installed_routes_v6.contains(net6) {
+                continue;
+            }
+            if let Err(e) = run(&route_add_argv_v6(if_name, net6)) {
+                for done6 in added_v6_this_call.iter().rev() {
+                    drop(run(&route_del_argv_v6(if_name, done6)));
+                }
+                for done in added_this_call.iter().rev() {
+                    drop(run(&route_del_argv(if_name, done)));
+                }
+                return Err(e);
+            }
+            added_v6_this_call.push(*net6);
+        }
+
+        for net in &self.installed_routes {
+            if !(same_if && desired.contains(net)) {
+                drop(run(&route_del_argv(&rm_if, net)));
+            }
+        }
+        for net6 in &self.installed_routes_v6 {
+            if !(same_if && desired_v6.contains(net6)) {
+                drop(run(&route_del_argv_v6(&rm_if, net6)));
+            }
+        }
+
+        self.installed_routes = desired.to_vec();
+        self.installed_routes_v6 = desired_v6.to_vec();
+        self.if_name = if_name.to_owned();
+        Ok(())
     }
 }
 
@@ -261,77 +383,7 @@ impl HostNet for MacOsHostNet {
         );
 
         let (desired, desired_v6) = plan_macos_routes(routes)?;
-        let desired = &desired;
-        let desired_v6 = &desired_v6;
-
-        // Remove prefixes no longer wanted (best-effort, on the old interface).
-        for net in &self.installed_routes {
-            if !desired.contains(net) {
-                run_route_ignore(&route_del_argv(&self.if_name, net));
-            }
-        }
-        for net6 in &self.installed_routes_v6 {
-            if !desired_v6.contains(net6) {
-                run_route_ignore(&route_del_argv_v6(&self.if_name, net6));
-            }
-        }
-        let mut kept: Vec<Ipv4Net> = self
-            .installed_routes
-            .iter()
-            .copied()
-            .filter(|n| desired.contains(n))
-            .collect();
-        let mut kept_v6: Vec<Ipv6Net> = self
-            .installed_routes_v6
-            .iter()
-            .copied()
-            .filter(|n| desired_v6.contains(n))
-            .collect();
-
-        // Add prefixes not already present; roll back THIS call on any failure.
-        let mut added_this_call: Vec<Ipv4Net> = Vec::new();
-        for net in desired {
-            if kept.contains(net) {
-                continue;
-            }
-            if let Err(e) = run_route(&route_add_argv(&routes.if_name, net)) {
-                for done in &added_this_call {
-                    run_route_ignore(&route_del_argv(&routes.if_name, done));
-                }
-                self.installed_routes = kept;
-                self.installed_routes_v6 = kept_v6;
-                self.if_name = routes.if_name.clone();
-                return Err(e);
-            }
-            added_this_call.push(*net);
-        }
-
-        let mut added_v6_this_call: Vec<Ipv6Net> = Vec::new();
-        for net6 in desired_v6 {
-            if kept_v6.contains(net6) {
-                continue;
-            }
-            if let Err(e) = run_route(&route_add_argv_v6(&routes.if_name, net6)) {
-                for done in &added_this_call {
-                    run_route_ignore(&route_del_argv(&routes.if_name, done));
-                }
-                for done6 in &added_v6_this_call {
-                    run_route_ignore(&route_del_argv_v6(&routes.if_name, done6));
-                }
-                self.installed_routes = kept;
-                self.installed_routes_v6 = kept_v6;
-                self.if_name = routes.if_name.clone();
-                return Err(e);
-            }
-            added_v6_this_call.push(*net6);
-        }
-
-        kept.extend(added_this_call);
-        kept_v6.extend(added_v6_this_call);
-        self.installed_routes = kept;
-        self.installed_routes_v6 = kept_v6;
-        self.if_name = routes.if_name.clone();
-        Ok(())
+        self.reconcile_routes_with(&routes.if_name, &desired, &desired_v6, run_route)
     }
 
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -374,6 +426,10 @@ impl HostNet for MacOsHostNet {
         run_scutil(&script)?;
         self.dns_set = true;
         Ok(())
+    }
+
+    fn dns_backend_active(&self) -> bool {
+        self.dns_set
     }
 
     fn teardown(&mut self) {
@@ -578,5 +634,39 @@ mod tests {
         let (v4, v6) = plan_macos_routes(&subnet_cfg).unwrap();
         assert_eq!(v4, vec!["100.64.0.0/10".parse().unwrap()]);
         assert!(v6.is_empty());
+    }
+
+    #[test]
+    fn m24_macos_dns_backend_active_and_add_before_delete_rollback() {
+        let mut net = MacOsHostNet::new();
+        assert!(
+            !net.dns_backend_active(),
+            "macOS dns_backend_active must reflect self.dns_set"
+        );
+
+        let r1: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let r2: Ipv4Net = "10.10.0.0/16".parse().unwrap();
+        let r3: Ipv4Net = "10.20.0.0/16".parse().unwrap();
+        net.reconcile_routes_with("utun9", &[r1, r2], &[], |_| Ok(()))
+            .unwrap();
+
+        let mut log = Vec::new();
+        let err = net.reconcile_routes_with("utun9", &[r1, r3], &[], |argv| {
+            log.push(argv.join(" "));
+            if argv[2] == "add" && argv[4] == "10.20.0.0/16" {
+                return Err(HostNetError::Route("add failed".to_owned()));
+            }
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert_eq!(log, vec!["-n -q add -inet 10.20.0.0/16 -interface utun9"]);
+        assert_eq!(net.installed_routes, vec![r1, r2]);
+
+        let script = scutil_set_script(
+            &[Ipv4Addr::new(100, 100, 100, 100)],
+            &["TS.NET.".to_owned(), "ts.net".to_owned()],
+        )
+        .unwrap();
+        assert!(script.contains("d.add SupplementalMatchDomains * ts.net\n"));
     }
 }

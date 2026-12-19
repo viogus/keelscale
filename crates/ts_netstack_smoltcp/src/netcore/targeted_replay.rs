@@ -12,17 +12,16 @@ use core::{
 };
 
 use smoltcp::{
-    iface::SocketHandle,
     socket::{tcp, udp},
     time::{Duration, Instant},
 };
 
 use crate::netcore::{
-    Command, Error, Netstack, Request, pipeline_metrics::Metric, registry::SocketKind,
+    Command, Error, Netstack, Request, SocketId, pipeline_metrics::Metric, registry::SocketKind,
 };
 
 const SWEEP_INTERVAL: Duration = Duration::from_millis(50);
-type Key = (SocketHandle, u64);
+type Key = SocketId;
 
 // The atomic bit and notification channel form a shared, deduplicated dirty set. There is no
 // stack pointer in a waker: late notifications are harmless and generation-checked by the map.
@@ -86,14 +85,8 @@ impl TargetedReplay {
     }
 }
 impl Netstack {
-    pub(super) fn enqueue_targeted(
-        &mut self,
-        req: Request,
-        generation: Option<u64>,
-    ) -> Result<(), Request> {
-        let (Some(handle), Some(generation), Some(replay)) =
-            (req.handle, generation, self.targeted_replay.as_mut())
-        else {
+    pub(super) fn enqueue_targeted(&mut self, req: Request) -> Result<(), Request> {
+        let (Some(id), Some(replay)) = (req.handle, self.targeted_replay.as_mut()) else {
             return Err(req);
         };
         let (rx, tx, kind) = match &req.command {
@@ -118,27 +111,24 @@ impl Netstack {
         self.metrics.record(Metric::ValidationLookups, 1);
         if !self
             .socket_registry
-            .get(&handle)
-            .is_some_and(|e| e.kind == kind && e.generation == generation)
+            .get(&id.slot)
+            .is_some_and(|e| e.kind == kind && e.generation == id.generation)
         {
             return Err(req);
         }
-        let queue = replay
-            .queues
-            .entry((handle, generation))
-            .or_insert_with(|| {
-                let signal = Arc::new(DirtyWake {
-                    key: (handle, generation),
-                    dirty: AtomicBool::new(false),
-                    tx: replay.tx.clone(),
-                });
-                Waiters {
-                    replaying: false,
-                    requests: VecDeque::new(),
-                    waker: Waker::from(signal.clone()),
-                    signal,
-                }
+        let queue = replay.queues.entry(id).or_insert_with(|| {
+            let signal = Arc::new(DirtyWake {
+                key: id,
+                dirty: AtomicBool::new(false),
+                tx: replay.tx.clone(),
             });
+            Waiters {
+                replaying: false,
+                requests: VecDeque::new(),
+                waker: Waker::from(signal.clone()),
+                signal,
+            }
+        });
         if queue.requests.is_empty() && !queue.replaying {
             replay.pending_queues += 1;
         }
@@ -155,7 +145,7 @@ impl Netstack {
                 .retain(|r| !(r.command.is_receive() && r.resp.is_disconnected()));
         }
         if kind == SocketKind::Tcp {
-            let socket = self.socket_set.get_mut::<tcp::Socket>(handle);
+            let socket = self.socket_set.get_mut::<tcp::Socket>(id.slot);
             if rx {
                 socket.register_recv_waker(&queue.waker);
             }
@@ -163,7 +153,7 @@ impl Netstack {
                 socket.register_send_waker(&queue.waker);
             }
         } else {
-            let socket = self.socket_set.get_mut::<udp::Socket>(handle);
+            let socket = self.socket_set.get_mut::<udp::Socket>(id.slot);
             if rx {
                 socket.register_recv_waker(&queue.waker);
             }
@@ -175,20 +165,16 @@ impl Netstack {
         Ok(())
     }
 
-    pub(super) fn remove_targeted_queue(&mut self, handle: SocketHandle) {
-        if let Some(replay) = &mut self.targeted_replay {
-            self.metrics.record(Metric::ValidationLookups, 1);
-            let Some(generation) = self.socket_registry.get(&handle).map(|e| e.generation) else {
-                return;
-            };
-            if let Some(queue) = replay.queues.remove(&(handle, generation)) {
-                if !queue.requests.is_empty() || queue.replaying {
-                    replay.pending_queues -= 1;
-                }
-                for req in queue.requests {
-                    if !(req.command.is_receive() && req.resp.is_disconnected()) {
-                        drop(req.resp.send(Error::missing_socket().into()));
-                    }
+    pub(super) fn remove_targeted_queue(&mut self, id: SocketId) {
+        if let Some(replay) = &mut self.targeted_replay
+            && let Some(queue) = replay.queues.remove(&id)
+        {
+            if !queue.requests.is_empty() || queue.replaying {
+                replay.pending_queues -= 1;
+            }
+            for req in queue.requests {
+                if !(req.command.is_receive() && req.resp.is_disconnected()) {
+                    drop(req.resp.send(Error::missing_socket().into()));
                 }
             }
         }
@@ -244,7 +230,7 @@ impl Netstack {
             if req.command.is_receive() && req.resp.is_disconnected() {
                 continue;
             }
-            if self.handle_gen(key.0) != Some(key.1) {
+            if self.handle_gen(key.slot) != Some(key.generation) {
                 drop(req.resp.send(Error::missing_socket().into()));
                 continue;
             }
@@ -263,12 +249,12 @@ impl Netstack {
             let completed = if matches!(
                 req.command,
                 Command::TcpStream(crate::netcore::tcp::stream::Command::Connect { .. })
-            ) && self.socket_matches::<tcp::Socket>(key.0)
+            ) && self.socket_matches::<tcp::Socket>(key)
                 && {
-                    let sock = self.socket_set.get::<tcp::Socket>(key.0);
+                    let sock = self.socket_set.get::<tcp::Socket>(key.slot);
                     sock.state() == tcp::State::Closed && !sock.can_recv()
                 } {
-                self.remove_socket(key.0);
+                self.remove_socket(key);
                 drop(req.resp.send(Error::missing_socket().into()));
                 true
             } else {
@@ -304,8 +290,8 @@ impl Netstack {
             self.metrics.record(Metric::ValidationLookups, 1);
             if self
                 .socket_registry
-                .get(&key.0)
-                .is_none_or(|e| e.generation != key.1)
+                .get(&key.slot)
+                .is_none_or(|e| e.generation != key.generation)
             {
                 replay.queues.remove(&key);
             }
@@ -352,7 +338,7 @@ mod tests {
 
     pub(super) fn request(
         stack: &mut Netstack,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         command: impl Into<Command>,
     ) -> flume::Receiver<Response> {
         let (resp, rx) = flume::bounded(1);
@@ -395,11 +381,11 @@ mod tests {
             }
         }
     }
-    pub(super) fn pair() -> (Netstack, PipeDev, SocketHandle, SocketHandle) {
+    pub(super) fn pair() -> (Netstack, PipeDev, SocketId, SocketId) {
         pair_with_buffer(64)
     }
 
-    pub(super) fn pair_with_buffer(size: usize) -> (Netstack, PipeDev, SocketHandle, SocketHandle) {
+    pub(super) fn pair_with_buffer(size: usize) -> (Netstack, PipeDev, SocketId, SocketId) {
         let mut stack = stack();
         stack.config.tcp_buffer_size = size;
         let mut dev = dev();
@@ -433,7 +419,7 @@ mod tests {
         assert_eq!(stack.targeted_replay.as_ref().unwrap().queues.len(), 1);
         pump(&mut stack, &mut dev, Instant::ZERO);
         let client = match connect.try_recv().unwrap() {
-            Response::TcpStream(stream::Response::Connected { handle }) => handle,
+            Response::TcpStream(stream::Response::Connected { handle, .. }) => handle,
             r => panic!("{r:?}"),
         };
         let server = match accept.try_recv().unwrap() {
@@ -489,7 +475,13 @@ mod tests {
         .try_recv()
         .unwrap();
         pump(&mut stack, &mut dev, Instant::from_millis(20));
-        assert_eq!(stack.socket_set.get::<tcp::Socket>(server).recv_queue(), 40);
+        assert_eq!(
+            stack
+                .socket_set
+                .get::<tcp::Socket>(server.slot)
+                .recv_queue(),
+            40
+        );
         // RX head is at offset 48 in a 64-byte ring: the first contiguous span is only 16.
         assert_recv(
             &request(
@@ -615,7 +607,7 @@ mod tests {
         )
         .try_recv()
         .unwrap();
-        assert!(!stack.socket_set.get::<tcp::Socket>(client).can_send());
+        assert!(!stack.socket_set.get::<tcp::Socket>(client.slot).can_send());
         let blocked = request(
             &mut stack,
             Some(client),
@@ -635,7 +627,13 @@ mod tests {
         assert_eq!(stack.metrics.counts().safety_net_completions, 0);
         assert_eq!(stack.metrics.counts().safety_net_sweeps, 0);
         assert_eq!(stack.metrics.counts().targeted_replay_completions, 2);
-        assert_eq!(stack.socket_set.get::<tcp::Socket>(server).recv_queue(), 64);
+        assert_eq!(
+            stack
+                .socket_set
+                .get::<tcp::Socket>(server.slot)
+                .recv_queue(),
+            64
+        );
     }
 
     #[test]
@@ -665,7 +663,7 @@ mod tests {
             Some(server),
             stream::Command::Recv { max_len: None },
         );
-        stack.socket_set.get_mut::<tcp::Socket>(client).abort();
+        stack.socket_set.get_mut::<tcp::Socket>(client.slot).abort();
         pump(&mut stack, &mut dev, Instant::ZERO);
         assert!(matches!(
             recv.try_recv(),
@@ -697,7 +695,7 @@ mod tests {
         assert_eq!(stack.metrics.counts().safety_net_sweeps, 0);
     }
 
-    pub(super) fn bind(stack: &mut Netstack, port: u16) -> SocketHandle {
+    pub(super) fn bind(stack: &mut Netstack, port: u16) -> SocketId {
         match request(
             stack,
             None,
@@ -716,13 +714,12 @@ mod tests {
     fn removal_answers_missing_socket_and_late_wake_cannot_cross_generation() {
         let mut stack = stack();
         let handle = bind(&mut stack, 1000);
-        let old_key = (handle, stack.handle_gen(handle).unwrap());
         let recv = request(
             &mut stack,
             Some(handle),
             crate::netcore::udp::Command::Recv { max_len: None },
         );
-        let old_waker = stack.targeted_replay.as_ref().unwrap().queues[&old_key]
+        let old_waker = stack.targeted_replay.as_ref().unwrap().queues[&handle]
             .waker
             .clone();
         request(
@@ -740,7 +737,7 @@ mod tests {
         ));
         assert_eq!(stack.targeted_replay.as_ref().unwrap().pending_queues, 0);
         let reused = bind(&mut stack, 1000);
-        assert_eq!(handle, reused);
+        assert_eq!(handle.slot, reused.slot);
         let new_recv = request(
             &mut stack,
             Some(reused),
@@ -760,7 +757,11 @@ mod tests {
             Some(handle),
             crate::netcore::udp::Command::Recv { max_len: None },
         );
-        stack.socket_registry.get_mut(&handle).unwrap().generation += 1;
+        stack
+            .socket_registry
+            .get_mut(&handle.slot)
+            .unwrap()
+            .generation += 1;
         stack.service_replay_deadline(Instant::from_millis(50));
         assert!(matches!(
             recv.try_recv(),
@@ -801,7 +802,7 @@ mod tests {
         // Deliberately replace the registered waker to simulate a missed smoltcp wake path.
         stack
             .socket_set
-            .get_mut::<tcp::Socket>(server)
+            .get_mut::<tcp::Socket>(server.slot)
             .register_recv_waker(Waker::noop());
         request(
             &mut stack,
@@ -955,7 +956,7 @@ mod driver_tests {
         );
         stack
             .socket_set
-            .get_mut::<tcp::Socket>(server)
+            .get_mut::<tcp::Socket>(server.slot)
             .register_recv_waker(Waker::noop());
         request(
             &mut stack,
@@ -1099,16 +1100,15 @@ mod driver_tests {
                 remote_endpoint: endpoint(80),
             },
         );
-        let handle = stack
+        let handle = *stack
             .targeted_replay
             .as_ref()
             .unwrap()
             .queues
             .keys()
             .next()
-            .unwrap()
-            .0;
-        stack.socket_set.get_mut::<tcp::Socket>(handle).abort();
+            .unwrap();
+        stack.socket_set.get_mut::<tcp::Socket>(handle.slot).abort();
         stack.pump_waiters();
         assert!(matches!(
             connect.try_recv(),
@@ -1118,7 +1118,7 @@ mod driver_tests {
         ));
         assert!(stack.targeted_replay.as_ref().unwrap().queues.is_empty());
         assert_eq!(stack.targeted_replay.as_ref().unwrap().pending_queues, 0);
-        assert!(stack.handle_gen(handle).is_none());
+        assert!(stack.handle_gen(handle.slot).is_none());
         assert_eq!(stack.metrics.counts().safety_net_sweeps, 0);
     }
 
@@ -1133,16 +1133,15 @@ mod driver_tests {
                 remote_endpoint: endpoint(80),
             },
         );
-        let handle = stack
+        let handle = *stack
             .targeted_replay
             .as_ref()
             .unwrap()
             .queues
             .keys()
             .next()
-            .unwrap()
-            .0;
-        let sock = stack.socket_set.get_mut::<tcp::Socket>(handle);
+            .unwrap();
+        let sock = stack.socket_set.get_mut::<tcp::Socket>(handle.slot);
         sock.register_recv_waker(Waker::noop());
         sock.register_send_waker(Waker::noop());
         sock.abort();

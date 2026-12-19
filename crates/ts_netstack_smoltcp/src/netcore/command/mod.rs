@@ -3,7 +3,8 @@
 use core::fmt::Debug;
 
 use flume::Sender;
-use smoltcp::iface::SocketHandle;
+
+use crate::netcore::SocketId;
 
 mod channel;
 mod error;
@@ -23,8 +24,8 @@ pub use request::{ChannelClosedError, request, request_blocking, request_nonbloc
 /// the relevant socket (if there is one) and a channel through which the netstack should
 /// respond to the request.
 pub struct Request {
-    /// Socket handle this message is associated with, if any.
-    pub handle: Option<SocketHandle>,
+    /// Generation-stamped socket handle this message is associated with, if any.
+    pub handle: Option<SocketId>,
     /// The command to run.
     pub command: Command,
     /// Oneshot response channel.
@@ -75,8 +76,8 @@ pub enum Response {
     /// This variant is never returned to the caller over the response channel, it is just
     /// used for signaling internally.
     WouldBlock {
-        /// The socket handle to retry against.
-        handle: Option<SocketHandle>,
+        /// The generation-stamped socket handle to retry against.
+        handle: Option<SocketId>,
         /// The command to retry.
         command: Command,
     },

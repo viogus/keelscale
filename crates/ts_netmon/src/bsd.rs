@@ -212,7 +212,12 @@ impl LinkMonitor for BsdLinkMonitor {
                     }
                     let mut guard = tokio::select! {
                         biased;
-                        _ = shutdown.changed() => break,
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
                         res = async_fd.readable() => match res {
                             Ok(g) => g,
                             Err(e) => {

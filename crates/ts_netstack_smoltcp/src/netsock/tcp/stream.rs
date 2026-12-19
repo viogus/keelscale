@@ -3,7 +3,7 @@ use core::{
     net::SocketAddr,
 };
 
-use crate::netcore::{DisplayExt, HasChannel, Response, smoltcp::iface::SocketHandle, tcp};
+use crate::netcore::{DisplayExt, HasChannel, Response, SocketId, tcp};
 use bytes::Bytes;
 
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -12,7 +12,7 @@ type PinBoxFut<T> = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Se
 /// A TCP stream.
 pub struct TcpStream {
     sender: crate::netcore::Channel,
-    handle: SocketHandle,
+    handle: SocketId,
 
     local: SocketAddr,
     remote: SocketAddr,
@@ -36,7 +36,7 @@ pub struct TcpStream {
 impl TcpStream {
     pub(crate) const fn new(
         sender: crate::netcore::Channel,
-        handle: SocketHandle,
+        handle: SocketId,
         remote: SocketAddr,
         local: SocketAddr,
     ) -> Self {
@@ -212,15 +212,11 @@ impl TcpStream {
     ) -> core::task::Poll<std::io::Result<usize>> {
         use crate::netcore::HasChannel;
 
-        // Callers must pass a non-empty buffer: an `Ok(0)` return is `AsyncRead`'s EOF signal, so
-        // returning it while `read_remainder` still holds bytes (which a zero-length `buf` would
-        // force) would silently truncate the stream. Every in-tree caller passes a non-empty buffer;
-        // this guards the invariant for the public type so a zero-length read can't be mistaken for
-        // EOF-with-data-pending. `tokio`/`futures-io` themselves never poll a read with an empty buf.
-        debug_assert!(
-            !buf.is_empty() || self.read_remainder.is_none(),
-            "poll_read called with an empty buffer while bytes are buffered — Ok(0) would look like EOF"
-        );
+        // A zero-length read buffer must resolve immediately with `Ok(0)` without consuming
+        // stashed bytes or issuing an endless 0-byte `Recv` to `Netstack`.
+        if buf.is_empty() {
+            return core::task::Poll::Ready(Ok(0));
+        }
 
         // Copy up to `buf.len()` bytes out of `data` into `buf`, returning `(written, remainder)`
         // where `remainder` is the unwritten tail (empty if it all fit). `Bytes::split_to` is a
@@ -239,6 +235,10 @@ impl TcpStream {
                 self.read_remainder = Some(tail);
             }
             return core::task::Poll::Ready(Ok(n));
+        }
+
+        if buf.is_empty() && self.write_fut.is_none() {
+            return core::task::Poll::Ready(Ok(0));
         }
 
         let handle = self.handle;
@@ -280,10 +280,9 @@ impl TcpStream {
                 }
 
                 Some(x) => {
-                    let poll_result = x.as_mut().poll(cx);
-                    let ret = core::task::ready!(poll_result)?;
-
+                    let poll_result = core::task::ready!(x.as_mut().poll(cx));
                     self.read_fut.take();
+                    let ret = poll_result?;
 
                     // Copy what fits into the CURRENT buffer (which the caller may have shrunk since
                     // the `Recv` was issued at `cap`); stash any tail. A whole-`ret` copy would panic
@@ -306,6 +305,10 @@ impl TcpStream {
         buf: &[u8],
     ) -> core::task::Poll<std::io::Result<usize>> {
         use crate::netcore::HasChannel;
+
+        if buf.is_empty() && self.write_fut.is_none() {
+            return core::task::Poll::Ready(Ok(0));
+        }
 
         let handle = self.handle;
 
@@ -340,10 +343,9 @@ impl TcpStream {
                 }
 
                 Some(x) => {
-                    let poll_result = x.as_mut().poll(cx);
-                    let ret = core::task::ready!(poll_result)?;
-
+                    let poll_result = core::task::ready!(x.as_mut().poll(cx));
                     self.write_fut.take();
+                    let ret = poll_result?;
 
                     break core::task::Poll::Ready(Ok(ret));
                 }
@@ -478,17 +480,13 @@ impl futures_io::AsyncWrite for TcpStream {
 mod reaped_socket_mapping_tests {
     use core::net::SocketAddr;
 
-    use crate::netcore::{HasChannel, Netstack, smoltcp::iface::SocketHandle, udp};
+    use crate::netcore::{HasChannel, Netstack, SocketId, udp};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::TcpStream;
 
     /// Spawn a real netstack on a background thread that continuously processes commands, and return
-    /// a `TcpStream` wired to a freed `SocketHandle`. The handle comes from a UDP bind that is then
-    /// closed, so its slot is empty: every TCP command the stream issues for it hits
-    /// `get_socket_mut!`'s existence check (which fails) and is answered `missing_socket` — exactly
-    /// the post-reap (tsr-9ue) state seen from the consumer's side. The driver thread answers the
-    /// stream's async `Recv`/`Send` so the awaited future actually resolves.
+    /// a `TcpStream` wired to a freed `SocketId`.
     fn stream_over_reaped_handle() -> TcpStream {
         let mut stack = Netstack::new(
             crate::netcore::Config::default(),
@@ -496,26 +494,25 @@ mod reaped_socket_mapping_tests {
         );
         let chan = stack.command_channel();
 
-        // Drive the stack from a background thread so EVERY command (the setup bind/close AND the
-        // stream's later async `Recv`/`Send`) is answered. `request_blocking` below blocks on its
-        // response, so the driver must already be running or it would deadlock.
         std::thread::spawn(move || {
             while let Ok(cmd) = stack.wait_for_cmd_blocking(None) {
                 stack.process_one_cmd(cmd);
             }
         });
 
-        // A real handle value from a UDP bind (answered by the driver thread)...
-        let handle: SocketHandle = match chan
+        let handle: SocketId = match chan
             .request_blocking(
                 None,
                 udp::Command::Bind {
-                    endpoint: SocketAddr::from(([127, 0, 0, 1], 9200)),
+                    endpoint: SocketAddr::from(([127, 0, 0, 1], 0)),
                 },
             )
             .expect("channel open")
         {
-            crate::netcore::Response::Udp(udp::Response::Bound { handle, .. }) => handle,
+            crate::netcore::Response::Udp(udp::Response::Bound { handle, local }) => {
+                assert!(local.port() >= 49152, "ephemeral UDP port must be >= 49152");
+                handle
+            }
             other => panic!("expected Bound, got {other:?}"),
         };
         // ...then close it so the slot is freed: the handle now refers to nothing — the reaped state
@@ -558,5 +555,14 @@ mod reaped_socket_mapping_tests {
             std::io::ErrorKind::ConnectionReset,
             "writing to a reaped socket must surface as ConnectionReset"
         );
+        // [M-19] Re-polling write after an error must NOT panic on a completed future, and 0-byte
+        // reads/writes must resolve cleanly without livelocking.
+        let err2 = stream
+            .write(b"second-write-after-error")
+            .await
+            .expect_err("second write to a reaped socket must also error without panic");
+        assert_eq!(err2.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(stream.read(&mut []).await.expect("0-byte read"), 0);
+        assert_eq!(stream.write(&[]).await.expect("0-byte write"), 0);
     }
 }

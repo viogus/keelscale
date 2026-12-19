@@ -499,8 +499,8 @@ fn tsmp_body4(b: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])> {
 
     // Go `q.subofs = int((b[0] & 0x0F) << 2)` — the IHL, in 4-byte words.
     let subofs = usize::from(b[0] & 0x0f) * 4;
-    if subofs > length {
-        // Next-proto starts beyond the end of the packet.
+    if subofs < IP4_HEADER_LEN || subofs > length {
+        // Bogus IHL (< 20 bytes) or next-proto starts beyond the end of the packet (`[M-20]`).
         return None;
     }
 
@@ -513,9 +513,9 @@ fn tsmp_body4(b: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])> {
         return None;
     }
 
-    // Go measures the sub-header against the rest of the *buffer* (`sub := b[q.subofs:]`) but slices
-    // the payload against the IP length (`Payload()` is `b[dataofs:length]`); keep both.
-    if b.len() - subofs < MIN_TSMP_SIZE {
+    // Measure the sub-header strictly against the IPv4 Total Length (`length`), NOT `b.len()`, so
+    // trailing WireGuard AEAD zero-padding cannot satisfy `MIN_TSMP_SIZE` on a truncated header.
+    if length - subofs < MIN_TSMP_SIZE {
         return None;
     }
 
@@ -547,7 +547,7 @@ fn tsmp_body6(b: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])> {
         return None;
     }
 
-    if b.len() - IP6_HEADER_LEN < MIN_TSMP_SIZE {
+    if length - IP6_HEADER_LEN < MIN_TSMP_SIZE {
         return None;
     }
 
@@ -1314,5 +1314,31 @@ mod tests {
                 .reason,
             RejectReason(b'Z'),
         );
+    }
+
+    #[test]
+    fn m20_tsmp_body_rejects_short_ihl_and_ignores_trailing_wireguard_padding() {
+        let valid = acl_reject().marshal().expect("marshals");
+
+        // 1. Bogus IHL = 2 (8 bytes < 20-byte IPv4 header) must be rejected, never reading IPv4
+        //    header bytes as TSMP body.
+        let mut short_ihl = valid.clone();
+        short_ihl[0] = 0x42;
+        assert!(tsmp_body(&short_ihl).is_none());
+
+        // 2. IPv4 Total Length = 22 (only 2 bytes of TSMP body < MIN_TSMP_SIZE=7), padded out to
+        //    48 bytes by WireGuard 16-byte AEAD padding: must return `None` instead of passing due
+        //    to trailing padding.
+        let mut short_v4 = valid;
+        short_v4[2..4].copy_from_slice(&22u16.to_be_bytes());
+        short_v4.resize(48, 0);
+        assert!(tsmp_body(&short_v4).is_none());
+
+        // 3. IPv6 Payload Length = 4 (< MIN_TSMP_SIZE=7), padded out to 64 bytes: must return `None`.
+        let mut short_v6 = alloc::vec![0u8; 64];
+        short_v6[0] = 0x60;
+        short_v6[4..6].copy_from_slice(&4u16.to_be_bytes());
+        short_v6[6] = IP_PROTO_TSMP;
+        assert!(tsmp_body(&short_v6).is_none());
     }
 }

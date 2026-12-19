@@ -1,10 +1,10 @@
 use alloc::vec;
 
 use bytes::Bytes;
-use smoltcp::{iface::SocketHandle, socket::raw};
+use smoltcp::socket::raw;
 
 use crate::netcore::{
-    Netstack, Response,
+    Netstack, Response, SocketId,
     command::Error,
     raw::{Command as RawSocketCommand, Response as RawSocketResponse},
 };
@@ -15,7 +15,7 @@ impl Netstack {
     pub(crate) fn process_raw(
         &mut self,
         raw: RawSocketCommand,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
     ) -> Response {
         match raw {
             RawSocketCommand::Open {
@@ -211,7 +211,10 @@ mod tests {
             Response::Udp(crate::netcore::command::udp::Response::Bound { handle, .. }) => handle,
             other => panic!("expected Bound, got {other:?}"),
         };
-        assert_eq!(udp_handle, raw_handle, "the freed raw slot must be reused");
+        assert_eq!(
+            udp_handle.slot, raw_handle.slot,
+            "the freed raw slot must be reused"
+        );
 
         assert!(matches!(
             stack.process_raw(RawSocketCommand::Close, Some(raw_handle)),
@@ -220,7 +223,7 @@ mod tests {
         assert!(
             stack
                 .socket_set
-                .get::<smoltcp::socket::udp::Socket>(udp_handle)
+                .get::<smoltcp::socket::udp::Socket>(udp_handle.slot)
                 .is_open(),
             "a stale raw Close must not remove the replacement UDP socket"
         );

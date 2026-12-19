@@ -21,6 +21,7 @@ pub enum MessageType {
 
 /// A message header (3 bytes).
 #[derive(Copy, Clone, Debug, TryFromBytes, IntoBytes, KnownLayout, Immutable)]
+#[repr(C)]
 pub struct Header {
     /// The type of the message.
     pub typ: MessageType,

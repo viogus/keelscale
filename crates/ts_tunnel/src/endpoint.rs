@@ -615,6 +615,9 @@ impl Peer {
     fn recv(
         &mut self,
         endpoint: &mut EndpointState,
+        from: Option<PeerId>,
+        handshakes_processed: &mut usize,
+        max_handshakes: usize,
         session_id: SessionId,
         mut packets: Vec<PacketMut>,
         out: &mut RecvResult,
@@ -628,7 +631,14 @@ impl Peer {
             }
             Ok(Message::TransportDataHeader(_)) => true,
             Ok(Message::HandshakeResponse(resp)) => {
-                self.recv_handshake_response(endpoint, resp, out);
+                self.recv_handshake_response(
+                    endpoint,
+                    from,
+                    handshakes_processed,
+                    max_handshakes,
+                    resp,
+                    out,
+                );
                 false
             }
             Ok(Message::CookieReply(resp)) => {
@@ -664,15 +674,53 @@ impl Peer {
     fn recv_handshake_response(
         &mut self,
         endpoint: &mut EndpointState,
+        from: Option<PeerId>,
+        handshakes_processed: &mut usize,
+        max_handshakes: usize,
         packet: &HandshakeResponse,
         out: &mut RecvResult,
     ) {
-        let Some(session) = self.handshake.finish(
-            packet,
-            &self.config.psk,
-            &endpoint.my_cookie,
-            Instant::now(),
-        ) else {
+        // Count every arriving `HandshakeResponse` toward handshake queue load and enforce the
+        // shared per-batch X25519 ceiling + `mac1` + under-load `mac2` cookie verification before
+        // running Diffie-Hellman in `handshake.finish` (`[M-13]`).
+        let now = Instant::now();
+        let under_load = endpoint.load.record_initiation(now);
+        if *handshakes_processed >= max_handshakes {
+            return;
+        }
+        *handshakes_processed += 1;
+
+        if !endpoint.my_cookie.verify_macs(packet.as_bytes()) {
+            tracing::trace!("dropping handshake response with an invalid mac1");
+            return;
+        }
+        if under_load && let Some(from) = from {
+            let binding = cookie_binding(from);
+            if !endpoint
+                .cookies
+                .check_mac2(packet.as_bytes(), &binding, now)
+            {
+                if let Some(reply) = endpoint.cookies.create_reply(
+                    packet.as_bytes(),
+                    packet.sender_id,
+                    &binding,
+                    now,
+                ) {
+                    tracing::debug!(
+                        peer_id = ?from,
+                        "under load: answering a handshake response with a cookie"
+                    );
+                    out.queue_to_peer(from)
+                        .push(PacketMut::from(reply.as_bytes()));
+                }
+                return;
+            }
+        }
+
+        let Some(session) =
+            self.handshake
+                .finish(packet, &self.config.psk, &endpoint.my_cookie, now)
+        else {
             tracing::debug!("handshake response failed to complete");
             return;
         };
@@ -1340,11 +1388,14 @@ impl Endpoint {
         let mut ret = RecvResult::default();
         let mut handshakes: Vec<PacketMut> = Vec::new();
         // Fast path: almost all high-throughput batches carry packets for a single WireGuard
-        // `SessionId`, avoiding a `HashMap` allocation until a second distinct session appears.
+        // `SessionId`, avoiding an extra `Vec` allocation until a second distinct session appears;
+        // `Many` uses an insertion-ordered `Vec` rather than `HashMap` so multi-session batches
+        // crossing a rekey activation never process the new session out of wire order and evict
+        // `recv_prev` ahead of trailing packets on the retiring session (`[L-06]`).
         enum SessionBuckets {
             Empty,
             Single(SessionId, Vec<PacketMut>),
-            Many(HashMap<SessionId, Vec<PacketMut>>),
+            Many(Vec<(SessionId, Vec<PacketMut>)>),
         }
         impl SessionBuckets {
             fn push(&mut self, id: SessionId, packet: PacketMut) {
@@ -1361,13 +1412,17 @@ impl Endpoint {
                         let Self::Single(existing, v) = std::mem::replace(self, Self::Empty) else {
                             unreachable!()
                         };
-                        let mut map = HashMap::with_capacity(4);
-                        map.insert(existing, v);
-                        map.entry(id).or_default().push(packet);
-                        *self = Self::Many(map);
+                        let mut list = Vec::with_capacity(4);
+                        list.push((existing, v));
+                        list.push((id, vec![packet]));
+                        *self = Self::Many(list);
                     }
-                    Self::Many(map) => {
-                        map.entry(id).or_default().push(packet);
+                    Self::Many(list) => {
+                        if let Some((_, bucket)) = list.iter_mut().find(|(sid, _)| *sid == id) {
+                            bucket.push(packet);
+                        } else {
+                            list.push((id, vec![packet]));
+                        }
                     }
                 }
             }
@@ -1394,39 +1449,50 @@ impl Endpoint {
 
         const MAX_HANDSHAKES_PER_RECV_BATCH: usize = 16;
         let now_batch = Instant::now();
-        for (idx, packet) in handshakes.into_iter().enumerate() {
-            if idx >= MAX_HANDSHAKES_PER_RECV_BATCH {
+        let mut handshakes_processed = 0usize;
+        for packet in handshakes {
+            if handshakes_processed >= MAX_HANDSHAKES_PER_RECV_BATCH {
                 // Still register the flood packet toward `under_load` cookie mode while bounding
                 // synchronous X25519 work per `recv_from` call (`[M-11]`).
                 let _ = self.state.load.record_initiation(now_batch);
                 continue;
             }
+            handshakes_processed += 1;
             self.process_one_handshake(from, packet, &mut ret);
         }
 
-        let mut dispatch_session = |session_id: SessionId, packets: Vec<PacketMut>| {
-            let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                tracing::debug!(?session_id, "session not found");
-                return;
-            };
-            let Some(peer) = self.peers.get_mut(peer_id) else {
-                tracing::warn!(?peer_id, "no peer found");
-                return;
-            };
+        let mut dispatch_session =
+            |session_id: SessionId, packets: Vec<PacketMut>, hs_used: &mut usize| {
+                let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
+                    tracing::debug!(?session_id, "session not found");
+                    return;
+                };
+                let Some(peer) = self.peers.get_mut(peer_id) else {
+                    tracing::warn!(?peer_id, "no peer found");
+                    return;
+                };
 
-            peer.recv(&mut self.state, session_id, packets, &mut ret);
-        };
+                peer.recv(
+                    &mut self.state,
+                    from,
+                    hs_used,
+                    MAX_HANDSHAKES_PER_RECV_BATCH,
+                    session_id,
+                    packets,
+                    &mut ret,
+                );
+            };
 
         match packets_by_session {
             SessionBuckets::Empty => {}
             SessionBuckets::Single(session_id, packets) => {
                 tracing::trace!(n = 1, "processing packets");
-                dispatch_session(session_id, packets);
+                dispatch_session(session_id, packets, &mut handshakes_processed);
             }
-            SessionBuckets::Many(map) => {
-                tracing::trace!(n = map.len(), "processing packets");
-                for (session_id, packets) in map {
-                    dispatch_session(session_id, packets);
+            SessionBuckets::Many(list) => {
+                tracing::trace!(n = list.len(), "processing packets");
+                for (session_id, packets) in list {
+                    dispatch_session(session_id, packets, &mut handshakes_processed);
                 }
             }
         }

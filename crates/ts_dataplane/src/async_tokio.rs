@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    ops::DerefMut,
+    ops::{Deref, DerefMut},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -389,8 +389,24 @@ impl DataPlane {
         if changed {
             self.cached_next_event_ns
                 .store(encode_next_event(core.sync.next_event()), Ordering::Release);
+            drop(core);
+            self.transports_changed.notify_one();
         }
         changed
+    }
+
+    /// Remove a retired underlay transport queue from `core_state`.
+    pub async fn remove_underlay_transport(&self, id: UnderlayTransportId) {
+        let removed = self
+            .core_state
+            .lock()
+            .await
+            .underlay_transports
+            .remove(&id)
+            .is_some();
+        if removed {
+            self.transports_changed.notify_one();
+        }
     }
 
     /// Allocate a new underlay transport.
@@ -413,7 +429,7 @@ impl DataPlane {
             rest.underlay_transports.insert(id, tx);
         }
 
-        self.transports_changed.notify_waiters();
+        self.transports_changed.notify_one();
 
         (id, rx, self.underlay_down.clone())
     }
@@ -434,7 +450,7 @@ impl DataPlane {
             rest.overlay_transports.insert(id, tx);
         }
 
-        self.transports_changed.notify_waiters();
+        self.transports_changed.notify_one();
 
         (id, self.overlay_up.clone(), rx)
     }
@@ -487,12 +503,13 @@ impl DataPlane {
                 notify_waiters = true;
             }
         }
-        // Store the refreshed deadline before notifying waiters so a woken `step()` never
-        // observes a stale cached deadline and misses the notification.
+        // Store the refreshed deadline before notifying `step()` so a woken task never observes a
+        // stale cached deadline and misses the stored permit (`[M-22]`).
         self.cached_next_event_ns
             .store(encode_next_event(core.sync.next_event()), Ordering::Release);
+        drop(core);
         if notify_waiters {
-            self.transports_changed.notify_waiters();
+            self.transports_changed.notify_one();
         }
     }
 
@@ -760,13 +777,37 @@ impl DataPlane {
     /// Primarily intended for mutating the routing tables.
     ///
     /// The returned value is a mutex guard, so limit how long it's held.
-    pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> {
+    pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> + '_ {
+        struct InnerGuard<'a> {
+            guard: tokio::sync::MappedMutexGuard<'a, crate::DataPlane>,
+            notify: &'a tokio::sync::Notify,
+        }
+        impl Deref for InnerGuard<'_> {
+            type Target = crate::DataPlane;
+            fn deref(&self) -> &Self::Target {
+                &self.guard
+            }
+        }
+        impl DerefMut for InnerGuard<'_> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.guard
+            }
+        }
+        impl Drop for InnerGuard<'_> {
+            fn drop(&mut self) {
+                self.notify.notify_one();
+            }
+        }
+
         let core = self.core_state.lock().await;
         // Caller may mutate timers/peers through `&mut DataPlane`, so invalidate the lock-free
-        // next-event cache while `core_state` is held.
+        // next-event cache while `core_state` is held and wake a sleeping `step()` on drop (`[M-22]`).
         self.cached_next_event_ns
             .store(NEXT_EVENT_INVALID, Ordering::Release);
-        tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
+        InnerGuard {
+            guard: tokio::sync::MutexGuard::map(core, |x| &mut x.sync),
+            notify: &self.transports_changed,
+        }
     }
 
     /// Lock-free handle to the total inbound ACL packet-drop counter.

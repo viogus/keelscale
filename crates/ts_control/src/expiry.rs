@@ -160,6 +160,12 @@ impl ExpiryManager {
         self.clock_delta
     }
 
+    /// Prune memoized `previously_expired` entries for peers that are
+    /// no longer present in the live peer database (`[M-08]`).
+    pub fn retain_peers(&mut self, mut keep: impl FnMut(&StableId) -> bool) {
+        self.previously_expired.retain(|id, _| keep(id));
+    }
+
     /// The stored local-to-control clock offset (Go `clockDelta`). Zero when control's clock is
     /// within [`MIN_CLOCK_DELTA_SECS`] of this node's, or before any `ControlTime` has arrived.
     #[must_use]
@@ -336,6 +342,14 @@ impl ExpiryManager {
         }
 
         let next = next?;
+        // Convert control-time `next` back to local wall-clock time when the local clock lags
+        // behind control (`clock_delta > 0`), so `next - local_now` fires on time rather than late
+        // by `clock_delta` (`[M-08]`). When `clock_delta <= 0`, preserve upstream Go's floor check.
+        let next = if self.clock_delta > TimeDelta::zero() {
+            next.checked_sub_signed(self.clock_delta)?
+        } else {
+            next
+        };
         if next < local_now {
             // The local clock is ahead of control's: `next` is a real future control-time but a
             // past local time. Push it out so a timer built from it does not fire immediately.
@@ -703,5 +717,26 @@ mod tests {
             em.next_peer_expiry([&p], None, t1),
             Some(t1 + TimeDelta::minutes(10))
         );
+    }
+
+    #[test]
+    fn m08_next_peer_expiry_subtracts_positive_clock_delta_and_retain_peers_prunes() {
+        let mut em = ExpiryManager::new();
+        let t0 = now();
+        // Local clock is 1 hour BEHIND control (`clock_delta = +1h`).
+        em.on_control_time(t0 + TimeDelta::hours(1), t0);
+        // Peer expires in 5 minutes according to control (`t0 + 1h05m` control-time == `t0 + 5m` local-time).
+        let p = peer("lagging", 1, Some(t0 + TimeDelta::minutes(65)));
+        assert_eq!(
+            em.next_peer_expiry([&p], None, t0),
+            Some(t0 + TimeDelta::minutes(5)),
+            "[M-08] positive clock_delta must convert control-time expiry to local wall-clock time"
+        );
+
+        let expired_p = peer("gone", 2, Some(t0 + TimeDelta::minutes(30)));
+        assert!(em.flag_expired_peer(&expired_p, t0).is_some());
+        assert_eq!(em.previously_expired.len(), 1);
+        em.retain_peers(|id| id.0 != "gone");
+        assert!(em.previously_expired.is_empty());
     }
 }

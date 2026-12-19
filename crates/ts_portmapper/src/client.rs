@@ -679,7 +679,7 @@ impl<T: PxpTransport + 'static> Client<T> {
     pub fn disable(&self, why: DisableReason) {
         self.inner.policy.set_lan_sends_allowed(false);
         let mut st = self.state();
-        if !st.policy_disabled(why) {
+        if !st.policy_disabled(why, &self.inner.policy) {
             return;
         }
         self.publish(&mut st);

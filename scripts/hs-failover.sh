@@ -668,7 +668,7 @@ cmd_failback() {
   done
 
   run_root "$src" 'command -v sqlite3 >/dev/null' || die "sqlite3 missing on $src"
-  run_root "$PRIMARY_HOST" "command -v sqlite3 >/dev/null && test -x /usr/bin/headscale && test -r '${tls_cert}' && test -r '${tls_key}' && test -r /var/lib/headscale/noise_private.key" || die "headscale binary/certs/noise_private.key check failed on $PRIMARY_HOST"
+  run_root "$PRIMARY_HOST" "command -v sqlite3 >/dev/null && test -x /usr/bin/headscale && test -r \"${tls_cert}\" && test -r \"${tls_key}\" && test -r /var/lib/headscale/noise_private.key" || die "headscale binary/certs/noise_private.key check failed on $PRIMARY_HOST"
 
   local db_ok nodes_cnt cf_now
   db_ok=$(run_root "$src" 'sqlite3 /var/lib/headscale/db.sqlite "PRAGMA quick_check;"' 2>/dev/null || echo "err")
@@ -817,10 +817,10 @@ cmd_failback() {
     tar -tzf /var/run/hs-failback-stage/hs-failback-cfg.tgz > /var/run/hs-failback-stage/cfg.list
     tar -tvzf /var/run/hs-failback-stage/hs-failback-cfg.tgz > /var/run/hs-failback-stage/cfg.vlist
     [ -s /var/run/hs-failback-stage/cfg.list ] && [ -s /var/run/hs-failback-stage/cfg.vlist ]
-    _rc=0; grep -Eqv '^(config\\.yaml|acl\\.hujson|derp\\.yaml|policies(/([A-Za-z0-9._-]+)?)?)\$' /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
-    _rc=0; grep -Eq '(^/|(^|/)\\.\\.(/|\$))' /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
-    _rc=0; grep -Eqv '^[-d]' /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
-    _rc=0; grep -Eq ' (->|link to) ' /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eqv \"^(config\\\\.yaml|acl\\\\.hujson|derp\\\\.yaml|policies(/([A-Za-z0-9._-]+)?)?)\\\$\" /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eq \"(^/|(^|/)\\\\.\\\\.(/|\\\$))\" /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eqv \"^[-d]\" /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
+    _rc=0; grep -Eq \" (->|link to) \" /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
     mkdir -m 0700 /var/run/hs-failback-stage/unpack
     tar -o -C /var/run/hs-failback-stage/unpack -xzf /var/run/hs-failback-stage/hs-failback-cfg.tgz
     [ -z \"\$(find /var/run/hs-failback-stage/unpack -type l)\" ]

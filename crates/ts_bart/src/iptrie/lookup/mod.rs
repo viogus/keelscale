@@ -15,6 +15,7 @@ pub fn lookup_prefix_exact<N>(mut node: &N, prefix: ipnet::IpNet) -> Option<&N::
 where
     N: StrideOps,
 {
+    let prefix = prefix.trunc();
     let (last_octet_plus_one, last_bits) = util::stride_count_and_overflow(&prefix);
 
     for (depth, &octet) in util::ip_octets(&prefix.addr()).iter().enumerate() {
@@ -205,7 +206,8 @@ where
                     break;
                 }
 
-                let fringe_prefix = ipnet::IpNet::new_assert(prefix.addr(), fringe_prefix_len as _);
+                let fringe_prefix =
+                    ipnet::IpNet::new_assert(prefix.addr(), fringe_prefix_len as _).trunc();
                 return Some((fringe_prefix, val));
             }
         }
@@ -226,7 +228,7 @@ where
             continue;
         };
 
-        let lpm_prefix = ipnet::IpNet::new_assert(prefix.addr(), top.prefix_bits(depth));
+        let lpm_prefix = ipnet::IpNet::new_assert(prefix.addr(), top.prefix_bits(depth)).trunc();
         return Some((lpm_prefix, val));
     }
 
@@ -294,5 +296,29 @@ mod test {
             lookup_prefix_lpm(&node, crate::pfx!("10.20.0.0/16")),
             "an equal-length leaf containing the query address is the LPM"
         );
+    }
+
+    #[test]
+    fn m25_lpm_and_exact_truncate_returned_and_queried_host_bits() {
+        let mut node = DefaultNode::EMPTY;
+        iptrie::insert(&mut node, crate::pfx!("10.20.0.0/16"), 16u32);
+        // Second child under `10.x` splits the leaf so `10.20.0.0/16` becomes a `Child::Fringe`!
+        iptrie::insert(&mut node, crate::pfx!("10.16.0.0/12"), 12u32);
+
+        // Fringe hit (`/16` on query `10.20.3.0/24`) must return truncated `10.20.0.0/16`, NOT `10.20.3.0/16`!
+        let (fringe_net, &v1) = lookup_prefix_lpm(&node, crate::pfx!("10.20.3.0/24")).unwrap();
+        assert_eq!(v1, 16u32);
+        assert_eq!(fringe_net, crate::pfx!("10.20.0.0/16"));
+        assert_eq!(fringe_net.addr(), fringe_net.network());
+
+        // Stride-table hit (`/12` on query `10.19.3.0/24`) must return truncated `10.16.0.0/12`, NOT `10.19.3.0/12`!
+        let (lpm_net, &v2) = lookup_prefix_lpm(&node, crate::pfx!("10.19.3.0/24")).unwrap();
+        assert_eq!(v2, 12u32);
+        assert_eq!(lpm_net, crate::pfx!("10.16.0.0/12"));
+        assert_eq!(lpm_net.addr(), lpm_net.network());
+
+        // Exact lookup with un-truncated host bits (`10.19.3.7/12`) must match `10.16.0.0/12`.
+        let non_trunc: ipnet::IpNet = "10.19.3.7/12".parse().unwrap();
+        assert_eq!(lookup_prefix_exact(&node, non_trunc), Some(&12u32));
     }
 }

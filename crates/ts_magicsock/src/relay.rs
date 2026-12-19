@@ -205,6 +205,10 @@ pub(crate) struct RelayPath {
     /// addresses, and only the one that challenged us is known to be live. It is also what the
     /// outstanding handshake is *bound* to — see [`binding`](Self::binding).
     answered_addr: Option<SocketAddr>,
+    /// Cached Geneve-encapsulated `0x06` `BindUdpRelayEndpointAnswer` datagram retained while the
+    /// slot is in `AnswerSent` and unconfirmed so retry ticks can re-deliver a lost answer packet
+    /// (`[M-12]`); cleared once the first relayed `Pong` confirms the slot.
+    cached_bind_answer: Option<Vec<u8>>,
     /// Rolling EWMA RTT + 8-probe delivery bitmap for this relay endpoint.
     quality: ProbeQuality,
     /// Set whenever a ping to the active/answered relay target expires past `RELAY_PING_TIMEOUT`
@@ -232,6 +236,7 @@ impl RelayPath {
             in_flight: HashMap::new(),
             confirmed: None,
             answered_addr: None,
+            cached_bind_answer: None,
             quality: ProbeQuality::default(),
             last_probe_timed_out: false,
             created_at: now,
@@ -245,6 +250,18 @@ impl RelayPath {
     pub(crate) fn note_answered(&mut self, addr: SocketAddr) {
         self.state = HandshakeState::AnswerSent;
         self.answered_addr = Some(addr);
+    }
+
+    pub(crate) fn note_answered_with_wire(&mut self, addr: SocketAddr, wire: Vec<u8>) {
+        self.note_answered(addr);
+        self.cached_bind_answer = Some(wire);
+    }
+
+    pub(crate) fn unconfirmed_bind_answer(&self) -> Option<&[u8]> {
+        if self.confirmed.is_some() || self.state != HandshakeState::AnswerSent {
+            return None;
+        }
+        self.cached_bind_answer.as_deref()
     }
 
     /// What this endpoint's handshake is bound to right now.
@@ -340,6 +357,7 @@ impl RelayPath {
                     latency,
                     trust_until: now + TRUST_DURATION,
                 });
+                self.cached_bind_answer = None;
                 self.last_probe_timed_out = false;
                 self.quality.record_pong(latency);
             }

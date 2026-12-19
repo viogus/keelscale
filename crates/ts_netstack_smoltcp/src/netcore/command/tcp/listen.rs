@@ -2,9 +2,7 @@
 
 use core::net::SocketAddr;
 
-use smoltcp::iface::SocketHandle;
-
-use crate::netcore::{command, socket_impl::tcp::ListenerHandle};
+use crate::netcore::{SocketId, command, socket_impl::tcp::ListenerHandle};
 
 /// Commands to control TCP listeners.
 #[derive(Debug)]
@@ -65,8 +63,8 @@ pub enum Response {
         /// Under any-IP acceptance this is the original packet destination, which may be an
         /// address the netstack does not own. A forwarder uses this to know where to dial.
         local: SocketAddr,
-        /// Handle of the new TCP connection.
-        handle: SocketHandle,
+        /// Generation-stamped handle of the new TCP connection.
+        handle: SocketId,
     },
     /// The set of local ports that currently have an explicit listener.
     ///

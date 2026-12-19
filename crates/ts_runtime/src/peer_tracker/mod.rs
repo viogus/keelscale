@@ -1281,11 +1281,13 @@ impl PeerTracker {
     /// key gets a brand-new endpoint, so a TSMP-learned key is not carried across a rotation. Here
     /// the state is a side table, so every control update prunes it to get the same lifetime.
     fn prune_endpoint_disco(&mut self) {
+        let peers = &self.peer_db;
+        self.expiry
+            .retain_peers(|stable_id| peers.has(stable_id).is_some());
         if self.endpoint_disco.is_empty() {
             return;
         }
 
-        let peers = &self.peer_db;
         self.endpoint_disco
             .retain(|node_key, _| peers.has(node_key).is_some());
     }

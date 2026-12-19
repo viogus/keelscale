@@ -2838,3 +2838,84 @@ fn d_m05_replayed_handshake_initiations_do_not_drain_responder_rate_bucket() {
         "fresh initiation after 32 replays must not be starved by responder rate limit"
     );
 }
+
+#[test]
+fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let psk = rand::random::<crate::config::Psk>();
+    let mut a_ep = Endpoint::new(a_static.clone());
+    let mut b_ep = Endpoint::new(b_static.clone());
+    let a_peer = PeerId(1);
+    let b_peer = PeerId(1);
+
+    a_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk,
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // A initiates a handshake to B, and B generates a genuine `HandshakeResponse` (carrying valid
+    // `mac1` for A, and zero `mac2`).
+    let init = a_ep
+        .send(HashMap::from([(a_peer, vec![PacketMut::from(&b"hi"[..])])]))
+        .to_peers
+        .remove(&a_peer)
+        .expect("A initiation");
+    let genuine_resp = b_ep
+        .recv(init)
+        .to_peers
+        .remove(&b_peer)
+        .expect("B response");
+
+    // Flood A with 140 forged `HandshakeResponse` packets targeting A's active initiated session ID
+    // (corrupting the encrypted empty tag so `finish()` would fail if reached, while keeping header
+    // + receiver_id intact): this must cap synchronous crypto per batch (`<= 16`) AND trip
+    // `HandshakeLoad::under_load` (`>= 128` arrivals).
+    let mut forged = genuine_resp[0].clone();
+    {
+        let bytes = forged.as_mut();
+        // Flip a byte inside `empty` (offset 44..60) and recompute `mac1` via B's MACGenerator for A.
+        bytes[48] ^= 0xFF;
+    }
+    let mac_gen_for_a = MACSender::new(&a_static.public);
+    let _ = mac_gen_for_a.write_macs(forged.as_mut());
+
+    let flood_batch: Vec<PacketMut> = (0..140).map(|_| forged.clone()).collect();
+    let flood_res = a_ep.recv_from(Some(a_peer), flood_batch);
+    assert!(
+        flood_res.sessions_established.is_empty(),
+        "forged HandshakeResponse flood must not establish any session"
+    );
+    assert!(
+        a_ep.state.load.under_load(Instant::now()),
+        "HandshakeResponse flood must trip HandshakeLoad::under_load"
+    );
+
+    // While `a_ep` is under load, an attributed `HandshakeResponse` with valid `mac1` and missing
+    // `mac2` must be answered with a 64-byte `CookieReply` (type 3) BEFORE running X25519!
+    let under_load_res = a_ep.recv_from(Some(a_peer), genuine_resp);
+    assert!(
+        under_load_res.sessions_established.is_empty(),
+        "un-cookied HandshakeResponse under load must require mac2 before completing X25519"
+    );
+    let replies = under_load_res
+        .to_peers
+        .get(&a_peer)
+        .expect("under-load HandshakeResponse must emit CookieReply");
+    assert_eq!(replies.len(), 1);
+    assert!(matches!(
+        Message::try_from(replies[0].as_ref()),
+        Ok(Message::CookieReply(_))
+    ));
+}

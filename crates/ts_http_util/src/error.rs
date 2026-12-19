@@ -42,10 +42,10 @@ impl From<hyper::Error> for Error {
             Error::Io
         } else if e.is_timeout() {
             Error::Timeout
-        } else if e.is_parse() || e.is_user() {
-            Error::InvalidInput
         } else if e.is_parse_status() || e.is_parse_version_h2() {
             Error::InvalidResponse
+        } else if e.is_parse() || e.is_user() {
+            Error::InvalidInput
         } else {
             // A problem with the connection, or something occurred where we should do some kind of
             // reset before retrying.

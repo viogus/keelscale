@@ -855,36 +855,53 @@ impl Actor for TunActor {
 
         #[cfg(target_os = "linux")]
         let pre_tun_exit_guard = if env.exit_node().is_some() {
-            match ts_host_net::host_net() {
-                Ok(mut pre_host) => {
-                    let mut pre_routes = ts_host_net::HostRoutes {
-                        if_name: tun_config
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| "keel0".to_owned()),
-                        exit_node_configured: true,
-                        exit_node_allow_lan_access: env.exit_node_allow_lan_access(),
-                        ..Default::default()
-                    };
-                    populate_local_advertised_throws(
-                        &mut pre_routes,
-                        &env.advertised_routes(),
-                        env.enable_ipv6,
+            let mut pre_host = match ts_host_net::host_net() {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        "pre-StateUpdate Linux exit-node host-net init failed; aborting TunActor startup (fail-closed)"
                     );
-                    match pre_host.install_pre_tun_exit_killswitch(&pre_routes) {
-                        Ok(()) => Some(HostGuard::new(pre_host)),
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "pre-StateUpdate Linux exit-node fail-closed guard skipped; will retry on StateUpdate"
-                            );
-                            pre_host.teardown();
-                            None
-                        }
-                    }
+                    tun_error_tx.send_replace(Some(format!(
+                        "Linux exit-node pre-TUN kill-switch unavailable: {e}"
+                    )));
+                    return Err(Error {
+                        kind: crate::ErrorKind::TunUnavailable,
+                        message_ty: None,
+                        target_actor: None,
+                    });
                 }
-                Err(_) => None,
+            };
+            let mut pre_routes = ts_host_net::HostRoutes {
+                if_name: tun_config
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "keel0".to_owned()),
+                exit_node_configured: true,
+                exit_node_allow_lan_access: env.exit_node_allow_lan_access(),
+                ..Default::default()
+            };
+            populate_local_advertised_throws(
+                &mut pre_routes,
+                &env.advertised_routes(),
+                env.enable_ipv6,
+            );
+            if let Err(e) = pre_host.install_pre_tun_exit_killswitch(&pre_routes) {
+                tracing::error!(
+                    error = %e,
+                    "pre-StateUpdate Linux exit-node fail-closed guard failed; aborting TunActor startup"
+                );
+                pre_host.teardown();
+                tun_error_tx.send_replace(Some(format!(
+                    "Linux exit-node pre-TUN kill-switch failed: {e}"
+                )));
+                return Err(Error {
+                    kind: crate::ErrorKind::TunUnavailable,
+                    message_ty: None,
+                    target_actor: None,
+                });
             }
+            Some(HostGuard::new(pre_host))
         } else {
             None
         };
@@ -1087,6 +1104,39 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             self.tun_error_tx
                 .send_replace(Some(format!("TUN host route programming failed: {e}")));
             host.teardown();
+            #[cfg(target_os = "linux")]
+            if routes.exit_node_configured {
+                let pre_routes = ts_host_net::HostRoutes {
+                    if_name: routes.if_name.clone(),
+                    exit_node_configured: true,
+                    exit_node_allow_lan_access: routes.exit_node_allow_lan_access,
+                    local_subnets: routes.local_subnets.clone(),
+                    local_subnets_v6: routes.local_subnets_v6.clone(),
+                    ..Default::default()
+                };
+                match ts_host_net::host_net() {
+                    Ok(mut fallback_host) => {
+                        match fallback_host.install_pre_tun_exit_killswitch(&pre_routes) {
+                            Ok(()) => {
+                                self.pre_tun_exit_guard = Some(HostGuard::new(fallback_host));
+                            }
+                            Err(ks_err) => {
+                                tracing::error!(
+                                    error = %ks_err,
+                                    "failed to re-install Linux pre-TUN exit kill-switch after apply_routes error"
+                                );
+                                fallback_host.teardown();
+                            }
+                        }
+                    }
+                    Err(ks_err) => {
+                        tracing::error!(
+                            error = %ks_err,
+                            "failed to allocate HostNet for fallback Linux exit kill-switch"
+                        );
+                    }
+                }
+            }
             return; // device drops here -> interface torn down; overlay halves kept for retry.
         }
         let (Some(up), Some(down)) = (
@@ -1435,6 +1485,7 @@ impl TunActor {
         let filter_rx = self.live_filter_rx.clone();
         let forward_exit_egress = self.env.forward_exit_egress;
         let host_resolver = self.env.exit_host_resolver();
+        let exit_proxy_active = self.env.exit_proxy.is_some();
         let bind_lock = self.peerapi_bind_lock.clone();
         let abort_handle = self._joinset.spawn(async move {
             let guard = bind_lock.lock().await;
@@ -1446,6 +1497,7 @@ impl TunActor {
                     filter_rx,
                     forward_exit_egress,
                     host_resolver,
+                    exit_proxy_active,
                 )
                 .await;
             }

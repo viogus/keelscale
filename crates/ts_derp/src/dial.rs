@@ -26,6 +26,21 @@ impl From<io::Error> for Error {
     }
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+fn parse_derp_server_name(raw: &str) -> Result<ServerName<'static>, Error> {
+    ServerName::try_from(strip_ipv6_brackets(raw).to_owned()).map_err(|e| {
+        tracing::error!(error = %e, host = %raw, "invalid derp tls server name");
+        Error::InvalidParam
+    })
+}
+
 /// Dial a TLS connection to the first server that can successfully establish a TCP
 /// connection (they are tried serially in the order presented).
 ///
@@ -45,34 +60,28 @@ pub async fn dial_region_tls<'c>(
     )>,
     Error,
 > {
+    let servers: Vec<&'c ServerConnInfo> = servers.into_iter().collect();
+    if servers
+        .iter()
+        .any(|s| !s.stun_only && matches!(s.tls_validation_config, TlsValidationConfig::InvalidPin))
+    {
+        return Err(Error::InvalidParam);
+    }
     let Some((conn, server)) = dial_region_tcp(servers).await else {
         return Ok(None);
     };
     let remote_addr = conn.peer_addr()?;
 
     let tls_conn = match &server.tls_validation_config {
+        TlsValidationConfig::InvalidPin => return Err(Error::InvalidParam),
         TlsValidationConfig::CommonName { common_name } => {
-            tls::connect(
-                ServerName::try_from(common_name.clone()).map_err(|e| {
-                    tracing::error!(error = %e, "derp common name");
-                    Error::InvalidParam
-                })?,
-                conn,
-            )
-            .await?
+            tls::connect(parse_derp_server_name(common_name)?, conn).await?
         }
         #[cfg(feature = "insecure-for-tests")]
         TlsValidationConfig::InsecureForTests => {
             tracing::warn!(%server.hostname, "using insecure TLS for tests");
 
-            tls::connect_insecure(
-                ServerName::try_from(server.hostname.clone()).map_err(|e| {
-                    tracing::error!(error = %e, "derp hostname");
-                    Error::InvalidParam
-                })?,
-                conn,
-            )
-            .await?
+            tls::connect_insecure(parse_derp_server_name(&server.hostname)?, conn).await?
         }
         TlsValidationConfig::SelfSigned { sha256 } => {
             // Self-hosted / self-signed DERP (e.g. embedded in a self-hosted control plane): accept
@@ -80,17 +89,7 @@ pub async fn dial_region_tls<'c>(
             // SNI still uses the configured hostname (typically an IP literal),
             // but trust is the pin, not the public PKI. Fail-closed: a mismatched
             // cert is a hard handshake error, never a downgrade.
-            tls::connect_pinned(
-                ServerName::try_from(server.hostname.clone())
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "derp self-signed hostname");
-                        Error::InvalidParam
-                    })?
-                    .to_owned(),
-                *sha256,
-                conn,
-            )
-            .await?
+            tls::connect_pinned(parse_derp_server_name(&server.hostname)?, *sha256, conn).await?
         }
     };
 
@@ -280,7 +279,8 @@ async fn dial_by_ipusage(
             .map(Some)
         }
         IpUsage::UseDns => {
-            let resolved = ts_http_util::lookup_host_marked(&hostname, port).await?;
+            let clean_host = strip_ipv6_brackets(&hostname);
+            let resolved = ts_http_util::lookup_host_marked(clean_host, port).await?;
             let mut last_err = None;
             for sa in resolved {
                 if sa.is_ipv6() != want_v6 {
@@ -306,5 +306,27 @@ async fn dial_by_ipusage(
                 None => Ok(None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn m07_bracketed_ipv6_server_name_parses_and_malformed_pin_fails_closed() {
+        assert!(parse_derp_server_name("[2001:db8::42]").is_ok());
+        assert!(parse_derp_server_name("2001:db8::42").is_ok());
+        assert!(parse_derp_server_name("derp.example.com").is_ok());
+
+        let bad_cfg = TlsValidationConfig::from_str("sha256-raw:not-valid-hex", "derp.example.com");
+        assert_eq!(bad_cfg, TlsValidationConfig::InvalidPin);
+
+        let mut srv =
+            ServerConnInfo::default_from_url(&"https://derp.example.com".parse().unwrap())
+                .expect("valid ServerConnInfo");
+        srv.tls_validation_config = bad_cfg;
+        let res = dial_region_tls([&srv]).await;
+        assert_eq!(res.unwrap_err(), Error::InvalidParam);
     }
 }

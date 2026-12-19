@@ -219,8 +219,11 @@ async fn tick(a: &DriverArgs, warned_port_zero: &mut bool) {
     mapper.tick().await;
 }
 
-fn later(t: Option<Instant>, floor: Instant) -> Option<Instant> {
-    t.map(|t| t.max(floor))
+fn later(t: Option<Instant>, floor: Option<Instant>) -> Option<Instant> {
+    match (t, floor) {
+        (Some(t), Some(f)) => Some(t.max(f)),
+        (t, _) => t,
+    }
 }
 
 /// Run the driver until shutdown. See the module docs.
@@ -232,12 +235,12 @@ pub(crate) async fn run_driver(mut a: DriverArgs) {
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut restun = Box::pin(tokio::time::sleep((a.restun_delay)()));
     let mut warned_port_zero = false;
-    let mut last_wake = Instant::now() - MIN_WAKE_SPACING;
+    let mut last_wake: Option<Instant> = None;
     a.handle.kick();
 
     while !*a.shutdown.borrow() {
         let sched = mapper.schedule();
-        let floor = last_wake + MIN_WAKE_SPACING;
+        let floor = last_wake.map(|t| t + MIN_WAKE_SPACING);
         let cleanup = later(sched.cleanup_due.map(|t| mapper.to_real(t)), floor);
         let expiry = later(sched.expires_at.map(|t| mapper.to_real(t)), floor);
         let idle_renewal = a.renew_while_idle && (a.has_peers)();
@@ -279,17 +282,17 @@ pub(crate) async fn run_driver(mut a: DriverArgs) {
                 mapper.reap();
             }
             _ = tokio::time::sleep_until(cleanup.unwrap_or_else(Instant::now)), if cleanup.is_some() => {
-                last_wake = Instant::now();
+                last_wake = Some(Instant::now());
                 mapper.cleanup().await;
                 // Retired rules may have freed admission for a wanted mapping.
                 a.handle.kick();
             }
             _ = tokio::time::sleep_until(expiry.unwrap_or_else(Instant::now)), if expiry.is_some() => {
-                last_wake = Instant::now();
+                last_wake = Some(Instant::now());
                 mapper.expire_if_due();
             }
             _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
-                last_wake = Instant::now();
+                last_wake = Some(Instant::now());
                 tick(&a, &mut warned_port_zero).await;
             }
             _ = &mut restun => {

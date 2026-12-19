@@ -164,8 +164,12 @@ pub async fn connect(
     allow_http_key_fetch: bool,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
     let h1_client = connect_h1(control_url).await?;
-
-    let control_public_key = fetch_control_key(control_url, allow_http_key_fetch).await?;
+    let key_url = key_fetch_request_url(control_url, allow_http_key_fetch)?;
+    let control_public_key = if key_url.scheme() == control_url.scheme() {
+        fetch_control_key_over_client(&h1_client, &key_url).await?
+    } else {
+        fetch_control_key(control_url, allow_http_key_fetch).await?
+    };
 
     let (handshake, init_msg) = crate::noise::Handshake::initialize(
         &CONTROL_PROTOCOL_VERSION,
@@ -174,7 +178,23 @@ pub async fn connect(
         CapabilityVersion::CURRENT,
     )?;
 
-    let conn = upgrade_ts2021(control_url, &init_msg, handshake, h1_client).await?;
+    let conn = match upgrade_ts2021(control_url, &init_msg, handshake, h1_client).await {
+        Ok(c) => c,
+        Err(_) if key_url.scheme() == control_url.scheme() => {
+            // Fallback for servers that answer `GET /key` with `Connection: close`: re-open a
+            // fresh HTTP/1.1 connection strictly for the `/ts2021` upgrade using the already
+            // fetched `control_public_key`.
+            let fresh_h1 = connect_h1(control_url).await?;
+            let (hs2, init2) = crate::noise::Handshake::initialize(
+                &CONTROL_PROTOCOL_VERSION,
+                &machine_keys.private,
+                &control_public_key,
+                CapabilityVersion::CURRENT,
+            )?;
+            upgrade_ts2021(control_url, &init2, hs2, fresh_h1).await?
+        }
+        Err(e) => return Err(e),
+    };
 
     // The early payload (challenge packet) is optional. The server may send
     // the magic prefix [FF FF FF 'T' 'S'] followed by a JSON challenge, or it
@@ -203,7 +223,10 @@ async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, Connect
 /// the caller opts into http (`allow_http_key_fetch`) or the `insecure-keyfetch` build feature is
 /// on. An `https://` control URL is unaffected (already https). `set_scheme` only fails as a no-op
 /// when the scheme is unchanged, so its result is intentionally ignored.
-fn key_fetch_url(control_url: &Url, allow_http_key_fetch: bool) -> Result<Url, url::ParseError> {
+pub(crate) fn key_fetch_url(
+    control_url: &Url,
+    allow_http_key_fetch: bool,
+) -> Result<Url, url::ParseError> {
     let mut key_url = control_url.join("/key")?;
     let force_https = !allow_http_key_fetch && !cfg!(feature = "insecure-keyfetch");
     if force_https {
@@ -212,32 +235,25 @@ fn key_fetch_url(control_url: &Url, allow_http_key_fetch: bool) -> Result<Url, u
     Ok(key_url)
 }
 
-/// Fetch the control server's machine public key from `GET /key`.
-///
-/// The `/key` bootstrap is unauthenticated, so by default it is forced over `https` even when the
-/// control URL is `http://`. Pass `allow_http_key_fetch = true` (from
-/// [`Config::allow_http_key_fetch`](crate::Config::allow_http_key_fetch)) to fetch it over the same
-/// `http` scheme as the control URL — required for a plain-http control plane (e.g. a self-hosted
-/// Headscale on a `http://host:port` LAN endpoint), and only safe over a trusted network path. The
-/// compile-time `insecure-keyfetch` feature forces http unconditionally (build-time escape hatch);
-/// the runtime flag is the per-deployment knob and supersedes the need for that feature.
-#[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
-pub async fn fetch_control_key(
+pub(crate) fn key_fetch_request_url(
     control_url: &Url,
     allow_http_key_fetch: bool,
-) -> Result<MachinePublicKey, ConnectionError> {
+) -> Result<Url, url::ParseError> {
     let mut key_url = key_fetch_url(control_url, allow_http_key_fetch)?;
-
     if key_url.scheme() == "http" {
         tracing::warn!("fetching control key over insecure http");
     }
-
     key_url
         .query_pairs_mut()
         .extend_pairs([("v", CapabilityVersion::CURRENT.to_string())]);
+    Ok(key_url)
+}
 
-    let client = connect_h1(&key_url).await?;
-    let response = client.get(&key_url, None).await?;
+pub(crate) async fn fetch_control_key_over_client(
+    client: &ts_http_util::Http1<EmptyBody>,
+    key_url: &Url,
+) -> Result<MachinePublicKey, ConnectionError> {
+    let response = client.get(key_url, None).await?;
     if !response.status().is_success() {
         let status = response.status();
         tracing::error!(
@@ -255,9 +271,26 @@ pub async fn fetch_control_key(
             .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
             .await?,
     )?;
-    let control_public_key = control_keys.public_key;
+    Ok(control_keys.public_key)
+}
 
-    Ok(control_public_key)
+/// Fetch the control server's machine public key from `GET /key`.
+///
+/// The `/key` bootstrap is unauthenticated, so by default it is forced over `https` even when the
+/// control URL is `http://`. Pass `allow_http_key_fetch = true` (from
+/// [`Config::allow_http_key_fetch`](crate::Config::allow_http_key_fetch)) to fetch it over the same
+/// `http` scheme as the control URL — required for a plain-http control plane (e.g. a self-hosted
+/// Headscale on a `http://host:port` LAN endpoint), and only safe over a trusted network path. The
+/// compile-time `insecure-keyfetch` feature forces http unconditionally (build-time escape hatch);
+/// the runtime flag is the per-deployment knob and supersedes the need for that feature.
+#[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
+pub async fn fetch_control_key(
+    control_url: &Url,
+    allow_http_key_fetch: bool,
+) -> Result<MachinePublicKey, ConnectionError> {
+    let key_url = key_fetch_request_url(control_url, allow_http_key_fetch)?;
+    let client = connect_h1(&key_url).await?;
+    fetch_control_key_over_client(&client, &key_url).await
 }
 
 #[tracing::instrument(skip_all, fields(%control_url, %init_msg), err)]

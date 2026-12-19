@@ -158,6 +158,9 @@ impl RealDialer for DirectDialer {
         class: FlowClass,
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
+        if is_forbidden_cloud_metadata_ip(dst.ip()) {
+            return Err(DialError::ForbiddenDestination(dst));
+        }
         match class {
             FlowClass::Subnet => connect_underlay_tcp(dst).await,
             FlowClass::ExitNode => Err(DialError::ExitEgressRefused),
@@ -165,6 +168,9 @@ impl RealDialer for DirectDialer {
     }
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+        if is_forbidden_cloud_metadata_ip(dst.ip()) {
+            return Err(DialError::ForbiddenDestination(dst));
+        }
         match class {
             FlowClass::Subnet => {
                 let sock = connect_underlay_udp(dst).await?;
@@ -336,12 +342,51 @@ fn refuse_direct_host_exit_dst_with(
     refuse_exit_dst_inner(class, dst, attached, true)
 }
 
+fn is_forbidden_cloud_metadata_v4(v4: Ipv4Addr) -> bool {
+    v4 == Ipv4Addr::new(169, 254, 169, 254)
+        || v4 == Ipv4Addr::new(168, 63, 129, 16)
+        || v4 == Ipv4Addr::new(100, 100, 100, 200)
+}
+
+/// Reject cloud instance metadata / platform agent endpoints across **both** `FlowClass::Subnet`
+/// and `FlowClass::ExitNode` (`169.254.169.254`, Azure WireServer `168.63.129.16`, Alibaba IMDS
+/// `100.100.100.200`, AWS IMDSv6 `fd00:ec2::254`, and IPv4-mapped/IPv4-compat/NAT64 translations)
+/// (`[M-03]`).
+fn is_forbidden_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => is_forbidden_cloud_metadata_v4(v4),
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+            let wraps_v4 = seg[..6] == [0, 0, 0, 0, 0, 0]
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
+            if wraps_v4 {
+                let embedded = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return is_forbidden_cloud_metadata_v4(embedded);
+            }
+            false
+        }
+    }
+}
+
 fn refuse_exit_dst_inner(
     class: FlowClass,
     dst: SocketAddr,
     attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
     refuse_self_ips: bool,
 ) -> Result<(), DialError> {
+    if is_forbidden_cloud_metadata_ip(dst.ip()) {
+        tracing::debug!(%dst, ?class, "dial refused: cloud metadata endpoint");
+        return Err(DialError::ForbiddenDestination(dst));
+    }
     if class != FlowClass::ExitNode {
         return Ok(());
     }
@@ -1802,5 +1847,35 @@ mod tests {
         let n = dialed.sock.recv(&mut reply).await.unwrap();
         assert_eq!(&reply[..n], b"exit-fwmark");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m03_all_dialers_refuse_cloud_metadata_even_for_subnet_flows() {
+        let proxy = ProxyExitDialer::new(ProxyConfig {
+            addr: "127.0.0.1:9".parse().unwrap(),
+            scheme: ProxyScheme::Socks5,
+            auth: None,
+        });
+        for meta in [
+            "169.254.169.254:80",
+            "168.63.129.16:80",
+            "100.100.100.200:80",
+            "[fd00:ec2::254]:80",
+            "[64:ff9b::a9fe:a9fe]:80",
+        ] {
+            let dst: SocketAddr = meta.parse().unwrap();
+            assert!(matches!(
+                DirectDialer.dial_tcp(FlowClass::Subnet, dst).await,
+                Err(DialError::ForbiddenDestination(_))
+            ));
+            assert!(matches!(
+                HostExitDialer.dial_tcp(FlowClass::Subnet, dst).await,
+                Err(DialError::ForbiddenDestination(_))
+            ));
+            assert!(matches!(
+                proxy.dial_tcp(FlowClass::Subnet, dst).await,
+                Err(DialError::ForbiddenDestination(_))
+            ));
+        }
     }
 }

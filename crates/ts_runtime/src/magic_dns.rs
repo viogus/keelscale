@@ -739,6 +739,23 @@ fn is_tailnet_cgnat(ip: Ipv4Addr) -> bool {
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
+/// If `canon` falls inside one of the 64 Tailscale CGNAT `/16` reverse zones
+/// (`<64..=127>.100.in-addr.arpa`), return that authoritative `/16` zone name (`[M-18]`).
+fn cgnat_reverse_chunk_zone(canon: &str) -> Option<String> {
+    let prefix = canon.strip_suffix(".100.in-addr.arpa")?;
+    let second_octet_label = prefix.rsplit('.').next()?;
+    let second_octet: u8 = second_octet_label.parse().ok()?;
+    (64..=127)
+        .contains(&second_octet)
+        .then(|| format!("{second_octet}.100.in-addr.arpa"))
+}
+
+/// Whether `canon` is `100.in-addr.arpa` itself or inside `<64..=127>.100.in-addr.arpa`, including
+/// partial / delegation / malformed reverse names that `Name::ptr_to_ipv4` does not parse (`[M-18]`).
+fn is_cgnat_reverse_name(canon: &str) -> bool {
+    canon == "100.in-addr.arpa" || cgnat_reverse_chunk_zone(canon).is_some()
+}
+
 /// The zone this node is authoritative for that contains `canon`, or `None` when it is not
 /// authoritative for the name.
 ///
@@ -769,6 +786,9 @@ fn authoritative_zone_for(view: &DnsView, name: &Name, canon: &str) -> Option<St
         if is_tailnet_cgnat(v4) {
             return Some(format!("{}.100.in-addr.arpa", v4.octets()[1]));
         }
+    }
+    if let Some(zone) = cgnat_reverse_chunk_zone(canon) {
+        return Some(zone);
     }
 
     view.cfg
@@ -990,6 +1010,7 @@ fn decide_inner(
             // this blanket refusal is anti-leak, not a claim to serve `ip6.arpa` (see
             // [`authoritative_zone_for`]).
             None if is_ip6_arpa(&canon) => reply(Rcode::NxDomain, &[]),
+            None if is_cgnat_reverse_name(&canon) => reply_negative(Rcode::NxDomain, &canon),
             None => forward_or_nxdomain(
                 view,
                 &canon,
@@ -1065,8 +1086,11 @@ fn forward_or_nxdomain(
     };
     let servfail = servfail_for_query(buf, id, q);
 
-    if is_tailnet_name(view, canon) {
+    if is_tailnet_name(view, canon) || is_cgnat_reverse_name(canon) {
         return Decision::Reply(nxdomain(canon));
+    }
+    if is_ip6_arpa(canon) {
+        return Decision::Reply(encode_response(id, q, rd, Rcode::NxDomain, &[], None));
     }
 
     if honor_local_accept_dns && !view.accept_dns {
@@ -1208,11 +1232,9 @@ fn forward_or_nodata(
         // No SOA: see the matching guard in [`decide`]'s PTR arm.
         return Decision::Reply(encode_response(id, q, rd, Rcode::NxDomain, &[], None));
     }
-    if let Some(octets) = q.name.ptr_to_ipv4()
-        && is_tailnet_cgnat(octets.into())
-    {
-        // Authoritative for the CGNAT reverse zone, so this NXDOMAIN carries its SOA — same
-        // disposition as the PTR arm, whatever the qtype or class that got us here.
+    if is_cgnat_reverse_name(canon) {
+        // Authoritative for `<64..=127>.100.in-addr.arpa` (or anti-leak bare NXDOMAIN for
+        // `100.in-addr.arpa` apex), blocking partial/delegation reverse probes from leaking upstream.
         return Decision::Reply(encode_response(
             id,
             q,

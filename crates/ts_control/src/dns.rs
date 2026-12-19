@@ -258,10 +258,10 @@ impl Resolver {
     /// Build a resolver from the borrowed serde view, or `None` for an invalid URL or an
     /// unsupported transport (`tls://` DoT or `http://` WireGuard-DoH).
     pub(crate) fn from_serde(r: &ts_control_serde::DnsResolver<'_>) -> Option<Self> {
-        let transport = match r.addr {
-            ts_control_serde::DnsResolverAddr::Plaintext(addr) => ResolverTransport::Udp(addr),
+        let transport = match &r.addr {
+            ts_control_serde::DnsResolverAddr::Plaintext(addr) => ResolverTransport::Udp(*addr),
             ts_control_serde::DnsResolverAddr::Https(url) => {
-                ResolverTransport::Doh(DohEndpoint::parse(url, &r.bootstrap_resolution)?)
+                ResolverTransport::Doh(DohEndpoint::parse(url.as_ref(), &r.bootstrap_resolution)?)
             }
             ts_control_serde::DnsResolverAddr::Tls(_)
             | ts_control_serde::DnsResolverAddr::HttpWireguard(_) => return None,
@@ -508,17 +508,17 @@ mod tests {
             magic_dns: true,
             extra_records: alloc::vec![
                 ts_control_serde::DnsRecord::A {
-                    name: "Foo.Example.com.",
+                    name: "Foo.Example.com.".into(),
                     value: Ipv4Addr::new(10, 0, 0, 1),
                 },
                 ts_control_serde::DnsRecord::AAAA {
-                    name: "bar.example.com",
+                    name: "bar.example.com".into(),
                     value: "fd00::5".parse::<Ipv6Addr>().unwrap(),
                 },
                 ts_control_serde::DnsRecord::Other {
-                    name: "txt.example.com",
-                    ty: "TXT",
-                    value: "ignored",
+                    name: "txt.example.com".into(),
+                    ty: "TXT".into(),
+                    value: "ignored".into(),
                 },
             ],
             ..Default::default()
@@ -674,13 +674,15 @@ mod tests {
         use core::net::Ipv4Addr;
 
         let public_doh = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Https("https://Cloudflare-DNS.com./dns-query"),
+            addr: ts_control_serde::DnsResolverAddr::Https(
+                "https://Cloudflare-DNS.com./dns-query".into(),
+            ),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };
         let custom_doh = ts_control_serde::DnsResolver {
             addr: ts_control_serde::DnsResolverAddr::Https(
-                "https://doh.example.test:8453/custom?ct=1",
+                "https://doh.example.test:8453/custom?ct=1".into(),
             ),
             bootstrap_resolution: alloc::vec![
                 IpAddr::V4(Ipv4Addr::new(172, 28, 0, 6)),
@@ -689,29 +691,31 @@ mod tests {
             use_with_exit_node: true,
         };
         let ip_literal_doh = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Https("https://9.9.9.9:443"),
+            addr: ts_control_serde::DnsResolverAddr::Https("https://9.9.9.9:443".into()),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };
         let v6_literal_doh = ts_control_serde::DnsResolver {
             addr: ts_control_serde::DnsResolverAddr::Https(
-                "https://[2001:4860:4860::8888]/dns-query",
+                "https://[2001:4860:4860::8888]/dns-query".into(),
             ),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };
         let dot_ignored = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Tls("tls://1.1.1.1"),
+            addr: ts_control_serde::DnsResolverAddr::Tls("tls://1.1.1.1".into()),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };
         let bad_user_doh = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Https("https://user:pass@1.1.1.1/dns-query"),
+            addr: ts_control_serde::DnsResolverAddr::Https(
+                "https://user:pass@1.1.1.1/dns-query".into(),
+            ),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };
         let bad_port_doh = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Https("https://1.1.1.1:0/dns-query"),
+            addr: ts_control_serde::DnsResolverAddr::Https("https://1.1.1.1:0/dns-query".into()),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };

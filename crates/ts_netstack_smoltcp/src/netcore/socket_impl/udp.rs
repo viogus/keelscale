@@ -3,56 +3,55 @@ use core::net::SocketAddr;
 
 use bytes::Bytes;
 use smoltcp::{
-    iface::SocketHandle,
     socket::udp,
     wire::{IpListenEndpoint, IpVersion},
 };
 
-use crate::netcore::command::{
-    Error, Response,
-    udp::{Command as UdpCommand, Response as UdpResponse},
+use crate::netcore::{
+    SocketId,
+    command::{
+        Error, Response,
+        udp::{Command as UdpCommand, Response as UdpResponse},
+    },
 };
 
 impl crate::netcore::Netstack {
     /// Process a UDP socket command.
     #[tracing::instrument(skip_all, fields(?handle, ?cmd), level = "debug")]
-    pub(crate) fn process_udp(
-        &mut self,
-        cmd: UdpCommand,
-        handle: Option<SocketHandle>,
-    ) -> Response {
+    pub(crate) fn process_udp(&mut self, cmd: UdpCommand, handle: Option<SocketId>) -> Response {
         match cmd {
             UdpCommand::Bind { endpoint } => {
+                let port = if endpoint.port() == 0 {
+                    let Some(p) = self.allocate_udp_ephemeral_port(endpoint.ip()) else {
+                        tracing::error!(?endpoint, "udp bind: ephemeral ports exhausted");
+                        return Response::Error(Error::unaddressable());
+                    };
+                    p
+                } else {
+                    endpoint.port()
+                };
+                let bound_endpoint = SocketAddr::new(endpoint.ip(), port);
                 let mut sock = udp::Socket::new(self.udp_buffer(), self.udp_buffer());
-
-                if endpoint.port() == 0 {
-                    tracing::error!(?endpoint, "udp bind: zero port");
-                    return Response::Error(Error::unaddressable());
-                }
 
                 // A wildcard bind (`0.0.0.0` / `::`) must become `addr: None` so smoltcp's
                 // `accepts()` matches datagrams to *any* destination IP (any-IP forwarding).
                 // The blanket `From<SocketAddr>` would yield `addr: Some(0.0.0.0)`, which only
                 // matches a literal `0.0.0.0` destination and silently drops forwarded flows.
-                let listen = if endpoint.ip().is_unspecified() {
-                    IpListenEndpoint {
-                        addr: None,
-                        port: endpoint.port(),
-                    }
+                let listen = if bound_endpoint.ip().is_unspecified() {
+                    IpListenEndpoint { addr: None, port }
                 } else {
-                    endpoint.into()
+                    bound_endpoint.into()
                 };
 
-                // Bind only fails if the port is zero (handled above) or the socket is already open.
                 if let Err(err) = sock.bind(listen) {
-                    tracing::error!(?endpoint, ?err, "udp bind failed");
+                    tracing::error!(?bound_endpoint, ?err, "udp bind failed");
                     return Response::Error(Error::unaddressable());
                 }
 
                 let handle = self.add_socket(sock);
 
                 UdpResponse::Bound {
-                    local: endpoint,
+                    local: bound_endpoint,
                     handle,
                 }
                 .into()

@@ -27,7 +27,7 @@ use crate::{Client, Error};
 const ENCODING_CHUNKED: HeaderValue = HeaderValue::from_static("chunked");
 
 /// The maximum number of HTTP headers that will be parsed for a single request.
-const MAX_PARSED_HEADERS: usize = 16;
+const MAX_PARSED_HEADERS: usize = 64;
 
 /// An HTTP/1.1 client that can connect to a server and send HTTP requests/receive HTTP responses.
 /// Supports the [HTTP/1.1 protocol upgrade mechanism].

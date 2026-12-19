@@ -8259,3 +8259,115 @@ async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejec
         false
     ));
 }
+
+#[tokio::test]
+async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_answer_retries_plus_stun_ttl()
+ {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let fx = RelayFixture::new(0x04_42_02);
+    let peer_pub = fx.peer.public_key();
+    let server_pub = fx.server.public_key();
+    let verifier: BindingVerifier = Arc::new(move |d, _n| *d == peer_pub || *d == server_pub);
+
+    let sock = Arc::new(
+        MagicSock::bind(localhost(), our_disco.clone(), our_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(verifier)
+            .with_peer_cap_version(all_relay_capable()),
+    );
+    sock.allow_loopback_relay();
+    let mut sends = sock.tap_relay_sends();
+
+    // [H-02] Part A: 400 forged direct UDP Disco frames spoofing `sender_pub = peer_pub` with
+    // invalid AEAD tags must fail `open_with_box` BEFORE debiting `udp_disco_sender_buckets` or
+    // `udp_disco_bucket`.
+    for i in 0..400u16 {
+        let mut forged = disco::seal_ping(
+            &fx.peer,
+            fx.peer_node,
+            &our_disco.public_key(),
+            [i as u8; 12],
+        )
+        .unwrap();
+        let last = forged.len() - 1;
+        forged[last] ^= 0x5A;
+        assert!(sock.open_udp_disco_prechecked(&mut forged).is_none());
+    }
+    let mut genuine_direct =
+        disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [0x99; 12]).unwrap();
+    assert!(
+        matches!(
+            sock.open_udp_disco_prechecked(&mut genuine_direct),
+            Some(Inbound::Ping { sender, .. }) if sender == peer_pub
+        ),
+        "spoofed direct UDP sender_pub flood must not drain peer or global Disco buckets"
+    );
+
+    // Begin a peer-relay bind handshake on `fx.vni`, then flood 400 forged Geneve control Disco
+    // frames spoofing `sender_pub = server_pub` before delivering the genuine `0x05` challenge.
+    let generation = begin_handshake(&sock, &fx, &our_disco, &mut sends).await;
+    for i in 0..400u16 {
+        let mut forged_chal =
+            fx.challenge(our_disco.public_key(), fx.vni, generation, (i & 0xff) as u8);
+        let last = forged_chal.len() - 1;
+        forged_chal[last] ^= 0xA5;
+        sock.handle_relay_disco(&mut forged_chal, fx.addr, fx.vni, true)
+            .await;
+    }
+    let mut genuine_chal = fx.challenge(our_disco.public_key(), fx.vni, generation, 0x33);
+    sock.handle_relay_disco(&mut genuine_chal, fx.addr, fx.vni, true)
+        .await;
+    let (_, ans_wire_1) = sends
+        .try_recv()
+        .expect("genuine challenge after spoofed Geneve flood must emit 0x06 answer");
+    drop(expect_relay_frame(&ans_wire_1, fx.vni, true));
+    let (_, ping_wire_1) = sends.try_recv().expect("initial relayed ping");
+    drop(expect_relay_frame(&ping_wire_1, fx.vni, false));
+
+    // [M-12] While the slot is in `AnswerSent` and unconfirmed, `send_pings()` must re-deliver
+    // both the cached `0x06` `BindUdpRelayEndpointAnswer` (control=true) AND a relayed `Ping`
+    // (control=false) so a single lost `0x06` packet self-heals; once confirmed by `Pong`, the
+    // cached `0x06` answer is cleared.
+    sock.send_pings().await.unwrap();
+    let (_, retry_ans) = sends
+        .try_recv()
+        .expect("unconfirmed AnswerSent slot must re-emit cached 0x06 bind answer");
+    assert_eq!(retry_ans, ans_wire_1);
+    let (_, retry_ping_wire) = sends
+        .try_recv()
+        .expect("unconfirmed AnswerSent slot must also emit relayed ping");
+    let mut retry_ping = expect_relay_frame(&retry_ping_wire, fx.vni, false);
+    let tx_id = match disco::open(&fx.peer, &mut retry_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected relayed ping, got {other:?}"),
+    };
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    sock.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+        .await;
+    assert_eq!(sock.relay_path(&peer_pub), Some((fx.addr, fx.vni)));
+    assert!(
+        sock.relay_paths
+            .lock()
+            .unwrap()
+            .get_by_vni(&peer_pub, fx.vni)
+            .unwrap()
+            .unconfirmed_bind_answer()
+            .is_none(),
+        "confirming Pong must clear cached 0x06 bind answer"
+    );
+
+    // [L-07a] STUN response arriving past `STUN_TX_TTL` (`10s`) must be rejected.
+    let stale_tx = [0x6B; 12];
+    sock.stun_in_flight
+        .lock()
+        .unwrap()
+        .insert(stale_tx, Instant::now() - Duration::from_secs(15));
+    let stale_pkt = stun_success_v4(
+        stale_tx,
+        SocketAddrV4::new(core::net::Ipv4Addr::new(198, 51, 100, 42), 51820),
+    );
+    assert!(!sock.handle_stun_response("203.0.113.1:3478".parse().unwrap(), &stale_pkt));
+    assert!(sock.reflexive_addrs().is_empty());
+}

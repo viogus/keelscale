@@ -43,7 +43,19 @@ where
     B::Error: Send + Sync + 'static,
 {
     async fn send(&self, req: Request<B>) -> Result<Response<Incoming>, Error> {
-        let mut client = self.inner.client.lock().await;
+        // Clone `SendRequest` and drop the mutex guard strictly BEFORE awaiting H2 stream
+        // readiness or response headers (`[H-01]`), preventing single-task re-entrant self-deadlock
+        // inside `poll_connection` (`hostinfo_update` + inline `PingRequest` / `C2N` replies) and
+        // preserving true HTTP/2 stream multiplexing.
+        let mut client = self.inner.client.lock().await.clone();
+
+        client
+            .ready()
+            .await
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "waiting for http2 readiness");
+            })
+            .map_err(Error::from)?;
 
         client
             .send_request(req)
@@ -156,5 +168,72 @@ mod tests {
 
         let resp = client.get(&url, []).await.unwrap();
         tracing::info!("{:?}", resp);
+    }
+
+    #[tokio::test]
+    async fn h01_single_task_concurrent_sends_multiplex_without_self_deadlock() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (client_io, mut server_io) = tokio::io::duplex(65_536);
+        let srv = tokio::spawn(async move {
+            // Read client H2 preface (24 bytes) + initial SETTINGS frame, send server SETTINGS,
+            // then wait until BOTH stream 1 and stream 3 HEADERS arrive before answering either!
+            let mut preface = [0u8; 24];
+            server_io.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            // Empty server SETTINGS frame (9 bytes: len=0, type=0x4, flags=0, stream=0).
+            server_io
+                .write_all(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0])
+                .await
+                .unwrap();
+
+            let mut seen_streams = std::collections::BTreeSet::new();
+            let mut hdr = [0u8; 9];
+            while seen_streams.len() < 2 {
+                server_io.read_exact(&mut hdr).await.unwrap();
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let ftype = hdr[3];
+                let flags = hdr[4];
+                let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                let mut payload = vec![0u8; len];
+                server_io.read_exact(&mut payload).await.unwrap();
+                if ftype == 0x04 && (flags & 0x01) == 0 {
+                    // ACK client SETTINGS
+                    server_io
+                        .write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                } else if ftype == 0x01 && sid > 0 {
+                    seen_streams.insert(sid);
+                }
+            }
+            // Now respond `200 OK` (`0x88` indexed `:status: 200`, END_STREAM | END_HEADERS = 0x05)
+            // to BOTH streams! If `Http2::send` held `Mutex` across `.await`, stream 3 would never
+            // have been sent and this test would time out!
+            for sid in seen_streams {
+                let mut frame = Vec::with_capacity(10);
+                frame.extend_from_slice(&[0, 0, 1, 0x01, 0x05]);
+                frame.extend_from_slice(&sid.to_be_bytes());
+                frame.push(0x88);
+                server_io.write_all(&frame).await.unwrap();
+            }
+            server_io.flush().await.unwrap();
+            // Keep `server_io` alive briefly so client reads both responses cleanly.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        });
+
+        let h2 = connect::<Empty<Bytes>>(client_io).await.unwrap();
+        let u1: url::Url = "http://example.internal/one".parse().unwrap();
+        let u2: url::Url = "http://example.internal/two".parse().unwrap();
+
+        let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(h2.get(&u1, []), h2.get(&u2, []))
+        })
+        .await
+        .expect("[H-01] concurrent single-task Http2::send must not self-deadlock");
+
+        assert_eq!(r1.unwrap().status(), http::StatusCode::OK);
+        assert_eq!(r2.unwrap().status(), http::StatusCode::OK);
+        srv.await.unwrap();
     }
 }

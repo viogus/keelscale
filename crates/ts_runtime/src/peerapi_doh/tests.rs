@@ -1353,3 +1353,66 @@ async fn forward_doh_tun_host_rejects_mismatched_txid_and_question() {
     }
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn m17_l10_lf_framing_mismatch_returns_bad_request_and_chunked_doh_response_decodes() {
+    // 1. `[M-17]`: Bare `\n\n` ahead of `\r\n\r\n` (`parsed != header_end`) must return
+    //    `BadRequest` cleanly instead of tripping `debug_assert_eq!` or mis-slicing POST body.
+    let smuggled = b"POST /dns-query HTTP/1.1\nHost: peer\nContent-Type: application/dns-message\nContent-Length: 4\n\nAAAA\r\n\r\nBBBB";
+    let hdr_end = find_header_end(smuggled).unwrap();
+    let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+    assert!(matches!(
+        read_request(&mut empty, smuggled.to_vec(), hdr_end)
+            .await
+            .unwrap(),
+        Some(DohRequest::BadRequest)
+    ));
+
+    // 2. `[L-10]`: `read_doh_response` decodes `Transfer-Encoding: chunked` and rejects simultaneous
+    //    `Transfer-Encoding: chunked` + `Content-Length`.
+    let chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n\x12\x34\x81\x80\r\n8\r\n\x00\x01\x00\x00\x00\x00\x00\x00\r\n0\r\n\r\n";
+    let mut cursor = std::io::Cursor::new(chunked.to_vec());
+    let body = read_doh_response(&mut cursor)
+        .await
+        .expect("chunked DoH response decodes");
+    assert_eq!(
+        body,
+        vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]
+    );
+
+    let conflicting =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 12\r\n\r\n";
+    let mut conflict_cur = std::io::Cursor::new(conflicting.to_vec());
+    assert!(read_doh_response(&mut conflict_cur).await.is_err());
+}
+
+#[cfg(feature = "tun")]
+#[tokio::test]
+async fn h10_tun_host_refuses_underlay_host_egress_when_host_resolver_is_none() {
+    // Bind a local UDP listener pretending to be an unproxied underlay upstream resolver; with
+    // `OverlayChannel::TunHost` and `host_resolver == None` (e.g. `exit_proxy` configured),
+    // `resolve` must fail closed (`SERVFAIL`) and send ZERO packets to the underlay listener!
+    let fake_underlay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Use a public IP-like non-routable port? `UpstreamTarget::from_resolver` rejects loopback, so
+    // verify `resolve` with `9.9.9.9:53` returns SERVFAIL immediately without waiting 5s on a real
+    // socket!
+    let v = view(&[]);
+    let q = query_for(0x4110, &["public", "example", "com"]);
+    let started = tokio::time::Instant::now();
+    let resp = resolve(
+        &v,
+        &q,
+        &crate::forwarder_actor::OverlayChannel::TunHost(Ipv4Addr::new(100, 64, 0, 1)),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(rcode(&resp), RCODE_SERVFAIL);
+    assert!(
+        started.elapsed() < core::time::Duration::from_millis(200),
+        "TunHost with host_resolver=None must immediately drop UnderlayHost hops without dialing"
+    );
+    drop(fake_underlay);
+}

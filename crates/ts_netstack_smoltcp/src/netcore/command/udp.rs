@@ -7,9 +7,8 @@ use core::{
 };
 
 use bytes::Bytes;
-use smoltcp::iface::SocketHandle;
 
-use crate::netcore::command;
+use crate::netcore::{SocketId, command};
 
 /// Commands driving UDP sockets.
 pub enum Command {
@@ -17,7 +16,7 @@ pub enum Command {
     Bind {
         /// The endpoint to bind to.
         ///
-        /// The port on this endpoint may not be unspecified.
+        /// A port of `0` allocates an ephemeral port from `49152..=65535`.
         endpoint: SocketAddr,
     },
 
@@ -83,8 +82,8 @@ impl From<Command> for command::Command {
 pub enum Response {
     /// Socket was bound successfully.
     Bound {
-        /// The bound socket's handle.
-        handle: SocketHandle,
+        /// The bound socket's generation-stamped handle.
+        handle: SocketId,
         /// The local endpoint to which the socket was bound.
         local: SocketAddr,
     },

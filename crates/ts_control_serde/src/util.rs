@@ -1,6 +1,6 @@
 //! Serde helpers for control types.
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::{borrow::Cow, string::ToString, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{
@@ -18,7 +18,9 @@ where
     D: Deserializer<'de>,
     T: DeserializeOwned,
 {
-    let str = <&'de str>::deserialize(deserializer)?;
+    let Some(str) = Option::<Cow<'de, str>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
 
     if str.is_empty() {
         Ok(None)
@@ -34,9 +36,11 @@ where
 pub fn deserialize_string_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: DeserializeOwned,
 {
-    let str = <&'de str>::deserialize(deserializer)?;
+    let Some(str) = Option::<Cow<'de, str>>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
     if str.is_empty() {
         Ok(Vec::new())
     } else {
@@ -44,18 +48,96 @@ where
     }
 }
 
-/// Deserialize a string field as `Option<T>` by treating the empty string as `None`.
+/// Deserialize a string field as `Option<T>` by treating `null` or the empty string as `None`.
 pub fn deserialize_string_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: DeserializeOwned,
 {
-    let str = <&'de str>::deserialize(deserializer)?;
+    let Some(str) = Option::<Cow<'de, str>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
     if str.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(T::deserialize(StrDeserializer::new(str))?))
+        Ok(Some(T::deserialize(StrDeserializer::new(&str))?))
     }
+}
+
+/// Deserialize a Go `tka.MarshaledSignature` (`[]byte`) accepting `null`, base64-encoded JSON
+/// strings (Go `encoding/json` default for `[]byte`), or raw JSON byte arrays (`[H-15]`).
+pub fn deserialize_marshaled_signature<'de, D>(deserializer: D) -> Result<Cow<'de, [u8]>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(deserialize_opt_marshaled_signature(deserializer)?.unwrap_or(Cow::Borrowed(&[])))
+}
+
+/// Optional counterpart to [`deserialize_marshaled_signature`] for `PeerChange.KeySignature`.
+pub fn deserialize_opt_marshaled_signature<'de, D>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, [u8]>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SigVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SigVisitor {
+        type Value = Option<Cow<'de, [u8]>>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null, a base64 signature string, or a byte array")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            d.deserialize_any(self)
+        }
+
+        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_vec())))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v.is_empty() {
+                return Ok(Some(Cow::Borrowed(&[])));
+            }
+            STANDARD
+                .decode(v.as_bytes())
+                .map(|b| Some(Cow::Owned(b)))
+                .map_err(|e| E::custom(e.to_string()))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+            while let Some(b) = seq.next_element::<u8>()? {
+                out.push(b);
+            }
+            Ok(Some(Cow::Owned(out)))
+        }
+    }
+
+    deserializer.deserialize_option(SigVisitor)
 }
 
 /// Produce a deserializer for an optional value of type `$value`. The deserializer for the

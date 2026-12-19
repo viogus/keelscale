@@ -1372,3 +1372,320 @@ fn d_h03_m02_m03_m04_readonly_and_stream_rate_limit_selective_exit_acl_and_allow
         );
     }
 }
+
+#[test]
+fn h13_h14_m01_m02_m03_route_budget_register_ratelimit_exit_ha_and_tofu_isolation() {
+    use super::policy::autogroup_internet_prefixes;
+    use super::state_helpers::{
+        MAX_UNAPPROVED_DYN_ROUTES_PER_NODE, matches_external_ping_response_path,
+    };
+
+    // [M-03] `autogroup:internet` and `validate_non_exit_route` must exclude 168.63.129.16,
+    // fd00:ec2::254, 64:ff9b:1::/48, ::/96, and 2002::/16.
+    let v4_pool: ipnet::Ipv4Net = "100.64.0.0/10".parse().unwrap();
+    let v6_pool: ipnet::Ipv6Net = "fd7a:115c:a1e0::/48".parse().unwrap();
+    let inet = autogroup_internet_prefixes(v4_pool, Some(v6_pool), &[]);
+    for banned in [
+        "168.63.129.16".parse::<IpAddr>().unwrap(),
+        "fd00:ec2::254".parse::<IpAddr>().unwrap(),
+        "64:ff9b:1::1".parse::<IpAddr>().unwrap(),
+        "::192.0.2.1".parse::<IpAddr>().unwrap(),
+        "2002:c000:201::1".parse::<IpAddr>().unwrap(),
+    ] {
+        assert!(
+            !inet.iter().any(|net| net.contains(&banned)),
+            "autogroup:internet must exclude {banned}"
+        );
+    }
+    for banned_net in [
+        "168.63.129.16/32",
+        "fd00:ec2::254/128",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "::/96",
+        "2002::/16",
+    ] {
+        assert!(
+            super::manifest::validate_non_exit_route(
+                banned_net.parse().unwrap(),
+                v4_pool,
+                Some(v6_pool),
+            )
+            .is_err(),
+            "validate_non_exit_route must reject {banned_net}"
+        );
+    }
+
+    // [M-01] `--public-url` path-prefix matching for `/machine/ping-response`.
+    assert!(matches_external_ping_response_path(
+        "/keel/machine/ping-response",
+        Some("https://ctrl.example.net/keel/"),
+    ));
+    assert!(matches_external_ping_response_path(
+        "/machine/ping-response",
+        Some("https://ctrl.example.net/keel"),
+    ));
+    assert!(!matches_external_ping_response_path(
+        "/other/machine/ping-response",
+        Some("https://ctrl.example.net/keel"),
+    ));
+
+    // [M-02], [H-13], [H-14], [M-01] stateful verification:
+    let static_gw = NodeState::generate();
+    let exit_a = NodeState::generate();
+    let exit_b = NodeState::generate();
+    let dyn_router = NodeState::generate();
+    let low_priv = NodeState::generate();
+
+    let low_secret = "low-priv-bk-secret-12345";
+    let low_sha = sha256_hex(low_secret);
+    let router_secret = "router-bk-secret-67890";
+    let router_sha = sha256_hex(router_secret);
+
+    let hujson = format!(
+        r#"{{
+            "domain": "audit2.example.net",
+            "ipv4_pool": "100.64.0.0/20",
+            "ha_probe_interval_secs": 1,
+            "ha_probe_timeout_secs": 1,
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{
+                "tag:client": ["admin@example.net"],
+                "tag:router": ["admin@example.net"]
+            }},
+            "autoApprovers": {{
+                "routes": {{
+                    "10.88.0.0/16": ["static-gw", "tag:router"]
+                }}
+            }},
+            "nodes": [
+                {{
+                    "id": 1,
+                    "name": "static-gw",
+                    "node_key": "{}",
+                    "allow_tofu": true,
+                    "ipv4": "100.64.0.1",
+                    "tags": ["tag:client"],
+                    "approved_routes": ["10.88.0.0/16"]
+                }},
+                {{
+                    "id": 2,
+                    "name": "exit-a",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.2",
+                    "tags": ["tag:router"],
+                    "approved_routes": ["0.0.0.0/0", "::/0"]
+                }},
+                {{
+                    "id": 3,
+                    "name": "exit-b",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.3",
+                    "tags": ["tag:router"],
+                    "approved_routes": ["0.0.0.0/0", "::/0"]
+                }}
+            ],
+            "bootstrap_keys": [
+                {{
+                    "name": "low-priv",
+                    "key_sha256": "{low_sha}",
+                    "tags": ["tag:client"]
+                }},
+                {{
+                    "name": "router-bk",
+                    "key_sha256": "{router_sha}",
+                    "tags": ["tag:router"]
+                }}
+            ],
+            "acls": [
+                {{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}
+            ]
+        }}"#,
+        static_gw.node_keys.public,
+        exit_a.node_keys.public,
+        exit_a.machine_keys.public,
+        exit_b.node_keys.public,
+        exit_b.machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).unwrap();
+    let state = ControlState::new(manifest, Some("https://ctrl.example.net/keel".into())).unwrap();
+
+    // [M-02] `low-priv` has `tag:client` (matching `static-gw`'s tags) and `autoApprovers` names
+    // `"static-gw"`, NOT `"tag:client"`. TOFU binding MUST reject `low-priv`!
+    let (tofu_rej, _) = state.handle_register(
+        static_gw.machine_keys.public,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(static_gw.node_keys.public),
+            auth: Some(WireRegisterAuth {
+                auth_key: low_secret.into(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !tofu_rej.machine_authorized,
+        "[M-02] low-privilege bootstrap_key must not hijack unpinned static router via target hostname in autoApprovers"
+    );
+
+    // [H-13] Unapproved routes from `low-priv` are capped at `MAX_UNAPPROVED_DYN_ROUTES_PER_NODE`
+    // and never consume approved route budget or truncate a returning router's approved routes.
+    let unapproved_flood: Vec<ipnet::IpNet> = (0..64u8)
+        .map(|i| format!("192.168.{i}.0/24").parse().unwrap())
+        .collect();
+    let (lp_resp, _) = state.handle_register(
+        low_priv.machine_keys.public,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(low_priv.node_keys.public),
+            auth: Some(WireRegisterAuth {
+                auth_key: low_secret.into(),
+            }),
+            hostinfo: Some(super::wire::WireHostInfo {
+                routable_ips: unapproved_flood,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(lp_resp.machine_authorized);
+    {
+        let g = state.lock_inner();
+        let lp_id = g.key_to_id[&low_priv.node_keys.public];
+        assert_eq!(
+            g.nodes[&lp_id].advertised_routes.len(),
+            MAX_UNAPPROVED_DYN_ROUTES_PER_NODE
+        );
+        assert_eq!(
+            super::state_helpers::remaining_dyn_route_budget(&g, None),
+            super::state_helpers::MAX_ADVERTISED_ROUTES_PER_NODE,
+            "unapproved dynamic routes must consume 0 approved route budget"
+        );
+    }
+
+    let (dr_resp, _) = state.handle_register(
+        dyn_router.machine_keys.public,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_router.node_keys.public),
+            auth: Some(WireRegisterAuth {
+                auth_key: router_secret.into(),
+            }),
+            hostinfo: Some(super::wire::WireHostInfo {
+                routable_ips: vec!["10.88.1.0/24".parse().unwrap()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(dr_resp.machine_authorized);
+    // Re-registering `dyn_router` without `hostinfo` preserves its approved route.
+    let (dr_re, _) = state.handle_register(
+        dyn_router.machine_keys.public,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_router.node_keys.public),
+            ..Default::default()
+        },
+    );
+    assert!(dr_re.machine_authorized);
+    {
+        let g = state.lock_inner();
+        let dr_id = g.key_to_id[&dyn_router.node_keys.public];
+        assert_eq!(
+            g.nodes[&dr_id].advertised_routes,
+            vec!["10.88.1.0/24".parse::<ipnet::IpNet>().unwrap()]
+        );
+    }
+
+    // [M-01] Pure exit-node HA pool (`0.0.0.0/0` + `::/0`, no non-default subnet routes) bumps
+    // revision on probe timeout AND on reverse-proxy / dual-stack IPv6 outer pong recovery!
+    let (_ga, mut ping_a, mut rev_rx) = state
+        .open_map_session(
+            exit_a.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(exit_a.node_keys.public),
+                endpoints: vec!["198.51.100.2:41641".parse().unwrap()],
+                hostinfo: Some(super::wire::WireHostInfo {
+                    routable_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_gb, _ping_b, _) = state
+        .open_map_session(
+            exit_b.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(exit_b.node_keys.public),
+                endpoints: vec!["198.51.100.3:41641".parse().unwrap()],
+                hostinfo: Some(super::wire::WireHostInfo {
+                    routable_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state.tick_ha_probes();
+    let tok_a = ping_a.try_recv().expect("HA probe sent to exit-a");
+    // Expire `exit_a`'s probe artificially and verify `bump_revision` fires even for `/0`-only exit node!
+    {
+        let mut g = state.lock_inner();
+        g.pending_ha_probes.get_mut(&tok_a).unwrap().deadline =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
+    }
+    let rev_before_fail = *rev_rx.borrow_and_update();
+    state.tick_ha_probes();
+    let rev_after_fail = *rev_rx.borrow_and_update();
+    assert!(
+        rev_after_fail > rev_before_fail,
+        "[M-01] exit-only HA router probe timeout must bump revision so peers drop unhealthy 0.0.0.0/0"
+    );
+
+    // Issue recovery probe (bypassing interval) and verify dual-stack IPv6 / reverse-proxy IP pong recovers & bumps revision.
+    {
+        let mut g = state.lock_inner();
+        g.last_ha_probe_sent.clear();
+    }
+    state.tick_ha_probes();
+    let tok_recover = ping_a.try_recv().expect("recovery HA probe sent to exit-a");
+    let rev_before_recover = *rev_rx.borrow_and_update();
+    assert!(
+        state.record_ha_pong_from_ip(&tok_recover, None, Some("2001:db8::99".parse().unwrap()),),
+        "[M-01] valid 128-bit HA probe token must succeed over dual-stack/reverse-proxy source IP"
+    );
+    let rev_after_recover = *rev_rx.borrow_and_update();
+    assert!(
+        rev_after_recover > rev_before_recover,
+        "[M-01] exit-only HA router recovery must bump revision"
+    );
+
+    // [H-14] Rapid authenticated `/machine/register` flood from one `MachinePublicKey` hits rate limit.
+    let mut reg_limited = false;
+    for _ in 0..32 {
+        let (r, _) = state.handle_register(
+            low_priv.machine_keys.public,
+            WireRegisterRequest {
+                version: 109,
+                node_key: Some(low_priv.node_keys.public),
+                ..Default::default()
+            },
+        );
+        if !r.machine_authorized && r.error.contains("rate limit") {
+            reg_limited = true;
+            break;
+        }
+    }
+    assert!(
+        reg_limited,
+        "[H-14] rapid authenticated /machine/register flood must be rate-limited"
+    );
+}

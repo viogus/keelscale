@@ -40,6 +40,7 @@ pub use super::admission::{
 use super::{
     admission::{ConnAuthTracker, StageCancelRx, StageSlotGuard, UnauthFlightReject},
     state::{ControlState, MapReject, MapSessionGuard},
+    state_helpers::matches_external_ping_response_path,
     wire::{
         MAX_CONTROL_RPC_BODY_BYTES, WireMapRequest, WireMapResponse, WireRegisterRequest,
         WireRegisterResponse, encode_map_frame,
@@ -250,6 +251,14 @@ pub(crate) async fn serve_accept_loop(
             Ok(pair) => pair,
             Err(err) => {
                 tracing::debug!(error = %err, "TCP accept transient error on control listener");
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
                 continue;
             }
         };
@@ -763,14 +772,26 @@ where
                     .await?;
                 }
             }
-            ("HEAD" | "GET" | "POST", "/machine/ping-response")
-                if state.external_base_url().is_some() =>
+            ("HEAD" | "GET" | "POST", p)
+                if matches_external_ping_response_path(p, state.external_base_url()) =>
             {
-                if let Some(id) = query.and_then(|q| extract_query_param(q, "id")) {
-                    let _ = state.record_ha_pong_from_ip(id, None, Some(peer_ip));
-                }
-                write_h1_response(&mut stream, "200 OK", "text/plain", b"", true, force_close)
+                let accepted = query
+                    .and_then(|q| extract_query_param(q, "id"))
+                    .is_some_and(|id| state.record_ha_pong_from_ip(id, None, Some(peer_ip)));
+                if accepted {
+                    write_h1_response(&mut stream, "200 OK", "text/plain", b"", true, force_close)
+                        .await?;
+                } else {
+                    write_h1_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"not found\n",
+                        head_only,
+                        force_close,
+                    )
                     .await?;
+                }
             }
             _ => {
                 write_h1_response(
@@ -833,7 +854,10 @@ async fn handle_noise_h2_request(
     let query = req.uri().query().map(ToOwned::to_owned);
 
     match (&method, path.as_str()) {
-        (&Method::HEAD | &Method::GET | &Method::POST, "/machine/ping-response") => {
+        (&Method::HEAD | &Method::GET | &Method::POST, p)
+            if p == "/machine/ping-response"
+                || matches_external_ping_response_path(p, state.external_base_url()) =>
+        {
             let Ok(mut ticket) = auth_tracker.begin_rpc(false) else {
                 return empty_response(StatusCode::TOO_MANY_REQUESTS);
             };
@@ -889,6 +913,12 @@ async fn handle_noise_h2_request(
                 Ok(t) => t,
                 Err(early_resp) => return encode_register_http_response(&early_resp),
             };
+            if !state.try_acquire_register_quota(client_machine_key, &reg_req) {
+                return text_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "per-machine register rate limit exceeded",
+                );
+            }
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -896,7 +926,7 @@ async fn handle_noise_h2_request(
                 );
             };
             let (reg_resp, _) = state
-                .handle_register_async(client_machine_key, reg_req)
+                .handle_register_prechecked_async(client_machine_key, reg_req)
                 .await;
             if reg_resp.machine_authorized
                 && !reg_resp.node_key_expired

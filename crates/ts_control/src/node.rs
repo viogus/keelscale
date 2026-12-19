@@ -77,9 +77,10 @@ pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
             if v4.prefix_len() <= 1 {
                 return false;
             }
-            const RANGES: [(Ipv4Addr, u8); 5] = [
+            const RANGES: [(Ipv4Addr, u8); 6] = [
                 (Ipv4Addr::new(0, 0, 0, 0), 8),
                 (Ipv4Addr::new(127, 0, 0, 0), 8),
+                (Ipv4Addr::new(168, 63, 129, 16), 32),
                 (Ipv4Addr::new(169, 254, 0, 0), 16),
                 (Ipv4Addr::new(224, 0, 0, 0), 4),
                 (Ipv4Addr::new(240, 0, 0, 0), 4),
@@ -93,9 +94,17 @@ pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
             if v6.prefix_len() <= 1 {
                 return false;
             }
-            const RANGES: [(Ipv6Addr, u8); 5] = [
-                (Ipv6Addr::UNSPECIFIED, 128),
+            const RANGES: [(Ipv6Addr, u8); 9] = [
+                // Covers `::/128` AND IPv4-compatible `::/96`.
+                (Ipv6Addr::UNSPECIFIED, 96),
                 (Ipv6Addr::LOCALHOST, 128),
+                // RFC 6052 well-known NAT64 (`64:ff9b::/96`) and RFC 8215 local-use NAT64 (`64:ff9b:1::/48`).
+                (Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+                (Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+                // Deprecated 6to4 (`2002::/16`, RFC 7526).
+                (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+                // AWS IMDSv6 (`fd00:ec2::254/128`).
+                (Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128),
                 (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
                 (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
                 // IPv4-mapped IPv6 (`::ffff:0:0/96`), so peers cannot tunnel `::ffff:169.254.169.254` etc.
@@ -645,6 +654,9 @@ impl Node {
         self.accepted_routes.iter().filter(move |route| {
             if self.expired {
                 return false;
+            }
+            if self.unsigned_peer_api_only {
+                return route.prefix_len() > 1 && !self.is_subnet_route(route);
             }
             if route.prefix_len() <= 1 {
                 // Default route (and split-default `/1` halves `0.0.0.0/1` + `128.0.0.0/1` or
@@ -1214,26 +1226,38 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             // Unconditional, exactly as upstream — it does not depend on tailnet lock being
             // enabled here.
             accepted_routes: {
-                let raw_routes = if value.unsigned_peer_api_only {
-                    value.addresses.clone()
+                if value.unsigned_peer_api_only {
+                    // Defense-in-depth (`[H-12]`): an unsigned Tailnet Lock node must NEVER be
+                    // granted exit routes (`0.0.0.0/0`, `::/0`), subnet routes (`10.0.0.0/8`), or
+                    // arbitrary multi-address `Node.Addresses` entries stuffed by a compromised
+                    // control plane — clamp strictly to at most its single validated Tailscale
+                    // `/32` IPv4 and `/128` IPv6 host prefixes.
+                    let mut clamped = Vec::with_capacity(2);
+                    if is_valid_self_v4_prefix(ipv4) {
+                        clamped.push(ipnet::IpNet::V4(ipv4));
+                    }
+                    if is_valid_self_v6_prefix(ipv6) {
+                        clamped.push(ipnet::IpNet::V6(ipv6));
+                    }
+                    clamped
                 } else {
-                    value
+                    let raw_routes = value
                         .allowed_ips
                         .clone()
-                        .unwrap_or_else(|| value.addresses.clone())
-                };
-                let mut deduped = Vec::with_capacity(raw_routes.len());
-                for r in raw_routes {
-                    let norm = if value.addresses.contains(&r) {
-                        r
-                    } else {
-                        r.trunc()
-                    };
-                    if !deduped.contains(&norm) {
-                        deduped.push(norm);
+                        .unwrap_or_else(|| value.addresses.clone());
+                    let mut deduped = Vec::with_capacity(raw_routes.len());
+                    for r in raw_routes {
+                        let norm = if value.addresses.contains(&r) {
+                            r
+                        } else {
+                            r.trunc()
+                        };
+                        if !deduped.contains(&norm) {
+                            deduped.push(norm);
+                        }
                     }
+                    deduped
                 }
-                deduped
             },
             underlay_addresses: value.endpoints.clone(),
 

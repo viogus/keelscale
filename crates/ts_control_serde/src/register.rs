@@ -114,7 +114,7 @@ pub struct RegisterRequest<'a> {
     /// This field must be set to the new signature when the node retries registration after
     /// learning its node key signature has expired and needs to be rotated.
     #[serde(borrow)]
-    pub node_key_signature: Option<&'a str>,
+    pub node_key_signature: Option<Cow<'a, str>>,
 
     /// Optional identifier specifying the name of the recommended or required Tailnet that this
     /// Tailscale node should join. Do not attempt to parse this field or rely on its format; new
@@ -160,7 +160,8 @@ pub struct RegisterResponse<'a> {
     pub auth_url: Cow<'a, str>,
     /// If set, this is the current node key signature that needs to be re-signed for the node's new
     /// node key.
-    pub node_key_signature: Option<&'a str>,
+    #[serde(borrow, default)]
+    pub node_key_signature: Option<Cow<'a, str>>,
     /// If populated, indicates that authorization failed; all other fields must be ignored.
     #[serde(borrow)]
     pub error: Cow<'a, str>,

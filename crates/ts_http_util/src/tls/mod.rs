@@ -102,11 +102,101 @@ fn load_pem_certs(
     use std::io::Read as _;
     use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
-    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and verify `fstat` regular-file identity so
-    // a symlink/FIFO swap at `KEEL_EXTRA_CA_PEM` can never block `LazyLock` initialization.
+    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and verify owner (`root` or `geteuid()`), safe
+    // non-writable permissions (`mode & 0o022 == 0`), non-symlinked trusted ancestor directories,
+    // and TOCTOU-free `fstat` regular-file identity (`[M-09]`).
     #[cfg(unix)]
     let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+        let euid = crate::current_euid();
+        let owner_ok = |uid: u32| uid == 0 || uid == euid;
+        let p = std::path::Path::new(path);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(p)
+        };
+
+        let lmeta = std::fs::symlink_metadata(&abs)?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("extra CA PEM '{path}' must be a non-symlink regular file"),
+            ));
+        }
+        if !owner_ok(lmeta.uid()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "extra CA PEM '{path}' owned by untrusted uid {} (expected root or {euid})",
+                    lmeta.uid()
+                ),
+            ));
+        }
+        if (lmeta.permissions().mode() & 0o022) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("extra CA PEM '{path}' must not be group- or world-writable"),
+            ));
+        }
+
+        for anc in abs.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            let ameta = std::fs::symlink_metadata(anc)?;
+            if ameta.file_type().is_symlink() {
+                // Allow only root-owned OS directory symlinks (e.g., macOS `/etc -> private/etc`).
+                if ameta.uid() != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "extra CA PEM '{path}' traverses non-root symlinked directory '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let amode = ameta.permissions().mode();
+            if !ameta.is_dir()
+                || !owner_ok(ameta.uid())
+                || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "extra CA PEM '{path}' resides under untrusted or writable directory '{}'",
+                        anc.display()
+                    ),
+                ));
+            }
+        }
+        let parent = abs
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("/"));
+        let canon_parent = std::fs::canonicalize(parent)?;
+        for anc in canon_parent.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            let ameta = std::fs::symlink_metadata(anc)?;
+            let amode = ameta.permissions().mode();
+            if !ameta.is_dir()
+                || !owner_ok(ameta.uid())
+                || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "extra CA PEM '{path}' canonical ancestor '{}' is untrusted or writable",
+                        anc.display()
+                    ),
+                ));
+            }
+        }
 
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
@@ -114,7 +204,19 @@ fn load_pem_certs(
         if flags != 0 {
             opts.custom_flags(flags);
         }
-        opts.open(path)?
+        let f = opts.open(&abs)?;
+        let fmeta = f.metadata()?;
+        if !fmeta.is_file()
+            || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino())
+            || fmeta.uid() != lmeta.uid()
+            || (fmeta.permissions().mode() & 0o022) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("extra CA PEM '{path}' changed or failed post-open security checks"),
+            ));
+        }
+        f
     };
     #[cfg(not(unix))]
     let file = {
@@ -315,5 +417,40 @@ mod tests {
             server_name(&v6).is_some(),
             "bracketed IPv6 literal URL must parse to a rustls IpAddr ServerName"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m09_load_pem_certs_rejects_writable_file_and_symlink_and_nonroot_symlink_dir() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["ca.internal".to_owned()])
+            .expect("generate self-signed cert");
+        let root = std::env::temp_dir().join(format!("ts-ca-trust-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let writable = root.join("writable.pem");
+        std::fs::write(&writable, cert.cert.pem()).unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            load_pem_certs(writable.to_str().unwrap()).is_err(),
+            "[M-09] group/world-writable CA PEM must be rejected"
+        );
+
+        let good = root.join("good.pem");
+        std::fs::write(&good, cert.cert.pem()).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_pem_certs(good.to_str().unwrap()).unwrap().0.len(), 1);
+
+        let link_file = root.join("link.pem");
+        symlink(&good, &link_file).unwrap();
+        assert!(
+            load_pem_certs(link_file.to_str().unwrap()).is_err(),
+            "[M-09] symlinked CA PEM must be rejected"
+        );
+
+        drop(std::fs::remove_dir_all(&root));
     }
 }

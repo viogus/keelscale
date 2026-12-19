@@ -1543,3 +1543,91 @@ fn evicting_handshake_pool_caps_ipv6_slash48_and_evicts_multi_conn_stalls() {
         "33rd /64 in the same /48 must evict the oldest slot in that /48"
     );
 }
+
+#[tokio::test]
+async fn m06_recheck_verify_socket_aborts_immediately_on_shutdown_with_hung_verify_socket() {
+    let tmp = TempDirGuard::new("kd_m06_hung_vsock");
+    let sock_path = tmp.path.join("hung-keelscaled.sock");
+    // Bind Unix listener that accepts connections and NEVER writes a reply!
+    let hung_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let hung_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = hung_listener.accept().await {
+            held.push(s);
+        }
+    });
+
+    let (crt, key, sha, _der) = generate_cert_pair(&tmp.path, "m06");
+    let resolver = Arc::new(ReloadableCertResolver::load(crt, key).unwrap());
+    let acceptor = build_tls_acceptor(resolver).unwrap();
+    let server_kp = load_or_init_server_key(&tmp.path.join("derper.key")).unwrap();
+
+    // First admit a client without verify-socket, or pre-populate via a working verifier?
+    // Even simpler: swap in a hung socket path on a fresh verifier sharing the state's clients,
+    // OR let's bind a controllable verify-socket that admits first, then stalls forever!
+    hung_task.abort();
+    drop(std::fs::remove_file(&sock_path));
+
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stall_srv = Arc::clone(&stall);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let ipc_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = unix_listener.accept().await {
+            let do_stall = stall_srv.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                if do_stall {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                } else {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let (r, mut w) = stream.into_split();
+                    let mut br = tokio::io::BufReader::new(r);
+                    let mut line = String::new();
+                    if br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let resp = IpcResponse::Ok(Box::new(ResponsePayload::VerifyPeerKey {
+                            admitted: true,
+                        }));
+                        let mut encoded = serde_json::to_string(&resp).unwrap();
+                        encoded.push('\n');
+                        drop(w.write_all(encoded.as_bytes()).await);
+                    }
+                }
+            });
+        }
+    });
+
+    let verifier = Arc::new(PeerVerifier::new(Some(sock_path), None));
+    let state = Arc::new(DerpServerState::new(server_kp, verifier));
+    let (tcp_listener, addr) = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let accept_sd = shutdown_rx.clone();
+    let accept_task = tokio::spawn(run_accept_loop(
+        tcp_listener,
+        acceptor,
+        Arc::clone(&state),
+        accept_sd,
+    ));
+
+    let info = server_info_for(addr, sha);
+    let kp = NodeKeyPair::new();
+    let stream = connect(std::slice::from_ref(&info)).await.unwrap().unwrap();
+    let _client = DefaultClient::handshake(stream, &kp).await.unwrap();
+
+    // Now make `--verify-socket` stall for 60s and signal shutdown after 50ms!
+    stall.store(true, Ordering::Relaxed);
+    state.verifier.clear_cache();
+    let sig_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = sig_tx.send(true);
+    });
+
+    let started = std::time::Instant::now();
+    let _ = super::tls::recheck_verify_socket_with_shutdown(&state, Some(&mut shutdown_rx)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "[M-06] recheck_verify_socket_with_shutdown must abort promptly on shutdown_rx instead of blocking"
+    );
+
+    drop(accept_task.await);
+    ipc_task.abort();
+}

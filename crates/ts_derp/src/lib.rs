@@ -195,6 +195,9 @@ pub enum TlsValidationConfig {
         /// The common name the certificate should have.
         common_name: String,
     },
+    /// A `sha256-raw:` certificate pin was configured, but the hex digest was malformed; dialing
+    /// must fail closed rather than downgrading to public WebPKI validation (`[M-07]`).
+    InvalidPin,
     #[cfg(feature = "insecure-for-tests")]
     /// Skip TLS certificate verification entirely. Only for use in tests.
     InsecureForTests,
@@ -205,7 +208,8 @@ impl TlsValidationConfig {
 
     /// Convert a string to a validation config.
     ///
-    /// `hostname` is used as a fallback if `s` is empty or invalid.
+    /// `hostname` is used when `s` is empty; a malformed `sha256-raw:` pin fails closed via
+    /// [`TlsValidationConfig::InvalidPin`] (`[M-07]`).
     pub fn from_str(s: &str, hostname: &str) -> TlsValidationConfig {
         if s.is_empty() {
             TlsValidationConfig::CommonName {
@@ -217,11 +221,8 @@ impl TlsValidationConfig {
             match hex::decode_to_slice(bs.trim(), &mut buf) {
                 Ok(()) => TlsValidationConfig::SelfSigned { sha256: buf },
                 Err(e) => {
-                    tracing::error!(error = %e, "invalid tls selfsigned cert, falling back to hostname");
-
-                    TlsValidationConfig::CommonName {
-                        common_name: hostname.to_owned(),
-                    }
+                    tracing::error!(error = %e, "invalid tls selfsigned cert pin; failing closed");
+                    TlsValidationConfig::InvalidPin
                 }
             }
         } else {

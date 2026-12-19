@@ -39,6 +39,7 @@ pub use command::{
 pub use config::Config;
 pub use pipe::{Pipe, PipeDev};
 use pipeline_metrics::{Metric, Metrics};
+pub use registry::SocketId;
 use registry::{RegisteredSocket, SocketEntry, SocketKind};
 pub use socket_impl::tcp::ListenerHandle as TcpListenerHandle;
 pub use stack_control_impl::NetstackControl;
@@ -56,6 +57,12 @@ const PENDING_CLOSE_MID_POLL_REAP_THRESHOLD: usize = 64;
 
 /// Maximum delay from an rx-empty consumer socket reaching Closed to reclamation.
 const ORPHAN_SWEEP_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(100);
+
+/// Inclusive IANA dynamic/ephemeral port range used when `Bind` or `Connect` passes port `0`.
+const EPHEMERAL_PORT_START: u16 = 49152;
+const EPHEMERAL_PORT_END: u16 = u16::MAX;
+const EPHEMERAL_PORT_COUNT: usize =
+    (EPHEMERAL_PORT_END as usize) - (EPHEMERAL_PORT_START as usize) + 1;
 
 /// Internally i/o free userspace network stack built around `smoltcp`.
 pub struct Netstack {
@@ -75,13 +82,12 @@ pub struct Netstack {
     /// Commands pending in a wouldblock state: to be processed again in the future for
     /// completion.
     ///
-    /// Each entry carries the generation of its [`Request::handle`] *captured at requeue time*
-    /// (`None` for a handle-less command, which has no socket and thus no ABA surface). On replay
-    /// (`pump_blocked_commands`) this is compared against the handle's current generation: if the
-    /// slot was freed and recycled to a *different* socket (`SocketHandle` is a bare slot index in
-    /// smoltcp 0.13 with no generation of its own), the stored gen no longer matches and the stale
-    /// command is dropped with `missing_socket` instead of being mis-delivered to the new socket.
-    blocked_commands: VecDeque<(Request, Option<u64>)>,
+    /// Each socket-bearing [`Request::handle`] carries a generation-stamped [`SocketId`]. On replay
+    /// (`pump_blocked_commands`) this is compared against the slot's current generation in
+    /// [`Netstack::socket_registry`]: if the slot was freed and recycled to a *different* socket,
+    /// the stored generation no longer matches and the stale command is dropped with
+    /// `missing_socket` instead of being mis-delivered to the new socket.
+    blocked_commands: VecDeque<Request>,
 
     /// Per-handle generation and socket kind, stamped on every `add` and cleared on every `remove` (see
     /// [`Netstack::add_socket`] / [`Netstack::remove_socket`]). A `SocketHandle` is just a slot
@@ -104,9 +110,9 @@ pub struct Netstack {
 
     /// Set of TCP socket handles that are expected to close in the future, held onto for
     /// graceful shutdown.
-    pending_tcp_closes: BTreeSet<SocketHandle>,
+    pending_tcp_closes: BTreeSet<SocketId>,
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
-    connecting_tcp_sockets: BTreeSet<SocketHandle>,
+    connecting_tcp_sockets: BTreeSet<SocketId>,
 
     /// Active TCP listeners.
     ///
@@ -116,6 +122,8 @@ pub struct Netstack {
     /// ready one.
     tcp_listeners: BTreeMap<socket_impl::tcp::ListenerHandle, socket_impl::tcp::TcpListenerState>,
     next_tcp_listener_id: usize,
+    /// Rotating cursor for collision-checked ephemeral port allocation (`49152..=65535`).
+    next_ephemeral_port: u16,
 }
 
 impl Netstack {
@@ -169,6 +177,7 @@ impl Netstack {
             connecting_tcp_sockets: Default::default(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
+            next_ephemeral_port: EPHEMERAL_PORT_START,
         }
     }
 
@@ -176,14 +185,12 @@ impl Netstack {
     ///
     /// This is the single chokepoint for socket creation: it pairs the slot index smoltcp hands
     /// back with a monotonically-increasing generation in [`Netstack::socket_registry`], so a later
-    /// `add` that reuses the same freed slot gets a *different* generation. The requeue-replay path
-    /// uses that to tell a recycled socket apart from the one a blocked command originally
-    /// referenced.
+    /// `add` that reuses the same freed slot gets a *different* [`SocketId`].
     ///
     /// `next_gen` uses `wrapping_add`: a collision would require 2^64 intervening `add`s *and* the
-    /// same slot to be reused with the exact same generation within a single queued command's
-    /// lifetime, which is not reachable in practice.
-    pub(crate) fn add_socket<T: RegisteredSocket>(&mut self, sock: T) -> SocketHandle {
+    /// same slot to be reused with the exact same generation within a single handle's lifetime,
+    /// which is not reachable in practice.
+    pub(crate) fn add_socket<T: RegisteredSocket>(&mut self, sock: T) -> SocketId {
         let h = self.socket_set.add(sock);
         let g = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
@@ -198,42 +205,207 @@ impl Netstack {
             self.tcp_socket_count += 1;
             self.orphan_sweep_armed = true;
         }
-        h
+        SocketId {
+            slot: h,
+            generation: g,
+        }
     }
 
-    /// Remove a socket from the set, clearing its generation.
+    /// Remove a generation-verified socket from the set, clearing its registry entry.
     ///
-    /// Pairs with [`Netstack::add_socket`] so the generation map never desyncs from the socket set:
-    /// once removed, [`Netstack::handle_gen`] reports `None` for the (now-free) slot until it is
-    /// re-added with a new generation.
-    pub(crate) fn remove_socket(&mut self, handle: SocketHandle) {
-        self.remove_targeted_queue(handle);
+    /// No-op if `id` is already gone or its slot has since been recycled to a newer generation.
+    pub(crate) fn remove_socket(&mut self, id: SocketId) {
+        if !self
+            .socket_registry
+            .get(&id.slot)
+            .is_some_and(|entry| entry.generation == id.generation)
+        {
+            return;
+        }
+        self.remove_targeted_queue(id);
         if self
             .socket_registry
-            .remove(&handle)
+            .remove(&id.slot)
             .is_some_and(|entry| entry.kind == SocketKind::Tcp)
         {
             self.tcp_socket_count -= 1;
         }
-        self.pending_tcp_closes.remove(&handle);
-        self.connecting_tcp_sockets.remove(&handle);
-        self.socket_set.remove(handle);
+        self.pending_tcp_closes.remove(&id);
+        self.connecting_tcp_sockets.remove(&id);
+        self.socket_set.remove(id.slot);
     }
 
-    /// Current generation of `handle`, or `None` if no live socket occupies that slot.
-    pub(crate) fn handle_gen(&self, handle: SocketHandle) -> Option<u64> {
+    /// Current generation of `slot`, or `None` if no live socket occupies that slot.
+    pub(crate) fn handle_gen(&self, slot: SocketHandle) -> Option<u64> {
         self.metrics.record(Metric::ValidationLookups, 1);
         self.socket_registry
-            .get(&handle)
+            .get(&slot)
             .map(|entry| entry.generation)
     }
 
-    /// O(log n) membership/type validation before smoltcp's panicking indexed getter.
-    pub(crate) fn socket_matches<T: RegisteredSocket>(&self, handle: SocketHandle) -> bool {
+    /// O(log n) membership, generation, and type validation before smoltcp's panicking indexed getter.
+    pub(crate) fn socket_matches<T: RegisteredSocket>(&self, id: SocketId) -> bool {
         self.metrics.record(Metric::ValidationLookups, 1);
         self.socket_registry
-            .get(&handle)
-            .is_some_and(|entry| entry.kind == T::KIND)
+            .get(&id.slot)
+            .is_some_and(|entry| entry.kind == T::KIND && entry.generation == id.generation)
+    }
+
+    /// Return `true` if `id` is currently owned by any active `TcpListenerState` (current listening
+    /// socket, half-open queue, or unaccepted ready queue).
+    pub(crate) fn is_tcp_listener_socket(&self, id: SocketId) -> bool {
+        self.tcp_listeners.values().any(|l| {
+            l.current_socket_handle == id
+                || l.half_open_queue.contains(&id)
+                || l.accept_queue.contains(&id)
+        })
+    }
+
+    /// Allocate an unused UDP ephemeral port (`49152..=65535`) for `local_ip`.
+    pub(crate) fn allocate_udp_ephemeral_port(&mut self, local_ip: IpAddr) -> Option<u16> {
+        let start = self.next_ephemeral_port;
+        for offset in 0..EPHEMERAL_PORT_COUNT {
+            let candidate = EPHEMERAL_PORT_START
+                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
+                    as u16;
+            if !self.is_udp_port_in_use(local_ip, candidate) {
+                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
+                    EPHEMERAL_PORT_START
+                } else {
+                    candidate + 1
+                };
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn is_udp_port_in_use(&self, local_ip: IpAddr, port: u16) -> bool {
+        for (&slot, entry) in &self.socket_registry {
+            if entry.kind != SocketKind::Udp {
+                continue;
+            }
+            let sock = self.socket_set.get::<smoltcp::socket::udp::Socket>(slot);
+            if !sock.is_open() || sock.endpoint().port != port {
+                continue;
+            }
+            match sock.endpoint().addr {
+                None => return true,
+                Some(bound_ip) => {
+                    if local_ip.is_unspecified() || IpAddr::from(bound_ip) == local_ip {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Allocate an unused TCP ephemeral port (`49152..=65535`) for an outbound connection from
+    /// `local_ip` to `remote_endpoint`.
+    pub(crate) fn allocate_tcp_ephemeral_port(
+        &mut self,
+        local_ip: IpAddr,
+        remote_endpoint: core::net::SocketAddr,
+    ) -> Option<u16> {
+        let start = self.next_ephemeral_port;
+        // First pass: prefer a local port not currently bound by any active TCP socket or listener.
+        for offset in 0..EPHEMERAL_PORT_COUNT {
+            let candidate = EPHEMERAL_PORT_START
+                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
+                    as u16;
+            if !self.is_tcp_local_port_busy(local_ip, candidate) {
+                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
+                    EPHEMERAL_PORT_START
+                } else {
+                    candidate + 1
+                };
+                return Some(candidate);
+            }
+        }
+        // Second pass: all 16,384 ephemeral ports have at least one connection; allow 4-tuple
+        // sharing across distinct remotes as long as no listener owns the port and the exact
+        // 4-tuple `(local_ip, candidate, remote_endpoint)` is unused.
+        for offset in 0..EPHEMERAL_PORT_COUNT {
+            let candidate = EPHEMERAL_PORT_START
+                + (((start - EPHEMERAL_PORT_START) as usize + offset) % EPHEMERAL_PORT_COUNT)
+                    as u16;
+            if !self.is_tcp_listener_port_in_use(local_ip, candidate)
+                && !self.has_conflicting_tcp_4tuple(local_ip, candidate, remote_endpoint)
+            {
+                self.next_ephemeral_port = if candidate == EPHEMERAL_PORT_END {
+                    EPHEMERAL_PORT_START
+                } else {
+                    candidate + 1
+                };
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn is_tcp_listener_port_in_use(&self, local_ip: IpAddr, port: u16) -> bool {
+        self.tcp_listeners.values().any(|l| {
+            l.local_endpoint.port() == port
+                && (local_ip.is_unspecified()
+                    || l.local_endpoint.ip().is_unspecified()
+                    || l.local_endpoint.ip() == local_ip)
+        })
+    }
+
+    fn is_tcp_local_port_busy(&self, local_ip: IpAddr, port: u16) -> bool {
+        if self.is_tcp_listener_port_in_use(local_ip, port) {
+            return true;
+        }
+        for (&slot, entry) in &self.socket_registry {
+            if entry.kind != SocketKind::Tcp {
+                continue;
+            }
+            let sock = self.socket_set.get::<smoltcp::socket::tcp::Socket>(slot);
+            if sock.state() == smoltcp::socket::tcp::State::Closed {
+                continue;
+            }
+            if let Some(le) = sock.local_endpoint()
+                && le.port == port
+                && (local_ip.is_unspecified() || IpAddr::from(le.addr) == local_ip)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return `true` if a live non-`Closed`, non-`Listen` TCP socket already occupies the same
+    /// 4-tuple `(local_ip, local_port, remote_endpoint)`.
+    pub(crate) fn has_conflicting_tcp_4tuple(
+        &self,
+        local_ip: IpAddr,
+        local_port: u16,
+        remote_endpoint: core::net::SocketAddr,
+    ) -> bool {
+        let want_remote: smoltcp::wire::IpEndpoint = remote_endpoint.into();
+        for (&slot, entry) in &self.socket_registry {
+            if entry.kind != SocketKind::Tcp {
+                continue;
+            }
+            let sock = self.socket_set.get::<smoltcp::socket::tcp::Socket>(slot);
+            if matches!(
+                sock.state(),
+                smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::Listen
+            ) {
+                continue;
+            }
+            if sock.remote_endpoint() != Some(want_remote) {
+                continue;
+            }
+            if let Some(le) = sock.local_endpoint()
+                && le.port == local_port
+                && (local_ip.is_unspecified() || IpAddr::from(le.addr) == local_ip)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Report the next time the netstack should be polled.
@@ -375,20 +547,14 @@ impl Netstack {
 
         match cmd_resp {
             Response::WouldBlock { command, handle } => {
-                // Capture the generation of the handle *in the returned `WouldBlock`*, not the
-                // incoming one: a fresh `Connect` adds its socket inside the match arm above and
-                // returns that brand-new handle here, so the gen must be read *after* that add.
-                // (For an already-open handle the two coincide.) A handle-less command yields
-                // `None` and is never gen-checked on replay (it has no socket to recycle).
-                let gen_at_requeue = handle.and_then(|h| self.handle_gen(h));
                 let req = Request {
                     command,
                     handle,
                     resp,
                 };
-                match self.enqueue_targeted(req, gen_at_requeue) {
+                match self.enqueue_targeted(req) {
                     Ok(()) => {}
-                    Err(req) => self.blocked_commands.push_back((req, gen_at_requeue)),
+                    Err(req) => self.blocked_commands.push_back(req),
                 }
                 false
             }
@@ -422,7 +588,7 @@ impl Netstack {
     ///
     /// A replayed command reaches this only after the generation guard, so `handle` is still the
     /// socket the command was queued against.
-    fn settle_abandoned(&mut self, command: &Command, handle: Option<SocketHandle>) -> bool {
+    fn settle_abandoned(&mut self, command: &Command, handle: Option<SocketId>) -> bool {
         match command {
             command if command.is_receive() => {
                 tracing::trace!(?handle, "dropping abandoned receive");
@@ -449,7 +615,7 @@ impl Netstack {
     fn reclaim_undelivered(&mut self, resp: &Response) {
         let handle = match resp {
             Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
-            | Response::TcpStream(tcp::stream::Response::Connected { handle }) => *handle,
+            | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => *handle,
             _ => return,
         };
         self.abort_and_reclaim_tcp(handle);
@@ -457,10 +623,10 @@ impl Netstack {
 
     /// Abort a TCP socket, which sends the peer a RST on the next egress, and queue it for
     /// `drain_tcp_closes` to remove.
-    fn abort_and_reclaim_tcp(&mut self, handle: SocketHandle) {
+    fn abort_and_reclaim_tcp(&mut self, handle: SocketId) {
         if self.socket_matches::<smoltcp::socket::tcp::Socket>(handle) {
             self.socket_set
-                .get_mut::<smoltcp::socket::tcp::Socket>(handle)
+                .get_mut::<smoltcp::socket::tcp::Socket>(handle.slot)
                 .abort();
             self.pending_tcp_closes.insert(handle);
         }
@@ -730,25 +896,19 @@ impl Netstack {
         // elements, we see everything that is currently in the deque exactly once, no matter
         // how many of them end up still blocked and pushed onto the back.
         for _ in 0..self.blocked_commands.len() {
-            let Some((req, queued_gen)) = self.blocked_commands.pop_front() else {
+            let Some(req) = self.blocked_commands.pop_front() else {
                 break;
             };
 
             // Generation guard (the ABA fix): if this command's handle was freed and its slot
-            // recycled to a *different* socket since it was queued, the handle's current
-            // generation differs from (or is absent versus) the one captured at requeue time.
-            // Re-running it would mis-deliver the command to the new socket — inject one flow's
-            // bytes into another's TX, or consume another's RX. Drop it cleanly instead.
-            //
-            // Only gen-checked when both the handle and the queued gen are `Some`: a handle-less
-            // command has no socket to recycle, so it always replays.
-            if let (Some(h), Some(g)) = (req.handle, queued_gen)
-                && self.handle_gen(h) != Some(g)
+            // recycled to a *different* socket since it was queued, the slot's current generation
+            // differs from (or is absent versus) `id.generation`.
+            if let Some(id) = req.handle
+                && self.handle_gen(id.slot) != Some(id.generation)
             {
                 tracing::debug!(
-                    handle = ?h,
-                    queued_gen = g,
-                    current_gen = ?self.handle_gen(h),
+                    handle = ?id,
+                    current_gen = ?self.handle_gen(id.slot),
                     "blocked command's socket was closed/recycled before replay; dropping command"
                 );
 
@@ -970,7 +1130,7 @@ mod handle_aba_tests {
     use smoltcp::time::Instant;
 
     use crate::netcore::{
-        Command, Config, Error, InternalErrorKind, Netstack, Request, Response,
+        Command, Config, Error, InternalErrorKind, Netstack, Request, Response, SocketId,
         command::{Response as CmdResponse, udp},
     };
 
@@ -983,10 +1143,7 @@ mod handle_aba_tests {
     /// Build a `Request` plus the receiver that captures its single response, so a test driving
     /// `process_one_cmd` directly can both queue a command and later inspect what it was answered
     /// with (the production `request*` helpers own the receiver, so they aren't usable here).
-    fn req(
-        handle: Option<smoltcp::iface::SocketHandle>,
-        command: impl Into<Command>,
-    ) -> (Request, Receiver<Response>) {
+    fn req(handle: Option<SocketId>, command: impl Into<Command>) -> (Request, Receiver<Response>) {
         let (resp, rx) = flume::bounded(1);
         (
             Request {
@@ -1002,7 +1159,7 @@ mod handle_aba_tests {
     /// not block / get requeued).
     fn run(
         stack: &mut Netstack,
-        handle: Option<smoltcp::iface::SocketHandle>,
+        handle: Option<SocketId>,
         command: impl Into<Command>,
     ) -> Response {
         let (request, rx) = req(handle, command);
@@ -1011,7 +1168,7 @@ mod handle_aba_tests {
             .expect("command produced an immediate response")
     }
 
-    fn bind_udp(stack: &mut Netstack, port: u16) -> smoltcp::iface::SocketHandle {
+    fn bind_udp(stack: &mut Netstack, port: u16) -> SocketId {
         let ep = core::net::SocketAddr::from(([127, 0, 0, 1], port));
         match run(stack, None, udp::Command::Bind { endpoint: ep }) {
             Response::Udp(udp::Response::Bound { handle, .. }) => handle,
@@ -1031,7 +1188,9 @@ mod handle_aba_tests {
 
         // Flow A: bind a UDP socket, capture its handle + generation.
         let handle_a = bind_udp(&mut stack, 1000);
-        let gen_a = stack.handle_gen(handle_a).expect("flow A has a generation");
+        let gen_a = stack
+            .handle_gen(handle_a.slot)
+            .expect("flow A has a generation");
 
         // A `Recv` on the empty socket blocks and is queued (the pre-recycle behavior).
         let (recv_req, recv_rx) = req(Some(handle_a), udp::Command::Recv { max_len: None });
@@ -1048,17 +1207,19 @@ mod handle_aba_tests {
             Response::Ok
         ));
         assert!(
-            stack.handle_gen(handle_a).is_none(),
+            stack.handle_gen(handle_a.slot).is_none(),
             "closed handle has no live generation"
         );
 
-        // Flow B: a fresh bind recycles the freed slot — the SAME handle value, a DIFFERENT socket.
+        // Flow B: a fresh bind recycles the freed slot — the SAME slot value, a DIFFERENT socket.
         let handle_b = bind_udp(&mut stack, 2000);
         assert_eq!(
-            handle_b, handle_a,
+            handle_b.slot, handle_a.slot,
             "smoltcp must recycle the freed slot index (the ABA setup)"
         );
-        let gen_b = stack.handle_gen(handle_b).expect("flow B has a generation");
+        let gen_b = stack
+            .handle_gen(handle_b.slot)
+            .expect("flow B has a generation");
         assert_ne!(
             gen_b, gen_a,
             "the recycled handle must carry a fresh generation"
@@ -1106,8 +1267,12 @@ mod handle_aba_tests {
         // Forcibly bump the live socket's generation in place, simulating "this slot now holds a
         // different socket" without going through close/rebind. The queued gen (captured at requeue)
         // no longer matches the map.
-        let new_gen = stack.handle_gen(handle).unwrap().wrapping_add(1);
-        stack.socket_registry.get_mut(&handle).unwrap().generation = new_gen;
+        let new_gen = stack.handle_gen(handle.slot).unwrap().wrapping_add(1);
+        stack
+            .socket_registry
+            .get_mut(&handle.slot)
+            .unwrap()
+            .generation = new_gen;
 
         stack.pump_blocked_commands();
 
@@ -1143,7 +1308,7 @@ mod handle_aba_tests {
 
         // Bind directly (no device IO needed).
         let handle = bind_udp(&mut stack, 1000);
-        let gen_before = stack.handle_gen(handle).unwrap();
+        let gen_before = stack.handle_gen(handle.slot).unwrap();
 
         // Queue a Recv: blocks on the empty socket.
         let (recv_req, recv_rx) = req(Some(handle), udp::Command::Recv { max_len: None });
@@ -1187,7 +1352,7 @@ mod handle_aba_tests {
 
         // The generation is unchanged across the benign requeue.
         assert_eq!(
-            stack.handle_gen(handle),
+            stack.handle_gen(handle.slot),
             Some(gen_before),
             "a benign requeue must not change the socket's generation"
         );
@@ -1353,10 +1518,10 @@ mod handle_aba_tests {
             },
         );
         stack.process_one_cmd(connect);
-        let handle = stack.blocked_commands.front().unwrap().0.handle.unwrap();
+        let handle = stack.blocked_commands.front().unwrap().handle.unwrap();
         stack
             .socket_set
-            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
+            .get_mut::<smoltcp::socket::tcp::Socket>(handle.slot)
             .abort();
         stack.pump_blocked_commands();
         assert!(matches!(
@@ -1381,7 +1546,7 @@ mod handle_aba_tests {
         );
         assert_eq!(sock.state(), smoltcp::socket::tcp::State::Closed);
         let handle = stack.add_socket(sock);
-        assert!(stack.handle_gen(handle).is_some());
+        assert!(stack.handle_gen(handle.slot).is_some());
 
         // Insert the SAME handle twice, as overlapping close paths can do.
         stack.pending_tcp_closes.insert(handle);
@@ -1393,11 +1558,11 @@ mod handle_aba_tests {
         stack.drain_tcp_closes(stack.next_orphan_sweep);
 
         assert!(
-            !stack.socket_set.iter().any(|(h, _)| h == handle),
+            !stack.socket_set.iter().any(|(h, _)| h == handle.slot),
             "the Closed socket must be reclaimed"
         );
         assert!(
-            stack.handle_gen(handle).is_none(),
+            stack.handle_gen(handle.slot).is_none(),
             "remove_socket must clear the generation"
         );
         assert!(
@@ -1422,7 +1587,7 @@ mod handle_aba_tests {
         stack.pending_tcp_closes.insert(handle);
 
         // The socket is reclaimed elsewhere (orphan reap, an explicit Close, ...) and a UDP bind
-        // recycles the slot, handing back an EQUAL handle.
+        // recycles the slot, handing back an EQUAL slot.
         stack.remove_socket(handle);
         let udp_handle = match stack.process_udp(
             crate::netcore::command::udp::Command::Bind {
@@ -1433,14 +1598,19 @@ mod handle_aba_tests {
             Response::Udp(crate::netcore::command::udp::Response::Bound { handle, .. }) => handle,
             other => panic!("expected Bound, got {other:?}"),
         };
-        assert_eq!(udp_handle, handle, "the freed TCP slot must be reused");
+        assert_eq!(
+            udp_handle.slot, handle.slot,
+            "the freed TCP slot must be reused"
+        );
+        // Re-inject the stale TCP close to verify `reap_closed_pending_tcp` also ignores it.
+        stack.pending_tcp_closes.insert(handle);
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);
 
         assert!(
             stack
                 .socket_set
-                .get::<smoltcp::socket::udp::Socket>(udp_handle)
+                .get::<smoltcp::socket::udp::Socket>(udp_handle.slot)
                 .is_open(),
             "the drain must not touch the replacement UDP socket"
         );

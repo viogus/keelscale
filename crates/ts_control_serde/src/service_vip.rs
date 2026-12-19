@@ -152,12 +152,18 @@ impl core::str::FromStr for ProtoPortRange {
         let (first, last) = if ports == "*" {
             (0u16, 65535u16)
         } else if let Some((lo, hi)) = ports.split_once('-') {
-            (
-                lo.parse::<u16>()
-                    .map_err(|_| alloc::format!("invalid first port {lo:?}"))?,
-                hi.parse::<u16>()
-                    .map_err(|_| alloc::format!("invalid last port {hi:?}"))?,
-            )
+            let first = lo
+                .parse::<u16>()
+                .map_err(|_| alloc::format!("invalid first port {lo:?}"))?;
+            let last = hi
+                .parse::<u16>()
+                .map_err(|_| alloc::format!("invalid last port {hi:?}"))?;
+            if first > last {
+                return Err(alloc::format!(
+                    "invalid port range {first}-{last}: first port exceeds last port"
+                ));
+            }
+            (first, last)
         } else {
             let p = ports
                 .parse::<u16>()
@@ -193,7 +199,7 @@ pub struct VipService<'a> {
     #[serde(borrow)]
     pub name: ServiceName<'a>,
     /// The protocol/port ranges this service is advertised on.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::util::null_to_default")]
     pub ports: Vec<ProtoPortRange>,
     /// Whether the service is currently active.
     #[serde(default)]
@@ -210,7 +216,7 @@ pub struct VipServiceOwned {
     /// The `svc:`-prefixed service name (owned).
     pub name: String,
     /// The protocol/port ranges this service is advertised on.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::util::null_to_default")]
     pub ports: Vec<ProtoPortRange>,
     /// Whether the service is currently active.
     #[serde(default)]
@@ -226,7 +232,11 @@ pub struct VipServiceOwned {
 #[serde(rename_all = "PascalCase")]
 pub struct C2NVIPServicesResponse {
     /// The VIP services this node hosts (`VIPServices` on the wire).
-    #[serde(rename = "VIPServices", default)]
+    #[serde(
+        rename = "VIPServices",
+        default,
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub vip_services: Vec<VipServiceOwned>,
     /// The opaque hash of the advertised service list (`ServicesHash` on the wire), matching the
     /// `HostInfo.ServicesHash` the node last sent.
@@ -382,7 +392,7 @@ pub struct ServiceAction<'a> {
     /// An optional human-readable label, shown when a client offers several actions to pick from.
     /// Empty means "infer one from [`ServiceAction::action_type`]".
     #[serde(borrow, default)]
-    pub display_name: &'a str,
+    pub display_name: alloc::borrow::Cow<'a, str>,
     /// Optional extra metadata, keyed by attribute name (the
     /// `SERVICE_ACTION_ATTRIBUTE_*` constants). Which attributes apply depends on
     /// [`ServiceAction::action_type`].
@@ -412,17 +422,17 @@ pub struct ServiceDetails<'a> {
     /// An optional human-readable label. Empty means clients fall back to
     /// [`ServiceDetails::name`].
     #[serde(borrow, default)]
-    pub display_name: &'a str,
+    pub display_name: alloc::borrow::Cow<'a, str>,
     /// The IPv4 and IPv6 addresses assigned to this service — the addresses a client dials.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::util::null_to_default")]
     pub addrs: Vec<IpAddr>,
     /// The protocol/port combinations the service accepts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::util::null_to_default")]
     pub ports: Vec<ProtoPortRange>,
     /// How a client may interact with the service. Several actions may name the same port, and not
     /// every port needs one; when this is empty a client may infer default interactions from
     /// [`ServiceDetails::ports`].
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "crate::util::null_to_default")]
     pub actions: Vec<ServiceAction<'a>>,
 }
 
@@ -754,5 +764,48 @@ mod tests {
 
     fn ppr(proto: u8, first: u16, last: u16) -> ProtoPortRange {
         ProtoPortRange { proto, first, last }
+    }
+
+    #[test]
+    fn h15_l03_escaped_strings_null_fields_and_inverted_port_range_rejected() {
+        assert!("tcp:443-80".parse::<ProtoPortRange>().is_err());
+        assert!("8080-80".parse::<ProtoPortRange>().is_err());
+        assert!("80-8080".parse::<ProtoPortRange>().is_ok());
+
+        let svc_json = r#"{
+            "Name": "svc:web",
+            "DisplayName": "R\u0026D Portal",
+            "Addrs": null,
+            "Ports": null,
+            "Actions": [{"Type": "http", "Port": 80, "DisplayName": "Open \u0026 View"}]
+        }"#;
+        let details: ServiceDetails = serde_json::from_str(svc_json).unwrap();
+        assert_eq!(details.display_name, "R&D Portal");
+        assert!(details.addrs.is_empty());
+        assert!(details.ports.is_empty());
+        assert_eq!(details.actions[0].display_name, "Open & View");
+
+        let node_json = r#"{
+            "ID": 7,
+            "StableID": "n7",
+            "Name": "host.ts.net.",
+            "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
+            "KeySignature": "AQIDBA==",
+            "Hostinfo": null,
+            "Created": "2026-01-01T00:00:00Z"
+        }"#;
+        let n: crate::Node = serde_json::from_str(node_json).unwrap();
+        assert_eq!(n.key_signature.as_ref(), &[1, 2, 3, 4]);
+
+        let user_json = r#"{
+            "ID": 1,
+            "LoginName": "alice@example.com",
+            "ProfilePicURL": "https://idp.example.com/avatar?u=1\u0026s=64"
+        }"#;
+        let up: crate::UserProfile = serde_json::from_str(user_json).unwrap();
+        assert_eq!(
+            up.profile_pic_url.unwrap().as_str(),
+            "https://idp.example.com/avatar?u=1&s=64"
+        );
     }
 }

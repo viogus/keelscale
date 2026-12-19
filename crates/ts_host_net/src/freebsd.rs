@@ -29,6 +29,7 @@ const IFCONFIG_BIN: &str = "/sbin/ifconfig";
 const ROUTE_BIN: &str = "/sbin/route";
 const RESOLVCONF_BIN: &str = "/sbin/resolvconf";
 const RESOLVCONF_CONF: &str = "/etc/resolvconf.conf";
+const FREEBSD_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteTarget {
@@ -423,9 +424,9 @@ pub(crate) fn resolvconf_stdin(
                 "invalid DNS search domain: {dom:?}"
             )));
         }
-        let trimmed = dom.trim_end_matches('.');
-        if !trimmed.is_empty() && !clean_domains.iter().any(|d: &String| d == trimmed) {
-            clean_domains.push(trimmed.to_owned());
+        let normalized = dom.trim_end_matches('.').to_ascii_lowercase();
+        if !normalized.is_empty() && !clean_domains.iter().any(|d: &String| d == &normalized) {
+            clean_domains.push(normalized);
         }
     }
 
@@ -441,15 +442,50 @@ pub(crate) fn resolvconf_stdin(
     Ok(out)
 }
 
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ));
+                }
+                std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(20)));
+            }
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("{label}: {e}"));
+            }
+        }
+    }
+}
+
 fn run_cmd(bin: &str, argv: &[String]) -> Result<(), String> {
-    let status = Command::new(bin)
+    let label = format!("{bin} {}", argv.join(" "));
+    let child = Command::new(bin)
         .args(argv)
-        .status()
-        .map_err(|e| format!("{bin} {}: {e}", argv.join(" ")))?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{label}: {e}"))?;
+    let status = wait_child_with_timeout(child, &label, FREEBSD_CMD_TIMEOUT)?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{bin} {} exited with {status}", argv.join(" ")))
+        Err(format!("{label} exited with {status}"))
     }
 }
 
@@ -463,24 +499,24 @@ fn run_ifconfig_ignore(argv: &[String]) {
     }
 }
 
-fn run_route_add_v4(if_name: &str, route: TrackedRouteV4) -> Result<(), HostNetError> {
-    // Never issue `route change` on `EEXIST` for untracked prefixes: overwriting a pre-existing
-    // host/WAN/LAN route would hijack it into `keel0` and later delete it on withdrawal/teardown.
-    run_cmd(ROUTE_BIN, &route_v4_target_argv("add", if_name, route)).map_err(HostNetError::Route)
+fn run_route_verb_v4(verb: &str, if_name: &str, route: TrackedRouteV4) -> Result<(), HostNetError> {
+    // Only `"change"` prefixes already tracked as installed by this `FreeBsdHostNet` instance
+    // (never issue `route change` on `EEXIST` for untracked host/WAN/LAN prefixes).
+    run_cmd(ROUTE_BIN, &route_v4_target_argv(verb, if_name, route)).map_err(HostNetError::Route)
 }
 
-fn run_route_add_v6(if_name: &str, route: TrackedRouteV6) -> Result<(), HostNetError> {
-    run_cmd(ROUTE_BIN, &route_v6_target_argv("add", if_name, route)).map_err(HostNetError::Route)
+fn run_route_verb_v6(verb: &str, if_name: &str, route: TrackedRouteV6) -> Result<(), HostNetError> {
+    run_cmd(ROUTE_BIN, &route_v6_target_argv(verb, if_name, route)).map_err(HostNetError::Route)
 }
 
 fn run_route_del_v4_ignore(if_name: &str, route: TrackedRouteV4) {
-    if let Err(e) = run_cmd(ROUTE_BIN, &route_v4_target_argv("delete", if_name, route)) {
+    if let Err(e) = run_route_verb_v4("delete", if_name, route) {
         tracing::debug!(error = %e, "ignoring FreeBSD IPv4 route delete failure");
     }
 }
 
 fn run_route_del_v6_ignore(if_name: &str, route: TrackedRouteV6) {
-    if let Err(e) = run_cmd(ROUTE_BIN, &route_v6_target_argv("delete", if_name, route)) {
+    if let Err(e) = run_route_verb_v6("delete", if_name, route) {
         tracing::debug!(error = %e, "ignoring FreeBSD IPv6 route delete failure");
     }
 }
@@ -507,27 +543,30 @@ fn resolvconf_available() -> bool {
 
 fn run_resolvconf_add(if_name: &str, exclusive: bool, payload: &str) -> Result<(), HostNetError> {
     let argv = resolvconf_add_argv(if_name, exclusive);
+    let label = format!("{RESOLVCONF_BIN} {}", argv.join(" "));
     let mut child = Command::new(RESOLVCONF_BIN)
         .args(&argv)
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| HostNetError::Dns(format!("{RESOLVCONF_BIN} {}: {e}", argv.join(" "))))?;
-    child
+        .map_err(|e| HostNetError::Dns(format!("{label}: {e}")))?;
+    if let Err(e) = child
         .stdin
         .take()
-        .ok_or_else(|| HostNetError::Dns("resolvconf stdin unavailable".to_owned()))?
-        .write_all(payload.as_bytes())
-        .map_err(|e| HostNetError::Dns(format!("write resolvconf stdin: {e}")))?;
-    let status = child
-        .wait()
-        .map_err(|e| HostNetError::Dns(format!("wait resolvconf: {e}")))?;
+        .ok_or_else(|| std::io::Error::other("resolvconf stdin unavailable"))
+        .and_then(|mut stdin| stdin.write_all(payload.as_bytes()))
+    {
+        drop(child.kill());
+        drop(child.wait());
+        return Err(HostNetError::Dns(format!("write resolvconf stdin: {e}")));
+    }
+    let status =
+        wait_child_with_timeout(child, &label, FREEBSD_CMD_TIMEOUT).map_err(HostNetError::Dns)?;
     if status.success() {
         Ok(())
     } else {
-        Err(HostNetError::Dns(format!(
-            "{RESOLVCONF_BIN} {} exited with {status}",
-            argv.join(" ")
-        )))
+        Err(HostNetError::Dns(format!("{label} exited with {status}")))
     }
 }
 
@@ -599,6 +638,149 @@ impl FreeBsdHostNet {
             self.if_name.clone_from(&if_name.to_owned());
         }
     }
+    fn reconcile_routes_with<F4, F6>(
+        &mut self,
+        if_name: &str,
+        desired_v4: &[TrackedRouteV4],
+        desired_v6: &[TrackedRouteV6],
+        mut run_v4: F4,
+        mut run_v6: F6,
+    ) -> Result<(), HostNetError>
+    where
+        F4: FnMut(&str, &str, TrackedRouteV4) -> Result<(), HostNetError>,
+        F6: FnMut(&str, &str, TrackedRouteV6) -> Result<(), HostNetError>,
+    {
+        let rm_if = if self.if_name.is_empty() {
+            if_name.to_owned()
+        } else {
+            self.if_name.clone()
+        };
+        let same_if = rm_if == if_name;
+
+        // Upgrade in-place (`route change` for `Interface <-> Blackhole` on the same prefix) and
+        // add brand-new prefixes BEFORE deleting any obsolete prefixes so exit-node `/1`
+        // disconnect/reconnect transitions never open a transient default-route leak window and a
+        // failed `add`/`change` leaves existing routes intact.
+        let mut added_v4: Vec<TrackedRouteV4> = Vec::new();
+        let mut changed_v4: Vec<(TrackedRouteV4, TrackedRouteV4)> = Vec::new();
+        let mut added_v6: Vec<TrackedRouteV6> = Vec::new();
+        let mut changed_v6: Vec<(TrackedRouteV6, TrackedRouteV6)> = Vec::new();
+
+        let rollback = |added4: &[TrackedRouteV4],
+                        changed4: &[(TrackedRouteV4, TrackedRouteV4)],
+                        added6: &[TrackedRouteV6],
+                        changed6: &[(TrackedRouteV6, TrackedRouteV6)],
+                        run4: &mut F4,
+                        run6: &mut F6| {
+            for &done6 in added6.iter().rev() {
+                drop(run6("delete", if_name, done6));
+            }
+            for &(old6, _) in changed6.iter().rev() {
+                drop(run6("change", if_name, old6));
+            }
+            for &done4 in added4.iter().rev() {
+                drop(run4("delete", if_name, done4));
+            }
+            for &(old4, _) in changed4.iter().rev() {
+                drop(run4("change", if_name, old4));
+            }
+        };
+
+        for &entry in desired_v4 {
+            if same_if && self.installed_routes_v4.contains(&entry) {
+                continue;
+            }
+            if same_if
+                && let Some(&old) = self
+                    .installed_routes_v4
+                    .iter()
+                    .find(|r| r.net == entry.net && r.target != entry.target)
+            {
+                if let Err(e) = run_v4("change", if_name, entry) {
+                    rollback(
+                        &added_v4,
+                        &changed_v4,
+                        &added_v6,
+                        &changed_v6,
+                        &mut run_v4,
+                        &mut run_v6,
+                    );
+                    return Err(e);
+                }
+                changed_v4.push((old, entry));
+            } else {
+                if let Err(e) = run_v4("add", if_name, entry) {
+                    rollback(
+                        &added_v4,
+                        &changed_v4,
+                        &added_v6,
+                        &changed_v6,
+                        &mut run_v4,
+                        &mut run_v6,
+                    );
+                    return Err(e);
+                }
+                added_v4.push(entry);
+            }
+        }
+
+        for &entry in desired_v6 {
+            if same_if && self.installed_routes_v6.contains(&entry) {
+                continue;
+            }
+            if same_if
+                && let Some(&old) = self
+                    .installed_routes_v6
+                    .iter()
+                    .find(|r| r.net == entry.net && r.target != entry.target)
+            {
+                if let Err(e) = run_v6("change", if_name, entry) {
+                    rollback(
+                        &added_v4,
+                        &changed_v4,
+                        &added_v6,
+                        &changed_v6,
+                        &mut run_v4,
+                        &mut run_v6,
+                    );
+                    return Err(e);
+                }
+                changed_v6.push((old, entry));
+            } else {
+                if let Err(e) = run_v6("add", if_name, entry) {
+                    rollback(
+                        &added_v4,
+                        &changed_v4,
+                        &added_v6,
+                        &changed_v6,
+                        &mut run_v4,
+                        &mut run_v6,
+                    );
+                    return Err(e);
+                }
+                added_v6.push(entry);
+            }
+        }
+
+        for &entry in &self.installed_routes_v4 {
+            let keep_or_upgraded = same_if && desired_v4.iter().any(|d| d.net == entry.net);
+            if !keep_or_upgraded {
+                drop(run_v4("delete", &rm_if, entry));
+            }
+        }
+        for &entry in &self.installed_routes_v6 {
+            let keep_or_upgraded = same_if && desired_v6.iter().any(|d| d.net == entry.net);
+            if !keep_or_upgraded {
+                drop(run_v6("delete", &rm_if, entry));
+            }
+        }
+
+        self.installed_routes_v4 = desired_v4.to_vec();
+        self.installed_routes_v6 = desired_v6.to_vec();
+        self.if_name.clear();
+        self.if_name.push_str(if_name);
+        Ok(())
+    }
 }
 
 impl HostNet for FreeBsdHostNet {
@@ -667,100 +849,22 @@ impl HostNet for FreeBsdHostNet {
             changed_v6 = true;
         }
 
-        let rm_if = if self.if_name.is_empty() {
-            routes.if_name.clone()
-        } else {
-            self.if_name.clone()
-        };
-        let mut removed_v4: Vec<TrackedRouteV4> = Vec::new();
-        for &entry in &self.installed_routes_v4 {
-            if !desired_v4.contains(&entry) {
-                run_route_del_v4_ignore(&rm_if, entry);
-                removed_v4.push(entry);
-            }
-        }
-        let mut removed_v6: Vec<TrackedRouteV6> = Vec::new();
-        for &entry in &self.installed_routes_v6 {
-            if !desired_v6.contains(&entry) {
-                run_route_del_v6_ignore(&rm_if, entry);
-                removed_v6.push(entry);
-            }
-        }
-
-        let mut kept_v4: Vec<TrackedRouteV4> = self
-            .installed_routes_v4
-            .iter()
-            .copied()
-            .filter(|n| desired_v4.contains(n))
-            .collect();
-        let mut kept_v6: Vec<TrackedRouteV6> = self
-            .installed_routes_v6
-            .iter()
-            .copied()
-            .filter(|n| desired_v6.contains(n))
-            .collect();
-
-        let rollback_routes = |this: &mut Self,
-                               added4: &[TrackedRouteV4],
-                               added6: &[TrackedRouteV6],
-                               mut kept4: Vec<TrackedRouteV4>,
-                               mut kept6: Vec<TrackedRouteV6>| {
-            for &done6 in added6 {
-                run_route_del_v6_ignore(&routes.if_name, done6);
-            }
-            for &done4 in added4 {
-                run_route_del_v4_ignore(&routes.if_name, done4);
-            }
-            for &old4 in &removed_v4 {
-                if run_route_add_v4(&rm_if, old4).is_ok() {
-                    kept4.push(old4);
-                }
-            }
-            for &old6 in &removed_v6 {
-                if run_route_add_v6(&rm_if, old6).is_ok() {
-                    kept6.push(old6);
-                }
-            }
-            this.installed_routes_v4 = kept4;
-            this.installed_routes_v6 = kept6;
-            this.restore_addresses_on_error(
+        if let Err(e) = self.reconcile_routes_with(
+            &routes.if_name,
+            &desired_v4,
+            &desired_v6,
+            run_route_verb_v4,
+            run_route_verb_v6,
+        ) {
+            self.restore_addresses_on_error(
                 &routes.if_name,
                 prev_self_v4,
                 changed_v4,
                 prev_self_v6,
                 changed_v6,
             );
-        };
-
-        let mut added_v4: Vec<TrackedRouteV4> = Vec::new();
-        for &entry in &desired_v4 {
-            if kept_v4.contains(&entry) {
-                continue;
-            }
-            if let Err(e) = run_route_add_v4(&routes.if_name, entry) {
-                rollback_routes(self, &added_v4, &[], kept_v4, kept_v6);
-                return Err(e);
-            }
-            added_v4.push(entry);
+            return Err(e);
         }
-
-        let mut added_v6: Vec<TrackedRouteV6> = Vec::new();
-        for &entry in &desired_v6 {
-            if kept_v6.contains(&entry) {
-                continue;
-            }
-            if let Err(e) = run_route_add_v6(&routes.if_name, entry) {
-                rollback_routes(self, &added_v4, &added_v6, kept_v4, kept_v6);
-                return Err(e);
-            }
-            added_v6.push(entry);
-        }
-
-        kept_v4.extend(added_v4);
-        kept_v6.extend(added_v6);
-        self.installed_routes_v4 = kept_v4;
-        self.installed_routes_v6 = kept_v6;
-        self.if_name.clone_from(&routes.if_name);
         Ok(())
     }
 
@@ -772,11 +876,18 @@ impl HostNet for FreeBsdHostNet {
             )));
         }
 
+        let canonical_domain = |raw: &str| raw.trim_end_matches('.').to_ascii_lowercase();
         let search_domains: Vec<String> = dns
             .match_domains
             .iter()
             .filter(|d| {
-                !is_cgnat_rev_arpa_domain(d) && !dns.route_only_domains.iter().any(|ro| ro == *d)
+                let norm = canonical_domain(d);
+                !norm.is_empty()
+                    && !is_cgnat_rev_arpa_domain(&norm)
+                    && !dns
+                        .route_only_domains
+                        .iter()
+                        .any(|ro| canonical_domain(ro) == norm)
             })
             .cloned()
             .collect();
@@ -1122,5 +1233,102 @@ mod tests {
                 "-blackhole",
             ]
         );
+    }
+
+    #[test]
+    fn h09_reconcile_routes_uses_in_place_change_adds_before_deletes_and_rolls_back() {
+        let mut host = FreeBsdHostNet::new();
+        let low_if = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Interface,
+        };
+        let high_if = TrackedRouteV4 {
+            net: IPV4_HIGH_HALF,
+            target: RouteTarget::Interface,
+        };
+        let old_sub = TrackedRouteV4 {
+            net: "10.10.0.0/16".parse().unwrap(),
+            target: RouteTarget::Interface,
+        };
+        let mut ops = Vec::new();
+        host.reconcile_routes_with(
+            "keel0",
+            &[low_if, high_if, old_sub],
+            &[],
+            |verb, ifn, r| {
+                ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        ops.clear();
+
+        // Transition `/1` halves to Blackhole + add `10.20.0.0/16` + drop `10.10.0.0/16`:
+        // must `change` `/1` halves in place and `add` `10.20.0.0/16` BEFORE deleting `10.10.0.0/16`.
+        let low_bh = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        };
+        let high_bh = TrackedRouteV4 {
+            net: IPV4_HIGH_HALF,
+            target: RouteTarget::Blackhole,
+        };
+        let new_sub = TrackedRouteV4 {
+            net: "10.20.0.0/16".parse().unwrap(),
+            target: RouteTarget::Interface,
+        };
+        host.reconcile_routes_with(
+            "keel0",
+            &[low_bh, high_bh, new_sub],
+            &[],
+            |verb, ifn, r| {
+                ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                "change:keel0:0.0.0.0/1:Blackhole",
+                "change:keel0:128.0.0.0/1:Blackhole",
+                "add:keel0:10.20.0.0/16:Interface",
+                "delete:keel0:10.10.0.0/16:Interface",
+            ]
+        );
+
+        // Failing midway on `add` must revert in-place `change`s and never delete existing routes.
+        ops.clear();
+        let bad_sub = TrackedRouteV4 {
+            net: "10.30.0.0/16".parse().unwrap(),
+            target: RouteTarget::Interface,
+        };
+        let err = host.reconcile_routes_with(
+            "keel0",
+            &[low_if, high_if, bad_sub],
+            &[],
+            |verb, ifn, r| {
+                ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
+                if verb == "add" && r.net == bad_sub.net {
+                    return Err(HostNetError::Route("simulated add failure".to_owned()));
+                }
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            ops,
+            vec![
+                "change:keel0:0.0.0.0/1:Interface",
+                "change:keel0:128.0.0.0/1:Interface",
+                "add:keel0:10.30.0.0/16:Interface",
+                "change:keel0:128.0.0.0/1:Blackhole",
+                "change:keel0:0.0.0.0/1:Blackhole",
+            ]
+        );
+        assert_eq!(host.installed_routes_v4, vec![low_bh, high_bh, new_sub]);
     }
 }

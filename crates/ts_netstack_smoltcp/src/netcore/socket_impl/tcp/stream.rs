@@ -1,8 +1,8 @@
 use bytes::{Bytes, BytesMut};
-use smoltcp::{iface::SocketHandle, socket::tcp};
+use smoltcp::socket::tcp;
 
 use crate::netcore::{
-    Netstack,
+    Netstack, SocketId,
     command::{
         Error, Response,
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
@@ -15,7 +15,7 @@ impl Netstack {
     pub(crate) fn process_tcp_stream(
         &mut self,
         cmd: TcpStreamCommand,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
     ) -> Response {
         match cmd {
             TcpStreamCommand::Connect {
@@ -37,13 +37,54 @@ impl Netstack {
                     );
                 }
 
+                let port = if local_endpoint.port() == 0 {
+                    let Some(p) =
+                        self.allocate_tcp_ephemeral_port(local_endpoint.ip(), remote_endpoint)
+                    else {
+                        tracing::error!(
+                            ?local_endpoint,
+                            ?remote_endpoint,
+                            "tcp connect: ephemeral ports exhausted"
+                        );
+                        return Response::Error(Error::unaddressable());
+                    };
+                    p
+                } else {
+                    if self.has_conflicting_tcp_4tuple(
+                        local_endpoint.ip(),
+                        local_endpoint.port(),
+                        remote_endpoint,
+                    ) {
+                        tracing::error!(
+                            ?local_endpoint,
+                            ?remote_endpoint,
+                            "tcp connect: 4-tuple already in use"
+                        );
+                        return Response::Error(Error::unaddressable());
+                    }
+                    local_endpoint.port()
+                };
+
+                let listen_local = if local_endpoint.ip().is_unspecified() {
+                    smoltcp::wire::IpListenEndpoint { addr: None, port }
+                } else {
+                    smoltcp::wire::IpListenEndpoint {
+                        addr: Some(local_endpoint.ip().into()),
+                        port,
+                    }
+                };
+
                 let mut sock = self.new_tcp_socket();
 
-                if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, local_endpoint)
-                {
+                if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, listen_local) {
                     tracing::error!(error = %e, "tcp connect");
                     return Response::Error(e.into());
                 }
+
+                let resolved_local = sock
+                    .local_endpoint()
+                    .map(|ep| core::net::SocketAddr::new(ep.addr.into(), ep.port))
+                    .unwrap_or_else(|| core::net::SocketAddr::new(local_endpoint.ip(), port));
 
                 let handle = self.add_socket(sock);
                 self.connecting_tcp_sockets.insert(handle);
@@ -51,7 +92,7 @@ impl Netstack {
                 Response::WouldBlock {
                     handle: Some(handle),
                     command: TcpStreamCommand::Connect {
-                        local_endpoint,
+                        local_endpoint: resolved_local,
                         remote_endpoint,
                     }
                     .into(),
@@ -60,11 +101,15 @@ impl Netstack {
 
             TcpStreamCommand::Send { buf } => {
                 let handle = unwrap_handle!(handle);
-                // A consumer's first-touch `Send` (the direct, non-blocked path) can race the
-                // reaper (tsr-9ue): if the socket was driven to `Closed` by the idle/keep-alive
-                // timeout and reaped before this command runs, a raw `get_mut` would panic the
-                // netstack actor. `get_socket_mut!` checks existence and returns `missing_socket`.
                 let sock = get_socket_mut!(self, tcp::Socket, Some(handle));
+
+                if buf.is_empty() {
+                    return if sock.may_send() {
+                        TcpStreamResponse::Sent { n: 0 }.into()
+                    } else {
+                        Response::Error(Error::invalid_socket_state())
+                    };
+                }
 
                 match sock.send_slice(&buf) {
                     Ok(0) => Response::WouldBlock {
@@ -81,10 +126,27 @@ impl Netstack {
 
             cmd @ (TcpStreamCommand::Recv { .. } | TcpStreamCommand::RecvCoalesced { .. }) => {
                 let handle = unwrap_handle!(handle);
-                // See `Send` above: guard against a reaped/closed handle so a first-touch `Recv`
-                // returns a clean `missing_socket` (mapped to EOF at the `TcpStream` boundary)
-                // instead of panicking the actor (tsr-9ue).
                 let sock = get_socket_mut!(self, tcp::Socket, Some(handle));
+
+                if matches!(
+                    cmd,
+                    TcpStreamCommand::Recv { max_len: Some(0) }
+                        | TcpStreamCommand::RecvCoalesced { max_len: 0 }
+                ) {
+                    return if sock.may_recv() || sock.can_recv() {
+                        TcpStreamResponse::Recv { buf: Bytes::new() }.into()
+                    } else if matches!(
+                        sock.state(),
+                        tcp::State::CloseWait
+                            | tcp::State::LastAck
+                            | tcp::State::Closing
+                            | tcp::State::TimeWait
+                    ) {
+                        TcpStreamResponse::Finished.into()
+                    } else {
+                        Response::Error(Error::invalid_socket_state())
+                    };
+                }
 
                 let result = if let TcpStreamCommand::RecvCoalesced { max_len } = cmd {
                     // One command drains the ready RX snapshot across ring wrap. No extra
@@ -169,12 +231,13 @@ impl Netstack {
     pub(crate) fn reap_closed_pending_tcp(&mut self) {
         let mut pending = core::mem::take(&mut self.pending_tcp_closes);
         pending.retain(|&handle| {
-            // Covers a removed slot and #297's recycled slot of another socket type.
-            if !self.socket_matches::<tcp::Socket>(handle) {
+            // Covers a removed slot, a recycled slot of another generation/type, and any handle
+            // still owned by a `TcpListener` (whose own close/backlog paths own teardown).
+            if !self.socket_matches::<tcp::Socket>(handle) || self.is_tcp_listener_socket(handle) {
                 return false;
             }
             let should_remove =
-                self.socket_set.get::<tcp::Socket>(handle).state() == tcp::State::Closed;
+                self.socket_set.get::<tcp::Socket>(handle.slot).state() == tcp::State::Closed;
             if should_remove {
                 self.remove_socket(handle);
             }
@@ -194,7 +257,7 @@ impl Netstack {
             if !self.socket_matches::<tcp::Socket>(handle) {
                 return false;
             }
-            let sock = self.socket_set.get::<tcp::Socket>(handle);
+            let sock = self.socket_set.get::<tcp::Socket>(handle.slot);
             if sock.state() == tcp::State::Closed && !sock.can_recv() {
                 self.remove_socket(handle);
                 return false;
@@ -256,7 +319,7 @@ impl Netstack {
         self.metrics.record(crate::netcore::Metric::OrphanSweeps, 1);
 
         // Exclusion set: every handle a listener still owns is netstack-internal, never orphaned.
-        let mut owned: alloc::collections::BTreeSet<SocketHandle> = Default::default();
+        let mut owned: alloc::collections::BTreeSet<SocketId> = Default::default();
         for l in self.tcp_listeners.values() {
             owned.insert(l.current_socket_handle);
             owned.extend(l.half_open_queue.iter().copied());
@@ -265,35 +328,43 @@ impl Netstack {
 
         // Iterate live registry entries rather than the socket storage high-water mark.
         // Collect victims before removing them through the wrappers.
-        let victims: alloc::vec::Vec<SocketHandle> = self
+        let victims: alloc::vec::Vec<SocketId> = self
             .socket_registry
             .iter()
-            .filter_map(|(&h, entry)| {
+            .filter_map(|(&slot, entry)| {
                 self.metrics
                     .record(crate::netcore::Metric::OrphanSocketVisits, 1);
                 if entry.kind != crate::netcore::SocketKind::Tcp {
                     return None;
                 }
-                let t = self.socket_set.get::<tcp::Socket>(h);
+                let id = SocketId {
+                    slot,
+                    generation: entry.generation,
+                };
+                let t = self.socket_set.get::<tcp::Socket>(slot);
                 (t.state() == tcp::State::Closed
                     && !t.can_recv()
-                    && !owned.contains(&h)
-                    && !self.pending_tcp_closes.contains(&h))
-                .then_some(h)
+                    && !owned.contains(&id)
+                    && !self.pending_tcp_closes.contains(&id))
+                .then_some(id)
             })
             .collect();
 
-        for h in victims {
+        for id in victims {
             tracing::debug!(
-                handle = ?h,
+                handle = ?id,
                 "reaping autonomously-closed consumer-owned TCP socket (tsr-9ue)"
             );
             // `remove_socket` (not raw `socket_set.remove`) so `socket_registry` stays consistent.
-            self.remove_socket(h);
+            self.remove_socket(id);
         }
     }
 
-    fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {
+    fn check_conn(&mut self, handle: SocketId, orig_cmd: TcpStreamCommand) -> Response {
+        let fallback_local = match &orig_cmd {
+            TcpStreamCommand::Connect { local_endpoint, .. } => *local_endpoint,
+            _ => unreachable!(),
+        };
         let sock = get_socket_mut!(self, tcp::Socket, Some(handle));
 
         match sock.state() {
@@ -301,9 +372,13 @@ impl Netstack {
             // is then in CLOSE-WAIT with the reply buffered and its send half still open: the
             // connect succeeded, exactly as for a listener socket accepted in CLOSE-WAIT.
             tcp::State::Established | tcp::State::CloseWait => {
+                let local = sock
+                    .local_endpoint()
+                    .map(|ep| core::net::SocketAddr::new(ep.addr.into(), ep.port))
+                    .unwrap_or(fallback_local);
                 self.connecting_tcp_sockets.remove(&handle);
                 tracing::trace!("connection succeeded");
-                TcpStreamResponse::Connected { handle }.into()
+                TcpStreamResponse::Connected { handle, local }.into()
             }
 
             tcp::State::SynReceived | tcp::State::SynSent => Response::WouldBlock {
@@ -395,14 +470,17 @@ mod connect_tests {
         (control, tcp.seq_number().0 as u32)
     }
 
-    fn present(stack: &Netstack, handle: SocketHandle) -> bool {
-        stack.socket_set.iter().any(|(h, _)| h == handle)
+    fn present(stack: &Netstack, handle: SocketId) -> bool {
+        stack
+            .socket_registry
+            .get(&handle.slot)
+            .is_some_and(|e| e.generation == handle.generation)
     }
 
     /// A Connect that has sent its SYN and is blocked waiting for the peer.
     struct Connecting {
         stack: Netstack,
-        handle: SocketHandle,
+        handle: SocketId,
         reply: flume::Receiver<Response>,
         phy: Pipe,
         dev: PipeDev,
@@ -425,7 +503,6 @@ mod connect_tests {
                 .blocked_commands
                 .front()
                 .expect("connect blocks until the peer answers")
-                .0
                 .handle
                 .expect("connect opened a socket");
             let (net, phy) = Pipe::unbounded();
@@ -474,12 +551,13 @@ mod connect_tests {
         ]);
 
         match c.reply.try_recv() {
-            Ok(Response::TcpStream(TcpStreamResponse::Connected { handle })) => {
-                assert_eq!(handle, c.handle)
+            Ok(Response::TcpStream(TcpStreamResponse::Connected { handle, local })) => {
+                assert_eq!(handle, c.handle);
+                assert_eq!(local, SocketAddr::from((LOCAL, 50000)));
             }
             other => panic!("connect must complete, got {other:?}"),
         }
-        let sock = c.stack.socket_set.get_mut::<tcp::Socket>(c.handle);
+        let sock = c.stack.socket_set.get_mut::<tcp::Socket>(c.handle.slot);
         assert_eq!(sock.state(), tcp::State::CloseWait);
         let mut buf = [0; 32];
         let n = sock.recv_slice(&mut buf).unwrap();
@@ -546,14 +624,74 @@ mod connect_tests {
             Ok(Response::TcpStream(TcpStreamResponse::Connected { .. }))
         ));
 
-        c.stack
-            .reclaim_undelivered(&TcpStreamResponse::Connected { handle: c.handle }.into());
+        c.stack.reclaim_undelivered(
+            &TcpStreamResponse::Connected {
+                handle: c.handle,
+                local: SocketAddr::from((LOCAL, 50000)),
+            }
+            .into(),
+        );
         assert_eq!(
-            c.stack.socket_set.get::<tcp::Socket>(c.handle).state(),
+            c.stack.socket_set.get::<tcp::Socket>(c.handle.slot).state(),
             tcp::State::Closed
         );
         c.stack.drain_tcp_closes(c.stack.next_orphan_sweep);
         assert!(!present(&c.stack, c.handle));
+    }
+
+    #[test]
+    fn ephemeral_and_unspecified_local_connect_allocates_unique_ports_and_resolves_local() {
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        stack.targeted_replay = None;
+        assert!(stack.direct_set_ips([LOCAL.into()]));
+
+        let (resp1, _reply1) = flume::bounded(1);
+        stack.process_one_cmd(Request {
+            handle: None,
+            command: TcpStreamCommand::Connect {
+                local_endpoint: SocketAddr::from(([0, 0, 0, 0], 0)),
+                remote_endpoint: SocketAddr::from((PEER, 80)),
+            }
+            .into(),
+            resp: resp1,
+        });
+        let (resp2, _reply2) = flume::bounded(1);
+        stack.process_one_cmd(Request {
+            handle: None,
+            command: TcpStreamCommand::Connect {
+                local_endpoint: SocketAddr::from(([0, 0, 0, 0], 0)),
+                remote_endpoint: SocketAddr::from((PEER, 80)),
+            }
+            .into(),
+            resp: resp2,
+        });
+        assert_eq!(stack.blocked_commands.len(), 2);
+        let h1 = stack.blocked_commands[0].handle.unwrap();
+        let h2 = stack.blocked_commands[1].handle.unwrap();
+        let ep1 = stack
+            .socket_set
+            .get::<tcp::Socket>(h1.slot)
+            .local_endpoint()
+            .expect("h1 bound local endpoint");
+        let ep2 = stack
+            .socket_set
+            .get::<tcp::Socket>(h2.slot)
+            .local_endpoint()
+            .expect("h2 bound local endpoint");
+        assert_eq!(ep1.addr, smoltcp::wire::IpAddress::Ipv4(LOCAL));
+        assert_eq!(ep2.addr, smoltcp::wire::IpAddress::Ipv4(LOCAL));
+        assert!(ep1.port >= 49152);
+        assert!(ep2.port >= 49152);
+        assert_ne!(ep1.port, ep2.port);
+
+        let dup = stack.process_tcp_stream(
+            TcpStreamCommand::Connect {
+                local_endpoint: SocketAddr::from((LOCAL, ep1.port)),
+                remote_endpoint: SocketAddr::from((PEER, 80)),
+            },
+            None,
+        );
+        assert!(matches!(dup, Response::Error(_)));
     }
 }
 
@@ -571,10 +709,12 @@ mod reap_tests {
     use super::*;
     use crate::netcore::{Config, Netstack, Pipe, PipeDev};
 
-    /// True iff `handle` still occupies a slot in the socket set. `socket_set.get(handle)` panics on
-    /// a removed handle, so membership must be probed via the non-panicking `iter()`.
-    fn present(stack: &Netstack, handle: SocketHandle) -> bool {
-        stack.socket_set.iter().any(|(h, _)| h == handle)
+    /// True iff `handle` still occupies a slot in the socket set.
+    fn present(stack: &Netstack, handle: SocketId) -> bool {
+        stack
+            .socket_registry
+            .get(&handle.slot)
+            .is_some_and(|e| e.generation == handle.generation)
     }
 
     /// A self-looping L3 device: whatever the stack transmits is handed straight back on the next
@@ -608,7 +748,7 @@ mod reap_tests {
     /// established socket, which `process_tcp_listen` removes from the listener's queues — so the
     /// returned handle is no longer listener-owned and is a legitimate orphan-reap candidate once it
     /// closes. Also returns the device so the caller can pump further exchanges (e.g. inbound data).
-    fn establish_accepted(port: u16) -> (Netstack, PipeDev, SocketHandle) {
+    fn establish_accepted(port: u16) -> (Netstack, PipeDev, SocketId) {
         let mut stack = Netstack::new(
             Config {
                 loopback: true,
@@ -661,7 +801,7 @@ mod reap_tests {
         };
 
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(accepted).state(),
+            stack.socket_set.get::<tcp::Socket>(accepted.slot).state(),
             tcp::State::Established,
             "accepted socket must be established"
         );
@@ -676,14 +816,20 @@ mod reap_tests {
     fn idle_autonomously_closed_accepted_socket_is_reaped() {
         let (mut stack, _dev, accepted) = establish_accepted(8001);
 
-        // The netstack tears the wire down on its own (timeout) → Closed, RX empty. No `Close` from
-        // the consumer, so the handle is NOT in `pending_tcp_closes`.
-        stack.socket_set.get_mut::<tcp::Socket>(accepted).abort();
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(accepted.slot)
+            .abort();
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(accepted).state(),
+            stack.socket_set.get::<tcp::Socket>(accepted.slot).state(),
             tcp::State::Closed
         );
-        assert!(!stack.socket_set.get::<tcp::Socket>(accepted).can_recv());
+        assert!(
+            !stack
+                .socket_set
+                .get::<tcp::Socket>(accepted.slot)
+                .can_recv()
+        );
         assert!(!stack.pending_tcp_closes.contains(&accepted));
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);
@@ -693,7 +839,7 @@ mod reap_tests {
             "an orphaned, autonomously-Closed, rx-empty accepted socket must be reaped"
         );
         assert!(
-            stack.handle_gen(accepted).is_none(),
+            stack.handle_gen(accepted.slot).is_none(),
             "reap must clear the handle's generation (went through remove_socket)"
         );
     }
@@ -704,18 +850,11 @@ mod reap_tests {
     fn closed_socket_with_unread_rx_is_not_reaped_until_drained() {
         let (mut stack, mut dev, accepted) = establish_accepted(8002);
 
-        // Push inbound bytes to the accepted socket over the loopback: the *connector* side (the
-        // other end of the same connection) sends, and pumping delivers it into `accepted`'s RX.
-        // The connector handle isn't directly addressable, but the established socket on the
-        // ephemeral local port is its peer; send from the accepted socket's peer by writing to the
-        // connector. Simplest: send from `accepted` to its peer is the wrong direction — instead we
-        // drive data peer→accepted by sending on the connector socket. Locate it by handle scan: the
-        // only other Established TCP socket is the connector.
         let connector = stack
             .socket_set
             .iter()
             .filter_map(|(h, s)| tcp::Socket::downcast(s).map(|t| (h, t)))
-            .find(|(h, t)| *h != accepted && t.state() == tcp::State::Established)
+            .find(|(h, t)| *h != accepted.slot && t.state() == tcp::State::Established)
             .map(|(h, _)| h)
             .expect("the connector socket is the established peer");
 
@@ -726,18 +865,26 @@ mod reap_tests {
             .expect("connector can send");
         pump(&mut stack, &mut dev);
 
-        // Now tear the accepted socket's wire down (timeout) while its RX still holds the bytes.
         assert!(
-            stack.socket_set.get::<tcp::Socket>(accepted).can_recv(),
+            stack
+                .socket_set
+                .get::<tcp::Socket>(accepted.slot)
+                .can_recv(),
             "accepted socket must hold the inbound bytes before we close it"
         );
-        stack.socket_set.get_mut::<tcp::Socket>(accepted).abort();
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(accepted.slot)
+            .abort();
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(accepted).state(),
+            stack.socket_set.get::<tcp::Socket>(accepted.slot).state(),
             tcp::State::Closed
         );
         assert!(
-            stack.socket_set.get::<tcp::Socket>(accepted).can_recv(),
+            stack
+                .socket_set
+                .get::<tcp::Socket>(accepted.slot)
+                .can_recv(),
             "abort() must not discard unread RX"
         );
 
@@ -747,12 +894,16 @@ mod reap_tests {
             "a Closed socket with unread RX must NOT be reaped (data-loss guard)"
         );
 
-        // Drain the RX, then re-drain: now it is rx-empty + Closed → reaped.
         let _ = stack
             .socket_set
-            .get_mut::<tcp::Socket>(accepted)
+            .get_mut::<tcp::Socket>(accepted.slot)
             .recv(|buf| (buf.len(), ()));
-        assert!(!stack.socket_set.get::<tcp::Socket>(accepted).can_recv());
+        assert!(
+            !stack
+                .socket_set
+                .get::<tcp::Socket>(accepted.slot)
+                .can_recv()
+        );
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);
         assert!(
@@ -768,9 +919,12 @@ mod reap_tests {
     fn half_closed_finwait_socket_is_not_reaped() {
         let (mut stack, _dev, accepted) = establish_accepted(8003);
 
-        stack.socket_set.get_mut::<tcp::Socket>(accepted).close();
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(accepted.slot)
+            .close();
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(accepted).state(),
+            stack.socket_set.get::<tcp::Socket>(accepted.slot).state(),
             tcp::State::FinWait1,
             "close() on an established socket yields FinWait1 (half-closed)"
         );
@@ -807,7 +961,10 @@ mod reap_tests {
             let sock = stack.new_tcp_socket();
             stack.add_socket(sock)
         };
-        stack.socket_set.get_mut::<tcp::Socket>(half_open).abort();
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(half_open.slot)
+            .abort();
         stack
             .tcp_listeners
             .get_mut(&lh)
@@ -815,7 +972,7 @@ mod reap_tests {
             .half_open_queue
             .push_back(half_open);
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(half_open).state(),
+            stack.socket_set.get::<tcp::Socket>(half_open.slot).state(),
             tcp::State::Closed
         );
 
@@ -874,7 +1031,10 @@ mod reap_tests {
         let (mut stack, _dev, accepted) = establish_accepted(8005);
 
         // Reap it (autonomously Closed + drained).
-        stack.socket_set.get_mut::<tcp::Socket>(accepted).abort();
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(accepted.slot)
+            .abort();
         stack.drain_tcp_closes(stack.next_orphan_sweep);
         assert!(!present(&stack, accepted), "socket must be reaped first");
 
@@ -887,7 +1047,10 @@ mod reap_tests {
             Response::Udp(crate::netcore::command::udp::Response::Bound { handle, .. }) => handle,
             other => panic!("expected Bound, got {other:?}"),
         };
-        assert_eq!(udp_handle, accepted, "the freed TCP slot must be reused");
+        assert_eq!(
+            udp_handle.slot, accepted.slot,
+            "the freed TCP slot must be reused"
+        );
 
         use crate::netcore::command::InternalErrorKind;
         let missing = |r: &Response| {
@@ -929,7 +1092,7 @@ mod reap_tests {
         assert!(
             stack
                 .socket_set
-                .get::<smoltcp::socket::udp::Socket>(udp_handle)
+                .get::<smoltcp::socket::udp::Socket>(udp_handle.slot)
                 .is_open(),
             "stale TCP commands must not alter the replacement UDP socket"
         );
@@ -943,7 +1106,10 @@ mod reap_tests {
         ));
         let replacement = stack.new_tcp_socket();
         let replacement = stack.add_socket(replacement);
-        assert_eq!(replacement, udp_handle, "the freed UDP slot must be reused");
+        assert_eq!(
+            replacement.slot, udp_handle.slot,
+            "the freed UDP slot must be reused"
+        );
         assert!(matches!(
             stack.process_udp(
                 crate::netcore::command::udp::Command::Close,
@@ -951,20 +1117,15 @@ mod reap_tests {
             ),
             Response::Ok
         ));
-        // Load-bearing, despite looking inert. With the pre-#297 identity-only guard, the `Close`
-        // just above would have removed THIS TCP socket rather than no-oping on the stale UDP
-        // handle it targeted, and `get` panics on a vanished handle. Asserting the state (rather
-        // than `let _ = ...`) keeps the check visible so a future cleanup cannot quietly delete
-        // the only regression signal for the UDP-Close half of the fix.
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(replacement).state(),
+            stack
+                .socket_set
+                .get::<tcp::Socket>(replacement.slot)
+                .state(),
             tcp::State::Closed,
             "a stale UDP Close on a recycled-into-TCP slot must not remove the new TCP socket"
         );
 
-        // The mirror direction, which nothing else covers: the macro instantiated at
-        // `udp::Socket` (udp.rs:118 `Recv`, udp.rs:65 `Send`) must also reject a handle whose slot
-        // now holds a TCP socket. Without the type check these panic in `get_mut::<udp::Socket>`.
         let recv = stack.process_udp(
             crate::netcore::command::udp::Command::Recv { max_len: None },
             Some(replacement),
@@ -973,6 +1134,114 @@ mod reap_tests {
             missing(&recv),
             "stale UDP Recv on a recycled-into-TCP slot must be missing_socket, got {recv:?}"
         );
+    }
+
+    #[test]
+    fn c01_stale_tcp_handle_cannot_hijack_recycled_tcp_stream_or_panic_listener() {
+        use crate::netcore::command::InternalErrorKind;
+
+        let (mut stack, mut dev, stale_a) = establish_accepted(8090);
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(stale_a.slot)
+            .abort();
+        stack.drain_tcp_closes(stack.next_orphan_sweep);
+        assert!(!present(&stack, stale_a));
+
+        assert!(matches!(
+            stack.process_tcp_stream(
+                TcpStreamCommand::Connect {
+                    local_endpoint: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    remote_endpoint: SocketAddr::from(([127, 0, 0, 1], 8090)),
+                },
+                None,
+            ),
+            Response::WouldBlock { .. }
+        ));
+        pump(&mut stack, &mut dev);
+        let listener = *stack.tcp_listeners.keys().next().expect("listener");
+        let victim_b = match stack.process_tcp_listen(
+            crate::netcore::command::tcp::listen::Command::Accept { handle: listener },
+            None,
+        ) {
+            Response::TcpListen(crate::netcore::command::tcp::listen::Response::Accepted {
+                handle,
+                ..
+            }) => handle,
+            other => panic!("expected Victim B Accepted, got {other:?}"),
+        };
+        let recycled_tcp = stack
+            .socket_registry
+            .get(&stale_a.slot)
+            .map(|e| SocketId {
+                slot: stale_a.slot,
+                generation: e.generation,
+            })
+            .expect("freed TCP slot must be reused by Victim B");
+        assert_ne!(recycled_tcp.generation, stale_a.generation);
+
+        for cmd in [
+            TcpStreamCommand::Send {
+                buf: Bytes::from_static(b"forged-cross-peer-injection"),
+            },
+            TcpStreamCommand::Recv { max_len: None },
+            TcpStreamCommand::ShutdownWrite,
+            TcpStreamCommand::Close,
+        ] {
+            let r = stack.process_tcp_stream(cmd, Some(stale_a));
+            assert!(
+                matches!(
+                    r,
+                    Response::Error(Error::Internal(InternalErrorKind::BadSocketHandle))
+                ),
+                "stale TCP command must be rejected by generation check, got {r:?}"
+            );
+        }
+        assert_eq!(
+            stack
+                .socket_set
+                .get::<tcp::Socket>(recycled_tcp.slot)
+                .state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            stack
+                .socket_set
+                .get::<tcp::Socket>(recycled_tcp.slot)
+                .send_queue(),
+            0,
+            "forged bytes must NOT enter Victim B's TX buffer"
+        );
+        assert_eq!(
+            stack.socket_set.get::<tcp::Socket>(victim_b.slot).state(),
+            tcp::State::Established
+        );
+
+        let unaccepted = {
+            let mut s = stack.new_tcp_socket();
+            s.listen(8091).unwrap();
+            stack.add_socket(s)
+        };
+        let stale_unaccepted = SocketId {
+            slot: unaccepted.slot,
+            generation: unaccepted.generation.wrapping_sub(1),
+        };
+        stack
+            .tcp_listeners
+            .get_mut(&listener)
+            .unwrap()
+            .accept_queue
+            .push_back(unaccepted);
+        let r = stack.process_tcp_stream(TcpStreamCommand::Close, Some(stale_unaccepted));
+        assert!(matches!(
+            r,
+            Response::Error(Error::Internal(InternalErrorKind::BadSocketHandle))
+        ));
+        stack.drain_tcp_closes(stack.next_orphan_sweep);
+        drop(stack.process_tcp_listen(
+            crate::netcore::command::tcp::listen::Command::Accept { handle: listener },
+            None,
+        ));
     }
 
     /// Test 8 (no-regression sibling) — a plain `Connect` socket left in `SynSent` (never reaches
@@ -1002,7 +1271,7 @@ mod reap_tests {
         };
         // No device pumping: the SYN is never answered, the socket stays SynSent (not Closed).
         assert_eq!(
-            stack.socket_set.get::<tcp::Socket>(connecting).state(),
+            stack.socket_set.get::<tcp::Socket>(connecting.slot).state(),
             tcp::State::SynSent
         );
 
@@ -1017,11 +1286,14 @@ mod reap_tests {
     #[test]
     fn orphan_sweeps_are_bounded_and_closed_socket_is_reaped_by_deadline() {
         let (mut stack, mut dev, accepted) = establish_accepted(8010);
-        stack.socket_set.get_mut::<tcp::Socket>(accepted).abort();
+        stack
+            .socket_set
+            .get_mut::<tcp::Socket>(accepted.slot)
+            .abort();
         let before = stack.metrics.counts();
         for millis in 0..100 {
             assert!(!stack.drain_tcp_closes(Instant::from_millis(millis)));
-            assert!(stack.handle_gen(accepted).is_some());
+            assert!(stack.handle_gen(accepted.slot).is_some());
         }
         assert_eq!(stack.metrics.counts().orphan_sweeps, before.orphan_sweeps);
         assert_eq!(
@@ -1029,7 +1301,7 @@ mod reap_tests {
             before.orphan_socket_visits
         );
         stack.poll_device_io(Instant::from_millis(100), &mut dev);
-        assert_eq!(stack.handle_gen(accepted), None);
+        assert_eq!(stack.handle_gen(accepted.slot), None);
         assert_eq!(
             stack.metrics.counts().orphan_sweeps,
             before.orphan_sweeps + 1
@@ -1053,7 +1325,7 @@ mod reap_tests {
             sweep + crate::netcore::ORPHAN_SWEEP_INTERVAL,
             "the sweep ran"
         );
-        assert!(stack.handle_gen(accepted).is_some());
+        assert!(stack.handle_gen(accepted.slot).is_some());
         // Nothing happened since that sweep: only smoltcp's own timers may wake the stack.
         let own = stack.iface.poll_at(sweep, &stack.socket_set);
         assert_eq!(stack.poll_at(sweep), own);
@@ -1093,7 +1365,7 @@ mod reap_tests {
         let mut dev = loopback_dev();
         assert!(!stack.poll_device_io(Instant::ZERO, &mut dev));
         assert!(stack.poll_device_io(Instant::from_millis(100), &mut dev));
-        assert!(stack.handle_gen(handle).is_none());
+        assert!(stack.handle_gen(handle.slot).is_none());
         assert_eq!(stack.poll_at(Instant::from_millis(100)), None);
     }
 
@@ -1142,7 +1414,7 @@ mod reap_tests {
             let mut io = stack.wait_io_async(Instant::from_millis(100), &mut dev);
             assert!(Pin::new(&mut io).poll(&mut cx).is_ready());
         }
-        assert!(stack.handle_gen(handle).is_none());
+        assert!(stack.handle_gen(handle.slot).is_none());
         assert_eq!(stack.metrics.counts().orphan_sweeps, 1);
     }
     #[test]
@@ -1167,9 +1439,9 @@ mod reap_tests {
             other => panic!("expected blocked connect, got {other:?}"),
         };
         assert!(stack.connecting_tcp_sockets.contains(&handle));
-        stack.socket_set.get_mut::<tcp::Socket>(handle).abort();
+        stack.socket_set.get_mut::<tcp::Socket>(handle.slot).abort();
         assert!(stack.drain_tcp_closes(Instant::ZERO));
-        assert!(stack.handle_gen(handle).is_none());
+        assert!(stack.handle_gen(handle.slot).is_none());
         assert!(stack.connecting_tcp_sockets.is_empty());
         assert_eq!(stack.metrics.counts().orphan_sweeps, 0);
         assert_eq!(stack.metrics.counts().orphan_socket_visits, 0);

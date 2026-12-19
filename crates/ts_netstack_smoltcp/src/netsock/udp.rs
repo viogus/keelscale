@@ -4,15 +4,13 @@ use core::{
     num::NonZeroUsize,
 };
 
-use crate::netcore::{HasChannel, Response, smoltcp::iface::SocketHandle};
+use crate::netcore::{DisplayExt, HasChannel, Response, SocketId, udp};
 use bytes::Bytes;
-
-use crate::netcore::{DisplayExt, udp};
 
 /// A UDP socket.
 pub struct UdpSocket {
     pub(crate) sender: crate::netcore::Channel,
-    pub(crate) handle: SocketHandle,
+    pub(crate) handle: SocketId,
 
     pub(crate) local: SocketAddr,
 }

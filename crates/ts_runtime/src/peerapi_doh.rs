@@ -248,9 +248,16 @@ async fn doh_round_trip(
     read_doh_response(&mut stream).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseBodyFraming {
+    ContentLength(usize),
+    Chunked,
+}
+
 /// Read an HTTP/1.1 DoH response from `stream` and return its body (the DNS answer). Requires a
 /// `200` status; any other status, a missing/oversized body, or a malformed response is an error
-/// (the caller maps that to NXDOMAIN — fail-closed). Reads the body by `Content-Length`.
+/// (the caller maps that to NXDOMAIN — fail-closed). Supports `Content-Length` and bounded
+/// `Transfer-Encoding: chunked` (`[L-10]`).
 async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> std::io::Result<Vec<u8>> {
@@ -277,40 +284,123 @@ async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
         buf.extend_from_slice(&tmp[..n]);
     };
 
-    let content_length = parse_response_head(&buf)?;
-
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_length {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "eof before doh response body complete",
-            ));
+    match parse_response_framing(&buf[..header_end])? {
+        ResponseBodyFraming::ContentLength(content_length) => {
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < content_length {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "eof before doh response body complete",
+                    ));
+                }
+                body.extend_from_slice(&tmp[..n]);
+                if body.len() > MAX_CLIENT_RESPONSE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "doh response body too large",
+                    ));
+                }
+            }
+            body.truncate(content_length);
+            Ok(body)
         }
-        body.extend_from_slice(&tmp[..n]);
-        if body.len() > MAX_CLIENT_RESPONSE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "doh response body too large",
-            ));
+        ResponseBodyFraming::Chunked => {
+            let mut raw = buf[header_end..].to_vec();
+            loop {
+                if let Some(decoded) = try_decode_chunked_body(&raw)? {
+                    return Ok(decoded);
+                }
+                if raw.len() > MAX_CLIENT_RESPONSE.saturating_add(4096) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "doh chunked response too large",
+                    ));
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "eof before doh chunked body terminator",
+                    ));
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            }
         }
     }
-    body.truncate(content_length);
-    Ok(body)
 }
 
-/// Parse an HTTP/1.1 DoH response head from `buf` (which must contain the full headers) and return
-/// its declared `Content-Length`. Requires a `200` status and a parseable `Content-Length` within
-/// [`MAX_CLIENT_RESPONSE`]; any other status, a missing/unparseable length, or an oversized body is
-/// an error (the caller maps that to NXDOMAIN — fail-closed). Pure so it is unit-testable without a
-/// live `TcpStream`.
+fn try_decode_chunked_body(raw: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = &raw[pos..pos + rel_crlf];
+        let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
+        let size_str = std::str::from_utf8(hex_part).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size utf8")
+        })?;
+        let chunk_len = usize::from_str_radix(size_str.trim(), 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size hex")
+        })?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            // Terminal `0\r\n` followed by optional trailers ending in `\r\n` (`\r\n` immediately
+            // when no trailers).
+            if raw[pos..].starts_with(b"\r\n") {
+                return Ok(Some(out));
+            }
+            if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_CLIENT_RESPONSE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "doh chunked body exceeds MAX_CLIENT_RESPONSE",
+            ));
+        }
+        let Some(needed_end) = pos.checked_add(chunk_len).and_then(|p| p.checked_add(2)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunk length overflow",
+            ));
+        };
+        if raw.len() < needed_end {
+            return Ok(None);
+        }
+        if &raw[pos + chunk_len..needed_end] != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing chunk trailing CRLF",
+            ));
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos = needed_end;
+    }
+}
+
+#[cfg(test)]
 fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    match parse_response_framing(buf)? {
+        ResponseBodyFraming::ContentLength(len) => Ok(len),
+        ResponseBodyFraming::Chunked => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "chunked response has no fixed Content-Length",
+        )),
+    }
+}
+
+fn parse_response_framing(buf: &[u8]) -> std::io::Result<ResponseBodyFraming> {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
     match resp.parse(buf) {
-        Ok(httparse::Status::Complete(_)) => {}
-        Ok(httparse::Status::Partial) | Err(_) => {
+        Ok(httparse::Status::Complete(n)) if n == buf.len() => {}
+        Ok(httparse::Status::Complete(_)) | Ok(httparse::Status::Partial) | Err(_) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "malformed doh response headers",
@@ -325,18 +415,63 @@ fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
         ));
     }
 
-    let content_length = resp
-        .headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-        .and_then(|h| std::str::from_utf8(h.value).ok())
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "doh response missing length",
-            )
-        })?;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for h in resp.headers.iter() {
+        if h.name.is_empty() {
+            break;
+        }
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            let val = std::str::from_utf8(h.value).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid transfer-encoding header",
+                )
+            })?;
+            if val.trim().eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported transfer-encoding",
+                ));
+            }
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            let len = std::str::from_utf8(h.value)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid doh content-length",
+                    )
+                })?;
+            if content_length.is_some_and(|prev| prev != len) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "conflicting doh content-length headers",
+                ));
+            }
+            content_length = Some(len);
+        }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "doh response carries both Transfer-Encoding and Content-Length",
+        ));
+    }
+    if is_chunked {
+        return Ok(ResponseBodyFraming::Chunked);
+    }
+
+    let content_length = content_length.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "doh response missing length",
+        )
+    })?;
 
     if content_length > MAX_CLIENT_RESPONSE {
         return Err(std::io::Error::new(
@@ -345,7 +480,7 @@ fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
         ));
     }
 
-    Ok(content_length)
+    Ok(ResponseBodyFraming::ContentLength(content_length))
 }
 
 /// Service one DoH connection: read the HTTP request, resolve the DNS query, write the response.
@@ -534,9 +669,56 @@ async fn resolve(
             crate::forwarder_actor::OverlayChannel::TunHost(bind_v4) => {
                 match crate::magic_dns::tun_forward_plan(view, upstreams, false) {
                     crate::magic_dns::TunForwardPlan::Upstreams(hops) => {
+                        // `[H-10]`: When `host_resolver.is_none()` (e.g. `exit_proxy` configured
+                        // so host-socket DNS egress is disallowed), strictly forbid any
+                        // `UnderlayHost` socket hop or host-socket `DohBootstrap::Lookup`.
+                        let filtered_hops: Vec<crate::magic_dns::TunUpstreamHop> = if host_resolver
+                            .is_some()
+                        {
+                            hops
+                        } else {
+                            hops.into_iter()
+                                .filter_map(|hop| match hop {
+                                    crate::magic_dns::TunUpstreamHop::UnderlayHost(_) => None,
+                                    crate::magic_dns::TunUpstreamHop::Overlay(a) => {
+                                        Some(crate::magic_dns::TunUpstreamHop::Overlay(a))
+                                    }
+                                    crate::magic_dns::TunUpstreamHop::Doh(mut doh_hop) => {
+                                        match doh_hop.bootstrap {
+                                            crate::magic_dns::DohBootstrap::Lookup(_) => None,
+                                            crate::magic_dns::DohBootstrap::Ready(ip_hops) => {
+                                                let overlay_only: Vec<_> = ip_hops
+                                                    .into_iter()
+                                                    .filter(|ih| {
+                                                        matches!(
+                                                            ih,
+                                                            crate::magic_dns::TunIpHop::Overlay(_)
+                                                        )
+                                                    })
+                                                    .collect();
+                                                if overlay_only.is_empty() {
+                                                    None
+                                                } else {
+                                                    doh_hop.bootstrap =
+                                                        crate::magic_dns::DohBootstrap::Ready(
+                                                            overlay_only,
+                                                        );
+                                                    Some(crate::magic_dns::TunUpstreamHop::Doh(
+                                                        doh_hop,
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                    }
+                                })
+                                .collect()
+                        };
+                        if filtered_hops.is_empty() {
+                            return servfail;
+                        }
                         crate::magic_dns::forward_query_tun(
                             Some(*bind_v4),
-                            &hops,
+                            &filtered_hops,
                             &query,
                             servfail,
                             PEER_CLIENT_TRANSPORT,
@@ -801,7 +983,7 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(
 ) -> std::io::Result<Option<DohRequest>> {
     let mut tmp = [0u8; 1024];
 
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     let parsed = match req.parse(&buf) {
         Ok(httparse::Status::Complete(n)) => n,
@@ -809,7 +991,9 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(
         Ok(httparse::Status::Partial) => return Ok(Some(DohRequest::BadRequest)),
         Err(_) => return Ok(Some(DohRequest::BadRequest)),
     };
-    debug_assert_eq!(parsed, header_end);
+    if header_end == 0 || parsed != header_end {
+        return Ok(Some(DohRequest::BadRequest));
+    }
 
     let method = req.method.unwrap_or("");
     let path = req.path.unwrap_or("");

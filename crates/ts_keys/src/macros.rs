@@ -86,6 +86,9 @@ macro_rules! _create_x25519_base_key_type {
                     let slice = hex_str
                         .get(i..i + 2)
                         .ok_or($crate::ParseError::InvalidFormat)?;
+                    if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err($crate::ParseError::InvalidFormat);
+                    }
                     let keyidx = i / 2;
                     let x = u8::from_str_radix(slice, 16)
                         .map_err(|_| $crate::ParseError::InvalidFormat)?;

@@ -378,7 +378,9 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
             req = requests.0.recv() => {
                 // The gate keeps a sender while it exists, and we hold the gate.
                 let Some(port_ref) = req else { return Ok(()) };
-                start(port_ref, &mut tasks, &mut task_ports, &mut listeners);
+                if gate.is_opening(port_ref) {
+                    start(port_ref, &mut tasks, &mut task_ports, &mut listeners);
+                }
             }
             Some(port_ref) = ready_rx.recv() => {
                 let refused = gate.mark_open(port_ref);
@@ -404,7 +406,9 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                     Err(e) if e.is_cancelled() => {}
                     Err(e) => tracing::error!(?proto, %port, error = %e, "all-port listener panicked"),
                 }
-                if let Some(reopen) = gate.listener_ended(port_ref) {
+                if let Some(reopen) = gate.listener_ended(port_ref)
+                    && gate.is_opening(reopen)
+                {
                     start(reopen, &mut tasks, &mut task_ports, &mut listeners);
                 }
             }
@@ -415,15 +419,26 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                         .and_then(|l| l.live_flows.as_ref())
                         .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
                 };
-                for (proto, port, generation) in
+                for port_ref @ (proto, port, generation) in
                     gate.claim_for_teardown(PORT_IDLE, PORT_OPEN_TIMEOUT, busy)
                 {
-                    // Completion is reported through `join_next_with_id` above, which tells the
-                    // gate and re-opens the port if packets arrived during teardown.
-                    if let Some(l) = listeners.get(&(proto, port)).filter(|l| l.generation == generation) {
+                    // Completion is reported through `join_next_with_id` above when a task was
+                    // already spawned; if the open request timed out while still queued in
+                    // `requests`, finish teardown directly so the slot never sticks in `Closing`.
+                    if let Some(l) = listeners
+                        .get(&(proto, port))
+                        .filter(|l| l.generation == generation)
+                    {
                         l.abort.abort();
+                        tracing::debug!(?proto, %port, generation, "all-port: tearing down gated port");
+                    } else {
+                        tracing::debug!(?proto, %port, generation, "all-port: cancelling unstarted timed-out port");
+                        if let Some(reopen) = gate.listener_ended(port_ref)
+                            && gate.is_opening(reopen)
+                        {
+                            start(reopen, &mut tasks, &mut task_ports, &mut listeners);
+                        }
                     }
-                    tracing::debug!(?proto, %port, generation, "all-port: tearing down gated port");
                 }
             }
         }
@@ -438,23 +453,23 @@ fn syn_dst_port(packet: &[u8]) -> Option<u16> {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-    // A connection-initiating SYN has SYN set and ACK clear; only those need a fresh listener.
-    if tcp.syn() && !tcp.ack() {
+    // A connection-initiating SYN has SYN set and ACK clear; only non-zero ports can listen.
+    if tcp.syn() && !tcp.ack() && tcp.dst_port() != 0 {
         Some(tcp.dst_port())
     } else {
         None
     }
 }
 
-/// Parse a raw IPv4 packet and return its UDP destination port. Non-UDP or malformed packets
-/// yield `None`.
+/// Parse a raw IPv4 packet and return its non-zero UDP destination port. Non-UDP or malformed
+/// packets yield `None`.
 fn udp_dst_port(packet: &[u8]) -> Option<u16> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Udp {
         return None;
     }
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;
-    Some(udp.dst_port())
+    (udp.dst_port() != 0).then_some(udp.dst_port())
 }
 
 #[cfg(test)]

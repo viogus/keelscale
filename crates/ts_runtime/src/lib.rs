@@ -578,6 +578,11 @@ impl Runtime {
         security.watch(&latency);
         security.ready(&latency).await?;
 
+        let live_exit_rx = env.exit_node_rx.clone();
+        let mut config = config;
+        config.live_exit_node_configured =
+            Some(std::sync::Arc::new(move || live_exit_rx.borrow().is_some()));
+
         // Every security subscriber is now registered. Control on_start may replay a cached
         // map immediately; spawning it earlier would lose state even with guaranteed delivery.
         let control = ControlRunner::spawn_with_mailbox(
@@ -1062,17 +1067,9 @@ impl RuntimeQueryHandle {
             return Ok(None);
         };
 
-        let dst = addr.ip();
         if let Some(self_node) = self.self_node().await? {
-            let src: core::net::IpAddr = if dst.is_ipv6() {
-                self_node.tailnet_address.ipv6.addr().into()
-            } else {
-                self_node.tailnet_address.ipv4.addr().into()
-            };
             let grants = self.cap_grants_rx.borrow();
-            whois.cap_map = ts_packetfilter::serde_state::caps_for(&grants, src, dst, |cap| {
-                self_node.has_node_attr(cap)
-            });
+            whois.cap_map = peer_whois_caps(&grants, &whois.node, addr.ip(), &self_node);
         }
 
         Ok(Some(whois))
@@ -1350,9 +1347,9 @@ impl Runtime {
     ///
     /// The returned [`WhoIs`] additionally carries the **flow-scoped** peer-capability grants
     /// ([`WhoIs::cap_map`], Go `apitype.WhoIsResponse.CapMap`): the caps control's packet-filter
-    /// application rules authorize for traffic from THIS node (the flow source) to `addr` (the
-    /// destination). Empty when no grant matches. (The node-level cap map rides
-    /// [`WhoIs::capabilities`].)
+    /// application rules authorize for inbound traffic from the queried peer `addr` (the flow
+    /// source) to THIS node (the flow destination). Empty when no grant matches. (The node-level
+    /// cap map rides [`WhoIs::capabilities`].)
     /// Non-queuing lookup of an active peer by its WireGuard [`ts_keys::NodePublicKey`].
     ///
     /// Returns `Ok(None)` immediately if no netmap has arrived yet or the key is unknown.
@@ -2096,6 +2093,22 @@ fn flatten_logout_send_err<M>(
     }
 }
 
+fn peer_whois_caps(
+    grants: &[ts_packetfilter::serde_state::CapGrant],
+    peer_node: &ts_control::Node,
+    peer_ip: core::net::IpAddr,
+    self_node: &ts_control::Node,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let self_ip: core::net::IpAddr = if peer_ip.is_ipv6() {
+        self_node.tailnet_address.ipv6.addr().into()
+    } else {
+        self_node.tailnet_address.ipv4.addr().into()
+    };
+    ts_packetfilter::serde_state::caps_for(grants, peer_ip, self_ip, |cap| {
+        peer_node.has_node_attr(cap)
+    })
+}
+
 fn node_owns_single_ip(node: &ts_control::Node, dst: core::net::IpAddr) -> bool {
     node.addresses.iter().any(|prefix| {
         let single = match prefix {
@@ -2409,8 +2422,44 @@ mod tests {
             .is_none()
         );
         assert!(
-            build_whois_for_self_node(node, Some(prof), &[], "192.168.10.1".parse().unwrap())
-                .is_none()
+            build_whois_for_self_node(
+                node.clone(),
+                Some(prof),
+                &[],
+                "192.168.10.1".parse().unwrap()
+            )
+            .is_none()
         );
+
+        // `[H-04]`: `peer_whois_caps` must evaluate `src = peer_ip -> dst = self_ip` and check
+        // `peer_node.has_node_attr`, never granting reverse (`self -> peer`) or `self_node` attrs!
+        let mut self_n = node.clone();
+        self_n
+            .cap_map
+            .insert("cap/self-only".to_owned(), Vec::new());
+        let mut peer_n = node;
+        peer_n.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
+        peer_n.addresses = vec!["100.64.0.2/32".parse().unwrap()];
+        peer_n
+            .cap_map
+            .insert("cap/peer-attr".to_owned(), Vec::new());
+
+        let grants = vec![
+            ts_packetfilter::serde_state::CapGrant {
+                src_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+                src_node_caps: vec!["cap/self-only".to_owned()],
+                dst_pfxs: vec!["100.64.0.2/32".parse().unwrap()],
+                caps: [("example.com/admin".to_owned(), vec!["true".to_owned()])].into(),
+            },
+            ts_packetfilter::serde_state::CapGrant {
+                src_pfxs: Vec::new(),
+                src_node_caps: vec!["cap/peer-attr".to_owned()],
+                dst_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+                caps: [("example.com/viewer".to_owned(), vec!["1".to_owned()])].into(),
+            },
+        ];
+        let got = peer_whois_caps(&grants, &peer_n, "100.64.0.2".parse().unwrap(), &self_n);
+        assert!(!got.contains_key("example.com/admin"));
+        assert_eq!(got.get("example.com/viewer"), Some(&vec!["1".to_owned()]));
     }
 }

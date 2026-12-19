@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::ToString, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserializer, Serializer};
@@ -121,15 +121,15 @@ pub enum ResolverAddr<'a> {
     ///
     /// As of 2022-09-08, only used for certain well-known resolvers, so bootstrapping isn't
     /// required.
-    Https(&'a str),
+    Https(Cow<'a, str>),
 
     /// DNS over HTTP over WireGuard.
     ///
     /// Implemented in the peer API for exit nodes and app connectors.
-    HttpWireguard(&'a str),
+    HttpWireguard(Cow<'a, str>),
 
     /// DNS over TLS.
-    Tls(&'a str),
+    Tls(Cow<'a, str>),
 }
 
 impl serde::Serialize for ResolverAddr<'_> {
@@ -158,7 +158,7 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for ResolverAddr<'a> {
     {
         use serde::de::Error;
 
-        let s = <&'a str as serde::Deserialize>::deserialize(deserializer)?;
+        let s = <Cow<'a, str> as serde::Deserialize>::deserialize(deserializer)?;
 
         if s.starts_with("https://") {
             return Ok(ResolverAddr::Https(s));
@@ -190,7 +190,7 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
 
         /// The IP address bound to `name`.
         value: Ipv4Addr,
@@ -200,7 +200,7 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
 
         /// The IP address bound to `name`.
         value: Ipv6Addr,
@@ -210,11 +210,11 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
         /// The type of the record.
-        ty: &'a str,
+        ty: Cow<'a, str>,
         /// The IP address in string form.
-        value: &'a str,
+        value: Cow<'a, str>,
     },
 }
 
@@ -229,10 +229,11 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
         #[serde(rename_all = "PascalCase", default)]
         struct GenericRecord<'a> {
             #[serde(borrow)]
-            name: &'a str,
-            value: &'a str,
-            #[serde(rename = "Type")]
-            ty: &'a str,
+            name: Cow<'a, str>,
+            #[serde(borrow)]
+            value: Cow<'a, str>,
+            #[serde(rename = "Type", borrow)]
+            ty: Cow<'a, str>,
         }
 
         let rec = <GenericRecord as serde::Deserialize>::deserialize(deserializer)?;

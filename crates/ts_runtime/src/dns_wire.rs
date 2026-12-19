@@ -103,7 +103,7 @@ impl Name {
     /// values.
     pub fn ptr_to_ipv4(&self) -> Option<[u8; 4]> {
         let labels = &self.0;
-        if labels.len() < 6 {
+        if labels.len() != 6 {
             return None;
         }
         let n = labels.len();
@@ -237,7 +237,7 @@ pub fn decode_query(buf: &[u8]) -> Result<Query, DecodeError> {
         return Err(DecodeError::NotQuery);
     }
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]);
-    if qdcount == 0 {
+    if qdcount != 1 {
         return Err(DecodeError::NoQuestion);
     }
 

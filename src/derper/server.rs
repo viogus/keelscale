@@ -66,6 +66,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const SERVER_PING_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLIENT_INFO_CIPHERTEXT: usize = 4096;
 const MAX_KEY_FILE_BYTES: u64 = 1024;
 
@@ -426,6 +427,7 @@ struct OutboundPacket {
 }
 
 enum ControlFrame {
+    ServerPing([u8; 8]),
     Pong([u8; 8]),
     PeerGone {
         key: NodePublicKey,
@@ -960,6 +962,13 @@ pub(crate) async fn run_accept_loop(
         };
 
         drop(tcp.set_nodelay(true));
+        let tcp = match configure_derp_tcp_keepalive(tcp) {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::debug!(%peer_addr, error = %err, "failed to configure DERP TCP keepalive");
+                continue;
+            }
+        };
         let acceptor = tls_acceptor.clone();
         let st = Arc::clone(&state);
         let conn_shutdown = shutdown_rx.clone();
@@ -1038,7 +1047,7 @@ async fn handle_tcp_conn(
     // Keep pre-auth permits held through ClientInfo authentication under the same total
     // `handshake_deadline` so stalled clients cannot double-hold slots across two 10s timers.
     let verify_gen = state.verifier.current_generation();
-    let client_key = tokio::select! {
+    let (client_key, can_ack_pings) = tokio::select! {
         _ = hs_cancel_rx.cancelled() => {
             tracing::debug!(%peer_addr, "evicted stalled DERP ClientInfo handshake under pool pressure");
             drop((hs_permit, ip_permit));
@@ -1048,7 +1057,7 @@ async fn handle_tcp_conn(
             handshake_deadline,
             perform_derp_handshake(&mut fr, &mut fw, &state),
         ) => match res {
-            Ok(Ok(key)) => key,
+            Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
                 tracing::debug!(%peer_addr, error = %err, "DERP handshake rejected");
                 drop((hs_permit, ip_permit));
@@ -1074,6 +1083,7 @@ async fn handle_tcp_conn(
         fr,
         fw,
         client_key,
+        can_ack_pings,
         peer_addr,
         state,
         verify_gen,
@@ -1081,6 +1091,18 @@ async fn handle_tcp_conn(
         shutdown_rx,
     )
     .await;
+}
+
+fn configure_derp_tcp_keepalive(tcp: TcpStream) -> std::io::Result<TcpStream> {
+    let std_tcp = tcp.into_std()?;
+    let sock = Socket::from(std_tcp);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    drop(sock.set_tcp_keepalive(&ka));
+    let std_tcp: std::net::TcpStream = sock.into();
+    std_tcp.set_nonblocking(true)?;
+    TcpStream::from_std(std_tcp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1094,6 +1116,7 @@ async fn run_derp_session(
         Codec,
     >,
     client_key: NodePublicKey,
+    can_ack_pings: bool,
     peer_addr: SocketAddr,
     state: Arc<DerpServerState>,
     mut verified_gen: u64,
@@ -1195,6 +1218,11 @@ async fn run_derp_session(
 
             let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
                 match next {
+                    NextWrite::Ctrl(ControlFrame::ServerPing(payload)) => {
+                        let body = Ping { payload };
+                        let raw = RawFrame::from_body(&body, 0).map_err(std::io::Error::other)?;
+                        fw.send((raw, &[][..])).await
+                    }
                     NextWrite::Ctrl(ControlFrame::Pong(payload)) => {
                         let body = Pong { payload };
                         let raw = RawFrame::from_body(&body, 0).map_err(std::io::Error::other)?;
@@ -1264,7 +1292,27 @@ async fn run_derp_session(
         write_handle: Some(write_handle),
     };
 
+    let mut awaiting_ping_ack = false;
+    let mut ping_seq = 0u64;
+
     loop {
+        let read_wait = async {
+            if can_ack_pings {
+                let wait_dur = if awaiting_ping_ack {
+                    SERVER_PING_ACK_TIMEOUT
+                } else {
+                    CLIENT_IDLE_TIMEOUT
+                };
+                tokio::time::timeout(wait_dur, fr.next()).await
+            } else {
+                // Clients declaring `CanAckPings: false` (e.g. standby leaf DERP sessions that do
+                // not echo server `Ping`s) legitimately send zero frames while idle (`[M-05]`);
+                // dead half-open peers are detected by `WRITE_TIMEOUT` on the 30s server
+                // `KeepAlive` stream plus OS TCP keepalive probes.
+                Ok(fr.next().await)
+            }
+        };
+
         let frame_res = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -1281,18 +1329,31 @@ async fn run_derp_session(
                 tracing::debug!(%client_key, conn_id, "DERP writer exited; closing session");
                 break;
             }
-            res = tokio::time::timeout(CLIENT_IDLE_TIMEOUT, fr.next()) => res,
+            res = read_wait => res,
         };
 
         let owned = match frame_res {
-            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Ok(frame))) => {
+                awaiting_ping_ack = false;
+                frame
+            }
             Ok(Some(Err(err))) => {
                 tracing::debug!(%client_key, error = %err, "DERP client read error");
                 break;
             }
             Ok(None) => break,
             Err(_) => {
-                tracing::debug!(%client_key, "DERP client idle timeout");
+                if !awaiting_ping_ack {
+                    ping_seq = ping_seq.wrapping_add(1);
+                    if ctrl_tx
+                        .try_send(ControlFrame::ServerPing(ping_seq.to_be_bytes()))
+                        .is_ok()
+                    {
+                        awaiting_ping_ack = true;
+                        continue;
+                    }
+                }
+                tracing::debug!(%client_key, "DERP client missed server Ping liveness probe");
                 break;
             }
         };
@@ -1346,7 +1407,7 @@ async fn perform_derp_handshake<R, W>(
     fr: &mut FramedRead<R, ServerCodec>,
     fw: &mut FramedWrite<W, Codec>,
     state: &DerpServerState,
-) -> Result<NodePublicKey, DerperError>
+) -> Result<(NodePublicKey, bool), DerperError>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -1441,7 +1502,7 @@ where
             source,
         })?;
 
-    Ok(ci.key)
+    Ok((ci.key, info.can_ack_pings))
 }
 
 /// Canonicalize `ip` and group non-loopback IPv6 addresses by `/64` subnet so an attacker holding

@@ -226,7 +226,10 @@ pub(crate) fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
     }
     let id_matches = query[0..2] == resp[0..2];
     let is_response = resp[2] & 0x80 != 0;
-    if !id_matches || !is_response {
+    let opcode_matches = (query[2] & 0x78) == (resp[2] & 0x78);
+    let qdcount_one = u16::from_be_bytes([query[4], query[5]]) == 1
+        && u16::from_be_bytes([resp[4], resp[5]]) == 1;
+    if !id_matches || !is_response || !opcode_matches || !qdcount_one {
         return false;
     }
     // The response must echo the exact question we asked. Parse both question sections and compare

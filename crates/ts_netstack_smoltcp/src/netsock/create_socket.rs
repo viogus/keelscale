@@ -164,13 +164,13 @@ where
             },
         )?;
 
-        crate::netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        crate::netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle, local });
 
         Ok(TcpStream::new(
             self.command_channel(),
             handle,
             remote_endpoint,
-            local_endpoint,
+            local,
         ))
     }
 
@@ -189,13 +189,13 @@ where
             )
             .await?;
 
-        crate::netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        crate::netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle, local });
 
         Ok(TcpStream::new(
             self.command_channel(),
             handle,
             remote_endpoint,
-            local_endpoint,
+            local,
         ))
     }
 
