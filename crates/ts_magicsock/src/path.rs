@@ -517,6 +517,11 @@ impl PeerPaths {
         !self.candidates.is_empty()
     }
 
+    /// Whether `addr` is currently tracked in this peer's direct candidate set.
+    pub fn has_candidate(&self, addr: SocketAddr) -> bool {
+        self.candidates.contains_key(&addr)
+    }
+
     /// The candidates the periodic pinger should ping now: Go magicsock's `endpoint.heartbeat`.
     ///
     /// Nothing while the peer is idle ([`is_active`](Self::is_active)): Go stops heartbeating a

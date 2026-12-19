@@ -2,12 +2,17 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::io;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub mod bsd;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub use bsd::{BsdLinkMonitor, default_os_monitor};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -15,8 +20,9 @@ pub mod linux_parse;
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxLinkMonitor, default_os_monitor};
 
-/// Construct the platform default [`LinkMonitor`] (native `NETLINK_ROUTE` on Linux, no-op elsewhere).
-#[cfg(not(target_os = "linux"))]
+/// Construct the platform default [`LinkMonitor`] (native `NETLINK_ROUTE` on Linux, `PF_ROUTE` on
+/// macOS/FreeBSD, no-op elsewhere).
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 pub fn default_os_monitor(_ignore_if_name: Option<String>) -> Arc<dyn LinkMonitor> {
     Arc::new(NoopLinkMonitor)
 }

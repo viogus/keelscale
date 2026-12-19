@@ -58,11 +58,22 @@ impl PolicyNode {
         self.approved_routes.iter().any(|r| r.prefix_len() == 0)
     }
 
-    pub fn routes_or_owns_prefix(&self, target: &IpNet) -> bool {
+    pub fn owns_host_prefix(&self, target: &IpNet) -> bool {
         self.host_prefixes()
             .iter()
-            .chain(self.approved_routes.iter())
             .any(|owned| prefixes_overlap(owned, target))
+    }
+
+    pub fn routes_or_owns_prefix(&self, target: &IpNet) -> bool {
+        if target.prefix_len() == 0 {
+            return self.is_exit_node() || self.owns_host_prefix(target);
+        }
+        self.owns_host_prefix(target)
+            || self
+                .approved_routes
+                .iter()
+                .filter(|r| r.prefix_len() > 0)
+                .any(|owned| prefixes_overlap(owned, target))
     }
 }
 
@@ -430,6 +441,7 @@ struct ResolvedTarget {
     wire_ips: Vec<String>,
     concrete_nets: Vec<IpNet>,
     matched_nodes: BTreeSet<i64>,
+    host_matched_nodes: BTreeSet<i64>,
     matched_user_ids: BTreeSet<i64>,
 }
 
@@ -461,6 +473,7 @@ fn resolve_principal(
                 IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0)),
                 IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 0)),
             ],
+            host_matched_nodes: all_ids.clone(),
             matched_nodes: all_ids,
             matched_user_ids: all_users,
         });
@@ -481,6 +494,7 @@ fn resolve_principal(
             wire_ips: internet_nets.iter().map(ToString::to_string).collect(),
             concrete_nets: internet_nets.to_vec(),
             matched_nodes: exit_ids,
+            host_matched_nodes: BTreeSet::new(),
             matched_user_ids: BTreeSet::new(),
         });
     }
@@ -503,6 +517,7 @@ fn resolve_principal(
             is_internet: false,
             wire_ips: nets.iter().map(ToString::to_string).collect(),
             concrete_nets: nets,
+            host_matched_nodes: ids.clone(),
             matched_nodes: ids,
             matched_user_ids: uids,
         });
@@ -524,6 +539,7 @@ fn resolve_principal(
             is_internet: false,
             wire_ips: nets.iter().map(ToString::to_string).collect(),
             concrete_nets: nets,
+            host_matched_nodes: ids.clone(),
             matched_nodes: ids,
             matched_user_ids: BTreeSet::new(),
         });
@@ -549,6 +565,7 @@ fn resolve_principal(
             is_internet: false,
             wire_ips: nets.iter().map(ToString::to_string).collect(),
             concrete_nets: nets,
+            host_matched_nodes: ids.clone(),
             matched_nodes: ids,
             matched_user_ids: BTreeSet::new(),
         });
@@ -563,12 +580,14 @@ fn resolve_principal(
         }
         let mut nets = Vec::new();
         let mut ids = BTreeSet::new();
+        let mut host_ids = BTreeSet::new();
         let mut uids = BTreeSet::new();
         let mut wildcard = false;
         for m in members {
             let sub = resolve_principal(manifest, nodes, internet_nets, m, is_dst, visited_groups)?;
             wildcard |= sub.wildcard;
             ids.extend(sub.matched_nodes);
+            host_ids.extend(sub.host_matched_nodes);
             uids.extend(sub.matched_user_ids);
             for cn in sub.concrete_nets {
                 if !nets.contains(&cn) {
@@ -588,6 +607,7 @@ fn resolve_principal(
             wire_ips,
             concrete_nets: nets,
             matched_nodes: ids,
+            host_matched_nodes: host_ids,
             matched_user_ids: uids,
         });
     }
@@ -599,12 +619,18 @@ fn resolve_principal(
             .filter(|n| n.routes_or_owns_prefix(&net))
             .map(|n| n.id)
             .collect();
+        let host_ids: BTreeSet<i64> = nodes
+            .iter()
+            .filter(|n| n.owns_host_prefix(&net))
+            .map(|n| n.id)
+            .collect();
         return Ok(ResolvedTarget {
             wildcard: false,
             is_internet: false,
             wire_ips: vec![net.to_string()],
             concrete_nets: vec![net],
             matched_nodes: ids,
+            host_matched_nodes: host_ids,
             matched_user_ids: BTreeSet::new(),
         });
     }
@@ -645,6 +671,7 @@ fn resolve_principal(
         is_internet: false,
         wire_ips: nets.iter().map(ToString::to_string).collect(),
         concrete_nets: nets,
+        host_matched_nodes: ids.clone(),
         matched_nodes: ids,
         matched_user_ids: uids,
     })
@@ -953,6 +980,7 @@ pub fn compile_policy(
         let mut src_wildcard = false;
         let mut src_wire_ips: Vec<String> = Vec::new();
         let mut src_node_ids = BTreeSet::new();
+        let mut src_host_node_ids = BTreeSet::new();
         for s in &rule.src {
             let res = resolve_principal(
                 manifest,
@@ -964,6 +992,7 @@ pub fn compile_policy(
             )?;
             src_wildcard |= res.wildcard;
             src_node_ids.extend(res.matched_nodes);
+            src_host_node_ids.extend(res.host_matched_nodes);
             for ip in res.wire_ips {
                 if !src_wire_ips.contains(&ip) {
                     src_wire_ips.push(ip);
@@ -987,7 +1016,7 @@ pub fn compile_policy(
             if dst_target_raw.trim().eq_ignore_ascii_case("autogroup:self") {
                 compile_autogroup_self_network_rules(
                     nodes,
-                    &src_node_ids,
+                    &src_host_node_ids,
                     &ip_proto,
                     &port_ranges,
                     &mut per_node,
@@ -1064,6 +1093,7 @@ pub fn compile_policy(
         let mut src_wire_ips: Vec<String> = Vec::new();
         let mut src_concrete_nets: Vec<IpNet> = Vec::new();
         let mut src_node_ids = BTreeSet::new();
+        let mut src_host_node_ids = BTreeSet::new();
         for s in &grant.src {
             let res = resolve_principal(
                 manifest,
@@ -1075,6 +1105,7 @@ pub fn compile_policy(
             )?;
             src_wildcard |= res.wildcard;
             src_node_ids.extend(res.matched_nodes);
+            src_host_node_ids.extend(res.host_matched_nodes);
             for ip in res.wire_ips {
                 if !src_wire_ips.contains(&ip) {
                     src_wire_ips.push(ip);
@@ -1100,7 +1131,7 @@ pub fn compile_policy(
                 for (ip_proto, port_ranges) in &parsed_grant_ips {
                     compile_autogroup_self_network_rules(
                         nodes,
-                        &src_node_ids,
+                        &src_host_node_ids,
                         ip_proto,
                         port_ranges,
                         &mut per_node,
@@ -1110,7 +1141,7 @@ pub fn compile_policy(
                 if !grant.app.is_empty() {
                     let mut matched_src_by_uid: BTreeMap<i64, Vec<&PolicyNode>> = BTreeMap::new();
                     for n in nodes {
-                        if src_node_ids.contains(&n.id) && n.tags.is_empty() && n.user_id > 0 {
+                        if src_host_node_ids.contains(&n.id) && n.tags.is_empty() && n.user_id > 0 {
                             matched_src_by_uid.entry(n.user_id).or_default().push(n);
                         }
                     }
@@ -1225,8 +1256,10 @@ pub fn compile_policy(
                 }
 
                 if let Some(relay_vals) = grant.app.get(CAP_RELAY) {
-                    relay_visibility_pairs
-                        .push((src_node_ids.clone(), dst_res.matched_nodes.clone()));
+                    relay_visibility_pairs.push((
+                        src_host_node_ids.clone(),
+                        dst_res.host_matched_nodes.clone(),
+                    ));
                     let relay_server_src_ips: Vec<String> = dst_res
                         .concrete_nets
                         .iter()
@@ -1246,7 +1279,7 @@ pub fn compile_policy(
                         let client_recipients: BTreeSet<i64> = if src_wildcard {
                             nodes.iter().map(|n| n.id).collect()
                         } else {
-                            src_node_ids.clone()
+                            src_host_node_ids.clone()
                         };
                         for rid in client_recipients {
                             if let Some(np) = per_node.get_mut(&rid) {

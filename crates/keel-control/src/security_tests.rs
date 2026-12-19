@@ -782,3 +782,366 @@ fn m2_send_sighup_to_pid_rejects_non_keel_process() {
         "refused /bin/sleep process must not have been killed by SIGHUP"
     );
 }
+
+#[test]
+fn h01_exit_node_default_route_never_matches_autogroup_self_or_cross_tenant_host_rules() {
+    let alice_laptop = NodeState::generate();
+    let bob_laptop = NodeState::generate();
+    let bob_exit = NodeState::generate();
+    let app_client = NodeState::generate();
+    let subnet_router = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "h01.example.net",
+            "users": [
+                {{ "id": 1, "login_name": "alice@h01.example.net" }},
+                {{ "id": 2, "login_name": "bob@h01.example.net" }}
+            ],
+            "tagOwners": {{
+                "tag:app": ["alice@h01.example.net"],
+                "tag:router": ["alice@h01.example.net"]
+            }},
+            "hosts": {{
+                "alice-host": "100.64.0.1"
+            }},
+            "nodes": [
+                {{
+                    "id": 1,
+                    "name": "alice-laptop",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.1",
+                    "user": "alice@h01.example.net"
+                }},
+                {{
+                    "id": 2,
+                    "name": "bob-laptop",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.2",
+                    "user": "bob@h01.example.net"
+                }},
+                {{
+                    "id": 3,
+                    "name": "bob-exit",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.3",
+                    "user": "bob@h01.example.net",
+                    "approved_routes": ["0.0.0.0/0", "::/0"]
+                }},
+                {{
+                    "id": 4,
+                    "name": "app-client",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.4",
+                    "tags": ["tag:app"]
+                }},
+                {{
+                    "id": 5,
+                    "name": "subnet-router",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.5",
+                    "tags": ["tag:router"],
+                    "approved_routes": ["10.20.0.0/16"]
+                }}
+            ],
+            "acls": [
+                {{ "src": ["alice-host"], "dst": ["autogroup:self:*"] }},
+                {{ "src": ["tag:app"], "dst": ["10.20.0.0/16:5432"] }}
+            ]
+        }}"#,
+        alice_laptop.node_keys.public,
+        alice_laptop.machine_keys.public,
+        bob_laptop.node_keys.public,
+        bob_laptop.machine_keys.public,
+        bob_exit.node_keys.public,
+        bob_exit.machine_keys.public,
+        app_client.node_keys.public,
+        app_client.machine_keys.public,
+        subnet_router.node_keys.public,
+        subnet_router.machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).expect("valid H-01 manifest");
+    let state = ControlState::new(manifest, None).expect("init H-01 state");
+    // Activate bob-exit's default route via Hostinfo advertisement.
+    state
+        .apply_map_update(
+            bob_exit.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(bob_exit.node_keys.public),
+                hostinfo: Some(WireHostInfo {
+                    routable_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("bob-exit map update");
+
+    let mut seen_bob_laptop = std::collections::BTreeSet::new();
+    let bob_laptop_map = state
+        .build_map_response_for(2, &mut seen_bob_laptop)
+        .expect("bob-laptop netmap");
+    assert!(
+        bob_laptop_map.peers.is_none(),
+        "bob-exit must NOT gain visibility to bob-laptop from an alice-host -> autogroup:self rule"
+    );
+    assert!(
+        bob_laptop_map.packet_filter.as_ref().unwrap().is_empty(),
+        "bob-laptop must receive zero PacketFilter rules from alice-host -> autogroup:self"
+    );
+
+    let mut seen_bob_exit = std::collections::BTreeSet::new();
+    let bob_exit_map = state
+        .build_map_response_for(3, &mut seen_bob_exit)
+        .expect("bob-exit netmap");
+    assert!(
+        bob_exit_map.peers.is_none(),
+        "bob-exit must NOT see tag:app from a 10.20.0.0/16 subnet rule"
+    );
+    assert!(
+        bob_exit_map.packet_filter.as_ref().unwrap().is_empty(),
+        "bob-exit must NOT receive 10.20.0.0/16:5432 filter rules"
+    );
+}
+
+#[test]
+fn h08b_ipv6_slash48_timed_churn_capped_and_rejected_retries_refund_tokens() {
+    use super::admission::{
+        EvictingStagePool, HandshakeRateLimiter, MAX_STAGE_SLOTS_PER_IPV6_SLASH48,
+    };
+
+    let pool = Arc::new(EvictingStagePool::new(64, 96, "test-s48"));
+    let limiter = Arc::new(HandshakeRateLimiter::with_token_bucket(
+        4,
+        2,
+        1,
+        "test-s48-ip",
+    ));
+    let t0 = Instant::now();
+
+    // Attacker floods 50 connections across 50 distinct `/64`s inside one `/48` (`2001:db8:abcd::/48`).
+    let mut held = Vec::new();
+    for i in 0..50u16 {
+        let ip: IpAddr = format!("2001:db8:abcd:{i:x}::1").parse().unwrap();
+        if let Some((g, rx)) = pool.try_acquire_at(ip, &limiter, t0) {
+            held.push((g, rx));
+        }
+    }
+    let live_not_cancelled = held.iter().filter(|(_, rx)| !rx.is_cancelled()).count();
+    assert!(
+        live_not_cancelled <= MAX_STAGE_SLOTS_PER_IPV6_SLASH48,
+        "a single IPv6 /48 must never occupy more than {MAX_STAGE_SLOTS_PER_IPV6_SLASH48} live stage slots (got {live_not_cancelled})"
+    );
+
+    // Legitimate client on an unrelated IPv4/IPv6 network is admitted immediately at t0!
+    let legit_ip: IpAddr = "198.51.100.88".parse().unwrap();
+    assert!(
+        pool.try_acquire_at(legit_ip, &limiter, t0).is_some(),
+        "unrelated WAN client must succeed immediately despite /48 churn"
+    );
+}
+
+#[test]
+fn h09_h10_m03_map_rate_limit_endpoint_sanitization_and_ephemeral_rotation_grace() {
+    let eph_old = NodeState::generate();
+    let eph_new = NodeState::generate();
+    let secret = "eph-rot-secret";
+    let sha = sha256_hex(secret);
+    let hujson = format!(
+        r#"{{
+            "domain": "rot.example.net",
+            "bootstrap_keys": [
+                {{ "name": "eph", "key_sha256": "{sha}", "tags": ["tag:ci"], "ephemeral": true }}
+            ],
+            "tagOwners": {{ "tag:ci": ["admin@rot.example.net"] }},
+            "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).unwrap();
+    let state = ControlState::new(manifest.clone(), None).unwrap();
+
+    let (r1, _) = state.handle_register(
+        eph_old.machine_keys.public,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(eph_old.node_keys.public),
+            auth: Some(WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ephemeral: true,
+            ..Default::default()
+        },
+    );
+    assert!(r1.machine_authorized);
+
+    // Simulate a long-lived session whose `created` & `last_seen` were 120s ago, then rotate via `OldNodeKey`.
+    {
+        let mut g = state.lock_inner();
+        let nid = *g.key_to_id.get(&eph_old.node_keys.public).unwrap();
+        let rec = g.nodes.get_mut(&nid).unwrap();
+        let old_ts = chrono::Utc::now() - chrono::Duration::seconds(120);
+        rec.created = old_ts;
+        rec.last_seen = Some(old_ts);
+    }
+    let (r2, _) = state.handle_register(
+        eph_old.machine_keys.public,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(eph_new.node_keys.public),
+            old_node_key: Some(eph_old.node_keys.public),
+            auth: Some(WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ephemeral: true,
+            ..Default::default()
+        },
+    );
+    assert!(r2.machine_authorized);
+
+    // `tick_ha_probes` immediately after rotation MUST NOT reap the freshly rotated ephemeral node!
+    state.tick_ha_probes();
+    assert!(
+        state
+            .lock_inner()
+            .key_to_id
+            .contains_key(&eph_new.node_keys.public),
+        "OldNodeKey rotation must refresh last_seen so tick_ha_probes does not prematurely reap it"
+    );
+
+    // Verify SSRF endpoints (`127.0.0.1`, `169.254.169.254`, `100.64.0.9`) are stripped while valid LAN/WAN survive,
+    // and rapid `/machine/map` mutations eventually hit `MapReject::RateLimited`.
+    let nid = state
+        .apply_map_update(
+            eph_old.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(eph_new.node_keys.public),
+                endpoints: vec![
+                    "127.0.0.1:41641".parse().unwrap(),
+                    "169.254.169.254:80".parse().unwrap(),
+                    "100.64.0.9:41641".parse().unwrap(),
+                    "203.0.113.5:41641".parse().unwrap(),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("initial map update");
+    {
+        let g = state.lock_inner();
+        assert_eq!(
+            g.nodes[&nid].endpoints,
+            vec!["203.0.113.5:41641".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    let mut saw_rate_limited = false;
+    for i in 0..32u16 {
+        let res = state.apply_map_update(
+            eph_old.machine_keys.public,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(eph_new.node_keys.public),
+                endpoints: vec![format!("203.0.113.5:{}", 40000 + i).parse().unwrap()],
+                ..Default::default()
+            },
+        );
+        if res == Err(super::state::MapReject::RateLimited) {
+            saw_rate_limited = true;
+            break;
+        }
+    }
+    assert!(
+        saw_rate_limited,
+        "rapid non-streaming /machine/map flood must be throttled with MapReject::RateLimited"
+    );
+}
+
+#[test]
+fn m01_m02_export_headscale_skips_rfc3339_expired_and_rejects_unsupported_grant_fields() {
+    use super::manifest::export_from_headscale;
+
+    let active_k = NodeState::generate();
+    let expired_k = NodeState::generate();
+    let zero_exp_k = NodeState::generate();
+    let pb_zero_k = NodeState::generate();
+    let pb_expired_k = NodeState::generate();
+    let pb_future_k = NodeState::generate();
+    let nodes_json = serde_json::json!([
+        {
+            "id": 1,
+            "name": "active-node",
+            "node_key": active_k.node_keys.public.to_string(),
+            "machine_key": active_k.machine_keys.public.to_string(),
+            "ip_addresses": ["100.64.0.1"],
+            "expiry": "2099-01-01T00:00:00Z"
+        },
+        {
+            "id": 2,
+            "name": "expired-by-ts",
+            "node_key": expired_k.node_keys.public.to_string(),
+            "machine_key": expired_k.machine_keys.public.to_string(),
+            "ip_addresses": ["100.64.0.2"],
+            "expiry": "2020-01-01T00:00:00Z"
+        },
+        {
+            "id": 3,
+            "name": "zero-time-nonexpiring",
+            "node_key": zero_exp_k.node_keys.public.to_string(),
+            "machine_key": zero_exp_k.machine_keys.public.to_string(),
+            "ip_addresses": ["100.64.0.3"],
+            "expiry": "0001-01-01T00:00:00Z"
+        },
+        {
+            "id": 4,
+            "name": "pb-zero-nonexpiring",
+            "node_key": pb_zero_k.node_keys.public.to_string(),
+            "machine_key": pb_zero_k.machine_keys.public.to_string(),
+            "ip_addresses": ["100.64.0.4"],
+            "expiry": {"seconds": -62135596800i64}
+        },
+        {
+            "id": 5,
+            "name": "pb-expired",
+            "node_key": pb_expired_k.node_keys.public.to_string(),
+            "machine_key": pb_expired_k.machine_keys.public.to_string(),
+            "ip_addresses": ["100.64.0.5"],
+            "expiry": {"seconds": 1700000000i64, "nanos": 0}
+        },
+        {
+            "id": 6,
+            "name": "pb-future",
+            "node_key": pb_future_k.node_keys.public.to_string(),
+            "machine_key": pb_future_k.machine_keys.public.to_string(),
+            "ip_addresses": ["100.64.0.6"],
+            "expiry": {"seconds": 4070908800i64, "nanos": 0}
+        }
+    ])
+    .to_string();
+
+    let exported = export_from_headscale(&nodes_json, None, None, "exp.example.net")
+        .expect("export with RFC3339 and timestamppb expiry");
+    let validated = TailnetManifest::parse_and_validate(&exported).unwrap();
+    assert_eq!(
+        validated.nodes.len(),
+        4,
+        "expired RFC3339 and timestamppb nodes must be skipped while non-expiring and future-expiry nodes survive"
+    );
+
+    let posture_policy = r#"{
+        "grants": [{
+            "src": ["*"],
+            "dst": ["*"],
+            "ip": ["*"],
+            "srcPosture": ["posture:latestMac"]
+        }]
+    }"#;
+    let err = export_from_headscale(&nodes_json, Some(posture_policy), None, "exp.example.net")
+        .expect_err("must reject unsupported srcPosture restriction instead of silently dropping");
+    assert!(err.contains("srcPosture"), "unexpected error: {err}");
+}

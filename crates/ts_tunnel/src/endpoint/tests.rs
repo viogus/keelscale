@@ -2684,3 +2684,97 @@ fn expired_keepalive_clears_handle_so_future_sessions_rearm_keepalives() {
         "reactive keepalive must re-arm cleanly after a prior expired keepalive skip"
     );
 }
+
+#[test]
+fn h13_m11_m17_persistent_keepalive_rotates_session_cancels_reactive_keepalive_and_throttles_flood()
+{
+    let interval = Duration::from_millis(100);
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(Some(interval), b"init");
+
+    // `[M-17]`: Inbound data arms reactive `keepalive`, and subsequent outbound data cancels it.
+    let inbound = only_to_peer(
+        &b_ep
+            .send(HashMap::from([(
+                b_peer,
+                vec![PacketMut::from(&b"req"[..])],
+            )]))
+            .to_peers,
+        b_peer,
+        "B -> A req",
+    );
+    drop(a_ep.recv(inbound));
+    assert!(a_ep.peers.get(&a_peer).unwrap().keepalive.is_some());
+    drop(a_ep.send(HashMap::from([(
+        a_peer,
+        vec![PacketMut::from(&b"reply"[..])],
+    )])));
+    assert!(
+        a_ep.peers.get(&a_peer).unwrap().keepalive.is_none(),
+        "outbound authenticated send must cancel redundant reactive keepalive"
+    );
+
+    // `[H-13]`: When session reaches `needs_rotation()`, `send_persistent_keepalive` emits BOTH the
+    // keepalive packet AND a proactive rekey handshake initiation!
+    if let SessionState::Active { send, .. } = &a_ep.peers.get(&a_peer).unwrap().session {
+        send.set_nonce_for_test(crate::session::REKEY_AFTER_MESSAGES);
+    } else {
+        panic!("expected Active session");
+    }
+    let rot_out = a_ep.dispatch_events(Instant::now() + interval * 2);
+    let rot_pkts = rot_out.to_peers.get(&a_peer).expect("keepalive + rekey");
+    assert_eq!(
+        rot_pkts.len(),
+        2,
+        "persistent keepalive past rotation threshold must emit keepalive + rekey initiation"
+    );
+    assert!(a_ep.peers.get(&a_peer).unwrap().handshake.is_active());
+
+    // Complete that rekey so A has a fresh session, then force hard expiry (`REJECT_AFTER_MESSAGES`)
+    // and confirm `send_persistent_keepalive` recovers via fresh handshake initiation.
+    let b_resp = only_to_peer(&b_ep.recv(rot_pkts.clone()).to_peers, b_peer, "B resp");
+    let a_conf = only_to_peer(&a_ep.recv(b_resp).to_peers, a_peer, "A conf");
+    drop(b_ep.recv(a_conf));
+    assert!(
+        b_ep.peers.get(&b_peer).unwrap().keepalive.is_none(),
+        "0-byte empty confirmation packet must not arm responder reactive keepalive"
+    );
+
+    if let SessionState::Active { send, .. } = &a_ep.peers.get(&a_peer).unwrap().session {
+        send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES);
+    }
+    let exp_out = a_ep.dispatch_events(Instant::now() + interval * 4);
+    assert_eq!(
+        exp_out.to_peers.get(&a_peer).map(Vec::len),
+        Some(1),
+        "expired session with persistent keepalive configured must initiate recovery handshake"
+    );
+    assert!(a_ep.peers.get(&a_peer).unwrap().handshake.is_active());
+
+    // `[M-11]`: Flooding 12 distinct handshake initiations from A to B in <1ms must be throttled
+    // after B's per-peer burst budget (`8`).
+    let mut accepted_responses = 0usize;
+    for _ in 0..12 {
+        a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+        if let SessionState::Active { send, .. } = &a_ep.peers.get(&a_peer).unwrap().session {
+            send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES);
+        }
+        let flood_init = only_to_peer(
+            &a_ep
+                .send(HashMap::from([(a_peer, vec![PacketMut::from(&b"f"[..])])]))
+                .to_peers,
+            a_peer,
+            "A flood init",
+        );
+        if b_ep
+            .recv_from(Some(b_peer), flood_init)
+            .to_peers
+            .contains_key(&b_peer)
+        {
+            accepted_responses += 1;
+        }
+    }
+    assert!(
+        accepted_responses <= 8,
+        "per-peer responder handshake bucket must throttle initiation flood (got {accepted_responses})"
+    );
+}

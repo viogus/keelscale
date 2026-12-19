@@ -595,9 +595,10 @@ jobs:
       - name: Build fuzz targets & replay seed corpora (libFuzzer + ASan)
         run: sh scripts/ci-fuzz.sh
 
-  # Offline end-to-end test: a real Headscale + two real `keelscaled` nodes (kernel TUN mode, containers
-  # with NET_ADMIN + /dev/net/tun) on a private network (scripts/e2e/run.sh). Needs Docker and image
-  # pulls, so a registry hiccup can fail it; like miri/asan it is deliberately NOT in `release.needs`.
+  # Offline end-to-end test: Headscale + keel-control + real `keelscaled` nodes (kernel TUN mode,
+  # containers with NET_ADMIN + /dev/net/tun) on isolated Docker networks (scripts/e2e/run.sh).
+  # Included in `release.needs` alongside `miri`, `asan`, and `fuzz` so tagged releases require
+  # full E2E verification before publishing release artifacts.
   # The daemon here is built with the test-only `e2e-insecure` feature (plain-HTTP control plane); it is
   # never uploaded as an artifact, so it can never be mistaken for a release binary.
   e2e:

@@ -235,7 +235,9 @@ impl PeerDb {
                 for &route in &new.accepted_routes {
                     idx.route_idx.modify(route, |val| {
                         if let Some(val) = val {
-                            val.push(id);
+                            if !val.contains(&id) {
+                                val.push(id);
+                            }
                             return RouteModification::Noop;
                         }
 
@@ -408,22 +410,11 @@ impl IndexState {
         }
     }
 
-    /// Remove `route` from the `route_idx`.
+    /// Remove `route` from the `route_idx` idempotently (`[H-07]`).
     fn remove_route(&mut self, route: ipnet::IpNet, id: PeerId) {
         self.route_idx.modify(route, |val| match val {
             Some(val) => {
-                let mut some_matched = false;
-
-                val.retain(|&mut x| {
-                    let ids_match = x == id;
-                    if ids_match {
-                        some_matched = true;
-                    }
-
-                    !ids_match
-                });
-
-                assert!(some_matched);
+                val.retain(|&mut x| x != id);
 
                 if val.is_empty() {
                     RouteModification::Remove
@@ -1430,5 +1421,29 @@ mod test {
             proptest::prop_assert!(db.peers.is_empty());
             proptest::prop_assert!(db.index_state.is_empty());
         }
+    }
+
+    #[test]
+    fn h07_duplicate_routes_with_overlapping_peer_remove_without_panic() {
+        let mut db = PeerDb::default();
+        let shared: ipnet::IpNet = "10.99.0.0/24".parse().unwrap();
+
+        let mut peer_a = rand_node();
+        peer_a.accepted_routes.clear();
+        peer_a.accepted_routes.push(shared);
+        peer_a.accepted_routes.push(shared); // duplicate route entry
+
+        let mut peer_b = rand_node();
+        peer_b.accepted_routes.clear();
+        peer_b.accepted_routes.push(shared);
+
+        let id_a = db.upsert(&peer_a);
+        let id_b = db.upsert(&peer_b);
+
+        // Updating and removing `peer_a` while `peer_b` still shares `10.99.0.0/24` must never panic.
+        assert!(db.remove(&id_a).is_some());
+        assert!(db.remove(&id_b).is_some());
+        assert!(db.peers.is_empty());
+        assert!(db.index_state.is_empty());
     }
 }

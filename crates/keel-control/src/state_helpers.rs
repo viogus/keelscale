@@ -39,11 +39,41 @@ const MAX_HOSTINFO_STR_BYTES: usize = 128;
 /// Idle grace window (`60s`) before an `ephemeral: true` dynamic node that registered via
 /// `/machine/register` without ever opening `/machine/map` is reaped automatically.
 pub(crate) const UNSTREAMED_EPHEMERAL_TTL_SECS: i64 = 60;
+const MAP_UPDATE_BURST_MILLITOKENS: u64 = 16_000;
+const MAP_UPDATE_REFILL_PER_SEC: u64 = 4;
+
+pub(crate) struct NodeMapRateBucket {
+    millitokens: u64,
+    last_refill: Instant,
+}
+
+impl NodeMapRateBucket {
+    pub(crate) fn try_acquire(&mut self, now: Instant) -> bool {
+        let elapsed_ms = now
+            .saturating_duration_since(self.last_refill)
+            .as_millis()
+            .min(60_000) as u64;
+        if elapsed_ms > 0 {
+            let added = elapsed_ms.saturating_mul(MAP_UPDATE_REFILL_PER_SEC);
+            self.millitokens = self
+                .millitokens
+                .saturating_add(added)
+                .min(MAP_UPDATE_BURST_MILLITOKENS);
+            self.last_refill = now;
+        }
+        if self.millitokens < 1000 {
+            return false;
+        }
+        self.millitokens -= 1000;
+        true
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct NodeRecord {
     pub(crate) id: i64,
     pub(crate) is_static: bool,
+    pub(crate) allow_tofu: bool,
     pub(crate) ephemeral: bool,
     pub(crate) bootstrap_key_digest: Option<[u8; 32]>,
     pub(crate) name: String,
@@ -142,8 +172,23 @@ pub(crate) struct InnerState {
     pub(crate) pending_ha_probes: HashMap<String, PendingHaProbe>,
     pub(crate) last_ha_probe_sent: HashMap<i64, Instant>,
     pub(crate) stream_ping_senders: BTreeMap<u64, (i64, mpsc::Sender<String>)>,
+    pub(crate) map_update_buckets: HashMap<i64, NodeMapRateBucket>,
+    pub(crate) last_single_node_rev: Option<(u64, i64)>,
     pub(crate) next_stream_id: u64,
     pub(crate) revision: u64,
+}
+
+impl InnerState {
+    pub(crate) fn allow_map_mutation(&mut self, node_id: i64, now: Instant) -> bool {
+        let bucket = self
+            .map_update_buckets
+            .entry(node_id)
+            .or_insert(NodeMapRateBucket {
+                millitokens: MAP_UPDATE_BURST_MILLITOKENS,
+                last_refill: now,
+            });
+        bucket.try_acquire(now)
+    }
 }
 
 pub(crate) fn verify_machine_key(rec: &NodeRecord, client_mk: MachinePublicKey) -> bool {
@@ -163,13 +208,28 @@ pub(crate) fn bootstrap_principal_matches_record(
 /// - `bk.tags` and (when untagged) `bk.user_id` must match the static node,
 /// - every route in `orig_rec.static_approved_routes` must be authorized either by
 ///   `bk.auto_approve_routes` or by `manifest.autoApprovers` for that principal (`P2-9c`).
+pub(crate) fn bootstrap_key_allows_node_key(
+    bk: &ResolvedBootstrapKey,
+    node_key: NodePublicKey,
+) -> bool {
+    bk.allowed_node_keys.is_empty() || bk.allowed_node_keys.contains(&node_key)
+}
+
 pub(crate) fn validate_static_tofu_bootstrap(
     manifest: &ValidatedManifest,
     orig_rec: &NodeRecord,
     bk: &ResolvedBootstrapKey,
 ) -> Result<(), &'static str> {
+    if !orig_rec.allow_tofu {
+        return Err(
+            "unpinned static node TOFU binding is disabled; pin machine_key in tailnet.hujson",
+        );
+    }
     if bk.ephemeral {
         return Err("ephemeral bootstrap auth key cannot bind a declarative static manifest node");
+    }
+    if !bootstrap_key_allows_node_key(bk, orig_rec.node_key) {
+        return Err("bootstrap auth key allowed_node_keys does not permit this static node_key");
     }
     if !bootstrap_principal_matches_record(orig_rec, bk) {
         return Err("bootstrap auth key tags/user do not match static manifest node");
@@ -244,6 +304,7 @@ pub(crate) fn reap_stale_unstreamed_ephemerals(inner: &mut InnerState, now: Date
         inner.nodes.remove(&nid);
         inner.unhealthy_routers.remove(&nid);
         inner.last_ha_probe_sent.remove(&nid);
+        inner.map_update_buckets.remove(&nid);
     }
     true
 }
@@ -367,6 +428,46 @@ pub(crate) fn apply_hostinfo_to_record(
     changed
 }
 
+/// Validate a node-reported direct UDP `SocketAddr` in `MapRequest.Endpoints`, rejecting
+/// unspecified, port-0, `0.0.0.0/8`, `240.0.0.0/4`, loopback, link-local / cloud IMDS
+/// (`169.254.0.0/16`, `fe80::/10`, `168.63.129.16`), multicast, broadcast, NAT64 well-known
+/// (`64:ff9b::/96`), IPv4-compatible `::/96`, and Tailscale overlay CGNAT/ULA addresses so a
+/// malicious peer cannot weaponize control netmaps into host-socket UDP SSRF targets.
+pub(crate) fn is_usable_node_endpoint(ep: SocketAddr) -> bool {
+    if ep.port() == 0 {
+        return false;
+    }
+    match ep.ip().to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+            let is_azure_wireserver = oct == [168, 63, 129, 16];
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_this_or_reserved
+                || is_cgnat
+                || is_azure_wireserver)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || is_nat64
+                || is_v4_compat
+                || is_ts_ula)
+        }
+    }
+}
+
 pub(crate) fn update_record_from_map_req(
     rec: &mut NodeRecord,
     req: &WireMapRequest,
@@ -393,8 +494,11 @@ pub(crate) fn update_record_from_map_req(
     let accept_full_state = !is_streaming || !rec.has_reported_hostinfo;
     if accept_full_state {
         let mut bounded_eps: Vec<SocketAddr> = Vec::new();
-        for &ep in req.endpoints.iter().take(MAX_ENDPOINTS_PER_NODE) {
-            if !ep.ip().is_unspecified() && ep.port() != 0 && !bounded_eps.contains(&ep) {
+        for &ep in req.endpoints.iter() {
+            if bounded_eps.len() >= MAX_ENDPOINTS_PER_NODE {
+                break;
+            }
+            if is_usable_node_endpoint(ep) && !bounded_eps.contains(&ep) {
                 bounded_eps.push(ep);
             }
         }
@@ -403,13 +507,11 @@ pub(crate) fn update_record_from_map_req(
             changed = true;
         }
         if let Some(ref hi) = req.hostinfo {
-            let prev_has_reported = rec.has_reported_hostinfo;
-            let prev_adv = rec.advertised_routes.clone();
+            let prev_effective_routes = rec.candidate_approved_routes(manifest);
             if apply_hostinfo_to_record(rec, hi.clone(), manifest, dynamic_route_budget) {
                 changed = true;
-                if rec.advertised_routes != prev_adv
-                    || (!prev_has_reported && !rec.static_approved_routes.is_empty())
-                {
+                let next_effective_routes = rec.candidate_approved_routes(manifest);
+                if next_effective_routes != prev_effective_routes {
                     *routes_changed = true;
                 }
             }
@@ -669,7 +771,16 @@ pub(crate) fn unique_node_name(raw_host: &str, used: &HashSet<String>, fallback_
 }
 
 pub(crate) fn bump_revision(inner: &mut InnerState, rev_tx: &watch::Sender<u64>) {
+    bump_revision_for_node(inner, rev_tx, None);
+}
+
+pub(crate) fn bump_revision_for_node(
+    inner: &mut InnerState,
+    rev_tx: &watch::Sender<u64>,
+    single_node_id: Option<i64>,
+) {
     inner.revision = inner.revision.wrapping_add(1);
+    inner.last_single_node_rev = single_node_id.map(|nid| (inner.revision, nid));
     rev_tx.send_replace(inner.revision);
 }
 

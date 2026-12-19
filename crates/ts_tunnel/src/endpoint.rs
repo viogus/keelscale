@@ -393,6 +393,10 @@ struct Peer {
     /// Once it exceeds [`MAX_TIMER_HANDSHAKES`] the peer gives up retransmitting (see
     /// [`Peer::handshake_timeout`]) rather than re-initiating every `REKEY_TIMEOUT` forever.
     handshake_attempts: u32,
+    /// Per-peer responder handshake-initiation millitoken bucket (`burst = 8`, `refill = 5/s`)
+    /// throttling sustained initiation floods even when the sender holds a valid `mac2` cookie (`[M-11]`).
+    handshake_recv_tokens_mt: u32,
+    last_handshake_recv_refill: Option<Instant>,
 }
 
 impl Peer {
@@ -410,7 +414,38 @@ impl Peer {
             persistent_keepalive: None,
             new_handshake: None,
             handshake_attempts: 0,
+            handshake_recv_tokens_mt: 8_000,
+            last_handshake_recv_refill: None,
         }
+    }
+
+    fn allow_handshake_initiation(&mut self, now: Instant) -> bool {
+        const BURST_MT: u32 = 8_000;
+        const REFILL_PER_SEC: u64 = 5;
+        if let Some(last) = self.last_handshake_recv_refill {
+            let raw_ms = now.saturating_duration_since(last).as_millis();
+            let elapsed_ms = raw_ms.min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = (elapsed_ms * REFILL_PER_SEC).min(u64::from(BURST_MT)) as u32;
+                self.handshake_recv_tokens_mt = self
+                    .handshake_recv_tokens_mt
+                    .saturating_add(added)
+                    .min(BURST_MT);
+                if self.handshake_recv_tokens_mt >= BURST_MT || raw_ms >= 60_000 {
+                    self.last_handshake_recv_refill = Some(now);
+                } else {
+                    self.last_handshake_recv_refill =
+                        Some(last + Duration::from_millis(elapsed_ms));
+                }
+            }
+        } else {
+            self.last_handshake_recv_refill = Some(now);
+        }
+        if self.handshake_recv_tokens_mt < 1_000 {
+            return false;
+        }
+        self.handshake_recv_tokens_mt -= 1_000;
+        true
     }
 
     /// Arm the "stopped hearing back" timer (wireguard-go `timersDataSent`): after an authenticated
@@ -435,6 +470,13 @@ impl Peer {
     /// this path, so the re-initiate is no longer needed.
     fn cancel_new_handshake(&mut self) {
         if let Some(handle) = self.new_handshake.take() {
+            handle.cancel();
+        }
+    }
+
+    fn cancel_keepalive(&mut self) {
+        self.send_another_keepalive = false;
+        if let Some(handle) = self.keepalive.take() {
             handle.cancel();
         }
     }
@@ -497,6 +539,7 @@ impl Peer {
             // also arms the "stopped hearing back" timer (Go `timersDataSent`): if no authenticated
             // packet comes back within ~15s, re-initiate rather than wait out REJECT_AFTER_TIME.
             if !packets.is_empty() {
+                self.cancel_keepalive();
                 self.arm_persistent_keepalive(&mut endpoint.scheduler);
                 self.arm_new_handshake(&mut endpoint.scheduler);
             }
@@ -561,6 +604,7 @@ impl Peer {
             return false;
         };
 
+        self.cancel_keepalive();
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         self.arm_new_handshake(&mut endpoint.scheduler);
         out.queue_to_peer(self.id).push(packet);
@@ -658,9 +702,8 @@ impl Peer {
                 .encrypt_or_queue(endpoint, packets)
                 .unwrap_or_default();
         }
-        // A fresh send session is live: start the persistent-keepalive clock so an idle tunnel keeps
-        // the path warm. The confirmation packet just emitted counts as the most recent outbound
-        // traffic, so the first persistent keepalive is a full interval away.
+        // Any outbound packet satisfies a pending reactive keepalive (`[M-17]`).
+        self.cancel_keepalive();
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         out.queue_to_peer(self.id).append(&mut packets);
 
@@ -743,8 +786,8 @@ impl Peer {
         // `timersAnyAuthenticatedPacketReceived`).
         self.cancel_new_handshake();
 
+        let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
         out.queue_to_local(self.id).append(&mut packets);
-        self.schedule_keepalive(&mut endpoint.scheduler);
 
         // The peer initiated and we responded; this transport packet confirms the tentative
         // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
@@ -754,7 +797,11 @@ impl Peer {
         // A fresh send session is live (responder side): start the persistent-keepalive clock.
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         if !packets_for_peer.is_empty() {
+            self.cancel_keepalive();
+            self.arm_new_handshake(&mut endpoint.scheduler);
             out.queue_to_peer(self.id).append(&mut packets_for_peer);
+        } else if data_received {
+            self.schedule_keepalive(&mut endpoint.scheduler);
         }
 
         // The responder's keypair becomes current the moment a transport packet authenticates on
@@ -904,34 +951,40 @@ impl Peer {
     /// detected and rekey still fires. If the session has expired or gone away, we do **not** re-arm:
     /// `encrypt_keepalive` returns `None`, the timer lapses, and the peer falls back to handshake on
     /// the next outbound packet (rather than busy-looping keepalives on a dead session).
-    fn send_persistent_keepalive(
-        &mut self,
-        scheduler: &mut Scheduler<Event>,
-        out: &mut EventResult,
-    ) {
+    fn send_persistent_keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
         // This timer has fired; drop the stale handle before deciding whether to re-arm.
         self.persistent_keepalive = None;
 
         let Some(packet) = self.session.encrypt_keepalive() else {
-            tracing::trace!("persistent keepalive: no usable session, not re-arming");
+            // If persistent keepalive is still configured and no handshake is in flight, start a
+            // fresh handshake (bounded by `MAX_TIMER_HANDSHAKES` on give-up) so an expired 180s
+            // session against an idle/upstream peer recovers instead of going permanently dark (`[H-13]`).
+            if self.config.effective_persistent_keepalive().is_some() && !self.handshake.is_active()
+            {
+                tracing::trace!(
+                    "persistent keepalive: session expired, initiating rekey handshake"
+                );
+                self.start_handshake(endpoint, out, false);
+            } else {
+                tracing::trace!("persistent keepalive: no usable session, not re-arming");
+            }
             return;
         };
+        self.cancel_keepalive();
         out.queue_to_peer(self.id).push(packet);
 
         // Re-arm unconditionally for the next interval — this is what keeps an idle tunnel alive.
-        self.arm_persistent_keepalive(scheduler);
+        self.arm_persistent_keepalive(&mut endpoint.scheduler);
+
+        // Trigger proactive send-side session rotation past `REKEY_AFTER_TIME` (`120s`) before the
+        // session hard-expires at `REJECT_AFTER_TIME` (`180s`) (`[H-13]`).
+        if !self.handshake.is_active() && self.session.needs_rotation() {
+            self.start_handshake(endpoint, out, false);
+        }
     }
 
-    /// Cancel every per-peer scheduled timer (reactive keepalive, persistent keepalive, and the
-    /// "stopped hearing back" re-initiate). A [`Handle`] holds only a `Weak`, so dropping a `Peer`
-    /// does NOT remove its scheduled events from the endpoint's `Scheduler` — a stale timer would
-    /// otherwise survive and later dispatch to this peer id (a no-op if the peer is gone, but a
-    /// SPURIOUS keepalive/handshake if the id is reused, or a wasted re-init right after a give-up
-    /// teardown). Mirrors wireguard-go `timersStop` clearing all of a peer's timers. Idempotent.
     fn cancel_all_timers(&mut self) {
-        if let Some(handle) = self.keepalive.take() {
-            handle.cancel();
-        }
+        self.cancel_keepalive();
         if let Some(handle) = self.persistent_keepalive.take() {
             handle.cancel();
         }
@@ -1328,7 +1381,15 @@ impl Endpoint {
             tracing::trace!(n = handshakes.len(), "processing handshakes");
         }
 
-        for packet in handshakes {
+        const MAX_HANDSHAKES_PER_RECV_BATCH: usize = 16;
+        let now_batch = Instant::now();
+        for (idx, packet) in handshakes.into_iter().enumerate() {
+            if idx >= MAX_HANDSHAKES_PER_RECV_BATCH {
+                // Still register the flood packet toward `under_load` cookie mode while bounding
+                // synchronous X25519 work per `recv_from` call (`[M-11]`).
+                let _ = self.state.load.record_initiation(now_batch);
+                continue;
+            }
             self.process_one_handshake(from, packet, &mut ret);
         }
 
@@ -1421,6 +1482,13 @@ impl Endpoint {
             tracing::error!(?peer_id, "no peer entry for peer id");
             return;
         };
+        if !peer.allow_handshake_initiation(now) {
+            tracing::debug!(
+                ?peer_id,
+                "throttling excessive handshake initiations from peer"
+            );
+            return;
+        }
 
         peer.respond_to_handshake(&mut self.state, handshake, out)
     }
@@ -1477,7 +1545,7 @@ impl Endpoint {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {
                         continue;
                     };
-                    peer.send_persistent_keepalive(&mut self.state.scheduler, &mut out);
+                    peer.send_persistent_keepalive(&mut self.state, &mut out);
                 }
                 Event::NewHandshakeTimeout(peer_id) => {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {

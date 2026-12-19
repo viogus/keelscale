@@ -204,28 +204,47 @@ fn parse_body(headers: &HeaderMap, body: &[u8]) -> Result<Bytes, Error> {
     match headers.get("transfer-encoding") {
         None => Ok(Bytes::copy_from_slice(body)),
         Some(encoding) if encoding == ENCODING_CHUNKED => {
-            let mut idx = 0;
+            let mut idx = 0usize;
             let mut bytes = bytes::BytesMut::new();
-            while let Ok(httparse::Status::Complete((start_offset, chunk_size))) =
-                httparse::parse_chunk_size(&body[idx..])
-            {
-                // A zero-size chunk is the terminator (RFC 7230 §4.1): stop reading.
-                if chunk_size == 0 {
-                    break;
+            let mut saw_terminator = false;
+            while idx < body.len() {
+                match httparse::parse_chunk_size(&body[idx..]) {
+                    Ok(httparse::Status::Complete((start_offset, chunk_size))) => {
+                        let start_idx = idx.checked_add(start_offset).ok_or(Error::InvalidInput)?;
+                        if chunk_size == 0 {
+                            // RFC 7230 §4.1: `last-chunk *(trailer-field CRLF) CRLF`.
+                            let tail = body.get(start_idx..).ok_or(Error::InvalidInput)?;
+                            if !(tail.starts_with(b"\r\n")
+                                || tail.windows(4).any(|w| w == b"\r\n\r\n"))
+                            {
+                                return Err(Error::InvalidInput);
+                            }
+                            saw_terminator = true;
+                            break;
+                        }
+                        let chunk_len =
+                            usize::try_from(chunk_size).map_err(|_| Error::InvalidInput)?;
+                        let end_idx = start_idx
+                            .checked_add(chunk_len)
+                            .ok_or(Error::InvalidInput)?;
+                        let crlf_end = end_idx.checked_add(2).ok_or(Error::InvalidInput)?;
+                        let Some(chunk) = body.get(start_idx..end_idx) else {
+                            return Err(Error::InvalidInput);
+                        };
+                        if body.get(end_idx..crlf_end) != Some(b"\r\n") {
+                            return Err(Error::InvalidInput);
+                        }
+                        tracing::trace!(start_idx, end_idx, ?chunk, "parsed chunk");
+                        bytes.extend_from_slice(chunk);
+                        idx = crlf_end;
+                    }
+                    Ok(httparse::Status::Partial) | Err(_) => {
+                        return Err(Error::InvalidInput);
+                    }
                 }
-                let start_idx = idx + start_offset;
-                let end_idx = start_idx + chunk_size as usize;
-                // Bounds-check before slicing: a chunk header may declare more bytes than the body
-                // actually contains (truncated / malformed input). Go's chunked reader returns
-                // `io.ErrUnexpectedEOF` here — we must error, never index out of bounds and panic.
-                // Advancing `idx = end_idx` (only after this check passes) also keeps the next
-                // `&body[idx..]` in bounds.
-                let Some(chunk) = body.get(start_idx..end_idx) else {
-                    return Err(Error::InvalidInput);
-                };
-                tracing::trace!(start_idx, end_idx, ?chunk, "parsed chunk");
-                bytes.extend_from_slice(chunk);
-                idx = end_idx;
+            }
+            if !saw_terminator {
+                return Err(Error::InvalidInput);
             }
             Ok(bytes.freeze())
         }
@@ -261,34 +280,40 @@ mod tests {
     /// A well-formed chunked body reassembles, and the zero-size terminator stops the read.
     #[test]
     fn parse_body_chunked_roundtrip() {
-        // "5\r\nhello\r\n0\r\n\r\n" — one 5-byte chunk then the terminator.
-        let body = b"5\r\nhello\r\n0\r\n\r\n";
-        let out = parse_body(&chunked_headers(), body).expect("valid chunked body");
-        assert_eq!(out.as_ref(), b"hello");
+        // Multi-chunk body + zero-size terminator must reassemble every chunk in order.
+        let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let out = parse_body(&chunked_headers(), body).expect("valid multi-chunk body");
+        assert_eq!(out.as_ref(), b"hello world");
     }
 
-    /// Regression: a chunk header declaring MORE bytes than the body contains must error, not panic
-    /// (the slice used to index out of bounds). `ff` = 255 bytes declared, but only one follows.
+    /// Regression: a chunk header declaring MORE bytes than the body contains (or `u64::MAX`)
+    /// must error, never panic or wrap.
     #[test]
     fn parse_body_chunked_oversized_chunk_errors_not_panics() {
-        let body = b"ff\r\nX";
-        let got = parse_body(&chunked_headers(), body);
-        assert!(
-            got.is_err(),
-            "an over-declared chunk size must be an error, not an out-of-bounds panic"
-        );
+        for bad in [&b"ff\r\nX"[..], &b"ffffffffffffffff\r\nX"[..]] {
+            let got = parse_body(&chunked_headers(), bad);
+            assert!(
+                got.is_err(),
+                "an over-declared chunk size must be an error, not an out-of-bounds/overflow panic"
+            );
+        }
     }
 
-    /// A truncated chunk (size header but no CRLF/data) must not panic either.
+    /// A truncated chunked body (missing CRLF/data or missing `0\r\n\r\n` terminator) must return
+    /// `Err(Error::InvalidInput)` without panicking or silently truncating.
     #[test]
     fn parse_body_chunked_truncated_is_safe() {
-        // Just a size with nothing after it: parse_chunk_size returns Partial (loop exits cleanly).
-        let body = b"5";
-        let got = parse_body(&chunked_headers(), body);
-        assert!(
-            got.is_ok(),
-            "an incomplete chunk size yields an empty body, no panic"
-        );
+        for truncated in [
+            &b"5"[..],
+            &b"5\r\nhello\r\n"[..],
+            &b"5\r\nhelloXX0\r\n\r\n"[..],
+        ] {
+            let got = parse_body(&chunked_headers(), truncated);
+            assert!(
+                got.is_err(),
+                "truncated or malformed chunked body must fail closed"
+            );
+        }
     }
 
     #[tokio::test]

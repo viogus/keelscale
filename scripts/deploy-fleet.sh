@@ -474,7 +474,19 @@ validate_binary() {
     x86_64)  printf '%s' "$finfo" | grep -q 'x86-64' || die "$path arch mismatch: $finfo" ;;
     aarch64) printf '%s' "$finfo" | grep -q 'aarch64' || die "$path arch mismatch: $finfo" ;;
   esac
-  sha=$(shasum -a 256 "$path" | awk '{print $1}')
+local_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+  else
+    die "Neither sha256sum, shasum, nor python3 is available locally"
+  fi
+}
+
+  sha=$(local_sha256 "$path")
   log "Artifact OK ($arch): ${sz}B sha256=${sha}"
 }
 
@@ -649,20 +661,20 @@ SHA_X86=""
 SHA_ARM=""
 if [ "$NEED_X86" = "1" ]; then
   validate_binary "$BIN_X86" x86_64
-  SHA_X86=$(shasum -a 256 "$BIN_X86" | awk '{print $1}')
+  SHA_X86=$(local_sha256 "$BIN_X86")
 fi
 if [ "$NEED_ARM_BIN" = "1" ]; then
   validate_binary "$BIN_ARM" aarch64
-  SHA_ARM=$(shasum -a 256 "$BIN_ARM" | awk '{print $1}')
+  SHA_ARM=$(local_sha256 "$BIN_ARM")
 fi
 
 for sf in "$INIT_SVC" "$INIT_OPENRC" "$INIT_PROCD" "$SWITCH_SCRIPT"; do
   [ -f "$sf" ] || die "Missing deployment asset: $sf"
 done
-SHA_SVC=$(shasum -a 256 "$INIT_SVC" | awk '{print $1}')
-SHA_OPENRC=$(shasum -a 256 "$INIT_OPENRC" | awk '{print $1}')
-SHA_PROCD=$(shasum -a 256 "$INIT_PROCD" | awk '{print $1}')
-SHA_SWITCH=$(shasum -a 256 "$SWITCH_SCRIPT" | awk '{print $1}')
+SHA_SVC=$(local_sha256 "$INIT_SVC")
+SHA_OPENRC=$(local_sha256 "$INIT_OPENRC")
+SHA_PROCD=$(local_sha256 "$INIT_PROCD")
+SHA_SWITCH=$(local_sha256 "$SWITCH_SCRIPT")
 
 # Prepare OpenWrt .apk metadata for procd+apk routers.
 PKG_VER=$(awk -F'"' '/^version =/{print $2; exit}' "$REPO_ROOT/Cargo.toml")

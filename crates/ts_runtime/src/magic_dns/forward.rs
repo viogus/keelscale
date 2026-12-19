@@ -711,18 +711,26 @@ pub(crate) async fn forward_query(
 }
 
 pub(super) fn is_valid_upstream_v4(addr: SocketAddr, self_v4: Option<Ipv4Addr>) -> bool {
-    const CLOUD_IMDS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+    // AWS EC2 VPC DNS (`AmazonProvidedDNS`) lives at `169.254.169.253:53`; permit that single
+    // port-53 VPC resolver while blocking `169.254.169.254` IMDS and every other link-local IP.
+    const AWS_VPC_DNS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 253);
+    const AZURE_WIRESERVER_V4: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
     let SocketAddr::V4(v4) = addr else {
         return false;
     };
     let ip = *v4.ip();
+    let oct = ip.octets();
+    let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+    let is_disallowed_link_local = ip.is_link_local() && !(ip == AWS_VPC_DNS_V4 && v4.port() == 53);
     ip != MAGIC_DNS_IP
         && v4.port() != 0
         && !ip.is_loopback()
         && !ip.is_unspecified()
+        && !is_disallowed_link_local
         && !ip.is_multicast()
         && !ip.is_broadcast()
-        && ip != CLOUD_IMDS_V4
+        && !is_this_or_reserved
+        && ip != AZURE_WIRESERVER_V4
         && self_v4 != Some(ip)
 }
 

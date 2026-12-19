@@ -497,24 +497,33 @@ impl Packet<Encrypted> {
         &self.payload.payload
     }
 
-    /// Decrypt this packet, turning it into a [`Packet<Plaintext>`].
-    pub fn decrypt_in_place(
+    /// Decrypt this packet using a precomputed X25519 [`crypto_box::SalsaBox`], turning it into a
+    /// [`Packet<Plaintext>`] without repeating X25519 scalar multiplication per packet.
+    pub fn decrypt_in_place_with_box(
         &mut self,
-        secret: &DiscoPrivateKey,
+        bx: &crypto_box::SalsaBox,
     ) -> Result<&mut Packet<Plaintext>, Error> {
-        crypto_box::SalsaBox::new(&self.header.sender_pub.into(), &secret.into())
-            .decrypt_in_place_detached(
-                &self.header.nonce.into(),
-                &[],
-                &mut self.payload.payload,
-                Tag::from_slice(&self.payload.tag),
-            )
-            .map_err(|_e| Error::CryptoFailed)?;
+        bx.decrypt_in_place_detached(
+            &self.header.nonce.into(),
+            &[],
+            &mut self.payload.payload,
+            Tag::from_slice(&self.payload.tag),
+        )
+        .map_err(|_e| Error::CryptoFailed)?;
 
         let bs = self.as_mut_bytes();
         let ret = Packet::mut_from_bytes(bs)?;
         ret.validate()?;
 
         Ok(ret)
+    }
+
+    /// Decrypt this packet, turning it into a [`Packet<Plaintext>`].
+    pub fn decrypt_in_place(
+        &mut self,
+        secret: &DiscoPrivateKey,
+    ) -> Result<&mut Packet<Plaintext>, Error> {
+        let bx = crypto_box::SalsaBox::new(&self.header.sender_pub.into(), &secret.into());
+        self.decrypt_in_place_with_box(&bx)
     }
 }

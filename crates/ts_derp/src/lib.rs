@@ -157,10 +157,15 @@ impl ServerConnInfo {
         match self.ipv6 {
             IpUsage::Disable => Ok(None),
             IpUsage::FixedAddr(addr) => {
-                url::Url::parse(&format!("https://{addr}:{}", self.https_port)).map(Some)
+                url::Url::parse(&format!("https://[{addr}]:{}", self.https_port)).map(Some)
             }
             IpUsage::UseDns => {
-                url::Url::parse(&format!("https://{}:{}", self.hostname, self.https_port)).map(Some)
+                let host = if self.hostname.contains(':') && !self.hostname.starts_with('[') {
+                    format!("[{}]", self.hostname)
+                } else {
+                    self.hostname.clone()
+                };
+                url::Url::parse(&format!("https://{host}:{}", self.https_port)).map(Some)
             }
         }
     }

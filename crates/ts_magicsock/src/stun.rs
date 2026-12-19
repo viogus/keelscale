@@ -17,7 +17,9 @@
 //! cookie, or an unrecognized transaction id all yield `None`, so a spoofed or stray datagram
 //! can never inject an address into the reflexive set.
 
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+#[cfg(test)]
+use core::net::SocketAddrV6;
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 /// The STUN magic cookie (RFC 5389), in host byte order. On the wire it is the big-endian
 /// bytes `bytes[4..8]` of every STUN message.
@@ -208,6 +210,9 @@ fn parse_xor_mapped_address(value: &[u8], tx_id: StunTxId) -> Option<SocketAddr>
     let family = value[1];
     let xor_port = u16::from_be_bytes([value[2], value[3]]);
     let port = xor_port ^ ((MAGIC_COOKIE >> 16) as u16);
+    if port == 0 {
+        return None;
+    }
 
     match family {
         FAMILY_IPV4 => {
@@ -232,12 +237,8 @@ fn parse_xor_mapped_address(value: &[u8], tx_id: StunTxId) -> Option<SocketAddr>
             for i in 0..12 {
                 raw[4 + i] = value[8 + i] ^ tx_id[i];
             }
-            Some(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(raw),
-                port,
-                0,
-                0,
-            )))
+            let canonical = core::net::IpAddr::V6(Ipv6Addr::from(raw)).to_canonical();
+            Some(SocketAddr::new(canonical, port))
         }
         _ => None,
     }

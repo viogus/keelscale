@@ -212,8 +212,41 @@ pub(crate) fn prefix_contains(net: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bo
 /// The kernel's preferred source address for `dst`, from a UDP socket that is `connect()`ed but
 /// never sends: a UDP connect only runs the route lookup. Used to break a tie between several
 /// candidate self addresses.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn apply_freebsd_underlay_fib_fd(fd: std::os::fd::RawFd) {
+    static UNDERLAY_FIB: std::sync::OnceLock<Option<libc::c_int>> = std::sync::OnceLock::new();
+    let fib = *UNDERLAY_FIB.get_or_init(|| {
+        std::env::var("KEEL_UNDERLAY_FIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&f| f > 0)
+            .and_then(|f| libc::c_int::try_from(f).ok())
+    });
+    if let Some(fib_int) = fib {
+        // SAFETY: `fd` is a live socket descriptor owned by the caller, and `fib_int` is a valid `c_int`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SETFIB,
+                core::ptr::from_ref(&fib_int).cast(),
+                core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::debug!(error = %err, fib = fib_int, "portmapper: SO_SETFIB skipped");
+        }
+    }
+}
+
 pub(crate) fn kernel_source(dst: Ipv4Addr) -> Option<Ipv4Addr> {
     let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::fd::AsRawFd as _;
+        apply_freebsd_underlay_fib_fd(s.as_raw_fd());
+    }
     s.connect((dst, crate::PXP_PORT)).ok()?;
     match s.local_addr().ok()? {
         SocketAddr::V4(a) => Some(*a.ip()),

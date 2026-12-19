@@ -1903,9 +1903,19 @@ impl Runtime {
             // whole runtime.
 
             let _ignore = runtime.control.stop_gracefully().await;
+            #[cfg(feature = "tun")]
+            let tun_strong = runtime.tun.as_ref().and_then(|w| w.upgrade());
+            #[cfg(feature = "tun")]
+            if let Some(ref tun) = tun_strong {
+                let _ignore = tun.stop_gracefully().await;
+            }
             let _ignore = runtime.dataplane.stop_gracefully().await;
             let _ignore = runtime.env.bus.stop_gracefully().await;
 
+            #[cfg(feature = "tun")]
+            if let Some(ref tun) = tun_strong {
+                tun.wait_for_shutdown().await;
+            }
             tokio::join![
                 runtime.control.wait_for_shutdown(),
                 runtime.dataplane.wait_for_shutdown(),

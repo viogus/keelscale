@@ -442,10 +442,21 @@ impl Multiderp {
                     let Some(stun_port) = srv.stun_port else {
                         continue;
                     };
-                    if let ts_derp::IpUsage::FixedAddr(v4) = srv.ipv4 {
+                    if let ts_derp::IpUsage::FixedAddr(v4) = srv.ipv4
+                        && ts_derp::dial::is_permitted_derp_dial_ip(
+                            std::net::IpAddr::V4(v4),
+                            &srv.hostname,
+                        )
+                    {
                         servers.push(SocketAddr::V4(SocketAddrV4::new(v4, stun_port)));
                     }
-                    if allow_v6 && let ts_derp::IpUsage::FixedAddr(v6) = srv.ipv6 {
+                    if allow_v6
+                        && let ts_derp::IpUsage::FixedAddr(v6) = srv.ipv6
+                        && ts_derp::dial::is_permitted_derp_dial_ip(
+                            std::net::IpAddr::V6(v6),
+                            &srv.hostname,
+                        )
+                    {
                         servers.push(SocketAddr::V6(SocketAddrV6::new(v6, stun_port, 0, 0)));
                     }
 
@@ -476,7 +487,13 @@ impl Multiderp {
                                     allow_v6 && !matches!(srv.ipv6, ts_derp::IpUsage::Disable)
                                 }
                             };
-                            if family_ok && !servers.contains(&addr) {
+                            if family_ok
+                                && ts_derp::dial::is_permitted_derp_dial_ip(
+                                    addr.ip(),
+                                    &srv.hostname,
+                                )
+                                && !servers.contains(&addr)
+                            {
                                 servers.push(addr);
                             }
                         }
@@ -521,11 +538,15 @@ impl Multiderp {
                             (false, Vec::new())
                         }
                     };
+                    let allowed_addrs: Vec<SocketAddr> = addrs
+                        .into_iter()
+                        .filter(|a| ts_derp::dial::is_permitted_derp_dial_ip(a.ip(), &host))
+                        .collect();
                     dns_cache
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert((host, port), (Instant::now(), ok, addrs.clone()));
-                    for addr in addrs {
+                        .insert((host, port), (Instant::now(), ok, allowed_addrs.clone()));
+                    for addr in allowed_addrs {
                         let family_ok = match addr {
                             SocketAddr::V4(_) => allow_v4,
                             SocketAddr::V6(_) => allow_v6_srv,

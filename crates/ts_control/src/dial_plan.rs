@@ -98,10 +98,23 @@ impl TryFrom<&ControlIpCandidate<'_>> for DialCandidate {
             return Err(());
         };
 
+        const MAX_DIAL_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(60);
+        const MIN_DIAL_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(250);
+        const MAX_START_DELAY: core::time::Duration = core::time::Duration::from_secs(300);
+
+        let timeout = if value.dial_timeout_sec.is_zero() {
+            core::time::Duration::from_secs(5)
+        } else {
+            value
+                .dial_timeout_sec
+                .clamp(MIN_DIAL_TIMEOUT, MAX_DIAL_TIMEOUT)
+        };
+        let start_delay_sec = value.dial_start_delay_sec.min(MAX_START_DELAY);
+
         Ok(Self {
             mode,
-            timeout: value.dial_timeout_sec,
-            start_delay_sec: value.dial_start_delay_sec,
+            timeout,
+            start_delay_sec,
             priority: value.priority.clamp(0, 256) as _,
         })
     }

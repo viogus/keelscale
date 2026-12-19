@@ -934,6 +934,11 @@ async fn apply_live_update_with_commit(
         }
         return Err(err);
     }
+    if next_prefs.exit_node.is_some() && !next_prefs.accept_dns {
+        tracing::warn!(
+            "exit node is enabled while --accept-dns=false: host DNS queries will use local OS resolvers instead of the exit node (pass --accept-dns=true for full exit-node DNS capture)"
+        );
+    }
     if let Err(err) = resolv::apply_dns_with_tun_split_dns(
         &ctx.args.state_dir,
         next_prefs.accept_dns,
@@ -1555,6 +1560,11 @@ async fn start_or_replace_device_with_prefs(
 
     let magic_suffix = device.status().await.ok().and_then(|s| s.magic_dns_suffix);
 
+    if prefs.exit_node.is_some() && !prefs.accept_dns {
+        tracing::warn!(
+            "exit node is enabled while --accept-dns=false: host DNS queries will use local OS resolvers instead of the exit node (pass --accept-dns=true for full exit-node DNS capture)"
+        );
+    }
     if let Err(err) = resolv::apply_dns_with_tun_split_dns(
         &ctx.args.state_dir,
         prefs.accept_dns,

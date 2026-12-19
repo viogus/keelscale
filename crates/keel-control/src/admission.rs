@@ -41,6 +41,11 @@ pub const MAX_CONCURRENT_UNAUTH_BODY_READS: usize = 512;
 /// cannot be evicted by other single-connection `/64` buckets, defeating `/48` handshake churn DoS
 /// while still evicting multi-connection buckets immediately and stalled connections after `1.5s`.
 pub const MIN_STAGE_EVICT_GRACE: Duration = Duration::from_millis(1500);
+/// Aggregate concurrent pre-auth / unauth-H2 slot cap per IPv6 `/48` allocation so a single `/48`
+/// cycling across its 65,536 `/64` buckets cannot fill `live_capacity` (`512`) within
+/// [`MIN_STAGE_EVICT_GRACE`]; slots from `/48`s at or above this threshold are evicted immediately
+/// without waiting for `MIN_STAGE_EVICT_GRACE`.
+pub const MAX_STAGE_SLOTS_PER_IPV6_SLASH48: usize = 32;
 pub const MAX_UNAUTH_FAILURES_PER_CONN: u8 = 2;
 
 const MAX_TRACKED_IP_BUCKETS: usize = 4096;
@@ -66,6 +71,17 @@ impl IpBucket {
                 let mut pfx = [0u8; 8];
                 pfx.copy_from_slice(&oct[..8]);
                 Self::V6Prefix64(pfx)
+            }
+        }
+    }
+
+    pub(crate) fn v6_slash48(self) -> Option<[u8; 6]> {
+        match self {
+            Self::V4(_) => None,
+            Self::V6Prefix64(pfx) => {
+                let mut s48 = [0u8; 6];
+                s48.copy_from_slice(&pfx[..6]);
+                Some(s48)
             }
         }
     }
@@ -95,6 +111,13 @@ pub(crate) struct HandshakeRateLimiter {
 pub(crate) struct BucketGuard {
     limiter: Arc<HandshakeRateLimiter>,
     bucket: IpBucket,
+    refund_on_drop: bool,
+}
+
+impl BucketGuard {
+    pub(crate) fn refund(mut self) {
+        self.refund_on_drop = true;
+    }
 }
 
 impl Drop for BucketGuard {
@@ -106,6 +129,12 @@ impl Drop for BucketGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remove_now = if let Some(entry) = g.per_bucket.get_mut(&self.bucket) {
             entry.active = entry.active.saturating_sub(1);
+            if self.refund_on_drop && self.limiter.refill_per_sec > 0 {
+                entry.millitokens = entry
+                    .millitokens
+                    .saturating_add(1000)
+                    .min(self.limiter.max_millitokens);
+            }
             entry.active == 0
                 && (self.limiter.refill_per_sec == 0
                     || entry.millitokens >= self.limiter.max_millitokens)
@@ -216,6 +245,7 @@ impl HandshakeRateLimiter {
         Some(BucketGuard {
             limiter: Arc::clone(self),
             bucket,
+            refund_on_drop: false,
         })
     }
 
@@ -254,6 +284,7 @@ struct EvictingPoolInner {
     next_id: u64,
     slots: BTreeMap<u64, StageSlotEntry>,
     bucket_counts: HashMap<IpBucket, usize>,
+    slash48_counts: HashMap<[u8; 6], usize>,
     evicted_total: u64,
     last_warn: Option<Instant>,
 }
@@ -275,6 +306,11 @@ pub(crate) struct EvictingStagePool {
 pub(crate) struct StageCancelRx(watch::Receiver<bool>);
 
 impl StageCancelRx {
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
     pub(crate) async fn cancelled(&mut self) {
         if *self.0.borrow() {
             return;
@@ -302,12 +338,20 @@ impl Drop for StageSlotGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(removed) = g.slots.remove(&self.slot_id)
-            && let Some(cnt) = g.bucket_counts.get_mut(&removed.bucket)
-        {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                g.bucket_counts.remove(&removed.bucket);
+        if let Some(removed) = g.slots.remove(&self.slot_id) {
+            if let Some(cnt) = g.bucket_counts.get_mut(&removed.bucket) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.bucket_counts.remove(&removed.bucket);
+                }
+            }
+            if let Some(s48) = removed.bucket.v6_slash48()
+                && let Some(cnt) = g.slash48_counts.get_mut(&s48)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.slash48_counts.remove(&s48);
+                }
             }
         }
     }
@@ -323,6 +367,7 @@ impl EvictingStagePool {
                 next_id: 1,
                 slots: BTreeMap::new(),
                 bucket_counts: HashMap::new(),
+                slash48_counts: HashMap::new(),
                 evicted_total: 0,
                 last_warn: None,
             }),
@@ -349,19 +394,54 @@ impl EvictingStagePool {
         let ip_guard = ip_limiter.try_acquire_at(peer_ip, now)?;
         let is_loopback = peer_ip.to_canonical().is_loopback();
         let bucket = IpBucket::from_ip(peer_ip);
+        let incoming_s48 = bucket.v6_slash48();
         let (slot_id, cancel_rx, evicted_tx) = {
             let mut g = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut victim_cancel = None;
-            if g.slots.len() >= self.live_capacity {
-                let multi_non_loop = g.slots.iter().find_map(|(&id, entry)| {
-                    (!entry.is_loopback
-                        && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
-                        .then_some(id)
+            let caller_s48_full = !is_loopback
+                && incoming_s48.is_some_and(|s48| {
+                    g.slash48_counts.get(&s48).copied().unwrap_or(0)
+                        >= MAX_STAGE_SLOTS_PER_IPV6_SLASH48
                 });
-                let multi_any = multi_non_loop.or_else(|| {
+            if caller_s48_full || g.slots.len() >= self.live_capacity {
+                let caller_s48_victim = if caller_s48_full {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback && entry.bucket.v6_slash48() == incoming_s48)
+                            .then_some(id)
+                    })
+                } else {
+                    None
+                };
+                let multi_non_loop = caller_s48_victim.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
+                            .then_some(id)
+                    })
+                });
+                let over_s48_non_loop = multi_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && entry.bucket.v6_slash48().is_some_and(|s48| {
+                                g.slash48_counts.get(&s48).copied().unwrap_or(0)
+                                    >= MAX_STAGE_SLOTS_PER_IPV6_SLASH48
+                            }))
+                        .then_some(id)
+                    })
+                });
+                let multi_s48_non_loop = over_s48_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && entry.bucket.v6_slash48().is_some_and(|s48| {
+                                g.slash48_counts.get(&s48).copied().unwrap_or(0) > 1
+                            }))
+                        .then_some(id)
+                    })
+                });
+                let multi_any = multi_s48_non_loop.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1).then_some(id)
                     })
@@ -390,8 +470,10 @@ impl EvictingStagePool {
                 };
                 let Some(vid) = aged_any.or(loopback_emergency) else {
                     // All live slots belong to distinct single-connection buckets still within
-                    // their 1.5s handshake grace window; drop incoming churn instead of killing
-                    // in-flight handshakes.
+                    // their 1.5s handshake grace window; refund the caller's token-bucket debit
+                    // and drop incoming churn without penalizing legitimate retries.
+                    drop(g);
+                    ip_guard.refund();
                     return None;
                 };
                 if let Some(evicted) = g.slots.remove(&vid) {
@@ -399,6 +481,14 @@ impl EvictingStagePool {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
                             g.bucket_counts.remove(&evicted.bucket);
+                        }
+                    }
+                    if let Some(s48) = evicted.bucket.v6_slash48()
+                        && let Some(cnt) = g.slash48_counts.get_mut(&s48)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            g.slash48_counts.remove(&s48);
                         }
                     }
                     g.evicted_total = g.evicted_total.saturating_add(1);
@@ -431,6 +521,9 @@ impl EvictingStagePool {
                 },
             );
             *g.bucket_counts.entry(bucket).or_insert(0) += 1;
+            if let Some(s48) = incoming_s48 {
+                *g.slash48_counts.entry(s48).or_insert(0) += 1;
+            }
             (id, cancel_rx, victim_cancel)
         };
         if let Some(tx) = evicted_tx {

@@ -317,7 +317,7 @@ pub(crate) fn plan_freebsd_routes(
         let _ = fib;
         if !routes.exit_node_allow_lan_access {
             return Err(HostNetError::Route(
-                "FreeBSD exit-node client leaves FIB-0 connected LAN routes reachable; pass --exit-node-allow-lan-access=true (or block LAN subnets in pf/ipfw)"
+                "FreeBSD exit-node client leaves FIB-0 connected LAN / DHCP Option 121 (/2..=/32) routes ahead of /1 tunnel routes; pass --exit-node-allow-lan-access=true (and keep physical DHCP client in KEEL_UNDERLAY_FIB or block physical egress in pf/ipfw)"
                     .to_owned(),
             ));
         }

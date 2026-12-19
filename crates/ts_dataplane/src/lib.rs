@@ -504,9 +504,24 @@ enum Fragment {
 /// still sees only the destination port, which is all Go's `matches4.match` reads. `l4` is the rest
 /// of what Go's `packet.Parsed` holds — `TCPFlags` and the ICMP type/code — and only step 6 reads
 /// it.
+#[cfg(test)]
 fn inbound_filter_verdict(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
     flows: &mut flowtrack::FlowCache,
+    proto: IpProto,
+    src: std::net::SocketAddr,
+    dst: std::net::SocketAddr,
+    l4: ts_packetfilter::L4Header,
+    frag: Option<Fragment>,
+) -> bool {
+    inbound_filter_verdict_with_caps(filter, flows, None, proto, src, dst, l4, frag)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inbound_filter_verdict_with_caps(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    flows: &mut flowtrack::FlowCache,
+    peer_caps: Option<&HashMap<std::net::IpAddr, Arc<[String]>>>,
     proto: IpProto,
     src: std::net::SocketAddr,
     dst: std::net::SocketAddr,
@@ -684,10 +699,11 @@ fn inbound_filter_verdict(
         return true;
     }
 
-    // TODO(npry): wire in nodecaps
-    let caps = [];
-    let verdict = filter.can_access(&info, caps);
-    tracing::trace!(?info, ?caps, verdict);
+    let cap_slice: &[String] = peer_caps
+        .and_then(|m| m.get(&info.src))
+        .map_or(&[], |c| c.as_ref());
+    let verdict = filter.can_access(&info, cap_slice.iter().map(String::as_str));
+    tracing::trace!(?info, caps = ?cap_slice, verdict);
     verdict
 }
 
@@ -919,10 +935,38 @@ fn fast_accept_inbound_tcp_non_syn(bytes: &[u8]) -> bool {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn filter_inbound_from_peer_with_counters(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
     flows: &mut flowtrack::FlowCache,
+    peer_id: PeerId,
+    packets: &mut Vec<PacketMut>,
+    reject_cfg: RejectConfig,
+    harvest: &mut InboundHarvest,
+    acl_drops: Option<&AtomicU64>,
+    last_acl_drop_log_ms: Option<&AtomicU64>,
+    acl_drop_log: Option<&AclDropLog>,
+) {
+    filter_inbound_from_peer_with_caps(
+        filter,
+        flows,
+        None,
+        peer_id,
+        packets,
+        reject_cfg,
+        harvest,
+        acl_drops,
+        last_acl_drop_log_ms,
+        acl_drop_log,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_inbound_from_peer_with_caps(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    flows: &mut flowtrack::FlowCache,
+    peer_caps: Option<&HashMap<std::net::IpAddr, Arc<[String]>>>,
     peer_id: PeerId,
     packets: &mut Vec<PacketMut>,
     reject_cfg: RejectConfig,
@@ -1295,7 +1339,8 @@ fn filter_inbound_from_peer_with_counters(
         let src = std::net::SocketAddr::new(src, src_port);
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
-        let verdict = inbound_filter_verdict(filter, flows, proto, src, dst, l4, frag);
+        let verdict =
+            inbound_filter_verdict_with_caps(filter, flows, peer_caps, proto, src, dst, l4, frag);
 
         // Go, on any non-`Accept` outcome: "Tell them, via TSMP, we're dropping them due to the
         // ACL. Their host networking stack can translate this into ICMP or whatnot as required. But
@@ -1765,6 +1810,8 @@ pub struct DataPlane {
     last_acl_drop_log_ms: AtomicU64,
     /// Bounded recent inbound ACL drop ring buffer.
     pub acl_drop_log: Arc<AclDropLog>,
+    /// Per-source-IP `Node::cap_map` capability names for `SrcIp::NodeCap` ACL rules (`[M-19]`).
+    pub peer_caps: Arc<HashMap<std::net::IpAddr, Arc<[String]>>>,
 }
 
 /// Whether `packet` is a WireGuard handshake response: message type 2, a little-endian `u32`
@@ -1796,7 +1843,15 @@ impl DataPlane {
             acl_drops: Arc::new(AtomicU64::new(0)),
             last_acl_drop_log_ms: AtomicU64::new(0),
             acl_drop_log: Arc::new(AclDropLog::new()),
+            peer_caps: Arc::new(HashMap::new()),
         }
+    }
+
+    /// Install a freshly compiled inbound [`ts_packetfilter::Filter`] and flush cached outbound
+    /// UDP/SCTP reverse-flow state so revoked ACL flows cannot linger (`[M-19]`).
+    pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
+        self.packet_filter = filter;
+        self.flows.clear();
     }
 
     /// Replace the local WireGuard static keypair in-place and synchronize scheduled timers.
@@ -2033,9 +2088,10 @@ impl DataPlane {
                     )
                     .entered();
 
-                    filter_inbound_from_peer_with_counters(
+                    filter_inbound_from_peer_with_caps(
                         self.packet_filter.as_ref(),
                         &mut self.flows,
+                        Some(&self.peer_caps),
                         peer_id,
                         &mut packets,
                         reject_cfg,

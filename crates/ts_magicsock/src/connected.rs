@@ -377,8 +377,9 @@ impl Drop for ConnectedSockets {
 /// Bind a reuse-port socket to the shared socket's `local` address and connect it to `remote`.
 fn open(local: SocketAddr, remote: SocketAddr, dont_fragment: bool) -> std::io::Result<UdpSocket> {
     let s = reuse_port_socket(local)?;
-    s.connect(&remote.into())?;
-    if dont_fragment && remote.is_ipv4() {
+    let mapped_remote = crate::pktinfo::map_dst_for_socket(remote, local.is_ipv6());
+    s.connect(&mapped_remote.into())?;
+    if dont_fragment && local.is_ipv4() && remote.is_ipv4() {
         set_dont_fragment(&s)?;
     }
     let sock = UdpSocket::from_std(s.into())?;

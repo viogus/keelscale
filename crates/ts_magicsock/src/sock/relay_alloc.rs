@@ -141,7 +141,16 @@ impl MagicSock {
     /// Excludes RFC 1918 private IPv4 and IPv6 ULA addresses unless
     /// [`allow_private_relay_addrs`](Self::allow_private_relay_addrs) is explicitly enabled.
     pub fn dynamic_relay_ips(&self) -> Vec<IpAddr> {
+        const DYNAMIC_RELAY_IPS_CACHE_TTL: Duration = Duration::from_secs(5);
         let allow_private = self.allow_private_relay_addrs();
+        let now = Instant::now();
+        if let Some((cached_at, cached_priv, ref cached_ips)) =
+            *lock(&self.cached_dynamic_relay_ips)
+            && cached_priv == allow_private
+            && now.saturating_duration_since(cached_at) < DYNAMIC_RELAY_IPS_CACHE_TTL
+        {
+            return cached_ips.clone();
+        }
         let mut out = Vec::new();
         for ep in self.self_endpoints() {
             let ip = ep.addr.ip().to_canonical();
@@ -170,6 +179,7 @@ impl MagicSock {
                 out.push(ip);
             }
         }
+        *lock(&self.cached_dynamic_relay_ips) = Some((now, allow_private, out.clone()));
         out
     }
 
@@ -218,23 +228,29 @@ impl MagicSock {
     pub fn set_allow_private_relay_addrs(&self, allow: bool) {
         self.allow_private_relay_addrs
             .store(allow, Ordering::Relaxed);
+        *lock(&self.cached_dynamic_relay_ips) = None;
         if let Some(srv) = self.relay_server() {
             srv.set_allow_private_addrs(allow);
         }
     }
 
-    /// Whether RFC 1918 private LAN/VPC addresses are permitted as Peer Relay candidates.
+    /// Whether RFC 1918 private LAN/VPC and non-Tailscale IPv6 ULA addresses are permitted as Peer
+    /// Relay candidates.
     pub fn allow_private_relay_addrs(&self) -> bool {
         self.allow_private_relay_addrs.load(Ordering::Relaxed)
     }
 
-    /// Whether `addr` is an RFC 1918 private IPv4 address admissible under
-    /// [`allow_private_relay_addrs`](Self::allow_private_relay_addrs).
-    pub(super) fn is_allowed_private_relay_v4(&self, addr: &SocketAddr) -> bool {
+    /// Whether `addr` is an RFC 1918 private IPv4 or non-Tailscale IPv6 ULA address admissible
+    /// under [`allow_private_relay_addrs`](Self::allow_private_relay_addrs) (`[L-06]`).
+    pub(super) fn is_allowed_private_relay_addr(&self, addr: &SocketAddr) -> bool {
         if !self.allow_private_relay_addrs() {
             return false;
         }
-        match canonical_socket_addr(*addr).ip() {
+        let addr = canonical_socket_addr(*addr);
+        if addr.port() == 0 {
+            return false;
+        }
+        match addr.ip() {
             IpAddr::V4(ip) => {
                 ip.is_private()
                     && !ip.is_loopback()
@@ -244,7 +260,18 @@ impl MagicSock {
                     && !ip.is_broadcast()
                     && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(ip))
             }
-            IpAddr::V6(_) => false,
+            IpAddr::V6(ip) => {
+                if !self.enable_ipv6 || !self.sends_ipv6() {
+                    return false;
+                }
+                let is_ula = (ip.segments()[0] & 0xfe00) == 0xfc00;
+                is_ula
+                    && !ip.is_loopback()
+                    && !ip.is_unicast_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !crate::local_addrs::is_tailscale_ula(ip)
+            }
         }
     }
 
@@ -513,7 +540,15 @@ impl MagicSock {
                     );
                 }
             }
-            let generation = self.next_handshake_generation();
+            let generation = {
+                let mut rng = rand::rng();
+                loop {
+                    let g = rng.next_u32();
+                    if g != 0 && !st.pending_by_gen.contains_key(&g) {
+                        break g;
+                    }
+                }
+            };
             st.pending_by_gen.insert(
                 generation,
                 PendingRelayAlloc {
@@ -547,6 +582,7 @@ impl MagicSock {
     ) -> RelayedDisco {
         if !self.derp_sender_is_relay_capable(&src.node_key)
             || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
+            || !self.allow_derp_peer_signal(sender, 3)
         {
             return RelayedDisco::Consumed;
         }
@@ -598,42 +634,56 @@ impl MagicSock {
     ) {
         if !self.derp_sender_is_relay_capable(&src.node_key)
             || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
+            || !self.allow_derp_peer_signal(sender, 2)
         {
             return;
         }
+        let our_pub = self.our_disco.public_key();
         let now = Instant::now();
         let pending = {
             let mut st = lock(&self.relay_alloc);
             st.prune(now);
+            let Some(peeked) = st.pending_by_gen.get(&generation) else {
+                tracing::trace!(
+                    %sender,
+                    generation,
+                    "dropping unsolicited or expired AllocateUDPRelayEndpointResponse"
+                );
+                return;
+            };
+            // Validate sender identity and `[our_pub, target_peer_disco]` pair BEFORE removing the
+            // pending allocation so a malicious third peer cannot cancel in-flight allocations by
+            // guessing `generation` (`[H-03]`).
+            if peeked.relay_server_disco != sender || endpoint.server_disco != sender {
+                tracing::debug!(
+                    %sender,
+                    expected = %peeked.relay_server_disco,
+                    "dropping AllocateUDPRelayEndpointResponse: server disco key mismatch"
+                );
+                return;
+            }
+            if !endpoint.is_for_pair(&our_pub, &peeked.target_peer_disco) {
+                tracing::debug!(
+                    %sender,
+                    "dropping AllocateUDPRelayEndpointResponse: client_disco pair mismatch"
+                );
+                return;
+            }
             st.pending_by_gen.remove(&generation)
         };
         let Some(pending) = pending else {
-            tracing::trace!(
-                %sender,
-                generation,
-                "dropping unsolicited or expired AllocateUDPRelayEndpointResponse"
-            );
             return;
         };
-        if pending.relay_server_disco != sender || endpoint.server_disco != sender {
-            tracing::debug!(
-                %sender,
-                expected = %pending.relay_server_disco,
-                "dropping AllocateUDPRelayEndpointResponse: server disco key mismatch"
-            );
-            return;
-        }
-        if !endpoint.is_for_pair(&self.our_disco.public_key(), &pending.target_peer_disco) {
-            tracing::debug!(
-                %sender,
-                "dropping AllocateUDPRelayEndpointResponse: client_disco pair mismatch"
-            );
-            return;
-        }
 
-        // Start our own 3-way Geneve bind handshake against the allocated relay endpoint first.
-        self.start_relay_handshake(pending.target_peer_disco, endpoint.clone())
-            .await;
+        // Start our own 3-way Geneve bind handshake against the allocated relay endpoint first;
+        // if local slot admission / tie-break rejected this endpoint, do not announce a phantom
+        // `CallMeMaybeVia` to the remote peer (`[M-14]`).
+        if !self
+            .start_relay_handshake(pending.target_peer_disco, endpoint.clone())
+            .await
+        {
+            return;
+        }
 
         // Sanitize advertised relay addresses before sealing `CallMeMaybeVia` (0x07) to the remote
         // peer so disallowed local/private addresses are never forwarded.

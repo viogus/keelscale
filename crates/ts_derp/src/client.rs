@@ -178,11 +178,30 @@ pub async fn connect<'c>(
     // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
     // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
     // reachable-but-unconnectable region is still `Ok(None)`.
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
+    let Some((conn, server, addr)) = crate::dial::dial_region_tls(region).await? else {
         return Ok(None);
     };
 
-    let url = Url::parse(&format!("https://{addr}/derp"))?;
+    let raw_host = if server.hostname.trim().is_empty() {
+        addr.ip().to_string()
+    } else {
+        server.hostname.trim().to_owned()
+    };
+    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+        format!("[{raw_host}]")
+    } else {
+        raw_host
+    };
+    let port = if server.https_port == 0 {
+        addr.port()
+    } else {
+        server.https_port
+    };
+    let url = if port == 443 {
+        Url::parse(&format!("https://{host}/derp"))?
+    } else {
+        Url::parse(&format!("https://{host}:{port}/derp"))?
+    };
 
     let client = ts_http_util::http1::connect(conn).await?;
 

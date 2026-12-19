@@ -7977,3 +7977,204 @@ async fn smart_path_cold_start_grace_remembered_score_idle_stop_and_degraded_rel
         "past 15s cooldown, still-degraded PeerRelay may try the next relay candidate"
     );
 }
+
+#[tokio::test]
+async fn h02_netmap_endpoints_reject_ssrf_and_prevent_cross_peer_attribution_hijack() {
+    let sock = MagicSock::bind(
+        "0.0.0.0:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    let honest = DiscoPrivateKey::random().public_key();
+    let attacker = DiscoPrivateKey::random().public_key();
+    let honest_ep: SocketAddr = "198.51.100.42:41641".parse().unwrap();
+
+    // 1. SSRF / bogon / port-0 / loopback / IMDS / overlay Quad100 must be dropped on non-loopback socket.
+    sock.set_netmap_endpoints(
+        attacker,
+        [
+            "127.0.0.1:8080".parse().unwrap(),
+            "169.254.169.254:80".parse().unwrap(),
+            "168.63.129.16:53".parse().unwrap(),
+            "100.100.100.100:53".parse().unwrap(),
+            "0.0.0.5:1234".parse().unwrap(),
+            "240.0.0.1:1234".parse().unwrap(),
+            "224.0.0.1:5353".parse().unwrap(),
+            "255.255.255.255:9999".parse().unwrap(),
+            "198.51.100.99:0".parse().unwrap(),
+        ],
+    );
+    assert!(
+        sock.candidate_addrs(&attacker).is_empty(),
+        "forbidden netmap endpoints must never become host-sourced probe candidates"
+    );
+    assert!(lock(&sock.addr_to_disco).is_empty());
+
+    // 2. Honest peer claims `honest_ep`; attacker then claims `honest_ep` and withdraws it.
+    sock.set_netmap_endpoints(honest, [honest_ep]);
+    assert_eq!(lock(&sock.addr_to_disco).get(&honest_ep), Some(&honest));
+
+    sock.set_netmap_endpoints(attacker, [honest_ep]);
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&honest_ep),
+        Some(&honest),
+        "unconfirmed netmap claim from attacker must not steal honest peer's attribution"
+    );
+
+    sock.set_netmap_endpoints(attacker, []);
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&honest_ep),
+        Some(&honest),
+        "attacker withdrawing hijacked endpoint must not blackhole honest peer's attribution"
+    );
+}
+
+#[tokio::test]
+async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poison_addrs() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let real_srv_disco = DiscoPrivateKey::random();
+    let real_srv_node = ts_keys::NodePrivateKey::random().public_key();
+    let rogue_disco = DiscoPrivateKey::random();
+    let rogue_node = ts_keys::NodePrivateKey::random().public_key();
+    let target_disco = DiscoPrivateKey::random();
+    let target_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let real_srv_pub = real_srv_disco.public_key();
+    let rogue_pub = rogue_disco.public_key();
+    let target_pub = target_disco.public_key();
+
+    let verifier: BindingVerifier = Arc::new(move |d, n| match n {
+        Some(nk) => {
+            (*d == real_srv_pub && *nk == real_srv_node)
+                || (*d == rogue_pub && *nk == rogue_node)
+                || (*d == target_pub && *nk == target_node)
+        }
+        None => *d == real_srv_pub || *d == rogue_pub || *d == target_pub,
+    });
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier)
+        .with_peer_cap_version(all_relay_capable());
+
+    let req_bytes = sock
+        .prepare_relay_alloc_request(real_srv_pub, target_pub, target_node, Some(1))
+        .unwrap()
+        .expect("alloc request");
+    let mut req_copy = req_bytes;
+    let Inbound::AllocateUdpRelayEndpointsRequest { generation, .. } =
+        disco::open(&real_srv_disco, &mut req_copy).unwrap()
+    else {
+        panic!("expected 0x08 request");
+    };
+
+    // Rogue peer forges a `0x09` carrying the exact `generation`!
+    let forged_ep = RelayServerEndpoint {
+        server_disco: rogue_pub,
+        client_disco: [our_disco.public_key(), target_pub],
+        lamport_id: 1,
+        vni: 77,
+        bind_lifetime: Duration::from_secs(30),
+        steady_state_lifetime: Duration::from_secs(300),
+        addr_ports: vec!["198.51.100.77:40000".parse().unwrap()],
+    };
+    let mut forged_resp = disco::seal_allocate_relay_response(
+        &rogue_disco,
+        &our_disco.public_key(),
+        generation,
+        &forged_ep,
+    )
+    .unwrap();
+    sock.handle_relayed_disco(&mut forged_resp, derp_src_of(rogue_node))
+        .await;
+    assert!(
+        sock.drain_via_announcements().is_empty(),
+        "forged 0x09 from wrong sender must not emit CallMeMaybeVia"
+    );
+
+    // Real relay server's `0x09` with the same `generation` MUST still succeed!
+    let real_ep = RelayServerEndpoint {
+        server_disco: real_srv_pub,
+        client_disco: [our_disco.public_key(), target_pub],
+        lamport_id: 2,
+        vni: 88,
+        bind_lifetime: Duration::from_secs(30),
+        steady_state_lifetime: Duration::from_secs(300),
+        addr_ports: vec!["198.51.100.88:40000".parse().unwrap()],
+    };
+    let mut real_resp = disco::seal_allocate_relay_response(
+        &real_srv_disco,
+        &our_disco.public_key(),
+        generation,
+        &real_ep,
+    )
+    .unwrap();
+    sock.handle_relayed_disco(&mut real_resp, derp_src_of(real_srv_node))
+        .await;
+    assert_eq!(
+        sock.drain_via_announcements().len(),
+        1,
+        "real relay server's 0x09 must find pending allocation intact after rogue spoof attempt"
+    );
+
+    // `[M-14]`: A relay challenge carrying a mismatched `generation` must NOT advance the slot to `AnswerSent`.
+    let slot_gen = lock(&sock.relay_paths)
+        .get_slot(&target_pub, &real_srv_pub, 88)
+        .unwrap()
+        .generation;
+    sock.handle_relay_challenge(
+        real_srv_pub,
+        RelayHandshakeCommon {
+            vni: 88,
+            generation: slot_gen.wrapping_add(1).max(1),
+            remote_key: target_pub,
+            challenge: [0x55; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
+        },
+        "198.51.100.88:40000".parse().unwrap(),
+        88,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lock(&sock.relay_paths)
+            .get_slot(&target_pub, &real_srv_pub, 88)
+            .unwrap()
+            .state,
+        crate::relay::HandshakeState::BindSent,
+        "stale/mismatched generation challenge must not lock slot into AnswerSent"
+    );
+
+    // `[M-12]`: STUN responses advertising IMDS/link-local, loopback on wildcard bind, overlay CGNAT, or port 0 must never enter `reflexive`.
+    let non_loop = MagicSock::bind(
+        "0.0.0.0:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    )
+    .await
+    .unwrap();
+    for (idx, bad_mapped) in [
+        SocketAddrV4::new(core::net::Ipv4Addr::new(169, 254, 169, 254), 80),
+        SocketAddrV4::new(core::net::Ipv4Addr::new(127, 0, 0, 1), 3478),
+        SocketAddrV4::new(core::net::Ipv4Addr::new(100, 64, 0, 1), 41641),
+        SocketAddrV4::new(core::net::Ipv4Addr::new(198, 51, 100, 1), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tx = [idx as u8 + 70; 12];
+        non_loop
+            .stun_in_flight
+            .lock()
+            .unwrap()
+            .insert(tx, Instant::now());
+        let pkt = stun_success_v4(tx, bad_mapped);
+        let _ = non_loop.handle_stun_response("203.0.113.1:3478".parse().unwrap(), &pkt);
+    }
+    assert!(
+        non_loop.reflexive_addrs().is_empty(),
+        "poisoned STUN XOR-MAPPED-ADDRESS classes must be rejected"
+    );
+}

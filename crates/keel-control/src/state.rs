@@ -30,14 +30,14 @@ use super::{
     policy::{CompiledTailnetPolicy, PolicyNode, compile_policy},
     state_helpers::{
         InnerState, MAX_ADVERTISED_ROUTES_PER_NODE, MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES,
-        NodeRecord, PendingHaProbe, allocate_dynamic_ipv4, allocate_dynamic_ipv6,
-        allocate_next_node_id, apply_hostinfo_to_record, bootstrap_principal_matches_record,
-        build_persisted_state, build_persisted_state_from_nodes,
-        build_persisted_state_with_override, build_wire_node, bump_revision, commit_cand_onto_live,
-        commit_map_fields_onto_live, elect_primary_routes, match_bootstrap_key,
-        reap_stale_unstreamed_ephemerals, recompute_derived, remaining_dyn_route_budget,
-        resolve_wire_user, unique_node_name, update_record_from_map_req,
-        validate_static_tofu_bootstrap, verify_machine_key,
+        NodeRecord, PendingHaProbe, UNSTREAMED_EPHEMERAL_TTL_SECS, allocate_dynamic_ipv4,
+        allocate_dynamic_ipv6, allocate_next_node_id, apply_hostinfo_to_record,
+        bootstrap_key_allows_node_key, bootstrap_principal_matches_record, build_persisted_state,
+        build_persisted_state_from_nodes, build_persisted_state_with_override, build_wire_node,
+        bump_revision, bump_revision_for_node, commit_cand_onto_live, commit_map_fields_onto_live,
+        elect_primary_routes, match_bootstrap_key, reap_stale_unstreamed_ephemerals,
+        recompute_derived, remaining_dyn_route_budget, resolve_wire_user, unique_node_name,
+        update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -66,6 +66,7 @@ pub enum MapReject {
     Unauthorized,
     BadRequest,
     TooManyStreams,
+    RateLimited,
     PersistFailed,
 }
 
@@ -163,6 +164,17 @@ impl ControlState {
         let mut used_v6 = HashSet::new();
         let mut used_names = HashSet::new();
 
+        if state_path.is_none()
+            && manifest_arc
+                .nodes
+                .iter()
+                .any(|sn| sn.machine_key.is_none() && sn.allow_tofu)
+        {
+            tracing::warn!(
+                "manifest contains static node(s) without pinned machine_key while --state-file is disabled; TOFU machine bindings will not persist across restarts"
+            );
+        }
+
         for sn in &manifest_arc.nodes {
             let restored_bound_mk = sn.machine_key.or_else(|| {
                 loaded_state
@@ -173,6 +185,7 @@ impl ControlState {
             let rec = NodeRecord {
                 id: sn.id,
                 is_static: true,
+                allow_tofu: sn.allow_tofu,
                 ephemeral: false,
                 bootstrap_key_digest: None,
                 name: sn.name.clone(),
@@ -316,6 +329,7 @@ impl ControlState {
                 let rec = NodeRecord {
                     id,
                     is_static: false,
+                    allow_tofu: false,
                     ephemeral: false,
                     bootstrap_key_digest: Some(digest),
                     name: name.clone(),
@@ -364,6 +378,8 @@ impl ControlState {
             pending_ha_probes: HashMap::new(),
             last_ha_probe_sent: HashMap::new(),
             stream_ping_senders: BTreeMap::new(),
+            map_update_buckets: HashMap::new(),
+            last_single_node_rev: None,
             next_stream_id: 1,
             revision: 1,
         };
@@ -481,7 +497,7 @@ impl ControlState {
         Ok(self.lock_inner())
     }
 
-    fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -580,6 +596,7 @@ impl ControlState {
             let rec = NodeRecord {
                 id: sn.id,
                 is_static: true,
+                allow_tofu: sn.allow_tofu,
                 ephemeral: false,
                 bootstrap_key_digest: None,
                 name: sn.name.clone(),
@@ -699,6 +716,15 @@ impl ControlState {
             dyn_rec.user_id = bk.user_id;
             dyn_rec.ephemeral |= bk.ephemeral;
             dyn_rec.persist_in_flight = false;
+            dyn_rec.advertised_routes.retain(|r| {
+                r.prefix_len() == 0
+                    || validate_non_exit_route(*r, next_arc.raw.ipv4_pool, next_arc.raw.ipv6_pool)
+                        .is_ok()
+            });
+            dyn_rec
+                .hostinfo
+                .routable_ips
+                .retain(|r| dyn_rec.advertised_routes.contains(&r.trunc()));
             if used_names.contains(&dyn_rec.name) {
                 dyn_rec.name = unique_node_name(&dyn_rec.name, &used_names, dyn_rec.id);
             }
@@ -735,6 +761,7 @@ impl ControlState {
             // Reconcile `active_stream_ids` by `node_key` (NOT by new `nid`, which may have been
             // reassigned when a newly added static node took an older dynamic node's ID) and purge
             // any `ephemeral` dynamic node whose streams all closed during the `fsync` window.
+            let reload_now = Utc::now();
             let mut gone_ephemeral = Vec::new();
             for (&nid, nrec) in &mut new_nodes {
                 let live_opt = guard
@@ -746,10 +773,14 @@ impl ControlState {
                         let had_streams = !nrec.active_stream_ids.is_empty();
                         nrec.active_stream_ids
                             .retain(|sid| live.active_stream_ids.contains(sid));
+                        let stale_unstreamed = reload_now
+                            .signed_duration_since(live.last_seen.unwrap_or(live.created))
+                            .num_seconds()
+                            >= UNSTREAMED_EPHEMERAL_TTL_SECS;
                         if nrec.ephemeral
                             && !nrec.is_static
                             && nrec.active_stream_ids.is_empty()
-                            && (had_streams || live.active_stream_ids.is_empty())
+                            && (had_streams || stale_unstreamed)
                         {
                             gone_ephemeral.push((nid, nrec.node_key));
                         }
@@ -792,6 +823,9 @@ impl ControlState {
         guard
             .pending_ha_probes
             .retain(|_, p| id_remap.get(&p.node_id).copied() == Some(p.node_id));
+        guard
+            .map_update_buckets
+            .retain(|nid, _| id_remap.get(nid).copied() == Some(*nid));
 
         guard.manifest = next_arc;
         guard.nodes = new_nodes;
@@ -904,9 +938,12 @@ impl ControlState {
             }
             if orig_rec.expired {
                 if let Some(ref bk) = matched_bk {
-                    if !orig_rec.is_static && !bootstrap_principal_matches_record(orig_rec, bk) {
+                    if !orig_rec.is_static
+                        && (!bootstrap_principal_matches_record(orig_rec, bk)
+                            || !bootstrap_key_allows_node_key(bk, node_key))
+                    {
                         return Err(WireRegisterResponse::rejected(
-                            "bootstrap auth key tags/user do not match existing dynamic node principal",
+                            "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
                         ));
                     }
                 } else if !needs_tofu_write {
@@ -949,17 +986,24 @@ impl ControlState {
                     "Noise machine_key does not match existing node machine_key for OldNodeKey rotation",
                 ));
             }
-            if !bootstrap_principal_matches_record(orig_rec, bk) {
+            if !bootstrap_principal_matches_record(orig_rec, bk)
+                || !bootstrap_key_allows_node_key(bk, node_key)
+            {
                 return Err(WireRegisterResponse::rejected(
-                    "bootstrap auth key tags/user do not match existing dynamic node principal",
+                    "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
                 ));
             }
             return Ok(PreflightAuth::Dynamic);
         }
 
-        if matched_bk.is_none() {
+        let Some(ref bk) = matched_bk else {
             return Err(WireRegisterResponse::rejected(
                 "node_key is not declared in tailnet manifest and no valid bootstrap auth key was provided",
+            ));
+        };
+        if !bootstrap_key_allows_node_key(bk, node_key) {
+            return Err(WireRegisterResponse::rejected(
+                "bootstrap auth key allowed_node_keys does not permit this node_key",
             ));
         }
         Ok(PreflightAuth::Dynamic)
@@ -1142,15 +1186,19 @@ impl ControlState {
             let was_durable_dyn = !cand.is_static && !cand.ephemeral;
             if cand.expired {
                 if let Some(ref bk) = matched_bk {
-                    if !cand.is_static && !bootstrap_principal_matches_record(&cand, bk) {
+                    if !cand.is_static
+                        && (!bootstrap_principal_matches_record(&cand, bk)
+                            || !bootstrap_key_allows_node_key(bk, node_key))
+                    {
                         return (
                             WireRegisterResponse::rejected(
-                                "bootstrap auth key tags/user do not match existing dynamic node principal",
+                                "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
                             ),
                             false,
                         );
                     }
                     cand.expired = false;
+                    cand.last_seen = Some(now);
                     unexpired = true;
                     if !cand.is_static {
                         cand.bootstrap_key_digest = Some(bk.digest);
@@ -1286,10 +1334,12 @@ impl ControlState {
                     false,
                 );
             }
-            if !bootstrap_principal_matches_record(orig_rec, &bk) {
+            if !bootstrap_principal_matches_record(orig_rec, &bk)
+                || !bootstrap_key_allows_node_key(&bk, node_key)
+            {
                 return (
                     WireRegisterResponse::rejected(
-                        "bootstrap auth key tags/user do not match existing dynamic node principal",
+                        "bootstrap auth key tags/user/allowed_node_keys do not match existing dynamic node principal",
                     ),
                     false,
                 );
@@ -1317,8 +1367,11 @@ impl ControlState {
             cand.static_approved_routes = bk.auto_approve_routes;
             cand.ephemeral = bk.ephemeral || req.ephemeral;
             // Detach all pre-rotation stream IDs so dropping an old-key `/machine/map` stream
-            // after rotation can never auto-remove the newly rotated ephemeral node (`H-2`).
+            // after rotation can never auto-remove the newly rotated ephemeral node (`H-2`), and
+            // refresh `last_seen` so the 60s unstreamed-ephemeral reaper gives the new key a fresh
+            // grace window to establish its `/machine/map` stream (`H-10`).
             cand.active_stream_ids.clear();
+            cand.last_seen = Some(now);
             if req.version > 0 {
                 cand.cap = req.version;
             }
@@ -1392,6 +1445,14 @@ impl ControlState {
                 false,
             );
         };
+        if !bootstrap_key_allows_node_key(&bk, node_key) {
+            return (
+                WireRegisterResponse::rejected(
+                    "bootstrap auth key allowed_node_keys does not permit this node_key",
+                ),
+                false,
+            );
+        }
 
         // Reap any unstreamed `ephemeral: true` dynamic registrations older than 60s before
         // enforcing dynamic node capacity or IPv4 pool limits (`H-4b`).
@@ -1459,6 +1520,7 @@ impl ControlState {
         let mut rec = NodeRecord {
             id: new_id,
             is_static: false,
+            allow_tofu: false,
             ephemeral: bk.ephemeral || req.ephemeral,
             bootstrap_key_digest: Some(bk.digest),
             name,
@@ -1516,6 +1578,7 @@ impl ControlState {
         if let Some((eid, enk, _)) = evict_expired {
             guard.key_to_id.remove(&enk);
             guard.nodes.remove(&eid);
+            guard.map_update_buckets.remove(&eid);
         }
         guard.key_to_id.insert(node_key, new_id);
         guard.nodes.insert(new_id, rec);
@@ -1599,8 +1662,10 @@ impl ControlState {
         if orig_rec.expired || !verify_machine_key(orig_rec, client_machine_key) {
             return Err(MapReject::Unauthorized);
         }
-
         let mut cand = orig_rec.clone();
+        if req.read_only != Some(true) && !guard.allow_map_mutation(node_id, Instant::now()) {
+            return Err(MapReject::RateLimited);
+        }
         let mut changed = false;
         let mut routes_changed = false;
         let mut durable_changed = false;
@@ -1641,9 +1706,9 @@ impl ControlState {
         }
         if routes_changed {
             drop(recompute_derived(&mut guard));
-        }
-        if changed || routes_changed {
             bump_revision(&mut guard, &self.rev_tx);
+        } else if changed {
+            bump_revision_for_node(&mut guard, &self.rev_tx, Some(node_id));
         }
         Ok(node_id)
     }
@@ -1785,9 +1850,9 @@ impl ControlState {
 
         if !was_online || routes_changed {
             drop(recompute_derived(&mut guard));
-        }
-        if !was_online || map_changed || routes_changed {
             bump_revision(&mut guard, &self.rev_tx);
+        } else if map_changed {
+            bump_revision_for_node(&mut guard, &self.rev_tx, Some(node_id));
         }
         let rev_rx = self.rev_tx.subscribe();
         Ok((
@@ -1827,6 +1892,7 @@ impl ControlState {
         if let Some(k) = remove_ephemeral_key {
             guard.key_to_id.remove(&k);
             guard.nodes.remove(&node_id);
+            guard.map_update_buckets.remove(&node_id);
         }
         if went_offline {
             guard.unhealthy_routers.remove(&node_id);
@@ -1838,6 +1904,34 @@ impl ControlState {
         if removed_ephemeral {
             self.auth_keys_notify.notify_one();
         }
+    }
+
+    /// Fast visibility check: returns `true` if the transition `prev_rev -> cur_rev` was a single
+    /// non-policy node mutation on a node that is neither `session.node_id` nor visible to it,
+    /// allowing the session's map stream to skip building/compressing an identical full netmap.
+    pub fn can_skip_single_node_rev(
+        &self,
+        prev_rev: u64,
+        cur_rev: u64,
+        session: &MapSessionGuard,
+        visible_peers: &BTreeSet<i64>,
+    ) -> bool {
+        if cur_rev != prev_rev.wrapping_add(1) {
+            return false;
+        }
+        let guard = self.lock_inner();
+        let Some((rev, changed_nid)) = guard.last_single_node_rev else {
+            return false;
+        };
+        if rev != cur_rev || changed_nid == session.node_id || visible_peers.contains(&changed_nid)
+        {
+            return false;
+        }
+        guard
+            .compiled_policy
+            .per_node
+            .get(&session.node_id)
+            .is_none_or(|np| !np.visible_peer_ids.contains(&changed_nid))
     }
 
     /// Build a `WireMapResponse` for a live `/machine/map` stream, returning `None` immediately if

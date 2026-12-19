@@ -3871,4 +3871,43 @@ fn lockdown_filter_blocks_tcp_non_syn_icmp_error_and_later_fragments() {
         "LockdownFilter must drop TCP non-SYN and non-first fragments ahead of pre-rule carve-outs"
     );
     assert_eq!(drop_counter.load(Ordering::Relaxed), 2);
+
+    // `[L-09]`: Initial `DropAllFilter` before first Netmap must also enforce `is_lockdown() == true`.
+    let mut pre_netmap_pkts = vec![PacketMut::from(v4_packet(
+        6,
+        0,
+        false,
+        &tcp_header(43210, 18081, 0x10),
+    ))];
+    filter_inbound_from_peer_with_counters(
+        &ts_packetfilter::DropAllFilter,
+        &mut flows,
+        PeerId(4),
+        &mut pre_netmap_pkts,
+        RejectConfig::default(),
+        &mut harvest,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        pre_netmap_pkts.is_empty(),
+        "DropAllFilter must fail closed in lockdown mode ahead of TCP non-SYN carve-outs"
+    );
+
+    // `[M-19]`: `DataPlane::set_packet_filter` clears cached UDP reverse flows, and `peer_caps`
+    // threads `Node::cap_map` keys into `SrcIp::NodeCap` rules.
+    let mut dp = DataPlane::new(NodeKeyPair::new());
+    dp.flows.record_outbound(
+        ts_packetfilter::IpProto::UDP,
+        "100.64.0.1:51000".parse().unwrap(),
+        "100.64.0.2:9000".parse().unwrap(),
+    );
+    assert_eq!(dp.flows.len(), 1);
+    dp.set_packet_filter(Arc::new(ts_packetfilter::DropAllFilter));
+    assert_eq!(
+        dp.flows.len(),
+        0,
+        "installing a new packet filter must flush cached UDP/SCTP reverse-flow state"
+    );
 }

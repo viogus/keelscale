@@ -136,10 +136,14 @@ pub fn apply_dns_at_with_options(
         }
     };
 
+    const ABSENT_BACKUP_SENTINEL: &[u8] = b"# keelscaled-backup: absent\n";
+
     let mut fallback_source = String::new();
     match fs::read_to_string(&target) {
         Ok(existing) if existing.starts_with(MARKER_PREFIX) => {
-            if let Ok(backed_up) = fs::read_to_string(backup_path) {
+            if let Ok(backed_up) = fs::read_to_string(backup_path)
+                && backed_up.as_bytes() != ABSENT_BACKUP_SENTINEL
+            {
                 fallback_source = backed_up;
             }
         }
@@ -147,7 +151,11 @@ pub fn apply_dns_at_with_options(
             write_atomic_mode(backup_path, existing.as_bytes(), 0o644)?;
             fallback_source = existing;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Record an explicit sentinel so `restore_dns_at` unlinks the managed resolv.conf
+            // instead of leaving `nameserver 100.100.100.100` behind when none existed beforehand (`[M-20]`).
+            write_atomic_mode(backup_path, ABSENT_BACKUP_SENTINEL, 0o644)?;
+        }
         Err(e) => return Err(e),
     }
 
@@ -194,7 +202,15 @@ pub fn restore_dns_at(resolv_path: &Path, backup_path: &Path) -> io::Result<()> 
     }
 
     let backup = fs::read(backup_path)?;
-    write_atomic_or_direct(resolv_path, &backup, 0o644)?;
+    if backup == b"# keelscaled-backup: absent\n" {
+        match fs::remove_file(resolv_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    } else {
+        write_atomic_or_direct(resolv_path, &backup, 0o644)?;
+    }
     drop(fs::remove_file(backup_path));
     Ok(())
 }
@@ -655,6 +671,28 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_to_string(&target).unwrap(), original);
         }
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn m20_absent_resolv_conf_is_unlinked_on_restore() {
+        let dir = tempfile_dir("resolv_absent_restore");
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join("resolv.conf.backup");
+        assert!(!resolv.exists());
+
+        apply_dns_at(&resolv, &backup, true, Some("tail.example")).unwrap();
+        assert!(resolv.exists());
+        assert!(backup.exists());
+
+        // Restoring when no pre-existing `/etc/resolv.conf` existed must unlink the managed file.
+        apply_dns_at(&resolv, &backup, false, None).unwrap();
+        assert!(
+            !resolv.exists(),
+            "managed resolv.conf must be unlinked when none existed originally"
+        );
+        assert!(!backup.exists());
 
         drop(fs::remove_dir_all(&dir));
     }

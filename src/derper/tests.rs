@@ -1485,3 +1485,61 @@ async fn verify_socket_recheck_bypasses_cache_for_deny_and_preserves_session_on_
     let _ = shutdown_tx.send(true);
     drop(accept_task.await);
 }
+
+#[test]
+fn evicting_handshake_pool_caps_ipv6_slash48_and_evicts_multi_conn_stalls() {
+    let tmp = TempDirGuard::new("kd_hspool");
+    let server_kp = load_or_init_server_key(&tmp.path.join("derper.key")).unwrap();
+    let state = Arc::new(DerpServerState::new(
+        server_kp,
+        Arc::new(PeerVerifier::new(None, None)),
+    ));
+    let t0 = std::time::Instant::now();
+
+    // Fill all 256 handshake slots using 16 distinct IPv4 hosts × 16 connections (`multi_non_loop`).
+    let mut guards = Vec::new();
+    for host in 1..=16u8 {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, host));
+        for _ in 0..16 {
+            guards.push(
+                state
+                    .try_acquire_handshake_slot_at(ip, t0)
+                    .expect("initial 256 slots"),
+            );
+        }
+    }
+    // A legitimate client on a 17th IP must immediately evict a multi-connection attacker slot!
+    let legit_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77));
+    assert!(
+        state.try_acquire_handshake_slot_at(legit_ip, t0).is_some(),
+        "evicting handshake pool must preempt multi-connection stalled buckets instead of starving legitimate clients"
+    );
+    assert!(
+        guards.iter().any(|(_, rx)| rx.is_cancelled()),
+        "preempted slot must receive cancellation signal"
+    );
+    drop(guards);
+
+    // An IPv6 /48 rotating across distinct /64 subnets must be capped at 32 slots and self-evict on the 33rd.
+    let mut v6_guards = Vec::new();
+    for subnet in 0..32u16 {
+        let ip = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0x0042, subnet, 0, 0, 0, 1,
+        ));
+        v6_guards.push(
+            state
+                .try_acquire_handshake_slot_at(ip, t0)
+                .expect("first 32 /64s in a /48"),
+        );
+    }
+    let ip33 = IpAddr::V6(std::net::Ipv6Addr::new(
+        0x2001, 0x0db8, 0x0042, 32, 0, 0, 0, 1,
+    ));
+    let _g33 = state
+        .try_acquire_handshake_slot_at(ip33, t0)
+        .expect("33rd /64 in same /48 self-evicts oldest sibling");
+    assert!(
+        v6_guards[0].1.is_cancelled(),
+        "33rd /64 in the same /48 must evict the oldest slot in that /48"
+    );
+}

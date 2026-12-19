@@ -147,11 +147,16 @@ pub fn make_upgrade_req(
     protocol: &str,
     extra_headers: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
 ) -> Result<Request<EmptyBody>, Error> {
-    // Use POST for the upgrade request. Some server implementations accept both
-    // GET and POST, but others (e.g. Go's testcontrol) only accept POST. POST
-    // is what Go's controlhttp client sends, so use it for widest compatibility.
-    let mut req = Request::post(u.as_str())
-        .header(HOST, u.host_str().ok_or(Error::InvalidInput)?)
+    // Use POST + RFC 7230 §5.3.1 origin-form target (`/derp`, `/ts2021`) with a full `Host`
+    // authority header (including non-default ports via `host_header`) so reverse proxies, CDNs,
+    // and strict HTTP/1.1 servers never reject absolute-form request lines or portless `Host`.
+    let (host_hdr_name, host_hdr_val) = host_header(u).ok_or(Error::InvalidInput)?;
+    let origin_target = {
+        let raw = &u[url::Position::BeforePath..];
+        if raw.is_empty() { "/" } else { raw }
+    };
+    let mut req = Request::post(origin_target)
+        .header(host_hdr_name, host_hdr_val)
         .header(UPGRADE, protocol)
         .header(CONNECTION, "Upgrade")
         .body(EmptyBody::new())

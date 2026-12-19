@@ -4141,3 +4141,39 @@ async fn forward_query_tun_uses_marked_host_sockets_without_waking_smoltcp() {
     );
     srv_task.await.unwrap();
 }
+
+#[cfg(feature = "tun")]
+#[test]
+fn h12_exit_global_dns_forwards_in_tun_even_when_control_disables_magic_dns() {
+    let doh_addr: SocketAddr = "100.64.0.99:5380".parse().unwrap();
+    let view = DnsView {
+        cfg: DnsConfig {
+            magic_dns: false,
+            ..Default::default()
+        },
+        accept_dns: true,
+        exit_node_configured: true,
+        exit_doh: Some(doh_addr),
+        ..Default::default()
+    };
+    let query = build_query(0x7712, &["example", "com"], 1, 1);
+    match crate::magic_dns::decide_for_tun(&view, &query).expect("decides") {
+        Decision::Forward {
+            upstreams,
+            recursive,
+            ..
+        } => {
+            assert!(recursive, "catch-all query must be recursive");
+            assert_eq!(
+                crate::magic_dns::tun_forward_plan(&view, upstreams, recursive),
+                TunForwardPlan::Doh(doh_addr)
+            );
+        }
+        Decision::Reply(resp) => {
+            panic!(
+                "exit_global_dns must forward to Exit DoH instead of returning REFUSED (rcode={})",
+                parse_header(&resp).1
+            );
+        }
+    }
+}

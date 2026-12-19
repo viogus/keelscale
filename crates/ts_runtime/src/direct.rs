@@ -1201,9 +1201,22 @@ async fn run_direct_tx(
             }
 
             for (peer_id, pkts) in batches {
+                if *shutdown.borrow() {
+                    ts_packet::pool::recycle_batch(pkts);
+                    return;
+                }
                 if let Some(disco_key) = lookup.resolve(peer_id) {
-                    if let Err(e) = sock.send_wireguard_batch(&disco_key, &pkts).await {
-                        tracing::trace!(error = %e, "sending direct packet");
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            ts_packet::pool::recycle_batch(pkts);
+                            return;
+                        }
+                        res = sock.send_wireguard_batch(&disco_key, &pkts) => {
+                            if let Err(e) = res {
+                                tracing::trace!(error = %e, "sending direct packet");
+                            }
+                        }
                     }
                 } else {
                     tracing::trace!(%peer_id, "dropping direct packet for peer without disco key");
@@ -1272,10 +1285,17 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
 
     while !*shutdown.borrow() {
         tokio::select! {
+            biased;
             _ = shutdown.changed() => break,
             _ = interval.tick() => {
-                if let Err(e) = sock.send_pings_at(discovery_now()).await {
-                    tracing::trace!(error = %e, "sending disco pings");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    res = sock.send_pings_at(discovery_now()) => {
+                        if let Err(e) = res {
+                            tracing::trace!(error = %e, "sending disco pings");
+                        }
+                    }
                 }
             }
         }

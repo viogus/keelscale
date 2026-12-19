@@ -16,10 +16,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 
 use crate::{
-    HostDns, HostNet, HostNetError, HostRoutes, expand_routes, valid_dns_name, valid_if_name,
+    HostDns, HostNet, HostNetError, HostRoutes, IPV4_HIGH_HALF, IPV4_LOW_HALF, IPV6_HIGH_HALF,
+    IPV6_LOW_HALF, expand_routes, expand_routes_v6, valid_dns_name, valid_if_name,
 };
 
 /// `route(8)` binary path. On macOS `route(8)` lives in `/sbin` (NOT `/usr/sbin`, which is the
@@ -37,8 +38,10 @@ const DNS_KEY: &str = "State:/Network/Service/keelscale/DNS";
 /// Tracks exactly what it installed so [`HostNet::teardown`] (and
 /// rollback-on-partial-failure) reverses precisely that and nothing else.
 pub(crate) struct MacOsHostNet {
-    /// Route prefixes currently installed in the host FIB by this instance.
+    /// IPv4 route prefixes currently installed in the host FIB by this instance.
     installed_routes: Vec<Ipv4Net>,
+    /// IPv6 route prefixes currently installed in the host FIB by this instance.
+    installed_routes_v6: Vec<Ipv6Net>,
     /// Whether a `scutil` DNS dictionary key is currently installed.
     dns_set: bool,
     /// Interface name of the most recent apply (used for route teardown).
@@ -50,6 +53,7 @@ impl MacOsHostNet {
     pub(crate) fn new() -> Self {
         Self {
             installed_routes: Vec::new(),
+            installed_routes_v6: Vec::new(),
             dns_set: false,
             if_name: String::new(),
         }
@@ -80,6 +84,71 @@ pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
         "-interface".to_owned(),
         if_name.to_owned(),
     ]
+}
+
+/// Build the argv for adding an IPv6 `net` point-to-point route via `if_name`.
+pub(crate) fn route_add_argv_v6(if_name: &str, net: &Ipv6Net) -> Vec<String> {
+    vec![
+        "-n".to_owned(),
+        "-q".to_owned(),
+        "add".to_owned(),
+        "-inet6".to_owned(),
+        net.to_string(),
+        "-interface".to_owned(),
+        if_name.to_owned(),
+    ]
+}
+
+/// Build the argv for deleting an IPv6 `net` point-to-point route via `if_name`.
+pub(crate) fn route_del_argv_v6(if_name: &str, net: &Ipv6Net) -> Vec<String> {
+    vec![
+        "-n".to_owned(),
+        "-q".to_owned(),
+        "delete".to_owned(),
+        "-inet6".to_owned(),
+        net.to_string(),
+        "-interface".to_owned(),
+        if_name.to_owned(),
+    ]
+}
+
+/// Validate and compute `(desired_v4, desired_v6)` for macOS `utun` host routing (`[H-11]`).
+///
+/// Fails closed if exit-node `/0` or split-default `/1` routes are requested, because macOS
+/// lacks `SO_MARK` / multi-FIB underlay socket isolation (`IP_BOUND_IF` dynamic rebinding + `pf`
+/// LAN/TunnelVision anti-leak anchors are not yet wired), so installing default routes on `utun`
+/// would loop WireGuard/DERP/Control traffic back into `utun` and leave LAN/DHCP `/2..=/32` open.
+pub(crate) fn plan_macos_routes(
+    routes: &HostRoutes,
+) -> Result<(Vec<Ipv4Net>, Vec<Ipv6Net>), HostNetError> {
+    let local_v4: Vec<Ipv4Net> = routes.local_subnets.iter().map(|n| n.trunc()).collect();
+    let local_v6: Vec<Ipv6Net> = routes.local_subnets_v6.iter().map(|n| n.trunc()).collect();
+
+    let expanded_v4 = expand_routes(&routes.routed);
+    let expanded_v6 = expand_routes_v6(&routes.routed_v6);
+
+    let has_split_default_v4 = expanded_v4
+        .iter()
+        .any(|n| *n == IPV4_LOW_HALF || *n == IPV4_HIGH_HALF);
+    let has_split_default_v6 = expanded_v6
+        .iter()
+        .any(|n| *n == IPV6_LOW_HALF || *n == IPV6_HIGH_HALF);
+    if routes.exit_node_configured || has_split_default_v4 || has_split_default_v6 {
+        return Err(HostNetError::Route(
+            "macOS kernel utun exit-node client routing is not supported without physical-interface socket binding and pf anti-leak anchors (would cause underlay routing loop); run in userspace netstack mode (--tun=userspace-networking) instead"
+                .to_owned(),
+        ));
+    }
+
+    let out_v4 = expanded_v4
+        .into_iter()
+        .filter(|n| !local_v4.contains(n))
+        .collect();
+    let out_v6 = expanded_v6
+        .into_iter()
+        .filter(|n| !local_v6.contains(n))
+        .collect();
+    Ok((out_v4, out_v6))
 }
 
 /// Build the `scutil` script that installs the DNS dictionary.
@@ -191,12 +260,9 @@ impl HostNet for MacOsHostNet {
             routes.if_name
         );
 
-        // Converge to the desired set. `self_v4` is excluded upstream (the TUN
-        // device builder owns the on-link prefix); expand any `/0` to the
-        // reversible split-default pair (a verbatim macOS `route add` of an
-        // existing default returns EEXIST and would fail the exit-node TUN).
-        let desired = expand_routes(&routes.routed);
+        let (desired, desired_v6) = plan_macos_routes(routes)?;
         let desired = &desired;
+        let desired_v6 = &desired_v6;
 
         // Remove prefixes no longer wanted (best-effort, on the old interface).
         for net in &self.installed_routes {
@@ -204,11 +270,22 @@ impl HostNet for MacOsHostNet {
                 run_route_ignore(&route_del_argv(&self.if_name, net));
             }
         }
+        for net6 in &self.installed_routes_v6 {
+            if !desired_v6.contains(net6) {
+                run_route_ignore(&route_del_argv_v6(&self.if_name, net6));
+            }
+        }
         let mut kept: Vec<Ipv4Net> = self
             .installed_routes
             .iter()
             .copied()
             .filter(|n| desired.contains(n))
+            .collect();
+        let mut kept_v6: Vec<Ipv6Net> = self
+            .installed_routes_v6
+            .iter()
+            .copied()
+            .filter(|n| desired_v6.contains(n))
             .collect();
 
         // Add prefixes not already present; roll back THIS call on any failure.
@@ -218,20 +295,41 @@ impl HostNet for MacOsHostNet {
                 continue;
             }
             if let Err(e) = run_route(&route_add_argv(&routes.if_name, net)) {
-                // Fail closed: delete everything added in this call, then error.
                 for done in &added_this_call {
                     run_route_ignore(&route_del_argv(&routes.if_name, done));
                 }
-                // Persist only the surviving kept set under the new interface.
                 self.installed_routes = kept;
+                self.installed_routes_v6 = kept_v6;
                 self.if_name = routes.if_name.clone();
                 return Err(e);
             }
             added_this_call.push(*net);
         }
 
+        let mut added_v6_this_call: Vec<Ipv6Net> = Vec::new();
+        for net6 in desired_v6 {
+            if kept_v6.contains(net6) {
+                continue;
+            }
+            if let Err(e) = run_route(&route_add_argv_v6(&routes.if_name, net6)) {
+                for done in &added_this_call {
+                    run_route_ignore(&route_del_argv(&routes.if_name, done));
+                }
+                for done6 in &added_v6_this_call {
+                    run_route_ignore(&route_del_argv_v6(&routes.if_name, done6));
+                }
+                self.installed_routes = kept;
+                self.installed_routes_v6 = kept_v6;
+                self.if_name = routes.if_name.clone();
+                return Err(e);
+            }
+            added_v6_this_call.push(*net6);
+        }
+
         kept.extend(added_this_call);
+        kept_v6.extend(added_v6_this_call);
         self.installed_routes = kept;
+        self.installed_routes_v6 = kept_v6;
         self.if_name = routes.if_name.clone();
         Ok(())
     }
@@ -251,11 +349,10 @@ impl HostNet for MacOsHostNet {
         } else {
             dns.match_domains.clone()
         };
-        // Fail-closed MVP: never point the resolver at a dead server, and never install a
-        // GLOBAL/primary resolver when `match_domains` is empty. If either is empty while we
-        // previously installed a scoped DNS service key, remove it so MagicDNS / `--accept-dns`
-        // disable takes effect live.
-        if dns.nameservers.is_empty() || effective_domains.is_empty() {
+        // Never point the resolver at a dead server, and never install a GLOBAL/primary resolver
+        // when `match_domains` is empty UNLESS `exit_global_dns` explicitly asked for global DNS
+        // capture (`[H-11]`).
+        if dns.nameservers.is_empty() || (!dns.exit_global_dns && effective_domains.is_empty()) {
             if effective_domains.is_empty() && !dns.nameservers.is_empty() {
                 tracing::debug!(
                     "macOS host DNS: no match domains to scope to; not installing a resolver (avoiding \
@@ -268,7 +365,12 @@ impl HostNet for MacOsHostNet {
             }
             return Ok(());
         }
-        let script = scutil_set_script(&dns.nameservers, &effective_domains)?;
+        let domains_for_scutil: &[String] = if dns.exit_global_dns {
+            &[]
+        } else {
+            &effective_domains
+        };
+        let script = scutil_set_script(&dns.nameservers, domains_for_scutil)?;
         run_scutil(&script)?;
         self.dns_set = true;
         Ok(())
@@ -288,6 +390,10 @@ impl HostNet for MacOsHostNet {
             run_route_ignore(&route_del_argv(&self.if_name, net));
         }
         self.installed_routes.clear();
+        for net6 in &self.installed_routes_v6 {
+            run_route_ignore(&route_del_argv_v6(&self.if_name, net6));
+        }
+        self.installed_routes_v6.clear();
     }
 }
 
@@ -439,5 +545,38 @@ mod tests {
         let mut net = MacOsHostNet::new();
         assert!(net.apply_dns(&dns).is_ok());
         assert!(!net.dns_set, "no DNS key should be installed on no-op");
+    }
+
+    #[test]
+    fn h11_macos_tun_rejects_exit_node_default_routes_fail_closed() {
+        let mut exit_cfg = HostRoutes {
+            if_name: "utun9".to_owned(),
+            exit_node_configured: true,
+            ..Default::default()
+        };
+        assert!(
+            plan_macos_routes(&exit_cfg).is_err(),
+            "macOS utun must fail closed on exit_node_configured to prevent underlay routing loop"
+        );
+        exit_cfg.exit_node_configured = false;
+        exit_cfg.routed = vec!["0.0.0.0/0".parse().unwrap()];
+        assert!(
+            plan_macos_routes(&exit_cfg).is_err(),
+            "macOS utun must fail closed on /0 default route"
+        );
+
+        // Ordinary subnet + CGNAT routes succeed and filter local_subnets collisions.
+        let subnet_cfg = HostRoutes {
+            if_name: "utun9".to_owned(),
+            routed: vec![
+                "100.64.0.0/10".parse().unwrap(),
+                "192.168.50.0/24".parse().unwrap(),
+            ],
+            local_subnets: vec!["192.168.50.0/24".parse().unwrap()],
+            ..Default::default()
+        };
+        let (v4, v6) = plan_macos_routes(&subnet_cfg).unwrap();
+        assert_eq!(v4, vec!["100.64.0.0/10".parse().unwrap()]);
+        assert!(v6.is_empty());
     }
 }

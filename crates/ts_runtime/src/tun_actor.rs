@@ -84,6 +84,12 @@ pub struct TunActor {
     #[cfg(target_os = "linux")]
     tamper_guard: Option<TamperWatcherGuard>,
 
+    /// Pre-StateUpdate fail-closed Linux exit-node RPDB guard installed eagerly in `on_start`
+    /// whenever an exit node is configured (`[M-20]`), transferred seamlessly into `host_guard`
+    /// when the first `StateUpdate` builds the TUN device.
+    #[cfg(target_os = "linux")]
+    pre_tun_exit_guard: Option<HostGuard>,
+
     /// Reverses host DNS + route programming SECOND on drop (while the TUN device in `_joinset`
     /// is still open), reverting OS split-DNS before removing `100.100.100.100/32` and RPDB rules.
     host_guard: Option<HostGuard>,
@@ -178,31 +184,55 @@ impl Drop for TamperWatcherGuard {
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
 /// [`TunActor::host_guard`] alongside the device pump tasks in `_joinset`, so when the actor is
 /// dropped the interface is torn down and its host-FIB/resolver state is reversed together.
-struct HostGuard(Box<dyn ts_host_net::HostNet>);
+struct HostGuard(Option<Box<dyn ts_host_net::HostNet>>);
 
 impl HostGuard {
-    /// Re-program the host FIB to `routes` against the already-built device, delegating to the inner
-    /// [`HostNet::apply_routes`]. `apply_routes` is an idempotent add-new/remove-gone diff with
-    /// per-call rollback, so re-applying with a fresh set is safe, non-flapping, and fail-closed; it
-    /// `debug_assert`s the interface name is stable across applies, so callers MUST re-apply under
-    /// the same `if_name` the device was built with. Used by the [`PeerState`] handler to re-steer
-    /// the host routing table when the peer set (or a runtime accept-routes / exit-node toggle)
-    /// changes, without rebuilding the device. RAII teardown ([`Drop`]) is unaffected.
+    fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
+        Self(Some(host))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_without_teardown(mut self) -> Option<Box<dyn ts_host_net::HostNet>> {
+        self.0.take()
+    }
+
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
     ) -> Result<(), ts_host_net::HostNetError> {
-        self.0.apply_routes(routes)
+        match self.0.as_mut() {
+            Some(h) => h.apply_routes(routes),
+            None => Err(ts_host_net::HostNetError::Route(
+                "host guard already taken".to_owned(),
+            )),
+        }
+    }
+
+    fn apply_dns(&mut self, dns: &ts_host_net::HostDns) -> Result<(), ts_host_net::HostNetError> {
+        match self.0.as_mut() {
+            Some(h) => h.apply_dns(dns),
+            None => Err(ts_host_net::HostNetError::Dns(
+                "host guard already taken".to_owned(),
+            )),
+        }
+    }
+
+    fn active_self_v4s(&self) -> Vec<Ipv4Addr> {
+        self.0
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.active_self_v4s())
     }
 
     fn dns_backend_active(&self) -> bool {
-        self.0.dns_backend_active()
+        self.0.as_ref().is_some_and(|h| h.dns_backend_active())
     }
 }
 
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        self.0.teardown();
+        if let Some(mut host) = self.0.take() {
+            host.teardown();
+        }
     }
 }
 
@@ -823,6 +853,42 @@ impl Actor for TunActor {
             ..DnsView::default()
         }));
 
+        #[cfg(target_os = "linux")]
+        let pre_tun_exit_guard = if env.exit_node().is_some() {
+            match ts_host_net::host_net() {
+                Ok(mut pre_host) => {
+                    let mut pre_routes = ts_host_net::HostRoutes {
+                        if_name: tun_config
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| "keel0".to_owned()),
+                        exit_node_configured: true,
+                        exit_node_allow_lan_access: env.exit_node_allow_lan_access(),
+                        ..Default::default()
+                    };
+                    populate_local_advertised_throws(
+                        &mut pre_routes,
+                        &env.advertised_routes(),
+                        env.enable_ipv6,
+                    );
+                    match pre_host.apply_routes(&pre_routes) {
+                        Ok(()) => Some(HostGuard::new(pre_host)),
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "pre-StateUpdate Linux exit-node fail-closed guard skipped; will retry on StateUpdate"
+                            );
+                            pre_host.teardown();
+                            None
+                        }
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             _joinset: JoinSet::new(),
             env,
@@ -831,6 +897,8 @@ impl Actor for TunActor {
             overlay_from_dataplane: Some(overlay_from_dataplane),
             #[cfg(target_os = "linux")]
             tamper_guard: None,
+            #[cfg(target_os = "linux")]
+            pre_tun_exit_guard,
             host_guard: None,
             last_host_dns: None,
             dns_may_point_at_quad100: false,
@@ -942,14 +1010,25 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
 
         let if_name = device.name();
 
-        let mut host = match ts_host_net::host_net() {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::error!(error = %e, "host net unsupported; TUN idle (fail-closed)");
-                self.tun_error_tx
-                    .send_replace(Some(format!("host net unsupported: {e}")));
-                return;
-            }
+        #[cfg(target_os = "linux")]
+        let pre_host = self
+            .pre_tun_exit_guard
+            .take()
+            .and_then(HostGuard::take_without_teardown);
+        #[cfg(not(target_os = "linux"))]
+        let pre_host: Option<Box<dyn ts_host_net::HostNet>> = None;
+
+        let mut host = match pre_host {
+            Some(h) => h,
+            None => match ts_host_net::host_net() {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::error!(error = %e, "host net unsupported; TUN idle (fail-closed)");
+                    self.tun_error_tx
+                        .send_replace(Some(format!("host net unsupported: {e}")));
+                    return;
+                }
+            },
         };
 
         // Bind the Linux RTNETLINK tamper multicast socket BEFORE `host.apply_routes` (sharing
@@ -1062,7 +1141,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             .first()
             .copied()
             .unwrap_or_else(|| self_node.tailnet_address.ipv4.addr());
-        self.host_guard = Some(HostGuard(host));
+        self.host_guard = Some(HostGuard::new(host));
         #[cfg(target_os = "linux")]
         if let Some((sock, state)) = pending_tamper_sock {
             self.tamper_guard = spawn_linux_tamper_watcher(
@@ -1464,7 +1543,7 @@ impl TunActor {
             let disabling_dns = desired_dns.nameservers.is_empty()
                 || (!desired_dns.exit_global_dns && desired_dns.match_domains.is_empty());
             if disabling_dns && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns)) {
-                match guard.0.apply_dns(&desired_dns) {
+                match guard.apply_dns(&desired_dns) {
                     Ok(()) => {
                         let active = guard.dns_backend_active();
                         Self::record_dns_apply_ok(
@@ -1533,14 +1612,14 @@ impl TunActor {
                     Err(msg)
                 }
             };
-            let active_v4s = guard.0.active_self_v4s();
+            let active_v4s = guard.active_self_v4s();
 
             if res.is_ok()
                 && !disabling_dns
                 && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns))
             {
                 self.dns_may_point_at_quad100 = true;
-                match guard.0.apply_dns(&desired_dns) {
+                match guard.apply_dns(&desired_dns) {
                     Ok(()) => {
                         let active = guard.dns_backend_active();
                         Self::record_dns_apply_ok(

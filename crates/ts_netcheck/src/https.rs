@@ -5,7 +5,7 @@ use std::{io, time::Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use ts_derp::ServerConnInfo;
-use ts_http_util::{ClientExt, EmptyBody, Http1};
+use ts_http_util::{ClientExt, EmptyBody, Http1, ResponseExt as _};
 use url::Url;
 
 /// Errors that may occur while probing derp latency.
@@ -201,9 +201,13 @@ pub async fn measure_http_request(
 
     if fail_on_status && !resp.status().is_success() {
         tracing::debug!(status = %resp.status());
+        drop(resp.collect_bytes_limited(4096).await);
         return Err(Error::HttpStatus);
     }
 
+    // Drain any small/chunked body so the HTTP/1.1 keep-alive connection stays reusable across
+    // warmup and measured samples without counting body-read time toward header RTT.
+    drop(resp.collect_bytes_limited(4096).await);
     Ok(dur)
 }
 

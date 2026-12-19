@@ -283,6 +283,20 @@ fn a_host_resolver_takes_every_forwarded_name() {
         ServerDecision::Reply(resp) => assert_eq!(rcode(&resp), 3, "tailnet name: NXDOMAIN"),
         other => panic!("tailnet name must not forward, got {other:?}"),
     }
+
+    // [H-12] Even when control sets `magic_dns: false`, an exit node with `forward_exit_egress`
+    // must still forward routed peer DoH queries to its host resolver (and REFUSE when egress off).
+    let mut magic_off = DnsView::default();
+    magic_off.cfg.magic_dns = false;
+    let q_pub = query_for(0x9, &["example", "com"]);
+    match server_decide(&magic_off, &q_pub, true, Some(host)) {
+        ServerDecision::ForwardHost { upstream, .. } => assert_eq!(upstream, host),
+        other => panic!("exit DoH server must forward even with magic_dns=false, got {other:?}"),
+    }
+    match server_decide(&magic_off, &q_pub, false, Some(host)) {
+        ServerDecision::Reply(resp) => assert_eq!(rcode(&resp), 5, "REFUSED when egress off"),
+        other => panic!("must refuse when egress off, got {other:?}"),
+    }
 }
 
 /// The host resolver's reply to `query`: the query with QR set, and TC when `truncated`.

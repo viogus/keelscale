@@ -179,6 +179,9 @@ pub(crate) struct PeerVerifier {
 }
 
 impl PeerVerifier {
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
     pub(crate) fn new(
         socket_path: Option<PathBuf>,
         authorized_keys: Option<Arc<ReloadableAuthorizedKeys>>,

@@ -1222,16 +1222,18 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                         .clone()
                         .unwrap_or_else(|| value.addresses.clone())
                 };
-                raw_routes
-                    .into_iter()
-                    .map(|r| {
-                        if value.addresses.contains(&r) {
-                            r
-                        } else {
-                            r.trunc()
-                        }
-                    })
-                    .collect()
+                let mut deduped = Vec::with_capacity(raw_routes.len());
+                for r in raw_routes {
+                    let norm = if value.addresses.contains(&r) {
+                        r
+                    } else {
+                        r.trunc()
+                    };
+                    if !deduped.contains(&norm) {
+                        deduped.push(norm);
+                    }
+                }
+                deduped
             },
             underlay_addresses: value.endpoints.clone(),
 

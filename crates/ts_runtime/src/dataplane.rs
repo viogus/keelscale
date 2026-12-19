@@ -848,10 +848,10 @@ impl Message<PacketFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: PacketFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.packet_filter = msg.0;
+            dp.set_packet_filter(msg.0);
         }
 
-        tracing::trace!("applied new packet filter");
+        tracing::trace!("applied new packet filter and cleared flow cache");
     }
 }
 
@@ -861,10 +861,11 @@ impl Message<SourceFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.src_filter_in = msg.0;
+            dp.src_filter_in = msg.table;
+            dp.peer_caps = msg.peer_caps;
         }
 
-        tracing::trace!("applied new source filter");
+        tracing::trace!("applied new source filter and peer capabilities");
     }
 }
 

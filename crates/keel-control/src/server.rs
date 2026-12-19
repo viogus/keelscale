@@ -422,6 +422,8 @@ async fn handle_outer_stream<S>(
         .timer(hyper_util::rt::TokioTimer::new())
         .max_concurrent_streams(MAX_H2_STREAMS_PER_CONN)
         .max_frame_size(65_536)
+        .initial_connection_window_size(65_535)
+        .initial_stream_window_size(65_535)
         .keep_alive_interval(Some(Duration::from_secs(45)))
         .keep_alive_timeout(Duration::from_secs(20));
 
@@ -808,6 +810,10 @@ fn map_reject_http_response(rej: MapReject) -> Response<RpcBody> {
             StatusCode::TOO_MANY_REQUESTS,
             "too many concurrent map streams for node",
         ),
+        MapReject::RateLimited => text_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "per-node map update rate limit exceeded",
+        ),
         MapReject::PersistFailed => text_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "control plane state persistence failed",
@@ -831,6 +837,15 @@ async fn handle_noise_h2_request(
             let Ok(mut ticket) = auth_tracker.begin_rpc(false) else {
                 return empty_response(StatusCode::TOO_MANY_REQUESTS);
             };
+            let Ok(collected) = Limited::new(req.into_body(), 0).collect().await else {
+                return text_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "ping-response body must be empty",
+                );
+            };
+            if !collected.to_bytes().is_empty() {
+                return text_response(StatusCode::BAD_REQUEST, "ping-response body must be empty");
+            }
             if let Some(ref q) = query
                 && let Some(id) = extract_query_param(q, "id")
                 && let Some(tier) = state.can_accept_ha_pong(id, Some(client_machine_key))
@@ -954,7 +969,7 @@ async fn handle_noise_h2_request(
                 let Some(resp) = state.build_map_response_for(node_id, &mut seen) else {
                     return text_response(StatusCode::UNAUTHORIZED, "node expired");
                 };
-                return match encode_map_frame(&resp, compress_zstd) {
+                return match encode_map_frame_async(resp, compress_zstd).await {
                     Ok(frame) => octet_response(StatusCode::OK, frame),
                     Err(_) => text_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -993,7 +1008,26 @@ async fn handle_noise_h2_request(
             );
             resp
         }
-        _ => text_response(StatusCode::NOT_FOUND, "not found"),
+        _ => {
+            let Ok(_ticket) = auth_tracker.begin_rpc(false) else {
+                return empty_response(StatusCode::TOO_MANY_REQUESTS);
+            };
+            text_response(StatusCode::NOT_FOUND, "not found")
+        }
+    }
+}
+
+async fn encode_map_frame_async(
+    resp: WireMapResponse,
+    compress_zstd: bool,
+) -> Result<Bytes, String> {
+    let large_peer_list = resp.peers.as_ref().is_some_and(|p| p.len() >= 16);
+    if compress_zstd && large_peer_list {
+        tokio::task::spawn_blocking(move || encode_map_frame(&resp, true))
+            .await
+            .map_err(|e| format!("map frame encoder worker failed: {e}"))?
+    } else {
+        encode_map_frame(&resp, compress_zstd)
     }
 }
 
@@ -1007,6 +1041,7 @@ struct MapStreamCtx {
     want_keepalive: bool,
     compress_zstd: bool,
     sent_initial: bool,
+    last_observed_rev: u64,
     prev_peers: BTreeSet<i64>,
 }
 
@@ -1035,17 +1070,18 @@ fn build_map_stream_body(
         want_keepalive,
         compress_zstd,
         sent_initial: false,
+        last_observed_rev: 0,
         prev_peers: BTreeSet::new(),
     };
 
     let frame_stream = stream::unfold(ctx, async |mut ctx| {
         if !ctx.sent_initial {
             ctx.sent_initial = true;
-            let _ = *ctx.rev_rx.borrow_and_update();
+            ctx.last_observed_rev = *ctx.rev_rx.borrow_and_update();
             let resp = ctx
                 .state
                 .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
-            let encoded = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
+            let encoded = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
             return Some((Ok::<_, Infallible>(Frame::data(encoded)), ctx));
         }
 
@@ -1063,10 +1099,21 @@ fn build_map_stream_body(
                     if changed.is_err() {
                         return None;
                     }
+                    let prev_rev = ctx.last_observed_rev;
+                    let cur_rev = *ctx.rev_rx.borrow_and_update();
+                    ctx.last_observed_rev = cur_rev;
+                    if ctx.state.can_skip_single_node_rev(
+                        prev_rev,
+                        cur_rev,
+                        &ctx.guard,
+                        &ctx.prev_peers,
+                    ) {
+                        continue;
+                    }
                     let resp = ctx
                         .state
                         .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
-                    let encoded = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
+                    let encoded = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
                     return Some((Ok(Frame::data(encoded)), ctx));
                 }
                 maybe_probe = ctx.ping_rx.recv() => {

@@ -44,6 +44,10 @@ use super::{
 };
 
 const MAX_TLS_HANDSHAKES: usize = 256;
+const MAX_TLS_HANDSHAKES_HARD: usize = 320;
+const MAX_HANDSHAKES_PER_IPV6_SLASH48: usize = 32;
+const MIN_HANDSHAKE_EVICT_GRACE: Duration = Duration::from_millis(1500);
+const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum concurrent pre-auth handshakes (TLS + HTTP `/derp` upgrade + `ClientInfo` verification)
 /// permitted from a single client source IP. Permits are released immediately once `ClientInfo`
 /// completes (`< 1 RTT` in normal operation), preventing one source IP from starving the global
@@ -80,7 +84,7 @@ pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
     let euid = crate::ipc::current_euid();
     let egid = crate::ipc::current_egid();
 
-    let mut cur = abs.parent();
+    let mut cur = Some(abs.as_path());
     while let Some(anc) = cur {
         if anc.as_os_str().is_empty() {
             break;
@@ -566,6 +570,85 @@ impl ClientSet {
     }
 }
 
+fn ipv6_slash48_bucket(ip: IpAddr) -> Option<[u8; 6]> {
+    match ip.to_canonical() {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => {
+            let oct = v6.octets();
+            let mut pfx = [0u8; 6];
+            pfx.copy_from_slice(&oct[..6]);
+            Some(pfx)
+        }
+    }
+}
+
+struct DerpHsSlotEntry {
+    bucket: IpAddr,
+    is_loopback: bool,
+    inserted_at: std::time::Instant,
+    cancel_tx: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct DerpHsPoolInner {
+    next_id: u64,
+    slots: std::collections::BTreeMap<u64, DerpHsSlotEntry>,
+    bucket_counts: HashMap<IpAddr, usize>,
+    slash48_counts: HashMap<[u8; 6], usize>,
+}
+
+pub(crate) struct DerpHsSlotGuard {
+    state: Arc<DerpServerState>,
+    slot_id: u64,
+    _hard_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for DerpHsSlotGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .state
+            .hs_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(removed) = g.slots.remove(&self.slot_id) {
+            if let Some(cnt) = g.bucket_counts.get_mut(&removed.bucket) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.bucket_counts.remove(&removed.bucket);
+                }
+            }
+            if let Some(s48) = ipv6_slash48_bucket(removed.bucket)
+                && let Some(cnt) = g.slash48_counts.get_mut(&s48)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.slash48_counts.remove(&s48);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct DerpHsCancelRx(watch::Receiver<bool>);
+
+impl DerpHsCancelRx {
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+    async fn cancelled(&mut self) {
+        if *self.0.borrow() {
+            return;
+        }
+        while self.0.changed().await.is_ok() {
+            if *self.0.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
 struct IpHandshakeGuard {
     state: Arc<DerpServerState>,
     ip: IpAddr,
@@ -591,7 +674,8 @@ impl Drop for IpHandshakeGuard {
 pub(crate) struct DerpServerState {
     keypair: DerpServerKeyPair,
     pub(crate) verifier: Arc<PeerVerifier>,
-    handshake_sem: Arc<Semaphore>,
+    handshake_hard_sem: Arc<Semaphore>,
+    hs_pool: Mutex<DerpHsPoolInner>,
     ip_handshakes: Mutex<HashMap<IpAddr, usize>>,
     pub(crate) ip_handshake_drops: AtomicU64,
     last_ip_drop_warn_secs: AtomicU64,
@@ -605,7 +689,11 @@ impl DerpServerState {
         Self {
             keypair,
             verifier,
-            handshake_sem: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES)),
+            handshake_hard_sem: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES_HARD)),
+            hs_pool: Mutex::new(DerpHsPoolInner {
+                next_id: 1,
+                ..DerpHsPoolInner::default()
+            }),
             ip_handshakes: Mutex::new(HashMap::new()),
             ip_handshake_drops: AtomicU64::new(0),
             last_ip_drop_warn_secs: AtomicU64::new(0),
@@ -613,6 +701,138 @@ impl DerpServerState {
             next_conn_id: AtomicU64::new(1),
             clients: Mutex::new(ClientSet::default()),
         }
+    }
+
+    pub(crate) fn try_acquire_handshake_slot(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+    ) -> Option<(DerpHsSlotGuard, DerpHsCancelRx)> {
+        self.try_acquire_handshake_slot_at(peer_ip, std::time::Instant::now())
+    }
+
+    pub(crate) fn try_acquire_handshake_slot_at(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        now: std::time::Instant,
+    ) -> Option<(DerpHsSlotGuard, DerpHsCancelRx)> {
+        let hard_permit = Arc::clone(&self.handshake_hard_sem)
+            .try_acquire_owned()
+            .ok()?;
+        let is_loopback = peer_ip.to_canonical().is_loopback();
+        let bucket = handshake_rate_bucket(peer_ip);
+        let incoming_s48 = ipv6_slash48_bucket(bucket);
+        let (slot_id, cancel_rx, evicted_tx) = {
+            let mut g = self
+                .hs_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut victim_cancel = None;
+            let caller_s48_full = !is_loopback
+                && incoming_s48.is_some_and(|s48| {
+                    g.slash48_counts.get(&s48).copied().unwrap_or(0)
+                        >= MAX_HANDSHAKES_PER_IPV6_SLASH48
+                });
+            if caller_s48_full || g.slots.len() >= MAX_TLS_HANDSHAKES {
+                let caller_s48_victim = if caller_s48_full {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback && ipv6_slash48_bucket(entry.bucket) == incoming_s48)
+                            .then_some(id)
+                    })
+                } else {
+                    None
+                };
+                let multi_non_loop = caller_s48_victim.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
+                            .then_some(id)
+                    })
+                });
+                let multi_s48_non_loop = multi_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && ipv6_slash48_bucket(entry.bucket).is_some_and(|s48| {
+                                g.slash48_counts.get(&s48).copied().unwrap_or(0) > 1
+                            }))
+                        .then_some(id)
+                    })
+                });
+                let multi_any = multi_s48_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1).then_some(id)
+                    })
+                });
+                let aged_non_loop = multi_any.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && now.saturating_duration_since(entry.inserted_at)
+                                >= MIN_HANDSHAKE_EVICT_GRACE)
+                            .then_some(id)
+                    })
+                });
+                let aged_any = aged_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (now.saturating_duration_since(entry.inserted_at)
+                            >= MIN_HANDSHAKE_EVICT_GRACE)
+                            .then_some(id)
+                    })
+                });
+                let loopback_emergency = if aged_any.is_none() && is_loopback {
+                    g.slots
+                        .iter()
+                        .find_map(|(&id, entry)| (!entry.is_loopback).then_some(id))
+                        .or_else(|| g.slots.keys().next().copied())
+                } else {
+                    None
+                };
+                let vid = aged_any.or(loopback_emergency)?;
+                if let Some(evicted) = g.slots.remove(&vid) {
+                    if let Some(cnt) = g.bucket_counts.get_mut(&evicted.bucket) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            g.bucket_counts.remove(&evicted.bucket);
+                        }
+                    }
+                    if let Some(s48) = ipv6_slash48_bucket(evicted.bucket)
+                        && let Some(cnt) = g.slash48_counts.get_mut(&s48)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            g.slash48_counts.remove(&s48);
+                        }
+                    }
+                    victim_cancel = Some(evicted.cancel_tx);
+                }
+            }
+            let id = g.next_id;
+            g.next_id = g.next_id.wrapping_add(1);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            g.slots.insert(
+                id,
+                DerpHsSlotEntry {
+                    bucket,
+                    is_loopback,
+                    inserted_at: now,
+                    cancel_tx,
+                },
+            );
+            *g.bucket_counts.entry(bucket).or_insert(0) += 1;
+            if let Some(s48) = incoming_s48 {
+                *g.slash48_counts.entry(s48).or_insert(0) += 1;
+            }
+            (id, cancel_rx, victim_cancel)
+        };
+        if let Some(tx) = evicted_tx {
+            tx.send_replace(true);
+        }
+        Some((
+            DerpHsSlotGuard {
+                state: Arc::clone(self),
+                slot_id,
+                _hard_permit: hard_permit,
+            },
+            DerpHsCancelRx(cancel_rx),
+        ))
     }
 
     fn note_ip_handshake_drop(&self, peer_addr: SocketAddr) {
@@ -726,14 +946,15 @@ pub(crate) async fn run_accept_loop(
             }
         };
 
-        let Ok(hs_permit) = Arc::clone(&state.handshake_sem).try_acquire_owned() else {
-            tracing::debug!(%peer_addr, "DERP TLS handshake limit reached, dropping connection");
+        let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
+            state.note_ip_handshake_drop(peer_addr);
             drop(tcp);
             continue;
         };
-        let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
-            state.note_ip_handshake_drop(peer_addr);
-            drop(hs_permit);
+        let Some((hs_permit, hs_cancel_rx)) = state.try_acquire_handshake_slot(peer_addr.ip())
+        else {
+            tracing::debug!(%peer_addr, "DERP evicting handshake pool saturated within grace window, dropping connection");
+            drop(ip_permit);
             drop(tcp);
             continue;
         };
@@ -750,6 +971,7 @@ pub(crate) async fn run_accept_loop(
                 acceptor,
                 st,
                 hs_permit,
+                hs_cancel_rx,
                 ip_permit,
                 conn_shutdown,
             )
@@ -758,42 +980,51 @@ pub(crate) async fn run_accept_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_tcp_conn(
     tcp: TcpStream,
     peer_addr: SocketAddr,
     tls_acceptor: TlsAcceptor,
     state: Arc<DerpServerState>,
-    hs_permit: OwnedSemaphorePermit,
+    hs_permit: DerpHsSlotGuard,
+    mut hs_cancel_rx: DerpHsCancelRx,
     ip_permit: IpHandshakeGuard,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let upgraded = match tokio::time::timeout_at(handshake_deadline, async {
-        let tls = tls_acceptor
-            .accept(tcp)
-            .await
-            .map_err(|source| DerperError::Io {
-                context: "TLS accept",
-                source,
-            })?;
-        handle_http_connection(tls).await
-    })
-    .await
-    {
-        Ok(Ok(HttpAction::UpgradedDerp(stream))) => *stream,
-        Ok(Ok(HttpAction::Served)) => {
+    let now = tokio::time::Instant::now();
+    let tls_deadline = now + TLS_ACCEPT_TIMEOUT;
+    let handshake_deadline = now + HANDSHAKE_TIMEOUT;
+    let upgraded = tokio::select! {
+        _ = hs_cancel_rx.cancelled() => {
+            tracing::debug!(%peer_addr, "evicted stalled DERP pre-auth connection under handshake pool pressure");
             drop((hs_permit, ip_permit));
             return;
         }
-        Ok(Err(err)) => {
-            tracing::debug!(%peer_addr, error = %err, "DERP TLS/HTTP connection closed");
-            drop((hs_permit, ip_permit));
-            return;
-        }
-        Err(_) => {
-            tracing::debug!(%peer_addr, "DERP TLS/HTTP handshake timed out");
-            drop((hs_permit, ip_permit));
-            return;
+        res = tokio::time::timeout_at(handshake_deadline, async {
+            let tls = tokio::time::timeout_at(tls_deadline, tls_acceptor.accept(tcp))
+                .await
+                .map_err(|_| DerperError::Protocol("TLS ClientHello/handshake timed out".to_owned()))?
+                .map_err(|source| DerperError::Io {
+                    context: "TLS accept",
+                    source,
+                })?;
+            handle_http_connection(tls).await
+        }) => match res {
+            Ok(Ok(HttpAction::UpgradedDerp(stream))) => *stream,
+            Ok(Ok(HttpAction::Served)) => {
+                drop((hs_permit, ip_permit));
+                return;
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(%peer_addr, error = %err, "DERP TLS/HTTP connection closed");
+                drop((hs_permit, ip_permit));
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%peer_addr, "DERP TLS/HTTP handshake timed out");
+                drop((hs_permit, ip_permit));
+                return;
+            }
         }
     };
 
@@ -806,22 +1037,28 @@ async fn handle_tcp_conn(
 
     // Keep pre-auth permits held through ClientInfo authentication under the same total
     // `handshake_deadline` so stalled clients cannot double-hold slots across two 10s timers.
-    let client_key = match tokio::time::timeout_at(
-        handshake_deadline,
-        perform_derp_handshake(&mut fr, &mut fw, &state),
-    )
-    .await
-    {
-        Ok(Ok(key)) => key,
-        Ok(Err(err)) => {
-            tracing::debug!(%peer_addr, error = %err, "DERP handshake rejected");
+    let verify_gen = state.verifier.current_generation();
+    let client_key = tokio::select! {
+        _ = hs_cancel_rx.cancelled() => {
+            tracing::debug!(%peer_addr, "evicted stalled DERP ClientInfo handshake under pool pressure");
             drop((hs_permit, ip_permit));
             return;
         }
-        Err(_) => {
-            tracing::debug!(%peer_addr, "DERP handshake timed out");
-            drop((hs_permit, ip_permit));
-            return;
+        res = tokio::time::timeout_at(
+            handshake_deadline,
+            perform_derp_handshake(&mut fr, &mut fw, &state),
+        ) => match res {
+            Ok(Ok(key)) => key,
+            Ok(Err(err)) => {
+                tracing::debug!(%peer_addr, error = %err, "DERP handshake rejected");
+                drop((hs_permit, ip_permit));
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%peer_addr, "DERP handshake timed out");
+                drop((hs_permit, ip_permit));
+                return;
+            }
         }
     };
 
@@ -839,12 +1076,14 @@ async fn handle_tcp_conn(
         client_key,
         peer_addr,
         state,
+        verify_gen,
         client_permit,
         shutdown_rx,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_derp_session(
     mut fr: FramedRead<
         tokio::io::ReadHalf<PrefixedIo<tokio_rustls::server::TlsStream<TcpStream>>>,
@@ -857,6 +1096,7 @@ async fn run_derp_session(
     client_key: NodePublicKey,
     peer_addr: SocketAddr,
     state: Arc<DerpServerState>,
+    mut verified_gen: u64,
     _client_permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -866,6 +1106,24 @@ async fn run_derp_session(
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(CTRL_QUEUE_CAP);
     let (evict_tx, mut evict_rx) = watch::channel::<Option<&'static str>>(None);
 
+    // Close the `SIGHUP` revocation race (`L-1`/`L-04`): if a reload bumped `verifier` generation
+    // after `perform_derp_handshake` verified `client_key` and before registering in `clients`,
+    // re-verify `verify-socket` bypassing cache before admitting the session.
+    for _ in 0..2 {
+        if !state.verifier.has_verify_socket()
+            || state.verifier.current_generation() == verified_gen
+        {
+            break;
+        }
+        verified_gen = state.verifier.current_generation();
+        if state.verifier.verify_peer(client_key, true).await
+            != super::verify::VerifyOutcome::Admitted
+        {
+            tracing::debug!(%peer_addr, %client_key, "DERP client revoked on SIGHUP before session registration");
+            return;
+        }
+    }
+
     {
         let mut set = state
             .clients
@@ -873,6 +1131,11 @@ async fn run_derp_session(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.verifier.check_static(&client_key) {
             tracing::debug!(%peer_addr, %client_key, "DERP client revoked before session registration");
+            return;
+        }
+        if state.verifier.has_verify_socket() && state.verifier.current_generation() != verified_gen
+        {
+            tracing::debug!(%peer_addr, %client_key, "concurrent SIGHUP during DERP session registration; failing closed");
             return;
         }
         set.register(

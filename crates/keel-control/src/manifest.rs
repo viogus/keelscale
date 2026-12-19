@@ -285,6 +285,8 @@ pub struct ManifestNode {
     pub node_key: NodePublicKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_key: Option<MachinePublicKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_tofu: Option<bool>,
     pub ipv4: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<Ipv6Addr>,
@@ -311,6 +313,9 @@ pub struct ManifestBootstrapKey {
     pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Optional explicit `NodePublicKey` allowlist scoping this bootstrap key to specific nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_node_keys: Vec<NodePublicKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -415,6 +420,8 @@ pub struct ManifestAclRule {
     pub src: Vec<String>,
     #[serde(alias = "Dst")]
     pub dst: Vec<String>,
+    #[serde(default, flatten, skip_serializing)]
+    pub unsupported_fields: BTreeMap<String, serde_json::Value>,
 }
 
 fn default_accept_action() -> String {
@@ -431,6 +438,8 @@ pub struct ManifestGrantRule {
     pub ip: Vec<String>,
     #[serde(default, alias = "App", skip_serializing_if = "BTreeMap::is_empty")]
     pub app: BTreeMap<String, Vec<serde_json::Value>>,
+    #[serde(default, flatten, skip_serializing)]
+    pub unsupported_fields: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -487,6 +496,10 @@ pub struct TailnetManifest {
     pub grants: Vec<ManifestGrantRule>,
     #[serde(default, alias = "Tests", skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<ManifestAclTest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forbid_unpinned_static_tofu: bool,
+    #[serde(default, flatten, skip_serializing)]
+    pub unsupported_fields: BTreeMap<String, serde_json::Value>,
 }
 
 /// Validated, normalized snapshot produced from a [`TailnetManifest`].
@@ -507,6 +520,7 @@ pub struct ResolvedStaticNode {
     pub name: String,
     pub node_key: NodePublicKey,
     pub machine_key: Option<MachinePublicKey>,
+    pub allow_tofu: bool,
     pub ipv4: Ipv4Addr,
     pub ipv6: Option<Ipv6Addr>,
     pub tags: Vec<String>,
@@ -521,6 +535,7 @@ pub struct ResolvedBootstrapKey {
     pub auto_approve_routes: Vec<IpNet>,
     pub ephemeral: bool,
     pub user_id: i64,
+    pub allowed_node_keys: Vec<NodePublicKey>,
 }
 
 pub fn validate_dns_label(label: &str) -> Result<(), String> {
@@ -654,6 +669,27 @@ impl TailnetManifest {
         let clean = strip_hujson(hujson)?;
         let mut manifest: Self = serde_json::from_str(&clean)
             .map_err(|e| format!("parse tailnet manifest JSON: {e}"))?;
+        if let Some(bad_key) = manifest.unsupported_fields.keys().next() {
+            return Err(format!(
+                "unsupported top-level policy/manifest field '{bad_key}' (refusing to silently ignore unknown or security-relevant policy fields)"
+            ));
+        }
+        for (idx, rule) in manifest.acls.iter().enumerate() {
+            if let Some(bad_key) = rule.unsupported_fields.keys().next() {
+                return Err(format!(
+                    "ACL rule #{}: unsupported field '{bad_key}' (refusing to silently strip unknown ACL constraint)",
+                    idx + 1
+                ));
+            }
+        }
+        for (idx, grant) in manifest.grants.iter().enumerate() {
+            if let Some(bad_key) = grant.unsupported_fields.keys().next() {
+                return Err(format!(
+                    "grant #{}: unsupported field '{bad_key}' (refusing to silently strip security-restricting grant constraint such as 'srcPosture' or 'via')",
+                    idx + 1
+                ));
+            }
+        }
         manifest.domain = validate_domain(&manifest.domain)?;
         manifest.ha_probe_interval_secs = manifest.ha_probe_interval_secs.clamp(1, 300);
         manifest.ha_probe_timeout_secs = manifest
@@ -836,12 +872,24 @@ impl TailnetManifest {
                     next_auto_id
                 }
             };
+            if n.machine_key.is_none()
+                && (n.allow_tofu == Some(false)
+                    || (manifest.forbid_unpinned_static_tofu && n.allow_tofu != Some(true)))
+            {
+                return Err(format!(
+                    "node '{name}' omits machine_key while unpinned static TOFU is disabled"
+                ));
+            }
+            let allow_tofu = n
+                .allow_tofu
+                .unwrap_or(!manifest.forbid_unpinned_static_tofu);
             let user_id = resolve_user(n.user.as_deref(), !n.tags.is_empty())?;
             resolved_nodes.push(ResolvedStaticNode {
                 id,
                 name,
                 node_key: n.node_key,
                 machine_key: n.machine_key,
+                allow_tofu,
                 ipv4: n.ipv4,
                 ipv6: n.ipv6,
                 tags: n.tags.clone(),
@@ -880,6 +928,7 @@ impl TailnetManifest {
                 auto_approve_routes: bk_routes,
                 ephemeral: bk.ephemeral,
                 user_id,
+                allowed_node_keys: bk.allowed_node_keys.clone(),
             });
         }
 
@@ -1090,6 +1139,8 @@ pub fn export_from_headscale(
         #[serde(default)]
         expired: bool,
         #[serde(default)]
+        expiry: Option<serde_json::Value>,
+        #[serde(default)]
         user: Option<HsUser>,
     }
     #[derive(Deserialize)]
@@ -1110,6 +1161,7 @@ pub fn export_from_headscale(
         HsNodesPayload::Wrapped { nodes } => nodes,
     };
 
+    let export_now = chrono::Utc::now();
     let mut users_map: BTreeMap<i64, ManifestUser> = BTreeMap::new();
     let mut used_user_logins: HashSet<String> = HashSet::new();
     let mut used_node_labels: HashSet<String> = HashSet::new();
@@ -1118,6 +1170,55 @@ pub fn export_from_headscale(
     let mut nodes = Vec::new();
     for hn in hs_nodes {
         if hn.expired {
+            continue;
+        }
+        let is_ts_expired = match hn.expiry.as_ref() {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::String(s)) => {
+                let raw_exp = s.trim();
+                if raw_exp.is_empty() {
+                    false
+                } else {
+                    let parsed_exp = chrono::DateTime::parse_from_rfc3339(raw_exp)
+                        .map_err(|e| format!("parse Headscale node expiry '{raw_exp}': {e}"))?
+                        .with_timezone(&chrono::Utc);
+                    // Go `time.Time{}` serializes at year 1 (`0001-01-01T00:00:00Z`) for non-expiring nodes.
+                    chrono::Datelike::year(&parsed_exp) > 1 && parsed_exp <= export_now
+                }
+            }
+            Some(serde_json::Value::Object(obj)) => {
+                // `headscale nodes list -o json` marshals `*timestamppb.Timestamp` via Go
+                // `encoding/json` as `{"seconds": ..., "nanos": ...}` (or `{}` / `-62135596800`
+                // for unset / `time.Time{}`).
+                let parse_i64_field = |key: &str| -> Result<i64, String> {
+                    match obj.get(key) {
+                        None | Some(serde_json::Value::Null) => Ok(0),
+                        Some(v) => v
+                            .as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                            .ok_or_else(|| {
+                                format!("invalid Headscale node expiry.{key} value {v}")
+                            }),
+                    }
+                };
+                let secs = parse_i64_field("seconds")?;
+                let nanos_raw = parse_i64_field("nanos")?;
+                if secs <= 0 {
+                    false
+                } else {
+                    let nanos = u32::try_from(nanos_raw.clamp(0, 999_999_999)).unwrap_or(0);
+                    let parsed_exp = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)
+                        .ok_or_else(|| {
+                        format!("out-of-range Headscale node expiry.seconds {secs}")
+                    })?;
+                    parsed_exp <= export_now
+                }
+            }
+            Some(other) => {
+                return Err(format!("invalid Headscale node expiry JSON value {other}"));
+            }
+        };
+        if is_ts_expired {
             continue;
         }
         let node_id = hn
@@ -1253,11 +1354,19 @@ pub fn export_from_headscale(
             user_login = Some(entry.login_name.clone());
         }
 
+        if machine_key.is_none() {
+            tracing::warn!(
+                node_id,
+                name = %label,
+                "Headscale node exported without pinned machine_key; initial registration will require a matching durable bootstrap_keys entry"
+            );
+        }
         nodes.push(ManifestNode {
             id: Some(node_id),
             name: label,
             node_key,
             machine_key,
+            allow_tofu: None,
             ipv4,
             ipv6,
             tags,
@@ -1280,13 +1389,39 @@ pub fn export_from_headscale(
         acls: Vec<ManifestAclRule>,
         #[serde(default, alias = "Grants")]
         grants: Vec<ManifestGrantRule>,
+        #[serde(default, rename = "tests", alias = "Tests")]
+        _tests: Vec<serde_json::Value>,
+        #[serde(default, flatten)]
+        unsupported_fields: BTreeMap<String, serde_json::Value>,
     }
 
     let policy = match policy_hujson {
         Some(raw) => {
             let clean = strip_hujson(raw)?;
-            serde_json::from_str::<PartialPolicy>(&clean)
-                .map_err(|e| format!("parse Headscale policy HuJSON: {e}"))?
+            let parsed = serde_json::from_str::<PartialPolicy>(&clean)
+                .map_err(|e| format!("parse Headscale policy HuJSON: {e}"))?;
+            if let Some(bad_key) = parsed.unsupported_fields.keys().next() {
+                return Err(format!(
+                    "Headscale policy contains unsupported top-level field '{bad_key}' (refusing to silently drop policy restrictions)"
+                ));
+            }
+            for (idx, rule) in parsed.acls.iter().enumerate() {
+                if let Some(bad_key) = rule.unsupported_fields.keys().next() {
+                    return Err(format!(
+                        "Headscale policy ACL rule #{} contains unsupported field '{bad_key}'",
+                        idx + 1
+                    ));
+                }
+            }
+            for (idx, grant) in parsed.grants.iter().enumerate() {
+                if let Some(bad_key) = grant.unsupported_fields.keys().next() {
+                    return Err(format!(
+                        "Headscale policy grant #{} contains unsupported field '{bad_key}' (refusing to silently strip security-restricting grant constraint)",
+                        idx + 1
+                    ));
+                }
+            }
+            parsed
         }
         None => PartialPolicy {
             acls: vec![ManifestAclRule {
@@ -1294,6 +1429,7 @@ pub fn export_from_headscale(
                 proto: None,
                 src: vec!["*".to_string()],
                 dst: vec!["*:*".to_string()],
+                unsupported_fields: BTreeMap::new(),
             }],
             ..PartialPolicy::default()
         },
@@ -1394,6 +1530,8 @@ pub fn export_from_headscale(
         // Headscale policy tests may reference emails/tags without live nodes; omit by default so
         // operators can curate manifest-specific tests cleanly.
         tests: Vec::new(),
+        forbid_unpinned_static_tofu: false,
+        unsupported_fields: BTreeMap::new(),
     };
 
     let rendered = serde_json::to_string_pretty(&manifest)

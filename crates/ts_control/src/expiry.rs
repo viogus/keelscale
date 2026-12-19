@@ -140,6 +140,17 @@ impl ExpiryManager {
         control_time: DateTime<Utc>,
         local_now: DateTime<Utc>,
     ) -> TimeDelta {
+        // Reject pathological / attacker-crafted out-of-RFC3339-range timestamps (e.g.
+        // `+262142-12-31`, `DateTime::MAX_UTC`) so a subsequent `local_now + clock_delta` can
+        // never overflow `DateTime<Utc>`.
+        let year = chrono::Datelike::year(&control_time);
+        if !(1970..=9999).contains(&year) {
+            tracing::warn!(
+                %control_time,
+                "ignoring out-of-bounds MapResponse.ControlTime outside 1970..=9999"
+            );
+            return self.clock_delta;
+        }
         let delta = control_time - local_now;
         self.clock_delta = if delta.abs() > TimeDelta::seconds(MIN_CLOCK_DELTA_SECS) {
             delta
@@ -157,18 +168,27 @@ impl ExpiryManager {
     }
 
     /// Control's estimated current time — Go `LocalBackend.ControlNow`: `local_now` shifted by the
-    /// stored [`clock_delta`](Self::clock_delta). Every expiry comparison is made against this, not
-    /// against the raw local clock.
+    /// stored [`clock_delta`](Self::clock_delta), saturating safely instead of panicking on
+    /// arithmetic overflow. Every expiry comparison is made against this, not against the raw local
+    /// clock.
     #[must_use]
     pub fn control_now(&self, local_now: DateTime<Utc>) -> DateTime<Utc> {
-        local_now + self.clock_delta
+        local_now
+            .checked_add_signed(self.clock_delta)
+            .unwrap_or_else(|| {
+                if self.clock_delta >= TimeDelta::zero() {
+                    DateTime::<Utc>::MAX_UTC
+                } else {
+                    DateTime::<Utc>::MIN_UTC
+                }
+            })
     }
 
-    /// Control's estimated current time, or `None` when it lands before
+    /// Control's estimated current time, or `None` when it overflows or lands before
     /// [`flag_expired_peers_epoch`] — the guard both `flagExpiredPeers` and `nextPeerExpiry` apply
     /// before doing anything at all.
     fn usable_control_now(&self, local_now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let control_now = self.control_now(local_now);
+        let control_now = local_now.checked_add_signed(self.clock_delta)?;
         (control_now >= flag_expired_peers_epoch()).then_some(control_now)
     }
 
@@ -669,6 +689,19 @@ mod tests {
         assert_eq!(
             em.next_peer_expiry([&p], None, now()),
             Some(now() + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS))
+        );
+    }
+
+    #[test]
+    fn extreme_max_utc_control_time_never_panics_on_subsequent_ticks() {
+        let mut em = ExpiryManager::new();
+        let t0 = now();
+        em.on_control_time(DateTime::<Utc>::MAX_UTC, t0);
+        let t1 = t0 + TimeDelta::seconds(5);
+        let p = peer("a", 1, Some(t1 + TimeDelta::minutes(10)));
+        assert_eq!(
+            em.next_peer_expiry([&p], None, t1),
+            Some(t1 + TimeDelta::minutes(10))
         );
     }
 }

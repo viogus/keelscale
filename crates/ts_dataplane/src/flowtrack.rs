@@ -24,6 +24,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
+    time::{Duration, Instant},
 };
 
 use ts_packetfilter::IpProto;
@@ -33,6 +34,9 @@ use ts_packetfilter::IpProto;
 /// memory a stream of outbound datagrams to distinct destinations can pin, and it is the reason a
 /// peer cannot grow this table without limit.
 pub(crate) const LRU_MAX: usize = 512;
+
+/// Idle expiry for tracked UDP/SCTP reverse-flow entries (`[M-19]`).
+const FLOW_IDLE_TTL: Duration = Duration::from_secs(180);
 
 /// One tracked flow, the port of Go `net/flowtrack.Tuple`: the protocol and a full `ip:port` on
 /// each side. Both ports are part of the key, which is what makes an entry admit the reply to
@@ -65,8 +69,8 @@ fn is_tracked(proto: IpProto) -> bool {
 /// goroutines, while this fork's dataplane step is single-threaded and takes `&mut self`.
 #[derive(Debug, Default)]
 pub(crate) struct FlowCache {
-    /// The tracked flows, each mapped to the recency stamp it currently holds.
-    by_tuple: HashMap<Tuple, u64>,
+    /// The tracked flows, each mapped to `(recency_stamp, last_seen)`.
+    by_tuple: HashMap<Tuple, (u64, Instant)>,
     /// The same flows indexed by that stamp, so the least-recently-used one is the first entry.
     by_recency: BTreeMap<u64, Tuple>,
     /// The next recency stamp to hand out. Monotonic; one increment per insert or hit.
@@ -119,6 +123,13 @@ impl FlowCache {
         self.get(&Tuple { proto, src, dst })
     }
 
+    /// Drop all cached reverse-flow entries (called whenever a new ACL packet filter is installed
+    /// so revoked UDP/SCTP flows cannot persist across policy updates, `[M-19]`).
+    pub(crate) fn clear(&mut self) {
+        self.by_tuple.clear();
+        self.by_recency.clear();
+    }
+
     /// How many flows are currently tracked. Never exceeds [`LRU_MAX`].
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -135,14 +146,13 @@ impl FlowCache {
     /// Go `lru.Cache.Add`: insert (or refresh) `tuple`, then evict from the back until the cache is
     /// within `MaxEntries`.
     fn add(&mut self, tuple: Tuple) {
+        let now = Instant::now();
         let stamp = self.bump();
-        if let Some(previous) = self.by_tuple.insert(tuple, stamp) {
+        if let Some((previous, _)) = self.by_tuple.insert(tuple, (stamp, now)) {
             self.by_recency.remove(&previous);
         }
         self.by_recency.insert(stamp, tuple);
 
-        // The bound is the whole point: a peer that provokes — or an embedder that sends —
-        // datagrams to endlessly many distinct destinations must not be able to grow this table.
         while self.by_tuple.len() > LRU_MAX {
             let Some((_, evicted)) = self.by_recency.pop_first() else {
                 break;
@@ -151,13 +161,20 @@ impl FlowCache {
         }
     }
 
-    /// Go `lru.Cache.Get`: report whether `tuple` is present, moving it to the front if it is.
+    /// Go `lru.Cache.Get`: report whether `tuple` is present and within [`FLOW_IDLE_TTL`], moving
+    /// it to the front if it is.
     fn get(&mut self, tuple: &Tuple) -> bool {
-        let Some(&previous) = self.by_tuple.get(tuple) else {
+        let Some(&(previous, last_seen)) = self.by_tuple.get(tuple) else {
             return false;
         };
+        let now = Instant::now();
+        if now.saturating_duration_since(last_seen) > FLOW_IDLE_TTL {
+            self.by_tuple.remove(tuple);
+            self.by_recency.remove(&previous);
+            return false;
+        }
         let stamp = self.bump();
-        self.by_tuple.insert(*tuple, stamp);
+        self.by_tuple.insert(*tuple, (stamp, now));
         self.by_recency.remove(&previous);
         self.by_recency.insert(stamp, *tuple);
         true

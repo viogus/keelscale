@@ -231,6 +231,18 @@ pub(crate) struct DnsView {
 }
 
 impl DnsView {
+    #[inline]
+    fn is_exit_node_configured(&self) -> bool {
+        #[cfg(feature = "tun")]
+        {
+            self.exit_node_configured
+        }
+        #[cfg(not(feature = "tun"))]
+        {
+            false
+        }
+    }
+
     /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
     fn node_by_name(&self, name: &str) -> Option<Node> {
         if let Some(node) = self
@@ -864,12 +876,17 @@ fn decide_inner(
         ))
     };
 
-    // Fail closed: MagicDNS off, or `accept_dns` is false without TUN tailnet-only exception.
-    if !view.cfg.magic_dns
+    // Fail closed: MagicDNS off (except TUN exit-node global DNS capture and the exit-node
+    // peerAPI DoH server, both of which must still forward recursive queries even when control
+    // disabled `magic_dns`, `[H-12]`), or `accept_dns` is false without TUN tailnet-only exception.
+    let is_peerapi = !honor_local_accept_dns && !serve_local_overlay;
+    let exit_global_dns = use_host_fallbacks && view.accept_dns && view.is_exit_node_configured();
+    if (!view.cfg.magic_dns && !exit_global_dns && !is_peerapi)
         || (honor_local_accept_dns && !view.accept_dns && !view.serve_tailnet_when_unaccepted)
     {
         return Some(reply(Rcode::Refused, &[]));
     }
+    let serve_local_overlay = serve_local_overlay && view.cfg.magic_dns;
 
     let canon = q.name.to_canon();
 
@@ -1056,12 +1073,25 @@ fn forward_or_nxdomain(
         return Decision::Reply(encode_response(id, q, rd, Rcode::Refused, &[], None));
     }
 
+    let can_delegate_to_exit_doh =
+        honor_local_accept_dns && matches!(recursive_plan(view, Vec::new()), RecursivePlan::Doh(_));
+
     let (resolvers, recursive) = match view.route_for(canon, use_host_fallbacks) {
         Upstreams::Route(resolvers) => (resolvers, false),
         Upstreams::Recursive(resolvers) => (resolvers, true),
         // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
         // Go's `localDomains` *is* this route set, so the route's own suffix names the zone.
         Upstreams::Block => return Decision::Reply(nxdomain(canon)),
+        // When an exit node exposes peerAPI DoH, recursive queries delegate over the overlay even
+        // when control pushed no tailnet resolvers and no local IPv4 fallback exists (`[H-12]`).
+        Upstreams::None if can_delegate_to_exit_doh => {
+            return Decision::Forward {
+                upstreams: Vec::new(),
+                query: buf.to_vec(),
+                servfail,
+                recursive: true,
+            };
+        }
         // No route and no resolver: an off-tailnet name we have nowhere to forward — SERVFAIL, not
         // a cacheable non-existence (Go forwarder.go:1207).
         Upstreams::None => return Decision::Reply(servfail),
@@ -1075,7 +1105,7 @@ fn forward_or_nxdomain(
         .iter()
         .filter_map(|r| UpstreamTarget::from_resolver(r, self_v4))
         .collect();
-    if upstreams.is_empty() {
+    if upstreams.is_empty() && !(recursive && can_delegate_to_exit_doh) {
         // We had a route but every resolver was filtered out (IPv6-only): we cannot forward this
         // off-tailnet name, so soft-fail rather than assert non-existence.
         Decision::Reply(servfail)

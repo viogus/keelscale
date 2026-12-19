@@ -467,10 +467,10 @@ pub(crate) fn dns_source_allowed(
     filter: Option<&(dyn ts_packetfilter::Filter + Send + Sync)>,
     src: std::net::IpAddr,
 ) -> bool {
-    if view.peers.as_ref().and_then(|p| p.get(&src)).is_none() {
+    let Some((_, peer_node)) = view.peers.as_ref().and_then(|p| p.get(&src)) else {
         tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
         return false;
-    }
+    };
 
     // Go: `f := b.filterAtomic.Load(); if f == nil { return false }`.
     let Some(filter) = filter else {
@@ -488,11 +488,7 @@ pub(crate) fn dns_source_allowed(
         },
     };
 
-    // Node capabilities are not threaded into the ACL match anywhere in this fork yet (the
-    // dataplane's rule match passes an empty set too, `ts_dataplane::inbound_filter_verdict`), so a
-    // policy that grants internet access by capability rather than by source prefix will refuse
-    // here. Fail-closed, and it moves in step with the dataplane when caps are wired in.
-    let caps = [];
+    let caps = peer_node.cap_map.keys().map(String::as_str);
     filter.can_access(&info, caps)
 }
 
@@ -713,6 +709,20 @@ fn server_decide(
                 servfail: resp,
             }
         }
+        Some(Decision::Reply(resp))
+            if !forward_exit_egress
+                && !view.cfg.magic_dns
+                && resp.get(3).is_some_and(|b| b & 0x0F == RCODE_SERVFAIL) =>
+        {
+            ServerDecision::Reply(encode_response(
+                decoded.id,
+                &decoded.question,
+                decoded.recursion_desired,
+                Rcode::Refused,
+                &[],
+                None,
+            ))
+        }
         Some(Decision::Reply(resp)) => ServerDecision::Reply(resp),
         Some(Decision::Forward {
             upstreams,
@@ -833,10 +843,9 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(
 
             let mut body = buf[header_end..].to_vec();
             while body.len() < len {
-                if buf.len() + tmp.len() > MAX_REQUEST + 1024 {
-                    return Ok(Some(DohRequest::TooLarge));
-                }
-                let n = stream.read(&mut tmp).await?;
+                let remaining = len - body.len();
+                let cap = remaining.min(tmp.len());
+                let n = stream.read(&mut tmp[..cap]).await?;
                 if n == 0 {
                     return Ok(Some(DohRequest::BadRequest));
                 }

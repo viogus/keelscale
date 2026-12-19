@@ -171,6 +171,10 @@ impl Filter for DropAllFilter {
 
         None
     }
+
+    fn is_lockdown(&self) -> bool {
+        true
+    }
 }
 
 /// Fail-closed lockdown filter used when control sends an untrusted packet filter (for example,

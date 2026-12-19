@@ -189,6 +189,68 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     }
 }
 
+/// Check whether `ip` is a permissible underlay dial target for a DERP/STUN server named
+/// `hostname`:
+/// - Unconditionally rejects unspecified, `0.0.0.0/8`, `240.0.0.0/4`, link-local / cloud IMDS
+///   (`169.254.0.0/16`, `fe80::/10`, `168.63.129.16`), multicast, broadcast, NAT64 well-known
+///   (`64:ff9b::/96`), IPv4-compatible `::/96`, and Tailscale overlay CGNAT/ULA addresses.
+/// - Permits loopback (`127.0.0.0/8`, `::1`) **only** when `hostname` itself explicitly designates
+///   loopback (`localhost` or a loopback IP literal), preventing a remote control server from
+///   steering `DERPMap` probes into host loopback services under a public hostname.
+#[must_use]
+pub fn is_permitted_derp_dial_ip(ip: IpAddr, hostname: &str) -> bool {
+    let trimmed_host = hostname
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let host_is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
+        || trimmed_host
+            .parse::<IpAddr>()
+            .is_ok_and(|h| h.to_canonical().is_loopback());
+
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+            let is_wireserver = oct == [168, 63, 129, 16];
+            if v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_this_or_reserved
+                || is_cgnat
+                || is_wireserver
+            {
+                return false;
+            }
+            if v4.is_loopback() {
+                return host_is_loopback;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || is_nat64
+                || is_v4_compat
+                || is_ts_ula
+            {
+                return false;
+            }
+            if v6.is_loopback() {
+                return host_is_loopback;
+            }
+            true
+        }
+    }
+}
+
 #[tracing::instrument(skip_all, level = "trace")]
 async fn dial_by_ipusage(
     ip: IpUsage<impl Into<IpAddr>>,
@@ -201,6 +263,12 @@ async fn dial_by_ipusage(
         IpUsage::Disable => Ok(None),
         IpUsage::FixedAddr(ip) => {
             let ip = ip.into();
+            if !is_permitted_derp_dial_ip(ip, &hostname) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing forbidden DERP target IP {ip} for host '{hostname}'"),
+                ));
+            }
             ts_http_util::connect_tcp_marked(
                 SocketAddr::new(ip, port),
                 Some(DERP_TCP_CONNECT_TIMEOUT),
@@ -208,13 +276,32 @@ async fn dial_by_ipusage(
             .await
             .map(Some)
         }
-        IpUsage::UseDns => ts_http_util::connect_host_marked(
-            &hostname,
-            port,
-            Some(want_v6),
-            Some(DERP_TCP_CONNECT_TIMEOUT),
-        )
-        .await
-        .map(Some),
+        IpUsage::UseDns => {
+            let resolved = ts_http_util::lookup_host_marked(&hostname, port).await?;
+            let mut last_err = None;
+            for sa in resolved {
+                if sa.is_ipv6() != want_v6 {
+                    continue;
+                }
+                if !is_permitted_derp_dial_ip(sa.ip(), &hostname) {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing forbidden DNS-resolved DERP target IP {} for host '{hostname}'",
+                            sa.ip()
+                        ),
+                    ));
+                    continue;
+                }
+                match ts_http_util::connect_tcp_marked(sa, Some(DERP_TCP_CONNECT_TIMEOUT)).await {
+                    Ok(stream) => return Ok(Some(stream)),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            match last_err {
+                Some(e) => Err(e),
+                None => Ok(None),
+            }
+        }
     }
 }

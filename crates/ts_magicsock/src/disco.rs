@@ -15,7 +15,7 @@ use ts_disco_protocol::{
     AllocateUdpRelayEndpointsRequest, AllocateUdpRelayEndpointsResponse,
     BIND_UDP_RELAY_CHALLENGE_LEN, BindUdpRelayEndpoint, BindUdpRelayEndpointAnswer,
     BindUdpRelayEndpointChallenge, BindUdpRelayEndpointCommon, CallMeMaybe, CallMeMaybeVia,
-    Endpoint, Header, Message, MessageType, Packet, Ping, Pong, is_disco_message,
+    Endpoint, Header, Message, MessageType, Packet, Ping, Pong, SalsaBox, is_disco_message,
 };
 use ts_keys::{DiscoPrivateKey, DiscoPublicKey, NodePublicKey};
 use ts_packet::geneve::{
@@ -517,6 +517,27 @@ impl RelayHandshakeCommon {
     }
 }
 
+/// Extract the cleartext `sender_pub` (`[6..38]`) from a valid encrypted disco header BEFORE
+/// running any X25519 Diffie-Hellman scalar multiplication.
+pub fn peek_sender_pub(buf: &[u8]) -> Option<DiscoPublicKey> {
+    Packet::from_encrypted_bytes(buf)
+        .ok()
+        .map(|pkt| pkt.header().sender_pub())
+}
+
+/// Precompute the X25519 [`SalsaBox`] shared secret for `(our_disco, peer)`.
+pub fn precompute_box(our_disco: &DiscoPrivateKey, peer: &DiscoPublicKey) -> SalsaBox {
+    SalsaBox::new(&peer.into(), &our_disco.into())
+}
+
+/// Parse and open an inbound disco datagram using a precomputed [`SalsaBox`] (`[M-10]`).
+pub fn open_with_box(bx: &SalsaBox, buf: &mut [u8]) -> Result<Inbound, DiscoError> {
+    let pkt = Packet::from_encrypted_bytes_mut(buf)?;
+    let sender = pkt.header().sender_pub();
+    let plain = pkt.decrypt_in_place_with_box(bx)?;
+    decode_plaintext(sender, plain)
+}
+
 /// Parse and open an inbound disco datagram.
 ///
 /// `buf` must be a mutable copy of the received bytes (decryption happens in place). Returns
@@ -526,7 +547,13 @@ pub fn open(our_disco: &DiscoPrivateKey, buf: &mut [u8]) -> Result<Inbound, Disc
     let sender = pkt.header().sender_pub();
 
     let plain = pkt.decrypt_in_place(our_disco)?;
+    decode_plaintext(sender, plain)
+}
 
+fn decode_plaintext(
+    sender: DiscoPublicKey,
+    plain: &Packet<ts_disco_protocol::Plaintext>,
+) -> Result<Inbound, DiscoError> {
     match plain.ty() {
         Some(MessageType::Ping) => {
             // Lax parse (Go `parsePing`): a 12-byte body (tx id only, no node key) from a pre-1.16

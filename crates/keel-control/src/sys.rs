@@ -50,6 +50,33 @@ fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
             buffersize: u32,
         ) -> libc::c_int;
     }
+    // SAFETY: `libc::proc_bsdinfo` is a C POD struct for which an all-zero bit pattern is valid.
+    let mut bsdinfo: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `bsdinfo` is a writable stack `proc_bsdinfo` struct passed with its exact size.
+    let info_len = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut bsdinfo).cast(),
+            bsd_size,
+        )
+    };
+    if info_len < bsd_size {
+        return Err(format!(
+            "proc_pidinfo(PROC_PIDTBSDINFO, {pid}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let euid = current_euid();
+    if bsdinfo.pbi_uid != 0 && bsdinfo.pbi_uid != euid {
+        return Err(format!(
+            "refusing to send SIGHUP to pid {pid} owned by untrusted uid {} (expected root or uid {euid})",
+            bsdinfo.pbi_uid
+        ));
+    }
+
     let mut buf = [0u8; 4096];
     // SAFETY: `buf` is a valid 4096-byte writable stack buffer passed with its exact byte length.
     let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -87,24 +114,20 @@ fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
             meta.uid()
         ));
     }
-    let comm = fs::read_to_string(format!("{proc_dir}/comm"))
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let cmd0_base = fs::read(format!("{proc_dir}/cmdline"))
+    let exe_base = fs::read_link(format!("{proc_dir}/exe"))
         .ok()
-        .and_then(|raw| {
-            let first = raw.split(|&b| b == 0).next()?;
-            let s = std::str::from_utf8(first).ok()?;
-            Path::new(s)
+        .and_then(|p| {
+            let s = p.to_string_lossy();
+            let clean = s.strip_suffix(" (deleted)").unwrap_or(s.as_ref());
+            Path::new(clean)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(str::to_ascii_lowercase)
         })
         .unwrap_or_default();
-    if !comm.starts_with("keel") && !cmd0_base.starts_with("keel") {
+    if !exe_base.starts_with("keel") {
         return Err(format!(
-            "refusing to send SIGHUP to non-keel process pid {pid} (comm='{comm}')"
+            "refusing to send SIGHUP to non-keel process pid {pid} (exe='{exe_base}')"
         ));
     }
     Ok(())
@@ -112,6 +135,35 @@ fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
 
 #[cfg(target_os = "freebsd")]
 fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
+    // SAFETY: `libc::kinfo_proc` is a C POD struct for which an all-zero bit pattern is valid.
+    let mut kp: libc::kinfo_proc = unsafe { std::mem::zeroed() };
+    let mut kp_len = std::mem::size_of::<libc::kinfo_proc>();
+    let mib_proc = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: `mib_proc` has 4 valid sysctl selectors and `kp`/`kp_len` describe a writable stack struct.
+    let rc_proc = unsafe {
+        libc::sysctl(
+            mib_proc.as_ptr(),
+            mib_proc.len() as libc::c_uint,
+            (&raw mut kp).cast(),
+            &mut kp_len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc_proc != 0 || kp_len < std::mem::size_of::<libc::kinfo_proc>() {
+        return Err(format!(
+            "sysctl KERN_PROC_PID({pid}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let euid = current_euid();
+    if kp.ki_uid != 0 && kp.ki_uid != euid {
+        return Err(format!(
+            "refusing to send SIGHUP to pid {pid} owned by untrusted uid {} (expected root or uid {euid})",
+            kp.ki_uid
+        ));
+    }
+
     let mib = [
         libc::CTL_KERN,
         libc::KERN_PROC,
@@ -173,6 +225,50 @@ pub fn send_sighup_to_pid(pid: i32) -> Result<(), String> {
             "refusing to send SIGHUP to own keel-control pid {pid}"
         ));
     }
+    #[cfg(target_os = "linux")]
+    {
+        struct OwnedFdGuard(libc::c_int);
+        impl Drop for OwnedFdGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid open file descriptor owned exclusively by this guard.
+                unsafe {
+                    let _ = libc::close(self.0);
+                }
+            }
+        }
+
+        // Pin the target process via `pidfd_open(2)` BEFORE inspecting `/proc/<pid>` and send
+        // `SIGHUP` via `pidfd_send_signal(2)` so PID recycling between check and kill is impossible.
+        // SAFETY: `SYS_pidfd_open` takes `(pid_t, unsigned int)` integer arguments with no pointers.
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+        if raw_fd >= 0 {
+            let pidfd = OwnedFdGuard(raw_fd as libc::c_int);
+            verify_keel_daemon_pid(pid)?;
+            // SAFETY: `SYS_pidfd_send_signal` takes `(int pidfd, int sig, siginfo_t *NULL, unsigned int 0)`.
+            let sig_rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.0,
+                    libc::SIGHUP,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0 as libc::c_uint,
+                )
+            };
+            return if sig_rc == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "pidfd_send_signal({pid}, SIGHUP) failed: {}",
+                    std::io::Error::last_os_error()
+                ))
+            };
+        }
+        let open_err = std::io::Error::last_os_error();
+        if open_err.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(format!("pidfd_open({pid}) failed: {open_err}"));
+        }
+    }
+
     verify_keel_daemon_pid(pid)?;
     // SAFETY: `libc::kill` takes two plain integer values (`pid > 1` and `SIGHUP`), has no memory
     // or pointer preconditions, and returns `0` on success or `-1` with `errno` set on failure.
@@ -339,7 +435,7 @@ pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
     let euid = current_euid();
     let egid = current_egid();
 
-    let mut cur = abs.parent();
+    let mut cur = Some(abs.as_path());
     while let Some(anc) = cur {
         if anc.as_os_str().is_empty() {
             break;

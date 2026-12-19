@@ -18,11 +18,12 @@ mod pong;
 mod relay;
 
 pub use call_me_maybe::CallMeMaybe;
+pub use crypto_box::SalsaBox;
 pub use endpoint::Endpoint;
 pub use error::Error;
 pub use header::Header;
 pub use message_type::MessageType;
-pub use packet::Packet;
+pub use packet::{Packet, Plaintext};
 pub use ping::Ping;
 pub use pong::Pong;
 pub use relay::{

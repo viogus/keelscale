@@ -120,8 +120,9 @@ impl RelayServerEndpoint {
             addr_ports: wire
                 .addr_ports
                 .iter()
-                .take(MAX_RELAY_ADDR_PORTS)
                 .map(|e| e.socket_addr())
+                .filter(|a| a.port() != 0)
+                .take(MAX_RELAY_ADDR_PORTS)
                 .collect(),
         }
     }
@@ -556,6 +557,28 @@ impl RelayPaths {
                 })
             })
             .map(|(peer, _)| *peer)
+    }
+
+    /// Whether an active relay slot exists on `vni` expecting a disco frame sealed by `sender`
+    /// (`server_disco` when `control` is true, or `peer` when `control` is false). Checked BEFORE
+    /// running X25519/XSalsa20-Poly1305 decryption (`[M-10]`).
+    pub(crate) fn expects_disco_sender(
+        &self,
+        vni: u32,
+        control: bool,
+        sender: &DiscoPublicKey,
+    ) -> bool {
+        if control {
+            self.by_peer.values().any(|slots| {
+                slots
+                    .iter()
+                    .any(|p| p.endpoint.vni == vni && p.endpoint.server_disco == *sender)
+            })
+        } else {
+            self.by_peer
+                .get(sender)
+                .is_some_and(|slots| slots.iter().any(|p| p.endpoint.vni == vni))
+        }
     }
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.

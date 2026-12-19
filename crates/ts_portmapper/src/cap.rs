@@ -652,6 +652,11 @@ fn new_socket() -> Result<Socket, CapError> {
         .map_err(|e| CapError::io("socket", &e))?;
     s.set_nonblocking(true)
         .map_err(|e| CapError::io("socket", &e))?;
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::fd::AsRawFd as _;
+        crate::gateway::apply_freebsd_underlay_fib_fd(s.as_raw_fd());
+    }
     set_dontroute(&s)?;
     Ok(s)
 }

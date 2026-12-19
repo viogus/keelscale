@@ -562,17 +562,25 @@ async fn watch_control_reloads(
         };
 
         if let Some(ref resolver) = cert_resolver {
-            let tls_res = if force_reload {
-                resolver.force_reload().map(|()| true)
-            } else {
-                resolver.reload_if_changed()
-            };
+            let resolver_cl = Arc::clone(resolver);
+            let tls_res = tokio::task::spawn_blocking(move || {
+                if force_reload {
+                    resolver_cl.force_reload().map(|()| true)
+                } else {
+                    resolver_cl.reload_if_changed()
+                }
+            })
+            .await;
             match tls_res {
-                Ok(true) => tracing::info!("reloaded control plane TLS certificate and key"),
-                Ok(false) => {}
-                Err(err) => tracing::error!(
+                Ok(Ok(true)) => tracing::info!("reloaded control plane TLS certificate and key"),
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => tracing::error!(
                     error = %err,
                     "failed to reload control plane TLS certificate/key; retaining previous keypair"
+                ),
+                Err(err) => tracing::error!(
+                    error = %err,
+                    "TLS reload worker panicked; retaining previous keypair"
                 ),
             }
         }

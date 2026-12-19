@@ -97,7 +97,15 @@ pub(crate) fn read_regular_limited(
     max_bytes: u64,
     label: &'static str,
 ) -> Result<Vec<u8>, DerperError> {
-    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7002, false)
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
+    }
+    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7002, true)
 }
 
 fn read_private_key_limited(

@@ -76,6 +76,59 @@ impl Debug for ControlTcpDialer<'_> {
     }
 }
 
+fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bool {
+    let trimmed_host = control_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let host_is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
+        || trimmed_host
+            .parse::<core::net::IpAddr>()
+            .is_ok_and(|h| h.to_canonical().is_loopback());
+
+    match ip.to_canonical() {
+        core::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+            let is_wireserver = oct == [168, 63, 129, 16];
+            if v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_this_or_reserved
+                || is_cgnat
+                || is_wireserver
+            {
+                return false;
+            }
+            if v4.is_loopback() {
+                return host_is_loopback;
+            }
+            true
+        }
+        core::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+            let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || is_nat64
+                || is_v4_compat
+                || is_ts_ula
+            {
+                return false;
+            }
+            if v6.is_loopback() {
+                return host_is_loopback;
+            }
+            true
+        }
+    }
+}
+
 impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
         match self {
@@ -91,6 +144,14 @@ impl TcpDialer for ControlTcpDialer<'_> {
 
                 match candidate.mode {
                     DialMode::Ip(ip) => {
+                        if !is_permitted_control_plan_ip(ip, host) {
+                            return Err(tokio::io::Error::new(
+                                tokio::io::ErrorKind::InvalidInput,
+                                format!(
+                                    "control dial plan: refusing forbidden candidate IP {ip} for control host '{host}'"
+                                ),
+                            ));
+                        }
                         ts_http_util::connect_tcp_marked(
                             core::net::SocketAddr::new(ip, port),
                             Some(candidate.timeout),
@@ -160,8 +221,7 @@ impl ControlDialer {
                         continue;
                     }
 
-                    let start_after = self.timestamp + candidate.start_delay_sec;
-                    if start_after > now {
+                    if now.saturating_duration_since(self.timestamp) < candidate.start_delay_sec {
                         continue;
                     }
 
@@ -170,7 +230,9 @@ impl ControlDialer {
                         continue;
                     }
 
-                    if selected_candidate.is_none_or(|(prio, _idx, elem)| prio < elem.priority) {
+                    if selected_candidate
+                        .is_none_or(|(prio, _idx, _elem)| prio < candidate.priority)
+                    {
                         selected_candidate = Some((candidate.priority, i, candidate));
                     }
                 }
@@ -277,4 +339,56 @@ where
     tracing::debug!("http2 connection to control established");
 
     Ok(h2_conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dial_plan::{DialCandidate, DialMode, DialPlan};
+    use core::time::Duration;
+
+    #[test]
+    fn next_dialer_handles_extreme_start_delay_and_selects_highest_priority() {
+        let mut dialer = ControlDialer::default();
+        let low = DialCandidate {
+            mode: DialMode::Ip("198.51.100.1".parse().unwrap()),
+            timeout: Duration::from_secs(2),
+            start_delay_sec: Duration::ZERO,
+            priority: 10,
+        };
+        let high = DialCandidate {
+            mode: DialMode::Ip("198.51.100.2".parse().unwrap()),
+            timeout: Duration::from_secs(2),
+            start_delay_sec: Duration::ZERO,
+            priority: 100,
+        };
+        let huge_delay = DialCandidate {
+            mode: DialMode::Ip("198.51.100.3".parse().unwrap()),
+            timeout: Duration::from_secs(2),
+            start_delay_sec: Duration::from_secs(u64::MAX / 2),
+            priority: 250,
+        };
+        assert!(dialer.update_dial_plan(&DialPlan::Plan(vec![low, high, huge_delay])));
+        let picked = format!("{:?}", dialer.next_dialer());
+        assert!(
+            picked.contains("198.51.100.2"),
+            "must pick highest ready priority (100) without overflowing on huge start_delay_sec: {picked}"
+        );
+    }
+
+    #[test]
+    fn control_plan_ip_blocks_imds_and_cross_boundary_loopback() {
+        assert!(!is_permitted_control_plan_ip(
+            "169.254.169.254".parse().unwrap(),
+            "control.example.com"
+        ));
+        assert!(!is_permitted_control_plan_ip(
+            "127.0.0.1".parse().unwrap(),
+            "control.example.com"
+        ));
+        assert!(is_permitted_control_plan_ip(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1"
+        ));
+    }
 }

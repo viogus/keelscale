@@ -39,7 +39,7 @@ impl MagicSock {
         &self,
         peer: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
-    ) {
+    ) -> bool {
         let m = crate::metrics::metrics();
         if !endpoint.is_for_pair(&self.our_disco.public_key(), &peer) {
             tracing::debug!(
@@ -47,7 +47,7 @@ impl MagicSock {
                 "dropping call-me-maybe-via: relay endpoint was not allocated for this pair"
             );
             m.disco_call_me_maybe_via_recv_rejected.inc();
-            return;
+            return false;
         }
 
         let mut refused: Vec<SocketAddr> = Vec::new();
@@ -68,17 +68,12 @@ impl MagicSock {
             m.peer_relay_addr_refused.add(refused.len() as i64);
         }
         if addrs.is_empty() {
-            // Distinguish the two ways of arriving here. An endpoint that advertised nothing
-            // usable *to us* because the class filter took it all is this fork's divergence from
-            // upstream, and it is the one an operator running a self-hosted relay server needs to
-            // be told about; an endpoint that advertised no addresses at all is refused by
-            // upstream too (its `sentBindAny` stays false) and needs no special signal.
             if !refused.is_empty() {
                 m.peer_relay_endpoint_all_addrs_refused.inc();
                 self.warn_relay_addrs_all_refused_once(&peer, &refused);
             }
             m.disco_call_me_maybe_via_recv_rejected.inc();
-            return;
+            return false;
         }
 
         let vni = endpoint.vni;
@@ -93,14 +88,11 @@ impl MagicSock {
             if !relay.insert_at(peer, endpoint, generation, Instant::now()) {
                 tracing::trace!(%peer, "ignoring superseded relay endpoint allocation");
                 m.disco_call_me_maybe_via_recv_rejected.inc();
-                return;
+                return false;
             }
         }
         m.disco_call_me_maybe_via_recv.inc();
 
-        // The bind message is sealed to the RELAY SERVER's disco key, not the peer's: this leg of
-        // the handshake is between us and the server. `challenge` is meaningless here and upstream
-        // sends it zeroed, purely so all three handshake messages are the same length.
         let common = RelayHandshakeCommon {
             vni,
             generation,
@@ -108,8 +100,6 @@ impl MagicSock {
             challenge: [0u8; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
         };
         for addr in addrs {
-            // Sealed per address rather than once: a fresh nonce per datagram, matching upstream,
-            // which calls `sendDiscoMessage` once per candidate.
             let frame = match disco::seal_relay_bind(&self.our_disco, &server, common) {
                 Ok(frame) => frame,
                 Err(e) => {
@@ -117,13 +107,12 @@ impl MagicSock {
                     continue;
                 }
             };
-            // Control bit set: this message terminates *on* the relay server rather than being
-            // forwarded through it.
             let wire = disco::geneve_encap_disco(vni, true, &frame);
             if let Err(e) = self.send_relay_datagram(&wire, addr).await {
                 tracing::debug!(error = %e, %addr, "sending relay bind message");
             }
         }
+        true
     }
 
     /// Handle a Geneve-encapsulated disco frame arriving on the underlay socket — the peer-relay
@@ -149,7 +138,22 @@ impl MagicSock {
         vni: u32,
         control: bool,
     ) {
-        let msg = match disco::open(&self.our_disco, frame) {
+        let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
+            return;
+        };
+        // Pre-DH check (`[M-10]`): reject Geneve disco frames targeting a VNI/sender with no
+        // matching active relay slot before running X25519 scalar multiplication.
+        if !lock(&self.relay_paths).expects_disco_sender(vni, control, &claimed_sender) {
+            if !control {
+                crate::metrics::metrics().disco_ping_recv_rejected.inc();
+            }
+            return;
+        }
+        if !self.try_take_udp_disco_token() {
+            return;
+        }
+        let bx = self.get_or_cache_disco_box(claimed_sender);
+        let msg = match disco::open_with_box(&bx, frame) {
             Ok(msg) => msg,
             Err(e) => {
                 tracing::trace!(error = %e, %from, "ignoring undecodable relayed disco datagram");
@@ -231,6 +235,15 @@ impl MagicSock {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
+            if challenge.generation != path.generation {
+                tracing::debug!(
+                    %from,
+                    got = challenge.generation,
+                    expected = path.generation,
+                    "dropping relay challenge with stale/mismatched generation"
+                );
+                return Ok(());
+            }
             if path.state >= HandshakeState::AnswerSent {
                 return Ok(());
             }
@@ -684,7 +697,115 @@ impl MagicSock {
         if self.allow_loopback_relay.load(Ordering::Relaxed) && addr.ip().is_loopback() {
             return true;
         }
-        self.is_pingable_candidate(addr) || self.is_allowed_private_relay_v4(addr)
+        self.is_pingable_candidate(addr) || self.is_allowed_private_relay_addr(addr)
+    }
+
+    /// Look up or populate a cached X25519 [`ts_disco_protocol::SalsaBox`] for `peer` (capped at
+    /// `1024` entries so even churning keys remain memory-bounded) (`[M-10]`).
+    pub(super) fn get_or_cache_disco_box(
+        &self,
+        peer: DiscoPublicKey,
+    ) -> Arc<ts_disco_protocol::SalsaBox> {
+        const MAX_CACHED_DISCO_BOXES: usize = 1024;
+        {
+            let boxes = lock(&self.disco_boxes);
+            if let Some(bx) = boxes.get(&peer) {
+                return Arc::clone(bx);
+            }
+        }
+        let computed = Arc::new(disco::precompute_box(&self.our_disco, &peer));
+        let mut boxes = lock(&self.disco_boxes);
+        if boxes.len() >= MAX_CACHED_DISCO_BOXES
+            && !boxes.contains_key(&peer)
+            && let Some(evict) = boxes.keys().next().copied()
+        {
+            boxes.remove(&evict);
+        }
+        Arc::clone(boxes.entry(peer).or_insert(computed))
+    }
+
+    /// Pre-decrypt UDP disco token bucket (`burst = 512`, `refill = 256/s`) bounding worst-case
+    /// receive-pump symmetric/asymmetric disco verification work (`[M-10]`).
+    pub(super) fn try_take_udp_disco_token(&self) -> bool {
+        const BURST_MT: u64 = 512_000;
+        const REFILL_PER_SEC: u64 = 256;
+        let now = Instant::now();
+        let mut guard = lock(&self.udp_disco_bucket);
+        let (ref mut mt, ref mut last) = *guard;
+        let raw_ms = now.saturating_duration_since(*last).as_millis();
+        let elapsed_ms = raw_ms.min(60_000) as u64;
+        if elapsed_ms > 0 {
+            let added = elapsed_ms.saturating_mul(REFILL_PER_SEC);
+            *mt = (*mt).saturating_add(added).min(BURST_MT);
+            if *mt >= BURST_MT || raw_ms >= 60_000 {
+                *last = now;
+            } else {
+                *last += Duration::from_millis(elapsed_ms);
+            }
+        }
+        if *mt < 1_000 {
+            return false;
+        }
+        *mt -= 1_000;
+        true
+    }
+
+    /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`).
+    pub(super) fn open_udp_disco_prechecked(&self, datagram: &mut [u8]) -> Option<Inbound> {
+        let claimed_sender = disco::peek_sender_pub(datagram)?;
+        if !self.try_take_udp_disco_token() {
+            return None;
+        }
+        let known_in_paths = {
+            let paths = lock(&self.paths);
+            paths.contains_key(&claimed_sender)
+                || paths
+                    .values()
+                    .any(|pp| pp.inactive_disco() == Some(claimed_sender))
+        };
+        let allowed_pre_dh = match self.binding_verifier.as_ref() {
+            Some(verify) => known_in_paths || verify(&claimed_sender, None),
+            None => {
+                if !known_in_paths {
+                    self.warn_no_verifier_once();
+                    crate::metrics::metrics().disco_ping_recv_rejected.inc();
+                }
+                known_in_paths
+            }
+        };
+        if !allowed_pre_dh {
+            crate::metrics::metrics().disco_ping_recv_rejected.inc();
+            return None;
+        }
+        let bx = self.get_or_cache_disco_box(claimed_sender);
+        match disco::open_with_box(&bx, datagram) {
+            Ok(msg) => Some(msg),
+            Err(e) => {
+                tracing::trace!(error = %e, "ignoring undecodable disco datagram");
+                None
+            }
+        }
+    }
+
+    /// Open a DERP-relayed disco frame, reusing a cached `SalsaBox` if one already exists for
+    /// `claimed_sender` without invoking `binding_verifier` ahead of capability checks (`[M-10]`).
+    pub(super) fn open_derp_disco_cached(
+        &self,
+        frame: &mut [u8],
+    ) -> Result<Inbound, crate::error::DiscoError> {
+        let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
+            return Err(crate::error::DiscoError::Malformed);
+        };
+        let existing = lock(&self.disco_boxes).get(&claimed_sender).cloned();
+        if let Some(bx) = existing {
+            return disco::open_with_box(&bx, frame);
+        }
+        if lock(&self.paths).contains_key(&claimed_sender) {
+            let bx = self.get_or_cache_disco_box(claimed_sender);
+            disco::open_with_box(&bx, frame)
+        } else {
+            disco::open(&self.our_disco, frame)
+        }
     }
 
     /// Whether an inbound peer-relay message sourced from `from` may be **replied to**.
@@ -978,13 +1099,44 @@ impl MagicSock {
         source: ReflexiveSource,
         now: Instant,
     ) {
-        if source == ReflexiveSource::PeerPong && !self.is_global_peer_observation(&addr) {
-            tracing::debug!(%addr, "not advertising a pong-observed address that is not global");
+        let addr = canonical_socket_addr(addr);
+        if addr.port() == 0 {
             return;
         }
+        match source {
+            ReflexiveSource::PeerPong => {
+                if !self.is_global_peer_observation(&addr) {
+                    tracing::debug!(
+                        %addr,
+                        "not advertising a pong-observed address that is not global"
+                    );
+                    return;
+                }
+            }
+            ReflexiveSource::Stun => {
+                // Reject spoofed/malformed STUN XOR-MAPPED-ADDRESS classes (`[M-12]`): loopback
+                // (unless the socket itself is bound to loopback in localhost unit tests), all
+                // link-local/IMDS (`169.254.0.0/16`, `fe80::/10`), multicast, broadcast,
+                // unspecified, `0.0.0.0/8`, `240.0.0.0/4`, NAT64 well-known, and Tailscale overlay IPs.
+                let is_link_local = match addr.ip() {
+                    IpAddr::V4(v4) => v4.is_link_local(),
+                    IpAddr::V6(v6) => v6.is_unicast_link_local(),
+                };
+                if is_link_local
+                    || !crate::local_addrs::is_advertisable(addr.ip(), self.is_bound_to_loopback())
+                {
+                    tracing::debug!(
+                        %addr,
+                        "rejecting STUN reflexive address in non-advertisable address class"
+                    );
+                    return;
+                }
+                if addr.is_ipv6() && (!self.enable_ipv6 || !self.sends_ipv6()) {
+                    return;
+                }
+            }
+        }
         let inserted = lock(&self.reflexive).note(addr, source, now);
-        // Count only an admission (off the lock), not a refresh of a stored address or a rejected
-        // one. An address admitted again after a sweep expired it or it was replaced counts again.
         if inserted {
             crate::metrics::metrics().reflexive_learned.inc();
         }
@@ -1049,7 +1201,7 @@ impl MagicSock {
         }
 
         let req = crate::stun::encode_binding_request(tx_id);
-        let sock = self.sock().await;
+        let sock = self.try_sock().await?;
         let bound_addr = *lock(&self.bound_addr);
         crate::pktinfo::send_to_dual_stack(&sock, &req, server, bound_addr).await?;
         Ok(())
@@ -1095,11 +1247,15 @@ impl MagicSock {
     /// pinning to the server address would reject valid responses without adding real security.
     pub(super) fn handle_stun_response(&self, src: SocketAddr, buf: &[u8]) -> bool {
         // The transaction id occupies bytes[8..20] of every STUN message.
+        let src_ip = src.ip().to_canonical();
+        let src_link_local = match src_ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
         if buf.len() < 20
             || src.port() == 0
-            || src.ip().is_unspecified()
-            || src.ip().is_multicast()
-            || crate::local_addrs::is_tailscale_ip(src.ip())
+            || src_link_local
+            || !crate::local_addrs::is_advertisable(src_ip, self.is_bound_to_loopback())
         {
             return false;
         }
@@ -1302,6 +1458,33 @@ impl MagicSock {
                     // A solicited pong matched an outstanding ping we sent — this confirms a direct
                     // path and feeds the direct-vs-DERP ratio.
                     crate::metrics::metrics().disco_pong_recv_solicited.inc();
+                    // Reclaim `addr_to_disco` on the confirmed candidate address if an unconfirmed
+                    // peer squatted it via `MapRequest.Endpoints` (`[H-02]`).
+                    {
+                        let _owners = lock(&self.endpoint_owners);
+                        let now = Instant::now();
+                        let reclaim = {
+                            let paths = lock(&self.paths);
+                            let owner_and_best = paths
+                                .get(&sender)
+                                .and_then(|pp| pp.best_addr(now).map(|b| (sender, b)))
+                                .or_else(|| {
+                                    paths.iter().find_map(|(&active, pp)| {
+                                        (pp.inactive_disco() == Some(sender))
+                                            .then(|| pp.best_addr(now).map(|b| (active, b)))
+                                            .flatten()
+                                    })
+                                });
+                            owner_and_best.filter(|&(owner, best)| {
+                                !paths.iter().any(|(&other, pp)| {
+                                    other != owner && pp.best_addr(now) == Some(best)
+                                })
+                            })
+                        };
+                        if let Some((owner, best)) = reclaim {
+                            lock(&self.addr_to_disco).insert(best, owner);
+                        }
+                    }
                     if newly_confirmed {
                         self.path_confirmed_notify.notify_one();
                     }

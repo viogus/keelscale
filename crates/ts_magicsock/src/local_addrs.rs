@@ -6,7 +6,7 @@
 //! (`wgengine/magicsock/magicsock.go` `determineEndpoints`, using `net/netmon/state.go`
 //! `LocalAddresses`); [`local_addresses`] ports that selection.
 
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv6Addr};
 use std::{collections::HashMap, io, sync::Arc};
 
 /// One address assigned to a host interface: the parts of a `getifaddrs` entry that
@@ -218,10 +218,38 @@ fn mask_v6(ip: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
 /// takes loopback from interface enumeration while any other address exists.
 pub(crate) fn is_advertisable(ip: IpAddr, bound_to_loopback: bool) -> bool {
     let ip = ip.to_canonical();
-    if ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
-        return false;
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            if v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || oct == [169, 254, 169, 254]
+                || oct[0] == 0
+                || oct[0] >= 240
+                || oct == [168, 63, 129, 16]
+                || is_tailscale_ip(IpAddr::V4(v4))
+            {
+                return false;
+            }
+            !v4.is_loopback() || bound_to_loopback
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback();
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || is_tailscale_ula(v6)
+                || is_nat64
+                || is_v4_compat
+            {
+                return false;
+            }
+            !v6.is_loopback() || bound_to_loopback
+        }
     }
-    !ip.is_loopback() || bound_to_loopback
 }
 
 #[cfg(test)]

@@ -245,10 +245,16 @@ pub fn choose_udp_leg(
                         _ => (DEFAULT_RELAY_COST_PERMILLE, DEFAULT_RELAY_HOP_OVERHEAD_MS),
                     };
                     let relay_cost = relay_cost_override_permille.unwrap_or(default_relay_cost);
-                    let d_score = dq
-                        .effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0)
-                        .unwrap_or(0);
-                    let r_score = rq.effective_score_ms(relay_cost, hop_overhead).unwrap_or(0);
+                    let d_opt = dq.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0);
+                    let r_opt = rq.effective_score_ms(relay_cost, hop_overhead);
+                    let (d_score, r_score) = match (d_opt, r_opt) {
+                        (Some(d), Some(r)) => (d, r),
+                        // An unmeasured path (`sample_count == 0`, `None` score) must NEVER be
+                        // treated as `0 ms` and preempt a measured healthy path (`[M-15]`).
+                        (None, Some(_)) => return Some(ActiveUdpLeg::PeerRelay),
+                        (Some(_), None) => return Some(ActiveUdpLeg::Direct),
+                        (None, None) => return previous.or(Some(ActiveUdpLeg::Direct)),
+                    };
 
                     match previous {
                         // When already on PeerRelay (or initial tie under RelayPreferred), only
@@ -372,6 +378,20 @@ mod tests {
         );
         assert_eq!(
             choose_udp_leg(PathPolicy::RelayOnly, None, Some(dq), Some(rq), None),
+            Some(ActiveUdpLeg::PeerRelay)
+        );
+
+        // `[M-15]`: An unmeasured (`sample_count == 0`) direct path must never be scored as `0 ms`
+        // and preempt a measured healthy `PeerRelay` leg.
+        let unmeasured_dq = ProbeQuality::default();
+        assert_eq!(
+            choose_udp_leg(
+                PathPolicy::Auto,
+                None,
+                Some(unmeasured_dq),
+                Some(rq),
+                Some(ActiveUdpLeg::PeerRelay)
+            ),
             Some(ActiveUdpLeg::PeerRelay)
         );
     }

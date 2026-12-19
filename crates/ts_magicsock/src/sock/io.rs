@@ -111,7 +111,7 @@ impl MagicSock {
                     }
                     rest = &pkts[sent..];
                 } else if crate::batch::unconnected_usable() {
-                    let sock = self.sock().await;
+                    let sock = self.try_sock().await?;
                     let bound_addr = *lock(&self.bound_addr);
                     let (sent, invalidated, gso_disabled) = crate::batch::send_to_from_batch(
                         &sock, pkts, addr, local_ip, bound_addr, allow_gso,
@@ -737,11 +737,11 @@ impl MagicSock {
             }));
         }
 
-        // Disco control traffic: handle it and invalidate the cached address->peer mapping.
+        // Disco control traffic: verify cleartext `sender_pub` membership + pre-DH token bucket
+        // and reuse cached `SalsaBox` (`[M-10]`) BEFORE running X25519 scalar multiplication.
         *last_peer = None;
-        match disco::open(&self.our_disco, datagram) {
-            Ok(msg) => self.handle_disco(msg, from, local_ip).await?,
-            Err(e) => tracing::trace!(error = %e, %from, "ignoring undecodable disco datagram"),
+        if let Some(msg) = self.open_udp_disco_prechecked(datagram) {
+            self.handle_disco(msg, from, local_ip).await?;
         }
         Ok(None)
     }
@@ -804,7 +804,7 @@ impl MagicSock {
     pub async fn handle_relayed_disco(&self, frame: &mut [u8], src: DerpSource) -> RelayedDisco {
         // Go's `derpNodeSrc`, the one identity a CallMeMaybe{Via} can be bound to.
         let derp_node_src = &src.node_key;
-        match disco::open(&self.our_disco, frame) {
+        match self.open_derp_disco_cached(frame) {
             Ok(Inbound::Ping { sender, tx_id, .. }) => self.answer_derp_ping(sender, tx_id, src),
             Ok(Inbound::CallMeMaybe { sender, endpoints }) => {
                 let m = crate::metrics::metrics();

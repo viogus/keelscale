@@ -135,7 +135,6 @@ pub async fn measure_derp_map_with_hints(
 
     for (id, region, gate) in scheduled {
         let servers = region.servers.clone();
-        let latency_map_key = format!("{id}-v4");
         let https_config = config.https;
         let probe_timeout = config.probe_timeout;
 
@@ -149,6 +148,10 @@ pub async fn measure_derp_map_with_hints(
                 .await
             })
             .await;
+            let latency_map_key = match &sample_info {
+                Some((_, addr)) if addr.is_ipv6() => format!("{id}-v6"),
+                _ => format!("{id}-v4"),
+            };
 
             Result::<_, crate::https::Error>::Ok((id, latency_map_key, sample_info))
         });

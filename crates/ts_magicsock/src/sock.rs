@@ -335,8 +335,20 @@ pub struct MagicSock {
     relay_cost_permille: std::sync::atomic::AtomicU32,
     /// Per-peer active UDP leg (`Direct` vs `PeerRelay`) used for anti-flap hysteresis.
     active_udp_legs: Mutex<HashMap<DiscoPublicKey, crate::quality::ActiveUdpLeg>>,
-    /// Opt-in gate permitting RFC 1918 private IPv4 addresses as Peer Relay candidates.
+    /// Opt-in gate permitting RFC 1918 private IPv4 and IPv6 ULA addresses as Peer Relay candidates.
     allow_private_relay_addrs: AtomicBool,
+    /// True only while `rebind()` is actively swapping the underlay socket (`[M-13]`).
+    rebind_gap: AtomicBool,
+    /// Woken when `rebind_gap` transitions back to `false` (`[M-13]`).
+    rebind_gap_notify: Notify,
+    /// Bounded precomputed X25519 `SalsaBox` cache keyed by verified/known peer `DiscoPublicKey` (`[M-10]`).
+    disco_boxes: Mutex<HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>>,
+    /// Pre-decrypt UDP disco token bucket (`(millitokens, last_refill)`) protecting the receive
+    /// coroutine against unauthenticated UDP disco floods (`[M-10]`).
+    udp_disco_bucket: Mutex<(u64, Instant)>,
+    /// Short-TTL (`5s`) cache for `dynamic_relay_ips()` avoiding repeated `getifaddrs()` walks on
+    /// inbound `0x08` allocation bursts (`[H-04]`).
+    cached_dynamic_relay_ips: Mutex<Option<(Instant, bool, Vec<IpAddr>)>>,
     /// Test-only: accept a **loopback** relay `addr:port`, which
     /// [`is_pingable_candidate`](Self::is_pingable_candidate) would reject.
     ///
@@ -410,6 +422,8 @@ impl MagicSock {
         let bound_addr = sock.local_addr()?;
         let sock_tx = tokio::sync::watch::Sender::new(Some(Arc::new(sock)));
         let rebound = sock_tx.subscribe();
+        let initial_gen = (rand::rng().next_u32() & 0x00FF_FFFF).max(1);
+        let now_init = Instant::now();
         Ok(Self {
             sock: sock_tx,
             bound_addr: Mutex::new(bound_addr),
@@ -457,7 +471,7 @@ impl MagicSock {
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
             derp_signal_buckets: Default::default(),
-            handshake_generation: std::sync::atomic::AtomicU32::new(0),
+            handshake_generation: std::sync::atomic::AtomicU32::new(initial_gen),
             relay_server: Mutex::new(None),
             relay_alloc_authorizer: None,
             relay_alloc: Mutex::default(),
@@ -466,6 +480,11 @@ impl MagicSock {
             relay_cost_permille: std::sync::atomic::AtomicU32::new(0),
             active_udp_legs: Mutex::default(),
             allow_private_relay_addrs: AtomicBool::new(false),
+            rebind_gap: AtomicBool::new(false),
+            rebind_gap_notify: Notify::new(),
+            disco_boxes: Mutex::default(),
+            udp_disco_bucket: Mutex::new((512_000, now_init)),
+            cached_dynamic_relay_ips: Mutex::new(None),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
             #[cfg(test)]
@@ -496,13 +515,14 @@ impl MagicSock {
     /// the lock). After a rebind that could bind nothing at all this waits for the next rebind to
     /// publish a socket, as Go parks its receive funcs on a conn that blocks forever "for a future
     /// in which we get a link change and we can try binding again".
+    #[cfg(test)]
     async fn sock(&self) -> Arc<UdpSocket> {
         let mut rx = self.sock.subscribe();
         Self::bound_socket(&mut rx).await
     }
 
-    /// [`sock`](Self::sock) through a receiver the caller keeps, so the receiver has seen the
-    /// socket it returns and `changed()` on it fires only for the next swap.
+    /// Wait for a published socket through a receiver the caller keeps, so the receiver has seen
+    /// the socket it returns and `changed()` on it fires only for the next swap.
     async fn bound_socket(
         rx: &mut tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
     ) -> Arc<UdpSocket> {
@@ -513,6 +533,35 @@ impl MagicSock {
         bound
             .clone()
             .expect("wait_for returns only once a socket is published")
+    }
+
+    /// Return the currently bound underlay socket for outbound sends: waits across an active
+    /// `rebind()` swap gap, but fails closed immediately with `NotConnected` if a prior `rebind()`
+    /// failed and left no socket bound (`[M-13]`).
+    pub(super) async fn try_sock(&self) -> Result<Arc<UdpSocket>, Error> {
+        if let Some(s) = self.sock.borrow().clone() {
+            return Ok(s);
+        }
+        let mut rx = self.sock.subscribe();
+        loop {
+            let notified = self.rebind_gap_notify.notified();
+            if let Some(s) = rx.borrow_and_update().clone() {
+                return Ok(s);
+            }
+            if !self.rebind_gap.load(Ordering::Acquire) {
+                if let Some(s) = rx.borrow().clone() {
+                    return Ok(s);
+                }
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "underlay UDP socket is unbound after a failed rebind",
+                )));
+            }
+            tokio::select! {
+                _ = rx.changed() => {}
+                _ = notified => {}
+            }
+        }
     }
 
     /// Write one datagram to the bound underlay socket — the chokepoint every *data-path* UDP send
@@ -553,7 +602,7 @@ impl MagicSock {
         if lock(&self.unreachable).contains(&addr) {
             return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
         }
-        let sock = self.sock().await;
+        let sock = self.try_sock().await?;
         let connected = {
             let mut c = lock(&self.connected);
             if c.enabled() {
@@ -631,12 +680,20 @@ impl MagicSock {
     /// reflection toward unspecified/multicast/broadcast/link-local/overlay-ULA/unsolicited-loopback.
     fn pong_reply_target_allowed(&self, from: &SocketAddr) -> bool {
         let addr = canonical_socket_addr(*from);
+        if addr.port() == 0 {
+            return false;
+        }
         match addr.ip() {
             IpAddr::V4(ip) => {
+                let oct = ip.octets();
                 if ip.is_unspecified()
                     || ip.is_multicast()
-                    || ip == core::net::Ipv4Addr::BROADCAST
+                    || ip.is_broadcast()
                     || ip.is_link_local()
+                    || oct[0] == 0
+                    || oct[0] >= 240
+                    || oct == [168, 63, 129, 16]
+                    || oct == [100, 100, 100, 100]
                 {
                     return false;
                 }
@@ -646,10 +703,16 @@ impl MagicSock {
                 if !self.sends_ipv6() {
                     return false;
                 }
+                let seg = ip.segments();
+                let is_nat64_well_known =
+                    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+                let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback();
                 if ip.is_unspecified()
                     || ip.is_multicast()
                     || ip.is_unicast_link_local()
                     || crate::local_addrs::is_tailscale_ula(ip)
+                    || is_nat64_well_known
+                    || is_v4_compat
                 {
                     return false;
                 }
@@ -773,16 +836,26 @@ impl MagicSock {
                 }
             }
         } else {
+            struct RebindGapGuard<'a>(&'a MagicSock);
+            impl Drop for RebindGapGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.rebind_gap.store(false, Ordering::Release);
+                    self.0.rebind_gap_notify.notify_waiters();
+                }
+            }
+            self.rebind_gap.store(true, Ordering::Release);
+            let _gap_guard = RebindGapGuard(self);
             // Two-phase, as Go's `bindSocket`: close the old socket, then listen on the same port.
-            // Taking it out of the channel wakes the receive parked on it (`fill_receive`), which
-            // lets its clone go; a send in flight finishes on its clone. The socket closes, and
-            // its port is free, when the last clone is dropped, so wait for that before binding.
             if let Some(old) = self.sock.send_replace(None) {
                 self.wait_for_release(old).await;
             }
             match rebind_socket(current_port, want_v6, false).await {
                 Ok(s) => s,
                 Err(e) => {
+                    // The old socket is already closed (`self.sock == None`): invalidate stale NAT
+                    // mappings and confirmed direct/relay paths immediately so peers fail closed to
+                    // DERP instead of stranding traffic on an unbound socket (`[M-13]`).
+                    self.invalidate_on_rebind();
                     tracing::warn!(
                         error = %e,
                         "rebind: re-bind failed; nothing is bound until the next rebind succeeds"
@@ -802,32 +875,26 @@ impl MagicSock {
         }
         self.udp_gro_active.store(udp_gro, Ordering::Release);
         self.sock.send_replace(Some(Arc::new(new_sock)));
-        // Connected sockets were bound to the old socket's address; start over.
-        lock(&self.connected).clear();
+        self.invalidate_on_rebind();
 
-        // The local NAT mapping changed: drop stale reflexive addresses and every confirmed best
-        // path (keep candidates — see `PeerPaths::invalidate_best`). Locked disjointly, never nested.
+        tracing::info!("magicsock rebound underlay socket (link change)");
+        Ok(())
+    }
+
+    fn invalidate_on_rebind(&self) {
+        lock(&self.connected).clear();
         lock(&self.reflexive).clear();
-        // The port mapping targeted the old socket's port. The port mapper re-installs it when the
-        // network and port are unchanged.
         *lock(&self.portmapped) = None;
+        *lock(&self.cached_dynamic_relay_ips) = None;
         {
             let mut paths = lock(&self.paths);
             for peer in paths.values_mut() {
                 peer.invalidate_best();
             }
         }
-        // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
-        // the new one, so drop them rather than leave them pinned until TTL.
         lock(&self.stun_in_flight).clear();
-        // Relay server `BoundPeer.addr` entries were pinned to our old NAT mapping/port; drop local
-        // relay bindings and active UDP leg selections so active peers immediately re-bind over the
-        // rebound socket instead of stranding traffic on dead bindings.
         lock(&self.relay_paths).clear_on_rebind();
         lock(&self.active_udp_legs).clear();
-
-        tracing::info!("magicsock rebound underlay socket (link change)");
-        Ok(())
     }
 
     /// Wait until `old`, just taken out of the channel by [`rebind`](Self::rebind), is the last
@@ -929,11 +996,15 @@ impl MagicSock {
     ///   private/ULA or link-local surfaces); only routable global unicast is probed.
     fn is_pingable_candidate(&self, addr: &SocketAddr) -> bool {
         let addr = canonical_socket_addr(*addr);
+        if addr.port() == 0 {
+            return false;
+        }
         match addr.ip() {
             IpAddr::V4(ip) => {
                 let oct = ip.octets();
                 let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
                 let is_this_net_or_reserved = oct[0] == 0 || oct[0] >= 240;
+                let is_azure_wireserver = oct == [168, 63, 129, 16];
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_link_local()
@@ -941,24 +1012,24 @@ impl MagicSock {
                     || ip.is_broadcast()
                     || ip.is_private()
                     || is_cgnat
-                    || is_this_net_or_reserved)
+                    || is_this_net_or_reserved
+                    || is_azure_wireserver)
             }
             IpAddr::V6(ip) => {
-                // IPv6 candidates are gated off by default (IPv4-only deployment). When the gate
-                // is off, preserve the exact historical behavior: every IPv6 candidate is
-                // rejected. The same when the socket cannot send to one, whatever the gate says.
                 if !self.enable_ipv6 || !self.sends_ipv6() {
                     return false;
                 }
                 let seg = ip.segments();
                 let is_nat64_well_known =
                     seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+                let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_multicast()
                     || ip.is_unique_local()
                     || ip.is_unicast_link_local()
-                    || is_nat64_well_known)
+                    || is_nat64_well_known
+                    || is_v4_compat)
             }
         }
     }
@@ -1005,24 +1076,50 @@ impl MagicSock {
     /// peer can add is bounded by `MAX_INBOUND_CALLMEMAYBE_ENDPOINTS` per message and
     /// `MAX_LEARNED_CANDIDATES_PER_PEER` in total.
     fn is_learnable_candidate(&self, addr: &SocketAddr) -> bool {
+        self.is_learnable_candidate_with_loopback(addr, false)
+    }
+
+    fn is_netmap_candidate(&self, addr: &SocketAddr) -> bool {
+        self.is_learnable_candidate_with_loopback(addr, self.is_bound_to_loopback())
+    }
+
+    fn is_learnable_candidate_with_loopback(
+        &self,
+        addr: &SocketAddr,
+        allow_loopback: bool,
+    ) -> bool {
         let addr = canonical_socket_addr(*addr);
+        if addr.port() == 0 {
+            return false;
+        }
         match addr.ip() {
             IpAddr::V4(ip) => {
+                let oct = ip.octets();
                 !(ip.is_unspecified()
-                    || ip.is_loopback()
+                    || (ip.is_loopback() && !allow_loopback)
                     || ip.is_link_local()
                     || ip.is_multicast()
-                    || ip.is_broadcast())
+                    || ip.is_broadcast()
+                    || oct[0] == 0
+                    || oct[0] >= 240
+                    || oct == [168, 63, 129, 16]
+                    || oct == [100, 100, 100, 100])
             }
             IpAddr::V6(ip) => {
                 if !self.enable_ipv6 || !self.sends_ipv6() {
                     return false;
                 }
+                let seg = ip.segments();
+                let is_nat64_well_known =
+                    seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+                let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback();
                 !(ip.is_unspecified()
-                    || ip.is_loopback()
+                    || (ip.is_loopback() && !allow_loopback)
                     || ip.is_multicast()
                     || ip.is_unicast_link_local()
-                    || crate::local_addrs::is_tailscale_ula(ip))
+                    || crate::local_addrs::is_tailscale_ula(ip)
+                    || is_nat64_well_known
+                    || is_v4_compat)
             }
         }
     }
@@ -1466,16 +1563,19 @@ impl MagicSock {
         };
 
         tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
+        let fallback_owners = self.find_fallback_owners(&evicted, Some(&peer));
         let mut a2d = lock(&self.addr_to_disco);
-        // An evicted address is no longer this peer's: drop its attribution and, below, its
-        // connected socket, unless another peer owns the address.
         let mut released = Vec::with_capacity(evicted.len());
         for ep in &evicted {
             match a2d.get(ep) {
                 Some(owner) if *owner != peer => {}
                 _ => {
-                    a2d.remove(ep);
-                    released.push(*ep);
+                    if let Some(&fallback) = fallback_owners.get(ep) {
+                        a2d.insert(*ep, fallback);
+                    } else {
+                        a2d.remove(ep);
+                        released.push(*ep);
+                    }
                 }
             }
         }
@@ -1554,43 +1654,123 @@ impl MagicSock {
     /// has `sendUDPStd` report its failed send as "not sent, no error" while `noV6` is set
     /// (`magicsock.go`); this tree knows the socket family up front and drops the endpoint
     /// instead, the way `is_learnable_candidate` already drops a disco-learned one.
+    /// Find another live peer in `paths` that still claims each `SocketAddr` in `addrs` (preferring
+    /// a peer with a confirmed `best_addr` on that address). Caller must hold `endpoint_owners` and
+    /// NOT hold `paths` or `addr_to_disco`.
+    fn find_fallback_owners(
+        &self,
+        addrs: &[SocketAddr],
+        exclude: Option<&DiscoPublicKey>,
+    ) -> HashMap<SocketAddr, DiscoPublicKey> {
+        let mut out = HashMap::new();
+        if addrs.is_empty() {
+            return out;
+        }
+        let now = Instant::now();
+        let paths = lock(&self.paths);
+        for &addr in addrs {
+            let mut candidate_owner = None;
+            for (&other_peer, pp) in paths.iter() {
+                if exclude == Some(&other_peer) {
+                    continue;
+                }
+                if pp.best_addr(now) == Some(addr) {
+                    candidate_owner = Some(other_peer);
+                    break;
+                }
+                if candidate_owner.is_none() && pp.has_candidate(addr) {
+                    candidate_owner = Some(other_peer);
+                }
+            }
+            if let Some(owner) = candidate_owner {
+                out.insert(addr, owner);
+            }
+        }
+        out
+    }
+
     pub fn set_netmap_endpoints(
         &self,
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
     ) {
-        let sends_ipv6 = self.sends_ipv6();
-        let eps: Vec<SocketAddr> = endpoints
-            .into_iter()
-            .map(canonical_socket_addr)
-            .filter(|ep| {
-                let ok = sends_ipv6 || !ep.is_ipv6();
-                if !ok {
-                    tracing::debug!(
-                        %ep,
-                        "dropping an IPv6 netmap endpoint: the underlay socket is IPv4-only"
-                    );
+        const MAX_NETMAP_CANDIDATES_PER_PEER: usize = 64;
+        let mut eps: Vec<SocketAddr> = Vec::new();
+        for raw in endpoints {
+            let ep = canonical_socket_addr(raw);
+            if !self.is_netmap_candidate(&ep) {
+                tracing::debug!(
+                    %ep,
+                    "dropping disallowed or unsupported-family netmap endpoint"
+                );
+                continue;
+            }
+            if !eps.contains(&ep) {
+                eps.push(ep);
+                if eps.len() >= MAX_NETMAP_CANDIDATES_PER_PEER {
+                    break;
                 }
-                ok
-            })
-            .collect();
+            }
+        }
 
         let _owners = lock(&self.endpoint_owners);
-        let removed = {
+        let (removed, live_other_claims) = {
             let mut paths = lock(&self.paths);
-            self.peer_paths_entry(&mut paths, peer)
-                .reconcile_netmap_candidates(eps.iter().copied())
+            let removed = if eps.is_empty() && !paths.contains_key(&peer) {
+                Vec::new()
+            } else {
+                self.peer_paths_entry(&mut paths, peer)
+                    .reconcile_netmap_candidates(eps.iter().copied())
+            };
+            // Snapshot which of `eps` are ALREADY actively claimed by a *different* live peer in
+            // `paths`, preventing an unconfirmed `MapRequest.Endpoints` spoof from hijacking
+            // another peer's `addr_to_disco` attribution (`[H-02]`).
+            let mut other_claims = std::collections::HashSet::new();
+            for &ep in &eps {
+                if paths
+                    .iter()
+                    .any(|(&other, pp)| other != peer && pp.has_candidate(ep))
+                {
+                    other_claims.insert(ep);
+                }
+            }
+            (removed, other_claims)
         };
+        let fallback_owners = self.find_fallback_owners(&removed, Some(&peer));
 
-        let mut a2d = lock(&self.addr_to_disco);
-        for ep in &eps {
-            a2d.insert(*ep, peer);
+        let mut released = Vec::new();
+        {
+            let mut a2d = lock(&self.addr_to_disco);
+            for ep in &eps {
+                match a2d.get(ep) {
+                    Some(existing) if *existing != peer && live_other_claims.contains(ep) => {
+                        tracing::debug!(
+                            %ep,
+                            %peer,
+                            existing = %existing,
+                            "refusing unconfirmed netmap endpoint hijack of address owned by another live peer"
+                        );
+                    }
+                    _ => {
+                        a2d.insert(*ep, peer);
+                    }
+                }
+            }
+            for addr in removed {
+                if a2d.get(&addr) == Some(&peer) {
+                    if let Some(&fallback) = fallback_owners.get(&addr) {
+                        a2d.insert(addr, fallback);
+                    } else {
+                        a2d.remove(&addr);
+                        released.push(addr);
+                    }
+                }
+            }
         }
-        // Only drop a reverse mapping if it still points at this peer (a learned candidate or a
-        // later netmap update may have re-claimed the address).
-        for addr in removed {
-            if a2d.get(&addr) == Some(&peer) {
-                a2d.remove(&addr);
+        if !released.is_empty() {
+            let mut connected = lock(&self.connected);
+            for addr in released {
+                connected.remove(addr);
             }
         }
     }
@@ -1722,14 +1902,39 @@ impl MagicSock {
         paths.retain(|peer, _| live.contains(peer));
         drop(paths);
 
-        let mut a2d = lock(&self.addr_to_disco);
-        a2d.retain(|_, peer| live.contains(peer));
-        drop(a2d);
+        let dead_addrs: Vec<SocketAddr> = {
+            let a2d = lock(&self.addr_to_disco);
+            a2d.iter()
+                .filter_map(|(&addr, peer)| (!live.contains(peer)).then_some(addr))
+                .collect()
+        };
+        let fallback_owners = self.find_fallback_owners(&dead_addrs, None);
+        let mut released = Vec::new();
+        {
+            let mut a2d = lock(&self.addr_to_disco);
+            for addr in dead_addrs {
+                if a2d.get(&addr).is_some_and(|p| !live.contains(p)) {
+                    if let Some(&fallback) = fallback_owners.get(&addr) {
+                        a2d.insert(addr, fallback);
+                    } else {
+                        a2d.remove(&addr);
+                        released.push(addr);
+                    }
+                }
+            }
+        }
+        if !released.is_empty() {
+            let mut connected = lock(&self.connected);
+            for addr in released {
+                connected.remove(addr);
+            }
+        }
 
         let mut active_legs = lock(&self.active_udp_legs);
         active_legs.retain(|peer, _| live.contains(peer));
         drop(active_legs);
 
+        let mut live_relay_servers = std::collections::HashSet::new();
         let mut relay = lock(&self.relay_paths);
         let dead_relay: Vec<DiscoPublicKey> = relay
             .peers()
@@ -1739,7 +1944,17 @@ impl MagicSock {
         for peer in dead_relay {
             relay.remove(&peer);
         }
+        for peer in relay.peers() {
+            for slot in relay.slots(&peer) {
+                live_relay_servers.insert(slot.endpoint.server_disco);
+            }
+        }
         drop(relay);
+
+        {
+            let mut boxes = lock(&self.disco_boxes);
+            boxes.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
+        }
 
         if let Some(srv) = self.relay_server() {
             srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
@@ -1988,35 +2203,41 @@ impl MagicSock {
         if planned.is_empty() {
             return Ok(None);
         }
-        let clear_waiters =
-            |planned: &[(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)]| {
-                let mut waiters = lock(&self.ping_waiters);
-                for &(_, _, _, tx_id) in planned {
-                    waiters.remove(&tx_id);
+        struct PingWaiterGuard<'a> {
+            waiters: &'a Mutex<PingWaiterMap>,
+            tx_ids: Vec<disco::TxId>,
+        }
+        impl Drop for PingWaiterGuard<'_> {
+            fn drop(&mut self) {
+                let mut waiters = lock(self.waiters);
+                for tx_id in &self.tx_ids {
+                    waiters.remove(tx_id);
                 }
-            };
+            }
+        }
 
-        // Register all waiters BEFORE sending, so a fast pong can't arrive before its entry exists.
+        // Register all waiters BEFORE sending, so a fast pong can't arrive before its entry exists,
+        // and clean them up via `Drop` even if the awaiting task is cancelled (`[L-06]`).
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tx_ids = Vec::with_capacity(planned.len());
         {
             let mut waiters = lock(&self.ping_waiters);
             for &(_, addr, _, tx_id) in &planned {
                 waiters.insert(tx_id, (addr, tx.clone()));
+                tx_ids.push(tx_id);
             }
         }
         drop(tx);
+        let _waiter_guard = PingWaiterGuard {
+            waiters: &self.ping_waiters,
+            tx_ids,
+        };
 
         let mut sent_any = false;
         let mut last_error = None;
         let our_node_key = self.node_key();
         for &(target, addr, local_ip, tx_id) in &planned {
-            let wire = match disco::seal_ping(&self.our_disco, our_node_key, &target, tx_id) {
-                Ok(wire) => wire,
-                Err(e) => {
-                    clear_waiters(&planned);
-                    return Err(e.into());
-                }
-            };
+            let wire = disco::seal_ping(&self.our_disco, our_node_key, &target, tx_id)?;
             match self.send_udp_for_peer(&target, &wire, addr, local_ip).await {
                 Ok(true) => {
                     crate::metrics::metrics().disco_ping_sent.inc();
@@ -2031,7 +2252,6 @@ impl MagicSock {
         }
 
         if !sent_any {
-            clear_waiters(&planned);
             return match last_error {
                 Some(e) => Err(e),
                 // TCP-443-only mode: no ping left the socket, so return None immediately.
@@ -2043,7 +2263,6 @@ impl MagicSock {
             Ok(Some((addr, latency))) => Some((addr, latency)),
             _ => None,
         };
-        clear_waiters(&planned);
         Ok(answer)
     }
 
@@ -2096,7 +2315,7 @@ impl MagicSock {
                         planned.push((*peer, addr, local_ip, tx_id));
                         if let Some(alt) = inactive {
                             let alt_tx = disco::random_tx_id();
-                            pp.note_ping_sent(alt_tx, addr, now);
+                            pp.note_ping_sent_tracked(alt_tx, addr, now, false);
                             planned.push((alt, addr, local_ip, alt_tx));
                         }
                     }
@@ -2151,7 +2370,7 @@ impl MagicSock {
                             // Primary path already timed out: let the kernel pick the active WAN route.
                             let local_ip = None;
                             let tx_id = disco::random_tx_id();
-                            pp.note_ping_sent(tx_id, addr, now_fb);
+                            pp.note_ping_sent_tracked(tx_id, addr, now_fb, false);
                             (alt, addr, local_ip, tx_id)
                         })
                         .collect()

@@ -300,12 +300,16 @@ RETIRED_TSKEY_FIXTURE_HISTORY_BLOBS = {
     "75ef52af4ad11066d35e59d029f7813bd1b34127",
 }
 MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
-MAX_WIDE_SCAN_BYTES = 2 * 1024 * 1024
+WIDE_CHUNK_STEP_BYTES = 1024 * 1024
+WIDE_CHUNK_OVERLAP_BYTES = 4096
 MAX_ARCHIVE_DEPTH = 4
 BZIP2_MAGIC_RE = re.compile(rb"^BZh[1-9]\x31\x41\x59\x26\x53\x59")
 XZ_MAGIC = b"\xfd7zXZ\x00"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZIP_MAGIC = b"PK\x03\x04"
+SEVENZ_MAGIC = b"7z\xbc\xaf\x27\x1c"
+RAR_MAGIC = b"Rar!\x1a\x07"
+LZ4_MAGIC = b"\x04\x22\x4d\x18"
 
 # Exact Git status comment boilerplate stripped by interactive `git commit`.
 GIT_BOILERPLATE_RE = re.compile(
@@ -524,23 +528,42 @@ def scan_zip_payload(norm: str, blob: bytes, violations: list, depth: int) -> No
 
 
 def scan_wide_nul_blob(norm: str, blob: bytes, violations: list) -> None:
+    if len(blob) > MAX_DECOMPRESSED_BYTES:
+        violations.append(
+            (
+                norm,
+                0,
+                "oversized-nul-blob",
+                f"binary/wide-char blob ({len(blob)} bytes) exceeds {MAX_DECOMPRESSED_BYTES} byte inspection limit",
+            )
+        )
+        return
+
     for chunk in blob.split(b"\x00"):
         if len(chunk) >= 2:
             scan_text_lines(norm, chunk.decode("utf-8", errors="ignore"), violations)
 
-    if len(blob) <= MAX_WIDE_SCAN_BYTES:
+    # Scan UTF-16LE/BE and UTF-32LE/BE across overlapping 1 MiB windows so files > 2 MiB cannot
+    # smuggle wide-character secrets past the hook (`[L-12]`).
+    pos = 0
+    total_len = len(blob)
+    while pos < total_len:
+        window = blob[pos : min(total_len, pos + WIDE_CHUNK_STEP_BYTES + WIDE_CHUNK_OVERLAP_BYTES)]
         for enc in ("utf-16-le", "utf-16-be"):
             for off in (0, 1):
-                seg = blob[off:]
+                seg = window[off:]
                 seg = seg[: len(seg) - (len(seg) % 2)]
                 if seg:
                     scan_text_lines(norm, seg.decode(enc, errors="ignore"), violations)
         for enc in ("utf-32-le", "utf-32-be"):
             for off in (0, 1, 2, 3):
-                seg = blob[off:]
+                seg = window[off:]
                 seg = seg[: len(seg) - (len(seg) % 4)]
                 if seg:
                     scan_text_lines(norm, seg.decode(enc, errors="ignore"), violations)
+        if pos + WIDE_CHUNK_STEP_BYTES >= total_len:
+            break
+        pos += WIDE_CHUNK_STEP_BYTES
 
 
 def scan_blob(norm: str, blob: bytes, violations: list, depth: int = 0) -> None:
@@ -600,6 +623,19 @@ def scan_blob(norm: str, blob: bytes, violations: list, depth: int = 0) -> None:
                 scan_tar_payload(norm, blob, violations, depth)
             except (tarfile.TarError, EOFError, ValueError) as exc:
                 violations.append((norm, 0, "tar-inspect-error", str(exc)))
+            return
+
+        if low_norm.endswith((".7z", ".rar", ".lz4")) or blob.startswith(
+            (SEVENZ_MAGIC, RAR_MAGIC, LZ4_MAGIC)
+        ):
+            violations.append(
+                (
+                    norm,
+                    0,
+                    "uninspected-archive",
+                    f"opaque archive payload {norm} (.7z/.rar/.lz4) cannot be deep-inspected and is forbidden",
+                )
+            )
             return
 
         if low_norm.endswith(".zst") or blob.startswith(ZSTD_MAGIC):
