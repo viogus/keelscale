@@ -1414,6 +1414,8 @@ pub(crate) fn netmap_with_peers(peers: Vec<Node>) -> ts_control::StateUpdate {
         control_time: None,
         health: None,
         display_messages: Default::default(),
+        packetfilter_overflow: false,
+        cap_grants_overflow: false,
     }
 }
 

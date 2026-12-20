@@ -1335,7 +1335,25 @@ fn c03_h03_unsigned_peer_clamps_ips_dns_and_preserves_wire_caps() {
     assert!(node.cap_map.is_empty());
     assert!(!node.peerapi_dns_proxy);
     assert!(node.exit_node_dns_resolvers.is_empty());
-    assert!(node.tailnet_address.ipv4.addr().is_unspecified());
+    let expected_v4: ipnet::IpNet = "100.64.0.9/32".parse().unwrap();
+    assert_eq!(
+        node.tailnet_address.ipv4.addr(),
+        std::net::Ipv4Addr::new(100, 64, 0, 9)
+    );
     assert!(node.tailnet_address.ipv6.addr().is_unspecified());
+    assert_eq!(node.addresses, vec![expected_v4]);
+    assert_eq!(node.accepted_routes, vec![expected_v4]);
     assert_eq!(node.unsigned_wire_caps, vec!["tailscale.com/cap/relay"]);
+
+    // Non-tailnet or non-host self prefixes must fail closed to unspecified + empty routes.
+    let mut wire_bad = wire_peer_advertising("unsigned-bad", "192.168.10.0/24", true);
+    wire_bad.addresses = vec![
+        "192.168.10.1/32".parse().unwrap(),
+        "fe80::1/128".parse().unwrap(),
+    ];
+    let bad_node = Node::from(&wire_bad);
+    assert!(bad_node.tailnet_address.ipv4.addr().is_unspecified());
+    assert!(bad_node.tailnet_address.ipv6.addr().is_unspecified());
+    assert!(bad_node.addresses.is_empty());
+    assert!(bad_node.accepted_routes.is_empty());
 }

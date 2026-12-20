@@ -366,6 +366,16 @@ pub fn is_cgnat_rev_arpa_domain(dom: &str) -> bool {
             .is_ok_and(|oct| (64..=127).contains(&oct))
 }
 
+/// Resolve a Unix network interface name to its non-zero kernel index via `if_nametoindex`.
+#[cfg(unix)]
+pub fn interface_index(if_name: &str) -> Option<core::num::NonZeroU32> {
+    let c_name = std::ffi::CString::new(if_name).ok()?;
+    // SAFETY: `c_name` is a valid NUL-terminated C string living for the duration of the call;
+    // `if_nametoindex` reads it without retaining the pointer and returns 0 when not found.
+    let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    core::num::NonZeroU32::new(idx)
+}
+
 /// Validate a TUN interface name before it is passed to Linux `if_nametoindex`
 /// / `resolvectl` or macOS route-programming argv. The name is normally
 /// kernel-assigned (`utunN`/`tailscaleN`) but is embedder-influenced via

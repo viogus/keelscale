@@ -57,6 +57,18 @@ keelscaled_valid_tun()
     esac
 }
 
+keelscaled_clean_abs_path()
+{
+    _p="$1"
+    while [ "${_p}" != "/" ] && [ "${_p%/}" != "${_p}" ]; do
+        _p="${_p%/}"
+    done
+    case "${_p}" in
+        ""|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+    esac
+    printf '%s\n' "${_p}"
+}
+
 keelscaled_is_shared_dir()
 {
     case "$1" in
@@ -75,14 +87,16 @@ keelscaled_prestart()
     if ! keelscaled_valid_tun "${keelscaled_tun}"; then
         err 1 "refusing unsafe keelscaled_tun '${keelscaled_tun}' (must match keel* or tailscale*, <=15 [A-Za-z0-9._-])"
     fi
-    if keelscaled_is_shared_dir "${keelscaled_state_dir}" || [ -L "${keelscaled_state_dir}" ]; then
+    _state_clean=$(keelscaled_clean_abs_path "${keelscaled_state_dir}") || err 1 "refusing unsafe keelscaled_state_dir '${keelscaled_state_dir}'"
+    if keelscaled_is_shared_dir "${_state_clean}" || [ -L "${_state_clean}" ]; then
         err 1 "refusing shared or symlinked keelscaled_state_dir '${keelscaled_state_dir}'"
     fi
 
     /sbin/kldstat -q -m if_tun 2>/dev/null || /sbin/kldload -n if_tun 2>/dev/null || true
-    install -d -m 0700 -o root -g wheel "${keelscaled_state_dir}"
+    install -d -m 0700 -o root -g wheel "${_state_clean}"
 
-    sock_dir=$(dirname "${keelscaled_socket}")
+    _sock_clean=$(keelscaled_clean_abs_path "${keelscaled_socket}") || err 1 "refusing unsafe keelscaled_socket '${keelscaled_socket}'"
+    sock_dir=$(dirname "${_sock_clean}")
     if [ -L "${sock_dir}" ]; then
         err 1 "refusing symlinked socket parent '${sock_dir}'"
     fi
@@ -97,30 +111,31 @@ keelscaled_prestart()
             ;;
     esac
 
-    if [ -L "${keelscaled_logfile}" ]; then
+    _log_clean=$(keelscaled_clean_abs_path "${keelscaled_logfile}") || err 1 "refusing unsafe keelscaled_logfile '${keelscaled_logfile}'"
+    if [ -L "${_log_clean}" ]; then
         err 1 "refusing symlinked keelscaled_logfile '${keelscaled_logfile}'"
     fi
-    log_dir=$(dirname "${keelscaled_logfile}")
+    log_dir=$(dirname "${_log_clean}")
     if [ -L "${log_dir}" ]; then
         err 1 "refusing symlinked logfile directory '${log_dir}'"
     fi
     [ -d "${log_dir}" ] || install -d -m 0755 -o root -g wheel "${log_dir}"
-    if [ ! -e "${keelscaled_logfile}" ]; then
-        install -m 0600 -o root -g wheel /dev/null "${keelscaled_logfile}"
+    if [ ! -e "${_log_clean}" ]; then
+        install -m 0600 -o root -g wheel /dev/null "${_log_clean}"
     else
-        chmod 0600 "${keelscaled_logfile}" 2>/dev/null || true
+        chmod 0600 "${_log_clean}" 2>/dev/null || true
     fi
-    if [ -f "${keelscaled_logfile}" ] && [ ! -L "${keelscaled_logfile}" ]; then
-        log_bytes=$(wc -c < "${keelscaled_logfile}" | tr -d '[:space:]')
+    if [ -f "${_log_clean}" ] && [ ! -L "${_log_clean}" ]; then
+        log_bytes=$(wc -c < "${_log_clean}" | tr -d '[:space:]')
         case "${log_bytes}" in
             ''|*[!0-9]*) log_bytes=0 ;;
         esac
         if [ "${log_bytes}" -gt 10485760 ]; then
             (
                 umask 077
-                tmp=$(mktemp "${keelscaled_logfile}.XXXXXX") || exit 0
-                if tail -c 2097152 "${keelscaled_logfile}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${keelscaled_logfile}" ]; then
-                    mv -f "$tmp" "${keelscaled_logfile}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
+                tmp=$(mktemp "${_log_clean}.XXXXXX") || exit 0
+                if tail -c 2097152 "${_log_clean}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${_log_clean}" ]; then
+                    mv -f "$tmp" "${_log_clean}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
                 else
                     [ -z "${tmp:-}" ] || rm -f "$tmp"
                 fi

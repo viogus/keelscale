@@ -753,7 +753,8 @@ fn verify_binding(
     let resolved = {
         let db = poisoned_read(peer_db);
         let db = db.as_ref().and_then(|db| db.peer_by_known_disco_key(disco));
-        db.map(|(peer, node, matched)| (peer, node.node_key, matched))
+        db.filter(|(_, node, _)| !node.expired)
+            .map(|(peer, node, matched)| (peer, node.node_key, matched))
     };
     let Some((peer, node_key, matched)) = resolved else {
         return false;
@@ -795,7 +796,7 @@ fn peer_cap_version_of(
 ) -> Option<CapabilityVersion> {
     let db = poisoned_read(peer_db);
     let (_, node) = db.as_ref()?.get(node_key)?;
-    Some(node.cap)
+    (!node.expired).then_some(node.cap)
 }
 
 /// Read an [`RwLock`] guarding the peer db, recovering from poisoning rather than propagating the
@@ -857,7 +858,10 @@ impl CachedDiscoToPeer {
         }
         let db = poisoned_read(&self.peer_db);
         let snap_gen = self.peer_db_gen.load(Ordering::Acquire);
-        let (peer_id, ..) = db.as_ref()?.peer_by_known_disco_key(&key)?;
+        let (peer_id, node, _) = db.as_ref()?.peer_by_known_disco_key(&key)?;
+        if node.expired {
+            return None;
+        }
         self.cached = Some((snap_gen, key, peer_id));
         Some(peer_id)
     }
@@ -891,6 +895,9 @@ impl CachedPeerToDisco {
         let db = poisoned_read(&self.peer_db);
         let snap_gen = self.peer_db_gen.load(Ordering::Acquire);
         let (_, node) = db.as_ref()?.get(&id)?;
+        if node.expired {
+            return None;
+        }
         let disco_key = node.disco_key?;
         self.cached = Some((snap_gen, id, disco_key));
         Some(disco_key)
@@ -1386,7 +1393,8 @@ const SESSION_ACTIVE_TIMEOUT: Duration = Duration::from_secs(45);
 /// [`run_call_me_maybe`] (`poisoned_read`, fail-quiet when no netmap is loaded).
 fn stun_probe_should_run(peer_db: &RwLock<Option<Arc<PeerDb>>>) -> bool {
     let db = poisoned_read(peer_db);
-    db.as_ref().is_some_and(|db| !db.peers().is_empty())
+    db.as_ref()
+        .is_some_and(|db| db.peers().values().any(|n| !n.expired))
 }
 
 /// Whether the **periodic** STUN sweep should run this round — the fork's
@@ -2388,6 +2396,9 @@ impl Message<Arc<PeerState>> for DirectManager {
 
             let mut live = HashSet::new();
             for (peer_id, node) in msg.peers.peers() {
+                if node.expired {
+                    continue;
+                }
                 let Some(disco) = node.disco_key else {
                     continue;
                 };

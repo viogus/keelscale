@@ -179,6 +179,12 @@ pub struct StateUpdate {
     /// Incremental structured health/display message patch (`MapResponse.DisplayMessages`,
     /// capver 117). Empty when omitted/`null`/`{}` (unchanged).
     pub display_messages: BTreeMap<alloc::string::String, Option<crate::DisplayMessage>>,
+    /// Set when `PacketFilter` + `PacketFilters` exceeded `MapResponse`-wide rule, destination, or
+    /// expanded-prefix budgets (`[H-02]`), signaling `PacketfilterUpdater` to latch lockdown.
+    pub packetfilter_overflow: bool,
+    /// Set when `PacketFilter` + `PacketFilters` exceeded `MapResponse`-wide `CapGrant` budgets
+    /// (`[H-02]`), signaling `PacketfilterUpdater` to latch lockdown.
+    pub cap_grants_overflow: bool,
 }
 
 /// Upper bound on a single netmap frame as read off the wire, checked before allocating the read
@@ -519,8 +525,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
 
     tracing::trace!(?map_response);
 
-    let packetfilter = packet_filter(&map_response);
-    let cap_grants = cap_grants(&map_response);
+    let (packetfilter, packetfilter_overflow) = packet_filter(&map_response);
+    let (cap_grants, cap_grants_overflow) = cap_grants(&map_response);
 
     fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
         x.as_ref().is_some_and(|x| !x.is_empty())
@@ -666,60 +672,90 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         control_time: map_response.control_time,
         health,
         display_messages,
+        packetfilter_overflow,
+        cap_grants_overflow,
     })
 }
 
-fn packet_filter(map_response: &MapResponse<'_>) -> Option<FilterUpdate> {
+fn packet_filter(map_response: &MapResponse<'_>) -> (Option<FilterUpdate>, bool) {
     if map_response.packet_filter.is_none() && map_response.packet_filters.is_empty() {
-        return None;
+        return (None, false);
     }
 
-    Some((
-        map_response
-            .packet_filter
-            .as_ref()
-            .map(|x| pf_state::rules_to_pf(x).collect()),
-        map_response
-            .packet_filters
-            .iter()
-            .map(|(rule_name, rules)| {
-                (
-                    rule_name.to_string(),
-                    rules
-                        .as_ref()
-                        .map(|x| Some(pf_state::rules_to_pf(x).collect()))
-                        .unwrap_or_default(),
-                )
-            })
-            .collect(),
-    ))
+    let mut rem_rules = pf_state::MAX_TOTAL_FILTER_RULES;
+    let mut rem_dsts = pf_state::MAX_TOTAL_DST_MATCHES;
+    let mut rem_pfxs = pf_state::MAX_EXPANDED_PF_PREFIXES_TOTAL;
+
+    let base = match map_response.packet_filter.as_ref() {
+        Some(x) => {
+            match pf_state::rules_to_pf_with_budget(x, &mut rem_rules, &mut rem_dsts, &mut rem_pfxs)
+            {
+                Some(v) => Some(v),
+                None => return (None, true),
+            }
+        }
+        None => None,
+    };
+
+    let mut named = BTreeMap::new();
+    for (rule_name, rules) in &map_response.packet_filters {
+        let converted = match rules.as_ref() {
+            Some(x) => match pf_state::rules_to_pf_with_budget(
+                x,
+                &mut rem_rules,
+                &mut rem_dsts,
+                &mut rem_pfxs,
+            ) {
+                Some(v) => Some(v),
+                None => return (None, true),
+            },
+            None => None,
+        };
+        named.insert(rule_name.to_string(), converted);
+    }
+
+    (Some((base, named)), false)
 }
 
 /// Retain the peer-capability grants from the same packet-filter rules [`packet_filter`] compiles —
 /// the application-rule cap-grants that the network-rule compile discards. Preserves `packet_filter`
-/// (`"base"`) and per-ruleset keys in `packet_filters` (including `"*"` clear markers) so the
-/// consumer can update grants incrementally without clobbering unrelated rulesets.
-fn cap_grants(map_response: &MapResponse<'_>) -> Option<CapGrantsUpdate> {
+/// (`"base"`) and per-ruleset keys in `packet_filters` (including `"*"` clear markers) while
+/// enforcing one shared budget across the entire `MapResponse` (`[H-02]`).
+fn cap_grants(map_response: &MapResponse<'_>) -> (Option<CapGrantsUpdate>, bool) {
     if map_response.packet_filter.is_none() && map_response.packet_filters.is_empty() {
-        return None;
+        return (None, false);
     }
 
-    Some((
-        map_response
-            .packet_filter
-            .as_ref()
-            .map(pf_state::retain_cap_grants),
-        map_response
-            .packet_filters
-            .iter()
-            .map(|(rule_name, rules)| {
-                (
-                    rule_name.to_string(),
-                    rules.as_ref().map(pf_state::retain_cap_grants),
-                )
-            })
-            .collect(),
-    ))
+    let mut rem_grants = pf_state::MAX_RETAINED_CAP_GRANTS;
+    let mut rem_src_items = pf_state::MAX_CAP_GRANT_SRC_ITEMS_TOTAL;
+
+    let base = match map_response.packet_filter.as_ref() {
+        Some(x) => {
+            match pf_state::retain_cap_grants_with_budget(x, &mut rem_grants, &mut rem_src_items) {
+                Some(v) => Some(v),
+                None => return (None, true),
+            }
+        }
+        None => None,
+    };
+
+    let mut named = BTreeMap::new();
+    for (rule_name, rules) in &map_response.packet_filters {
+        let converted = match rules.as_ref() {
+            Some(x) => match pf_state::retain_cap_grants_with_budget(
+                x,
+                &mut rem_grants,
+                &mut rem_src_items,
+            ) {
+                Some(v) => Some(v),
+                None => return (None, true),
+            },
+            None => None,
+        };
+        named.insert(rule_name.to_string(), converted);
+    }
+
+    (Some((base, named)), false)
 }
 
 #[tracing::instrument(skip_all, fields(map_url = %url.as_str()))]

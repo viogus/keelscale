@@ -255,7 +255,7 @@ impl PeerVerifier {
         }
     }
 
-    fn take_bucket<K: Eq + std::hash::Hash + Copy>(
+    fn refill_bucket_has_token<K: Eq + std::hash::Hash + Copy>(
         map: &mut HashMap<K, IpVerifyBucket>,
         key: K,
         burst: f64,
@@ -284,7 +284,19 @@ impl PeerVerifier {
             .as_secs_f64();
         entry.tokens = (entry.tokens + elapsed * rate_per_sec).min(burst);
         entry.last_refill = now;
-        if entry.tokens >= 1.0 {
+        entry.tokens >= 1.0
+    }
+
+    fn take_bucket<K: Eq + std::hash::Hash + Copy>(
+        map: &mut HashMap<K, IpVerifyBucket>,
+        key: K,
+        burst: f64,
+        rate_per_sec: f64,
+        now: Instant,
+    ) -> bool {
+        if Self::refill_bucket_has_token(map, key, burst, rate_per_sec, now)
+            && let Some(entry) = map.get_mut(&key)
+        {
             entry.tokens -= 1.0;
             true
         } else {
@@ -310,32 +322,52 @@ impl PeerVerifier {
     }
 
     fn allow_ip_verify_miss(&self, bucket_ip: std::net::IpAddr, now: Instant) -> bool {
-        if let Some(s48) = Self::ipv6_slash48_prefix(bucket_ip) {
-            let mut s48_guard = self
-                .ip_slash48_verify_buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !Self::take_bucket(
-                &mut s48_guard,
-                s48,
-                IP_SLASH48_VERIFY_BURST,
-                IP_SLASH48_VERIFY_RATE_PER_SEC,
-                now,
-            ) {
-                return false;
-            }
-        }
-        let mut guard = self
+        let mut ip_guard = self
             .ip_verify_buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::take_bucket(
-            &mut guard,
+        let Some(s48) = Self::ipv6_slash48_prefix(bucket_ip) else {
+            return Self::take_bucket(
+                &mut ip_guard,
+                bucket_ip,
+                IP_VERIFY_BURST,
+                IP_VERIFY_RATE_PER_SEC,
+                now,
+            );
+        };
+        let mut s48_guard = self
+            .ip_slash48_verify_buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Check and refill both `/64` and `/48` buckets before debiting either so a single
+        // abusive `/64` cannot starve sibling `/64`s sharing the same `/48` (`[M-03]`).
+        let ip_ok = Self::refill_bucket_has_token(
+            &mut ip_guard,
             bucket_ip,
             IP_VERIFY_BURST,
             IP_VERIFY_RATE_PER_SEC,
             now,
-        )
+        );
+        if !ip_ok {
+            return false;
+        }
+        let s48_ok = Self::refill_bucket_has_token(
+            &mut s48_guard,
+            s48,
+            IP_SLASH48_VERIFY_BURST,
+            IP_SLASH48_VERIFY_RATE_PER_SEC,
+            now,
+        );
+        if !s48_ok {
+            return false;
+        }
+        if let Some(b) = ip_guard.get_mut(&bucket_ip) {
+            b.tokens -= 1.0;
+        }
+        if let Some(b) = s48_guard.get_mut(&s48) {
+            b.tokens -= 1.0;
+        }
+        true
     }
 
     /// Cheap cache/rate check run BEFORE X25519 `SalsaBox::new` on DERP handshakes (`[H-04]`) so
@@ -561,5 +593,34 @@ impl PeerVerifier {
     #[cfg(test)]
     pub(crate) async fn is_admitted(&self, key: NodePublicKey) -> bool {
         self.verify_peer(key, false).await == VerifyOutcome::Admitted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::*;
+
+    #[test]
+    fn m03_exhausted_slash64_does_not_drain_shared_slash48_bucket() {
+        let verifier = PeerVerifier::new(None, None);
+        let t0 = Instant::now();
+        let noisy: IpAddr = "2001:db8:abcd:0001::1".parse().unwrap();
+        let sibling: IpAddr = "2001:db8:abcd:0002::1".parse().unwrap();
+
+        // Drain the first /64 bucket (burst 16) and send 64 more rejected attempts (> /48 burst 32).
+        for i in 0..80 {
+            let ok = verifier.allow_ip_verify_miss(noisy, t0);
+            assert_eq!(ok, i < 16, "noisy /64 attempt {i}");
+        }
+
+        // Sibling /64 in the same /48 must still have all 16 tokens remaining (32 - 16 = 16).
+        for i in 0..16 {
+            assert!(
+                verifier.allow_ip_verify_miss(sibling, t0),
+                "sibling /64 attempt {i} must not be starved by rejected attempts from noisy /64"
+            );
+        }
     }
 }

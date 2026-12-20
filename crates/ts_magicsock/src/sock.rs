@@ -342,15 +342,13 @@ pub struct MagicSock {
     /// Bounded LRU-cached X25519 `SalsaBox` map keyed by verified/known peer `DiscoPublicKey` (`[M-10]`, `[M-07]`).
     disco_boxes: Mutex<HashMap<DiscoPublicKey, (Arc<ts_disco_protocol::SalsaBox>, u64)>>,
     disco_box_clock: std::sync::atomic::AtomicU64,
-    /// Global uncached UDP DH miss bucket throttling unknown-sender X25519 work (`[H-06]`).
+    /// Per-instance randomized SipHash state for striped Disco source/sender buckets (`[H-07]`).
+    disco_src_hasher: std::collections::hash_map::RandomState,
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
-    /// Striped per-source (`/32` / IPv6 `/48`) pre-AEAD UDP/Geneve disco token buckets (`[H-06]`).
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    /// Striped per-source pre-verifier UDP disco lookup buckets (`[H-06]`).
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    /// Per-claimed-sender pre-AEAD UDP/Geneve disco token buckets (`[H-06]`).
+    udp_pre_aead_known_sender_buckets: Mutex<Box<[(u64, Instant); 64]>>,
     udp_pre_aead_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
-    /// High-water global pre-AEAD UDP/Geneve disco token bucket bounding total Poly1305 work (`[H-13]`).
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
@@ -497,11 +495,13 @@ impl MagicSock {
             rebind_gap: tokio::sync::watch::Sender::new(false),
             disco_boxes: Mutex::default(),
             disco_box_clock: std::sync::atomic::AtomicU64::new(1),
+            disco_src_hasher: std::collections::hash_map::RandomState::new(),
             udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
+            udp_pre_aead_known_sender_buckets: Mutex::new(Box::new([(4_096_000, now_init); 64])),
             udp_pre_aead_sender_buckets: Mutex::default(),
-            udp_pre_aead_disco_bucket: Mutex::new((32_768_000, now_init)),
+            udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),
             derp_uncached_dh_buckets: Mutex::default(),
@@ -1579,13 +1579,14 @@ impl MagicSock {
             let mut paths = lock(&self.paths);
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
-                .add_learned_candidates_at(eps, now);
+                .add_inbound_ping_candidates_at(eps, now);
             let mut other_claims = std::collections::HashSet::new();
             for &ep in &learned.accepted {
-                if paths
-                    .iter()
-                    .any(|(&other, pp)| other != peer && pp.has_verified_or_netmap_candidate(ep))
-                {
+                if paths.iter().any(|(&other, pp)| {
+                    other != peer
+                        && (pp.best_addr(now) == Some(ep)
+                            || pp.has_verified_or_netmap_candidate(ep))
+                }) {
                     other_claims.insert(ep);
                 }
             }
@@ -1881,7 +1882,7 @@ impl MagicSock {
                         .is_some_and(|pp| pp.best_addr(now).is_none());
                     if prev_confirmed_by_current && cur_unconfirmed {
                         if let Some(stub) = paths.remove(current) {
-                            prev_state.add_learned_candidates_at(stub.candidate_addrs(), now);
+                            prev_state.merge_candidates_preserving_source(&stub, now);
                         }
                         prev_state.set_inactive_disco(None);
                         paths.insert(*current, prev_state);

@@ -14,6 +14,11 @@ use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
 /// Maximum JSON byte size accepted on `/machine/register` or `/machine/map` requests (`256 KiB`).
 pub const MAX_CONTROL_RPC_BODY_BYTES: usize = 256 * 1024;
+const MAX_WIRE_ENDPOINTS: usize = 64;
+const MAX_WIRE_ROUTABLE_IPS: usize = 256;
+const MAX_WIRE_REQUEST_TAGS: usize = 64;
+const MAX_WIRE_SERVICES: usize = 64;
+const MAX_WIRE_HOSTINFO_STR_BYTES: usize = 256;
 
 /// Deserialize `null` as `T::default()` so Go/Surge clients sending JSON `null` for nil slices
 /// (`"Endpoints": null`, `"Services": null`, `"RoutableIPs": null`) never fail decoding.
@@ -23,6 +28,97 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserialize a nullable JSON array keeping at most `CAP` entries while discarding any overflow
+/// elements via `IgnoredAny` without allocating unbounded `Vec` capacity (`[H-04]`).
+fn bounded_null_to_vec<'de, D, T, const CAP: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Visitor<T, const CAP: usize>(std::marker::PhantomData<T>);
+    impl<'de, T, const CAP: usize> serde::de::Visitor<'de> for Visitor<T, CAP>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "null or a sequence of at most {CAP} items")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_seq(self)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < CAP {
+                match seq.next_element::<T>()? {
+                    Some(v) => out.push(v),
+                    None => return Ok(out),
+                }
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_option(Visitor::<T, CAP>(std::marker::PhantomData))
+}
+
+fn bounded_null_to_strings<'de, D, const CAP: usize, const MAX_BYTES: usize>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<String> = bounded_null_to_vec::<D, String, CAP>(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|mut s| {
+            if s.len() > MAX_BYTES {
+                let mut end = MAX_BYTES;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+            }
+            s
+        })
+        .collect())
+}
+
+fn bounded_null_to_services<'de, D, const CAP: usize, const MAX_BYTES: usize>(
+    deserializer: D,
+) -> Result<Vec<WireService>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<WireService> = bounded_null_to_vec::<D, WireService, CAP>(deserializer)?;
+    let trunc = |s: &mut String| {
+        if s.len() > MAX_BYTES {
+            let mut end = MAX_BYTES;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+        }
+    };
+    Ok(raw
+        .into_iter()
+        .map(|mut svc| {
+            trunc(&mut svc.proto);
+            trunc(&mut svc.description);
+            svc
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -36,7 +132,7 @@ pub struct WireMapRequest {
     pub stream: bool,
     #[serde(rename = "Hostinfo")]
     pub hostinfo: Option<WireHostInfo>,
-    #[serde(deserialize_with = "null_to_default")]
+    #[serde(deserialize_with = "bounded_null_to_vec::<_, SocketAddr, MAX_WIRE_ENDPOINTS>")]
     pub endpoints: Vec<SocketAddr>,
     pub read_only: Option<bool>,
     pub omit_peers: bool,
@@ -200,19 +296,19 @@ pub struct WireHostInfo {
     #[serde(
         rename = "RoutableIPs",
         default,
-        deserialize_with = "null_to_default",
+        deserialize_with = "bounded_null_to_vec::<_, IpNet, MAX_WIRE_ROUTABLE_IPS>",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub routable_ips: Vec<IpNet>,
     #[serde(
         default,
-        deserialize_with = "null_to_default",
+        deserialize_with = "bounded_null_to_strings::<_, MAX_WIRE_REQUEST_TAGS, MAX_WIRE_HOSTINFO_STR_BYTES>",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub request_tags: Vec<String>,
     #[serde(
         default,
-        deserialize_with = "null_to_default",
+        deserialize_with = "bounded_null_to_services::<_, MAX_WIRE_SERVICES, MAX_WIRE_HOSTINFO_STR_BYTES>",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub services: Vec<WireService>,

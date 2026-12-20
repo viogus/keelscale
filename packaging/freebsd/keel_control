@@ -46,6 +46,18 @@ reload_precmd="keel_control_configtest"
 stop_postcmd="keel_control_poststop"
 sig_reload="HUP"
 
+keel_control_clean_abs_path()
+{
+    _p="$1"
+    while [ "${_p}" != "/" ] && [ "${_p%/}" != "${_p}" ]; do
+        _p="${_p%/}"
+    done
+    case "${_p}" in
+        ""|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+    esac
+    printf '%s\n' "${_p}"
+}
+
 keel_control_is_shared_dir()
 {
     case "$1" in
@@ -69,36 +81,38 @@ keel_control_configtest()
 keel_control_prestart()
 {
     rc_flags=""
-    noise_dir=$(dirname "${keel_control_noise_key}")
+    _noise_clean=$(keel_control_clean_abs_path "${keel_control_noise_key}") || err 1 "refusing unsafe keel_control_noise_key '${keel_control_noise_key}'"
+    noise_dir=$(dirname "${_noise_clean}")
     if keel_control_is_shared_dir "${noise_dir}" || [ -L "${noise_dir}" ]; then
         err 1 "refusing shared or symlinked noise-key directory '${noise_dir}'"
     fi
     install -d -m 0700 -o root -g wheel "${noise_dir}"
 
-    if [ -L "${keel_control_logfile}" ]; then
+    _log_clean=$(keel_control_clean_abs_path "${keel_control_logfile}") || err 1 "refusing unsafe keel_control_logfile '${keel_control_logfile}'"
+    if [ -L "${_log_clean}" ]; then
         err 1 "refusing symlinked keel_control_logfile '${keel_control_logfile}'"
     fi
-    log_dir=$(dirname "${keel_control_logfile}")
+    log_dir=$(dirname "${_log_clean}")
     if [ -L "${log_dir}" ]; then
         err 1 "refusing symlinked logfile directory '${log_dir}'"
     fi
     [ -d "${log_dir}" ] || install -d -m 0755 -o root -g wheel "${log_dir}"
-    if [ ! -e "${keel_control_logfile}" ]; then
-        install -m 0600 -o root -g wheel /dev/null "${keel_control_logfile}"
+    if [ ! -e "${_log_clean}" ]; then
+        install -m 0600 -o root -g wheel /dev/null "${_log_clean}"
     else
-        chmod 0600 "${keel_control_logfile}" 2>/dev/null || true
+        chmod 0600 "${_log_clean}" 2>/dev/null || true
     fi
-    if [ -f "${keel_control_logfile}" ] && [ ! -L "${keel_control_logfile}" ]; then
-        log_bytes=$(wc -c < "${keel_control_logfile}" | tr -d '[:space:]')
+    if [ -f "${_log_clean}" ] && [ ! -L "${_log_clean}" ]; then
+        log_bytes=$(wc -c < "${_log_clean}" | tr -d '[:space:]')
         case "${log_bytes}" in
             ''|*[!0-9]*) log_bytes=0 ;;
         esac
         if [ "${log_bytes}" -gt 10485760 ]; then
             (
                 umask 077
-                tmp=$(mktemp "${keel_control_logfile}.XXXXXX") || exit 0
-                if tail -c 2097152 "${keel_control_logfile}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${keel_control_logfile}" ]; then
-                    mv -f "$tmp" "${keel_control_logfile}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
+                tmp=$(mktemp "${_log_clean}.XXXXXX") || exit 0
+                if tail -c 2097152 "${_log_clean}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${_log_clean}" ]; then
+                    mv -f "$tmp" "${_log_clean}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
                 else
                     [ -z "${tmp:-}" ] || rm -f "$tmp"
                 fi

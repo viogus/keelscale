@@ -1392,3 +1392,35 @@ fn pong_with_local_ip_records_and_invalidations_clear_it() {
     p.invalidate_best();
     assert_eq!(p.candidate_local_ip(addr_v4), None);
 }
+
+#[test]
+fn h06_m04_call_me_maybe_and_inbound_ping_promote_to_learned_only_on_pong() {
+    let mut p = PeerPaths::default();
+    let cmm: SocketAddr = "203.0.113.10:41641".parse().unwrap();
+    let inbound: SocketAddr = "203.0.113.20:41641".parse().unwrap();
+    let now = Instant::now();
+
+    p.add_call_me_maybe_candidates_at([cmm], now);
+    p.add_inbound_ping_candidates_at([inbound], now);
+    assert!(!p.has_verified_or_netmap_ip(cmm.ip()));
+    assert!(!p.has_verified_or_netmap_candidate(cmm));
+    assert!(!p.has_verified_or_netmap_ip(inbound.ip()));
+    assert!(!p.has_verified_or_netmap_candidate(inbound));
+
+    p.note_ping_sent(tx(10), cmm, now);
+    assert!(
+        p.note_pong(tx(10), cmm, now + Duration::from_millis(5))
+            .is_some()
+    );
+    assert!(p.has_verified_or_netmap_ip(cmm.ip()));
+    assert!(p.has_verified_or_netmap_candidate(cmm));
+    assert!(!p.has_verified_or_netmap_ip(inbound.ip()));
+
+    p.note_ping_sent(tx(11), inbound, now);
+    assert!(
+        p.note_pong(tx(11), inbound, now + Duration::from_millis(5))
+            .is_some()
+    );
+    assert!(p.has_verified_or_netmap_ip(inbound.ip()));
+    assert!(p.has_verified_or_netmap_candidate(inbound));
+}

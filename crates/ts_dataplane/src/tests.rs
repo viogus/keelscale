@@ -1789,7 +1789,8 @@ fn session_establishment_advertises_our_disco_key_to_the_peer() {
         },
     )));
 
-    // B has moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    // Both A and B have moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    a.set_packet_filter(Arc::new(DenyAll));
     b.set_packet_filter(Arc::new(DenyAll));
 
     // B attributes A's tailnet address to the WireGuard peer that carries it, as the runtime's
@@ -1893,7 +1894,8 @@ fn the_advertisement_leads_the_traffic_released_by_the_same_establishment() {
     let mut src_filter = ts_bart::Table::default();
     src_filter.insert(ipnet::IpNet::from(a_addr), peer);
     b.src_filter_in = Arc::new(src_filter);
-    // B has moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    // Both A and B have moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    a.set_packet_filter(Arc::new(DenyAll));
     b.set_packet_filter(Arc::new(DenyAll));
 
     // Everything B decrypts, in arrival order, before any filtering runs.
@@ -2185,7 +2187,8 @@ fn host_written_tsmp_is_dropped_while_our_own_advertisement_still_goes_out() {
     let mut src_filter = ts_bart::Table::default();
     src_filter.insert(ipnet::IpNet::from(a_addr), peer);
     b.src_filter_in = Arc::new(src_filter);
-    // B has moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    // Both A and B have moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
+    a.set_packet_filter(Arc::new(DenyAll));
     b.set_packet_filter(Arc::new(DenyAll));
 
     // Everything B decrypts, in arrival order, before any filtering runs.
@@ -4010,4 +4013,55 @@ fn l04_m12_nested_ipv6_frag_dropped_and_lockdown_suppresses_tsmp() {
     pkt[48] = IP6_FRAG_HEADER; // Nested Frag#2
     pkt[49] = 0; // 8-byte DestOpts
     assert!(has_nested_frag_after_leading(&pkt));
+}
+
+#[test]
+fn l08_lockdown_suppresses_outbound_disco_advertisement() {
+    let underlay: UnderlayTransportId = 0.into();
+    let wg_peer = ts_tunnel::PeerId(1);
+    let peer = PeerId(1);
+    let b_addr = std::net::IpAddr::from([100, 64, 0, 2]);
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (mut a, mut b) = (
+        DataPlane::new(a_static.clone()),
+        DataPlane::new(b_static.clone()),
+    );
+    for (dp, key) in [(&mut a, b_static.public), (&mut b, a_static.public)] {
+        dp.wireguard.upsert_peer(
+            wg_peer,
+            ts_tunnel::PeerConfig {
+                key,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        dp.ur_out.table.insert(peer, underlay);
+    }
+    a.disco_advertisement = Some(Arc::new(advertisement_state(
+        peer,
+        AdvertisementTarget {
+            node_addr: b_addr,
+            wireguard_only: false,
+        },
+    )));
+    // Leave `a` in lockdown (`DropAllFilter`) while `b` is post-Netmap (`DenyAll`).
+    assert!(a.packet_filter.is_lockdown());
+    b.set_packet_filter(Arc::new(DenyAll));
+
+    let take = |out: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>| {
+        out.into_values().flatten().collect::<Vec<_>>()
+    };
+    let init = a
+        .wireguard
+        .send([(wg_peer, vec![PacketMut::from(&b"hello"[..])])])
+        .to_peers
+        .remove(&wg_peer)
+        .expect("handshake initiation");
+    let resp = take(b.process_inbound(init).to_peers);
+    let from_a = take(a.process_inbound(resp).to_peers);
+    assert_eq!(
+        from_a.len(),
+        1,
+        "lockdown filter must suppress outbound disco advertisement and emit only queued data"
+    );
 }

@@ -37,6 +37,33 @@ enum ForwarderDialer {
 }
 
 impl RealDialer for ForwarderDialer {
+    fn refuses_direct_exit_dsts(&self) -> bool {
+        match self {
+            Self::Direct => DirectDialer.refuses_direct_exit_dsts(),
+            Self::HostExit => HostExitDialer.refuses_direct_exit_dsts(),
+            Self::ExitDns(d) => d.refuses_direct_exit_dsts(),
+            Self::Proxy(d) => d.refuses_direct_exit_dsts(),
+        }
+    }
+
+    fn redirects_exit_dns(&self) -> bool {
+        match self {
+            Self::Direct => DirectDialer.redirects_exit_dns(),
+            Self::HostExit => HostExitDialer.redirects_exit_dns(),
+            Self::ExitDns(d) => d.redirects_exit_dns(),
+            Self::Proxy(d) => d.redirects_exit_dns(),
+        }
+    }
+
+    fn refuses_exit_udp(&self) -> bool {
+        match self {
+            Self::Direct => DirectDialer.refuses_exit_udp(),
+            Self::HostExit => HostExitDialer.refuses_exit_udp(),
+            Self::ExitDns(d) => d.refuses_exit_udp(),
+            Self::Proxy(d) => d.refuses_exit_udp(),
+        }
+    }
+
     async fn dial_tcp(
         &self,
         class: FlowClass,

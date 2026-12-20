@@ -228,7 +228,7 @@ pub(crate) async fn serve_host(
     host_resolver: Option<SocketAddr>,
     exit_proxy: Option<ts_forwarder::ProxyConfig>,
 ) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let bind_res = (|| -> std::io::Result<tokio::net::TcpListener> {
         let domain = match bind_addr {
             SocketAddr::V4(_) => socket2::Domain::IPV4,
@@ -237,14 +237,22 @@ pub(crate) async fn serve_host(
         let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
         sock.set_reuse_address(true)?;
         sock.set_nonblocking(true)?;
+        #[cfg(target_os = "linux")]
         if let Some(ref tun) = tun_name {
             sock.bind_device(Some(tun.as_bytes()))?;
+        }
+        #[cfg(target_os = "macos")]
+        if bind_addr.is_ipv4()
+            && let Some(tun) = tun_name.as_deref()
+            && let Some(idx) = ts_host_net::interface_index(tun)
+        {
+            sock.bind_device_by_index_v4(Some(idx))?;
         }
         sock.bind(&bind_addr.into())?;
         sock.listen(128)?;
         tokio::net::TcpListener::from_std(sock.into())
     })();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let bind_res = {
         let _ = &tun_name;
         tokio::net::TcpListener::bind(bind_addr).await

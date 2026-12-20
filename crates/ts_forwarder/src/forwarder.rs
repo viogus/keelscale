@@ -126,6 +126,8 @@ impl<D: RealDialer> Forwarder<D> {
         ingress: WakingPipeSender,
     ) -> (Self, PortGate) {
         let refuses_exit = dialer.refuses_direct_exit_dsts();
+        let redirects_exit_dns = dialer.redirects_exit_dns();
+        let refuses_exit_udp = dialer.refuses_exit_udp();
         let (gate, requests) = PortGate::new(ingress, crate::all_port::MAX_PORTS);
         let mut fwd = Self::new_with_spec(
             channel,
@@ -137,6 +139,8 @@ impl<D: RealDialer> Forwarder<D> {
         fwd.gated = Some((gate.clone(), requests));
         gate.set_routes(fwd.routes_rx.clone());
         gate.set_refuses_exit_dsts(refuses_exit);
+        gate.set_redirects_exit_dns(redirects_exit_dns);
+        gate.set_refuses_exit_udp(refuses_exit_udp);
         (fwd, gate)
     }
 

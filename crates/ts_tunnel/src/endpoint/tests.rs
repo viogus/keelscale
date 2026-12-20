@@ -56,6 +56,8 @@ fn bare_endpoint_state() -> EndpointState {
         load: Default::default(),
         unattributed_under_load_mt: 16_000,
         unattributed_under_load_refill: None,
+        unattributed_init_mt: 32_000,
+        unattributed_init_refill: None,
         my_key,
         ids: IdMap::default(),
         timestamps: Default::default(),
@@ -3050,5 +3052,79 @@ fn h08_new_checked_aborts_before_ss_dh_and_matches_initiated_id_filters() {
     assert!(
         !hs.handshake
             .matches_initiated_id(SessionId::from(u32::from(active_id).wrapping_add(1)))
+    );
+}
+
+#[test]
+fn h05_cross_peer_bad_init_throttles_origin_without_starving_victim() {
+    let (m_static, v_static, r_static) =
+        (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+    let (m_peer, v_peer, r_peer_m, r_peer_v) = (PeerId(1), PeerId(2), PeerId(10), PeerId(20));
+    let mut m_ep = Endpoint::new(m_static.clone());
+    let mut v_ep = Endpoint::new(v_static.clone());
+    let mut r_ep = Endpoint::new(r_static.clone());
+    let psk = [0u8; 32];
+    for (ep, id, key) in [
+        (&mut m_ep, m_peer, r_static.public),
+        (&mut v_ep, v_peer, r_static.public),
+        (&mut r_ep, r_peer_m, m_static.public),
+    ] {
+        ep.upsert_peer(
+            id,
+            PeerConfig {
+                key,
+                psk: psk.into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+    }
+    r_ep.upsert_peer(
+        r_peer_v,
+        PeerConfig {
+            key: v_static.public,
+            psk: psk.into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Craft a valid-`mac1` initiation using V's static key, then corrupt `timestamp_sealed` so
+    // `es`+`ss` fails in `ReceivedHandshake::new_checked` while claiming V.
+    let v_init = first_initiation(&mut v_ep, v_peer);
+    let mut forged = v_init[0].clone();
+    let bytes = forged.as_mut();
+    bytes[96] ^= 0xff; // corrupt timestamp_sealed ciphertext
+    let _ = MACSender::new(&r_static.public).write_macs(bytes);
+
+    for _ in 0..24 {
+        let out = r_ep.recv_from(Some(r_peer_m), [forged.clone()]);
+        assert!(!out.to_peers.contains_key(&r_peer_m));
+        assert!(!out.to_peers.contains_key(&r_peer_v));
+    }
+    assert!(
+        !r_ep
+            .peers
+            .get_mut(&r_peer_m)
+            .unwrap()
+            .has_bad_init_token(false, Instant::now()),
+        "malicious origin M must exhaust its unverified bad-init bucket"
+    );
+
+    // Victim V's fresh initiation must still be accepted immediately.
+    v_ep.peers.get_mut(&v_peer).unwrap().handshake = Handshake::none();
+    let v_fresh = only_to_peer(
+        &v_ep
+            .send(HashMap::from([(
+                v_peer,
+                vec![PacketMut::from(&b"hello"[..])],
+            )]))
+            .to_peers,
+        v_peer,
+        "V fresh init",
+    );
+    let resp = r_ep.recv_from(Some(r_peer_v), v_fresh);
+    assert_eq!(
+        resp.to_peers.get(&r_peer_v).map(Vec::len),
+        Some(1),
+        "victim V must not be starved by M's cross-peer forged initiations"
     );
 }

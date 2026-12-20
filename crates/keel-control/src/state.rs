@@ -31,7 +31,7 @@ use super::{
         FastMapOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES,
         MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS,
         allocate_dynamic_ipv4, allocate_dynamic_ipv6, allocate_next_node_id,
-        apply_hostinfo_to_record, bootstrap_key_allows_node_key,
+        apply_hostinfo_to_record, assert_invariants_inner, bootstrap_key_allows_node_key,
         bootstrap_principal_matches_record, build_map_response_checked_inner,
         build_persisted_state, build_persisted_state_from_nodes,
         build_persisted_state_with_override, bump_revision, bump_revision_for_node,
@@ -39,8 +39,8 @@ use super::{
         check_or_select_bk_retained_eviction, clear_ha_probe_state, commit_cand_onto_live,
         commit_map_fields_onto_live, elect_primary_routes, evict_stream_signal,
         filter_advertised_routes_for_record, match_bootstrap_key_digest,
-        reap_stale_unstreamed_ephemerals, recompute_derived, remaining_dyn_route_budget,
-        resolve_wire_user, router_has_approved_exit_route, select_expired_dyn_eviction,
+        reap_and_sync_unstreamed_ephemerals, recompute_derived, record_ha_pong_inner,
+        remaining_dyn_route_budget, resolve_wire_user, select_expired_dyn_eviction,
         sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
         try_open_map_session_fast, try_register_existing_fast, unique_node_name,
         update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
@@ -54,11 +54,9 @@ const DEFAULT_NODE_CAP: u16 = 109;
 const MAX_DYNAMIC_NODES: usize = 4096;
 const MAX_PENDING_HA_PROBES: usize = 512;
 const MAX_QUEUED_HA_PINGS_PER_STREAM: usize = 8;
-/// Maximum concurrent active `/machine/map` (`Stream: true`) sessions retained per node; opening
-/// an additional stream evicts the oldest stream so half-open TCP sockets after NAT rebinds close
-/// promptly without allowing unbounded per-node stream fan-out.
+/// Max concurrent active `/machine/map` (`Stream: true`) sessions per node (oldest evicted).
 pub const MAX_MAP_STREAMS_PER_NODE: usize = 2;
-/// Hard ceiling on in-flight `/machine/map` (`Stream: true`) guards per node before async body drop.
+/// Hard ceiling on in-flight `/machine/map` (`Stream: true`) guards per node before async drop.
 const HARD_MAX_INFLIGHT_STREAMS_PER_NODE: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,13 +75,9 @@ pub enum MapReject {
 }
 
 pub struct ControlState {
-    /// Async fair queue serializing Tokio callers before `spawn_blocking` persistence so Tokio
-    /// runtime workers never block waiting on another writer's `fsync`.
+    /// Fair async queue serializing Tokio writers before `spawn_blocking` `fsync`.
     async_write_lock: tokio::sync::Mutex<()>,
-    /// Serializes all mutators that can alter node registrations, manifest state, or durable
-    /// `control-state.json` records (`reload_manifest`, `handle_register`, `apply_map_update`,
-    /// `open_map_session`) so write-ahead disk persistence never races, dirty-reads, or clobbers
-    /// concurrent updates while keeping `inner` unlocked during `fsync`.
+    /// Serializes mutators so persistence never races while `inner` stays unlocked on `fsync`.
     write_lock: Mutex<()>,
     inner: Mutex<InnerState>,
     rev_tx: watch::Sender<u64>,
@@ -94,6 +88,7 @@ pub struct ControlState {
     auth_keys_healthy: AtomicBool,
     reload_in_flight: AtomicBool,
     pending_reloads: std::sync::atomic::AtomicUsize,
+    reload_done: Notify,
     rng: SystemRandom,
 }
 
@@ -388,6 +383,7 @@ impl ControlState {
             stream_ping_senders: BTreeMap::new(),
             stream_cancels: BTreeMap::new(),
             map_update_buckets: HashMap::new(),
+            durable_map_persist_bucket: None,
             register_machine_buckets: HashMap::new(),
             register_bk_buckets: HashMap::new(),
             last_single_node_rev: None,
@@ -416,6 +412,7 @@ impl ControlState {
             auth_keys_healthy: AtomicBool::new(true),
             reload_in_flight: AtomicBool::new(false),
             pending_reloads: std::sync::atomic::AtomicUsize::new(0),
+            reload_done: Notify::new(),
             rng: SystemRandom::new(),
         }))
     }
@@ -890,14 +887,15 @@ impl ControlState {
         self: &Arc<Self>,
         next: ValidatedManifest,
     ) -> Result<(), String> {
-        struct PendingReloadGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        struct PendingReloadGuard<'a>(&'a std::sync::atomic::AtomicUsize, &'a Notify);
         impl Drop for PendingReloadGuard<'_> {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::AcqRel);
+                self.1.notify_waiters();
             }
         }
         self.pending_reloads.fetch_add(1, Ordering::AcqRel);
-        let _pending = PendingReloadGuard(&self.pending_reloads);
+        let _pending = PendingReloadGuard(&self.pending_reloads, &self.reload_done);
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
@@ -910,8 +908,12 @@ impl ControlState {
     }
 
     async fn yield_for_pending_reload(&self) {
-        if self.pending_reloads.load(Ordering::Acquire) > 0 {
-            tokio::task::yield_now().await;
+        while self.pending_reloads.load(Ordering::Acquire) > 0 {
+            let notified = self.reload_done.notified();
+            if self.pending_reloads.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
         }
     }
 
@@ -1393,7 +1395,12 @@ impl ControlState {
                                 false,
                             );
                         }
-                        let _ = reap_stale_unstreamed_ephemerals(&mut guard, now);
+                        reap_and_sync_unstreamed_ephemerals(
+                            &mut guard,
+                            &self.rev_tx,
+                            &self.auth_keys_notify,
+                            now,
+                        );
                         if let Err(msg) = check_dyn_active_quotas(
                             &guard,
                             MAX_DYNAMIC_NODES,
@@ -1474,7 +1481,7 @@ impl ControlState {
                 {
                     durable_changed = true;
                 }
-            } else if !cand.is_static && !cand.ephemeral {
+            } else if !cand.is_static {
                 let prev_effective = cand.candidate_approved_routes(&manifest);
                 let filtered = filter_advertised_routes_for_record(
                     &cand,
@@ -1488,7 +1495,9 @@ impl ControlState {
                     effective_routes_changed =
                         cand.candidate_approved_routes(&manifest) != prev_effective;
                     changed = true;
-                    durable_changed = true;
+                    if !cand.ephemeral {
+                        durable_changed = true;
+                    }
                 }
             }
             if self.state_path.is_some() && (durable_changed || cross_key_evict.is_some()) {
@@ -1603,7 +1612,12 @@ impl ControlState {
             let mut cand = orig_rec.clone();
             let mut cross_key_evict: Option<(i64, NodePublicKey, bool)> = None;
             if orig_was_expired || orig_bk_digest != Some(bk.digest) {
-                let _ = reap_stale_unstreamed_ephemerals(&mut guard, now);
+                reap_and_sync_unstreamed_ephemerals(
+                    &mut guard,
+                    &self.rev_tx,
+                    &self.auth_keys_notify,
+                    now,
+                );
                 if let Err(msg) = check_dyn_active_quotas(
                     &guard,
                     MAX_DYNAMIC_NODES,
@@ -1637,7 +1651,7 @@ impl ControlState {
             }
             if let Some(hi) = req.hostinfo {
                 let _ = apply_hostinfo_to_record(&mut cand, hi, &manifest, route_budget);
-            } else if !cand.ephemeral {
+            } else {
                 let filtered = filter_advertised_routes_for_record(
                     &cand,
                     cand.advertised_routes.clone(),
@@ -1728,7 +1742,7 @@ impl ControlState {
 
         // Reap any unstreamed `ephemeral: true` dynamic registrations older than 60s before
         // enforcing dynamic node capacity or IPv4 pool limits (`H-4b`).
-        let _ = reap_stale_unstreamed_ephemerals(&mut guard, now);
+        reap_and_sync_unstreamed_ephemerals(&mut guard, &self.rev_tx, &self.auth_keys_notify, now);
 
         if let Err(msg) = check_dyn_active_quotas(
             &guard,
@@ -1904,9 +1918,9 @@ impl ControlState {
         if req.read_only == Some(true) {
             return self.authorize_readonly_map_poll(client_machine_key, &req);
         }
-        {
+        let rate_prechecked = {
             let mut guard = self.lock_inner();
-            if let FastMapOutcome::Done(res) = try_apply_map_update_fast(
+            match try_apply_map_update_fast(
                 &mut guard,
                 &self.rev_tx,
                 self.state_path.is_some(),
@@ -1914,18 +1928,21 @@ impl ControlState {
                 client_machine_key,
                 &req,
             ) {
-                return res;
+                FastMapOutcome::Done(res) => return res,
+                FastMapOutcome::NeedsPersistPath { rate_prechecked } => rate_prechecked,
             }
-        }
+        };
         self.yield_for_pending_reload().await;
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
-            tokio::task::spawn_blocking(move || st.apply_map_update(client_machine_key, &req))
-                .await
-                .unwrap_or(Err(MapReject::PersistFailed))
+            tokio::task::spawn_blocking(move || {
+                st.apply_map_update_inner(client_machine_key, &req, rate_prechecked)
+            })
+            .await
+            .unwrap_or(Err(MapReject::PersistFailed))
         } else {
-            self.apply_map_update(client_machine_key, &req)
+            self.apply_map_update_inner(client_machine_key, &req, rate_prechecked)
         }
     }
 
@@ -1956,8 +1973,17 @@ impl ControlState {
     /// Apply a non-streaming `/machine/map` update (`Stream: false`).
     pub fn apply_map_update(
         &self,
+        mk: MachinePublicKey,
+        req: &WireMapRequest,
+    ) -> Result<i64, MapReject> {
+        self.apply_map_update_inner(mk, req, false)
+    }
+
+    fn apply_map_update_inner(
+        &self,
         client_machine_key: MachinePublicKey,
         req: &WireMapRequest,
+        rate_prechecked: bool,
     ) -> Result<i64, MapReject> {
         let Some(node_key) = req.node_key else {
             return Err(MapReject::BadRequest);
@@ -1976,7 +2002,7 @@ impl ControlState {
             return Err(MapReject::Unauthorized);
         }
         let mut cand = orig_rec.clone();
-        if !guard.allow_map_mutation(node_id, Instant::now()) {
+        if !rate_prechecked && !guard.allow_map_mutation(node_id, Instant::now()) {
             return Err(MapReject::RateLimited);
         }
         let mut changed = false;
@@ -2042,9 +2068,9 @@ impl ControlState {
         ),
         MapReject,
     > {
-        {
+        let rate_prechecked = {
             let mut guard = self.lock_inner();
-            if let FastMapOutcome::Done(res) = try_open_map_session_fast(
+            match try_open_map_session_fast(
                 &mut guard,
                 &self.rev_tx,
                 self.state_path.is_some(),
@@ -2055,33 +2081,38 @@ impl ControlState {
                 HARD_MAX_INFLIGHT_STREAMS_PER_NODE,
                 MAX_QUEUED_HA_PINGS_PER_STREAM,
             ) {
-                return res.map(|(node_id, node_key, stream_id, ping_rx, cancel_rx)| {
-                    let rev_rx = self.rev_tx.subscribe();
-                    (
-                        MapSessionGuard {
-                            state: Arc::clone(self),
-                            node_id,
-                            node_key,
-                            client_machine_key,
-                            stream_id,
-                            cancel_rx,
-                            dropped_flag: Arc::new(AtomicBool::new(false)),
-                        },
-                        ping_rx,
-                        rev_rx,
-                    )
-                });
+                FastMapOutcome::Done(res) => {
+                    return res.map(|(node_id, node_key, stream_id, ping_rx, cancel_rx)| {
+                        let rev_rx = self.rev_tx.subscribe();
+                        (
+                            MapSessionGuard {
+                                state: Arc::clone(self),
+                                node_id,
+                                node_key,
+                                client_machine_key,
+                                stream_id,
+                                cancel_rx,
+                                dropped_flag: Arc::new(AtomicBool::new(false)),
+                            },
+                            ping_rx,
+                            rev_rx,
+                        )
+                    });
+                }
+                FastMapOutcome::NeedsPersistPath { rate_prechecked } => rate_prechecked,
             }
-        }
+        };
         self.yield_for_pending_reload().await;
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
-            tokio::task::spawn_blocking(move || st.open_map_session(client_machine_key, &req))
-                .await
-                .unwrap_or(Err(MapReject::PersistFailed))
+            tokio::task::spawn_blocking(move || {
+                st.open_map_session_inner(client_machine_key, &req, rate_prechecked)
+            })
+            .await
+            .unwrap_or(Err(MapReject::PersistFailed))
         } else {
-            self.open_map_session(client_machine_key, &req)
+            self.open_map_session_inner(client_machine_key, &req, rate_prechecked)
         }
     }
 
@@ -2090,6 +2121,22 @@ impl ControlState {
         self: &Arc<Self>,
         client_machine_key: MachinePublicKey,
         req: &WireMapRequest,
+    ) -> Result<
+        (
+            MapSessionGuard,
+            mpsc::Receiver<String>,
+            watch::Receiver<u64>,
+        ),
+        MapReject,
+    > {
+        self.open_map_session_inner(client_machine_key, req, false)
+    }
+
+    fn open_map_session_inner(
+        self: &Arc<Self>,
+        client_machine_key: MachinePublicKey,
+        req: &WireMapRequest,
+        rate_prechecked: bool,
     ) -> Result<
         (
             MapSessionGuard,
@@ -2118,7 +2165,7 @@ impl ControlState {
             return Err(MapReject::TooManyStreams);
         }
         let mut cand = orig_rec.clone();
-        if !guard.allow_map_stream_open(node_id, Instant::now()) {
+        if !rate_prechecked && !guard.allow_map_stream_open(node_id, Instant::now()) {
             return Err(MapReject::RateLimited);
         }
         cand.last_seen = Some(Utc::now());
@@ -2382,78 +2429,20 @@ impl ControlState {
         caller_machine_key: Option<MachinePublicKey>,
         caller_ip: Option<IpAddr>,
     ) -> bool {
-        let trimmed = token.trim();
-        if trimmed.is_empty() || trimmed.len() > 128 {
-            return false;
-        }
         let mut guard = self.lock_inner();
-        let Some(probe_nid) = guard.pending_ha_probes.get(trimmed).map(|p| p.node_id) else {
-            return false;
-        };
-        let Some(rec) = guard.nodes.get(&probe_nid) else {
-            return false;
-        };
-        if rec.expired {
-            return false;
-        }
-        match caller_machine_key {
-            Some(caller_mk) => {
-                if rec.effective_machine_key() != Some(caller_mk) {
-                    return false;
-                }
-            }
-            None => {
-                // Outer HTTP/1.1 callback via `--public-url` (`external_base_url`): the 128-bit
-                // CSPRNG one-time token in `pending_ha_probes` was delivered exclusively over the
-                // router's authenticated `Noise_IK` H2 `/machine/map` stream, so allow reverse-proxy
-                // and dual-stack TCP source IPs while rejecting invalid unspecified/multicast peers
-                // (`[M-01]`).
-                if caller_ip.is_some_and(|ip| ip.is_unspecified() || ip.is_multicast()) {
-                    return false;
-                }
-            }
-        }
-        let Some(probe) = guard.pending_ha_probes.remove(trimmed) else {
-            return false;
-        };
-        if guard.unhealthy_routers.remove(&probe.node_id) {
-            tracing::info!(
-                node_id = probe.node_id,
-                "HA router recovered PingRequest liveness"
-            );
-            let has_exit = router_has_approved_exit_route(&guard, probe.node_id);
-            let shifted = elect_primary_routes(&mut guard);
-            if shifted || has_exit {
-                bump_revision(&mut guard, &self.rev_tx);
-            }
-        }
-        true
+        record_ha_pong_inner(
+            &mut guard,
+            &self.rev_tx,
+            token,
+            caller_machine_key,
+            caller_ip,
+        )
     }
 
     /// Verify internal `nodes <-> key_to_id` bijection and IPv4 uniqueness invariants (used by
     /// unit tests and stateful fuzzing).
     pub fn assert_invariants(&self) {
         let guard = self.lock_inner();
-        assert_eq!(
-            guard.nodes.len(),
-            guard.key_to_id.len(),
-            "nodes ({}) and key_to_id ({}) counts diverged",
-            guard.nodes.len(),
-            guard.key_to_id.len()
-        );
-        let mut seen_ips = std::collections::BTreeSet::new();
-        for (&nid, rec) in &guard.nodes {
-            assert_eq!(rec.id, nid, "NodeRecord.id must match BTreeMap key");
-            assert_eq!(
-                guard.key_to_id.get(&rec.node_key).copied(),
-                Some(nid),
-                "key_to_id bijection broken for node {nid}"
-            );
-            assert!(
-                seen_ips.insert(rec.ipv4),
-                "duplicate node IPv4 {} detected in ControlState",
-                rec.ipv4
-            );
-        }
+        assert_invariants_inner(&guard);
     }
 }

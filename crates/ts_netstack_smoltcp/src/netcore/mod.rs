@@ -465,6 +465,10 @@ impl Netstack {
         {
             deadline = Some(deadline.map_or(replay.next_sweep, |d| d.min(replay.next_sweep)));
         }
+        if !self.pending_ack.is_empty() {
+            let reclaim_at = now + smoltcp::time::Duration::from_millis(50);
+            deadline = Some(deadline.map_or(reclaim_at, |d| d.min(reclaim_at)));
+        }
         deadline
     }
 
@@ -502,7 +506,7 @@ impl Netstack {
         }
     }
 
-    fn reclaim_dropped_replies(&mut self) {
+    pub(crate) fn reclaim_dropped_replies(&mut self) {
         let count = self.pending_ack.len();
         for _ in 0..count {
             let Some((state, resource)) = self.pending_ack.pop_front() else {
@@ -586,6 +590,7 @@ impl Netstack {
 
     /// Process a single command.
     pub fn process_one_cmd(&mut self, req: Request) {
+        self.reclaim_dropped_replies();
         self.execute_cmd(req);
     }
 
@@ -770,6 +775,7 @@ impl Netstack {
         // Unfortunately poll_egress is O(n) in the number of sockets, but that's an unavoidable
         // cost of correctness given the design of smoltcp.
 
+        self.reclaim_dropped_replies();
         self.service_replay_deadline(now);
         let mut changed = false;
 
@@ -842,6 +848,7 @@ impl Netstack {
 
         // Some smoltcp wake paths need replay even if the poll result reports no state change.
         self.pump_targeted_commands();
+        self.reclaim_dropped_replies();
         let reclaimed = self.drain_tcp_closes(now);
         changed || reclaimed
     }
@@ -1126,6 +1133,7 @@ where
             ..
         } = self.get_mut();
 
+        stack.reclaim_dropped_replies();
         stack.service_replay_deadline(*now);
         stack.ingress_budget_exhausted = false;
         stack.metrics.record(Metric::IoPolls, 1);

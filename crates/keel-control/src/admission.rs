@@ -7,7 +7,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -39,6 +39,12 @@ pub const MAX_UNAUTH_RPC_BODY_BYTES: usize = 32 * 1024;
 pub const MAX_CONCURRENT_UNAUTH_BODY_READS: usize = 512;
 /// Global concurrent authenticated RPC body budget (`256 * 256 KiB = 64 MiB` total RAM ceiling).
 pub const MAX_CONCURRENT_AUTHED_BODY_READS: usize = 256;
+/// Dedicated authenticated RPC body-read permits reserved for static `tailnet.hujson` nodes so
+/// dynamic slowloris body reads cannot starve static infrastructure RPCs (`[H-04]`).
+pub const STATIC_RESERVED_AUTHED_BODY_READS: usize = 64;
+pub const MAX_DYNAMIC_AUTHED_BODY_READS: usize =
+    MAX_CONCURRENT_AUTHED_BODY_READS - STATIC_RESERVED_AUTHED_BODY_READS;
+pub const MAX_AUTHED_BODY_TIMEOUTS_PER_CONN: u8 = 2;
 /// Minimum grace window (`1.5s`) during which a newly admitted single-connection `/64` bucket
 /// cannot be evicted by other single-connection `/64` buckets, defeating `/48` handshake churn DoS
 /// while still evicting multi-connection buckets immediately and stalled connections after `1.5s`.
@@ -762,6 +768,7 @@ pub(crate) struct ConnectionPools {
     pub(crate) unauth_h2_ip_limiter: Arc<HandshakeRateLimiter>,
     pub(crate) unauth_body_sem: Arc<Semaphore>,
     pub(crate) authed_body_sem: Arc<Semaphore>,
+    pub(crate) dynamic_authed_body_sem: Arc<Semaphore>,
     pub(crate) session_sem: Arc<Semaphore>,
     pub(crate) dynamic_session_sem: Arc<Semaphore>,
     pub(crate) session_ip_limiter: Arc<HandshakeRateLimiter>,
@@ -795,6 +802,7 @@ impl ConnectionPools {
             )),
             unauth_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UNAUTH_BODY_READS)),
             authed_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTHED_BODY_READS)),
+            dynamic_authed_body_sem: Arc::new(Semaphore::new(MAX_DYNAMIC_AUTHED_BODY_READS)),
             session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
             dynamic_session_sem: Arc::new(Semaphore::new(MAX_DYNAMIC_NOISE_SESSIONS)),
             session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
@@ -814,6 +822,7 @@ enum ConnPermitStage {
         _unauth_slot: StageSlotGuard,
     },
     Authed {
+        tier: PreflightAuth,
         _session_permit: OwnedSemaphorePermit,
         _dynamic_permit: Option<OwnedSemaphorePermit>,
         _session_ip_guard: BucketGuard,
@@ -825,6 +834,7 @@ enum ConnPermitStage {
 pub(crate) enum AuthReservation {
     AlreadyAuthed,
     Reserved {
+        tier: PreflightAuth,
         session_permit: OwnedSemaphorePermit,
         dynamic_permit: Option<OwnedSemaphorePermit>,
         session_ip_guard: BucketGuard,
@@ -852,9 +862,11 @@ pub(crate) struct ConnAuthTracker {
     client_machine_key: MachinePublicKey,
     authed: AtomicBool,
     authed_cancel_tx: watch::Sender<bool>,
+    authed_body_timeouts: AtomicU8,
     gate: Mutex<GateInner>,
     unauth_body_sem: Arc<Semaphore>,
     authed_body_sem: Arc<Semaphore>,
+    dynamic_authed_body_sem: Arc<Semaphore>,
     session_sem: Arc<Semaphore>,
     dynamic_session_sem: Arc<Semaphore>,
     session_ip_limiter: Arc<HandshakeRateLimiter>,
@@ -863,16 +875,32 @@ pub(crate) struct ConnAuthTracker {
 
 pub(crate) enum RpcFlightTicket {
     AlreadyAuthed {
-        _body_permit: Option<OwnedSemaphorePermit>,
+        body_permit: Option<OwnedSemaphorePermit>,
+        dynamic_body_permit: Option<OwnedSemaphorePermit>,
     },
     Unauthed {
         tracker: Arc<ConnAuthTracker>,
-        _body_permit: Option<OwnedSemaphorePermit>,
+        body_permit: Option<OwnedSemaphorePermit>,
         succeeded: bool,
     },
 }
 
 impl RpcFlightTicket {
+    pub(crate) fn release_body_permit(&mut self) {
+        match self {
+            Self::AlreadyAuthed {
+                body_permit,
+                dynamic_body_permit,
+            } => {
+                drop(body_permit.take());
+                drop(dynamic_body_permit.take());
+            }
+            Self::Unauthed { body_permit, .. } => {
+                drop(body_permit.take());
+            }
+        }
+    }
+
     pub(crate) fn mark_succeeded(&mut self) {
         if let Self::Unauthed { succeeded, .. } = self {
             *succeeded = true;
@@ -911,6 +939,7 @@ impl ConnAuthTracker {
             client_machine_key,
             authed: AtomicBool::new(false),
             authed_cancel_tx,
+            authed_body_timeouts: AtomicU8::new(0),
             gate: Mutex::new(GateInner {
                 stage: ConnPermitStage::Unauthed {
                     _unauth_slot: unauth_slot,
@@ -920,6 +949,7 @@ impl ConnAuthTracker {
             }),
             unauth_body_sem: Arc::clone(&pools.unauth_body_sem),
             authed_body_sem: Arc::clone(&pools.authed_body_sem),
+            dynamic_authed_body_sem: Arc::clone(&pools.dynamic_authed_body_sem),
             session_sem: Arc::clone(&pools.session_sem),
             dynamic_session_sem: Arc::clone(&pools.dynamic_session_sem),
             session_ip_limiter: Arc::clone(&pools.session_ip_limiter),
@@ -935,6 +965,31 @@ impl ConnAuthTracker {
         self.authed_cancel_tx.send_replace(true);
     }
 
+    pub(crate) fn record_body_timeout(&self) {
+        if self.is_authed() {
+            let prev = self.authed_body_timeouts.fetch_add(1, Ordering::AcqRel);
+            if prev.saturating_add(1) >= MAX_AUTHED_BODY_TIMEOUTS_PER_CONN {
+                self.force_close_conn();
+            }
+        }
+    }
+
+    fn acquire_authed_body_permits(
+        &self,
+        tier: PreflightAuth,
+    ) -> Option<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        let dynamic_permit = match tier {
+            PreflightAuth::Static => None,
+            PreflightAuth::Dynamic => Some(
+                Arc::clone(&self.dynamic_authed_body_sem)
+                    .try_acquire_owned()
+                    .ok()?,
+            ),
+        };
+        let body_permit = Arc::clone(&self.authed_body_sem).try_acquire_owned().ok()?;
+        Some((body_permit, dynamic_permit))
+    }
+
     /// Acquire the single-flight unauthenticated RPC ticket (and optional `32 KiB` body memory
     /// permit from the global `16 MiB` unauth budget) if this connection is not yet authenticated.
     pub(crate) fn begin_rpc(
@@ -946,19 +1001,20 @@ impl ConnAuthTracker {
                 .gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(g.stage, ConnPermitStage::Closed) {
+            let ConnPermitStage::Authed { tier, .. } = g.stage else {
                 return Err(UnauthFlightReject::BusyOrClosed);
-            }
-            let body_permit = if needs_body_budget {
-                let Ok(p) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
+            };
+            let (body_permit, dynamic_body_permit) = if needs_body_budget {
+                let Some((bp, dp)) = self.acquire_authed_body_permits(tier) else {
                     return Err(UnauthFlightReject::BodyBudgetExhausted);
                 };
-                Some(p)
+                (Some(bp), dp)
             } else {
-                None
+                (None, None)
             };
             return Ok(RpcFlightTicket::AlreadyAuthed {
-                _body_permit: body_permit,
+                body_permit,
+                dynamic_body_permit,
             });
         }
 
@@ -976,18 +1032,19 @@ impl ConnAuthTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match g.stage {
-            ConnPermitStage::Authed { .. } => {
+            ConnPermitStage::Authed { tier, .. } => {
                 drop(body_permit);
-                let authed_permit = if needs_body_budget {
-                    let Ok(p) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
+                let (authed_permit, dynamic_body_permit) = if needs_body_budget {
+                    let Some((bp, dp)) = self.acquire_authed_body_permits(tier) else {
                         return Err(UnauthFlightReject::BodyBudgetExhausted);
                     };
-                    Some(p)
+                    (Some(bp), dp)
                 } else {
-                    None
+                    (None, None)
                 };
                 Ok(RpcFlightTicket::AlreadyAuthed {
-                    _body_permit: authed_permit,
+                    body_permit: authed_permit,
+                    dynamic_body_permit,
                 })
             }
             ConnPermitStage::Closed => Err(UnauthFlightReject::BusyOrClosed),
@@ -998,7 +1055,7 @@ impl ConnAuthTracker {
                 g.unauth_rpc_inflight = true;
                 Ok(RpcFlightTicket::Unauthed {
                     tracker: Arc::clone(self),
-                    _body_permit: body_permit,
+                    body_permit,
                     succeeded: false,
                 })
             }
@@ -1059,6 +1116,7 @@ impl ConnAuthTracker {
         let machine_res = self.machine_limiter.try_reserve(self.client_machine_key)?;
         let session_ip_guard = self.session_ip_limiter.try_acquire(self.peer_ip)?;
         Some(AuthReservation::Reserved {
+            tier,
             session_permit,
             dynamic_permit,
             session_ip_guard,
@@ -1079,6 +1137,7 @@ impl ConnAuthTracker {
             }
             ConnPermitStage::Unauthed { .. } => {
                 if let AuthReservation::Reserved {
+                    tier,
                     session_permit,
                     dynamic_permit,
                     session_ip_guard,
@@ -1087,6 +1146,7 @@ impl ConnAuthTracker {
                 {
                     let machine_guard = machine_res.activate(self.authed_cancel_tx.clone());
                     g.stage = ConnPermitStage::Authed {
+                        tier,
                         _session_permit: session_permit,
                         _dynamic_permit: dynamic_permit,
                         _session_ip_guard: session_ip_guard,

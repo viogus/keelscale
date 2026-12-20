@@ -1207,8 +1207,8 @@ impl ControlClock {
             return false;
         }
         const MAX_BACKWARD_SKEW_MS: i64 = 10 * 60 * 1_000;
-        let shifted = match self.anchor {
-            None => true,
+        let (shifted, advance_anchor) = match self.anchor {
+            None => (true, true),
             Some((prev_ct, prev_at)) => {
                 let elapsed = mono_now.saturating_duration_since(prev_at);
                 let estimated = saturating_add_elapsed(prev_ct, elapsed);
@@ -1221,10 +1221,10 @@ impl ControlClock {
                     );
                     return false;
                 }
-                diff_ms.unsigned_abs() > 1_000
+                (diff_ms.unsigned_abs() > 1_000, diff_ms > 1_000)
             }
         };
-        if shifted {
+        if advance_anchor {
             self.anchor = Some((control_time, mono_now));
         }
         shifted

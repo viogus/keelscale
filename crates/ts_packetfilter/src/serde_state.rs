@@ -59,6 +59,97 @@ pub fn rule_to_pf(rule: &pf_serde::FilterRule) -> Option<pf::Rule> {
     })
 }
 
+/// Maximum total network filter rules converted from a single `MapResponse` (`[H-02]`).
+pub const MAX_TOTAL_FILTER_RULES: usize = 32_768;
+/// Maximum total destination match entries converted from a single `MapResponse` (`[H-02]`).
+pub const MAX_TOTAL_DST_MATCHES: usize = 131_072;
+/// Maximum total expanded source/destination prefixes converted from a single `MapResponse`
+/// (`[H-02]`), bounding heap expansion across `PacketFilter` and all named `PacketFilters`.
+pub const MAX_EXPANDED_PF_PREFIXES_TOTAL: usize = 262_144;
+/// Maximum expanded source prefixes accepted per application rule in [`retain_cap_grants`].
+const MAX_EXPANDED_RULE_SRC_PREFIXES: usize = 8_192;
+
+/// Convert `wire_rules` into [`pf::Rule`] values while debiting shared `MapResponse`-wide budgets
+/// (`rem_rules`, `rem_dsts`, `rem_pfxs`). Returns `None` immediately when any budget is exceeded
+/// so callers fail closed without allocating unbounded prefix vectors (`[H-02]`).
+pub fn rules_to_pf_with_budget<'r, 'f>(
+    rules: impl IntoIterator<Item = &'f pf_serde::FilterRule<'r>>,
+    rem_rules: &mut usize,
+    rem_dsts: &mut usize,
+    rem_pfxs: &mut usize,
+) -> Option<Vec<pf::Rule>>
+where
+    'r: 'f,
+{
+    let mut out = Vec::new();
+    for rule in rules {
+        let Some(net) = rule.as_network() else {
+            continue;
+        };
+        if *rem_rules == 0 {
+            return None;
+        }
+        *rem_rules -= 1;
+
+        let mut caps = Vec::new();
+        let mut src_pfxs = Vec::new();
+        for src in &net.src_ips {
+            match src {
+                pf_serde::SrcIp::IpRange(r) => {
+                    for pfx in r.iter_prefixes() {
+                        if *rem_pfxs == 0 {
+                            return None;
+                        }
+                        *rem_pfxs -= 1;
+                        src_pfxs.push(pfx);
+                    }
+                }
+                pf_serde::SrcIp::NodeCap(cap) => caps.push(cap.to_string()),
+            }
+        }
+
+        let protos = net
+            .ip_proto
+            .iter()
+            .copied()
+            .map(|proto| {
+                let proto: isize = proto.into();
+                pf::IpProto::from(proto as i64)
+            })
+            .collect::<Vec<_>>();
+
+        let mut dsts = Vec::with_capacity(net.dst_ports.len().min(*rem_dsts));
+        for port in &net.dst_ports {
+            if *rem_dsts == 0 {
+                return None;
+            }
+            *rem_dsts -= 1;
+            let mut ips = Vec::new();
+            for pfx in port.ip.iter_prefixes() {
+                if *rem_pfxs == 0 {
+                    return None;
+                }
+                *rem_pfxs -= 1;
+                ips.push(pfx);
+            }
+            dsts.push(pf::DstMatch {
+                ips,
+                ports: port.ports.clone(),
+            });
+        }
+
+        out.push(pf::Rule {
+            src: pf::SrcMatch {
+                pfxs: src_pfxs,
+                caps,
+            },
+            protos,
+            dst: dsts,
+        });
+    }
+    Some(out)
+}
+
 /// Convert the given `MapResponse`-deserialized rules into [`pf`] format.
 #[inline]
 pub fn rules_to_pf<'r, 'f>(
@@ -95,18 +186,18 @@ pub const MAX_RETAINED_CAP_GRANTS: usize = 16_384;
 /// (`[C-01]`), preventing `SrcIPs × CapGrant` quadratic heap amplification.
 pub const MAX_CAP_GRANT_SRC_ITEMS_TOTAL: usize = 131_072;
 
-/// Retain the peer-capability grants from a set of `MapResponse` filter rules — the application-rule
-/// counterpart to [`rules_to_pf`], which keeps exactly what that drops. Network rules are skipped.
-/// Both `SrcIp::IpRange` (→ [`CapGrant::src_pfxs`]) and `SrcIp::NodeCap` (→
-/// [`CapGrant::src_node_caps`]) sources are captured.
-pub fn retain_cap_grants<'r, 'f>(
+/// Retain peer-capability grants from `rules` while debiting shared `MapResponse`-wide budgets
+/// (`rem_grants`, `rem_src_items`). Returns `None` immediately when any budget is exceeded so
+/// callers fail closed without `PacketFilters` multiplying the ceiling (`[H-02]`).
+pub fn retain_cap_grants_with_budget<'r, 'f>(
     rules: impl IntoIterator<Item = &'f pf_serde::FilterRule<'r>>,
-) -> Vec<CapGrant>
+    rem_grants: &mut usize,
+    rem_src_items: &mut usize,
+) -> Option<Vec<CapGrant>>
 where
     'r: 'f,
 {
     let mut out = Vec::new();
-    let mut total_src_items = 0usize;
     for rule in rules {
         let Some(app) = rule.as_app() else {
             continue;
@@ -116,11 +207,14 @@ where
         for src in &app.src_ips {
             match src {
                 pf_serde::SrcIp::IpRange(r) => {
+                    if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
+                        continue;
+                    }
                     for pfx in r.iter_prefixes() {
-                        src_pfxs.push(pfx);
-                        if src_pfxs.len() >= 8_192 {
+                        if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
                             break;
                         }
+                        src_pfxs.push(pfx);
                     }
                 }
                 pf_serde::SrcIp::NodeCap(cap) => {
@@ -132,14 +226,78 @@ where
         }
         let per_grant_src = src_pfxs.len().saturating_add(src_node_caps.len());
         for grant in &app.cap_grant {
-            if out.len() >= MAX_RETAINED_CAP_GRANTS {
+            if *rem_grants == 0 || per_grant_src > *rem_src_items {
+                return None;
+            }
+            *rem_grants -= 1;
+            *rem_src_items -= per_grant_src;
+            let caps = grant
+                .peer_caps
+                .iter()
+                .map(|(name, vals)| {
+                    (
+                        name.as_ref().to_string(),
+                        vals.iter().map(|v| v.to_string()).collect::<Vec<String>>(),
+                    )
+                })
+                .collect::<BTreeMap<String, Vec<String>>>();
+            out.push(CapGrant {
+                src_pfxs: src_pfxs.clone(),
+                src_node_caps: src_node_caps.clone(),
+                dst_pfxs: grant.dsts.clone(),
+                caps,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Retain the peer-capability grants from a set of `MapResponse` filter rules — the application-rule
+/// counterpart to [`rules_to_pf`], which keeps exactly what that drops. Network rules are skipped.
+/// Both `SrcIp::IpRange` (→ [`CapGrant::src_pfxs`]) and `SrcIp::NodeCap` (→
+/// [`CapGrant::src_node_caps`]) sources are captured.
+pub fn retain_cap_grants<'r, 'f>(
+    rules: impl IntoIterator<Item = &'f pf_serde::FilterRule<'r>>,
+) -> Vec<CapGrant>
+where
+    'r: 'f,
+{
+    let mut rem_grants = MAX_RETAINED_CAP_GRANTS;
+    let mut rem_src_items = MAX_CAP_GRANT_SRC_ITEMS_TOTAL;
+    let mut out = Vec::new();
+    for rule in rules {
+        let Some(app) = rule.as_app() else {
+            continue;
+        };
+        let mut src_pfxs = Vec::new();
+        let mut src_node_caps = Vec::new();
+        for src in &app.src_ips {
+            match src {
+                pf_serde::SrcIp::IpRange(r) => {
+                    if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
+                        continue;
+                    }
+                    for pfx in r.iter_prefixes() {
+                        if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
+                            break;
+                        }
+                        src_pfxs.push(pfx);
+                    }
+                }
+                pf_serde::SrcIp::NodeCap(cap) => {
+                    if src_node_caps.len() < 256 {
+                        src_node_caps.push(cap.to_string());
+                    }
+                }
+            }
+        }
+        let per_grant_src = src_pfxs.len().saturating_add(src_node_caps.len());
+        for grant in &app.cap_grant {
+            if rem_grants == 0 || per_grant_src > rem_src_items {
                 return out;
             }
-            let next_src_items = total_src_items.saturating_add(per_grant_src);
-            if next_src_items > MAX_CAP_GRANT_SRC_ITEMS_TOTAL {
-                return out;
-            }
-            total_src_items = next_src_items;
+            rem_grants -= 1;
+            rem_src_items -= per_grant_src;
             let caps = grant
                 .peer_caps
                 .iter()
@@ -459,5 +617,46 @@ mod test {
         });
         let retained = retain_cap_grants(&[rule]);
         assert_eq!(retained.len(), MAX_RETAINED_CAP_GRANTS);
+    }
+
+    #[test]
+    fn h02_l10a_shared_budgets_fail_closed_across_rulesets() {
+        let mut rem_grants = 1;
+        let mut rem_src = 4;
+        let app_rule = pf_serde::FilterRule::Application(pf_serde::AppRule {
+            src_ips: vec![SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap())],
+            cap_grant: vec![pf_serde::CapGrant {
+                dsts: vec!["100.64.0.1/32".parse().unwrap()],
+                peer_caps: BTreeMap::new(),
+            }],
+        });
+        assert!(
+            retain_cap_grants_with_budget([&app_rule], &mut rem_grants, &mut rem_src).is_some()
+        );
+        assert_eq!(rem_grants, 0);
+        // Second ruleset shares the exhausted budget and must fail closed (`None`).
+        assert!(
+            retain_cap_grants_with_budget([&app_rule], &mut rem_grants, &mut rem_src).is_none()
+        );
+
+        let net_rule = pf_serde::FilterRule::Network(NetworkRule {
+            src_ips: vec![SrcIp::from(SRC)],
+            ip_proto: IpProto::NULL_DEFAULTS.to_vec(),
+            dst_ports: vec![DstPort {
+                ports: PORT..=PORT,
+                ip: DST.into(),
+            }],
+        });
+        let mut rem_rules = 1;
+        let mut rem_dsts = 10;
+        let mut rem_pfxs = 10;
+        assert!(
+            rules_to_pf_with_budget([&net_rule], &mut rem_rules, &mut rem_dsts, &mut rem_pfxs)
+                .is_some()
+        );
+        assert!(
+            rules_to_pf_with_budget([&net_rule], &mut rem_rules, &mut rem_dsts, &mut rem_pfxs)
+                .is_none()
+        );
     }
 }

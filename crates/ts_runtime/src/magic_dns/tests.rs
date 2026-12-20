@@ -4259,8 +4259,10 @@ fn h12_m08_unsatisfied_exit_fails_closed_and_unspecified_ip_returns_nodata() {
     let plan = recursive_plan(&v, vec![UpstreamTarget::Udp("1.1.1.1:53".parse().unwrap())]);
     assert!(matches!(plan, RecursivePlan::Upstreams(ref u) if u.is_empty()));
 
-    let mut v2 = DnsView::default();
-    v2.accept_dns = true;
+    let mut v2 = DnsView {
+        accept_dns: true,
+        ..Default::default()
+    };
     v2.cfg.magic_dns = true;
     v2.cfg.search_domains = vec!["ts.net".to_owned()];
     v2.self_node = Some(ts_control::Node {

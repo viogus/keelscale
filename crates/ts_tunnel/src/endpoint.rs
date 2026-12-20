@@ -397,6 +397,14 @@ struct Peer {
     /// throttling sustained initiation floods even when the sender holds a valid `mac2` cookie (`[M-11]`).
     handshake_recv_tokens_mt: u32,
     last_handshake_recv_refill: Option<Instant>,
+    /// Per-attributed-origin failed initiation DH gates (`[H-05]`): debited strictly when
+    /// `ReceivedHandshake::new_checked` returns `None`, so valid-AEAD replays and legitimate
+    /// roaming never drain them, and uncookie'd spoof floods cannot exhaust the `mac2`-verified
+    /// bucket needed for cookie challenge completion.
+    unverified_bad_init_mt: u32,
+    last_unverified_bad_init_refill: Option<Instant>,
+    mac2_bad_init_mt: u32,
+    last_mac2_bad_init_refill: Option<Instant>,
 }
 
 impl Peer {
@@ -416,41 +424,87 @@ impl Peer {
             handshake_attempts: 0,
             handshake_recv_tokens_mt: 8_000,
             last_handshake_recv_refill: None,
+            unverified_bad_init_mt: 16_000,
+            last_unverified_bad_init_refill: None,
+            mac2_bad_init_mt: 8_000,
+            last_mac2_bad_init_refill: None,
+        }
+    }
+
+    fn refill_mt(
+        mt: &mut u32,
+        last_refill: &mut Option<Instant>,
+        now: Instant,
+        burst_mt: u32,
+        refill_per_sec: u64,
+    ) {
+        if let Some(last) = *last_refill {
+            let raw_ms = now.saturating_duration_since(last).as_millis();
+            let elapsed_ms = raw_ms.min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = (elapsed_ms * refill_per_sec).min(u64::from(burst_mt)) as u32;
+                *mt = mt.saturating_add(added).min(burst_mt);
+                if *mt >= burst_mt || raw_ms >= 60_000 {
+                    *last_refill = Some(now);
+                } else {
+                    *last_refill = Some(last + Duration::from_millis(elapsed_ms));
+                }
+            }
+        } else {
+            *last_refill = Some(now);
+        }
+    }
+
+    fn has_bad_init_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+        if verified_mac2 {
+            Self::refill_mt(
+                &mut self.mac2_bad_init_mt,
+                &mut self.last_mac2_bad_init_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.mac2_bad_init_mt >= 1_000
+        } else {
+            Self::refill_mt(
+                &mut self.unverified_bad_init_mt,
+                &mut self.last_unverified_bad_init_refill,
+                now,
+                16_000,
+                8,
+            );
+            self.unverified_bad_init_mt >= 1_000
+        }
+    }
+
+    fn take_bad_init_token(&mut self, verified_mac2: bool) {
+        if verified_mac2 {
+            self.mac2_bad_init_mt = self.mac2_bad_init_mt.saturating_sub(1_000);
+        } else {
+            self.unverified_bad_init_mt = self.unverified_bad_init_mt.saturating_sub(1_000);
         }
     }
 
     /// Non-consuming check whether the per-peer initiation bucket currently holds a token (`[H-08]`).
     fn has_handshake_tokens(&mut self, now: Instant) -> bool {
-        const BURST_MT: u32 = 8_000;
-        const REFILL_PER_SEC: u64 = 5;
-        self.refill_handshake_tokens(now, BURST_MT, REFILL_PER_SEC);
+        Self::refill_mt(
+            &mut self.handshake_recv_tokens_mt,
+            &mut self.last_handshake_recv_refill,
+            now,
+            8_000,
+            5,
+        );
         self.handshake_recv_tokens_mt >= 1_000
     }
 
-    fn refill_handshake_tokens(&mut self, now: Instant, burst_mt: u32, refill_per_sec: u64) {
-        if let Some(last) = self.last_handshake_recv_refill {
-            let raw_ms = now.saturating_duration_since(last).as_millis();
-            let elapsed_ms = raw_ms.min(60_000) as u64;
-            if elapsed_ms > 0 {
-                let added = (elapsed_ms * refill_per_sec).min(u64::from(burst_mt)) as u32;
-                self.handshake_recv_tokens_mt = self
-                    .handshake_recv_tokens_mt
-                    .saturating_add(added)
-                    .min(burst_mt);
-                if self.handshake_recv_tokens_mt >= burst_mt || raw_ms >= 60_000 {
-                    self.last_handshake_recv_refill = Some(now);
-                } else {
-                    self.last_handshake_recv_refill =
-                        Some(last + Duration::from_millis(elapsed_ms));
-                }
-            }
-        } else {
-            self.last_handshake_recv_refill = Some(now);
-        }
-    }
-
     fn allow_handshake_initiation(&mut self, now: Instant) -> bool {
-        self.refill_handshake_tokens(now, 8_000, 5);
+        Self::refill_mt(
+            &mut self.handshake_recv_tokens_mt,
+            &mut self.last_handshake_recv_refill,
+            now,
+            8_000,
+            5,
+        );
         if self.handshake_recv_tokens_mt < 1_000 {
             return false;
         }
@@ -706,26 +760,35 @@ impl Peer {
             return;
         }
         *handshakes_processed += 1;
-        if under_load && let Some(from) = from {
-            let binding = cookie_binding(from);
-            if !endpoint
-                .cookies
-                .check_mac2(packet.as_bytes(), &binding, now)
-            {
-                if let Some(reply) = endpoint.cookies.create_reply(
-                    packet.as_bytes(),
-                    packet.sender_id,
-                    &binding,
-                    now,
-                ) {
-                    tracing::debug!(
-                        peer_id = ?from,
-                        "under load: answering a handshake response with a cookie"
-                    );
-                    out.queue_to_peer(from)
-                        .push(PacketMut::from(reply.as_bytes()));
+        if under_load {
+            match from {
+                Some(from) => {
+                    let binding = cookie_binding(from);
+                    if !endpoint
+                        .cookies
+                        .check_mac2(packet.as_bytes(), &binding, now)
+                    {
+                        if let Some(reply) = endpoint.cookies.create_reply(
+                            packet.as_bytes(),
+                            packet.sender_id,
+                            &binding,
+                            now,
+                        ) {
+                            tracing::debug!(
+                                peer_id = ?from,
+                                "under load: answering a handshake response with a cookie"
+                            );
+                            out.queue_to_peer(from)
+                                .push(PacketMut::from(reply.as_bytes()));
+                        }
+                        return;
+                    }
                 }
-                return;
+                None => {
+                    if !endpoint.allow_unattributed_under_load(now) {
+                        return;
+                    }
+                }
             }
         }
 
@@ -1153,12 +1216,47 @@ struct EndpointState {
     /// Arrival counter for inbound handshake initiations: the under-load signal that decides
     /// whether an initiation has to carry a valid `mac2`.
     load: HandshakeLoad,
-    /// Rate limiter for unattributed (`from == None`) initiations when `under_load` (`[H-08]`).
+    /// Rate limiter for unattributed (`from == None`) handshakes when `under_load` (`[H-08]`, `[L-05]`).
     unattributed_under_load_mt: u32,
     unattributed_under_load_refill: Option<Instant>,
+    /// Rate limiter for failed unattributed (`from == None`) initiation `es` DH attempts (`[H-05]`).
+    unattributed_init_mt: u32,
+    unattributed_init_refill: Option<Instant>,
     ids: IdMap,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
+}
+
+impl EndpointState {
+    fn allow_unattributed_under_load(&mut self, now: Instant) -> bool {
+        Peer::refill_mt(
+            &mut self.unattributed_under_load_mt,
+            &mut self.unattributed_under_load_refill,
+            now,
+            16_000,
+            8,
+        );
+        if self.unattributed_under_load_mt < 1_000 {
+            return false;
+        }
+        self.unattributed_under_load_mt -= 1_000;
+        true
+    }
+
+    fn has_unattributed_init_token(&mut self, now: Instant) -> bool {
+        Peer::refill_mt(
+            &mut self.unattributed_init_mt,
+            &mut self.unattributed_init_refill,
+            now,
+            32_000,
+            16,
+        );
+        self.unattributed_init_mt >= 1_000
+    }
+
+    fn take_unattributed_init_token(&mut self) {
+        self.unattributed_init_mt = self.unattributed_init_mt.saturating_sub(1_000);
+    }
 }
 
 impl Endpoint {
@@ -1178,6 +1276,8 @@ impl Endpoint {
                 load: Default::default(),
                 unattributed_under_load_mt: 16_000,
                 unattributed_under_load_refill: None,
+                unattributed_init_mt: 32_000,
+                unattributed_init_refill: None,
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
@@ -1567,30 +1667,37 @@ impl Endpoint {
                 None => {
                     // Fail-closed rate cap when `from == None` under load (`[H-08]`): without an
                     // underlay origin to challenge with `mac2`, throttle strictly before X25519 DH.
-                    if let Some(last) = self.state.unattributed_under_load_refill {
-                        let raw_ms = now.saturating_duration_since(last).as_millis();
-                        let elapsed_ms = raw_ms.min(60_000) as u64;
-                        if elapsed_ms > 0 {
-                            let added = (elapsed_ms * 8).min(16_000) as u32;
-                            self.state.unattributed_under_load_mt = self
-                                .state
-                                .unattributed_under_load_mt
-                                .saturating_add(added)
-                                .min(16_000);
-                            if self.state.unattributed_under_load_mt >= 16_000 || raw_ms >= 60_000 {
-                                self.state.unattributed_under_load_refill = Some(now);
-                            } else {
-                                self.state.unattributed_under_load_refill =
-                                    Some(last + Duration::from_millis(elapsed_ms));
-                            }
-                        }
-                    } else {
-                        self.state.unattributed_under_load_refill = Some(now);
-                    }
-                    if self.state.unattributed_under_load_mt < 1_000 {
+                    if !self.state.allow_unattributed_under_load(now) {
                         return;
                     }
-                    self.state.unattributed_under_load_mt -= 1_000;
+                }
+            }
+        }
+
+        let verified_mac2 = under_load && from.is_some();
+
+        // Per-origin pre-DH initiation gate (`[H-05]`): prevent peer `M` from burning unbounded
+        // `es`/`ss` X25519 DH work using `V`'s static key before `timestamp_sealed` AEAD
+        // verification. Tokens are debited strictly on `ReceivedHandshake::new_checked == None` so
+        // valid-AEAD replays and cookie-authenticated retransmits are never starved.
+        match from {
+            Some(origin_id) => {
+                if !self
+                    .peers
+                    .get_mut(&origin_id)
+                    .is_some_and(|p| p.has_bad_init_token(verified_mac2, now))
+                {
+                    tracing::trace!(
+                        ?origin_id,
+                        verified_mac2,
+                        "dropping initiation: origin bad-init DH gate throttled"
+                    );
+                    return;
+                }
+            }
+            None => {
+                if !self.state.has_unattributed_init_token(now) {
+                    return;
                 }
             }
         }
@@ -1610,6 +1717,16 @@ impl Endpoint {
                     .is_some_and(|p| p.has_handshake_tokens(now))
             },
         ) else {
+            match from {
+                Some(origin_id) => {
+                    if let Some(origin) = self.peers.get_mut(&origin_id) {
+                        origin.take_bad_init_token(verified_mac2);
+                    }
+                }
+                None => {
+                    self.state.take_unattributed_init_token();
+                }
+            }
             tracing::trace!("parsing received handshake failed or peer throttled pre-ss-DH");
             return;
         };

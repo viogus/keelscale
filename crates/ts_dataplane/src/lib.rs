@@ -28,28 +28,14 @@ mod flowtrack;
 /// cloud-metadata address `169.254.169.254` (Go `isAllowedLinkLocal`).
 const ALLOWED_LINK_LOCAL_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(169, 254, 169, 254);
 
-/// Whether an inbound packet to destination `dst` must be dropped BEFORE consulting the ACL rules,
-/// mirroring Go's filter `pre()`: drop multicast destinations (`ReasonMulticast`) and link-local
-/// unicast destinations that are not the allowlisted cloud-metadata address (`ReasonLinkLocalUnicast`).
-/// Returning `true` means drop. This runs ahead of `can_access` so a permissive ACL cannot admit the
-/// multicast / link-local traffic Go rejects unconditionally.
-///
-/// Go's `isAllowedLinkLocal` is `dst == gcpDNSAddr || any(LinkLocalAllowHooks)`; only the static
-/// `gcpDNSAddr` arm is modeled here. The dynamic `LinkLocalAllowHooks` slice is empty in a plain
-/// engine/tsnet embedding (its only upstream producer is the GCP metadata path), so the omission is
-/// behaviorally equivalent for this fork; a feature that needs a dynamic link-local allowlist would
-/// have to extend this. Like Go's `netip.Addr` predicates, an IPv4-mapped-IPv6 destination (e.g.
-/// `::ffff:224.0.0.1`) matches NEITHER arm and falls through to the ACL — we deliberately do not
-/// canonicalize/unmap, to stay byte-faithful to Go (see the mapped-v6 test cases).
+/// Returns `true` if `dst` must be dropped before consulting ACL rules (Go `filter.pre()`):
+/// drops multicast and link-local unicast except `169.254.169.254` (no v4-in-v6 unmapping).
 fn drop_before_rules(dst: std::net::IpAddr) -> bool {
     if dst.is_multicast() {
         return true;
     }
     match dst {
-        // IPv4 link-local is 169.254.0.0/16; allow only the cloud-metadata address (Go parity).
         std::net::IpAddr::V4(v4) => v4.is_link_local() && v4 != ALLOWED_LINK_LOCAL_V4,
-        // IPv6 unicast link-local is fe80::/10. (`Ipv6Addr::is_unicast_link_local` is unstable, so
-        // test the prefix directly.) This fork is IPv4-only by default, but match Go for any v6.
         std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
     }
 }
@@ -420,11 +406,16 @@ fn fragment_header_is_chained(ipv6: &etherparse::Ipv6Slice<'_>) -> bool {
         .any(|ext| matches!(ext, etherparse::Ipv6ExtensionSlice::Fragment(_)))
 }
 
-/// Returns `true` when a leading offset-0 IPv6 Fragment header chains into a second Fragment header
-/// (e.g. `Frag -> DestOpts -> Frag`), which must fail closed (`[L-04]`).
+/// Returns `true` when an offset-0 IPv6 Fragment chains into another Fragment or exceeds 8 ext
+/// headers (or truncates a recognized ext header inside payload length) — fail closed (`[L-07]`).
 fn has_nested_frag_after_leading(b: &[u8]) -> bool {
-    let Some(frag) = b.get(40..48) else {
+    if b.len() < 48 {
         return false;
+    }
+    let end = (40 + usize::from(u16::from_be_bytes([b[4], b[5]]))).min(b.len());
+    let b = &b[..end];
+    let Some(frag) = b.get(40..48) else {
+        return true;
     };
     if u16::from_be_bytes([frag[2], frag[3]]) >> 3 != 0 {
         return false;
@@ -434,21 +425,21 @@ fn has_nested_frag_after_leading(b: &[u8]) -> bool {
         if next == IP6_FRAG_HEADER {
             return true;
         }
-        let Some(ext) = b.get(off..) else {
-            return false;
-        };
         let step = match next {
-            0 | 43 | 60 => ext.get(1).copied().map(|l| (l as usize + 1) * 8),
-            51 => ext.get(1).copied().map(|l| (l as usize + 2) * 4),
+            0 | 43 | 60 => b.get(off + 1).copied().map(|l| (l as usize + 1) * 8),
+            51 => b.get(off + 1).copied().map(|l| (l as usize + 2) * 4),
             _ => return false,
         };
-        let (Some(&n), Some(step)) = (ext.first(), step) else {
-            return false;
+        let (Some(&n), Some(step)) = (b.get(off), step) else {
+            return true;
+        };
+        let Some(next_off) = off.checked_add(step).filter(|&x| x <= b.len()) else {
+            return true;
         };
         next = n;
-        off = off.saturating_add(step);
+        off = next_off;
     }
-    false
+    true
 }
 
 /// Which address family's fragment rules apply to a packet, so [`inbound_filter_verdict`] can run
@@ -2194,9 +2185,9 @@ impl DataPlane {
             }
         }
 
-        if let Some(advert) = self.disco_advertisement.clone() {
-            // Held apart from what `recv` already queued for these peers so it can be spliced in
-            // FRONT of it below, rather than appended behind it.
+        if !self.packet_filter.is_lockdown()
+            && let Some(advert) = self.disco_advertisement.clone()
+        {
             let mut priority: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
             for peer in sessions_established {
                 let Some(msg) = advert.advertisement_for(PeerId(peer.0)) else {
@@ -2207,15 +2198,7 @@ impl DataPlane {
                     priority.entry(peer).or_default().extend(packets);
                 }
             }
-            // A priority message leads the traffic the same establishment released. wireguard-go
-            // hands it straight to the peer's *outbound* queue (`SendPriorityMessage` →
-            // `queueOutboundIfRunning`), never to the staged queue, and both call sites run it
-            // before the flush that follows — `peer.SendPriorityMessage()` ahead of
-            // `peer.SendKeepalive()` on the initiator and ahead of `peer.SendStagedPackets()` on
-            // the responder (`device/receive.go`). Here the flush has already happened inside
-            // [`Endpoint::recv`] (`activate` encrypts whatever was queued), so restoring Go's wire
-            // order means splicing the advertisement in front of it.
-            //
+            // Splice priority disco advertisement ahead of packets flushed during `Endpoint::recv`.
             // Only the wire order is restored, not Go's nonce order: those flushed packets were
             // sealed first and so hold the lower nonces, where Go would have numbered the priority
             // message first. That is invisible to the peer. A WireGuard receiver accepts an

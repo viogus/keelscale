@@ -908,15 +908,18 @@ async fn handle_noise_h2_request(
             )
             .await
             else {
+                auth_tracker.record_body_timeout();
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
+            ticket.release_body_permit();
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
+            drop(body_bytes);
             if reg_req
                 .auth
                 .as_ref()
@@ -982,15 +985,18 @@ async fn handle_noise_h2_request(
             )
             .await
             else {
+                auth_tracker.record_body_timeout();
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
+            ticket.release_body_permit();
             let Ok(map_req) = serde_json::from_slice::<WireMapRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid MapRequest JSON");
             };
+            drop(body_bytes);
             let tier = match state.preflight_map(client_machine_key, &map_req) {
                 Ok(t) => t,
                 Err(rej) => return map_reject_http_response(rej),
@@ -1196,7 +1202,9 @@ fn chunk_frame(
     let take = pending.len().min(H2_FRAME_CHUNK_BYTES);
     let chunk = pending.split_to(take);
     progress.fetch_add(1, std::sync::atomic::Ordering::Release);
-    active.store(!pending.is_empty(), std::sync::atomic::Ordering::Release);
+    // Keep the drain watchdog active until the stream is polled again after Hyper consumes the
+    // yielded chunk (`[L-03]`).
+    active.store(true, std::sync::atomic::Ordering::Release);
     chunk
 }
 
@@ -1275,6 +1283,8 @@ fn build_map_stream_body(
         }
 
         loop {
+            ctx.drain_active
+                .store(false, std::sync::atomic::Ordering::Release);
             if *ctx.shutdown_rx.borrow() || *ctx.cancel_rx.borrow() {
                 return None;
             }
@@ -1365,15 +1375,6 @@ fn octet_response_with_drain_watchdog(
     payload: Bytes,
     tracker: Arc<ConnAuthTracker>,
 ) -> Response<RpcBody> {
-    if payload.len() <= H2_FRAME_CHUNK_BYTES {
-        let mut resp = Response::new(Full::new(payload).boxed());
-        *resp.status_mut() = status;
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/octet-stream"),
-        );
-        return resp;
-    }
     let drain_progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let drain_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -87,7 +87,7 @@ pub struct TunActor {
     /// Pre-StateUpdate fail-closed Linux exit-node RPDB guard installed eagerly in `on_start`
     /// whenever an exit node is configured (`[M-20]`), transferred seamlessly into `host_guard`
     /// when the first `StateUpdate` builds the TUN device.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pre_tun_exit_guard: Option<HostGuard>,
 
     /// Reverses host DNS + route programming SECOND on drop (while the TUN device in `_joinset`
@@ -201,7 +201,7 @@ impl HostGuard {
         Self(Some(host), preserve)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn take_without_teardown(mut self) -> Option<Box<dyn ts_host_net::HostNet>> {
         self.0.take()
     }
@@ -241,7 +241,7 @@ impl HostGuard {
 impl Drop for HostGuard {
     fn drop(&mut self) {
         if let Some(mut host) = self.0.take() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if let Some(standby_routes) = self.1.lock().ok().and_then(|g| g.clone()) {
                 drop(host.apply_dns(&ts_host_net::HostDns {
                     if_name: standby_routes.if_name.clone(),
@@ -879,7 +879,7 @@ impl Actor for TunActor {
             ..DnsView::default()
         }));
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let pre_tun_exit_guard = if env.exit_node().is_some() {
             let mut pre_host = match ts_host_net::host_net() {
                 Ok(h) => h,
@@ -940,7 +940,7 @@ impl Actor for TunActor {
             overlay_from_dataplane: Some(overlay_from_dataplane),
             #[cfg(target_os = "linux")]
             tamper_guard: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             pre_tun_exit_guard,
             host_guard: None,
             last_host_dns: None,
@@ -1054,12 +1054,12 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
 
         let if_name = device.name();
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let pre_host = self
             .pre_tun_exit_guard
             .take()
             .and_then(HostGuard::take_without_teardown);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let pre_host: Option<Box<dyn ts_host_net::HostNet>> = None;
 
         let mut host = match pre_host {
@@ -1130,7 +1130,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
             self.tun_error_tx
                 .send_replace(Some(format!("TUN host route programming failed: {e}")));
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if routes.exit_node_configured {
                 let pre_routes = ts_host_net::HostRoutes {
                     if_name: routes.if_name.clone(),
@@ -1526,12 +1526,12 @@ impl TunActor {
         let host_resolver = self.env.exit_host_resolver();
         let exit_proxy = self.env.exit_proxy.clone();
         let bind_lock = self.peerapi_bind_lock.clone();
-        let tun_name = Some(
-            self.tun_config
-                .name
-                .clone()
-                .unwrap_or_else(|| "keel0".to_owned()),
-        );
+        let tun_name = self
+            .if_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.tun_config.name.clone().filter(|s| !s.is_empty()))
+            .or_else(|| Some("keel0".to_owned()));
         let abort_handle = self._joinset.spawn(async move {
             let guard = bind_lock.lock().await;
             {

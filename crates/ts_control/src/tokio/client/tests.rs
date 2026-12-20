@@ -28,6 +28,8 @@ fn update_ka(handle: Option<&str>, seq: i64, keep_alive: bool) -> StateUpdate {
         control_time: None,
         health: None,
         display_messages: Default::default(),
+        packetfilter_overflow: false,
+        cap_grants_overflow: false,
     }
 }
 

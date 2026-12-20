@@ -57,6 +57,8 @@ const MAP_UPDATE_BURST_MILLITOKENS: u64 = 16_000;
 const MAP_UPDATE_REFILL_PER_SEC: u64 = 4;
 const MAP_STREAM_OPEN_BURST_MILLITOKENS: u64 = 12_000;
 const MAP_STREAM_OPEN_REFILL_PER_SEC: u64 = 2;
+const DURABLE_MAP_PERSIST_BURST_MILLITOKENS: u64 = 64_000;
+const DURABLE_MAP_PERSIST_REFILL_PER_SEC: u64 = 32;
 const REGISTER_MACHINE_BURST_MILLITOKENS: u64 = 24_000;
 const REGISTER_MACHINE_REFILL_PER_SEC: u64 = 4;
 const REGISTER_BK_BURST_MILLITOKENS: u64 = 128_000;
@@ -258,6 +260,7 @@ pub(crate) struct InnerState {
     pub(crate) stream_ping_senders: BTreeMap<u64, (i64, mpsc::Sender<String>)>,
     pub(crate) stream_cancels: BTreeMap<u64, (i64, watch::Sender<bool>)>,
     pub(crate) map_update_buckets: HashMap<i64, NodeMapRateBucket>,
+    pub(crate) durable_map_persist_bucket: Option<SimpleRateBucket>,
     pub(crate) register_machine_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
     pub(crate) last_single_node_rev: Option<(u64, i64)>,
@@ -278,6 +281,18 @@ impl InnerState {
             .entry(node_id)
             .or_insert_with(|| NodeMapRateBucket::new(now))
             .try_acquire_stream_open(now)
+    }
+
+    pub(crate) fn allow_durable_map_persist(&mut self, now: Instant) -> bool {
+        self.durable_map_persist_bucket
+            .get_or_insert_with(|| {
+                SimpleRateBucket::new(
+                    DURABLE_MAP_PERSIST_BURST_MILLITOKENS,
+                    DURABLE_MAP_PERSIST_REFILL_PER_SEC,
+                    now,
+                )
+            })
+            .try_acquire(now)
     }
 
     pub(crate) fn allow_register_rpc(
@@ -970,6 +985,7 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
             let is_6to4 = seg[0] == 0x2002;
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             let in_custom_pool = manifest
@@ -986,6 +1002,7 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
                 || is_6to4
                 || is_teredo
                 || is_discard
+                || is_site_local
                 || is_ts_ula
                 || is_aws_imds_v6
                 || in_custom_pool)
@@ -1204,15 +1221,30 @@ pub(crate) fn match_bootstrap_key_digest<'a>(
 /// Fast-path outcomes for `/machine/map` (`Stream: false` and `Stream: true`) executed directly
 /// under `ControlState::inner` without queuing behind `async_write_lock` / `spawn_blocking`
 /// whenever rate-limited, invalid, or requiring zero disk `control-state.json` persistence (`[H-10]`).
+/// Reap stale unstreamed ephemerals and immediately propagate derived policy, revision, and
+/// `--authorized-keys-out` notifications so no subsequent rejection or persistence error can leave
+/// peers or DERP allowlists stale (`[M-01]`).
+pub(crate) fn reap_and_sync_unstreamed_ephemerals(
+    guard: &mut InnerState,
+    rev_tx: &watch::Sender<u64>,
+    auth_keys_notify: &tokio::sync::Notify,
+    now: DateTime<Utc>,
+) {
+    if reap_stale_unstreamed_ephemerals(guard, now) {
+        drop(recompute_derived(guard));
+        bump_revision(guard, rev_tx);
+        auth_keys_notify.notify_one();
+    }
+}
+
 pub(crate) enum FastMapOutcome<T> {
     Done(Result<T, super::state::MapReject>),
-    NeedsPersistPath,
+    NeedsPersistPath { rate_prechecked: bool },
 }
 
 /// Try to apply a non-streaming `/machine/map` update purely in memory under `guard` (`[H-10]`).
-/// Enforces `allow_map_mutation` rate limiting BEFORE any caller can queue on `async_write_lock`
-/// when `check_rate_now` is true (or returns `NeedsPersistPath` BEFORE consuming a rate token if
-/// disk persistence is required so the slow path consumes the token once).
+/// Enforces `allow_map_mutation` (and `allow_durable_map_persist` for durable dynamic writes)
+/// BEFORE any caller can queue on `async_write_lock` (`[M-02]`).
 pub(crate) fn try_apply_map_update_fast(
     guard: &mut InnerState,
     rev_tx: &watch::Sender<u64>,
@@ -1236,7 +1268,9 @@ pub(crate) fn try_apply_map_update_fast(
         return FastMapOutcome::Done(Err(super::state::MapReject::Unauthorized));
     }
     if reload_in_flight || orig_rec.persist_in_flight {
-        return FastMapOutcome::NeedsPersistPath;
+        return FastMapOutcome::NeedsPersistPath {
+            rate_prechecked: false,
+        };
     }
     let mut cand = orig_rec.clone();
     let mut changed = false;
@@ -1266,11 +1300,17 @@ pub(crate) fn try_apply_map_update_fast(
             durable_changed = true;
         }
     }
-    if has_state_path && durable_changed {
-        return FastMapOutcome::NeedsPersistPath;
-    }
-    if !guard.allow_map_mutation(node_id, Instant::now()) {
+    let now = Instant::now();
+    if !guard.allow_map_mutation(node_id, now) {
         return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+    }
+    if has_state_path && durable_changed {
+        if !cand.is_static && !guard.allow_durable_map_persist(now) {
+            return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+        }
+        return FastMapOutcome::NeedsPersistPath {
+            rate_prechecked: true,
+        };
     }
     if let Some(live) = guard.nodes.get_mut(&node_id)
         && live.node_key == node_key
@@ -1325,7 +1365,9 @@ pub(crate) fn try_open_map_session_fast(
         return FastMapOutcome::Done(Err(super::state::MapReject::TooManyStreams));
     }
     if reload_in_flight || orig_rec.persist_in_flight {
-        return FastMapOutcome::NeedsPersistPath;
+        return FastMapOutcome::NeedsPersistPath {
+            rate_prechecked: false,
+        };
     }
     let mut cand = orig_rec.clone();
     let mut routes_changed = false;
@@ -1355,11 +1397,17 @@ pub(crate) fn try_open_map_session_fast(
             durable_changed = true;
         }
     }
-    if has_state_path && durable_changed {
-        return FastMapOutcome::NeedsPersistPath;
-    }
-    if !guard.allow_map_stream_open(node_id, Instant::now()) {
+    let now = Instant::now();
+    if !guard.allow_map_stream_open(node_id, now) {
         return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+    }
+    if has_state_path && durable_changed {
+        if !cand.is_static && !guard.allow_durable_map_persist(now) {
+            return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+        }
+        return FastMapOutcome::NeedsPersistPath {
+            rate_prechecked: true,
+        };
     }
     let existing_sids: Vec<u64> = guard
         .stream_ping_senders
@@ -1484,7 +1532,7 @@ pub(crate) fn try_register_existing_fast(
         {
             durable_changed = true;
         }
-    } else if !cand.is_static && !cand.ephemeral {
+    } else if !cand.is_static {
         let prev_effective = cand.candidate_approved_routes(&manifest);
         let filtered = filter_advertised_routes_for_record(
             &cand,
@@ -1497,7 +1545,9 @@ pub(crate) fn try_register_existing_fast(
             cand.hostinfo.routable_ips = filtered;
             effective_routes_changed = cand.candidate_approved_routes(&manifest) != prev_effective;
             changed = true;
-            durable_changed = true;
+            if !cand.ephemeral {
+                durable_changed = true;
+            }
         }
     }
     if has_state_path && durable_changed {
@@ -1966,5 +2016,83 @@ pub(crate) fn build_persisted_state_with_override(
         version: PERSISTED_STATE_VERSION,
         static_machine_bindings,
         dynamic_nodes,
+    }
+}
+
+pub(crate) fn record_ha_pong_inner(
+    guard: &mut InnerState,
+    rev_tx: &watch::Sender<u64>,
+    token: &str,
+    caller_machine_key: Option<MachinePublicKey>,
+    caller_ip: Option<std::net::IpAddr>,
+) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let Some(probe_nid) = guard.pending_ha_probes.get(trimmed).map(|p| p.node_id) else {
+        return false;
+    };
+    let Some(rec) = guard.nodes.get(&probe_nid) else {
+        return false;
+    };
+    if rec.expired {
+        return false;
+    }
+    match caller_machine_key {
+        Some(caller_mk) => {
+            if rec.effective_machine_key() != Some(caller_mk) {
+                return false;
+            }
+        }
+        None => {
+            // Outer HTTP/1.1 callback via `--public-url` (`external_base_url`): the 128-bit
+            // CSPRNG one-time token in `pending_ha_probes` was delivered exclusively over the
+            // router's authenticated `Noise_IK` H2 `/machine/map` stream, so allow reverse-proxy
+            // and dual-stack TCP source IPs while rejecting invalid unspecified/multicast peers
+            // (`[M-01]`).
+            if caller_ip.is_some_and(|ip| ip.is_unspecified() || ip.is_multicast()) {
+                return false;
+            }
+        }
+    }
+    let Some(probe) = guard.pending_ha_probes.remove(trimmed) else {
+        return false;
+    };
+    if guard.unhealthy_routers.remove(&probe.node_id) {
+        tracing::info!(
+            node_id = probe.node_id,
+            "HA router recovered PingRequest liveness"
+        );
+        let has_exit = router_has_approved_exit_route(guard, probe.node_id);
+        let shifted = elect_primary_routes(guard);
+        if shifted || has_exit {
+            bump_revision(guard, rev_tx);
+        }
+    }
+    true
+}
+
+pub(crate) fn assert_invariants_inner(guard: &InnerState) {
+    assert_eq!(
+        guard.nodes.len(),
+        guard.key_to_id.len(),
+        "nodes ({}) and key_to_id ({}) counts diverged",
+        guard.nodes.len(),
+        guard.key_to_id.len()
+    );
+    let mut seen_ips = std::collections::BTreeSet::new();
+    for (&nid, rec) in &guard.nodes {
+        assert_eq!(rec.id, nid, "NodeRecord.id must match BTreeMap key");
+        assert_eq!(
+            guard.key_to_id.get(&rec.node_key).copied(),
+            Some(nid),
+            "key_to_id bijection broken for node {nid}"
+        );
+        assert!(
+            seen_ips.insert(rec.ipv4),
+            "duplicate node IPv4 {} detected in ControlState",
+            rec.ipv4
+        );
     }
 }

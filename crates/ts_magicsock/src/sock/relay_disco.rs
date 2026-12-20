@@ -846,17 +846,48 @@ impl MagicSock {
         }
     }
 
-    fn disco_src_slot(ip: IpAddr) -> usize {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        match ip.to_canonical() {
-            IpAddr::V4(v4) => (0u8, v4.octets()).hash(&mut h),
+    fn disco_src_slot(&self, ip: IpAddr) -> usize {
+        use std::hash::BuildHasher as _;
+        let key = match ip.to_canonical() {
+            IpAddr::V4(v4) => (0u8, {
+                let mut b = [0u8; 6];
+                b[..4].copy_from_slice(&v4.octets());
+                b
+            }),
             IpAddr::V6(v6) => {
                 let o = v6.octets();
-                (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]]).hash(&mut h);
+                (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]])
+            }
+        };
+        (self.disco_src_hasher.hash_one(key) as usize) % 1024
+    }
+
+    fn disco_known_sender_slot(&self, sender: DiscoPublicKey) -> usize {
+        use std::hash::BuildHasher as _;
+        (self.disco_src_hasher.hash_one(sender.to_bytes()) as usize) % 64
+    }
+
+    fn collect_protected_disco_keys(&self) -> std::collections::HashSet<DiscoPublicKey> {
+        let mut p = std::collections::HashSet::new();
+        {
+            let paths = lock(&self.paths);
+            for (&k, pp) in paths.iter() {
+                p.insert(k);
+                if let Some(inact) = pp.inactive_disco() {
+                    p.insert(inact);
+                }
             }
         }
-        (h.finish() as usize) % 1024
+        {
+            let rp = lock(&self.relay_paths);
+            for k in rp.active_server_disco_keys() {
+                p.insert(k);
+            }
+            for k in rp.peers() {
+                p.insert(k);
+            }
+        }
+        p
     }
 
     /// Look up or populate an LRU-cached X25519 [`ts_disco_protocol::SalsaBox`] for `peer`
@@ -883,29 +914,22 @@ impl MagicSock {
             }
         }
         let computed = Arc::new(disco::precompute_box(&self.our_disco, &peer));
-        let protected: Option<std::collections::HashSet<DiscoPublicKey>> =
-            if lock(&self.disco_boxes).len() >= Self::MAX_DISCO_AUX_ENTRIES {
-                let mut p = std::collections::HashSet::new();
-                {
-                    let paths = lock(&self.paths);
-                    for (&k, pp) in paths.iter() {
-                        p.insert(k);
-                        if let Some(inact) = pp.inactive_disco() {
-                            p.insert(inact);
-                        }
-                    }
-                }
-                {
-                    let rp = lock(&self.relay_paths);
-                    for k in rp.active_server_disco_keys() {
-                        p.insert(k);
-                    }
-                }
-                Some(p)
-            } else {
-                None
-            };
+        let mut protected = if lock(&self.disco_boxes).len() >= Self::MAX_DISCO_AUX_ENTRIES {
+            Some(self.collect_protected_disco_keys())
+        } else {
+            None
+        };
         let mut boxes = lock(&self.disco_boxes);
+        // Re-check after reacquiring `disco_boxes` so a concurrent insert crossing `4095 -> 4096`
+        // never evicts without protecting active `paths` / `inactive_disco` / `relay_paths` (`[L-04]`).
+        if boxes.len() >= Self::MAX_DISCO_AUX_ENTRIES
+            && !boxes.contains_key(&peer)
+            && protected.is_none()
+        {
+            drop(boxes);
+            protected = Some(self.collect_protected_disco_keys());
+            boxes = lock(&self.disco_boxes);
+        }
         if boxes.len() >= Self::MAX_DISCO_AUX_ENTRIES && !boxes.contains_key(&peer) {
             let evict = protected
                 .as_ref()
@@ -934,7 +958,7 @@ impl MagicSock {
 
     pub(super) fn try_take_udp_pre_verifier_token(&self, from_ip: IpAddr) -> bool {
         let now = Instant::now();
-        let slot = Self::disco_src_slot(from_ip);
+        let slot = self.disco_src_slot(from_ip);
         let mut buckets = lock(&self.udp_pre_verifier_src_buckets);
         Self::refill_and_take_mt(&mut buckets[slot], now, 128_000, 64)
     }
@@ -947,13 +971,15 @@ impl MagicSock {
     ) -> bool {
         const SRC_BURST_MT: u64 = 1_024_000;
         const SRC_REFILL_PER_SEC: u64 = 512;
+        const KNOWN_SENDER_BURST_MT: u64 = 4_096_000;
+        const KNOWN_SENDER_REFILL_PER_SEC: u64 = 2048;
         const SENDER_BURST_MT: u64 = 2_048_000;
         const SENDER_REFILL_PER_SEC: u64 = 1024;
-        const PRE_AEAD_BURST_MT: u64 = 32_768_000;
-        const PRE_AEAD_REFILL_PER_SEC: u64 = 16_384;
+        const PRE_AEAD_BURST_MT: u64 = 65_536_000;
+        const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         let now = Instant::now();
-        {
-            let slot = Self::disco_src_slot(from_ip);
+        if !known_ip_for_sender {
+            let slot = self.disco_src_slot(from_ip);
             let mut src_buckets = lock(&self.udp_pre_aead_src_buckets);
             if !Self::refill_and_take_mt(
                 &mut src_buckets[slot],
@@ -964,7 +990,18 @@ impl MagicSock {
                 return false;
             }
         }
-        if !known_ip_for_sender {
+        if known_ip_for_sender {
+            let slot = self.disco_known_sender_slot(claimed_sender);
+            let mut known = lock(&self.udp_pre_aead_known_sender_buckets);
+            if !Self::refill_and_take_mt(
+                &mut known[slot],
+                now,
+                KNOWN_SENDER_BURST_MT,
+                KNOWN_SENDER_REFILL_PER_SEC,
+            ) {
+                return false;
+            }
+        } else {
             let mut senders = lock(&self.udp_pre_aead_sender_buckets);
             if senders.len() >= Self::MAX_DISCO_AUX_ENTRIES
                 && !senders.contains_key(&claimed_sender)
@@ -1058,7 +1095,11 @@ impl MagicSock {
                     .any(|pp| pp.inactive_disco() == Some(claimed_sender));
             let known_ip = paths
                 .get(&claimed_sender)
-                .is_some_and(|pp| pp.has_verified_or_netmap_ip(from_ip));
+                .is_some_and(|pp| pp.has_verified_or_netmap_ip(from_ip))
+                || paths.values().any(|pp| {
+                    pp.inactive_disco() == Some(claimed_sender)
+                        && pp.has_verified_or_netmap_ip(from_ip)
+                });
             (known_in_paths, known_ip)
         };
         let allowed_pre_dh = if known_in_paths {

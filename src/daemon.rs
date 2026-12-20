@@ -92,11 +92,12 @@ impl Drop for StartingGuard<'_> {
     }
 }
 
-pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
+pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
+    crate::state::validate_no_dot_components(&args.state_dir, "state directory")?;
+    crate::state::validate_no_dot_components(&args.socket_path, "socket path")?;
+    args.state_dir = crate::state::strip_trailing_slashes(&args.state_dir).to_path_buf();
+    args.socket_path = crate::state::strip_trailing_slashes(&args.socket_path).to_path_buf();
     let mut initial_state = load_or_init_state(&args.state_dir)?;
-    if let Err(err) = resolv::restore_dns(&args.state_dir) {
-        tracing::warn!(error = %err, "restoring leftover resolv.conf backup failed");
-    }
     initial_state.prefs.wg_port = args.wg_port;
     if let Some(ref tun) = args.tun_name {
         initial_state.prefs.tun_name = tun.clone();
@@ -156,11 +157,14 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
             ctx.env_auto_boot_active.store(true, Ordering::Release);
         }
         boot_prefs.want_running = true;
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&boot_prefs));
         if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &boot_prefs) {
-            tracing::error!(error = %err, "arming boot Linux exit-node standby kill-switch failed");
+            tracing::error!(error = %err, "arming boot exit-node standby kill-switch failed");
         }
         let auth = if has_logged_in { None } else { env_auth };
         spawn_boot_retry_loop(Arc::clone(&ctx), auth);
+    } else {
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
     }
 
     tracing::info!(
@@ -204,6 +208,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
 }
 
 async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
+    crate::state::validate_no_dot_components(socket_path, "socket path")?;
     let socket_path = crate::state::strip_trailing_slashes(socket_path);
     if let Some(parent) = socket_path.parent() {
         match std::fs::symlink_metadata(parent) {
@@ -305,6 +310,8 @@ async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
 }
 
 fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
+    crate::state::validate_no_dot_components(socket_path, "socket path")?;
+    let socket_path = crate::state::strip_trailing_slashes(socket_path);
     let parent = socket_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1187,8 +1194,10 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         // `[M-07]`: Arm or update the offline Linux exit-node standby kill-switch BEFORE committing
         // `next_prefs` to disk, failing closed if the kernel refuses the kill-switch.
         ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs)?;
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&next_prefs));
         if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
             drop(ctx.exit_guard.ensure_standby(&ctx.args, &prev_prefs));
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
             return Err(err);
         }
     } else if need_rebuild {
@@ -1503,6 +1512,7 @@ async fn start_or_replace_device_with_prefs(
                     (
                         ex,
                         r.exit_node_allow_lan_access,
+                        r.accept_dns,
                         r.advertise_routes.as_slice(),
                     )
                 })
@@ -1595,17 +1605,10 @@ async fn start_or_replace_device_with_prefs(
             }
         }
         if shutting_down {
-            drop(resolv::restore_dns(&ctx.args.state_dir));
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
             ctx.exit_guard.teardown();
         } else if let Some(persisted) = standby_after_abort {
-            if !persisted.advertise_exit_node
-                && persisted.exit_node.is_some()
-                && persisted.accept_dns
-            {
-                drop(resolv::apply_standby_exit_dns(&ctx.args.state_dir));
-            } else {
-                drop(resolv::restore_dns(&ctx.args.state_dir));
-            }
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&persisted));
             if let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted) {
                 tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
             }
@@ -2342,15 +2345,7 @@ async fn shutdown_device_preserving(
             running.key_persist_task,
         )
         .await;
-        if preserve_standby
-            .is_some_and(|p| p.accept_dns && !p.advertise_exit_node && p.exit_node.is_some())
-        {
-            if let Err(err) = resolv::apply_standby_exit_dns(&ctx.args.state_dir) {
-                tracing::warn!(error = %err, "pinning standby exit resolv.conf failed");
-            }
-        } else if let Err(err) = resolv::restore_dns(&ctx.args.state_dir) {
-            tracing::warn!(error = %err, "restoring resolv.conf on shutdown failed");
-        }
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
         crate::daemon_exit_guard::configure_device_standby_on_shutdown(
             &running.device,
             &ctx.args,
@@ -2368,6 +2363,8 @@ async fn shutdown_device_preserving(
         if !clean {
             tracing::warn!("engine shutdown timed out after 5s");
         }
+    } else {
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
     }
 }
 

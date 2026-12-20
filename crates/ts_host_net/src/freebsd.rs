@@ -971,6 +971,42 @@ impl HostNet for FreeBsdHostNet {
         Ok(())
     }
 
+    fn install_pre_tun_exit_killswitch(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
+        if !valid_if_name(&routes.if_name) {
+            return Err(HostNetError::Route(format!(
+                "invalid interface name: {:?}",
+                routes.if_name
+            )));
+        }
+        let underlay_fib = configured_freebsd_underlay_fib();
+        let pre_routes = HostRoutes {
+            if_name: routes.if_name.clone(),
+            exit_node_configured: true,
+            exit_node_allow_lan_access: routes.exit_node_allow_lan_access,
+            local_subnets: routes.local_subnets.clone(),
+            local_subnets_v6: routes.local_subnets_v6.clone(),
+            ..Default::default()
+        };
+        let (desired_v4, desired_v6) = plan_freebsd_routes(&pre_routes, underlay_fib)?;
+        if let Some(fib) = underlay_fib {
+            verify_freebsd_underlay_fib_usable(fib)?;
+        }
+        self.reconcile_routes_with(
+            &pre_routes.if_name,
+            &desired_v4,
+            &desired_v6,
+            run_route_verb_v4,
+            run_route_verb_v6,
+        )?;
+        if let Some(old_v4) = self.installed_self_v4.take() {
+            run_ifconfig_ignore(&ifconfig_v4_del_argv(&pre_routes.if_name, old_v4.addr()));
+        }
+        if let Some(old_v6) = self.installed_self_v6.take() {
+            run_ifconfig_ignore(&ifconfig_v6_del_argv(&pre_routes.if_name, old_v6.addr()));
+        }
+        Ok(())
+    }
+
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
         if !dns.if_name.is_empty() && !valid_if_name(&dns.if_name) {
             return Err(HostNetError::Dns(format!(

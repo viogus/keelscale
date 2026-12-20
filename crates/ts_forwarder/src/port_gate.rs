@@ -74,13 +74,16 @@ struct Slot {
 /// One port's listener generation: what the manager is asked to open and reports back about.
 pub(crate) type PortRef = (Proto, u16, u32);
 
+/// One held packet tagged with its originating IPv4 source address.
+type HeldPacket = (core::net::Ipv4Addr, Vec<u8>);
+
 struct Inner {
     ingress: WakingPipeSender,
     batch_ingress: bool,
     epoch: Instant,
     tcp: Vec<Slot>,
     udp: Vec<Slot>,
-    held: HashMap<(Proto, u16), Vec<Vec<u8>>>,
+    held: HashMap<(Proto, u16), Vec<HeldPacket>>,
     held_bytes: usize,
     next_generation: u32,
     /// Ports that are opening, open or closing, across both protocols.
@@ -88,6 +91,8 @@ struct Inner {
     max_active: usize,
     active_by_src: HashMap<core::net::Ipv4Addr, usize>,
     refuses_exit_dsts: bool,
+    redirects_exit_dns: bool,
+    refuses_exit_udp: bool,
     open_requests: tokio::sync::mpsc::UnboundedSender<PortRef>,
     routes: Option<tokio::sync::watch::Receiver<crate::class::RouteTable>>,
 }
@@ -142,6 +147,8 @@ impl PortGate {
             max_active,
             active_by_src: HashMap::new(),
             refuses_exit_dsts: false,
+            redirects_exit_dns: false,
+            refuses_exit_udp: false,
             open_requests: tx,
             routes: None,
         };
@@ -168,6 +175,14 @@ impl PortGate {
         self.lock().refuses_exit_dsts = refuses;
     }
 
+    pub(crate) fn set_redirects_exit_dns(&self, redirects: bool) {
+        self.lock().redirects_exit_dns = redirects;
+    }
+
+    pub(crate) fn set_refuses_exit_udp(&self, refuses: bool) {
+        self.lock().refuses_exit_udp = refuses;
+    }
+
     /// Offer one inbound packet to the forwarder netstack.
     pub fn ingress(&self, packet: &[u8]) -> Admit {
         self.ingress_impl(packet, None)
@@ -189,19 +204,23 @@ impl PortGate {
         if crate::dialer::is_forbidden_subnet_or_metadata_dst(dst_sa) {
             return Admit::Dropped;
         }
+        const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
+        let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
         if let Some(rx) = inner.routes.as_ref() {
             let class = rx.borrow().classify(core::net::IpAddr::V4(dst_ip));
             match class {
                 None => return Admit::Dropped,
-                Some(crate::FlowClass::ExitNode)
-                    if inner.refuses_exit_dsts
-                        || crate::dialer::refuse_direct_host_exit_dst(
-                            crate::FlowClass::ExitNode,
-                            dst_sa,
-                        )
-                        .is_err() =>
-                {
-                    return Admit::Dropped;
+                Some(crate::FlowClass::ExitNode) => {
+                    // Pure in-memory static checks only (no `get_if_addrs()` under mutex, `[H-08]`).
+                    if inner.refuses_exit_dsts || (proto == Proto::Udp && inner.refuses_exit_udp) {
+                        return Admit::Dropped;
+                    }
+                    let allow_exit_dns = port == 53
+                        && inner.redirects_exit_dns
+                        && crate::dialer::is_unicast(core::net::IpAddr::V4(dst_ip));
+                    if !allow_exit_dns && crate::dialer::exit_dst_is_forbidden(dst_sa) {
+                        return Admit::Dropped;
+                    }
                 }
                 Some(_) => {}
             }
@@ -210,14 +229,20 @@ impl PortGate {
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
             State::Open => {
-                // `[M-09]` Refresh idle timestamp only on initiating packets so non-initiating
-                // spoofed traffic cannot pin open slots indefinitely.
-                if initiating {
+                // Refresh idle timestamp only on UDP initiating packets; active TCP connections
+                // are already protected by `busy(Proto::Tcp, port)` in `claim_for_teardown` (`[H-08]`).
+                if initiating && proto == Proto::Udp {
                     slot.last = now;
                 }
                 inner.pass(packet, admit)
             }
-            State::Opening | State::Closing if initiating => inner.hold(proto, port, packet),
+            State::Opening if initiating => inner.hold(proto, port, src_ip, packet),
+            State::Closing if initiating => {
+                if inner.active_by_src.get(&src_ip).copied().unwrap_or(0) >= per_src_cap {
+                    return Admit::Dropped;
+                }
+                inner.hold(proto, port, src_ip, packet)
+            }
             State::Opening | State::Closing if !initiating => inner.pass(packet, admit),
             State::Closed if !initiating => inner.pass(packet, admit),
             _ => {
@@ -225,8 +250,6 @@ impl PortGate {
                     tracing::debug!(?proto, %port, "port gate: at max active ports; dropping");
                     return Admit::Dropped;
                 }
-                const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
-                let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
                 if inner.active_by_src.get(&src_ip).copied().unwrap_or(0) >= per_src_cap {
                     tracing::debug!(?proto, %port, %src_ip, "port gate: at per-src port cap; dropping");
                     return Admit::Dropped;
@@ -240,7 +263,7 @@ impl PortGate {
                 inner.active += 1;
                 *inner.active_by_src.entry(src_ip).or_insert(0) += 1;
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
-                inner.hold(proto, port, packet)
+                inner.hold(proto, port, src_ip, packet)
             }
         }
     }
@@ -259,7 +282,7 @@ impl PortGate {
         let held = inner.take_held(proto, port);
         let refused = held
             .iter()
-            .filter(|p| {
+            .filter(|(_, p)| {
                 !(if inner.batch_ingress {
                     inner.ingress.try_send_deferred(p)
                 } else {
@@ -300,13 +323,39 @@ impl PortGate {
             .get(&(proto, port))
             .is_some_and(|h| !h.is_empty());
         if slot.state == State::Closing && has_held {
-            let now = inner.now();
-            let new_generation = inner.bump_generation();
+            const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
+            let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
+            let old_owner = inner.slots(proto)[port as usize].owner_src.take();
+            if let Some(src) = old_owner
+                && let Some(cnt) = inner.active_by_src.get_mut(&src)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    inner.active_by_src.remove(&src);
+                }
+            }
+            let held = inner.take_held(proto, port);
+            let kept: Vec<(core::net::Ipv4Addr, Vec<u8>)> = held
+                .into_iter()
+                .filter(|(src, _)| inner.active_by_src.get(src).copied().unwrap_or(0) < per_src_cap)
+                .collect();
+            if let Some(&(new_owner, _)) = kept.first() {
+                let now = inner.now();
+                let new_generation = inner.bump_generation();
+                inner.held_bytes += kept.iter().map(|(_, p)| p.len()).sum::<usize>();
+                inner.held.insert((proto, port), kept);
+                *inner.active_by_src.entry(new_owner).or_insert(0) += 1;
+                let slot = &mut inner.slots(proto)[port as usize];
+                slot.state = State::Opening;
+                slot.generation = new_generation;
+                slot.last = now;
+                slot.owner_src = Some(new_owner);
+                return Some((proto, port, new_generation));
+            }
             let slot = &mut inner.slots(proto)[port as usize];
-            slot.state = State::Opening;
-            slot.generation = new_generation;
-            slot.last = now;
-            return Some((proto, port, new_generation));
+            slot.state = State::Closed;
+            inner.active = inner.active.saturating_sub(1);
+            return None;
         }
         inner.take_held(proto, port);
         let owner_src = {
@@ -400,9 +449,9 @@ impl Inner {
         Some(generation)
     }
 
-    fn take_held(&mut self, proto: Proto, port: u16) -> Vec<Vec<u8>> {
+    fn take_held(&mut self, proto: Proto, port: u16) -> Vec<(core::net::Ipv4Addr, Vec<u8>)> {
         let held = self.held.remove(&(proto, port)).unwrap_or_default();
-        self.held_bytes -= held.iter().map(Vec::len).sum::<usize>();
+        self.held_bytes -= held.iter().map(|(_, p)| p.len()).sum::<usize>();
         held
     }
 
@@ -414,18 +463,24 @@ impl Inner {
         if sent { Admit::Passed } else { Admit::Dropped }
     }
 
-    fn hold(&mut self, proto: Proto, port: u16, packet: &[u8]) -> Admit {
+    fn hold(
+        &mut self,
+        proto: Proto,
+        port: u16,
+        src_ip: core::net::Ipv4Addr,
+        packet: &[u8],
+    ) -> Admit {
         let budget_left = MAX_HELD_BYTES - self.held_bytes;
         let held = self.held.entry((proto, port)).or_default();
         const MAX_HELD_BYTES_PER_PORT: usize = 16 * 1024;
-        let port_bytes: usize = held.iter().map(Vec::len).sum();
+        let port_bytes: usize = held.iter().map(|(_, p)| p.len()).sum();
         if held.len() >= MAX_HELD_PER_PORT
             || packet.len() > budget_left
             || port_bytes.saturating_add(packet.len()) > MAX_HELD_BYTES_PER_PORT
         {
             return Admit::Dropped;
         }
-        held.push(packet.to_vec());
+        held.push((src_ip, packet.to_vec()));
         self.held_bytes += packet.len();
         Admit::Held
     }
@@ -761,5 +816,40 @@ mod tests {
         Ipv4Packet::new_unchecked(&mut other_src)
             .set_src_addr(core::net::Ipv4Addr::new(100, 64, 0, 99));
         assert_eq!(g.ingress(&other_src), Admit::Held);
+    }
+
+    #[test]
+    fn h08_exit_dns_carveout_udp_refusal_and_closing_src_cap() {
+        let (g, _reqs, _ns) = gate(512);
+        let (_tx, rx) = tokio::sync::watch::channel(crate::class::RouteTable::new(["0.0.0.0/0"
+            .parse::<ipnet::IpNet>()
+            .unwrap()]));
+        g.set_routes(rx);
+        g.set_refuses_exit_dsts(false);
+        g.set_redirects_exit_dns(true);
+        g.set_refuses_exit_udp(false);
+
+        let mut priv_dns = udp(53);
+        Ipv4Packet::new_unchecked(&mut priv_dns)
+            .set_dst_addr(core::net::Ipv4Addr::new(192, 168, 1, 1));
+        assert_eq!(g.ingress(&priv_dns), Admit::Held);
+
+        let mut priv_http = tcp(80, true, false);
+        Ipv4Packet::new_unchecked(&mut priv_http)
+            .set_dst_addr(core::net::Ipv4Addr::new(192, 168, 1, 1));
+        assert_eq!(g.ingress(&priv_http), Admit::Dropped);
+
+        g.set_refuses_exit_udp(true);
+        assert_eq!(g.ingress(&udp(5353)), Admit::Dropped);
+
+        // `Closing -> Opening` must enforce per-source cap (256).
+        let (g2, _reqs2, _ns2) = gate(512);
+        assert_eq!(g2.ingress(&tcp(4000, true, false)), Admit::Held);
+        let claimed = g2.claim_for_teardown(Duration::MAX, Duration::ZERO, never_busy);
+        assert_eq!(claimed.len(), 1);
+        for p in 4001u16..=4255 {
+            assert_eq!(g2.ingress(&tcp(p, true, false)), Admit::Held);
+        }
+        assert_eq!(g2.ingress(&tcp(4000, true, false)), Admit::Dropped);
     }
 }

@@ -274,7 +274,32 @@ pub(crate) fn is_keel_owned_dir_name(dir: &Path) -> bool {
         })
 }
 
+/// Reject empty paths and any `.` or `..` path component after stripping trailing slashes (`[M-07]`).
+pub(crate) fn validate_no_dot_components(path: &Path, label: &str) -> Result<(), String> {
+    let trimmed = strip_trailing_slashes(path);
+    if trimmed.as_os_str().is_empty() {
+        return Err(format!("refusing empty {label} path"));
+    }
+    let has_raw_dot = trimmed
+        .as_os_str()
+        .as_encoded_bytes()
+        .split(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
+        .any(|seg| seg == b"." || seg == b"..");
+    if has_raw_dot
+        || trimmed
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing {label} containing '.' or '..' segment: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
+    validate_no_dot_components(dir, "directory")?;
     let dir = strip_trailing_slashes(dir);
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -292,6 +317,7 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
 /// directories and existing directories named `keelscale`/`tailscale` are tightened to `0700`
 /// via `fchmod`; pre-existing operator-chosen directories keep their permissions.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    validate_no_dot_components(dir, "state directory")?;
     let dir = strip_trailing_slashes(dir);
     if dir.as_os_str().is_empty() {
         return Err("refusing empty state directory path".to_string());
@@ -1039,7 +1065,7 @@ mod tests {
         for forbidden in ["/", "/etc", "/etc/", "/var/lib", "/var/lib/.", "/tmp"] {
             let err = ensure_private_dir(Path::new(forbidden)).unwrap_err();
             assert!(
-                err.contains("shared system directory"),
+                err.contains("shared system directory") || err.contains("'.' or '..' segment"),
                 "{forbidden}: {err}"
             );
         }
@@ -1085,5 +1111,13 @@ mod tests {
             strip_trailing_slashes(Path::new("/var/lib/keelscale///")),
             Path::new("/var/lib/keelscale")
         );
+    }
+
+    #[test]
+    fn m07_validate_no_dot_components_rejects_dot_and_dotdot() {
+        assert!(validate_no_dot_components(Path::new("/var/lib/keelscale"), "state").is_ok());
+        assert!(validate_no_dot_components(Path::new("/var/lib/keelscale/."), "state").is_err());
+        assert!(validate_no_dot_components(Path::new("/var/lib/../etc"), "state").is_err());
+        assert!(validate_no_dot_components(Path::new(""), "state").is_err());
     }
 }

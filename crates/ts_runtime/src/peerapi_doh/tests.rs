@@ -896,6 +896,8 @@ fn netmap_with(rules: Vec<ts_packetfilter::Rule>) -> Arc<ts_control::StateUpdate
         control_time: None,
         health: None,
         display_messages: Default::default(),
+        packetfilter_overflow: false,
+        cap_grants_overflow: false,
     })
 }
 

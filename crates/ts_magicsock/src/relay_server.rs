@@ -217,17 +217,20 @@ impl RelaySession {
     }
 }
 
-fn src_pre_aead_slot(ip: IpAddr) -> usize {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => (0u8, v4.octets()).hash(&mut h),
+fn src_pre_aead_slot(hasher: &std::collections::hash_map::RandomState, ip: IpAddr) -> usize {
+    use std::hash::BuildHasher as _;
+    let key = match ip.to_canonical() {
+        IpAddr::V4(v4) => (0u8, {
+            let mut b = [0u8; 6];
+            b[..4].copy_from_slice(&v4.octets());
+            b
+        }),
         IpAddr::V6(v6) => {
             let o = v6.octets();
-            (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]]).hash(&mut h);
+            (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]])
         }
-    }
-    (h.finish() as usize) % SRC_PRE_AEAD_SLOTS
+    };
+    (hasher.hash_one(key) as usize) % SRC_PRE_AEAD_SLOTS
 }
 
 fn is_private_or_ula(ip: IpAddr) -> bool {
@@ -340,6 +343,9 @@ struct UdpRelayServerInner {
     bound_addr: SocketAddr,
     our_disco: DiscoPrivateKey,
     dynamic_ips: DynamicRelayIps,
+    static_endpoint_ips: Vec<IpAddr>,
+    cached_self_ips: Mutex<(Option<Instant>, Vec<IpAddr>)>,
+    src_bucket_hasher: std::collections::hash_map::RandomState,
     allow_loopback: AtomicBool,
     allow_private_addrs: AtomicBool,
     has_private_static_endpoints: AtomicBool,
@@ -389,11 +395,18 @@ impl UdpRelayServer {
         crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
         let is_loopback = bound_addr.ip().to_canonical().is_loopback();
         let has_private_static = static_endpoints.iter().any(|ep| is_private_or_ula(ep.ip()));
+        let static_endpoint_ips: Vec<IpAddr> = static_endpoints
+            .iter()
+            .map(|ep| ep.ip().to_canonical())
+            .collect();
         let inner = Arc::new(UdpRelayServerInner {
             sock: Arc::new(sock),
             bound_addr,
             our_disco,
             dynamic_ips,
+            static_endpoint_ips,
+            cached_self_ips: Mutex::new((None, Vec::new())),
+            src_bucket_hasher: std::collections::hash_map::RandomState::new(),
             allow_loopback: AtomicBool::new(is_loopback),
             allow_private_addrs: AtomicBool::new(false),
             has_private_static_endpoints: AtomicBool::new(has_private_static),
@@ -639,12 +652,28 @@ impl UdpRelayServerInner {
             if !bound.ip().is_unspecified() && addr.ip() == bound.ip() {
                 return false;
             }
-            if bound.ip().is_unspecified()
-                && (self.dynamic_ips)()
-                    .iter()
-                    .any(|ip| ip.to_canonical() == addr.ip())
-            {
-                return false;
+            if bound.ip().is_unspecified() {
+                if self.static_endpoint_ips.contains(&addr.ip()) {
+                    return false;
+                }
+                let now = Instant::now();
+                let mut cache = self
+                    .cached_self_ips
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache
+                    .0
+                    .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(2))
+                {
+                    cache.1 = (self.dynamic_ips)()
+                        .into_iter()
+                        .map(|ip| ip.to_canonical())
+                        .collect();
+                    cache.0 = Some(now);
+                }
+                if cache.1.contains(&addr.ip()) {
+                    return false;
+                }
             }
         }
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
@@ -734,12 +763,12 @@ impl UdpRelayServerInner {
         from: SocketAddr,
         local_ip: Option<IpAddr>,
     ) {
-        if !self.client_addr_allowed(&from) {
-            return;
-        }
         let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
             return;
         };
+        if !self.client_addr_allowed(&from) {
+            return;
+        }
         let now = Instant::now();
         match kind {
             GeneveKind::Disco { control: true } => {
@@ -807,12 +836,29 @@ impl UdpRelayServerInner {
             let Some(slot_idx) = sess.slot_index(&claimed_sender) else {
                 return;
             };
-            if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
-                return;
-            }
-            let src_idx = src_pre_aead_slot(from.ip());
-            if !st.src_pre_aead_buckets[src_idx].try_take(now) {
-                return;
+            let from_ip = from.ip().to_canonical();
+            let known_slot_ip = sess.slots[slot_idx]
+                .bound
+                .is_some_and(|b| b.addr.ip().to_canonical() == from_ip)
+                || sess.slots[slot_idx]
+                    .pending
+                    .iter()
+                    .flatten()
+                    .any(|p| p.addr.ip().to_canonical() == from_ip);
+            let has_cached_box = st.disco_boxes.contains_key(&claimed_sender);
+            if !known_slot_ip {
+                let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
+                if !st.src_pre_aead_buckets[src_idx].try_take(now) {
+                    return;
+                }
+                if !has_cached_box {
+                    let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                        return;
+                    };
+                    if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
+                        return;
+                    }
+                }
             }
             if !st.global_pre_aead_bucket.try_take(now) {
                 return;

@@ -90,7 +90,7 @@ pub(crate) fn configure_device_standby_on_shutdown(
 /// exit kill-switch until `next_prefs` actually reaches `Running` (so a failed rebuild that rolls
 /// back to `prev_prefs` never opens an unencrypted leak window) (`[H-04]`).
 pub(crate) fn transition_standby_prefs(
-    prev_running_exit: Option<(&str, bool, &[ipnet::IpNet])>,
+    prev_running_exit: Option<(&str, bool, bool, &[ipnet::IpNet])>,
     next_prefs: &PersistedPrefs,
 ) -> Option<PersistedPrefs> {
     if !next_prefs.advertise_exit_node && next_prefs.exit_node.is_some() {
@@ -98,23 +98,38 @@ pub(crate) fn transition_standby_prefs(
         p.want_running = true;
         return Some(p);
     }
-    let (prev_exit, prev_allow_lan, prev_routes) = prev_running_exit?;
+    let (prev_exit, prev_allow_lan, prev_accept_dns, prev_routes) = prev_running_exit?;
     let mut p = next_prefs.clone();
     p.want_running = true;
     p.advertise_exit_node = false;
     p.exit_node = Some(prev_exit.to_owned());
     p.exit_node_allow_lan_access = prev_allow_lan;
+    p.accept_dns = prev_accept_dns || next_prefs.accept_dns;
     p.advertise_routes = prev_routes.to_vec();
     Some(p)
 }
 
-#[cfg(target_os = "linux")]
+/// Keep `/etc/resolv.conf` pinned to `100.100.100.100` whenever Linux/FreeBSD standby exit-node
+/// isolation with `--accept-dns=true` is active, and restore it otherwise (`[M-08]`, `[H-10]`).
+pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedPrefs>) {
+    let keep_standby_dns = cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && prefs.is_some_and(|p| p.accept_dns && standby_exit_host_routes(args, p).is_some());
+    if keep_standby_dns {
+        if let Err(err) = crate::resolv::apply_standby_exit_dns(&args.state_dir) {
+            tracing::warn!(error = %err, "pinning standby exit resolv.conf failed");
+        }
+    } else if let Err(err) = crate::resolv::restore_dns(&args.state_dir) {
+        tracing::warn!(error = %err, "restoring resolv.conf failed");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Default)]
 pub(crate) struct DaemonExitGuard {
     host: std::sync::Mutex<Option<Box<dyn ts_host_net::HostNet>>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl DaemonExitGuard {
     /// Install or update the Linux pre-TUN exit-node kill-switch when standby exit protection is
     /// required, or tear it down when exit mode / `want_running` is cleared.
@@ -170,7 +185,7 @@ impl DaemonExitGuard {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl Drop for DaemonExitGuard {
     fn drop(&mut self) {
         if let Ok(guard) = self.host.get_mut()
@@ -181,13 +196,13 @@ impl Drop for DaemonExitGuard {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 #[derive(Default)]
 pub(crate) struct DaemonExitGuard {
     _priv: (),
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 impl DaemonExitGuard {
     pub(crate) fn ensure_standby(
         &self,

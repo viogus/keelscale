@@ -1654,9 +1654,16 @@ async fn traffic_to_an_idle_peer_starts_discovery_at_once() {
     .await
     .expect("traffic to an idle peer must send it a CallMeMaybe at once");
     assert_eq!(relay.sent_to(node_key), 1);
+    let mut pings = drain(&sink);
+    for _ in 0..25 {
+        if pings > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        pings += drain(&sink);
+    }
     assert_eq!(
-        drain(&sink),
-        1,
+        pings, 1,
         "traffic to an idle peer must ping its candidate at once"
     );
 

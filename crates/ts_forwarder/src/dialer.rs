@@ -133,6 +133,17 @@ pub trait RealDialer: Send + Sync + 'static {
         false
     }
 
+    /// Returns `true` when this dialer redirects forbidden unicast `FlowClass::ExitNode` port-53
+    /// traffic to an operator-chosen resolver (`[H-08]`).
+    fn redirects_exit_dns(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when this dialer refuses all `FlowClass::ExitNode` UDP flows (`[H-08]`).
+    fn refuses_exit_udp(&self) -> bool {
+        false
+    }
+
     /// Dial a real TCP socket to `dst` (the original overlay destination).
     fn dial_tcp(
         &self,
@@ -284,6 +295,18 @@ impl<D> ExitDnsDialer<D> {
 }
 
 impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
+    fn refuses_direct_exit_dsts(&self) -> bool {
+        self.inner.refuses_direct_exit_dsts()
+    }
+
+    fn redirects_exit_dns(&self) -> bool {
+        !self.inner.refuses_direct_exit_dsts()
+    }
+
+    fn refuses_exit_udp(&self) -> bool {
+        self.inner.refuses_exit_udp()
+    }
+
     async fn dial_tcp(
         &self,
         class: FlowClass,
@@ -314,7 +337,7 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
 /// Whether `ip` can be a single host's address: not multicast, not `0.0.0.0/8` ("this network",
 /// the unspecified address included), and not `240.0.0.0/4` (reserved, the all-ones broadcast
 /// included); for IPv6, not multicast or unspecified.
-fn is_unicast(ip: IpAddr) -> bool {
+pub(crate) fn is_unicast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let first = v4.octets()[0];
@@ -657,7 +680,7 @@ impl ProxyExitDialer {
 /// - **Broadcast `255.255.255.255`** — never a legitimate egress target.
 /// - **"This network" `0.0.0.0/8` (RFC 791)** — covers `0.0.0.0/8`, of which `0.0.0.0` (the
 ///   unspecified address) is one; the explicit `is_unspecified` check above is kept for clarity.
-fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
+pub(crate) fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
     match dst.ip() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -695,6 +718,10 @@ fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
 }
 
 impl RealDialer for ProxyExitDialer {
+    fn refuses_exit_udp(&self) -> bool {
+        self.config.scheme == ProxyScheme::HttpConnect
+    }
+
     async fn dial_tcp(
         &self,
         class: FlowClass,

@@ -35,7 +35,7 @@ pub fn run_blocking(
                 netstack.process_cmds();
             }
             Err(netcore::flume::RecvTimeoutError::Timeout) => {
-                // no commands received, fall through to poll for i/o
+                netstack.reclaim_dropped_replies();
             }
             Err(netcore::flume::RecvTimeoutError::Disconnected) => {
                 // this can't occur: netstack holds a sender, so the channel can't close until it
@@ -57,6 +57,7 @@ pub async fn run(
     use futures_util::FutureExt;
 
     loop {
+        netstack.reclaim_dropped_replies();
         // Commands must get service even with a perpetually readable device.
         if netstack.ingress_budget().is_some() {
             netstack.process_cmds();

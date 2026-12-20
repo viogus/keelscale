@@ -1689,3 +1689,167 @@ fn h13_h14_m01_m02_m03_route_budget_register_ratelimit_exit_ha_and_tofu_isolatio
         "[H-14] rapid authenticated /machine/register flood must be rate-limited"
     );
 }
+
+#[test]
+fn h04_static_body_permit_reserve_and_early_release() {
+    use super::admission::{MAX_CONCURRENT_AUTHED_BODY_READS, MAX_DYNAMIC_AUTHED_BODY_READS};
+    let pools = ConnectionPools::new();
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+
+    // Exhaust all dynamic body permits (192).
+    let mut dyn_tickets = Vec::new();
+    let mut dyn_trackers = Vec::new();
+    for i in 0..MAX_DYNAMIC_AUTHED_BODY_READS {
+        let dyn_ip = IpAddr::V4(Ipv4Addr::new(198, 18, (i / 200) as u8, (i % 200 + 1) as u8));
+        let (tx, _rx) = watch::channel(false);
+        let mk = ts_keys::MachinePrivateKey::random().public_key();
+        let (slot, _cancel_rx) = pools
+            .unauth_h2_pool
+            .try_acquire(dyn_ip, &pools.unauth_h2_ip_limiter)
+            .unwrap();
+        let tracker = ConnAuthTracker::new(dyn_ip, mk, slot, tx, &pools);
+        let res = tracker.try_reserve(PreflightAuth::Dynamic).unwrap();
+        assert!(tracker.commit(res));
+        let ticket = tracker.begin_rpc(true).unwrap();
+        dyn_tickets.push(ticket);
+        dyn_trackers.push(tracker);
+    }
+
+    // One more dynamic body read must be rejected.
+    let (tx_d, _rx_d) = watch::channel(false);
+    let mk_d = ts_keys::MachinePrivateKey::random().public_key();
+    let (slot_d, _cancel_d) = pools
+        .unauth_h2_pool
+        .try_acquire(ip, &pools.unauth_h2_ip_limiter)
+        .unwrap();
+    let extra_dyn = ConnAuthTracker::new(ip, mk_d, slot_d, tx_d, &pools);
+    let res_d = extra_dyn.try_reserve(PreflightAuth::Dynamic).unwrap();
+    assert!(extra_dyn.commit(res_d));
+    assert!(matches!(
+        extra_dyn.begin_rpc(true),
+        Err(UnauthFlightReject::BodyBudgetExhausted)
+    ));
+
+    // A static node must still acquire a reserved body permit immediately.
+    let (tx_s, _rx_s) = watch::channel(false);
+    let mk_s = ts_keys::MachinePrivateKey::random().public_key();
+    let (slot_s, _cancel_s) = pools
+        .unauth_h2_pool
+        .try_acquire(ip, &pools.unauth_h2_ip_limiter)
+        .unwrap();
+    let static_tracker = ConnAuthTracker::new(ip, mk_s, slot_s, tx_s, &pools);
+    let res_s = static_tracker.try_reserve(PreflightAuth::Static).unwrap();
+    assert!(static_tracker.commit(res_s));
+    let mut static_ticket = static_tracker.begin_rpc(true).unwrap();
+    assert_eq!(
+        pools.authed_body_sem.available_permits(),
+        MAX_CONCURRENT_AUTHED_BODY_READS - MAX_DYNAMIC_AUTHED_BODY_READS - 1
+    );
+
+    // Releasing the body permit returns it BEFORE the ticket drops.
+    static_ticket.release_body_permit();
+    assert_eq!(
+        pools.authed_body_sem.available_permits(),
+        MAX_CONCURRENT_AUTHED_BODY_READS - MAX_DYNAMIC_AUTHED_BODY_READS
+    );
+    drop(static_ticket);
+    drop(dyn_tickets);
+    for t in dyn_trackers {
+        t.close_on_disconnect();
+    }
+    extra_dyn.close_on_disconnect();
+    static_tracker.close_on_disconnect();
+}
+
+#[test]
+fn m01_l02_m02_wire_bounds_fec0_rejected_and_reap_sync_bumps_revision() {
+    // [M-01] Oversized WireMapRequest.endpoints (> 64) and WireHostInfo.routable_ips (> 256) are bounded at CAP.
+    let endpoints: Vec<String> = (0..65)
+        .map(|i| format!("198.51.100.1:{}", 1000 + i))
+        .collect();
+    let map_json = serde_json::json!({ "Endpoints": endpoints });
+    let decoded_map = serde_json::from_value::<WireMapRequest>(map_json).unwrap();
+    assert_eq!(
+        decoded_map.endpoints.len(),
+        64,
+        "WireMapRequest.endpoints must be bounded to 64"
+    );
+    let routes: Vec<String> = (0..257).map(|i| format!("10.{}.0.0/24", i % 250)).collect();
+    let hi_json = serde_json::json!({ "RoutableIPs": routes });
+    let decoded_hi = serde_json::from_value::<WireHostInfo>(hi_json).unwrap();
+    assert_eq!(
+        decoded_hi.routable_ips.len(),
+        256,
+        "WireHostInfo.routable_ips must be bounded to 256"
+    );
+
+    // [L-02] Deprecated IPv6 site-local `fec0::/10` is rejected in both routes and endpoints.
+    let v4_pool = "100.64.0.0/16".parse().unwrap();
+    let v6_pool = Some("fd7a:115c:a1e0::/48".parse().unwrap());
+    assert!(
+        super::manifest::validate_non_exit_route("fec0::/10".parse().unwrap(), v4_pool, v6_pool)
+            .is_err()
+    );
+    let eph_secret = "bk-eph-secret-token-for-reap-sync-test";
+    let eph_sha = sha256_hex(eph_secret);
+    let manifest_hujson = format!(
+        r#"{{
+            "domain": "reap.example.net",
+            "ipv4_pool": "100.64.0.0/16",
+            "ipv6_pool": "fd7a:115c:a1e0::/48",
+            "users": [{{ "id": 1, "login_name": "dyn@example.com" }}],
+            "bootstrap_keys": [
+                {{
+                    "name": "bk-eph",
+                    "key_sha256": "{eph_sha}",
+                    "user": "dyn@example.com",
+                    "ephemeral": true,
+                    "max_nodes": 4
+                }}
+            ],
+            "nodes": [],
+            "acls": []
+        }}"#
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_hujson).unwrap();
+    assert!(!super::state_helpers::is_usable_node_endpoint(
+        "[fec0::1]:41641".parse().unwrap(),
+        &manifest
+    ));
+
+    // [M-02] `reap_and_sync_unstreamed_ephemerals` bumps revision and clears stale nodes immediately.
+    let state = ControlState::new(manifest, None).unwrap();
+    let dyn_mk = ts_keys::MachinePrivateKey::random().public_key();
+    let dyn_nk = ts_keys::NodePrivateKey::random().public_key();
+    let (resp, _) = state.handle_register(
+        dyn_mk,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(dyn_nk),
+            auth: Some(WireRegisterAuth {
+                auth_key: eph_secret.to_owned(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(resp.machine_authorized);
+    let rev_before = state.lock_inner().revision;
+    let (rev_tx, rev_rx) = watch::channel(rev_before);
+    let auth_keys_notify = tokio::sync::Notify::new();
+    let future_now = chrono::Utc::now() + chrono::Duration::seconds(120);
+    {
+        let mut g = state.lock_inner();
+        super::state_helpers::reap_and_sync_unstreamed_ephemerals(
+            &mut g,
+            &rev_tx,
+            &auth_keys_notify,
+            future_now,
+        );
+    }
+    let rev_after = *rev_rx.borrow();
+    assert!(
+        rev_after > rev_before,
+        "reap_and_sync_unstreamed_ephemerals must bump revision"
+    );
+    assert!(!state.lock_inner().key_to_id.contains_key(&dyn_nk));
+}

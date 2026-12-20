@@ -208,10 +208,14 @@ enum CandidateSource {
     /// Advertised by the control netmap. Authoritative and reconciled on every netmap update:
     /// a netmap candidate that control stops advertising is pruned.
     Netmap,
-    /// Learned from authenticated direct UDP disco traffic (an inbound ping's source or solicited
-    /// pong). Preserved across netmap updates; eligible for `addr_to_disco` attribution.
+    /// Confirmed by a solicited UDP `Pong` answering our outbound `Ping` (`[H-06]`, `[M-04]`).
+    /// Preserved across netmap updates; eligible for verified `addr_to_disco` and pre-AEAD exemptions.
     #[default]
     Learned,
+    /// Observed as the source of an inbound UDP `Ping` before return routability is confirmed by a
+    /// solicited `Pong` (`[M-04]`). Preserves passive cold-start attribution without blocking real
+    /// peers' verified claims or bypassing pre-AEAD sender buckets.
+    InboundPing,
     /// Peer-claimed endpoint from a DERP `CallMeMaybe` (`[H-07]`). Probed actively over UDP, but
     /// NEVER populates `addr_to_disco` or blocks other peers' authoritative/verified claims until
     /// confirmed by direct UDP traffic.
@@ -357,7 +361,9 @@ impl PeerPaths {
         for &ep in &endpoints {
             if matches!(
                 source,
-                CandidateSource::Learned | CandidateSource::CallMeMaybe
+                CandidateSource::Learned
+                    | CandidateSource::InboundPing
+                    | CandidateSource::CallMeMaybe
             ) && !self.candidates.contains_key(&ep)
                 && self.learned_candidate_count() >= MAX_LEARNED_CANDIDATES_PER_PEER
             {
@@ -382,8 +388,19 @@ impl PeerPaths {
             match source {
                 CandidateSource::Netmap => cand.source = CandidateSource::Netmap,
                 CandidateSource::Learned => {
-                    if !existed || cand.source == CandidateSource::CallMeMaybe {
+                    if !existed
+                        || matches!(
+                            cand.source,
+                            CandidateSource::InboundPing | CandidateSource::CallMeMaybe
+                        )
+                    {
                         cand.source = CandidateSource::Learned;
+                    }
+                    cand.last_learned = Some(now);
+                }
+                CandidateSource::InboundPing => {
+                    if !existed || cand.source == CandidateSource::CallMeMaybe {
+                        cand.source = CandidateSource::InboundPing;
                     }
                     cand.last_learned = Some(now);
                 }
@@ -409,7 +426,9 @@ impl PeerPaths {
             .filter(|(addr, c)| {
                 matches!(
                     c.source,
-                    CandidateSource::Learned | CandidateSource::CallMeMaybe
+                    CandidateSource::Learned
+                        | CandidateSource::InboundPing
+                        | CandidateSource::CallMeMaybe
                 ) && self.best != Some(**addr)
                     && !named_now.contains(addr)
             })
@@ -417,14 +436,16 @@ impl PeerPaths {
             .map(|(addr, _)| *addr)
     }
 
-    /// The number of candidates currently tracked with non-netmap sources (`Learned` + `CallMeMaybe`).
+    /// The number of candidates currently tracked with non-netmap sources (`Learned` + `InboundPing` + `CallMeMaybe`).
     fn learned_candidate_count(&self) -> usize {
         self.candidates
             .values()
             .filter(|c| {
                 matches!(
                     c.source,
-                    CandidateSource::Learned | CandidateSource::CallMeMaybe
+                    CandidateSource::Learned
+                        | CandidateSource::InboundPing
+                        | CandidateSource::CallMeMaybe
                 )
             })
             .count()
@@ -458,6 +479,42 @@ impl PeerPaths {
         now: Instant,
     ) -> LearnedCandidates {
         self.add_candidates(endpoints, CandidateSource::Learned, now)
+    }
+
+    /// Add candidates observed on inbound UDP `Ping` frames before a solicited `Pong` proves
+    /// return routability (`[M-04]`).
+    pub fn add_inbound_ping_candidates_at(
+        &mut self,
+        endpoints: impl IntoIterator<Item = SocketAddr>,
+        now: Instant,
+    ) -> LearnedCandidates {
+        self.add_candidates(endpoints, CandidateSource::InboundPing, now)
+    }
+
+    /// Merge candidates from `other` into `self` while preserving each candidate's original
+    /// `CandidateSource` so unverified `CallMeMaybe` / `InboundPing` entries are never promoted
+    /// to `Learned` without a solicited `Pong` (`[L-04]`).
+    pub fn merge_candidates_preserving_source(&mut self, other: &PeerPaths, now: Instant) {
+        let mut by_source: [(CandidateSource, Vec<SocketAddr>); 4] = [
+            (CandidateSource::Netmap, Vec::new()),
+            (CandidateSource::Learned, Vec::new()),
+            (CandidateSource::InboundPing, Vec::new()),
+            (CandidateSource::CallMeMaybe, Vec::new()),
+        ];
+        for (&addr, cand) in &other.candidates {
+            let idx = match cand.source {
+                CandidateSource::Netmap => 0,
+                CandidateSource::Learned => 1,
+                CandidateSource::InboundPing => 2,
+                CandidateSource::CallMeMaybe => 3,
+            };
+            by_source[idx].1.push(addr);
+        }
+        for (src, addrs) in by_source {
+            if !addrs.is_empty() {
+                self.add_candidates(addrs, src, now);
+            }
+        }
     }
 
     /// Add unverified peer-claimed candidates from a DERP `CallMeMaybe` (`[H-07]`).
@@ -559,20 +616,21 @@ impl PeerPaths {
             .is_some_and(|c| c.source == CandidateSource::Netmap)
     }
 
-    /// Whether `addr` is backed by control-plane netmap authority OR verified direct UDP traffic
-    /// (excluding unverified DERP `CallMeMaybe` claims, `[H-07]`).
+    /// Whether `addr` is backed by control-plane netmap authority OR a `Pong`-confirmed direct UDP
+    /// path (excluding unverified `CallMeMaybe` and `InboundPing` claims, `[H-06]`, `[M-04]`).
     pub fn has_verified_or_netmap_candidate(&self, addr: SocketAddr) -> bool {
         self.candidates
             .get(&addr)
-            .is_some_and(|c| c.source != CandidateSource::CallMeMaybe)
+            .is_some_and(|c| matches!(c.source, CandidateSource::Netmap | CandidateSource::Learned))
     }
 
-    /// Whether `ip` (canonicalized) matches any control-plane netmap or verified direct UDP
-    /// candidate for this peer (excluding unverified DERP `CallMeMaybe` claims, `[H-07]`).
+    /// Whether `ip` (canonicalized) matches any control-plane netmap or `Pong`-confirmed direct UDP
+    /// candidate for this peer (excluding unverified `CallMeMaybe` and `InboundPing`, `[H-06]`, `[M-04]`).
     pub fn has_verified_or_netmap_ip(&self, ip: std::net::IpAddr) -> bool {
         let ip = ip.to_canonical();
         self.candidates.iter().any(|(addr, c)| {
-            c.source != CandidateSource::CallMeMaybe && addr.ip().to_canonical() == ip
+            matches!(c.source, CandidateSource::Netmap | CandidateSource::Learned)
+                && addr.ip().to_canonical() == ip
         })
     }
 
@@ -758,6 +816,7 @@ impl PeerPaths {
                 let source = match c.source {
                     CandidateSource::Netmap => "netmap",
                     CandidateSource::Learned => "learned",
+                    CandidateSource::InboundPing => "inbound_ping",
                     CandidateSource::CallMeMaybe => "callmemaybe",
                 };
                 let score = c
@@ -1007,6 +1066,12 @@ impl PeerPaths {
         let latency = now.saturating_duration_since(sent);
 
         let cand = self.candidates.entry(to).or_default();
+        if matches!(
+            cand.source,
+            CandidateSource::CallMeMaybe | CandidateSource::InboundPing
+        ) {
+            cand.source = CandidateSource::Learned;
+        }
         cand.latency = Some(latency);
         cand.quality.record_pong(latency);
 

@@ -913,6 +913,9 @@ fn advertisement_self_addrs(node: &ts_control::Node) -> Vec<IpAddr> {
 /// carries Go's `endpoint.isWireguardOnly` through to the refusal in
 /// [`DiscoAdvertisementState::advertisement_for`].
 fn advertisement_target(node: &ts_control::Node) -> Option<AdvertisementTarget> {
+    if node.expired || node.unsigned_peer_api_only {
+        return None;
+    }
     let v4 = node.tailnet_address.ipv4.addr();
     let v6 = node.tailnet_address.ipv6.addr();
 
