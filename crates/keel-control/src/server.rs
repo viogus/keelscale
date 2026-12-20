@@ -861,7 +861,16 @@ async fn handle_noise_h2_request(
             let Ok(mut ticket) = auth_tracker.begin_rpc(false) else {
                 return empty_response(StatusCode::TOO_MANY_REQUESTS);
             };
-            let Ok(collected) = Limited::new(req.into_body(), 0).collect().await else {
+            let Ok(collected_res) = tokio::time::timeout(
+                Duration::from_secs(5),
+                Limited::new(req.into_body(), 0).collect(),
+            )
+            .await
+            else {
+                auth_tracker.record_body_timeout();
+                return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+            };
+            let Ok(collected) = collected_res else {
                 return text_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "ping-response body must be empty",
@@ -915,7 +924,6 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
-            ticket.release_body_permit();
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
@@ -949,6 +957,7 @@ async fn handle_noise_h2_request(
             let (reg_resp, _) = state
                 .handle_register_prechecked_async(client_machine_key, reg_req)
                 .await;
+            ticket.release_body_permit();
             if reg_resp.machine_authorized
                 && !reg_resp.node_key_expired
                 && reg_resp.error.is_empty()
@@ -992,7 +1001,6 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
-            ticket.release_body_permit();
             let Ok(map_req) = serde_json::from_slice::<WireMapRequest>(&body_bytes) else {
                 return text_response(StatusCode::BAD_REQUEST, "invalid MapRequest JSON");
             };
@@ -1007,6 +1015,7 @@ async fn handle_noise_h2_request(
                     "authenticated session capacity reached",
                 );
             };
+            ticket.release_body_permit();
             let compress_zstd = map_req.compress.eq_ignore_ascii_case("zstd");
             let omit_peers = map_req.omit_peers;
             let read_only = map_req.read_only;

@@ -289,6 +289,7 @@ impl NetmapCache {
         update.session_handle = None;
         update.seq = 0;
         update.ping = None;
+        update.control_time = None;
         if let Some(url) = control_url {
             super::client::sanitize_state_update_for_control_url(&mut update, url);
         }

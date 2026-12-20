@@ -51,6 +51,8 @@ const GLOBAL_PRE_AEAD_BURST: u32 = 8192;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 4096;
 const SLOT_PRE_AEAD_BURST: u32 = 256;
 const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
+const SLOT_VERIFIED_PRE_AEAD_BURST: u32 = 512;
+const SLOT_VERIFIED_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
 const SRC_PRE_AEAD_BURST: u32 = 128;
 const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 64;
@@ -60,6 +62,8 @@ const CLIENT_CTRL_BURST: u32 = 48;
 const CLIENT_CTRL_REFILL_PER_SEC: u32 = 24;
 const SLOT_CTRL_BURST: u32 = 24;
 const SLOT_CTRL_REFILL_PER_SEC: u32 = 12;
+const SLOT_ANSWER_CTRL_BURST: u32 = 24;
+const SLOT_ANSWER_CTRL_REFILL_PER_SEC: u32 = 12;
 const MAX_RECENT_BIND_NONCES_PER_SLOT: usize = 16;
 
 /// Lifetime of a newly allocated relay session while waiting for clients to complete the 3-way bind.
@@ -103,7 +107,9 @@ struct ClientSlot {
     pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
     pending_cursor: usize,
     pre_aead_bucket: TokenBucket,
+    verified_pre_aead_bucket: TokenBucket,
     ctrl_bucket: TokenBucket,
+    answer_ctrl_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
 
@@ -120,7 +126,17 @@ impl ClientSlot {
                 SLOT_PRE_AEAD_REFILL_PER_SEC,
                 now,
             ),
+            verified_pre_aead_bucket: TokenBucket::new(
+                SLOT_VERIFIED_PRE_AEAD_BURST,
+                SLOT_VERIFIED_PRE_AEAD_REFILL_PER_SEC,
+                now,
+            ),
             ctrl_bucket: TokenBucket::new(SLOT_CTRL_BURST, SLOT_CTRL_REFILL_PER_SEC, now),
+            answer_ctrl_bucket: TokenBucket::new(
+                SLOT_ANSWER_CTRL_BURST,
+                SLOT_ANSWER_CTRL_REFILL_PER_SEC,
+                now,
+            ),
             recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
         }
     }
@@ -217,17 +233,21 @@ impl RelaySession {
     }
 }
 
-fn src_pre_aead_slot(hasher: &std::collections::hash_map::RandomState, ip: IpAddr) -> usize {
+fn src_pre_aead_slot(
+    hasher: &std::collections::hash_map::RandomState,
+    vni: u32,
+    ip: IpAddr,
+) -> usize {
     use std::hash::BuildHasher as _;
     let key = match ip.to_canonical() {
-        IpAddr::V4(v4) => (0u8, {
+        IpAddr::V4(v4) => (0u8, vni, {
             let mut b = [0u8; 6];
             b[..4].copy_from_slice(&v4.octets());
             b
         }),
         IpAddr::V6(v6) => {
             let o = v6.octets();
-            (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]])
+            (1u8, vni, [o[0], o[1], o[2], o[3], o[4], o[5]])
         }
     };
     (hasher.hash_one(key) as usize) % SRC_PRE_AEAD_SLOTS
@@ -243,6 +263,7 @@ fn is_private_or_ula(ip: IpAddr) -> bool {
 struct RelayServerState {
     next_lamport_id: u64,
     static_endpoints: Vec<SocketAddr>,
+    static_endpoint_ips: Vec<IpAddr>,
     sessions_by_vni: HashMap<u32, RelaySession>,
     client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
@@ -254,9 +275,14 @@ struct RelayServerState {
 impl RelayServerState {
     fn new(static_endpoints: Vec<SocketAddr>) -> Self {
         let now = Instant::now();
+        let static_endpoint_ips = static_endpoints
+            .iter()
+            .map(|ep| ep.ip().to_canonical())
+            .collect();
         Self {
             next_lamport_id: 1,
             static_endpoints,
+            static_endpoint_ips,
             sessions_by_vni: HashMap::new(),
             client_ctrl_buckets: HashMap::new(),
             disco_boxes: HashMap::new(),
@@ -343,7 +369,7 @@ struct UdpRelayServerInner {
     bound_addr: SocketAddr,
     our_disco: DiscoPrivateKey,
     dynamic_ips: DynamicRelayIps,
-    static_endpoint_ips: Vec<IpAddr>,
+    local_self_ips: Mutex<Option<DynamicRelayIps>>,
     cached_self_ips: Mutex<(Option<Instant>, Vec<IpAddr>)>,
     src_bucket_hasher: std::collections::hash_map::RandomState,
     allow_loopback: AtomicBool,
@@ -395,16 +421,12 @@ impl UdpRelayServer {
         crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
         let is_loopback = bound_addr.ip().to_canonical().is_loopback();
         let has_private_static = static_endpoints.iter().any(|ep| is_private_or_ula(ep.ip()));
-        let static_endpoint_ips: Vec<IpAddr> = static_endpoints
-            .iter()
-            .map(|ep| ep.ip().to_canonical())
-            .collect();
         let inner = Arc::new(UdpRelayServerInner {
             sock: Arc::new(sock),
             bound_addr,
             our_disco,
             dynamic_ips,
-            static_endpoint_ips,
+            local_self_ips: Mutex::new(None),
             cached_self_ips: Mutex::new((None, Vec::new())),
             src_bucket_hasher: std::collections::hash_map::RandomState::new(),
             allow_loopback: AtomicBool::new(is_loopback),
@@ -449,10 +471,28 @@ impl UdpRelayServer {
     /// Replace static advertised relay `addr:port`s at runtime without rebinding the socket.
     pub fn set_static_endpoints(&self, endpoints: Vec<SocketAddr>) {
         let has_private = endpoints.iter().any(|ep| is_private_or_ula(ep.ip()));
+        let ips: Vec<IpAddr> = endpoints.iter().map(|ep| ep.ip().to_canonical()).collect();
         self.inner
             .has_private_static_endpoints
             .store(has_private, Ordering::Relaxed);
-        lock_state(&self.inner.state).static_endpoints = endpoints;
+        let mut st = lock_state(&self.inner.state);
+        st.static_endpoints = endpoints;
+        st.static_endpoint_ips = ips;
+    }
+
+    /// Install an unfiltered local-interface IP provider used solely for self-loopback
+    /// suppression in `client_addr_allowed` (`[M-07]`).
+    pub fn set_local_self_ips(&self, provider: DynamicRelayIps) {
+        *self
+            .inner
+            .local_self_ips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+        *self
+            .inner
+            .cached_self_ips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (None, Vec::new());
     }
 
     /// Configure whether RFC 1918 / IPv6 ULA addresses from dynamic host/STUN discovery may be
@@ -653,7 +693,10 @@ impl UdpRelayServerInner {
                 return false;
             }
             if bound.ip().is_unspecified() {
-                if self.static_endpoint_ips.contains(&addr.ip()) {
+                if lock_state(&self.state)
+                    .static_endpoint_ips
+                    .contains(&addr.ip())
+                {
                     return false;
                 }
                 let now = Instant::now();
@@ -665,10 +708,16 @@ impl UdpRelayServerInner {
                     .0
                     .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(2))
                 {
-                    cache.1 = (self.dynamic_ips)()
-                        .into_iter()
-                        .map(|ip| ip.to_canonical())
-                        .collect();
+                    let provider = self
+                        .local_self_ips
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let ips = match provider {
+                        Some(p) => p(),
+                        None => (self.dynamic_ips)(),
+                    };
+                    cache.1 = ips.into_iter().map(|ip| ip.to_canonical()).collect();
                     cache.0 = Some(now);
                 }
                 if cache.1.contains(&addr.ip()) {
@@ -845,19 +894,20 @@ impl UdpRelayServerInner {
                     .iter()
                     .flatten()
                     .any(|p| p.addr.ip().to_canonical() == from_ip);
-            let has_cached_box = st.disco_boxes.contains_key(&claimed_sender);
-            if !known_slot_ip {
-                let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
+            if known_slot_ip {
+                if !sess.slots[slot_idx].verified_pre_aead_bucket.try_take(now) {
+                    return;
+                }
+            } else {
+                let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, vni, from_ip);
                 if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                     return;
                 }
-                if !has_cached_box {
-                    let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                        return;
-                    };
-                    if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
-                        return;
-                    }
+                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                    return;
+                };
+                if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
+                    return;
                 }
             }
             if !st.global_pre_aead_bucket.try_take(now) {
@@ -915,13 +965,9 @@ impl UdpRelayServerInner {
                         {
                             return;
                         }
-                        // Reject cross-source replays of the exact same `0x04` XSalsa20 nonce before
-                        // debiting `ctrl_bucket` (`[M-15]`, `[M-05]`).
-                        if slot
-                            .recent_bind_nonces
-                            .iter()
-                            .any(|(n, prev_addr)| *n == rx_nonce && *prev_addr != from)
-                        {
+                        // Reject ANY replay of an already-seen `0x04` XSalsa20 nonce (same- or
+                        // cross-source) before debiting `ctrl_bucket` (`[M-15]`, `[H-13]`).
+                        if slot.recent_bind_nonces.iter().any(|(n, _)| *n == rx_nonce) {
                             return;
                         }
                         if !slot.ctrl_bucket.try_take(now) {
@@ -1035,7 +1081,7 @@ impl UdpRelayServerInner {
                 let Some(pidx) = matched_idx else {
                     return;
                 };
-                if !sess.slots[idx].ctrl_bucket.try_take(now) {
+                if !sess.slots[idx].answer_ctrl_bucket.try_take(now) {
                     return;
                 }
                 let client_ok = st

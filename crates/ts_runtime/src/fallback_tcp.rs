@@ -217,6 +217,8 @@ async fn run_observer(
 
     // A per-port listener task sends its `(port, generation)` back when it exits so the observer
     // removes it from the active set without evicting a newer generation spawned after reaping.
+    const MAX_GLOBAL_INFLIGHT: usize = 2048;
+    let global_inflight = Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT));
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut next_gen: u64 = 0;
@@ -257,8 +259,9 @@ async fn run_observer(
                 let generation = next_gen;
                 let channel = channel.clone();
                 let exit_tx = exit_tx.clone();
+                let global_inflight = global_inflight.clone();
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = run_port(channel, port, inner).await {
+                    if let Err(e) = run_port(channel, port, inner, global_inflight).await {
                         tracing::warn!(%port, error = %e, "fallback-tcp listener exited");
                     }
                     let _ = exit_tx.try_send((port, generation));
@@ -289,6 +292,7 @@ async fn run_port(
     channel: Channel,
     port: u16,
     inner: Arc<Mutex<Inner>>,
+    global_inflight: Arc<Semaphore>,
 ) -> Result<(), netstack::netcore::Error> {
     let listen_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
@@ -307,6 +311,14 @@ async fn run_port(
             // Dropping `overlay` closes the flow; fail-closed, never direct-dialed.
             continue;
         };
+        let Ok(global_permit) = global_inflight.clone().try_acquire_owned() else {
+            tracing::warn!(
+                %port,
+                peer = %overlay.remote_addr(),
+                "fallback-tcp drop: at max global in-flight flows"
+            );
+            continue;
+        };
 
         // Snapshot the callbacks under the lock, then release it before invoking them.
         let handlers: Vec<Handler> = {
@@ -321,6 +333,7 @@ async fn run_port(
             Some(conn_handler) => {
                 tokio::spawn(async move {
                     let _permit = permit; // released when the handler future completes
+                    let _global_permit = global_permit;
                     conn_handler(overlay).await;
                 });
             }

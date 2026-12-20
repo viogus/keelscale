@@ -64,6 +64,18 @@ pub trait FilterStorage {
     /// here).
     fn insert_dyn(&mut self, name: &str, ruleset: &mut dyn Iterator<Item = Rule>);
 
+    /// Insert a new ruleset, returning `false` (and clearing storage) if an internal memory
+    /// budget (`max_words`) is exceeded (`[H-02]`).
+    fn try_insert_dyn(
+        &mut self,
+        name: &str,
+        ruleset: &mut dyn Iterator<Item = Rule>,
+        _max_words: usize,
+    ) -> bool {
+        self.insert_dyn(name, ruleset);
+        true
+    }
+
     /// Remove a ruleset from the packet filter storage by key.
     fn remove(&mut self, name: &str);
 
@@ -114,6 +126,15 @@ where
 {
     fn insert_dyn(&mut self, name: &str, ruleset: &mut dyn Iterator<Item = Rule>) {
         (*self).insert_dyn(name, ruleset)
+    }
+
+    fn try_insert_dyn(
+        &mut self,
+        name: &str,
+        ruleset: &mut dyn Iterator<Item = Rule>,
+        max_words: usize,
+    ) -> bool {
+        (*self).try_insert_dyn(name, ruleset, max_words)
     }
 
     fn remove(&mut self, name: &str) {

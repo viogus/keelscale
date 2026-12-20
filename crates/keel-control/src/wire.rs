@@ -19,6 +19,41 @@ const MAX_WIRE_ROUTABLE_IPS: usize = 256;
 const MAX_WIRE_REQUEST_TAGS: usize = 64;
 const MAX_WIRE_SERVICES: usize = 64;
 const MAX_WIRE_HOSTINFO_STR_BYTES: usize = 256;
+const MAX_WIRE_COMPRESS_BYTES: usize = 64;
+const MAX_WIRE_FOLLOWUP_BYTES: usize = 1024;
+
+fn trunc_utf8_shrink(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.shrink_to_fit();
+    }
+}
+
+fn bounded_string<'de, D, const MAX_BYTES: usize>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut s = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+    trunc_utf8_shrink(&mut s, MAX_BYTES);
+    Ok(s)
+}
+
+fn bounded_opt_string<'de, D, const MAX_BYTES: usize>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut opt = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref mut s) = opt {
+        trunc_utf8_shrink(s, MAX_BYTES);
+    }
+    Ok(opt)
+}
 
 /// Deserialize `null` as `T::default()` so Go/Surge clients sending JSON `null` for nil slices
 /// (`"Endpoints": null`, `"Services": null`, `"RoutableIPs": null`) never fail decoding.
@@ -83,13 +118,7 @@ where
     Ok(raw
         .into_iter()
         .map(|mut s| {
-            if s.len() > MAX_BYTES {
-                let mut end = MAX_BYTES;
-                while end > 0 && !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                s.truncate(end);
-            }
+            trunc_utf8_shrink(&mut s, MAX_BYTES);
             s
         })
         .collect())
@@ -102,20 +131,11 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw: Vec<WireService> = bounded_null_to_vec::<D, WireService, CAP>(deserializer)?;
-    let trunc = |s: &mut String| {
-        if s.len() > MAX_BYTES {
-            let mut end = MAX_BYTES;
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            s.truncate(end);
-        }
-    };
     Ok(raw
         .into_iter()
         .map(|mut svc| {
-            trunc(&mut svc.proto);
-            trunc(&mut svc.description);
+            trunc_utf8_shrink(&mut svc.proto, MAX_BYTES);
+            trunc_utf8_shrink(&mut svc.description, MAX_BYTES);
             svc
         })
         .collect())
@@ -125,6 +145,7 @@ where
 #[serde(rename_all = "PascalCase", default)]
 pub struct WireMapRequest {
     pub version: u16,
+    #[serde(deserialize_with = "bounded_string::<_, MAX_WIRE_COMPRESS_BYTES>")]
     pub compress: String,
     pub keep_alive: bool,
     pub node_key: Option<NodePublicKey>,
@@ -152,6 +173,7 @@ pub struct WireRegisterRequest {
     pub old_node_key: Option<NodePublicKey>,
     pub auth: Option<WireRegisterAuth>,
     pub expiry: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "bounded_opt_string::<_, MAX_WIRE_FOLLOWUP_BYTES>")]
     pub followup: Option<String>,
     #[serde(rename = "Hostinfo")]
     pub hostinfo: Option<WireHostInfo>,
@@ -285,13 +307,28 @@ pub struct WireNetInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct WireHostInfo {
-    #[serde(rename = "IPNVersion", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "IPNVersion",
+        deserialize_with = "bounded_string::<_, MAX_WIRE_HOSTINFO_STR_BYTES>",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub ipn_version: String,
-    #[serde(rename = "OS", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "OS",
+        deserialize_with = "bounded_string::<_, MAX_WIRE_HOSTINFO_STR_BYTES>",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub os: String,
-    #[serde(rename = "OSVersion", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "OSVersion",
+        deserialize_with = "bounded_string::<_, MAX_WIRE_HOSTINFO_STR_BYTES>",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub os_version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "bounded_opt_string::<_, MAX_WIRE_HOSTINFO_STR_BYTES>",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub hostname: Option<String>,
     #[serde(
         rename = "RoutableIPs",

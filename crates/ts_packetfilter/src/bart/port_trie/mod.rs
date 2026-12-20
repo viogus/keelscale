@@ -99,14 +99,19 @@ impl<T> PortTrie<T> {
                         .children
                         .get_mut(hi)
                         .expect("invariant violated: child missing");
-                    match f(child.prefixes.get_mut(lo_pfx.get())) {
+                    let remove_child = match f(child.prefixes.get_mut(lo_pfx.get())) {
                         ts_bart::RouteModification::Insert(val) => {
                             child.prefixes.insert(lo_pfx.get(), val);
+                            false
                         }
                         ts_bart::RouteModification::Remove => {
                             child.prefixes.remove(lo_pfx.get());
+                            child.prefixes.is_empty()
                         }
-                        _ => {}
+                        _ => false,
+                    };
+                    if remove_child {
+                        self.children.remove(hi);
                     }
                 }
                 PortPrefix::Singleton(port) => match f(self.singletons.get_mut(&port)) {
@@ -264,5 +269,20 @@ mod test {
     fn size() {
         std::println!("size_of::<PortTrie>(): {}B", size_of::<PortTrie<()>>());
         std::println!("size_of::<Child>(): {}B", size_of::<Child<()>>());
+    }
+
+    #[test]
+    fn h01_modify_prunes_emptied_child_subtrees() {
+        let mut trie = PortTrie::EMPTY;
+        for port in [80u16, 443, 8080, 12345] {
+            trie.modify(port..=port, &mut |_| ts_bart::RouteModification::Insert(1));
+        }
+        for port in [80u16, 443, 8080, 12345] {
+            trie.modify(port..=port, &mut |_| ts_bart::RouteModification::Remove);
+        }
+        assert!(
+            trie.children.is_empty() && trie.prefixes.is_empty() && trie.singletons.is_empty(),
+            "emptied PortTrie must prune child nodes"
+        );
     }
 }

@@ -34,36 +34,82 @@ keel_control_is_shared_dir() {
 }
 
 checkconfig() {
-    ebegin "Validating ${name} manifest (${keel_control_manifest})"
-    "${command}" check --manifest "${keel_control_manifest}" >/dev/null
+    _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || {
+        eerror "Refusing unsafe keel_control_manifest '${keel_control_manifest}'"
+        return 1
+    }
+    ebegin "Validating ${name} manifest (${_manifest_clean})"
+    "${command}" check --manifest "${_manifest_clean}" >/dev/null
     eend $?
 }
 
+keel_control_clean_abs_path() {
+    _p="$1"
+    while [ "${_p}" != "/" ] && [ "${_p%/}" != "${_p}" ]; do
+        _p="${_p%/}"
+    done
+    case "${_p}" in
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+    esac
+    printf '%s\n' "${_p}"
+}
+
 start_pre() {
-    noise_dir=$(dirname "${keel_control_noise_key}")
+    _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || {
+        eerror "Refusing unsafe keel_control_manifest '${keel_control_manifest}'"
+        return 1
+    }
+    _cert_clean=$(keel_control_clean_abs_path "${keel_control_cert}") || {
+        eerror "Refusing unsafe keel_control_cert '${keel_control_cert}'"
+        return 1
+    }
+    _key_clean=$(keel_control_clean_abs_path "${keel_control_key}") || {
+        eerror "Refusing unsafe keel_control_key '${keel_control_key}'"
+        return 1
+    }
+    _out_clean=$(keel_control_clean_abs_path "${output_log}") || {
+        eerror "Refusing unsafe output_log '${output_log}'"
+        return 1
+    }
+    _err_clean=$(keel_control_clean_abs_path "${error_log}") || {
+        eerror "Refusing unsafe error_log '${error_log}'"
+        return 1
+    }
+    _noise_clean=$(keel_control_clean_abs_path "${keel_control_noise_key}") || {
+        eerror "Refusing unsafe keel_control_noise_key '${keel_control_noise_key}'"
+        return 1
+    }
+    if [ -L "${_noise_clean}" ] || { [ -e "${_noise_clean}" ] && [ ! -f "${_noise_clean}" ]; }; then
+        eerror "Refusing symlinked or non-regular noise key '${_noise_clean}'"
+        return 1
+    fi
+    noise_dir=$(dirname "${_noise_clean}")
     if keel_control_is_shared_dir "${noise_dir}" || [ -L "${noise_dir}" ]; then
         eerror "Refusing shared or symlinked noise-key directory '${noise_dir}'"
         return 1
     fi
     checkpath --directory --mode 0700 "${noise_dir}"
-    for logf in "${output_log}" "${error_log}"; do
-        log_dir=$(dirname "$logf")
-        if [ -L "$log_dir" ] || [ -L "$logf" ]; then
-            eerror "Refusing symlinked log path '$logf'"
+    for _log_clean in "${_out_clean}" "${_err_clean}"; do
+        log_dir=$(dirname "${_log_clean}")
+        if [ -L "$log_dir" ] || [ -L "${_log_clean}" ] || { [ -e "${_log_clean}" ] && [ ! -f "${_log_clean}" ]; }; then
+            eerror "Refusing symlinked or non-regular log path '${_log_clean}'"
             return 1
         fi
-        checkpath --file --mode 0600 "$logf" || return 1
-        if [ -f "$logf" ] && [ ! -L "$logf" ] && [ "$(wc -c < "$logf")" -gt 5242880 ]; then
+        checkpath --file --mode 0600 "${_log_clean}" || return 1
+        if [ -f "${_log_clean}" ] && [ ! -L "${_log_clean}" ] && [ "$(wc -c < "${_log_clean}")" -gt 5242880 ]; then
             (
                 umask 077
-                tmp=$(mktemp "${logf}.XXXXXX") && \
-                    tail -c 1048576 "$logf" > "$tmp" && \
+                tmp=$(mktemp "${_log_clean}.XXXXXX") && \
+                    tail -c 1048576 "${_log_clean}" > "$tmp" && \
                     chmod 0600 "$tmp" && \
-                    [ ! -L "$logf" ] && \
-                    mv -f "$tmp" "$logf" || rm -f "${tmp:-}"
+                    [ ! -L "${_log_clean}" ] && \
+                    mv -f "$tmp" "${_log_clean}" || rm -f "${tmp:-}"
             )
         fi
     done
+    output_log="${_out_clean}"
+    error_log="${_err_clean}"
+    command_args="serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${keel_control_extra_args}"
     checkconfig || return 1
 }
 

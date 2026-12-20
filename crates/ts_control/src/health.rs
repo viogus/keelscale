@@ -72,9 +72,15 @@ fn is_safe_http_url(s: &str) -> bool {
     {
         return false;
     }
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let rest = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &trimmed[7..]
     } else {
         return false;
@@ -566,5 +572,13 @@ mod tests {
             msg.format_warning("id"),
             "Title[31mRedspoof: Bodybelliso (OpenFix: https://example.com/fix)"
         );
+    }
+
+    #[test]
+    fn m01_utf8_multibyte_warning_truncates_safely() {
+        let m = msg(&"中".repeat(1000), &"😀".repeat(1000), "high");
+        let w = m.format_warning("id");
+        assert!(w.len() <= MAX_CONTROL_HEALTH_TEXT_BYTES);
+        assert!(!w.is_empty());
     }
 }

@@ -64,7 +64,7 @@ keelscaled_clean_abs_path()
         _p="${_p%/}"
     done
     case "${_p}" in
-        ""|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
     esac
     printf '%s\n' "${_p}"
 }
@@ -112,8 +112,11 @@ keelscaled_prestart()
     esac
 
     _log_clean=$(keelscaled_clean_abs_path "${keelscaled_logfile}") || err 1 "refusing unsafe keelscaled_logfile '${keelscaled_logfile}'"
-    if [ -L "${_log_clean}" ]; then
-        err 1 "refusing symlinked keelscaled_logfile '${keelscaled_logfile}'"
+    if [ -L "${_log_clean}" ] || { [ -e "${_log_clean}" ] && [ ! -f "${_log_clean}" ]; }; then
+        err 1 "refusing symlinked or non-regular keelscaled_logfile '${keelscaled_logfile}'"
+    fi
+    if [ -e "${_sock_clean}" ] && [ ! -S "${_sock_clean}" ]; then
+        err 1 "refusing non-socket keelscaled_socket '${keelscaled_socket}'"
     fi
     log_dir=$(dirname "${_log_clean}")
     if [ -L "${log_dir}" ]; then
@@ -142,12 +145,15 @@ keelscaled_prestart()
             )
         fi
     fi
+
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${keelscaled_bin}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_extra_flags}"
 }
 
 keelscaled_poststop()
 {
-    if [ -x "${keelscaled_bin}" ]; then
-        "${keelscaled_bin}" cleanup-net --socket "${keelscaled_socket}" --tun "${keelscaled_tun}" 2>/dev/null || true
+    _sock_clean=$(keelscaled_clean_abs_path "${keelscaled_socket}") || _sock_clean=""
+    if [ -x "${keelscaled_bin}" ] && [ -n "${_sock_clean}" ] && keelscaled_valid_tun "${keelscaled_tun}"; then
+        "${keelscaled_bin}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" 2>/dev/null || true
     elif [ -x /sbin/ifconfig ] && keelscaled_valid_tun "${keelscaled_tun}"; then
         /sbin/ifconfig "${keelscaled_tun}" destroy 2>/dev/null || true
     fi

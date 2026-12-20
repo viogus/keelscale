@@ -711,6 +711,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             .is_some_and(|h| h.lease.expired(now))
         {
             self.lease_expired(now);
+            changed = true;
         }
         changed
     }

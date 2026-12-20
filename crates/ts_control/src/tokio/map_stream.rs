@@ -728,10 +728,16 @@ fn cap_grants(map_response: &MapResponse<'_>) -> (Option<CapGrantsUpdate>, bool)
 
     let mut rem_grants = pf_state::MAX_RETAINED_CAP_GRANTS;
     let mut rem_src_items = pf_state::MAX_CAP_GRANT_SRC_ITEMS_TOTAL;
+    let mut rem_bytes = pf_state::MAX_CAP_GRANT_BYTES_TOTAL;
 
     let base = match map_response.packet_filter.as_ref() {
         Some(x) => {
-            match pf_state::retain_cap_grants_with_budget(x, &mut rem_grants, &mut rem_src_items) {
+            match pf_state::retain_cap_grants_with_byte_budget(
+                x,
+                &mut rem_grants,
+                &mut rem_src_items,
+                &mut rem_bytes,
+            ) {
                 Some(v) => Some(v),
                 None => return (None, true),
             }
@@ -742,10 +748,11 @@ fn cap_grants(map_response: &MapResponse<'_>) -> (Option<CapGrantsUpdate>, bool)
     let mut named = BTreeMap::new();
     for (rule_name, rules) in &map_response.packet_filters {
         let converted = match rules.as_ref() {
-            Some(x) => match pf_state::retain_cap_grants_with_budget(
+            Some(x) => match pf_state::retain_cap_grants_with_byte_budget(
                 x,
                 &mut rem_grants,
                 &mut rem_src_items,
+                &mut rem_bytes,
             ) {
                 Some(v) => Some(v),
                 None => return (None, true),

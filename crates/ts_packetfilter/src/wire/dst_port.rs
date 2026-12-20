@@ -47,6 +47,23 @@ mod port_range {
     where
         D: Deserializer<'de>,
     {
-        PortRange::deserialize(de).map(|r| r.first..=r.last)
+        let r = PortRange::deserialize(de)?;
+        if r.first > r.last {
+            return Err(serde::de::Error::custom(
+                "invalid DstPort range: First > Last",
+            ));
+        }
+        Ok(r.first..=r.last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_reversed_port_range() {
+        let bad = r#"{"IP":"10.0.0.1/32","Ports":{"First":443,"Last":80}}"#;
+        assert!(serde_json::from_str::<DstPort>(bad).is_err());
     }
 }

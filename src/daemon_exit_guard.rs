@@ -96,6 +96,10 @@ pub(crate) fn transition_standby_prefs(
     if !next_prefs.advertise_exit_node && next_prefs.exit_node.is_some() {
         let mut p = next_prefs.clone();
         p.want_running = true;
+        if let Some((_, prev_allow_lan, prev_accept_dns, _)) = prev_running_exit {
+            p.exit_node_allow_lan_access = prev_allow_lan && next_prefs.exit_node_allow_lan_access;
+            p.accept_dns = prev_accept_dns || next_prefs.accept_dns;
+        }
         return Some(p);
     }
     let (prev_exit, prev_allow_lan, prev_accept_dns, prev_routes) = prev_running_exit?;
@@ -111,15 +115,22 @@ pub(crate) fn transition_standby_prefs(
 
 /// Keep `/etc/resolv.conf` pinned to `100.100.100.100` whenever Linux/FreeBSD standby exit-node
 /// isolation with `--accept-dns=true` is active, and restore it otherwise (`[M-08]`, `[H-10]`).
-pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedPrefs>) {
+pub(crate) fn try_reconcile_standby_dns(
+    args: &DaemonArgs,
+    prefs: Option<&PersistedPrefs>,
+) -> std::io::Result<()> {
     let keep_standby_dns = cfg!(any(target_os = "linux", target_os = "freebsd"))
         && prefs.is_some_and(|p| p.accept_dns && standby_exit_host_routes(args, p).is_some());
     if keep_standby_dns {
-        if let Err(err) = crate::resolv::apply_standby_exit_dns(&args.state_dir) {
-            tracing::warn!(error = %err, "pinning standby exit resolv.conf failed");
-        }
-    } else if let Err(err) = crate::resolv::restore_dns(&args.state_dir) {
-        tracing::warn!(error = %err, "restoring resolv.conf failed");
+        crate::resolv::apply_standby_exit_dns(&args.state_dir)
+    } else {
+        crate::resolv::restore_dns(&args.state_dir)
+    }
+}
+
+pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedPrefs>) {
+    if let Err(err) = try_reconcile_standby_dns(args, prefs) {
+        tracing::warn!(error = %err, "reconciling standby exit resolv.conf failed");
     }
 }
 

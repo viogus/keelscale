@@ -214,7 +214,10 @@ impl ExitNodeSelector {
         if matches!(self, ExitNodeSelector::Auto) {
             let eligible: Vec<&'a Node> = peers
                 .filter(|node| {
-                    !node.expired && node.online != Some(false) && node.advertises_exit_v4()
+                    !node.expired
+                        && !node.unsigned_peer_api_only
+                        && node.online != Some(false)
+                        && node.advertises_exit_v4()
                 })
                 .collect();
             let any_explicit_online = eligible.iter().any(|n| n.online == Some(true));
@@ -713,17 +716,18 @@ impl Node {
     /// resolution to a selected exit node. `SocketAddr`'s `Display` is `ip:port`, so
     /// `peerapi_doh_url` formats to `http://<ip>:<port>/dns-query` over this.
     pub fn peerapi_doh_addr(&self) -> Option<SocketAddr> {
-        if self.is_wireguard_only || self.expired {
+        if self.is_wireguard_only || self.expired || self.unsigned_peer_api_only {
+            return None;
+        }
+        let ipv4 = self.tailnet_address.ipv4.addr();
+        if ipv4.is_unspecified() {
             return None;
         }
         let port = self.peerapi_port?;
         if !(self.peerapi_dns_proxy || self.cap >= Self::PEER_CAN_PROXY_DNS) {
             return None;
         }
-        Some(SocketAddr::new(
-            IpAddr::V4(self.tailnet_address.ipv4.addr()),
-            port,
-        ))
+        Some(SocketAddr::new(IpAddr::V4(ipv4), port))
     }
 
     /// The IPv4 peerAPI socket address (`<tailnet-ipv4>:<peerapi4-port>`) of this node, if it
@@ -741,14 +745,15 @@ impl Node {
     /// want to *report* the refusal rather than silently skip the peer should test
     /// [`expired`](Self::expired) first.
     pub fn peerapi_addr(&self) -> Option<SocketAddr> {
-        if self.is_wireguard_only || self.expired {
+        if self.is_wireguard_only || self.expired || self.unsigned_peer_api_only {
+            return None;
+        }
+        let ipv4 = self.tailnet_address.ipv4.addr();
+        if ipv4.is_unspecified() {
             return None;
         }
         let port = self.peerapi_port?;
-        Some(SocketAddr::new(
-            IpAddr::V4(self.tailnet_address.ipv4.addr()),
-            port,
-        ))
+        Some(SocketAddr::new(IpAddr::V4(ipv4), port))
     }
 
     /// Report whether the cap map contains `cap` as a key (Go `NodeCapMap.Contains` / `HasCap`).
@@ -1333,16 +1338,24 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                     .filter_map(Resolver::from_serde)
                     .collect()
             },
-            peer_relay: value.host_info.peer_relay,
+            peer_relay: if value.unsigned_peer_api_only {
+                false
+            } else {
+                value.host_info.peer_relay
+            },
             // Project the advertised SSH host keys (Go `Hostinfo.SSHHostKeys`), mapping the
             // borrowed `Option<Vec<&str>>` to owned `Vec<String>`; absent ⇒ empty (never
             // fabricated), matching how `services`/`peer_relay` above are projected from host_info.
-            ssh_host_keys: value
-                .host_info
-                .ssh_host_keys
-                .as_ref()
-                .map(|keys| keys.iter().map(|k| k.to_string()).collect())
-                .unwrap_or_default(),
+            ssh_host_keys: if value.unsigned_peer_api_only {
+                Vec::new()
+            } else {
+                value
+                    .host_info
+                    .ssh_host_keys
+                    .as_ref()
+                    .map(|keys| keys.iter().map(|k| k.to_string()).collect())
+                    .unwrap_or_default()
+            },
             service_vips,
         }
     }

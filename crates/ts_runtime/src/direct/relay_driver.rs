@@ -202,10 +202,17 @@ pub(super) async fn apply_relay_server_config(
         prev.shutdown().await;
     }
     let weak_sock = Arc::downgrade(sock);
+    let weak_sock_self = Arc::downgrade(sock);
     let dyn_ips: DynamicRelayIps = Arc::new(move || {
         weak_sock
             .upgrade()
             .map(|s| s.dynamic_relay_ips())
+            .unwrap_or_default()
+    });
+    let local_ips: DynamicRelayIps = Arc::new(move || {
+        weak_sock_self
+            .upgrade()
+            .map(|s| s.local_non_loopback_ips())
             .unwrap_or_default()
     });
     let srv = UdpRelayServer::bind(
@@ -216,6 +223,7 @@ pub(super) async fn apply_relay_server_config(
         dyn_ips,
     )
     .await?;
+    srv.set_local_self_ips(local_ips);
     tracing::info!(
         addr = %srv.local_addr(),
         "built-in UDP peer relay server listening"
@@ -240,6 +248,7 @@ pub(super) fn peers_with_udp_path(
     };
     for id in ids {
         if let Some((_, node)) = db.get(&id)
+            && !node.expired
             && let Some(disco) = node.disco_key
             && sock.has_udp_path(&disco)
         {
@@ -266,6 +275,7 @@ pub(super) fn peer_udp_paths(
     };
     for id in ids {
         if let Some((_, node)) = db.get(&id)
+            && !node.expired
             && let Some(disco) = node.disco_key
             && let Some(summary) = sock.peer_udp_path_summary(&disco)
         {
@@ -434,17 +444,20 @@ pub(crate) fn collect_relay_server_candidates(
     grants: &[ts_packetfilter::serde_state::CapGrant],
 ) -> (Vec<RelayServerCandidate>, Vec<DiscoPublicKey>) {
     let my_region = me.and_then(|n| n.derp_region);
-    let any_explicit_peer_relay = db
-        .peers()
-        .values()
-        .any(|n| !n.expired && n.online != Some(false) && n.is_peer_relay());
+    let any_explicit_peer_relay = db.peers().values().any(|n| {
+        !n.expired && !n.unsigned_peer_api_only && n.online != Some(false) && n.is_peer_relay()
+    });
 
     let mut unscored = Vec::new();
     let servers = db
         .peers()
         .values()
         .filter_map(|node| {
-            if node.expired || node.online == Some(false) || !node.cap.is_relay_capable() {
+            if node.expired
+                || node.unsigned_peer_api_only
+                || node.online == Some(false)
+                || !node.cap.is_relay_capable()
+            {
                 return None;
             }
             let disco = node.disco_key?;

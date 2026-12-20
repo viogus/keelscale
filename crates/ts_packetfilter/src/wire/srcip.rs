@@ -84,9 +84,13 @@ impl<'a> TryFrom<&'a str> for SrcIp<'a> {
     }
 }
 
+/// Maximum permitted length in bytes for a `cap:<name>` node-capability source selector.
+pub const MAX_NODE_CAP_LEN: usize = 256;
+
 #[inline]
 fn parse_cap(s: &str) -> IResult<&str, SrcIp<'_>> {
     preceded(tag("cap:"), rest)
+        .map_opt(|cap: &str| (!cap.is_empty() && cap.len() <= MAX_NODE_CAP_LEN).then_some(cap))
         .map(SrcIp::NodeCap)
         .parse_complete(s)
 }

@@ -405,6 +405,16 @@ struct Peer {
     last_unverified_bad_init_refill: Option<Instant>,
     mac2_bad_init_mt: u32,
     last_mac2_bad_init_refill: Option<Instant>,
+    /// Per-origin valid-AEAD replay initiation DH gates (`[H-10]`).
+    unverified_replay_init_mt: u32,
+    last_unverified_replay_init_refill: Option<Instant>,
+    mac2_replay_init_mt: u32,
+    last_mac2_replay_init_refill: Option<Instant>,
+    /// Per-peer failed `HandshakeResponse` DH gates (`[H-12]`).
+    unverified_bad_resp_mt: u32,
+    last_unverified_bad_resp_refill: Option<Instant>,
+    mac2_bad_resp_mt: u32,
+    last_mac2_bad_resp_refill: Option<Instant>,
 }
 
 impl Peer {
@@ -428,6 +438,14 @@ impl Peer {
             last_unverified_bad_init_refill: None,
             mac2_bad_init_mt: 8_000,
             last_mac2_bad_init_refill: None,
+            unverified_replay_init_mt: 8_000,
+            last_unverified_replay_init_refill: None,
+            mac2_replay_init_mt: 8_000,
+            last_mac2_replay_init_refill: None,
+            unverified_bad_resp_mt: 16_000,
+            last_unverified_bad_resp_refill: None,
+            mac2_bad_resp_mt: 8_000,
+            last_mac2_bad_resp_refill: None,
         }
     }
 
@@ -482,6 +500,66 @@ impl Peer {
             self.mac2_bad_init_mt = self.mac2_bad_init_mt.saturating_sub(1_000);
         } else {
             self.unverified_bad_init_mt = self.unverified_bad_init_mt.saturating_sub(1_000);
+        }
+    }
+
+    fn has_replay_init_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+        if verified_mac2 {
+            Self::refill_mt(
+                &mut self.mac2_replay_init_mt,
+                &mut self.last_mac2_replay_init_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.mac2_replay_init_mt >= 1_000
+        } else {
+            Self::refill_mt(
+                &mut self.unverified_replay_init_mt,
+                &mut self.last_unverified_replay_init_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.unverified_replay_init_mt >= 1_000
+        }
+    }
+
+    fn take_replay_init_token(&mut self, verified_mac2: bool) {
+        if verified_mac2 {
+            self.mac2_replay_init_mt = self.mac2_replay_init_mt.saturating_sub(1_000);
+        } else {
+            self.unverified_replay_init_mt = self.unverified_replay_init_mt.saturating_sub(1_000);
+        }
+    }
+
+    fn has_bad_resp_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+        if verified_mac2 {
+            Self::refill_mt(
+                &mut self.mac2_bad_resp_mt,
+                &mut self.last_mac2_bad_resp_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.mac2_bad_resp_mt >= 1_000
+        } else {
+            Self::refill_mt(
+                &mut self.unverified_bad_resp_mt,
+                &mut self.last_unverified_bad_resp_refill,
+                now,
+                16_000,
+                8,
+            );
+            self.unverified_bad_resp_mt >= 1_000
+        }
+    }
+
+    fn take_bad_resp_token(&mut self, verified_mac2: bool) {
+        if verified_mac2 {
+            self.mac2_bad_resp_mt = self.mac2_bad_resp_mt.saturating_sub(1_000);
+        } else {
+            self.unverified_bad_resp_mt = self.unverified_bad_resp_mt.saturating_sub(1_000);
         }
     }
 
@@ -754,12 +832,14 @@ impl Peer {
             tracing::trace!("dropping unsolicited handshake response for unknown initiated id");
             return;
         }
-        let now = Instant::now();
-        let under_load = endpoint.load.record_initiation(now);
         if *handshakes_processed >= max_handshakes {
+            let _ = endpoint.load.record_initiation(Instant::now());
             return;
         }
+        let now = Instant::now();
+        let under_load = endpoint.load.record_initiation(now);
         *handshakes_processed += 1;
+        let mut verified_mac2 = false;
         if under_load {
             match from {
                 Some(from) => {
@@ -783,6 +863,7 @@ impl Peer {
                         }
                         return;
                     }
+                    verified_mac2 = true;
                 }
                 None => {
                     if !endpoint.allow_unattributed_under_load(now) {
@@ -791,11 +872,45 @@ impl Peer {
                 }
             }
         }
+        if !verified_mac2 && !self.has_bad_resp_token(false, now) {
+            match from {
+                Some(from_id) => {
+                    let binding = cookie_binding(from_id);
+                    if !endpoint
+                        .cookies
+                        .check_mac2(packet.as_bytes(), &binding, now)
+                    {
+                        if let Some(reply) = endpoint.cookies.create_reply(
+                            packet.as_bytes(),
+                            packet.sender_id,
+                            &binding,
+                            now,
+                        ) {
+                            out.queue_to_peer(from_id)
+                                .push(PacketMut::from(reply.as_bytes()));
+                        }
+                        return;
+                    }
+                    verified_mac2 = true;
+                }
+                None => return,
+            }
+        }
+        if verified_mac2 && !self.has_bad_resp_token(true, now) {
+            return;
+        }
+        if from.is_none() && !endpoint.has_unattributed_init_token(now) {
+            return;
+        }
 
         let Some(session) =
             self.handshake
                 .finish(packet, &self.config.psk, &endpoint.my_cookie, now)
         else {
+            self.take_bad_resp_token(verified_mac2);
+            if from.is_none() {
+                endpoint.take_unattributed_init_token();
+            }
             tracing::debug!("handshake response failed to complete");
             return;
         };
@@ -940,21 +1055,16 @@ impl Peer {
         handshake: ReceivedHandshake,
         now: Instant,
         out: &mut RecvResult,
-    ) {
+    ) -> bool {
         if let Some(timestamp) = self.last_seen_timestamp
             && handshake.timestamp <= timestamp
         {
             // Replayed handshake initiation. Mirror wireguard-go `consumeMessageInitiation`, which
             // accepts only `timestamp.After(lastTimestamp)` (strictly greater) — an initiation whose
             // TAI64N timestamp is **equal to or below** the last accepted one is a replay and is
-            // dropped. (Earlier this used `<`, which re-processed an equal-timestamp msg1: allocating
-            // a fresh session id, emitting a response, and resetting the responder session — a
-            // bounded churn/DoS on a captured-and-duplicated initiation.) A *correct* peer re-stamps
-            // its initiation on every retransmit (the local TAI64N clock is strictly increasing), so
-            // a legitimate retransmit always carries a strictly-greater timestamp and is accepted;
-            // only a byte-replayed initiation collides at `==` and is now correctly rejected.
+            // dropped. Signal `true` so callers debit dedicated replay DH buckets (`[H-10]`).
             tracing::warn!("handshake replay detected, bailing out");
-            return;
+            return true;
         }
         // Debit the per-peer responder initiation token bucket ONLY after the TAI64N replay check
         // succeeds, so an on-path/relay observer replaying a captured `HandshakeInitiation` cannot
@@ -964,7 +1074,7 @@ impl Peer {
                 peer_id = ?self.id,
                 "throttling excessive handshake initiations from peer"
             );
-            return;
+            return false;
         }
         self.last_seen_timestamp = Some(handshake.timestamp);
 
@@ -990,6 +1100,7 @@ impl Peer {
             endpoint.ids.remove_session(old_id);
         }
         out.queue_to_peer(self.id).push(packet);
+        false
     }
 
     /// Expiry of the "stopped hearing back" timer (wireguard-go `expiredNewHandshake`): we sent data
@@ -1222,6 +1333,14 @@ struct EndpointState {
     /// Rate limiter for failed unattributed (`from == None`) initiation `es` DH attempts (`[H-05]`).
     unattributed_init_mt: u32,
     unattributed_init_refill: Option<Instant>,
+    /// Rate limiter for replayed unattributed (`from == None`) initiation DH attempts (`[H-10]`).
+    unattributed_replay_init_mt: u32,
+    unattributed_replay_init_refill: Option<Instant>,
+    /// Ring buffer of the last 128 accepted initiation `mac1` tags to drop exact replays pre-DH
+    /// without charging either the victim's or the origin's rate buckets (`[H-10]`).
+    recent_init_mac1s: Box<[[u8; 16]; 128]>,
+    recent_init_mac1_pos: usize,
+    recent_init_mac1_len: usize,
     ids: IdMap,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
@@ -1257,6 +1376,35 @@ impl EndpointState {
     fn take_unattributed_init_token(&mut self) {
         self.unattributed_init_mt = self.unattributed_init_mt.saturating_sub(1_000);
     }
+
+    fn has_unattributed_replay_init_token(&mut self, now: Instant) -> bool {
+        Peer::refill_mt(
+            &mut self.unattributed_replay_init_mt,
+            &mut self.unattributed_replay_init_refill,
+            now,
+            16_000,
+            8,
+        );
+        self.unattributed_replay_init_mt >= 1_000
+    }
+
+    fn take_unattributed_replay_init_token(&mut self) {
+        self.unattributed_replay_init_mt = self.unattributed_replay_init_mt.saturating_sub(1_000);
+    }
+
+    fn seen_init_mac1(&self, mac1: &[u8; 16]) -> bool {
+        self.recent_init_mac1s[..self.recent_init_mac1_len].contains(mac1)
+    }
+
+    fn record_init_mac1(&mut self, mac1: [u8; 16]) {
+        if self.seen_init_mac1(&mac1) {
+            return;
+        }
+        self.recent_init_mac1s[self.recent_init_mac1_pos] = mac1;
+        self.recent_init_mac1_pos = (self.recent_init_mac1_pos + 1) % self.recent_init_mac1s.len();
+        self.recent_init_mac1_len =
+            (self.recent_init_mac1_len + 1).min(self.recent_init_mac1s.len());
+    }
 }
 
 impl Endpoint {
@@ -1278,6 +1426,11 @@ impl Endpoint {
                 unattributed_under_load_refill: None,
                 unattributed_init_mt: 32_000,
                 unattributed_init_refill: None,
+                unattributed_replay_init_mt: 16_000,
+                unattributed_replay_init_refill: None,
+                recent_init_mac1s: Box::new([[0u8; 16]; 128]),
+                recent_init_mac1_pos: 0,
+                recent_init_mac1_len: 0,
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
@@ -1579,6 +1732,10 @@ impl Endpoint {
                 tracing::trace!("dropping handshake initiation with an invalid mac1");
                 continue;
             }
+            if self.state.seen_init_mac1(&init.mac1) {
+                tracing::trace!("dropping replayed handshake initiation matching recent mac1");
+                continue;
+            }
             if handshakes_processed >= MAX_HANDSHAKES_PER_RECV_BATCH {
                 let _ = self.state.load.record_initiation(now_batch);
                 continue;
@@ -1643,6 +1800,10 @@ impl Endpoint {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
             return;
         }
+        if self.state.seen_init_mac1(&init.mac1) {
+            tracing::trace!("dropping replayed handshake initiation matching recent mac1");
+            return;
+        }
         let now = Instant::now();
         let under_load = self.state.load.record_initiation(now);
 
@@ -1674,29 +1835,46 @@ impl Endpoint {
             }
         }
 
-        let verified_mac2 = under_load && from.is_some();
+        let mut verified_mac2 = under_load && from.is_some();
 
-        // Per-origin pre-DH initiation gate (`[H-05]`): prevent peer `M` from burning unbounded
-        // `es`/`ss` X25519 DH work using `V`'s static key before `timestamp_sealed` AEAD
-        // verification. Tokens are debited strictly on `ReceivedHandshake::new_checked == None` so
-        // valid-AEAD replays and cookie-authenticated retransmits are never starved.
+        // Per-origin pre-DH initiation gate (`[H-05]`, `[H-10]`, `[H-11]`): when the unverified
+        // bad-init or replay-init budget runs dry below global `under_load`, challenge the sender
+        // with a per-peer `CookieReply` instead of dropping legitimate traffic pre-DH.
         match from {
             Some(origin_id) => {
-                if !self
-                    .peers
-                    .get_mut(&origin_id)
-                    .is_some_and(|p| p.has_bad_init_token(verified_mac2, now))
+                if !verified_mac2 {
+                    let unverified_ok = self.peers.get_mut(&origin_id).is_some_and(|p| {
+                        p.has_bad_init_token(false, now) && p.has_replay_init_token(false, now)
+                    });
+                    if !unverified_ok {
+                        let binding = cookie_binding(origin_id);
+                        if !self
+                            .state
+                            .cookies
+                            .check_mac2(init.as_bytes(), &binding, now)
+                        {
+                            self.send_cookie_reply(origin_id, init, &binding, now, out);
+                            return;
+                        }
+                        verified_mac2 = true;
+                    }
+                }
+                if verified_mac2
+                    && !self.peers.get_mut(&origin_id).is_some_and(|p| {
+                        p.has_bad_init_token(true, now) && p.has_replay_init_token(true, now)
+                    })
                 {
                     tracing::trace!(
                         ?origin_id,
-                        verified_mac2,
-                        "dropping initiation: origin bad-init DH gate throttled"
+                        "dropping initiation: mac2 bad/replay-init DH gate throttled"
                     );
                     return;
                 }
             }
             None => {
-                if !self.state.has_unattributed_init_token(now) {
+                if !self.state.has_unattributed_init_token(now)
+                    || !self.state.has_unattributed_replay_init_token(now)
+                {
                     return;
                 }
             }
@@ -1730,6 +1908,7 @@ impl Endpoint {
             tracing::trace!("parsing received handshake failed or peer throttled pre-ss-DH");
             return;
         };
+        self.state.record_init_mac1(init.mac1);
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
             tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
@@ -1740,7 +1919,19 @@ impl Endpoint {
             return;
         };
 
-        peer.respond_to_handshake(&mut self.state, handshake, now, out)
+        let was_replay = peer.respond_to_handshake(&mut self.state, handshake, now, out);
+        if was_replay {
+            match from {
+                Some(origin_id) => {
+                    if let Some(origin) = self.peers.get_mut(&origin_id) {
+                        origin.take_replay_init_token(verified_mac2);
+                    }
+                }
+                None => {
+                    self.state.take_unattributed_replay_init_token();
+                }
+            }
+        }
     }
 
     /// Queue a cookie reply to `from` in answer to `init` (wireguard-go

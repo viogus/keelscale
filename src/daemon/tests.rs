@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 use super::*;
 
 fn test_peer(name: &str, ip: IpAddr, subnet: Option<ipnet::IpNet>) -> keelscale_engine::StatusNode {

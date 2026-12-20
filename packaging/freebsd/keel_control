@@ -53,7 +53,7 @@ keel_control_clean_abs_path()
         _p="${_p%/}"
     done
     case "${_p}" in
-        ""|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
     esac
     printf '%s\n' "${_p}"
 }
@@ -75,13 +75,20 @@ keel_control_configtest()
     if [ ! -x "${keel_control_bin}" ]; then
         err 1 "missing executable keel_control_bin '${keel_control_bin}'"
     fi
-    "${keel_control_bin}" check --manifest "${keel_control_manifest}"
+    _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || err 1 "refusing unsafe keel_control_manifest '${keel_control_manifest}'"
+    "${keel_control_bin}" check --manifest "${_manifest_clean}"
 }
 
 keel_control_prestart()
 {
     rc_flags=""
+    _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || err 1 "refusing unsafe keel_control_manifest '${keel_control_manifest}'"
+    _cert_clean=$(keel_control_clean_abs_path "${keel_control_cert}") || err 1 "refusing unsafe keel_control_cert '${keel_control_cert}'"
+    _key_clean=$(keel_control_clean_abs_path "${keel_control_key}") || err 1 "refusing unsafe keel_control_key '${keel_control_key}'"
     _noise_clean=$(keel_control_clean_abs_path "${keel_control_noise_key}") || err 1 "refusing unsafe keel_control_noise_key '${keel_control_noise_key}'"
+    if [ -L "${_noise_clean}" ] || { [ -e "${_noise_clean}" ] && [ ! -f "${_noise_clean}" ]; }; then
+        err 1 "refusing symlinked or non-regular keel_control_noise_key '${keel_control_noise_key}'"
+    fi
     noise_dir=$(dirname "${_noise_clean}")
     if keel_control_is_shared_dir "${noise_dir}" || [ -L "${noise_dir}" ]; then
         err 1 "refusing shared or symlinked noise-key directory '${noise_dir}'"
@@ -89,8 +96,8 @@ keel_control_prestart()
     install -d -m 0700 -o root -g wheel "${noise_dir}"
 
     _log_clean=$(keel_control_clean_abs_path "${keel_control_logfile}") || err 1 "refusing unsafe keel_control_logfile '${keel_control_logfile}'"
-    if [ -L "${_log_clean}" ]; then
-        err 1 "refusing symlinked keel_control_logfile '${keel_control_logfile}'"
+    if [ -L "${_log_clean}" ] || { [ -e "${_log_clean}" ] && [ ! -f "${_log_clean}" ]; }; then
+        err 1 "refusing symlinked or non-regular keel_control_logfile '${keel_control_logfile}'"
     fi
     log_dir=$(dirname "${_log_clean}")
     if [ -L "${log_dir}" ]; then
@@ -120,6 +127,7 @@ keel_control_prestart()
         fi
     fi
 
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${keel_control_bin}\" serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${_keel_ctl_extra_flags}"
     keel_control_configtest
 }
 

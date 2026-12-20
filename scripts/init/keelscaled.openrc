@@ -15,16 +15,27 @@ depend() {
 }
 
 start_pre() {
+    for d in /var/lib/keelscale /var/run/keelscale /var/log; do
+        if [ -L "$d" ]; then
+            eerror "Refusing symlinked directory '$d'"
+            return 1
+        fi
+    done
+    if [ -L /var/log/keelscaled.log ] || { [ -e /var/log/keelscaled.log ] && [ ! -f /var/log/keelscaled.log ]; }; then
+        eerror "Refusing symlinked or non-regular log path '/var/log/keelscaled.log'"
+        return 1
+    fi
     modprobe tun 2>/dev/null || true
-    checkpath --directory --mode 0700 /var/lib/keelscale
-    checkpath --directory --mode 0700 /var/run/keelscale
-    checkpath --file --mode 0600 /var/log/keelscaled.log
+    checkpath --directory --mode 0700 /var/lib/keelscale || return 1
+    checkpath --directory --mode 0700 /var/run/keelscale || return 1
+    checkpath --file --mode 0600 /var/log/keelscaled.log || return 1
     if [ -f /var/log/keelscaled.log ] && [ ! -L /var/log/keelscaled.log ] && [ "$(wc -c < /var/log/keelscaled.log)" -gt 10485760 ]; then
         (
             umask 077
             tmp=$(mktemp /var/log/keelscaled.log.XXXXXX) && \
                 tail -c 2097152 /var/log/keelscaled.log > "$tmp" && \
                 chmod 0600 "$tmp" && \
+                [ ! -L /var/log/keelscaled.log ] && \
                 mv -f "$tmp" /var/log/keelscaled.log || rm -f "${tmp:-}"
         )
     fi

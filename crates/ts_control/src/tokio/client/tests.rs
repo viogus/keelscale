@@ -1763,4 +1763,20 @@ mod watchdog_reconnect_tests {
             "actual opening netmap frame must carry new_map_session = true"
         );
     }
+
+    #[test]
+    fn l01_is_ping_only_frame_rejects_other_fields() {
+        let mut u = StateUpdate {
+            ping: Some(
+                serde_json::from_value(serde_json::json!({
+                    "URL": "https://control.example.com/machine/ping-response?id=1"
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(is_ping_only_frame(&u));
+        u.session_handle = Some("sess-1".to_owned());
+        assert!(!is_ping_only_frame(&u));
+    }
 }

@@ -35,7 +35,10 @@ const EXIT_SWITCH_RATIO_PCT: u64 = 75;
 /// Whether `node` advertises an approved exit default route (`0.0.0.0/0` or `::/0`) and is not
 /// expired or explicitly offline.
 pub fn is_eligible_exit_peer(node: &Node) -> bool {
-    !node.expired && node.online != Some(false) && node.advertises_exit_v4()
+    !node.expired
+        && !node.unsigned_peer_api_only
+        && node.online != Some(false)
+        && node.advertises_exit_v4()
 }
 
 fn score_candidate(

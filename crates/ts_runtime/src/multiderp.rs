@@ -402,6 +402,7 @@ impl Multiderp {
                 peer_db
                     .as_ref()
                     .and_then(|db| db.get(&id))
+                    .filter(|(_, node)| !node.expired)
                     .and_then(|(_, node)| node.derp_region)
                     .or_else(|| observed.get(&id).copied())
             },

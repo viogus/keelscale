@@ -46,7 +46,7 @@ where
         return None;
     }
 
-    unreachable!()
+    node.get_prefix_exact(BaseIndex::new(1))
 }
 
 /// Lookup the route entry (if any) that covers `addr`.
@@ -62,6 +62,7 @@ where
 
     let mut stack =
         heapless::Vec::<(&dyn PrefixReadOps<T = N::T>, u8), { iptrie::MAX_DEPTH }>::new();
+    let mut exhausted_path = true;
 
     for &octet in util::ip_octets(&addr) {
         stack
@@ -70,6 +71,7 @@ where
             .expect("stack fits MAX_DEPTH");
 
         let Some(child) = node.get_child(octet) else {
+            exhausted_path = false;
             break;
         };
 
@@ -81,9 +83,14 @@ where
                     return Some(value);
                 }
 
+                exhausted_path = false;
                 break;
             }
         }
+    }
+
+    if exhausted_path && let Some(val) = node.get_prefix_exact(BaseIndex::new(1)) {
+        return Some(val);
     }
 
     let mut pfx_iter_state = None;
@@ -112,6 +119,7 @@ where
     N: StrideOps,
 {
     let mut iter = LookupIter::default();
+    let mut exhausted_path = true;
 
     for &octet in util::ip_octets(&addr) {
         iter.stack
@@ -120,6 +128,7 @@ where
             .expect("stack fits MAX_DEPTH");
 
         let Some(child) = node.get_child(octet) else {
+            exhausted_path = false;
             break;
         };
 
@@ -127,15 +136,21 @@ where
             Child::Path(n) => node = n,
             Child::Fringe(val) => {
                 iter.value = Some(val);
+                exhausted_path = false;
                 break;
             }
             Child::Leaf { prefix, value } => {
                 if prefix.contains(&addr) {
                     iter.value = Some(value);
                 }
+                exhausted_path = false;
                 break;
             }
         }
+    }
+
+    if exhausted_path && iter.value.is_none() {
+        iter.value = node.get_prefix_exact(BaseIndex::new(1));
     }
 
     iter
@@ -161,9 +176,11 @@ where
     let mut stack = heapless::Vec::<(&N, u8, usize), { iptrie::MAX_DEPTH }>::new();
 
     let (last_octet_plus_one, last_bits) = util::stride_count_and_overflow(&prefix);
+    let mut exhausted_path = true;
 
     for (depth, &octet) in util::ip_octets(&prefix.addr()).iter().enumerate() {
         if depth > last_octet_plus_one {
+            exhausted_path = false;
             break;
         }
 
@@ -173,6 +190,7 @@ where
             .expect("stack fits MAX_DEPTH");
 
         let Some(child) = node.get_child(octet) else {
+            exhausted_path = false;
             break;
         };
 
@@ -195,6 +213,7 @@ where
                 if leaf_prefix.prefix_len() > prefix.prefix_len()
                     || !leaf_prefix.contains(&prefix.addr())
                 {
+                    exhausted_path = false;
                     break;
                 }
 
@@ -203,6 +222,7 @@ where
             Child::Fringe(val) => {
                 let fringe_prefix_len = (depth + 1) << 3;
                 if fringe_prefix_len > prefix.prefix_len() as usize {
+                    exhausted_path = false;
                     break;
                 }
 
@@ -211,6 +231,13 @@ where
                 return Some((fringe_prefix, val));
             }
         }
+    }
+
+    if exhausted_path
+        && last_octet_plus_one == util::ip_octets(&prefix.addr()).len()
+        && let Some(val) = node.get_prefix_exact(BaseIndex::new(1))
+    {
+        return Some((prefix, val));
     }
 
     while let Some((node, octet, depth)) = stack.pop() {

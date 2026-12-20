@@ -384,6 +384,7 @@ impl ControlState {
             stream_cancels: BTreeMap::new(),
             map_update_buckets: HashMap::new(),
             durable_map_persist_bucket: None,
+            machine_durable_persist_buckets: HashMap::new(),
             register_machine_buckets: HashMap::new(),
             register_bk_buckets: HashMap::new(),
             last_single_node_rev: None,
@@ -910,6 +911,8 @@ impl ControlState {
     async fn yield_for_pending_reload(&self) {
         while self.pending_reloads.load(Ordering::Acquire) > 0 {
             let notified = self.reload_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.pending_reloads.load(Ordering::Acquire) == 0 {
                 break;
             }
@@ -1400,6 +1403,7 @@ impl ControlState {
                             &self.rev_tx,
                             &self.auth_keys_notify,
                             now,
+                            Some(existing_id),
                         );
                         if let Err(msg) = check_dyn_active_quotas(
                             &guard,
@@ -1501,6 +1505,18 @@ impl ControlState {
                 }
             }
             if self.state_path.is_some() && (durable_changed || cross_key_evict.is_some()) {
+                if !unexpired
+                    && cross_key_evict.is_none()
+                    && !cand.is_static
+                    && !guard.allow_durable_persist(client_machine_key, Instant::now())
+                {
+                    return (
+                        WireRegisterResponse::rejected(
+                            "per-machine durable register rate limit exceeded",
+                        ),
+                        false,
+                    );
+                }
                 let Ok(reacquired) = self.persist_override_with_rollback(
                     guard,
                     Some(existing_id),
@@ -1617,6 +1633,7 @@ impl ControlState {
                     &self.rev_tx,
                     &self.auth_keys_notify,
                     now,
+                    Some(existing_id),
                 );
                 if let Err(msg) = check_dyn_active_quotas(
                     &guard,
@@ -1742,7 +1759,13 @@ impl ControlState {
 
         // Reap any unstreamed `ephemeral: true` dynamic registrations older than 60s before
         // enforcing dynamic node capacity or IPv4 pool limits (`H-4b`).
-        reap_and_sync_unstreamed_ephemerals(&mut guard, &self.rev_tx, &self.auth_keys_notify, now);
+        reap_and_sync_unstreamed_ephemerals(
+            &mut guard,
+            &self.rev_tx,
+            &self.auth_keys_notify,
+            now,
+            None,
+        );
 
         if let Err(msg) = check_dyn_active_quotas(
             &guard,
@@ -2033,6 +2056,12 @@ impl ControlState {
             }
         }
         if self.state_path.is_some() && durable_changed {
+            if !rate_prechecked
+                && !cand.is_static
+                && !guard.allow_durable_persist(client_machine_key, Instant::now())
+            {
+                return Err(MapReject::RateLimited);
+            }
             let Ok(reacquired) =
                 self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
             else {
@@ -2198,6 +2227,12 @@ impl ControlState {
         }
 
         if self.state_path.is_some() && durable_changed {
+            if !rate_prechecked
+                && !cand.is_static
+                && !guard.allow_durable_persist(client_machine_key, Instant::now())
+            {
+                return Err(MapReject::RateLimited);
+            }
             let Ok(reacquired) =
                 self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
             else {

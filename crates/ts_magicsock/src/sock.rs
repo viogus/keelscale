@@ -347,7 +347,7 @@ pub struct MagicSock {
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_known_sender_buckets: Mutex<Box<[(u64, Instant); 64]>>,
+    udp_pre_aead_known_sender_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
@@ -499,7 +499,7 @@ impl MagicSock {
             udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
-            udp_pre_aead_known_sender_buckets: Mutex::new(Box::new([(4_096_000, now_init); 64])),
+            udp_pre_aead_known_sender_buckets: Mutex::new(Box::new([(4_096_000, now_init); 1024])),
             udp_pre_aead_sender_buckets: Mutex::default(),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
@@ -1583,9 +1583,7 @@ impl MagicSock {
             let mut other_claims = std::collections::HashSet::new();
             for &ep in &learned.accepted {
                 if paths.iter().any(|(&other, pp)| {
-                    other != peer
-                        && (pp.best_addr(now) == Some(ep)
-                            || pp.has_verified_or_netmap_candidate(ep))
+                    other != peer && (pp.best_addr(now) == Some(ep) || pp.has_candidate(ep))
                 }) {
                     other_claims.insert(ep);
                 }
@@ -1751,7 +1749,9 @@ impl MagicSock {
             let mut other_claims = std::collections::HashSet::new();
             for &ep in &eps {
                 if paths.iter().any(|(&other, pp)| {
-                    other != peer && (pp.best_addr(now) == Some(ep) || pp.has_netmap_candidate(ep))
+                    other != peer
+                        && (pp.best_addr(now) == Some(ep)
+                            || pp.has_verified_or_netmap_candidate(ep))
                 }) {
                     other_claims.insert(ep);
                 }

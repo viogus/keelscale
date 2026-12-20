@@ -30,18 +30,29 @@ pub struct DstMatchLookup {
     /// Resolve ports to all matching dstport rule IDs.
     ports: PortTrie<DstMatchBitset>,
 
-    /// Lookup from [`DstMatch`] to the set of relevant `DstMatchId`s.
-    dstmatch_ids: HashMap<DstMatch, DstMatchBitset>,
+    /// Lookup from `(RuleId, DstMatch)` to its `DstMatchId` (`O(1)`).
+    dstmatch_ids: HashMap<(RuleId, DstMatch), DstMatchId>,
 
     /// Mapping from `DstMatchId` to `RuleId`.
     dstmatch_id_to_rule_id: Vec<Option<RuleId>>,
 
     /// `DstMatchId`s that are currently unused and should be allocated first.
     freelist: DstMatchBitset,
+
+    /// Cumulative allocated `u64` words across `dsts` and `ports` bitsets.
+    bitset_words: usize,
 }
 
 impl DstMatchLookup {
+    #[inline]
+    pub fn bitset_words(&self) -> usize {
+        self.bitset_words
+    }
+
     pub fn insert(&mut self, rule: RuleId, dst: DstMatch) {
+        if dst.ips.is_empty() {
+            return;
+        }
         let allocated_id = self.lookup_dstmatch_id(rule, &dst);
 
         let id: DstMatchId = if let Some(allocated_id) = allocated_id {
@@ -51,7 +62,7 @@ impl DstMatchLookup {
             // There is an id in the freelist: use it.
             _ = self.dstmatch_id_to_rule_id[free].insert(rule);
 
-            self.dstmatch_ids.entry(dst.clone()).or_default().set(free);
+            self.dstmatch_ids.insert((rule, dst.clone()), free);
 
             free
         } else {
@@ -59,43 +70,59 @@ impl DstMatchLookup {
             let idx = self.dstmatch_id_to_rule_id.len();
             self.dstmatch_id_to_rule_id.push(Some(rule));
 
-            self.dstmatch_ids.entry(dst.clone()).or_default().set(idx);
+            self.dstmatch_ids.insert((rule, dst.clone()), idx);
 
             idx
         };
 
+        let mut word_delta: isize = 0;
         for &pfx in &dst.ips {
             self.dsts.modify(pfx, |val| {
                 if let Some(val) = val {
+                    let before = val.allocated_words() as isize;
                     val.set(id);
+                    word_delta += val.allocated_words() as isize - before;
                     ts_bart::RouteModification::Noop
                 } else {
-                    ts_bart::RouteModification::Insert(DynBitset::empty().with_bit(id))
+                    let bs = DynBitset::empty().with_bit(id);
+                    word_delta += bs.allocated_words() as isize;
+                    ts_bart::RouteModification::Insert(bs)
                 }
             });
         }
 
         self.ports.modify(dst.ports, &mut |bitset| {
             if let Some(bitset) = bitset {
+                let before = bitset.allocated_words() as isize;
                 bitset.set(id);
+                word_delta += bitset.allocated_words() as isize - before;
                 ts_bart::RouteModification::Noop
             } else {
-                ts_bart::RouteModification::Insert(DynBitset::empty().with_bit(id))
+                let bs = DynBitset::empty().with_bit(id);
+                word_delta += bs.allocated_words() as isize;
+                ts_bart::RouteModification::Insert(bs)
             }
         });
 
+        self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
         self.compact();
     }
 
     pub fn remove(&mut self, rule: RuleId, dst: &DstMatch) {
+        if dst.ips.is_empty() {
+            return;
+        }
         let Some(dst_port_id) = self.lookup_dstmatch_id(rule, dst) else {
             return;
         };
 
+        let mut word_delta: isize = 0;
         for &pfx in &dst.ips {
             self.dsts.modify(pfx, |x| {
                 if let Some(x) = x {
+                    let before = x.allocated_words() as isize;
                     x.clear(dst_port_id);
+                    word_delta += x.allocated_words() as isize - before;
 
                     if x.is_empty() {
                         return ts_bart::RouteModification::Remove;
@@ -111,7 +138,9 @@ impl DstMatchLookup {
                 return ts_bart::RouteModification::Noop;
             };
 
+            let before = bitset.allocated_words() as isize;
             bitset.clear(dst_port_id);
+            word_delta += bitset.allocated_words() as isize - before;
             if bitset.is_empty() {
                 ts_bart::RouteModification::Remove
             } else {
@@ -119,12 +148,9 @@ impl DstMatchLookup {
             }
         });
 
-        if let Some(entry) = self.dstmatch_ids.get_mut(dst) {
-            entry.clear(dst_port_id);
-            if entry.is_empty() {
-                self.dstmatch_ids.remove(dst);
-            }
-        } else {
+        self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
+
+        if self.dstmatch_ids.remove(&(rule, dst.clone())).is_none() {
             debug_assert!(false, "dstmatch_ids missing entry for removed dst");
         }
 
@@ -152,13 +178,11 @@ impl DstMatchLookup {
         self.dstmatch_ids.clear();
         self.dsts.clear();
         self.dstmatch_id_to_rule_id.clear();
+        self.bitset_words = 0;
     }
 
     fn lookup_dstmatch_id(&self, rule: RuleId, dst: &DstMatch) -> Option<DstMatchId> {
-        self.dstmatch_ids.get(dst).and_then(|ids| {
-            ids.bits()
-                .find(|&id| self.dstmatch_id_to_rule_id[id].is_some_and(|r| r == rule))
-        })
+        self.dstmatch_ids.get(&(rule, dst.clone())).copied()
     }
 
     pub fn lookup(&self, dst: &IpAddr, port: u16) -> DynBitset {
@@ -389,7 +413,7 @@ pub mod test {
 
         fn dummy_match(n: u16) -> DstMatch {
             DstMatch {
-                ips: vec![],
+                ips: vec!["10.0.0.0/8".parse().unwrap()],
                 ports: 0..=n,
             }
         }

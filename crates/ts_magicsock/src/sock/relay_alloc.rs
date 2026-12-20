@@ -131,6 +131,29 @@ impl MagicSock {
         *lock(&self.relay_server) = server;
     }
 
+    /// All non-loopback, non-unspecified local interface IPs (regardless of
+    /// `allow_private_relay_addrs`) used to reject relay self-loopback datagrams (`[M-07]`).
+    pub fn local_non_loopback_ips(&self) -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        for ep in self.self_endpoints() {
+            let ip = ep.addr.ip().to_canonical();
+            let usable = match ip {
+                IpAddr::V4(v4) => {
+                    !v4.is_loopback()
+                        && !v4.is_link_local()
+                        && !v4.is_unspecified()
+                        && !v4.is_multicast()
+                        && !v4.is_broadcast()
+                }
+                IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
+            };
+            if usable && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
     /// Return the currently attached [`UdpRelayServer`], if any.
     pub fn relay_server(&self) -> Option<Arc<UdpRelayServer>> {
         lock(&self.relay_server).clone()

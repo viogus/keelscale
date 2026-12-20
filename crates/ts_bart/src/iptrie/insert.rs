@@ -114,5 +114,5 @@ where
         node = next;
     }
 
-    None
+    node.insert_prefix(BaseIndex::new(1), val)
 }

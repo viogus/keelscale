@@ -25,7 +25,11 @@ pub fn apply_update(
     } else if let Some(ruleset) = packet_filter {
         // These would be processed _before_ the clear according to the go docs, so
         // don't even bother in that case.
-        storage.insert(crate::DEFAULT_RULESET_NAME, ruleset);
+        if ruleset.is_empty() {
+            storage.remove(crate::DEFAULT_RULESET_NAME);
+        } else {
+            storage.insert(crate::DEFAULT_RULESET_NAME, ruleset);
+        }
     }
 
     let packet_filters = packet_filters.filter(|(k, v)| {
@@ -50,4 +54,52 @@ pub fn apply_update(
             }
         }
     }
+}
+
+/// Like [`apply_update`], returning `false` (clearing `storage`) if inserting any ruleset exceeds
+/// `max_words` (`[H-02]`).
+pub fn try_apply_update(
+    storage: &mut dyn FilterStorage,
+    packet_filter: Option<crate::Ruleset>,
+    clear_storage: bool,
+    packet_filters: &mut dyn Iterator<Item = (&str, Option<crate::Ruleset>)>,
+    max_words: usize,
+) -> bool {
+    if clear_storage {
+        storage.clear();
+    } else if let Some(ruleset) = packet_filter {
+        if ruleset.is_empty() {
+            storage.remove(crate::DEFAULT_RULESET_NAME);
+        } else {
+            let mut it = ruleset.into_iter();
+            if !storage.try_insert_dyn(crate::DEFAULT_RULESET_NAME, &mut it, max_words) {
+                storage.clear();
+                return false;
+            }
+        }
+    }
+
+    let packet_filters = packet_filters.filter(|(k, v)| {
+        let is_clear_rule = *k == crate::CLEAR_MAP_KEY && v.is_none();
+        !is_clear_rule
+    });
+
+    for (ruleset_name, ruleset) in packet_filters {
+        match ruleset {
+            None => {
+                storage.remove(ruleset_name);
+            }
+            Some(ruleset) if ruleset.is_empty() => {
+                storage.remove(ruleset_name);
+            }
+            Some(ruleset) => {
+                let mut it = ruleset.into_iter();
+                if !storage.try_insert_dyn(ruleset_name, &mut it, max_words) {
+                    storage.clear();
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }

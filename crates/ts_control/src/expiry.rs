@@ -124,9 +124,10 @@ pub struct ExpiryManager {
     /// that differs by more than [`MIN_CLOCK_DELTA_SECS`].
     clock_delta: TimeDelta,
 
-    /// Highest accepted `(control_time, local_now)` anchor used to reject large backward jumps
-    /// (`[H-02]`) so a compromised control plane cannot disable expiry or resurrect expired peers.
-    control_time_anchor: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Highest accepted `(control_time, local_now, mono_now)` anchor used to reject large backward
+    /// jumps (`[H-02]`, `[H-03]`) using monotonic elapsed time so wall-clock NTP jumps cannot skew
+    /// or rewind expiry checks.
+    control_time_anchor: Option<(DateTime<Utc>, DateTime<Utc>, std::time::Instant)>,
 }
 
 impl ExpiryManager {
@@ -160,18 +161,20 @@ impl ExpiryManager {
         }
         const MAX_BACKWARD_SKEW_SECS: i64 = 600;
         let max_backward = TimeDelta::seconds(MAX_BACKWARD_SKEW_SECS);
+        let mono_now = std::time::Instant::now();
         let is_correction_to_local = local_now >= flag_expired_peers_epoch()
             && (control_time - local_now).abs() <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS);
-        let mut advance_anchor = is_correction_to_local || self.control_time_anchor.is_none();
-        if !is_correction_to_local && let Some((prev_ct, prev_local)) = self.control_time_anchor {
-            let elapsed = (local_now - prev_local).max(TimeDelta::zero());
+        let mut advance_anchor = self.control_time_anchor.is_none();
+        if let Some((prev_ct, prev_local, prev_mono)) = self.control_time_anchor {
+            let elapsed = TimeDelta::from_std(mono_now.saturating_duration_since(prev_mono))
+                .unwrap_or(TimeDelta::zero());
             let expected_now = prev_ct
                 .checked_add_signed(elapsed)
                 .unwrap_or(DateTime::<Utc>::MAX_UTC);
             let expected_min = expected_now
                 .checked_sub_signed(max_backward)
                 .unwrap_or(flag_expired_peers_epoch());
-            if control_time < expected_min {
+            if !is_correction_to_local && control_time < expected_min {
                 tracing::warn!(
                     %control_time,
                     %expected_min,
@@ -179,12 +182,27 @@ impl ExpiryManager {
                 );
                 return self.clock_delta;
             }
-            if control_time > expected_now {
+            if is_correction_to_local && control_time < expected_min {
+                // Only permit `is_correction_to_local` to lower the anchor if control agreed with
+                // `local_now` and we previously held a *forward* skewed `clock_delta` (not when
+                // local time itself was pushed backwards).
+                if self.clock_delta <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS)
+                    || local_now < prev_local
+                {
+                    tracing::warn!(
+                        %control_time,
+                        %expected_min,
+                        "ignoring backward local-correction MapResponse.ControlTime"
+                    );
+                    return self.clock_delta;
+                }
+                advance_anchor = true;
+            } else if control_time > expected_now {
                 advance_anchor = true;
             }
         }
         if advance_anchor {
-            self.control_time_anchor = Some((control_time, local_now));
+            self.control_time_anchor = Some((control_time, local_now, mono_now));
         }
         let delta = control_time - local_now;
         self.clock_delta = if delta.abs() > TimeDelta::seconds(MIN_CLOCK_DELTA_SECS) {
@@ -272,35 +290,60 @@ impl ExpiryManager {
             .node_key_expiry
             .is_none_or(|expiry| expiry > control_now)
         {
-            if let Some(expiry) = peer.node_key_expiry
-                && let Some(pristine) = self.previously_expired.get(&peer.stable_id)
-                && pristine
-                    .expired_at_expiry
-                    .is_some_and(|old_exp| expiry > old_exp)
-                && peer.node_key == ts_keys::node_public_with_bad_old_prefix(pristine.node_key)
-            {
-                let pristine = self
-                    .previously_expired
-                    .remove(&peer.stable_id)
-                    .expect("checked present");
-                let mut peer = peer.clone();
-                peer.node_key = pristine.node_key;
-                peer.expired = false;
-                if peer.underlay_addresses.is_empty() {
-                    peer.underlay_addresses = pristine.underlay_addresses;
+            if let Some(pristine) = self.previously_expired.get(&peer.stable_id) {
+                let broken_pristine = ts_keys::node_public_with_bad_old_prefix(pristine.node_key);
+                if peer.node_key != pristine.node_key && peer.node_key != broken_pristine {
+                    // Peer rotated to a genuinely new NodePublicKey: drop stale memo.
+                    self.previously_expired.remove(&peer.stable_id);
+                } else {
+                    let extended = match (peer.node_key_expiry, pristine.expired_at_expiry) {
+                        (Some(exp), Some(old_exp)) => {
+                            exp > old_exp
+                                && exp > control_now
+                                && (!peer.expired || peer.node_key == broken_pristine)
+                        }
+                        (Some(exp), None) => !peer.expired && exp > control_now,
+                        (None, _) => !peer.expired,
+                    };
+                    if extended {
+                        let pristine = self
+                            .previously_expired
+                            .remove(&peer.stable_id)
+                            .expect("checked present");
+                        let mut peer = peer.clone();
+                        peer.node_key = pristine.node_key;
+                        peer.expired = false;
+                        if peer.underlay_addresses.is_empty() {
+                            peer.underlay_addresses = pristine.underlay_addresses;
+                        }
+                        if peer.derp_region.is_none() {
+                            peer.derp_region = pristine.derp_region;
+                        }
+                        return Some(FlaggedPeer {
+                            peer,
+                            first_transition: true,
+                        });
+                    }
+                    // Same key without a valid expiry extension (e.g. control restating an
+                    // expired peer during a <=599s backward ControlTime step): keep the memo and
+                    // keep the peer expired/sanitized (`[H-03]`).
+                    if peer.expired
+                        && peer.underlay_addresses.is_empty()
+                        && peer.derp_region.is_none()
+                        && peer.node_key == broken_pristine
+                    {
+                        return None;
+                    }
+                    let mut sanitized = peer.clone();
+                    sanitized.expired = true;
+                    sanitized.underlay_addresses.clear();
+                    sanitized.derp_region = None;
+                    sanitized.node_key = broken_pristine;
+                    return Some(FlaggedPeer {
+                        peer: sanitized,
+                        first_transition: false,
+                    });
                 }
-                if peer.derp_region.is_none() {
-                    peer.derp_region = pristine.derp_region;
-                }
-                return Some(FlaggedPeer {
-                    peer,
-                    first_transition: true,
-                });
-            }
-            if let Some(pristine) = self.previously_expired.get(&peer.stable_id)
-                && peer.node_key != ts_keys::node_public_with_bad_old_prefix(pristine.node_key)
-            {
-                self.previously_expired.remove(&peer.stable_id);
             }
             if !peer.expired {
                 return None;

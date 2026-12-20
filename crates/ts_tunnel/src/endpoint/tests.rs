@@ -58,6 +58,11 @@ fn bare_endpoint_state() -> EndpointState {
         unattributed_under_load_refill: None,
         unattributed_init_mt: 32_000,
         unattributed_init_refill: None,
+        unattributed_replay_init_mt: 16_000,
+        unattributed_replay_init_refill: None,
+        recent_init_mac1s: Box::new([[0u8; 16]; 128]),
+        recent_init_mac1_pos: 0,
+        recent_init_mac1_len: 0,
         my_key,
         ids: IdMap::default(),
         timestamps: Default::default(),
@@ -3095,9 +3100,21 @@ fn h05_cross_peer_bad_init_throttles_origin_without_starving_victim() {
     bytes[96] ^= 0xff; // corrupt timestamp_sealed ciphertext
     let _ = MACSender::new(&r_static.public).write_macs(bytes);
 
-    for _ in 0..24 {
+    for i in 0..24 {
         let out = r_ep.recv_from(Some(r_peer_m), [forged.clone()]);
-        assert!(!out.to_peers.contains_key(&r_peer_m));
+        if i < 16 {
+            assert!(!out.to_peers.contains_key(&r_peer_m));
+        } else {
+            let replies = out
+                .to_peers
+                .get(&r_peer_m)
+                .expect("exhausted origin must receive CookieReply challenge pre-DH");
+            assert!(
+                replies
+                    .iter()
+                    .all(|p| matches!(Message::try_from(p.as_ref()), Ok(Message::CookieReply(_))))
+            );
+        }
         assert!(!out.to_peers.contains_key(&r_peer_v));
     }
     assert!(
@@ -3127,4 +3144,42 @@ fn h05_cross_peer_bad_init_throttles_origin_without_starving_victim() {
         Some(1),
         "victim V must not be starved by M's cross-peer forged initiations"
     );
+}
+
+#[test]
+fn h10_h11_h12_replay_cookie_challenge_and_bad_resp_gates() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+    let init = first_initiation(&mut a_ep, a_peer);
+    let Ok(Message::HandshakeInitiation(init_ref)) = Message::try_from(init[0].as_ref()) else {
+        panic!("expected HandshakeInitiation");
+    };
+    let mac1 = init_ref.mac1;
+    let first_resp = b_ep.recv_from(Some(b_peer), init.clone());
+    assert_eq!(first_resp.to_peers.get(&b_peer).map(Vec::len), Some(1));
+    assert!(b_ep.state.seen_init_mac1(&mac1));
+    // Replaying exact initiation is dropped pre-DH without loading or answering.
+    let replay_resp = b_ep.recv_from(Some(b_peer), init);
+    assert!(replay_resp.to_peers.is_empty());
+
+    // Exhaust bad-resp tokens on A for B and verify a forged response triggers CookieReply pre-DH.
+    let mut forged_resp = first_resp.to_peers.get(&b_peer).unwrap()[0].clone();
+    forged_resp.as_mut()[48] ^= 0xff;
+    let _ = MACSender::new(&a_static.public).write_macs(forged_resp.as_mut());
+    for i in 0..17 {
+        let res = a_ep.recv_from(Some(a_peer), [forged_resp.clone()]);
+        if i == 16 {
+            let replies = res
+                .to_peers
+                .get(&a_peer)
+                .expect("must emit CookieReply once unverified bad-resp exhausted");
+            assert!(matches!(
+                Message::try_from(replies[0].as_ref()),
+                Ok(Message::CookieReply(_))
+            ));
+        } else {
+            assert!(res.to_peers.is_empty());
+        }
+    }
 }

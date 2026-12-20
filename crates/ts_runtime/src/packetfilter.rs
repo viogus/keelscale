@@ -30,9 +30,15 @@ pub struct PacketfilterUpdater {
     /// [`MAX_TOTAL_DST_MATCHES`], or `retain_cap_grants` budgets so the filter fails closed under
     /// [`ts_packetfilter::LockdownFilter`].
     filter_limit_exceeded: bool,
-    /// Sticky overflow latches so subsequent peer/address deltas cannot clear lockdown (`[H-03]`).
+    /// Sticky overflow latches so subsequent peer/address deltas cannot clear lockdown (`[H-03]`, `[H-16]`).
     pf_overflow_latched: bool,
     grants_overflow_latched: bool,
+    /// Whether at least one bounded `packetfilter` update has been received since start (`[M-12]`).
+    has_received_filter: bool,
+    /// Whether named rulesets existed prior to overflow so incremental deltas without `"*": null`
+    /// cannot clear `*_overflow_latched` (`[H-16]`).
+    had_named_pf: bool,
+    had_named_grants: bool,
     /// This node's own host addresses (tailnet IPv4/IPv6 + MagicDNS + VIP-service addresses), from
     /// the latest netmap self node — the destinations shields-up ([`Env::block_incoming`]) denies.
     /// Empty until the first netmap carrying a self node.
@@ -141,6 +147,9 @@ impl Actor for PacketfilterUpdater {
             filter_limit_exceeded: false,
             pf_overflow_latched: false,
             grants_overflow_latched: false,
+            has_received_filter: false,
+            had_named_pf: false,
+            had_named_grants: false,
             self_addrs: Vec::new(),
             cap_grants_tx,
             live_filter_tx,
@@ -160,7 +169,8 @@ impl PacketfilterUpdater {
     /// none of it is installed and [`LockdownFilter`](ts_packetfilter::LockdownFilter) rejects all
     /// inbound traffic wholesale (including TCP/ICMP/fragment carve-outs).
     fn published_filter(&self) -> PacketFilterState {
-        if self.unlocked_nodes_permitted || self.filter_limit_exceeded {
+        if !self.has_received_filter || self.unlocked_nodes_permitted || self.filter_limit_exceeded
+        {
             self.wrap_for_publication(ts_packetfilter::LockdownFilter)
         } else {
             self.wrap_for_publication(self.pf_state.clone())
@@ -476,14 +486,29 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         }
 
         // Apply incremental CapGrant updates per ruleset before judging Tailnet-Lock state.
+        let sibling_overflow_blocks_pf =
+            state_update.cap_grants_overflow && state_update.packetfilter.is_some();
         let mut grants_changed = false;
         if state_update.cap_grants_overflow {
             self.cap_grants_state.clear();
             self.grants_overflow_latched = true;
             grants_changed = true;
-        } else if let Some((base_grants, named_grants)) = &state_update.cap_grants {
-            let mut next_grants =
-                if ts_packetfilter::serde_state::should_clear_storage(named_grants) {
+        } else if !state_update.packetfilter_overflow
+            && let Some((base_grants, named_grants)) = &state_update.cap_grants
+        {
+            let is_full_grant_reset =
+                ts_packetfilter::serde_state::should_clear_storage(named_grants)
+                    || (!self.had_named_grants && base_grants.is_some() && named_grants.is_empty());
+            if self.grants_overflow_latched && !is_full_grant_reset {
+                // Keep lockdown latched until control sends a full reset (`"*": null`, or a
+                // base-only update when no named rulesets were ever present) (`[H-16]`).
+                self.cap_grants_state.clear();
+                self.grants_overflow_latched = true;
+                grants_changed = true;
+            } else {
+                let clears_grants =
+                    ts_packetfilter::serde_state::should_clear_storage(named_grants);
+                let mut next_grants = if clears_grants {
                     BTreeMap::new()
                 } else {
                     let mut map = self.cap_grants_state.clone();
@@ -499,42 +524,59 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                     }
                     map
                 };
-            for (name, opt_grants) in named_grants {
-                if name == ts_packetfilter::CLEAR_MAP_KEY && opt_grants.is_none() {
-                    continue;
+                for (name, opt_grants) in named_grants {
+                    if name == ts_packetfilter::CLEAR_MAP_KEY && opt_grants.is_none() {
+                        continue;
+                    }
+                    match opt_grants {
+                        None => {
+                            next_grants.remove(name);
+                        }
+                        Some(grants) if grants.is_empty() => {
+                            next_grants.remove(name);
+                        }
+                        Some(grants) => {
+                            next_grants.insert(name.clone(), grants.clone());
+                        }
+                    }
                 }
-                match opt_grants {
-                    None => {
-                        next_grants.remove(name);
-                    }
-                    Some(grants) if grants.is_empty() => {
-                        next_grants.remove(name);
-                    }
-                    Some(grants) => {
-                        next_grants.insert(name.clone(), grants.clone());
-                    }
+                let grant_count: usize = next_grants.values().map(Vec::len).sum();
+                let src_items: usize = next_grants
+                    .values()
+                    .flatten()
+                    .map(|g| {
+                        g.src_pfxs
+                            .len()
+                            .saturating_add(g.src_node_caps.len())
+                            .saturating_add(g.dst_pfxs.len())
+                            .saturating_add(g.caps.len())
+                    })
+                    .sum();
+                let grant_bytes: usize = next_grants
+                    .values()
+                    .flatten()
+                    .map(ts_packetfilter::serde_state::estimate_cap_grant_bytes)
+                    .sum();
+                if next_grants.len() > MAX_NAMED_RULESETS + 1
+                    || grant_count > ts_packetfilter::serde_state::MAX_RETAINED_CAP_GRANTS
+                    || src_items > ts_packetfilter::serde_state::MAX_CAP_GRANT_SRC_ITEMS_TOTAL
+                    || grant_bytes > ts_packetfilter::serde_state::MAX_CAP_GRANT_BYTES_TOTAL
+                {
+                    self.cap_grants_state.clear();
+                    self.grants_overflow_latched = true;
+                } else {
+                    self.had_named_grants = if clears_grants {
+                        named_grants
+                            .iter()
+                            .any(|(k, v)| k != ts_packetfilter::CLEAR_MAP_KEY && v.is_some())
+                    } else {
+                        self.had_named_grants || !named_grants.is_empty()
+                    };
+                    self.cap_grants_state = next_grants;
+                    self.grants_overflow_latched = false;
                 }
+                grants_changed = true;
             }
-            let grant_count: usize = next_grants.values().map(Vec::len).sum();
-            let src_items: usize = next_grants
-                .values()
-                .flatten()
-                .map(|g| g.src_pfxs.len().saturating_add(g.src_node_caps.len()))
-                .sum();
-            if next_grants.len() > MAX_NAMED_RULESETS + 1
-                || grant_count > ts_packetfilter::serde_state::MAX_RETAINED_CAP_GRANTS
-                || src_items > ts_packetfilter::serde_state::MAX_CAP_GRANT_SRC_ITEMS_TOTAL
-            {
-                self.cap_grants_state.clear();
-                self.grants_overflow_latched = true;
-            } else {
-                // Retain up to MAX_NAMED_RULESETS + 1 keys when item counts are within budget so a
-                // 257-ruleset delta trips `filter_limit_exceeded` (LockdownFilter) and removing one
-                // ruleset recovers cleanly without wiping the whole map.
-                self.cap_grants_state = next_grants;
-                self.grants_overflow_latched = false;
-            }
-            grants_changed = true;
         }
 
         // Track the unlocked peers *before* judging the filter: a single response carries both, and
@@ -548,74 +590,93 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                 dsts = dsts.saturating_add(r.dst.len());
                 pfxs = pfxs
                     .saturating_add(r.src.pfxs.len())
+                    .saturating_add(r.src.caps.len())
                     .saturating_add(r.dst.iter().map(|d| d.ips.len()).sum());
             }
             (rules.len(), dsts, pfxs)
         };
-        let filter_changed = if state_update.packetfilter_overflow {
+        let filter_changed = if state_update.packetfilter_overflow || sibling_overflow_blocks_pf {
             ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
             self.pf_overflow_latched = true;
             true
         } else {
             match &state_update.packetfilter {
                 Some((pf_ruleset, pf_map)) => {
-                    // Pre-validate projected rulesets, total rules + grants, dst matches, and
-                    // expanded prefixes strictly BEFORE mutating `self.pf_state` (`[C-01]`, `[H-03]`).
                     let should_clear_pf =
                         ts_packetfilter::serde_state::should_clear_storage(pf_map);
-                    let mut projected: BTreeMap<String, (usize, usize, usize)> = if should_clear_pf
-                    {
-                        BTreeMap::new()
-                    } else {
-                        self.pf_state
-                            .iter_rulesets()
-                            .map(|(k, rules)| (k.to_owned(), ruleset_stats(rules)))
-                            .collect()
-                    };
-                    if !should_clear_pf && let Some(rules) = pf_ruleset {
-                        if rules.is_empty() {
-                            projected.remove(ts_packetfilter::DEFAULT_RULESET_NAME);
-                        } else {
-                            projected.insert(
-                                ts_packetfilter::DEFAULT_RULESET_NAME.to_owned(),
-                                ruleset_stats(rules),
-                            );
-                        }
-                    }
-                    for (k, v) in pf_map {
-                        if k == ts_packetfilter::CLEAR_MAP_KEY && v.is_none() {
-                            continue;
-                        }
-                        match v {
-                            None => {
-                                projected.remove(k.as_str());
-                            }
-                            Some(rules) if rules.is_empty() => {
-                                projected.remove(k.as_str());
-                            }
-                            Some(rules) => {
-                                projected.insert(k.clone(), ruleset_stats(rules));
-                            }
-                        }
-                    }
-                    let proj_rules: usize = projected.values().map(|(r, _, _)| *r).sum();
-                    let proj_dsts: usize = projected.values().map(|(_, d, _)| *d).sum();
-                    let proj_pfxs: usize = projected.values().map(|(_, _, p)| *p).sum();
-                    let total_grants: usize = self.cap_grants_state.values().map(Vec::len).sum();
-                    if projected.len() > MAX_NAMED_RULESETS + 1
-                        || proj_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES
-                        || proj_dsts > MAX_TOTAL_DST_MATCHES
-                        || proj_pfxs > ts_packetfilter::serde_state::MAX_EXPANDED_PF_PREFIXES_TOTAL
-                    {
+                    let is_full_pf_reset = should_clear_pf
+                        || (!self.had_named_pf && pf_ruleset.is_some() && pf_map.is_empty());
+                    if self.pf_overflow_latched && !is_full_pf_reset {
                         ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
                         self.pf_overflow_latched = true;
                     } else {
-                        ts_packetfilter::serde_state::apply_update(
-                            &mut self.pf_state,
-                            pf_ruleset.clone(),
-                            pf_map,
-                        );
-                        self.pf_overflow_latched = false;
+                        // Pre-validate projected rulesets, total rules + grants, dst matches, and
+                        // expanded prefixes strictly BEFORE mutating `self.pf_state` (`[C-01]`, `[H-03]`).
+                        let mut projected: BTreeMap<String, (usize, usize, usize)> =
+                            if should_clear_pf {
+                                BTreeMap::new()
+                            } else {
+                                self.pf_state
+                                    .iter_rulesets()
+                                    .map(|(k, rules)| (k.to_owned(), ruleset_stats(rules)))
+                                    .collect()
+                            };
+                        if !should_clear_pf && let Some(rules) = pf_ruleset {
+                            if rules.is_empty() {
+                                projected.remove(ts_packetfilter::DEFAULT_RULESET_NAME);
+                            } else {
+                                projected.insert(
+                                    ts_packetfilter::DEFAULT_RULESET_NAME.to_owned(),
+                                    ruleset_stats(rules),
+                                );
+                            }
+                        }
+                        for (k, v) in pf_map {
+                            if k == ts_packetfilter::CLEAR_MAP_KEY && v.is_none() {
+                                continue;
+                            }
+                            match v {
+                                None => {
+                                    projected.remove(k.as_str());
+                                }
+                                Some(rules) if rules.is_empty() => {
+                                    projected.remove(k.as_str());
+                                }
+                                Some(rules) => {
+                                    projected.insert(k.clone(), ruleset_stats(rules));
+                                }
+                            }
+                        }
+                        let proj_rules: usize = projected.values().map(|(r, _, _)| *r).sum();
+                        let proj_dsts: usize = projected.values().map(|(_, d, _)| *d).sum();
+                        let proj_pfxs: usize = projected.values().map(|(_, _, p)| *p).sum();
+                        let total_grants: usize =
+                            self.cap_grants_state.values().map(Vec::len).sum();
+                        if projected.len() > MAX_NAMED_RULESETS + 1
+                            || proj_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES
+                            || proj_dsts > MAX_TOTAL_DST_MATCHES
+                            || proj_pfxs
+                                > ts_packetfilter::serde_state::MAX_EXPANDED_PF_PREFIXES_TOTAL
+                            || !ts_packetfilter::serde_state::try_apply_update(
+                                &mut self.pf_state,
+                                pf_ruleset.clone(),
+                                pf_map,
+                                ts_packetfilter::bart::MAX_BART_BITSET_WORDS,
+                            )
+                        {
+                            ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
+                            self.pf_overflow_latched = true;
+                        } else {
+                            self.had_named_pf = if should_clear_pf {
+                                pf_map.iter().any(|(k, v)| {
+                                    k != ts_packetfilter::CLEAR_MAP_KEY && v.is_some()
+                                })
+                            } else {
+                                self.had_named_pf || !pf_map.is_empty()
+                            };
+                            self.pf_overflow_latched = false;
+                            self.has_received_filter = true;
+                        }
                     }
                     true
                 }

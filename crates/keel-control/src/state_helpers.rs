@@ -57,8 +57,11 @@ const MAP_UPDATE_BURST_MILLITOKENS: u64 = 16_000;
 const MAP_UPDATE_REFILL_PER_SEC: u64 = 4;
 const MAP_STREAM_OPEN_BURST_MILLITOKENS: u64 = 12_000;
 const MAP_STREAM_OPEN_REFILL_PER_SEC: u64 = 2;
-const DURABLE_MAP_PERSIST_BURST_MILLITOKENS: u64 = 64_000;
-const DURABLE_MAP_PERSIST_REFILL_PER_SEC: u64 = 32;
+const DURABLE_MAP_PERSIST_BURST_MILLITOKENS: u64 = 256_000;
+const DURABLE_MAP_PERSIST_REFILL_PER_SEC: u64 = 128;
+const MACHINE_DURABLE_PERSIST_BURST_MILLITOKENS: u64 = 16_000;
+const MACHINE_DURABLE_PERSIST_REFILL_PER_SEC: u64 = 8;
+const MAX_MACHINE_DURABLE_PERSIST_BUCKETS: usize = 4_096;
 const REGISTER_MACHINE_BURST_MILLITOKENS: u64 = 24_000;
 const REGISTER_MACHINE_REFILL_PER_SEC: u64 = 4;
 const REGISTER_BK_BURST_MILLITOKENS: u64 = 128_000;
@@ -261,6 +264,7 @@ pub(crate) struct InnerState {
     pub(crate) stream_cancels: BTreeMap<u64, (i64, watch::Sender<bool>)>,
     pub(crate) map_update_buckets: HashMap<i64, NodeMapRateBucket>,
     pub(crate) durable_map_persist_bucket: Option<SimpleRateBucket>,
+    pub(crate) machine_durable_persist_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_machine_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
     pub(crate) last_single_node_rev: Option<(u64, i64)>,
@@ -283,7 +287,42 @@ impl InnerState {
             .try_acquire_stream_open(now)
     }
 
-    pub(crate) fn allow_durable_map_persist(&mut self, now: Instant) -> bool {
+    pub(crate) fn allow_durable_persist(
+        &mut self,
+        client_mk: MachinePublicKey,
+        now: Instant,
+    ) -> bool {
+        if !self
+            .machine_durable_persist_buckets
+            .contains_key(&client_mk)
+            && self.machine_durable_persist_buckets.len() >= MAX_MACHINE_DURABLE_PERSIST_BUCKETS
+        {
+            self.machine_durable_persist_buckets
+                .retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
+            if self.machine_durable_persist_buckets.len() >= MAX_MACHINE_DURABLE_PERSIST_BUCKETS
+                && let Some(oldest_k) = self
+                    .machine_durable_persist_buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+            {
+                self.machine_durable_persist_buckets.remove(&oldest_k);
+            }
+        }
+        let m_ok = self
+            .machine_durable_persist_buckets
+            .entry(client_mk)
+            .or_insert_with(|| {
+                SimpleRateBucket::new(
+                    MACHINE_DURABLE_PERSIST_BURST_MILLITOKENS,
+                    MACHINE_DURABLE_PERSIST_REFILL_PER_SEC,
+                    now,
+                )
+            })
+            .try_acquire(now);
+        if !m_ok {
+            return false;
+        }
         self.durable_map_persist_bucket
             .get_or_insert_with(|| {
                 SimpleRateBucket::new(
@@ -726,13 +765,19 @@ pub(crate) fn select_expired_dyn_eviction(
 }
 
 /// Purge `ephemeral: true` dynamic nodes that registered via `/machine/register` and remained at
-/// zero open `/machine/map` streams for at least [`UNSTREAMED_EPHEMERAL_TTL_SECS`] (`60s`).
-pub(crate) fn reap_stale_unstreamed_ephemerals(inner: &mut InnerState, now: DateTime<Utc>) -> bool {
+/// zero open `/machine/map` streams for at least [`UNSTREAMED_EPHEMERAL_TTL_SECS`] (`60s`),
+/// optionally excluding `exclude_id` currently being renewed/rotated (`[H-05]`).
+pub(crate) fn reap_stale_unstreamed_ephemerals(
+    inner: &mut InnerState,
+    now: DateTime<Utc>,
+    exclude_id: Option<i64>,
+) -> bool {
     let stale: Vec<(i64, NodePublicKey)> = inner
         .nodes
         .values()
         .filter(|n| {
-            !n.is_static
+            Some(n.id) != exclude_id
+                && !n.is_static
                 && n.ephemeral
                 && n.active_stream_ids.is_empty()
                 && !n.persist_in_flight
@@ -759,6 +804,7 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
     if s.len() > max_bytes {
         let end = s.floor_char_boundary(max_bytes);
         s.truncate(end);
+        s.shrink_to_fit();
     }
 }
 
@@ -1229,8 +1275,9 @@ pub(crate) fn reap_and_sync_unstreamed_ephemerals(
     rev_tx: &watch::Sender<u64>,
     auth_keys_notify: &tokio::sync::Notify,
     now: DateTime<Utc>,
+    exclude_id: Option<i64>,
 ) {
-    if reap_stale_unstreamed_ephemerals(guard, now) {
+    if reap_stale_unstreamed_ephemerals(guard, now, exclude_id) {
         drop(recompute_derived(guard));
         bump_revision(guard, rev_tx);
         auth_keys_notify.notify_one();
@@ -1267,9 +1314,21 @@ pub(crate) fn try_apply_map_update_fast(
     if orig_rec.expired || !verify_machine_key(orig_rec, client_machine_key) {
         return FastMapOutcome::Done(Err(super::state::MapReject::Unauthorized));
     }
+    let now = Instant::now();
     if reload_in_flight || orig_rec.persist_in_flight {
+        let orig_is_durable = !orig_rec.is_static && !orig_rec.ephemeral;
+        if !guard.allow_map_mutation(node_id, now) {
+            return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+        }
+        if has_state_path
+            && req.read_only != Some(true)
+            && orig_is_durable
+            && !guard.allow_durable_persist(client_machine_key, now)
+        {
+            return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+        }
         return FastMapOutcome::NeedsPersistPath {
-            rate_prechecked: false,
+            rate_prechecked: true,
         };
     }
     let mut cand = orig_rec.clone();
@@ -1300,12 +1359,11 @@ pub(crate) fn try_apply_map_update_fast(
             durable_changed = true;
         }
     }
-    let now = Instant::now();
     if !guard.allow_map_mutation(node_id, now) {
         return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
     }
     if has_state_path && durable_changed {
-        if !cand.is_static && !guard.allow_durable_map_persist(now) {
+        if !cand.is_static && !guard.allow_durable_persist(client_machine_key, now) {
             return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
         }
         return FastMapOutcome::NeedsPersistPath {
@@ -1365,8 +1423,20 @@ pub(crate) fn try_open_map_session_fast(
         return FastMapOutcome::Done(Err(super::state::MapReject::TooManyStreams));
     }
     if reload_in_flight || orig_rec.persist_in_flight {
+        let now = Instant::now();
+        let orig_is_durable = !orig_rec.is_static && !orig_rec.ephemeral;
+        if !guard.allow_map_stream_open(node_id, now) {
+            return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+        }
+        if has_state_path
+            && req.read_only != Some(true)
+            && orig_is_durable
+            && !guard.allow_durable_persist(client_machine_key, now)
+        {
+            return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
+        }
         return FastMapOutcome::NeedsPersistPath {
-            rate_prechecked: false,
+            rate_prechecked: true,
         };
     }
     let mut cand = orig_rec.clone();
@@ -1402,7 +1472,7 @@ pub(crate) fn try_open_map_session_fast(
         return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
     }
     if has_state_path && durable_changed {
-        if !cand.is_static && !guard.allow_durable_map_persist(now) {
+        if !cand.is_static && !guard.allow_durable_persist(client_machine_key, now) {
             return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
         }
         return FastMapOutcome::NeedsPersistPath {
@@ -1551,6 +1621,14 @@ pub(crate) fn try_register_existing_fast(
         }
     }
     if has_state_path && durable_changed {
+        if !cand.is_static && !guard.allow_durable_persist(client_machine_key, Instant::now()) {
+            return Some((
+                super::wire::WireRegisterResponse::rejected(
+                    "per-machine durable register rate limit exceeded",
+                ),
+                false,
+            ));
+        }
         return None;
     }
     let (uid, login, display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
@@ -1661,7 +1739,7 @@ pub(crate) fn tick_ha_probes_inner(
     let utc_now = Utc::now();
     let probe_timeout = Duration::from_secs(guard.manifest.raw.ha_probe_timeout_secs);
 
-    let reaped_ephemerals = reap_stale_unstreamed_ephemerals(guard, utc_now);
+    let reaped_ephemerals = reap_stale_unstreamed_ephemerals(guard, utc_now, None);
     if reaped_ephemerals {
         drop(recompute_derived(guard));
         bump_revision(guard, rev_tx);

@@ -400,18 +400,20 @@ impl AsyncControlClient {
 
         tracing::info!("registered, starting netmap stream");
 
-        let (state_tx, state_rx) = broadcast::channel(32);
+        let (state_tx, state_rx) = broadcast::channel(256);
         let (command_tx, command_rx) = mpsc::channel(32);
         let (connected_tx, connected_rx) = watch::channel(false);
+        let lagged_notify = Arc::new(tokio::sync::Notify::new());
 
         tasks.spawn({
             let state_tx = state_tx.clone();
             let control_url = control_url.clone();
             let auth_key = reauth_auth_key.map(|k| zeroize::Zeroizing::new(k.to_owned()));
             let config = config.clone();
+            let lagged_notify = Arc::clone(&lagged_notify);
 
             async move {
-                run(
+                run_with_lag_notify(
                     state_tx,
                     command_rx,
                     control_url.clone(),
@@ -421,6 +423,7 @@ impl AsyncControlClient {
                     auth_url_tx,
                     connected_tx,
                     key_sinks,
+                    Some(lagged_notify),
                 )
                 .await
             }
@@ -434,7 +437,7 @@ impl AsyncControlClient {
                 connected_rx,
                 _tasks: tasks,
             },
-            netmap_stream(state_rx),
+            netmap_stream_with_lag_notify(state_rx, Some(lagged_notify)),
         ))
     }
 
@@ -687,6 +690,32 @@ fn is_ping_only_frame(u: &StateUpdate) -> bool {
         && u.peer_patches.is_empty()
         && u.user_profiles.is_empty()
         && u.packetfilter.is_none()
+        && u.cap_grants.is_none()
+        && !u.packetfilter_overflow
+        && !u.cap_grants_overflow
+        && u.pop_browser_url.is_none()
+        && u.dial_plan.is_none()
+        && u.dns_config.is_none()
+        && u.online_change.is_empty()
+        && u.peer_seen_change.is_empty()
+        && u.health.is_none()
+        && u.display_messages.is_empty()
+}
+
+fn is_empty_keep_alive_frame(u: &StateUpdate) -> bool {
+    u.keep_alive
+        && u.control_time.is_none()
+        && u.ping.is_none()
+        && u.session_handle.is_none()
+        && u.node.is_none()
+        && u.derp.is_none()
+        && u.peer_update.is_none()
+        && u.peer_patches.is_empty()
+        && u.user_profiles.is_empty()
+        && u.packetfilter.is_none()
+        && u.cap_grants.is_none()
+        && !u.packetfilter_overflow
+        && !u.cap_grants_overflow
         && u.pop_browser_url.is_none()
         && u.dial_plan.is_none()
         && u.dns_config.is_none()
@@ -1123,7 +1152,8 @@ fn is_reauth_auth_rejection(err: &Error) -> bool {
     matches!(err, Error::Registration(_) | Error::MachineNotAuthorized(_))
 }
 
-pub async fn run(
+#[expect(clippy::too_many_arguments)]
+async fn run_with_lag_notify(
     state_tx: broadcast::Sender<Arc<StateUpdate>>,
     mut command_rx: mpsc::Receiver<Command>,
     control_url: Url,
@@ -1133,6 +1163,7 @@ pub async fn run(
     auth_url_tx: watch::Sender<Option<Url>>,
     connected_tx: watch::Sender<bool>,
     key_sinks: Option<KeyRotationSinks>,
+    lagged_notify: Option<Arc<tokio::sync::Notify>>,
 ) {
     let mut dialer = ControlDialer::default();
     let mut session = MapSession::default();
@@ -1186,8 +1217,8 @@ pub async fn run(
         let mut reauth_requested = false;
         let mut register_succeeded = false;
         let watchdog = MapPollWatchdog::new(connected_tx.clone());
-        let outcome = watchdog
-            .run(run_once(
+        let outcome = if let Some(ref notify) = lagged_notify {
+            let fut = watchdog.run(run_once(
                 &state_tx,
                 &mut command_rx,
                 &control_url,
@@ -1204,8 +1235,40 @@ pub async fn run(
                 &auth_url_tx,
                 &watchdog,
                 key_sinks.as_ref(),
-            ))
-            .await;
+            ));
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            tokio::select! {
+                res = fut => res,
+                () = notified => {
+                    tracing::warn!("reconnecting map stream after broadcast consumer lagged to force full netmap resync");
+                    session = MapSession::default();
+                    Ok(())
+                }
+            }
+        } else {
+            watchdog
+                .run(run_once(
+                    &state_tx,
+                    &mut command_rx,
+                    &control_url,
+                    &mut node_keys,
+                    auth_key.as_deref().map(String::as_str),
+                    &config,
+                    &mut dialer,
+                    &mut session,
+                    &mut carried,
+                    &mut received_frame,
+                    &mut reauth_requested,
+                    &mut register_succeeded,
+                    &mut probe_k_new_before_auth,
+                    &auth_url_tx,
+                    &watchdog,
+                    key_sinks.as_ref(),
+                ))
+                .await
+        };
 
         if register_succeeded {
             node_keys.clear_old_node_key();
@@ -1722,9 +1785,11 @@ async fn poll_connection(
                     tracing::trace!(new_dial_plan = ?dial_plan);
                 }
 
-                // This errors only if there are no receivers. That's not semantically an error for
-                // us, so just ignore it.
-                let _ignore = state_tx.send(Arc::new(state_update));
+                // Skip broadcasting empty keep-alive frames so they never evict substantive
+                // netmap deltas or overflow signals from the broadcast ring buffer (`[M-03]`).
+                if !is_empty_keep_alive_frame(&state_update) {
+                    let _ignore = state_tx.send(Arc::new(state_update));
+                }
             }
 
             command = command_rx.recv() => {
@@ -1903,12 +1968,25 @@ fn sanitize_non_loopback_derp_map(derp_map: &mut crate::DerpMap) {
 fn netmap_stream(
     rx: broadcast::Receiver<Arc<StateUpdate>>,
 ) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync {
-    tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(async |x| {
-        if let Err(BroadcastStreamRecvError::Lagged(n)) = &x {
-            tracing::warn!(messages_missed = n, "map_stream lagged");
-        }
+    netmap_stream_with_lag_notify(rx, None)
+}
 
-        x.ok()
+fn netmap_stream_with_lag_notify(
+    rx: broadcast::Receiver<Arc<StateUpdate>>,
+    lagged_notify: Option<Arc<tokio::sync::Notify>>,
+) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync {
+    tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |x| {
+        let lagged_notify = lagged_notify.clone();
+        async move {
+            if let Err(BroadcastStreamRecvError::Lagged(n)) = &x {
+                tracing::warn!(messages_missed = n, "map_stream lagged");
+                if let Some(notify) = lagged_notify {
+                    notify.notify_one();
+                }
+            }
+
+            x.ok()
+        }
     })
 }
 

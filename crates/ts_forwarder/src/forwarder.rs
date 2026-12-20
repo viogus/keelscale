@@ -184,7 +184,7 @@ impl<D: RealDialer> Forwarder<D> {
                     // bounded, so the per-port caps suffice; a global cap could wrongly throttle a
                     // legitimately busy multi-port config. (All-port mode passes `Some(..)`.)
                     tasks.spawn(async move {
-                        run_tcp_port(channel, port, routes, dialer, None, None).await
+                        run_tcp_port(channel, port, routes, dialer, None, None, None).await
                     });
                 }
             }

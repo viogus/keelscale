@@ -1020,10 +1020,8 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
 
         let self_addrs = advertisement_self_addrs(node);
         let mut local_flow_self_addrs = self_addrs.clone();
-        let magic_dns_ip = IpAddr::from(std::net::Ipv4Addr::new(100, 100, 100, 100));
-        if !local_flow_self_addrs.contains(&magic_dns_ip) {
-            local_flow_self_addrs.push(magic_dns_ip);
-        }
+        // Exclude `100.100.100.100` so spoofed `ExitDnsDialer` replies for exit clients use
+        // `FlowCache::transit_pool` instead of evicting host `ShieldsUp` entries (`[H-17]`).
         for vip in node.service_addresses() {
             if !vip.is_unspecified() && !local_flow_self_addrs.contains(&vip) {
                 local_flow_self_addrs.push(vip);

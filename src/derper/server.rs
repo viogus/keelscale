@@ -467,6 +467,20 @@ impl ClientSet {
         entry.conns.push(handle);
     }
 
+    fn evict_oldest_for_key(&mut self, key: &NodePublicKey) -> bool {
+        let Some(entry) = self.by_key.get_mut(key) else {
+            return false;
+        };
+        if entry.conns.is_empty() {
+            return false;
+        }
+        let evicted = entry.conns.remove(0);
+        let _ = evicted
+            .evict_tx
+            .send(Some("evicted older session on same-key reconnect"));
+        true
+    }
+
     fn set_preferred(&mut self, key: NodePublicKey, conn_id: u64, is_preferred: bool) {
         let Some(entry) = self.by_key.get_mut(&key) else {
             return;
@@ -745,7 +759,17 @@ impl DerpServerState {
                 } else {
                     None
                 };
-                let multi_non_loop = caller_s48_victim.or_else(|| {
+                let over_s48_non_loop = caller_s48_victim.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && ipv6_slash48_bucket(entry.bucket).is_some_and(|s48| {
+                                g.slash48_counts.get(&s48).copied().unwrap_or(0)
+                                    >= MAX_HANDSHAKES_PER_IPV6_SLASH48
+                            }))
+                        .then_some(id)
+                    })
+                });
+                let multi_non_loop = over_s48_non_loop.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (!entry.is_loopback
                             && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
@@ -1087,9 +1111,40 @@ async fn handle_tcp_conn(
     fr.decoder_mut().enter_established();
     drop((hs_permit, ip_permit));
 
-    let Ok(client_permit) = Arc::clone(&state.client_sem).try_acquire_owned() else {
-        tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
-        return;
+    let client_permit = match Arc::clone(&state.client_sem).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            // If this authenticated key already owns an active session, evict the oldest
+            // session for that same key so a legitimate reconnect is not locked out when
+            // `client_sem` is saturated (`[L-02]`).
+            let evicted_same_key = {
+                let mut set = state
+                    .clients
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                set.evict_oldest_for_key(&client_key)
+            };
+            if evicted_same_key {
+                let mut acquired = None;
+                for _ in 0..5 {
+                    if let Ok(p) = Arc::clone(&state.client_sem).try_acquire_owned() {
+                        acquired = Some(p);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                match acquired {
+                    Some(p) => p,
+                    None => {
+                        tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
+                        return;
+                    }
+                }
+            } else {
+                tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
+                return;
+            }
+        }
     };
 
     run_derp_session(

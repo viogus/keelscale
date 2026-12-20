@@ -361,6 +361,9 @@ impl DirectManager {
             let Some((_, node)) = db.get(&id) else {
                 continue;
             };
+            if node.expired {
+                continue;
+            }
             let Some(disco) = node.disco_key else {
                 continue;
             };
@@ -1736,6 +1739,9 @@ async fn run_call_me_maybe(
                     db.peers()
                         .iter()
                         .filter_map(|(peer_id, node)| {
+                            if node.expired {
+                                return None;
+                            }
                             let disco = node.disco_key?;
                             // Only prompt peers with traffic that don't already have a confirmed
                             // direct path.
@@ -1822,8 +1828,13 @@ async fn probe_after_handshake_response(
 ) {
     let disco = {
         let db = poisoned_read(peer_db);
-        db.as_ref()
-            .and_then(|db| db.get(&peer).and_then(|(_, node)| node.disco_key))
+        db.as_ref().and_then(|db| {
+            let (_, node) = db.get(&peer)?;
+            if node.expired {
+                return None;
+            }
+            node.disco_key
+        })
     };
     let Some(disco) = disco else {
         return;
@@ -1857,6 +1868,9 @@ async fn discover_on_traffic(
         let db = poisoned_read(peer_db);
         db.as_ref().and_then(|db| {
             let (_, node) = db.get(&peer)?;
+            if node.expired {
+                return None;
+            }
             Some((
                 node.node_key,
                 node.disco_key?,
@@ -2424,7 +2438,7 @@ impl Message<Arc<PeerState>> for DirectManager {
 
         // Forget the traffic record of peers that left the netmap.
         self.peer_activity
-            .retain(|peer| msg.peers.get(&peer).is_some());
+            .retain(|peer| msg.peers.get(&peer).is_some_and(|(_, n)| !n.expired));
 
         let had_peers = stun_probe_should_run(&self.peer_db);
         {

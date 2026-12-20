@@ -90,6 +90,8 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<&[u8]>> {
+        const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 32;
+        let mut empty_chunks = 0usize;
         loop {
             if self.as_mut().has_chunk() {
                 let buf = self.project().chunk.as_ref().map_or(&[][..], |c| c.chunk());
@@ -97,7 +99,16 @@ where
             } else {
                 match self.as_mut().project().inner.poll_next(cx) {
                     Poll::Ready(Some(Ok(chunk))) => {
-                        // Go around the loop in case the chunk is empty.
+                        if chunk.remaining() == 0 {
+                            empty_chunks += 1;
+                            if empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                                return Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "excessive consecutive empty Noise records",
+                                )));
+                            }
+                            continue;
+                        }
                         *self.as_mut().project().chunk = Some(chunk);
                     }
                     Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err.into())),
@@ -144,5 +155,38 @@ where
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.project().inner.poll_close(cx).map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    struct EmptyChunkStream {
+        chunks: VecDeque<std::io::Result<bytes::Bytes>>,
+    }
+
+    impl futures_util::Stream for EmptyChunkStream {
+        type Item = std::io::Result<bytes::Bytes>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.chunks.pop_front())
+        }
+    }
+
+    #[tokio::test]
+    async fn m04_rejects_excessive_consecutive_empty_chunks() {
+        let chunks = (0..=32).map(|_| Ok(bytes::Bytes::new())).collect();
+        let mut io = FramedIo::new(EmptyChunkStream { chunks });
+        let mut buf = [0u8; 16];
+        let err = io
+            .read(&mut buf)
+            .await
+            .expect_err("must reject empty-chunk flood");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

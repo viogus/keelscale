@@ -878,6 +878,13 @@ fn ip_headers_match(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+fn ipv4_header_checksum_valid(pkt: &[u8], iph_len: usize) -> bool {
+    if iph_len < IPV4_MIN_LEN || iph_len > pkt.len() {
+        return false;
+    }
+    !checksum(&pkt[..iph_len], 0) == 0
+}
+
 fn gro_wire_lengths(pkt_len: usize, iph_len: usize, is_v6: bool) -> Option<(u16, u16)> {
     let trans_len = u16::try_from(pkt_len.checked_sub(iph_len)?).ok()?;
     let ip_len = if is_v6 {
@@ -923,6 +930,15 @@ fn evaluate_tcp_coalesce<B: GroBuffer>(
 ) -> GroMatch {
     let existing = &bufs[usize::from(item.buf_idx)].as_ref()[offset..];
     if tcph_len != usize::from(item.tcph_len) || iph_len != usize::from(item.iph_len) {
+        return GroMatch::None;
+    }
+    // Require matching reserved/NS nibble (offset 12 low 4 bits), TCP window (14..16), and zero
+    // urgent pointer (18..20) before coalescing TCP segments (`[L-06]`).
+    if (pkt[iph_len + 12] & 0x0F) != (existing[iph_len + 12] & 0x0F)
+        || pkt[iph_len + 14..iph_len + 16] != existing[iph_len + 14..iph_len + 16]
+        || pkt[iph_len + 18..iph_len + 20] != [0, 0]
+        || existing[iph_len + 18..iph_len + 20] != [0, 0]
+    {
         return GroMatch::None;
     }
     if tcph_len > TCP_MIN_LEN
@@ -1005,6 +1021,7 @@ fn try_coalesce_tcp<B: GroBuffer>(
                 (IPV4_ADDR_OFF, 4)
             };
             let key = if is_v4_frag
+                || (!is_v6 && !ipv4_header_checksum_valid(pkt, iph_len))
                 || !(TCP_MIN_LEN..=TCP_MAX_LEN).contains(&tcph_len)
                 || pkt.len() <= iph_len + tcph_len
                 || (tcp_flags != TCP_ACK && tcp_flags != (TCP_ACK | TCP_PSH))
@@ -1146,7 +1163,11 @@ fn try_coalesce_udp<B: GroBuffer>(
             usize::from(read_be16(&pkt[2..]))
         };
         let is_v4_frag = !is_v6 && ((pkt[6] & IPV4_MF) != 0 || (pkt[6] & 0x1F) != 0 || pkt[7] != 0);
-        if pkt.len() != expected_len || pkt.len() <= iph_len + UDP_HDR_LEN || is_v4_frag {
+        if pkt.len() != expected_len
+            || pkt.len() <= iph_len + UDP_HDR_LEN
+            || is_v4_frag
+            || (!is_v6 && !ipv4_header_checksum_valid(pkt, iph_len))
+        {
             (iph_len, pkt.len(), None)
         } else {
             let udp_len = usize::from(read_be16(&pkt[iph_len + 4..]));

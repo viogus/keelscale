@@ -10,6 +10,9 @@ pub struct ControlConnected;
 pub struct ControlHealthSnapshot;
 
 #[derive(Debug, Clone, Copy)]
+pub struct ControlNowUnix;
+
+#[derive(Debug, Clone, Copy)]
 pub struct Ipv4;
 
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +229,20 @@ impl Message<ControlHealthSnapshot> for ControlRunner {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         (self.control_connected(), self.control_health.warnings())
+    }
+}
+
+impl Message<ControlNowUnix> for ControlRunner {
+    type Reply = i64;
+
+    async fn handle(
+        &mut self,
+        _: ControlNowUnix,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.control_clock
+            .now_utc(Instant::now(), local_now_utc())
+            .timestamp()
     }
 }
 

@@ -1096,6 +1096,26 @@ impl PeerTracker {
             );
             return false;
         };
+        if existing.expired || existing.unsigned_peer_api_only {
+            tracing::debug!(
+                ?peer,
+                expired = existing.expired,
+                unsigned = existing.unsigned_peer_api_only,
+                "ignoring TSMP disco-key advertisement from expired or unsigned peer"
+            );
+            return false;
+        }
+        if let Some((owner_id, _, _)) = self.peer_db.peer_by_known_disco_key(&key)
+            && owner_id != peer
+        {
+            tracing::warn!(
+                ?peer,
+                ?owner_id,
+                %key,
+                "ignoring TSMP disco-key advertisement attempting to claim another peer's disco key"
+            );
+            return false;
+        }
 
         let node_key = existing.node_key;
         if self

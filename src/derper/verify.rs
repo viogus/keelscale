@@ -339,18 +339,8 @@ impl PeerVerifier {
             .ip_slash48_verify_buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Check and refill both `/64` and `/48` buckets before debiting either so a single
-        // abusive `/64` cannot starve sibling `/64`s sharing the same `/48` (`[M-03]`).
-        let ip_ok = Self::refill_bucket_has_token(
-            &mut ip_guard,
-            bucket_ip,
-            IP_VERIFY_BURST,
-            IP_VERIFY_RATE_PER_SEC,
-            now,
-        );
-        if !ip_ok {
-            return false;
-        }
+        // Check and refill `/48` BEFORE inserting/evicting in `ip_verify_buckets` so an exhausted
+        // `/48` cycling across `/64`s cannot flush throttled IPv4/`/64` buckets (`[H-07]`).
         let s48_ok = Self::refill_bucket_has_token(
             &mut s48_guard,
             s48,
@@ -359,6 +349,16 @@ impl PeerVerifier {
             now,
         );
         if !s48_ok {
+            return false;
+        }
+        let ip_ok = Self::refill_bucket_has_token(
+            &mut ip_guard,
+            bucket_ip,
+            IP_VERIFY_BURST,
+            IP_VERIFY_RATE_PER_SEC,
+            now,
+        );
+        if !ip_ok {
             return false;
         }
         if let Some(b) = ip_guard.get_mut(&bucket_ip) {

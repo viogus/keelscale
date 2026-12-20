@@ -1844,6 +1844,7 @@ fn m01_l02_m02_wire_bounds_fec0_rejected_and_reap_sync_bumps_revision() {
             &rev_tx,
             &auth_keys_notify,
             future_now,
+            None,
         );
     }
     let rev_after = *rev_rx.borrow();

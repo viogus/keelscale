@@ -1,7 +1,7 @@
 //! `keelscaled` daemon lifecycle, Unix socket IPC server, and engine wiring.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
@@ -1191,10 +1191,17 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
 
     let has_running = ctx.device.read().await.is_some();
     if !has_running {
-        // `[M-07]`: Arm or update the offline Linux exit-node standby kill-switch BEFORE committing
-        // `next_prefs` to disk, failing closed if the kernel refuses the kill-switch.
+        // `[M-07]`, `[L-07]`: Arm or update the offline Linux/FreeBSD exit-node standby
+        // kill-switch AND standby DNS pin BEFORE committing `next_prefs` to disk, failing closed
+        // and rolling back if either fails.
         ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs)?;
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&next_prefs));
+        if let Err(err) =
+            crate::daemon_exit_guard::try_reconcile_standby_dns(&ctx.args, Some(&next_prefs))
+        {
+            drop(ctx.exit_guard.ensure_standby(&ctx.args, &prev_prefs));
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
+            return Err(format!("standby exit DNS pinning failed: {err}"));
+        }
         if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
             drop(ctx.exit_guard.ensure_standby(&ctx.args, &prev_prefs));
             crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
@@ -1971,98 +1978,12 @@ fn status_node_matches(
     fqdn.eq_ignore_ascii_case(needle_clean) || short.eq_ignore_ascii_case(needle_clean)
 }
 
-fn parse_exit_node_dns_from_text(raw: &str) -> Option<SocketAddr> {
-    parse_host_fallback_resolvers_from_text(raw)
-        .into_iter()
-        .next()
-}
-
-use crate::resolv::read_trusted_resolv_file;
-
-fn parse_host_fallback_resolvers_from_text(raw: &str) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
-        let Some(rest) = stripped.strip_prefix("nameserver") else {
-            continue;
-        };
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some(token) = rest.split_whitespace().next() else {
-            continue;
-        };
-        if let Ok(v4) = token.parse::<Ipv4Addr>()
-            && !v4.is_loopback()
-            && !v4.is_unspecified()
-            && !v4.is_multicast()
-            && !v4.is_broadcast()
-            && v4 != Ipv4Addr::new(100, 100, 100, 100)
-        {
-            let sa = SocketAddr::new(IpAddr::V4(v4), 53);
-            if !out.contains(&sa) {
-                out.push(sa);
-                if out.len() == 3 {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn find_first_resolv_value<T>(state_dir: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let orig = state_dir.join(crate::resolv::BACKUP_FILENAME);
-    for (candidate, allow_sticky) in [
-        (orig.as_path(), false),
-        (Path::new("/etc/resolv.conf"), true),
-        (Path::new("/run/systemd/resolve/resolv.conf"), false),
-    ] {
-        if let Some(raw) = read_trusted_resolv_file(candidate, allow_sticky)
-            && let Some(val) = parse(&raw)
-        {
-            return Some(val);
-        }
-    }
-    if read_trusted_resolv_file(Path::new("/etc/openwrt_release"), false).is_some()
-        && let Some(raw) =
-            read_trusted_resolv_file(Path::new("/tmp/resolv.conf.d/resolv.conf.auto"), false)
-        && let Some(val) = parse(&raw)
-    {
-        return Some(val);
-    }
-    #[cfg(target_os = "freebsd")]
-    if let Ok(entries) = std::fs::read_dir("/var/run/resolvconf/interfaces") {
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            let Some(name) = fname.to_str() else {
-                continue;
-            };
-            if name.starts_with("keel") || name.starts_with("tailscale") {
-                continue;
-            }
-            if let Some(raw) = read_trusted_resolv_file(&entry.path(), false)
-                && let Some(val) = parse(&raw)
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn detect_exit_node_dns(state_dir: &Path) -> SocketAddr {
-    find_first_resolv_value(state_dir, parse_exit_node_dns_from_text)
-        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53))
-}
-
-fn detect_host_fallback_resolvers(state_dir: &Path) -> Vec<SocketAddr> {
-    find_first_resolv_value(state_dir, |raw| {
-        let parsed = parse_host_fallback_resolvers_from_text(raw);
-        (!parsed.is_empty()).then_some(parsed)
-    })
-    .unwrap_or_default()
-}
+pub(crate) use crate::resolv::{detect_exit_node_dns, detect_host_fallback_resolvers};
+#[cfg(test)]
+use crate::resolv::{
+    parse_exit_node_dns_from_text, parse_host_fallback_resolvers_from_text,
+    read_trusted_resolv_file,
+};
 
 fn build_engine_config(
     args: &DaemonArgs,
@@ -2345,14 +2266,14 @@ async fn shutdown_device_preserving(
             running.key_persist_task,
         )
         .await;
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
         crate::daemon_exit_guard::configure_device_standby_on_shutdown(
             &running.device,
             &ctx.args,
             preserve_standby,
         );
         // Sync after `device.shutdown` completes so any registration confirmation or rollback
-        // finalized during runner teardown is captured on disk.
+        // finalized during runner teardown is captured on disk, and `HostGuard::drop` restores
+        // transient openresolv/resolvectl/dnsmasq state BEFORE standby DNS is pinned (`[H-19]`).
         let clean = shutdown_and_sync_keys(
             ctx,
             running.device,
@@ -2363,6 +2284,7 @@ async fn shutdown_device_preserving(
         if !clean {
             tracing::warn!("engine shutdown timed out after 5s");
         }
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
     } else {
         crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
     }

@@ -9,11 +9,18 @@ use crate::{Bitset, BitsetDyn, BitsetStatic, ConstBitset};
 /// Only allocates if a bit is set with an index greater than `64 * WORDS * VEC_SIZE`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DynBitset<const WORDS: usize = 1, const VEC_SIZE: usize = 1> {
+    offset: usize,
     inner: smallvec::SmallVec<[Bitset<WORDS>; VEC_SIZE]>,
 }
 
 impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
     const BITSET_WIDTH: usize = WORDS * 64;
+
+    /// Number of allocated 64-bit words currently backing this bitset.
+    #[inline]
+    pub fn allocated_words(&self) -> usize {
+        self.inner.len() * WORDS
+    }
 
     /// Shrink the backing storage to fit the actual set bits.
     ///
@@ -24,6 +31,7 @@ impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
 
     /// Clear all set bits.
     pub fn clear_all(&mut self) {
+        self.offset = 0;
         self.inner.clear();
     }
 
@@ -48,26 +56,19 @@ impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
     /// assert!(bs.is_empty());
     /// ```
     pub fn zero_from(&mut self, bit_inclusive: usize) {
-        let (word, idx) = Self::bitset_and_idx(bit_inclusive);
-
-        self.inner.truncate(word + 1);
-
-        let Some(word) = self.inner.get_mut(word) else {
+        let (chunk, idx) = Self::bitset_and_idx(bit_inclusive);
+        if chunk < self.offset {
+            self.clear_all();
             return;
-        };
-
-        let mask = Bitset::with_bits_upto(idx);
-        word.intersect_inplace(&mask);
-
-        self.truncate_empty();
-    }
-
-    fn ensure_capacity(&mut self, bit: usize) {
-        let (bitset, _) = Self::bitset_and_idx(bit);
-
-        while self.inner.len() <= bitset {
-            self.inner.push(Default::default());
         }
+        let rel = chunk - self.offset;
+        if rel >= self.inner.len() {
+            return;
+        }
+        self.inner.truncate(rel + 1);
+        let mask = Bitset::with_bits_upto(idx);
+        self.inner[rel].intersect_inplace(&mask);
+        self.normalize();
     }
 
     fn bitset_and_idx(bit: usize) -> (usize, usize) {
@@ -77,14 +78,17 @@ impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
         (bitset, idx)
     }
 
-    fn get_bitset_and_idx(&self, bit: usize) -> (Option<&Bitset<WORDS>>, usize) {
-        let (bitset, idx) = Self::bitset_and_idx(bit);
-        (self.inner.get(bitset), idx)
-    }
-
-    fn truncate_empty(&mut self) {
+    fn normalize(&mut self) {
         while self.inner.last().is_some_and(|x| x.is_empty()) {
             self.inner.pop();
+        }
+        let lead = self.inner.iter().take_while(|x| x.is_empty()).count();
+        if lead > 0 {
+            self.inner.drain(..lead);
+            self.offset += lead;
+        }
+        if self.inner.is_empty() {
+            self.offset = 0;
         }
     }
 }
@@ -95,38 +99,58 @@ impl<const WORDS: usize, const VEC_SIZE: usize> BitsetDyn for DynBitset<WORDS, V
     }
 
     fn set(&mut self, bit: usize) {
-        self.ensure_capacity(bit);
-
-        let (bitset, idx) = Self::bitset_and_idx(bit);
-        let bitset = &mut self.inner[bitset];
-
-        bitset.set(idx);
+        let (chunk, idx) = Self::bitset_and_idx(bit);
+        if self.inner.is_empty() {
+            self.offset = chunk;
+            let mut bs = Bitset::default();
+            bs.set(idx);
+            self.inner.push(bs);
+            return;
+        }
+        if chunk < self.offset {
+            let prepend = self.offset - chunk;
+            let mut next = smallvec::SmallVec::with_capacity(self.inner.len() + prepend);
+            next.resize(prepend, Bitset::default());
+            next.extend_from_slice(&self.inner);
+            self.inner = next;
+            self.offset = chunk;
+            self.inner[0].set(idx);
+            return;
+        }
+        let rel = chunk - self.offset;
+        while self.inner.len() <= rel {
+            self.inner.push(Default::default());
+        }
+        self.inner[rel].set(idx);
     }
 
     fn clear(&mut self, bit: usize) {
-        let (bitset_idx, idx) = Self::bitset_and_idx(bit);
-
-        let Some(bitset) = self.inner.get_mut(bitset_idx) else {
+        let (chunk, idx) = Self::bitset_and_idx(bit);
+        let Some(rel) = chunk.checked_sub(self.offset) else {
             return;
         };
-
+        let Some(bitset) = self.inner.get_mut(rel) else {
+            return;
+        };
         bitset.clear(idx);
-
-        self.truncate_empty();
+        self.normalize();
     }
 
     fn test(&self, bit: usize) -> bool {
-        let (Some(bitset), idx) = self.get_bitset_and_idx(bit) else {
+        let (chunk, idx) = Self::bitset_and_idx(bit);
+        let Some(rel) = chunk.checked_sub(self.offset) else {
             return false;
         };
-
+        let Some(bitset) = self.inner.get(rel) else {
+            return false;
+        };
         bitset.test(idx)
     }
 
     fn first_set(&self) -> Option<usize> {
-        for (bs_idx, bitset) in self.inner.iter().enumerate() {
+        for (i, bitset) in self.inner.iter().enumerate() {
             if let Some(s) = bitset.first_set() {
-                return Some(bs_idx * Self::BITSET_WIDTH + s);
+                return Some((self.offset + i) * Self::BITSET_WIDTH + s);
             }
         }
 
@@ -134,15 +158,19 @@ impl<const WORDS: usize, const VEC_SIZE: usize> BitsetDyn for DynBitset<WORDS, V
     }
 
     fn next_set(&self, bit: usize) -> Option<usize> {
-        let (starting_bitset_idx, idx) = Self::bitset_and_idx(bit);
+        let (start_chunk, start_idx) = Self::bitset_and_idx(bit);
+        let start_rel = start_chunk.saturating_sub(self.offset);
 
-        for i in starting_bitset_idx..self.inner.len() {
+        for i in start_rel..self.inner.len() {
             let bitset = &self.inner[i];
-
-            let query = if i == starting_bitset_idx { idx } else { 0 };
+            let query = if self.offset + i == start_chunk {
+                start_idx
+            } else {
+                0
+            };
 
             if let Some(x) = bitset.next_set(query) {
-                return Some(x + i * Self::BITSET_WIDTH);
+                return Some(x + (self.offset + i) * Self::BITSET_WIDTH);
             }
         }
 
@@ -150,11 +178,10 @@ impl<const WORDS: usize, const VEC_SIZE: usize> BitsetDyn for DynBitset<WORDS, V
     }
 
     fn last_set(&self) -> Option<usize> {
-        self.inner
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, x)| x.last_set().map(|x| x + i * Self::BITSET_WIDTH))
+        self.inner.iter().enumerate().rev().find_map(|(i, x)| {
+            x.last_set()
+                .map(|x| x + (self.offset + i) * Self::BITSET_WIDTH)
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -167,13 +194,21 @@ impl<const WORDS: usize, const VEC_SIZE: usize> BitsetDyn for DynBitset<WORDS, V
 
     fn invert_inplace(&mut self) {
         self.inner.iter_mut().for_each(|x| x.invert_inplace());
-        self.truncate_empty();
+        if self.offset > 0 {
+            let mut next = smallvec::SmallVec::with_capacity(self.offset + self.inner.len());
+            next.resize(self.offset, Bitset::FULL);
+            next.extend_from_slice(&self.inner);
+            self.inner = next;
+            self.offset = 0;
+        }
+        self.normalize();
     }
 }
 
 impl<const WORDS: usize, const VEC_SIZE: usize> BitsetStatic for DynBitset<WORDS, VEC_SIZE> {
     fn empty() -> Self {
         Self {
+            offset: 0,
             inner: smallvec::SmallVec::new_const(),
         }
     }
@@ -193,7 +228,7 @@ impl<const WORDS: usize, const VEC_SIZE: usize> BitsetStatic for DynBitset<WORDS
 
     fn without_bit(mut self, bit: usize) -> Self {
         self.clear(bit);
-        self.truncate_empty();
+        self.normalize();
 
         self
     }
@@ -203,62 +238,109 @@ impl<const WORDS: usize, const VEC_SIZE: usize> BitsetStatic for DynBitset<WORDS
             self.clear(bit);
         }
 
-        self.truncate_empty();
+        self.normalize();
 
         self
     }
 
     fn intersection_top(&self, other: &Self) -> Option<usize> {
-        self.inner
-            .iter()
-            .enumerate()
-            .zip(&other.inner)
-            .rev()
-            .find_map(|((i, this), other)| {
-                this.intersection_top(other)
-                    .map(|x| x + i * Self::BITSET_WIDTH)
-            })
+        let start = self.offset.max(other.offset);
+        let end = (self.offset + self.inner.len()).min(other.offset + other.inner.len());
+        if start >= end {
+            return None;
+        }
+        for chunk in (start..end).rev() {
+            let this = &self.inner[chunk - self.offset];
+            let that = &other.inner[chunk - other.offset];
+            if let Some(top) = this.intersection_top(that) {
+                return Some(chunk * Self::BITSET_WIDTH + top);
+            }
+        }
+        None
     }
 
     fn intersects(&self, other: &Self) -> bool {
-        self.inner
-            .iter()
-            .zip(&other.inner)
-            .any(|(x, y)| x.intersects(y))
+        let start = self.offset.max(other.offset);
+        let end = (self.offset + self.inner.len()).min(other.offset + other.inner.len());
+        if start >= end {
+            return false;
+        }
+        (start..end).any(|chunk| {
+            self.inner[chunk - self.offset].intersects(&other.inner[chunk - other.offset])
+        })
     }
 
     fn union_inplace(&mut self, other: &Self) {
-        self.inner
-            .iter_mut()
-            .zip(&other.inner)
-            .for_each(|(x, y)| x.union_inplace(y));
-
-        if let Some((_, rem_other)) = other.inner.split_at_checked(self.inner.len()) {
-            self.inner.extend_from_slice(rem_other);
+        if other.inner.is_empty() {
+            return;
         }
+        if self.inner.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        let new_off = self.offset.min(other.offset);
+        let new_end = (self.offset + self.inner.len()).max(other.offset + other.inner.len());
+        let new_len = new_end - new_off;
+        if new_off == self.offset {
+            if self.inner.len() < new_len {
+                self.inner.resize(new_len, Bitset::default());
+            }
+            for (j, y) in other.inner.iter().enumerate() {
+                let dst = other.offset + j - new_off;
+                self.inner[dst].union_inplace(y);
+            }
+        } else {
+            let mut next: smallvec::SmallVec<[Bitset<WORDS>; VEC_SIZE]> =
+                smallvec::SmallVec::with_capacity(new_len);
+            next.resize(new_len, Bitset::default());
+            for (i, x) in self.inner.iter().enumerate() {
+                next[self.offset + i - new_off] = *x;
+            }
+            for (j, y) in other.inner.iter().enumerate() {
+                next[other.offset + j - new_off].union_inplace(y);
+            }
+            self.inner = next;
+            self.offset = new_off;
+        }
+        self.normalize();
     }
 
     fn intersect_inplace(&mut self, other: &Self) {
-        self.inner.truncate(other.inner.len());
-
-        self.inner
-            .iter_mut()
-            .zip(&other.inner)
-            .for_each(|(x, y)| x.intersect_inplace(y));
-
-        self.truncate_empty();
+        let start = self.offset.max(other.offset);
+        let end = (self.offset + self.inner.len()).min(other.offset + other.inner.len());
+        if start >= end {
+            self.clear_all();
+            return;
+        }
+        self.inner.truncate(end - self.offset);
+        let drop_lead = start - self.offset;
+        if drop_lead > 0 {
+            self.inner.drain(..drop_lead);
+            self.offset = start;
+        }
+        let other_start = start - other.offset;
+        for (i, x) in self.inner.iter_mut().enumerate() {
+            x.intersect_inplace(&other.inner[other_start + i]);
+        }
+        self.normalize();
     }
 
     fn bits(&self) -> impl Iterator<Item = usize> {
+        let base_off = self.offset;
         self.inner
             .iter()
             .enumerate()
-            .flat_map(|(idx, bitset)| bitset.bits().map(move |x| x + idx * Self::BITSET_WIDTH))
+            .flat_map(move |(idx, bitset)| {
+                bitset
+                    .bits()
+                    .map(move |x| x + (base_off + idx) * Self::BITSET_WIDTH)
+            })
     }
 }
 
 impl<const WORDS: usize, const VEC_SIZE: usize> ConstBitset for DynBitset<WORDS, VEC_SIZE> {
     const EMPTY: Self = Self {
+        offset: 0,
         inner: smallvec::SmallVec::new_const(),
     };
 
@@ -273,7 +355,7 @@ impl<const WORDS: usize, const VEC_SIZE: usize> FromIterator<usize> for DynBitse
             out.set(bit);
         }
 
-        out.truncate_empty();
+        out.normalize();
 
         out
     }
@@ -393,7 +475,9 @@ mod test {
         let bs = TestBitset::EMPTY.with_bit(64);
 
         assert!(bs.test(64));
-        assert_eq!(bs.inner.len(), 2);
+        assert_eq!(bs.offset, 1);
+        assert_eq!(bs.inner.len(), 1);
+        assert_eq!(bs.allocated_words(), 1);
     }
 
     #[test]
@@ -408,6 +492,7 @@ mod test {
     proptest::prop_compose! {
         fn bitset()(bs: [u64; 4]) -> TestBitset {
             let mut out = TestBitset {
+                offset: 0,
                 inner: smallvec::smallvec![
                     Bitset::from([bs[0]]),
                     Bitset::from([bs[1]]),
@@ -416,7 +501,7 @@ mod test {
                 ]
             };
 
-            out.truncate_empty();
+            out.normalize();
 
             out
         }
@@ -579,5 +664,25 @@ mod test {
 
             proptest::prop_assert_eq!(Some(i as usize), bits.intersection_top(&other));
         }
+    }
+
+    #[test]
+    fn h01_sparse_high_index_keeps_bounded_words() {
+        let mut a = TestBitset::EMPTY;
+        a.set(65_535);
+        assert!(a.allocated_words() <= 4);
+        assert_eq!(a.bits().collect::<Vec<_>>(), alloc::vec![65_535]);
+
+        let mut b = TestBitset::EMPTY;
+        b.set(65_534);
+        let u = a.clone() | b.clone();
+        assert!(u.allocated_words() <= 4);
+        assert_eq!(u.bits().collect::<Vec<_>>(), alloc::vec![65_534, 65_535]);
+        assert!((a.clone() & b.clone()).is_empty());
+        assert_eq!((a.clone() & b).allocated_words(), 0);
+
+        a.clear(65_535);
+        assert!(a.is_empty());
+        assert_eq!(a.allocated_words(), 0);
     }
 }

@@ -157,6 +157,9 @@ pub async fn dial_region_tcp<'c>(
 ///
 /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
 pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
+    if !server.hostname.trim().is_empty() && !is_valid_derp_hostname(server.hostname.trim()) {
+        return Err(Error::InvalidParam);
+    }
     let mut js = JoinSet::new();
 
     // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
@@ -201,6 +204,44 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     } else {
         Ok(None)
     }
+}
+
+/// Validate a `DERPMap` server hostname as a bare RFC 1123 domain name or IP literal, rejecting
+/// URL path/query/fragment/authority delimiters and control characters (`[H-08]`).
+#[must_use]
+pub fn is_valid_derp_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<core::net::Ipv6Addr>().is_ok();
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if no_dot.is_empty() {
+        return false;
+    }
+    if trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b'/' | b'?' | b'#' | b'@' | b':' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
+        ) || b <= 0x20
+            || b >= 0x7f
+    }) {
+        return false;
+    }
+    no_dot.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Check whether `ip` is a permissible underlay dial target for a DERP/STUN server named
@@ -267,10 +308,12 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
+                || is_site_local
                 || is_nat64
                 || is_v4_compat
                 || is_siit
@@ -379,5 +422,20 @@ mod tests {
         srv.tls_validation_config = bad_cfg;
         let res = dial_region_tls([&srv]).await;
         assert_eq!(res.unwrap_err(), Error::InvalidParam);
+    }
+
+    #[test]
+    fn h08_m05_derp_hostname_injection_and_fec0_rejected() {
+        assert!(is_valid_derp_hostname("derp1.example.com"));
+        assert!(is_valid_derp_hostname("[2001:db8::1]"));
+        assert!(!is_valid_derp_hostname("derp.example.com/derp?x=1"));
+        assert!(!is_valid_derp_hostname("derp.example.com#frag"));
+        assert!(!is_valid_derp_hostname("user@derp.example.com"));
+        assert!(!is_valid_derp_hostname("derp.example.com:443"));
+        assert!(!is_permitted_derp_dial_ip_with_loopback(
+            "fec0::1".parse().unwrap(),
+            "derp.example.com",
+            false
+        ));
     }
 }

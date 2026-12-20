@@ -197,41 +197,67 @@ impl PortGate {
     fn ingress_impl(&self, packet: &[u8], admit: Option<AdmissionCallback<'_>>) -> Admit {
         let mut inner = self.lock();
 
-        let Some((proto, port, initiating, src_ip, dst_ip)) = classify(packet) else {
-            return inner.pass(packet, admit);
-        };
-        let dst_sa = core::net::SocketAddr::new(core::net::IpAddr::V4(dst_ip), port);
-        if crate::dialer::is_forbidden_subnet_or_metadata_dst(dst_sa) {
-            return Admit::Dropped;
-        }
-        const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
-        let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
-        if let Some(rx) = inner.routes.as_ref() {
-            let class = rx.borrow().classify(core::net::IpAddr::V4(dst_ip));
-            match class {
-                None => return Admit::Dropped,
-                Some(crate::FlowClass::ExitNode) => {
-                    // Pure in-memory static checks only (no `get_if_addrs()` under mutex, `[H-08]`).
-                    if inner.refuses_exit_dsts || (proto == Proto::Udp && inner.refuses_exit_udp) {
+        // Enforce route, metadata, and exit anti-leak checks on ALL IPv4 packets before
+        // `classify` so fragments, port 0, and non-TCP/UDP protocols cannot bypass `PortGate`
+        // into smoltcp's `any_ip` fragment assembler (`[M-11]`).
+        if packet.first().map(|b| b >> 4) == Some(4) {
+            let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+                return Admit::Dropped;
+            };
+            let dst_ip = ip.dst_addr();
+            let proto_hdr = ip.next_header();
+            let is_first_frag = ip.frag_offset() == 0;
+            let opt_port =
+                if is_first_frag && matches!(proto_hdr, IpProtocol::Tcp | IpProtocol::Udp) {
+                    let payload = ip.payload();
+                    if payload.len() < 4 {
                         return Admit::Dropped;
                     }
-                    let allow_exit_dns = port == 53
-                        && inner.redirects_exit_dns
-                        && crate::dialer::is_unicast(core::net::IpAddr::V4(dst_ip));
-                    if !allow_exit_dns && crate::dialer::exit_dst_is_forbidden(dst_sa) {
-                        return Admit::Dropped;
-                    }
+                    Some(u16::from_be_bytes([payload[2], payload[3]]))
+                } else {
+                    None
+                };
+            let check_sa = core::net::SocketAddr::new(
+                core::net::IpAddr::V4(dst_ip),
+                opt_port.filter(|&p| p != 0).unwrap_or(1),
+            );
+            if crate::dialer::is_forbidden_subnet_or_metadata_dst(check_sa) {
+                return Admit::Dropped;
+            }
+            if let Some(rx) = inner.routes.as_ref() {
+                if !matches!(proto_hdr, IpProtocol::Tcp | IpProtocol::Udp) || opt_port == Some(0) {
+                    return Admit::Dropped;
                 }
-                Some(_) => {}
+                match rx.borrow().classify(core::net::IpAddr::V4(dst_ip)) {
+                    None => return Admit::Dropped,
+                    Some(crate::FlowClass::ExitNode) => {
+                        if inner.refuses_exit_dsts
+                            || (proto_hdr == IpProtocol::Udp && inner.refuses_exit_udp)
+                        {
+                            return Admit::Dropped;
+                        }
+                        let allow_exit_dns = opt_port == Some(53)
+                            && inner.redirects_exit_dns
+                            && crate::dialer::is_unicast(core::net::IpAddr::V4(dst_ip));
+                        if !allow_exit_dns && crate::dialer::exit_dst_is_forbidden(check_sa) {
+                            return Admit::Dropped;
+                        }
+                    }
+                    Some(_) => {}
+                }
             }
         }
+
+        let Some((proto, port, initiating, src_ip, _dst_ip)) = classify(packet) else {
+            return inner.pass(packet, admit);
+        };
+        const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
+        let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
             State::Open => {
-                // Refresh idle timestamp only on UDP initiating packets; active TCP connections
-                // are already protected by `busy(Proto::Tcp, port)` in `claim_for_teardown` (`[H-08]`).
-                if initiating && proto == Proto::Udp {
+                if initiating {
                     slot.last = now;
                 }
                 inner.pass(packet, admit)
@@ -254,7 +280,7 @@ impl PortGate {
                     tracing::debug!(?proto, %port, %src_ip, "port gate: at per-src port cap; dropping");
                     return Admit::Dropped;
                 }
-                if inner.held_bytes + packet.len() > MAX_HELD_BYTES {
+                if packet.len() > 16 * 1024 || inner.held_bytes + packet.len() > MAX_HELD_BYTES {
                     return Admit::Dropped;
                 }
                 let Some(generation) = inner.request_open(proto, port, now, src_ip) else {
@@ -851,5 +877,37 @@ mod tests {
             assert_eq!(g2.ingress(&tcp(p, true, false)), Admit::Held);
         }
         assert_eq!(g2.ingress(&tcp(4000, true, false)), Admit::Dropped);
+    }
+
+    #[test]
+    fn m11_routes_configured_drops_unadvertised_frags_port0_and_non_tcp_udp_while_passing_valid_trailing_frag()
+     {
+        let (g, _reqs, _ns) = gate(16);
+        let (_tx, rx) = tokio::sync::watch::channel(crate::class::RouteTable::new(["10.0.0.0/24"
+            .parse::<ipnet::IpNet>()
+            .unwrap()]));
+        g.set_routes(rx);
+
+        let mut unadv_frag = udp(53);
+        Ipv4Packet::new_unchecked(&mut unadv_frag)
+            .set_dst_addr(core::net::Ipv4Addr::new(203, 0, 113, 1));
+        Ipv4Packet::new_unchecked(&mut unadv_frag).set_frag_offset(8);
+        assert_eq!(g.ingress(&unadv_frag), Admit::Dropped);
+
+        let mut port0 = udp(0);
+        Ipv4Packet::new_unchecked(&mut port0).set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(g.ingress(&port0), Admit::Dropped);
+
+        let icmp = ipv4(IpProtocol::Icmp, &[8, 0, 0, 0, 0, 0, 0, 0], 0);
+        let mut icmp_adv = icmp;
+        Ipv4Packet::new_unchecked(&mut icmp_adv)
+            .set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(g.ingress(&icmp_adv), Admit::Dropped);
+
+        let mut valid_frag = udp(53);
+        Ipv4Packet::new_unchecked(&mut valid_frag)
+            .set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
+        Ipv4Packet::new_unchecked(&mut valid_frag).set_frag_offset(8);
+        assert_eq!(g.ingress(&valid_frag), Admit::Passed);
     }
 }

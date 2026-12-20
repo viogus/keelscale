@@ -185,7 +185,11 @@ pub async fn connect<'c>(
     let raw_host = if server.hostname.trim().is_empty() {
         addr.ip().to_string()
     } else {
-        server.hostname.trim().to_owned()
+        let trimmed = server.hostname.trim();
+        if !crate::dial::is_valid_derp_hostname(trimmed) {
+            return Err(crate::dial::Error::InvalidParam.into());
+        }
+        trimmed.to_owned()
     };
     let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
         format!("[{raw_host}]")

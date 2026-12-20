@@ -741,6 +741,74 @@ impl FreeBsdHostNet {
             self.if_name.clone_from(&if_name.to_owned());
         }
     }
+    fn adopt_existing_blackhole_routes_with<G4, G6>(
+        &mut self,
+        if_name: &str,
+        mut get_v4: G4,
+        mut get_v6: G6,
+    ) where
+        G4: FnMut(Ipv4Net) -> Option<String>,
+        G6: FnMut(Ipv6Net) -> Option<String>,
+    {
+        for half in [IPV4_LOW_HALF, IPV4_HIGH_HALF] {
+            let entry = TrackedRouteV4 {
+                net: half,
+                target: RouteTarget::Blackhole,
+            };
+            if self.installed_routes_v4.iter().any(|r| r.net == half) {
+                continue;
+            }
+            if let Some(out) = get_v4(half)
+                && is_keel_freebsd_blackhole_route_get_output(&out, "127.0.0.1", false)
+            {
+                self.installed_routes_v4.push(entry);
+                if self.if_name.is_empty() {
+                    self.if_name.push_str(if_name);
+                }
+            }
+        }
+        for half in [IPV6_LOW_HALF, IPV6_HIGH_HALF] {
+            let entry = TrackedRouteV6 {
+                net: half,
+                target: RouteTarget::Blackhole,
+            };
+            if self.installed_routes_v6.iter().any(|r| r.net == half) {
+                continue;
+            }
+            if let Some(out) = get_v6(half)
+                && is_keel_freebsd_blackhole_route_get_output(&out, "::1", true)
+            {
+                self.installed_routes_v6.push(entry);
+                if self.if_name.is_empty() {
+                    self.if_name.push_str(if_name);
+                }
+            }
+        }
+    }
+
+    fn adopt_existing_blackhole_routes(&mut self, if_name: &str) {
+        if !Path::new(ROUTE_BIN).is_file() {
+            return;
+        }
+        self.adopt_existing_blackhole_routes_with(
+            if_name,
+            |half| {
+                let args = ["-n", "get", "-inet", &half.to_string()]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                run_cmd_stdout(ROUTE_BIN, &args).ok()
+            },
+            |half| {
+                let args = ["-n", "get", "-inet6", &half.to_string()]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                run_cmd_stdout(ROUTE_BIN, &args).ok()
+            },
+        );
+    }
+
     fn reconcile_routes_with<F4, F6>(
         &mut self,
         if_name: &str,
@@ -952,6 +1020,7 @@ impl HostNet for FreeBsdHostNet {
             changed_v6 = true;
         }
 
+        self.adopt_existing_blackhole_routes(&routes.if_name);
         if let Err(e) = self.reconcile_routes_with(
             &routes.if_name,
             &desired_v4,
@@ -991,6 +1060,7 @@ impl HostNet for FreeBsdHostNet {
         if let Some(fib) = underlay_fib {
             verify_freebsd_underlay_fib_usable(fib)?;
         }
+        self.adopt_existing_blackhole_routes(&pre_routes.if_name);
         self.reconcile_routes_with(
             &pre_routes.if_name,
             &desired_v4,
@@ -1479,5 +1549,46 @@ mod tests {
             ]
         );
         assert_eq!(host.installed_routes_v4, vec![low_bh, high_bh, new_sub]);
+    }
+
+    #[test]
+    fn h18_adopt_existing_blackhole_routes_adopts_loopback_blackholes() {
+        let mut host = FreeBsdHostNet::new();
+        host.adopt_existing_blackhole_routes_with(
+            "keel0",
+            |net| {
+                if net == IPV4_LOW_HALF || net == IPV4_HIGH_HALF {
+                    Some(
+                        "mask: 128.0.0.0\ngateway: 127.0.0.1\nflags: <UP,GATEWAY,STATIC,BLACKHOLE>\n"
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            },
+            |net| {
+                if net == IPV6_LOW_HALF || net == IPV6_HIGH_HALF {
+                    Some(
+                        "mask: 8000::\ngateway: ::1\nflags: <UP,GATEWAY,STATIC,BLACKHOLE>\n"
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(host.if_name, "keel0");
+        assert_eq!(host.installed_routes_v4.len(), 2);
+        assert_eq!(host.installed_routes_v6.len(), 2);
+        assert!(
+            host.installed_routes_v4
+                .iter()
+                .all(|r| r.target == RouteTarget::Blackhole)
+        );
+        assert!(
+            host.installed_routes_v6
+                .iter()
+                .all(|r| r.target == RouteTarget::Blackhole)
+        );
     }
 }

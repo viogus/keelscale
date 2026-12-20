@@ -158,7 +158,7 @@ fn parse_range(s: &str) -> IResult<&str, IpRange> {
         char('-'),
         rest.map_res(IpAddr::from_str),
     )
-    .map_opt(|(x, y)| (x.is_ipv4() == y.is_ipv4()).then_some((x, y)))
+    .map_opt(|(x, y)| (x.is_ipv4() == y.is_ipv4() && x <= y).then_some((x, y)))
     .map(|(x, y)| IpRange::Range(RangeInclusive::new(x, y)))
     .parse_complete(s)
 }
@@ -240,6 +240,11 @@ mod test {
     #[should_panic]
     fn mismatched_ip_kinds() {
         IpRange::try_from("127.0.0.1-ffef::").unwrap();
+    }
+
+    #[test]
+    fn rejects_reversed_range() {
+        assert!(IpRange::try_from("10.0.0.2-10.0.0.1").is_err());
     }
 
     #[test]

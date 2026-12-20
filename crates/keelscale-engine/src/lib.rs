@@ -205,10 +205,7 @@ impl DeviceQueryHandle {
         if self.device_state() != DeviceState::Running {
             return false;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(i64::MAX);
+        let now = self.runtime.control_now_unix().await;
         if let Ok(me) = self.self_node().await
             && me.node_key == key
         {

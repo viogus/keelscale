@@ -28,6 +28,10 @@ type RuleBitset = DynBitset;
 /// structures and taking the bitwise intersection of their results: the surviving bits
 /// are the rule ids that matched. The ruleset name is resolved via a reverse index from
 /// the rule id.
+/// Maximum cumulative `u64` words permitted across [`BartFilter`] bitsets (`16 MiB`),
+/// bounding `O(P * D)` heap expansion even within `MapResponse` item caps (`[H-02]`).
+pub const MAX_BART_BITSET_WORDS: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone, Default)]
 pub struct BartFilter {
     caps: CapLookup,
@@ -43,6 +47,9 @@ pub struct BartFilter {
 
     /// Lookup for ruleset info by name.
     rulesets: BTreeMap<String, RulesetEntry>,
+
+    /// Cumulative allocated `u64` words across `srcs` and `ip_protos` bitsets.
+    bitset_words: usize,
 }
 
 fn pop_freelist(b: &mut DynBitset) -> Option<usize> {
@@ -99,9 +106,21 @@ impl BartFilter {
             .map(|(name, ent)| (name.as_str(), ent.ruleset.as_slice()))
     }
 
+    /// Current cumulative allocated `u64` words across `srcs`, `ip_protos`, and `dsts`.
+    #[inline]
+    pub fn bitset_words(&self) -> usize {
+        self.bitset_words.saturating_add(self.dsts.bitset_words())
+    }
+
     /// Insert a ruleset under the given name. If it already exists, its state
     /// is cleared before updating.
     fn insert(&mut self, name: &str, ruleset: Ruleset) {
+        let _ = self.try_insert_ruleset(name, ruleset, usize::MAX);
+    }
+
+    /// Insert `ruleset`, aborting and clearing storage (returning `false`) if cumulative
+    /// bitset allocations exceed `max_words` (`[H-02]`).
+    pub fn try_insert_ruleset(&mut self, name: &str, ruleset: Ruleset, max_words: usize) -> bool {
         self.remove(name);
 
         let mut ent = RulesetEntry {
@@ -109,6 +128,8 @@ impl BartFilter {
             rule_ids: Default::default(),
         };
 
+        let mut word_delta: isize = 0;
+        let mut exceeded = false;
         for rule in &ent.ruleset {
             let rule_id = if let Some(idx) = pop_freelist(&mut self.rule_freelist) {
                 idx
@@ -122,7 +143,10 @@ impl BartFilter {
             self.rules_to_rulesets[rule_id] = Some(name.to_string());
 
             for proto in &rule.protos {
-                self.ip_protos.entry(*proto).or_default().set(rule_id);
+                let entry = self.ip_protos.entry(*proto).or_default();
+                let before = entry.allocated_words() as isize;
+                entry.set(rule_id);
+                word_delta += entry.allocated_words() as isize - before;
             }
 
             for cap in &rule.src.caps {
@@ -132,21 +156,50 @@ impl BartFilter {
             for &pfx in &rule.src.pfxs {
                 self.srcs.modify(pfx, |val| {
                     if let Some(val) = val {
+                        let before = val.allocated_words() as isize;
                         val.set(rule_id);
+                        word_delta += val.allocated_words() as isize - before;
                         ts_bart::RouteModification::Noop
                     } else {
-                        ts_bart::RouteModification::Insert(DynBitset::empty().with_bit(rule_id))
+                        let bs = DynBitset::empty().with_bit(rule_id);
+                        word_delta += bs.allocated_words() as isize;
+                        ts_bart::RouteModification::Insert(bs)
                     }
                 });
             }
 
             for dstport in &rule.dst {
                 self.dsts.insert(rule_id, dstport.clone());
+                let cur_words = self
+                    .bitset_words
+                    .saturating_add_signed(word_delta)
+                    .saturating_add(self.dsts.bitset_words());
+                if cur_words > max_words {
+                    exceeded = true;
+                    break;
+                }
+            }
+            if exceeded {
+                break;
+            }
+            let cur_words = self
+                .bitset_words
+                .saturating_add_signed(word_delta)
+                .saturating_add(self.dsts.bitset_words());
+            if cur_words > max_words {
+                exceeded = true;
+                break;
             }
         }
 
+        if exceeded {
+            FilterStorage::clear(self);
+            return false;
+        }
+        self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
         self.rulesets.insert(name.to_string(), ent);
         self.compact();
+        true
     }
 
     fn remove(&mut self, ruleset_name: &str) {
@@ -160,10 +213,13 @@ impl BartFilter {
             self.rules_to_rulesets[rule_id] = None;
         }
 
+        let mut word_delta: isize = 0;
         for (rule_id, rule) in entry.rules_and_ids() {
             for proto in &rule.protos {
                 let remove = if let Some(rules) = self.ip_protos.get_mut(proto) {
+                    let before = rules.allocated_words() as isize;
                     rules.clear(rule_id);
+                    word_delta += rules.allocated_words() as isize - before;
                     rules.is_empty()
                 } else {
                     false
@@ -185,7 +241,9 @@ impl BartFilter {
             for &pfx in &rule.src.pfxs {
                 self.srcs.modify(pfx, |val| {
                     if let Some(val) = val {
+                        let before = val.allocated_words() as isize;
                         val.clear(rule_id);
+                        word_delta += val.allocated_words() as isize - before;
 
                         if val.is_empty() {
                             return ts_bart::RouteModification::Remove;
@@ -197,6 +255,7 @@ impl BartFilter {
             }
         }
 
+        self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
         self.compact();
     }
 
@@ -259,6 +318,15 @@ impl FilterStorage for BartFilter {
         self.insert(name, ruleset.collect());
     }
 
+    fn try_insert_dyn(
+        &mut self,
+        name: &str,
+        ruleset: &mut dyn Iterator<Item = Rule>,
+        max_words: usize,
+    ) -> bool {
+        self.try_insert_ruleset(name, ruleset.collect(), max_words)
+    }
+
     fn remove(&mut self, name: &str) {
         self.remove(name);
     }
@@ -271,6 +339,7 @@ impl FilterStorage for BartFilter {
         self.rule_freelist.clear_all();
         self.rules_to_rulesets.clear();
         self.rulesets.clear();
+        self.bitset_words = 0;
     }
 }
 
@@ -863,5 +932,25 @@ mod test {
             assert_eq!(btree.can_access(&probe, []), expect);
             assert_eq!(bart.can_access(&probe, []), expect);
         }
+    }
+
+    #[test]
+    fn h01_try_insert_ruleset_rejects_excess_bitset_words() {
+        let mut bart = BartFilter::default();
+        assert!(bart.try_insert_ruleset("ok", vec![], MAX_BART_BITSET_WORDS));
+        assert!(bart.bitset_words <= MAX_BART_BITSET_WORDS);
+        bart.bitset_words = MAX_BART_BITSET_WORDS;
+        let rule = Rule {
+            src: pf::SrcMatch {
+                pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+                caps: vec![],
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![pf::DstMatch {
+                ips: vec!["100.64.0.2/32".parse().unwrap()],
+                ports: 80..=80,
+            }],
+        };
+        assert!(!bart.try_insert_ruleset("overflow", vec![rule], MAX_BART_BITSET_WORDS));
     }
 }

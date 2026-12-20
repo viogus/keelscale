@@ -50,10 +50,28 @@ pub fn is_reserved_tailnet_v4(ip: Ipv4Addr) -> bool {
 }
 
 pub fn is_invalid_tailnet_v6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+    let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
+    let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
+    let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
+    let is_6to4 = seg[0] == 0x2002;
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
+    let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfe80
+        || is_site_local
+        || is_nat64
+        || is_v4_compat
+        || is_siit
+        || is_6to4
+        || is_teredo
+        || is_discard
+        || is_aws_imds_v6
         || ip.to_ipv4_mapped().is_some()
 }
 
@@ -700,6 +718,30 @@ impl TailnetManifest {
             }
         }
         manifest.domain = validate_domain(&manifest.domain)?;
+        if let Some(pool6) = manifest.ipv6_pool {
+            let tr = pool6.trunc();
+            let forbidden_v6 = [
+                Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 96),
+                Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+                Ipv6Net::new_assert(Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+                Ipv6Net::new_assert(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
+                Ipv6Net::new_assert(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
+                Ipv6Net::new_assert(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+                Ipv6Net::new_assert(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128),
+                Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+                Ipv6Net::new_assert(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
+                Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+                Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96),
+                Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+            ];
+            for ex in forbidden_v6 {
+                if tr.contains(&ex) || ex.contains(&tr) {
+                    return Err(format!(
+                        "ipv6_pool '{pool6}' overlaps reserved IPv6 prefix '{ex}'"
+                    ));
+                }
+            }
+        }
         manifest.ha_probe_interval_secs = manifest.ha_probe_interval_secs.clamp(1, 300);
         manifest.ha_probe_timeout_secs = manifest
             .ha_probe_timeout_secs

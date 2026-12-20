@@ -161,7 +161,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let global_inflight = global_inflight.clone();
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None).await
+                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None, None).await
                     {
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
@@ -312,7 +312,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                  listeners: &mut HashMap<(Proto, u16), Listener>| {
         let (proto, port, generation) = port_ref;
         tracing::debug!(?proto, %port, generation, "all-port: opening listener for gated port");
-        let live_flows = (proto == Proto::Udp).then(|| Arc::new(AtomicUsize::new(0)));
+        let live_flows = Some(Arc::new(AtomicUsize::new(0)));
         let (channel, routes, dialer) = (channel.clone(), routes.clone(), dialer.clone());
         let (global_tcp, global_udp) = (global_tcp.clone(), global_udp.clone());
         let (port_live, ready_tx) = (live_flows.clone(), ready_tx.clone());
@@ -328,6 +328,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             dialer,
                             Some(global_tcp),
                             Some(registered_tx),
+                            port_live,
                         )
                         .await
                     }

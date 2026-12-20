@@ -308,9 +308,62 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
     let handle = opts
         .open(dir)
         .map_err(|e| format!("open directory {} for fchmod 0700: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let fmeta = handle
+            .metadata()
+            .map_err(|e| format!("fstat directory {}: {e}", dir.display()))?;
+        // SAFETY: `geteuid()` reads the process effective UID with no memory side effects.
+        let euid = unsafe { libc::geteuid() };
+        if fmeta.file_type().is_symlink() || !fmeta.is_dir() {
+            return Err(format!(
+                "refusing non-directory or symlinked state directory {}",
+                dir.display()
+            ));
+        }
+        if fmeta.uid() != euid && fmeta.uid() != 0 {
+            return Err(format!(
+                "refusing state directory {} owned by uid {} (expected uid {} or root)",
+                dir.display(),
+                fmeta.uid(),
+                euid
+            ));
+        }
+    }
     handle
         .set_permissions(fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))
+}
+
+#[cfg(unix)]
+fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp.as_os_str());
+        if cur == Path::new("/") {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Allow OS-standard root-owned directory symlinks only at top-level (`/var`, `/tmp`, `/etc`).
+                use std::os::unix::fs::MetadataExt as _;
+                let depth = cur.components().count();
+                if meta.uid() != 0 || depth > 2 {
+                    return Err(format!(
+                        "refusing symlinked state directory ancestor {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!("stat ancestor {}: {e}", cur.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ensure `dir` exists, refusing shared system directories and symlinks. Newly created
@@ -328,6 +381,8 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+    #[cfg(unix)]
+    check_no_symlink_ancestors(dir)?;
     let created = match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -361,8 +416,20 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             false
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                let mut pbuilder = fs::DirBuilder::new();
+                pbuilder.recursive(true).mode(0o700);
+                pbuilder
+                    .create(parent)
+                    .map_err(|e| format!("create parent directory {}: {e}", parent.display()))?;
+            }
+            // Use non-recursive `create` on the final leaf so a concurrent `mkdir` race surfaces
+            // `AlreadyExists` instead of silently succeeding on an attacker-owned directory (`[L-09]`).
             let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
+            builder.mode(0o700);
             builder
                 .create(dir)
                 .map_err(|e| format!("create directory {}: {e}", dir.display()))?;
@@ -1119,5 +1186,18 @@ mod tests {
         assert!(validate_no_dot_components(Path::new("/var/lib/keelscale/."), "state").is_err());
         assert!(validate_no_dot_components(Path::new("/var/lib/../etc"), "state").is_err());
         assert!(validate_no_dot_components(Path::new(""), "state").is_err());
+    }
+
+    #[test]
+    fn m17_check_no_symlink_ancestors_rejects_symlink_component() {
+        let dir = temp_dir("state_m17_sym");
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let sym = dir.join("sym");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        let nested = sym.join("keelscale");
+        assert!(check_no_symlink_ancestors(&nested).is_err());
+        assert!(check_no_symlink_ancestors(&real.join("keelscale")).is_ok());
+        drop(fs::remove_dir_all(&dir));
     }
 }

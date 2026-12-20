@@ -12,7 +12,9 @@ use crate::wire as pf_serde;
 
 use crate as pf;
 #[doc(inline)]
-pub use crate::apply_update as apply_update_dyn;
+pub use crate::state::{
+    apply_update as apply_update_dyn, try_apply_update as try_apply_update_dyn,
+};
 
 /// Convert the given `MapResponse`-deserialized rule into [`pf`] format.
 ///
@@ -104,7 +106,13 @@ where
                         src_pfxs.push(pfx);
                     }
                 }
-                pf_serde::SrcIp::NodeCap(cap) => caps.push(cap.to_string()),
+                pf_serde::SrcIp::NodeCap(cap) => {
+                    if *rem_pfxs == 0 {
+                        return None;
+                    }
+                    *rem_pfxs -= 1;
+                    caps.push(cap.to_string());
+                }
             }
         }
 
@@ -182,17 +190,52 @@ pub struct CapGrant {
 
 /// Maximum retained [`CapGrant`] entries produced by [`retain_cap_grants`] (`[C-01]`).
 pub const MAX_RETAINED_CAP_GRANTS: usize = 16_384;
-/// Maximum cumulative cloned source prefix / node-capability entries across retained grants
-/// (`[C-01]`), preventing `SrcIPs × CapGrant` quadratic heap amplification.
+/// Maximum cumulative cloned source prefix / node-capability / dst / cap-map entries across
+/// retained grants (`[C-01]`, `[H-01]`), preventing `SrcIPs × CapGrant` quadratic amplification.
 pub const MAX_CAP_GRANT_SRC_ITEMS_TOTAL: usize = 131_072;
+/// Maximum estimated owned heap bytes across all retained [`CapGrant`] entries from one
+/// `MapResponse` (`[H-01]`), stopping byte-amplification OOM via cloned `NodeCap` or cap values.
+pub const MAX_CAP_GRANT_BYTES_TOTAL: usize = 16 * 1024 * 1024;
+/// Maximum `SrcIp::NodeCap` entries accepted per application rule (`[H-01]`).
+const MAX_RULE_NODE_CAPS: usize = 256;
 
-/// Retain peer-capability grants from `rules` while debiting shared `MapResponse`-wide budgets
-/// (`rem_grants`, `rem_src_items`). Returns `None` immediately when any budget is exceeded so
-/// callers fail closed without `PacketFilters` multiplying the ceiling (`[H-02]`).
-pub fn retain_cap_grants_with_budget<'r, 'f>(
+/// Estimate owned heap bytes retained by a single [`CapGrant`] for budget enforcement.
+#[must_use]
+pub fn estimate_cap_grant_bytes(grant: &CapGrant) -> usize {
+    let mut bytes = grant
+        .src_pfxs
+        .len()
+        .saturating_mul(core::mem::size_of::<ipnet::IpNet>());
+    bytes = bytes.saturating_add(
+        grant
+            .dst_pfxs
+            .len()
+            .saturating_mul(core::mem::size_of::<ipnet::IpNet>()),
+    );
+    for cap in &grant.src_node_caps {
+        bytes = bytes.saturating_add(cap.len().saturating_add(core::mem::size_of::<String>()));
+    }
+    for (k, vals) in &grant.caps {
+        bytes = bytes.saturating_add(
+            k.len()
+                .saturating_add(core::mem::size_of::<String>())
+                .saturating_add(core::mem::size_of::<Vec<String>>()),
+        );
+        for v in vals {
+            bytes = bytes.saturating_add(v.len().saturating_add(core::mem::size_of::<String>()));
+        }
+    }
+    bytes
+}
+
+/// Retain peer-capability grants from `rules` while debiting shared `MapResponse`-wide item and
+/// heap-byte budgets (`rem_grants`, `rem_src_items`, `rem_bytes`). Returns `None` immediately on
+/// any cap breach (never silently truncating) so callers fail closed (`[H-01]`, `[H-02]`).
+pub fn retain_cap_grants_with_byte_budget<'r, 'f>(
     rules: impl IntoIterator<Item = &'f pf_serde::FilterRule<'r>>,
     rem_grants: &mut usize,
     rem_src_items: &mut usize,
+    rem_bytes: &mut usize,
 ) -> Option<Vec<CapGrant>>
 where
     'r: 'f,
@@ -202,35 +245,65 @@ where
         let Some(app) = rule.as_app() else {
             continue;
         };
+        if app.cap_grant.is_empty() {
+            continue;
+        }
         let mut src_pfxs = Vec::new();
         let mut src_node_caps = Vec::new();
+        let mut src_bytes = 0usize;
         for src in &app.src_ips {
             match src {
                 pf_serde::SrcIp::IpRange(r) => {
-                    if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
-                        continue;
-                    }
                     for pfx in r.iter_prefixes() {
                         if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
-                            break;
+                            return None;
                         }
                         src_pfxs.push(pfx);
+                        src_bytes = src_bytes.saturating_add(core::mem::size_of::<ipnet::IpNet>());
                     }
                 }
                 pf_serde::SrcIp::NodeCap(cap) => {
-                    if src_node_caps.len() < 256 {
-                        src_node_caps.push(cap.to_string());
+                    if src_node_caps.len() >= MAX_RULE_NODE_CAPS {
+                        return None;
                     }
+                    src_bytes = src_bytes
+                        .saturating_add(cap.len().saturating_add(core::mem::size_of::<String>()));
+                    src_node_caps.push(cap.to_string());
                 }
             }
         }
         let per_grant_src = src_pfxs.len().saturating_add(src_node_caps.len());
         for grant in &app.cap_grant {
-            if *rem_grants == 0 || per_grant_src > *rem_src_items {
+            let grant_items = per_grant_src
+                .saturating_add(grant.dsts.len())
+                .saturating_add(grant.peer_caps.len());
+            if *rem_grants == 0 || grant_items > *rem_src_items {
+                return None;
+            }
+            let mut grant_bytes = src_bytes.saturating_add(
+                grant
+                    .dsts
+                    .len()
+                    .saturating_mul(core::mem::size_of::<ipnet::IpNet>()),
+            );
+            for (name, vals) in &grant.peer_caps {
+                grant_bytes = grant_bytes.saturating_add(
+                    name.as_ref()
+                        .len()
+                        .saturating_add(core::mem::size_of::<String>())
+                        .saturating_add(core::mem::size_of::<Vec<String>>()),
+                );
+                for v in vals {
+                    grant_bytes = grant_bytes
+                        .saturating_add(v.len().saturating_add(core::mem::size_of::<String>()));
+                }
+            }
+            if grant_bytes > *rem_bytes {
                 return None;
             }
             *rem_grants -= 1;
-            *rem_src_items -= per_grant_src;
+            *rem_src_items -= grant_items;
+            *rem_bytes -= grant_bytes;
             let caps = grant
                 .peer_caps
                 .iter()
@@ -252,6 +325,20 @@ where
     Some(out)
 }
 
+/// Retain peer-capability grants from `rules` while debiting shared `MapResponse`-wide budgets
+/// (`rem_grants`, `rem_src_items`) plus the default [`MAX_CAP_GRANT_BYTES_TOTAL`] ceiling.
+pub fn retain_cap_grants_with_budget<'r, 'f>(
+    rules: impl IntoIterator<Item = &'f pf_serde::FilterRule<'r>>,
+    rem_grants: &mut usize,
+    rem_src_items: &mut usize,
+) -> Option<Vec<CapGrant>>
+where
+    'r: 'f,
+{
+    let mut rem_bytes = MAX_CAP_GRANT_BYTES_TOTAL;
+    retain_cap_grants_with_byte_budget(rules, rem_grants, rem_src_items, &mut rem_bytes)
+}
+
 /// Retain the peer-capability grants from a set of `MapResponse` filter rules — the application-rule
 /// counterpart to [`rules_to_pf`], which keeps exactly what that drops. Network rules are skipped.
 /// Both `SrcIp::IpRange` (→ [`CapGrant::src_pfxs`]) and `SrcIp::NodeCap` (→
@@ -264,59 +351,9 @@ where
 {
     let mut rem_grants = MAX_RETAINED_CAP_GRANTS;
     let mut rem_src_items = MAX_CAP_GRANT_SRC_ITEMS_TOTAL;
-    let mut out = Vec::new();
-    for rule in rules {
-        let Some(app) = rule.as_app() else {
-            continue;
-        };
-        let mut src_pfxs = Vec::new();
-        let mut src_node_caps = Vec::new();
-        for src in &app.src_ips {
-            match src {
-                pf_serde::SrcIp::IpRange(r) => {
-                    if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
-                        continue;
-                    }
-                    for pfx in r.iter_prefixes() {
-                        if src_pfxs.len() >= MAX_EXPANDED_RULE_SRC_PREFIXES {
-                            break;
-                        }
-                        src_pfxs.push(pfx);
-                    }
-                }
-                pf_serde::SrcIp::NodeCap(cap) => {
-                    if src_node_caps.len() < 256 {
-                        src_node_caps.push(cap.to_string());
-                    }
-                }
-            }
-        }
-        let per_grant_src = src_pfxs.len().saturating_add(src_node_caps.len());
-        for grant in &app.cap_grant {
-            if rem_grants == 0 || per_grant_src > rem_src_items {
-                return out;
-            }
-            rem_grants -= 1;
-            rem_src_items -= per_grant_src;
-            let caps = grant
-                .peer_caps
-                .iter()
-                .map(|(name, vals)| {
-                    (
-                        name.as_ref().to_string(),
-                        vals.iter().map(|v| v.to_string()).collect::<Vec<String>>(),
-                    )
-                })
-                .collect::<BTreeMap<String, Vec<String>>>();
-            out.push(CapGrant {
-                src_pfxs: src_pfxs.clone(),
-                src_node_caps: src_node_caps.clone(),
-                dst_pfxs: grant.dsts.clone(),
-                caps,
-            });
-        }
-    }
-    out
+    let mut rem_bytes = MAX_CAP_GRANT_BYTES_TOTAL;
+    retain_cap_grants_with_byte_budget(rules, &mut rem_grants, &mut rem_src_items, &mut rem_bytes)
+        .unwrap_or_default()
 }
 
 /// The flow-scoped peer-capability map for a `src -> dst` flow (Go `Filter.CapsWithValues`): union
@@ -427,6 +464,25 @@ pub fn apply_update(
         packet_filter,
         should_clear,
         &mut update_map.iter().map(|(k, v)| (k.as_str(), v.clone())),
+    )
+}
+
+/// Like [`apply_update`], enforcing an internal storage word cap (`max_words`) and returning
+/// `false` (clearing `storage`) when exceeded (`[H-02]`).
+pub fn try_apply_update(
+    mut storage: impl pf::FilterStorage,
+    packet_filter: Option<pf::Ruleset>,
+    update_map: &BTreeMap<String, Option<pf::Ruleset>>,
+    max_words: usize,
+) -> bool {
+    let should_clear = should_clear_storage(update_map);
+
+    try_apply_update_dyn(
+        &mut storage,
+        packet_filter,
+        should_clear,
+        &mut update_map.iter().map(|(k, v)| (k.as_str(), v.clone())),
+        max_words,
     )
 }
 
@@ -605,18 +661,33 @@ mod test {
     #[test]
     fn c01_retain_cap_grants_enforces_grant_and_src_item_caps() {
         let mut grants = Vec::new();
-        for _ in 0..=MAX_RETAINED_CAP_GRANTS {
+        for _ in 0..MAX_RETAINED_CAP_GRANTS {
             grants.push(pf_serde::CapGrant {
                 dsts: vec!["100.64.0.1/32".parse().unwrap()],
                 peer_caps: BTreeMap::new(),
             });
         }
-        let rule = pf_serde::FilterRule::Application(pf_serde::AppRule {
+        let exact_rule = pf_serde::FilterRule::Application(pf_serde::AppRule {
+            src_ips: vec![SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap())],
+            cap_grant: grants.clone(),
+        });
+        assert_eq!(
+            retain_cap_grants(&[exact_rule]).len(),
+            MAX_RETAINED_CAP_GRANTS
+        );
+
+        grants.push(pf_serde::CapGrant {
+            dsts: vec!["100.64.0.1/32".parse().unwrap()],
+            peer_caps: BTreeMap::new(),
+        });
+        let overflow_rule = pf_serde::FilterRule::Application(pf_serde::AppRule {
             src_ips: vec![SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap())],
             cap_grant: grants,
         });
-        let retained = retain_cap_grants(&[rule]);
-        assert_eq!(retained.len(), MAX_RETAINED_CAP_GRANTS);
+        assert!(
+            retain_cap_grants(&[overflow_rule]).is_empty(),
+            "exceeding MAX_RETAINED_CAP_GRANTS must fail closed instead of truncating"
+        );
     }
 
     #[test]
@@ -658,5 +729,65 @@ mod test {
             rules_to_pf_with_budget([&net_rule], &mut rem_rules, &mut rem_dsts, &mut rem_pfxs)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn h02_l05_empty_cap_grant_skipped_byte_budget_enforced_and_empty_base_removed() {
+        let empty_app = pf_serde::FilterRule::Application(pf_serde::AppRule {
+            src_ips: vec![SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap())],
+            cap_grant: Vec::new(),
+        });
+        let (mut rg, mut rs, mut rb) = (0, 0, 0);
+        assert_eq!(
+            retain_cap_grants_with_byte_budget([&empty_app], &mut rg, &mut rs, &mut rb),
+            Some(Vec::new())
+        );
+
+        let sized_app = pf_serde::FilterRule::Application(pf_serde::AppRule {
+            src_ips: vec![SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap())],
+            cap_grant: vec![pf_serde::CapGrant {
+                dsts: vec!["100.64.0.1/32".parse().unwrap()],
+                peer_caps: BTreeMap::new(),
+            }],
+        });
+        let (mut rg2, mut rs2, mut rb2) = (4, 16, 1);
+        assert!(
+            retain_cap_grants_with_byte_budget([&sized_app], &mut rg2, &mut rs2, &mut rb2)
+                .is_none(),
+            "byte budget overflow must fail closed"
+        );
+
+        let mut filters = crate::bart::BartFilter::default();
+        let net_rule = pf_serde::FilterRule::Network(NetworkRule {
+            src_ips: vec![SrcIp::from(SRC)],
+            ip_proto: IpProto::NULL_DEFAULTS.to_vec(),
+            dst_ports: vec![DstPort {
+                ports: PORT..=PORT,
+                ip: DST.into(),
+            }],
+        });
+        let pf_rules: pf::Ruleset = rules_to_pf([&net_rule]).collect();
+        let probe = pf::PacketInfo {
+            src: SRC,
+            dst: DST,
+            ip_proto: pf::IpProto::TCP,
+            port: PORT,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(try_apply_update(
+            &mut filters,
+            Some(pf_rules),
+            &BTreeMap::new(),
+            crate::bart::MAX_BART_BITSET_WORDS,
+        ));
+        use pf::FilterExt as _;
+        assert!(filters.can_access(&probe, []));
+        assert!(try_apply_update(
+            &mut filters,
+            Some(Vec::new()),
+            &BTreeMap::new(),
+            crate::bart::MAX_BART_BITSET_WORDS,
+        ));
+        assert!(!filters.can_access(&probe, []));
     }
 }

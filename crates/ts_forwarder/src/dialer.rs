@@ -719,7 +719,7 @@ pub(crate) fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
 
 impl RealDialer for ProxyExitDialer {
     fn refuses_exit_udp(&self) -> bool {
-        self.config.scheme == ProxyScheme::HttpConnect
+        true
     }
 
     async fn dial_tcp(
@@ -1979,5 +1979,15 @@ mod tests {
         assert!(is_forbidden_subnet_or_metadata_dst(vpc_dns_80));
         assert!(is_forbidden_subnet_or_metadata_dst(imds_53));
         assert!(exit_dst_is_forbidden(vpc_dns_53));
+    }
+
+    #[test]
+    fn m10_socks5_proxy_exit_dialer_refuses_exit_udp() {
+        let proxy = ProxyExitDialer::new(ProxyConfig {
+            addr: "127.0.0.1:1080".parse().unwrap(),
+            scheme: ProxyScheme::Socks5,
+            auth: None,
+        });
+        assert!(proxy.refuses_exit_udp());
     }
 }

@@ -1243,6 +1243,8 @@ fn parse_get(query_str: Option<&str>) -> DohRequest {
 /// queries even on legacy browsers without `Sec-Fetch-*` (`[M-16]`).
 fn get_accept_allows_doh(req: &httparse::Request<'_, '_>) -> bool {
     let mut saw_dns_message = false;
+    let mut host_is_peer = false;
+    let mut saw_non_cors_header = false;
     for h in req.headers.iter() {
         if h.name.is_empty() {
             break;
@@ -1250,8 +1252,33 @@ fn get_accept_allows_doh(req: &httparse::Request<'_, '_>) -> bool {
         if h.name.eq_ignore_ascii_case("upgrade-insecure-requests")
             || h.name.eq_ignore_ascii_case("sec-purpose")
             || h.name.eq_ignore_ascii_case("purpose")
+            || h.name.eq_ignore_ascii_case("cookie")
+            || h.name.eq_ignore_ascii_case("accept-language")
+            || h.name.eq_ignore_ascii_case("dnt")
+            || h.name.eq_ignore_ascii_case("sec-gpc")
+            || h.name
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("sec-ch-"))
         {
             return false;
+        }
+        if h.name.eq_ignore_ascii_case("user-agent")
+            && h.value
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"mozilla/"))
+        {
+            return false;
+        }
+        if h.name.eq_ignore_ascii_case("host")
+            && let Ok(v) = std::str::from_utf8(h.value)
+            && v.trim() == "peer"
+        {
+            host_is_peer = true;
+        }
+        if h.name.eq_ignore_ascii_case("x-tailscale-peerapi")
+            || h.name.eq_ignore_ascii_case("content-type")
+        {
+            saw_non_cors_header = true;
         }
         if h.name.eq_ignore_ascii_case("accept") {
             let Ok(v) = std::str::from_utf8(h.value) else {
@@ -1272,7 +1299,7 @@ fn get_accept_allows_doh(req: &httparse::Request<'_, '_>) -> bool {
             }
         }
     }
-    saw_dns_message
+    saw_dns_message && (host_is_peer || saw_non_cors_header)
 }
 
 /// Look up a request header value case-insensitively.

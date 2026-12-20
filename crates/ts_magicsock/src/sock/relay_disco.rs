@@ -864,7 +864,7 @@ impl MagicSock {
 
     fn disco_known_sender_slot(&self, sender: DiscoPublicKey) -> usize {
         use std::hash::BuildHasher as _;
-        (self.disco_src_hasher.hash_one(sender.to_bytes()) as usize) % 64
+        (self.disco_src_hasher.hash_one(sender.to_bytes()) as usize) % 1024
     }
 
     fn collect_protected_disco_keys(&self) -> std::collections::HashSet<DiscoPublicKey> {
@@ -969,12 +969,12 @@ impl MagicSock {
         claimed_sender: DiscoPublicKey,
         known_ip_for_sender: bool,
     ) -> bool {
-        const SRC_BURST_MT: u64 = 1_024_000;
-        const SRC_REFILL_PER_SEC: u64 = 512;
+        const SRC_BURST_MT: u64 = 256_000;
+        const SRC_REFILL_PER_SEC: u64 = 128;
         const KNOWN_SENDER_BURST_MT: u64 = 4_096_000;
         const KNOWN_SENDER_REFILL_PER_SEC: u64 = 2048;
-        const SENDER_BURST_MT: u64 = 2_048_000;
-        const SENDER_REFILL_PER_SEC: u64 = 1024;
+        const SENDER_BURST_MT: u64 = 4_096_000;
+        const SENDER_REFILL_PER_SEC: u64 = 2048;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
         const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         let now = Instant::now();
@@ -1872,13 +1872,8 @@ impl MagicSock {
                                     })
                                 });
                             owner_and_best.filter(|&(owner, best)| {
-                                let owner_is_netmap = paths
-                                    .get(&owner)
-                                    .is_some_and(|pp| pp.has_netmap_candidate(best));
                                 !paths.iter().any(|(&other, pp)| {
-                                    other != owner
-                                        && (pp.best_addr(now) == Some(best)
-                                            || (!owner_is_netmap && pp.has_netmap_candidate(best)))
+                                    other != owner && pp.best_addr(now) == Some(best)
                                 })
                             })
                         };
@@ -1890,14 +1885,8 @@ impl MagicSock {
                             && !to_reclaim.iter().any(|(a, _)| *a == confirmed_ep)
                         {
                             let paths = lock(&self.paths);
-                            let owner_is_netmap = paths
-                                .get(&owner)
-                                .is_some_and(|pp| pp.has_netmap_candidate(confirmed_ep));
                             let other_holds = paths.iter().any(|(&other, pp)| {
-                                other != owner
-                                    && (pp.best_addr(now) == Some(confirmed_ep)
-                                        || (!owner_is_netmap
-                                            && pp.has_netmap_candidate(confirmed_ep)))
+                                other != owner && pp.best_addr(now) == Some(confirmed_ep)
                             });
                             if !other_holds {
                                 to_reclaim.push((confirmed_ep, owner));

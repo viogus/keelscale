@@ -37,7 +37,7 @@ pub use rule::{
     DstMatch, Rule, Ruleset, SrcMatch, permits_unlocked_nodes, permits_unlocked_nodes_with_caps,
 };
 #[doc(inline)]
-pub use state::apply_update;
+pub use state::{apply_update, try_apply_update};
 
 use crate::filter::CapIter;
 

@@ -91,7 +91,20 @@ where
         node = root.into_node().expect("child is a path node");
     }
 
-    (None, None)
+    let ret = node.remove_prefix(BaseIndex::new(1));
+    let removal_info = if ret.is_some() {
+        try_remove_last_child(
+            node,
+            octets,
+            octets.len(),
+            prefix.addr().is_ipv4() && octets.len() < 4,
+            compression_root_depth,
+        )
+    } else {
+        None
+    };
+
+    (ret, removal_info)
 }
 
 pub struct RemovalInfo<T> {

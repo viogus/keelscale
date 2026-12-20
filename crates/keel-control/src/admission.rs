@@ -36,7 +36,7 @@ pub const HARD_MAX_SESSIONS_PER_MACHINE: usize = 8;
 /// unauthenticated quarantine stage (upgraded to `256 KiB` once authenticated).
 pub const MAX_UNAUTH_RPC_BODY_BYTES: usize = 32 * 1024;
 /// Global concurrent unauthenticated RPC body budget (`512 * 32 KiB = 16 MiB` total RAM ceiling).
-pub const MAX_CONCURRENT_UNAUTH_BODY_READS: usize = 512;
+pub const MAX_CONCURRENT_UNAUTH_BODY_READS: usize = MAX_UNAUTH_H2_HARD_INFLIGHT;
 /// Global concurrent authenticated RPC body budget (`256 * 256 KiB = 64 MiB` total RAM ceiling).
 pub const MAX_CONCURRENT_AUTHED_BODY_READS: usize = 256;
 /// Dedicated authenticated RPC body-read permits reserved for static `tailnet.hujson` nodes so

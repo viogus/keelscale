@@ -44,6 +44,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
     dialer: Arc<D>,
     global_inflight: Option<Arc<Semaphore>>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
+    live_flows: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     let listen_addr = std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
@@ -88,10 +89,21 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
         };
         let routes = routes.borrow().clone();
         let dialer = dialer.clone();
+        let live_guard = live_flows.as_ref().map(|c| {
+            struct LiveFlowGuard(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for LiveFlowGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LiveFlowGuard(Arc::clone(c))
+        });
         tokio::spawn(async move {
-            // Hold both permits for the whole splice lifetime; released on drop.
+            // Hold permits and live-flow guard for the whole splice lifetime; released on drop.
             let _permit = permit;
             let _global = global_permit;
+            let _live_guard = live_guard;
             splice_one(overlay, routes, dialer).await;
         });
     }
@@ -243,7 +255,7 @@ mod tests {
             let d = dialer.clone();
             let g = global.clone();
             tokio::spawn(async move {
-                let _ = run_tcp_port(ch, port, rx, d, Some(g), None).await;
+                let _ = run_tcp_port(ch, port, rx, d, Some(g), None, None).await;
             });
         }
 
