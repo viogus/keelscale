@@ -704,20 +704,20 @@ mod test {
     #[test]
     fn h10_allocated_words_tracks_spilled_capacity_and_normalizes() {
         let mut bs = TestBitset::EMPTY;
-        for idx in (0..256).step_by(64) {
+        for idx in (0..1024).step_by(64) {
             bs.set(idx);
         }
-        let words_before = bs.allocated_words();
         assert!(
-            words_before >= 1,
+            bs.allocated_words() >= 16,
             "spilled chunks must report allocated words"
         );
-        for idx in (64..256).step_by(64) {
+        for idx in (64..1024).step_by(64) {
             bs.clear(idx);
         }
-        assert!(
-            bs.allocated_words() <= words_before,
-            "normalize/clear must shrink excess capacity"
+        assert_eq!(
+            bs.allocated_words(),
+            1,
+            "normalize/clear must shrink spilled capacity back to 1 word"
         );
         bs.clear_all();
         assert_eq!(bs.allocated_words(), 0);

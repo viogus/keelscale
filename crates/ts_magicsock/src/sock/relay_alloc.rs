@@ -162,13 +162,18 @@ impl MagicSock {
         if let Some(srv) = &server {
             srv.set_allow_private_addrs(self.allow_private_relay_addrs());
             let iface_src = Arc::clone(&self.interface_addrs);
-            let seed: Vec<IpAddr> = self
-                .self_endpoints()
-                .into_iter()
-                .map(|ep| ep.addr.ip())
-                .collect();
+            let reflexive_src = Arc::clone(&self.reflexive);
+            let initial_portmapped = lock(&self.portmapped).map(|(sa, _)| sa.ip());
             srv.ensure_local_self_ips(Arc::new(move || {
-                collect_usable_non_loopback_ips(&iface_src, &seed)
+                let mut extra: Vec<IpAddr> = lock(&reflexive_src)
+                    .addrs()
+                    .into_iter()
+                    .map(|sa| sa.ip())
+                    .collect();
+                if let Some(pm_ip) = initial_portmapped {
+                    extra.push(pm_ip);
+                }
+                collect_usable_non_loopback_ips(&iface_src, &extra)
             }));
         }
         *lock(&self.relay_server) = server;

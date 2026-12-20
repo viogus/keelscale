@@ -80,6 +80,12 @@ pub(crate) fn parse_authorized_keys(
                 path.display()
             )));
         }
+        if !ts_keys::is_contributory_x25519_public(&key.to_bytes()) {
+            return Err(DerperError::Policy(format!(
+                "refusing low-order Curve25519 node public key in {}:{line_no}",
+                path.display()
+            )));
+        }
         if !keys.contains(&key) {
             if keys.len() >= MAX_AUTHORIZED_KEYS_COUNT {
                 return Err(DerperError::Policy(format!(

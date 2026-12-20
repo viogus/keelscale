@@ -312,7 +312,8 @@ pub struct MagicSock {
     relay_paths: Arc<Mutex<RelayPaths>>,
     /// Bounded recent `(sender, tx_id)` ring for inbound DISCO Pings to drop spoofed/captured
     /// Ping replays before emitting a Pong.
-    recent_ping_txids: Mutex<VecDeque<(DiscoPublicKey, disco::TxId)>>,
+    /// Bounded per-peer ring of recently accepted ping txids (anti-replay without cross-peer eviction, `[H-07]`).
+    recent_ping_txids: Mutex<HashMap<DiscoPublicKey, (VecDeque<disco::TxId>, Instant)>>,
     /// Per-peer `(peer, signal_kind)` millitoken rate-limit buckets throttling inbound DERP
     /// `CallMeMaybe` forced ping sweeps and `CallMeMaybeVia` bind fan-out bursts.
     derp_signal_buckets: Mutex<HashMap<(DiscoPublicKey, u8), (u32, Instant)>>,
@@ -347,8 +348,6 @@ pub struct MagicSock {
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_known_sender_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
@@ -499,8 +498,6 @@ impl MagicSock {
             udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
-            udp_pre_aead_known_sender_buckets: Mutex::new(Box::new([(4_096_000, now_init); 1024])),
-            udp_pre_aead_sender_buckets: Mutex::default(),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),
@@ -742,18 +739,32 @@ impl MagicSock {
         }
     }
 
-    /// Record `(sender, tx_id)` in a bounded ring; returns `true` if already seen (replay).
+    /// Record `(sender, tx_id)` in a per-peer bounded ring; returns `true` if already seen (replay).
     fn is_replayed_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
-        const MAX_RECENT_PINGS: usize = 256;
+        const MAX_RECENT_PINGS_PER_PEER: usize = 64;
+        const MAX_RECENT_PING_PEERS: usize = 1024;
+        let now = Instant::now();
         let mut recent = lock(&self.recent_ping_txids);
-        let key = (sender, tx_id);
-        if recent.contains(&key) {
+        if !recent.contains_key(&sender)
+            && recent.len() >= MAX_RECENT_PING_PEERS
+            && let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            recent.remove(&oldest);
+        }
+        let (ring, last_seen) = recent
+            .entry(sender)
+            .or_insert_with(|| (VecDeque::new(), now));
+        *last_seen = now;
+        if ring.contains(&tx_id) {
             return true;
         }
-        if recent.len() >= MAX_RECENT_PINGS {
-            recent.pop_front();
+        if ring.len() >= MAX_RECENT_PINGS_PER_PEER {
+            ring.pop_front();
         }
-        recent.push_back(key);
+        ring.push_back(tx_id);
         false
     }
 
@@ -1583,7 +1594,9 @@ impl MagicSock {
             let mut other_claims = std::collections::HashSet::new();
             for &ep in &learned.accepted {
                 if paths.iter().any(|(&other, pp)| {
-                    other != peer && (pp.best_addr(now) == Some(ep) || pp.has_candidate(ep))
+                    other != peer
+                        && (pp.best_addr(now) == Some(ep)
+                            || pp.has_verified_or_netmap_candidate(ep))
                 }) {
                     other_claims.insert(ep);
                 }
@@ -1984,8 +1997,8 @@ impl MagicSock {
             sb.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
         }
         {
-            let mut psb = lock(&self.udp_pre_aead_sender_buckets);
-            psb.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
+            let mut rp = lock(&self.recent_ping_txids);
+            rp.retain(|k, _| live.contains(k));
         }
 
         if let Some(srv) = self.relay_server() {

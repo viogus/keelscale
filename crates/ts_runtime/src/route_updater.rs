@@ -299,6 +299,9 @@ impl RouteUpdater {
         let mut exit_node_satisfied = exit_node_selector.is_none();
 
         for (id, peer) in state.peers.peers() {
+            if peer.expired || peer.unsigned_peer_api_only {
+                continue;
+            }
             let span = tracing::trace_span!(
                 "peer_update",
                 peer_key = %peer.node_key,
@@ -314,6 +317,9 @@ impl RouteUpdater {
             // `set_accept_routes` toggle re-filters both on the next recompute (driven by the
             // `RepublishState` kick), keeping them coupled.
             for route in peer.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
+                if !self.env.enable_ipv6 && matches!(route, ipnet::IpNet::V6(_)) {
+                    continue;
+                }
                 if ts_control::is_forbidden_non_exit_prefix(route) {
                     continue;
                 }
@@ -557,7 +563,10 @@ fn split_inbound_routes(
 
     for &accepted_route in &node.accepted_routes {
         let r = accepted_route.trunc();
-        if !enable_ipv6 && matches!(r, ipnet::IpNet::V6(_)) {
+        // Keep locally-advertised & control-approved IPv6 exit routes (`::/0`, `/1`) routed to
+        // `forwarder_transport` so `ForwarderActor::reject_ipv6` can answer immediately for Happy
+        // Eyeballs fallback while excluding IPv6 self/subnet routes when `!enable_ipv6` (`[M-07]`).
+        if !enable_ipv6 && matches!(r, ipnet::IpNet::V6(_)) && r.prefix_len() > 1 {
             continue;
         }
         // Forbidden (host-local / cloud-infra) prefixes are rejected BEFORE any self-address or

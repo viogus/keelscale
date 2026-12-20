@@ -46,8 +46,10 @@ pub const MAX_DYNAMIC_AUTHED_BODY_READS: usize =
     MAX_CONCURRENT_AUTHED_BODY_READS - STATIC_RESERVED_AUTHED_BODY_READS;
 pub const MAX_AUTHED_BODY_TIMEOUTS_PER_CONN: u8 = 2;
 pub const MAX_AUTHED_BODY_INFLIGHT_PER_CONN: u8 = 2;
+pub const MAX_AUTHED_BODY_INFLIGHT_PER_DYNAMIC_MACHINE: usize = 2;
 pub const MAX_AUTHED_BODY_STRIKES_PER_CONN: u8 = 4;
-const SLOW_BODY_FAILURE_THRESHOLD: Duration = Duration::from_secs(2);
+pub const MAX_AUTHED_PREFLIGHT_REJECTS_PER_CONN: u8 = 8;
+const SLOW_BODY_FAILURE_THRESHOLD: Duration = Duration::from_millis(500);
 /// Minimum grace window (`1.5s`) during which a newly admitted single-connection `/64` bucket
 /// cannot be evicted by other single-connection `/64` buckets, defeating `/48` handshake churn DoS
 /// while still evicting multi-connection buckets immediately and stalled connections after `1.5s`.
@@ -507,22 +509,25 @@ impl EvictingStagePool {
                     })
                 });
                 let multi_non_loop = over_s48_non_loop.or_else(|| {
-                    g.slots.iter().find_map(|(&id, entry)| {
-                        (!entry.is_loopback
-                            && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
-                            .then_some(id)
-                    })
+                    g.slots
+                        .iter()
+                        .filter_map(|(&id, entry)| {
+                            if entry.is_loopback {
+                                return None;
+                            }
+                            let b_cnt = g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0);
+                            let s48_cnt = entry
+                                .bucket
+                                .v6_slash48()
+                                .and_then(|s48| g.slash48_counts.get(&s48).copied())
+                                .unwrap_or(0);
+                            let group_cnt = b_cnt.max(s48_cnt);
+                            (group_cnt > 1).then_some((group_cnt, id))
+                        })
+                        .max_by_key(|&(cnt, id)| (cnt, std::cmp::Reverse(id)))
+                        .map(|(_, id)| id)
                 });
-                let multi_s48_non_loop = multi_non_loop.or_else(|| {
-                    g.slots.iter().find_map(|(&id, entry)| {
-                        (!entry.is_loopback
-                            && entry.bucket.v6_slash48().is_some_and(|s48| {
-                                g.slash48_counts.get(&s48).copied().unwrap_or(0) > 1
-                            }))
-                        .then_some(id)
-                    })
-                });
-                let multi_any = multi_s48_non_loop.or_else(|| {
+                let multi_any = multi_non_loop.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1).then_some(id)
                     })
@@ -624,6 +629,7 @@ impl EvictingStagePool {
 
 struct MachineSlotState {
     inflight_total: usize,
+    dynamic_body_inflight: usize,
     active_slots: BTreeMap<u64, watch::Sender<bool>>,
 }
 
@@ -706,6 +712,31 @@ impl MachineSessionLimiter {
         }
     }
 
+    pub(crate) fn try_take_dynamic_body_slot(&self, machine_key: &MachinePublicKey) -> bool {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(st) = g.by_machine.get_mut(machine_key) else {
+            return false;
+        };
+        if st.dynamic_body_inflight >= MAX_AUTHED_BODY_INFLIGHT_PER_DYNAMIC_MACHINE {
+            return false;
+        }
+        st.dynamic_body_inflight += 1;
+        true
+    }
+
+    pub(crate) fn release_dynamic_body_slot(&self, machine_key: &MachinePublicKey) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(st) = g.by_machine.get_mut(machine_key) {
+            st.dynamic_body_inflight = st.dynamic_body_inflight.saturating_sub(1);
+        }
+    }
+
     pub(crate) fn try_reserve(
         self: &Arc<Self>,
         machine_key: MachinePublicKey,
@@ -719,6 +750,7 @@ impl MachineSessionLimiter {
             .entry(machine_key)
             .or_insert_with(|| MachineSlotState {
                 inflight_total: 0,
+                dynamic_body_inflight: 0,
                 active_slots: BTreeMap::new(),
             });
         if st.inflight_total >= self.hard_max_inflight {
@@ -880,6 +912,7 @@ pub(crate) struct ConnAuthTracker {
     authed_body_timeouts: AtomicU8,
     authed_body_inflight: AtomicU8,
     authed_body_strikes: AtomicU8,
+    authed_preflight_rejects: AtomicU8,
     gate: Mutex<GateInner>,
     unauth_body_sem: Arc<Semaphore>,
     authed_body_sem: Arc<Semaphore>,
@@ -896,6 +929,7 @@ pub(crate) enum RpcFlightTicket {
         body_permit: Option<OwnedSemaphorePermit>,
         dynamic_body_permit: Option<OwnedSemaphorePermit>,
         body_slot_held: bool,
+        machine_body_slot_held: bool,
     },
     Unauthed {
         tracker: Arc<ConnAuthTracker>,
@@ -912,9 +946,16 @@ impl RpcFlightTicket {
                 body_permit,
                 dynamic_body_permit,
                 body_slot_held,
+                machine_body_slot_held,
             } => {
                 drop(body_permit.take());
                 drop(dynamic_body_permit.take());
+                if *machine_body_slot_held {
+                    *machine_body_slot_held = false;
+                    tracker
+                        .machine_limiter
+                        .release_dynamic_body_slot(&tracker.client_machine_key);
+                }
                 if *body_slot_held {
                     *body_slot_held = false;
                     tracker.release_authed_body_slot();
@@ -939,8 +980,15 @@ impl Drop for RpcFlightTicket {
             Self::AlreadyAuthed {
                 tracker,
                 body_slot_held,
+                machine_body_slot_held,
                 ..
             } => {
+                if *machine_body_slot_held {
+                    *machine_body_slot_held = false;
+                    tracker
+                        .machine_limiter
+                        .release_dynamic_body_slot(&tracker.client_machine_key);
+                }
                 if *body_slot_held {
                     *body_slot_held = false;
                     tracker.release_authed_body_slot();
@@ -978,6 +1026,7 @@ impl ConnAuthTracker {
             authed_body_timeouts: AtomicU8::new(0),
             authed_body_inflight: AtomicU8::new(0),
             authed_body_strikes: AtomicU8::new(0),
+            authed_preflight_rejects: AtomicU8::new(0),
             gate: Mutex::new(GateInner {
                 stage: ConnPermitStage::Unauthed {
                     _unauth_slot: unauth_slot,
@@ -1021,6 +1070,23 @@ impl ConnAuthTracker {
         }
     }
 
+    pub(crate) fn record_authed_preflight_reject(&self, elapsed: Duration) {
+        if !self.is_authed() {
+            return;
+        }
+        if elapsed >= SLOW_BODY_FAILURE_THRESHOLD {
+            let prev = self.authed_body_strikes.fetch_add(1, Ordering::AcqRel);
+            if prev.saturating_add(1) >= MAX_AUTHED_BODY_STRIKES_PER_CONN {
+                self.force_close_conn();
+                return;
+            }
+        }
+        let prev = self.authed_preflight_rejects.fetch_add(1, Ordering::AcqRel);
+        if prev.saturating_add(1) >= MAX_AUTHED_PREFLIGHT_REJECTS_PER_CONN {
+            self.force_close_conn();
+        }
+    }
+
     fn try_take_authed_body_slot(&self) -> bool {
         let mut cur = self.authed_body_inflight.load(Ordering::Acquire);
         loop {
@@ -1057,16 +1123,26 @@ impl ConnAuthTracker {
     fn acquire_authed_body_permits(
         &self,
         tier: PreflightAuth,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>), UnauthFlightReject> {
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>, bool), UnauthFlightReject>
+    {
         if !self.try_take_authed_body_slot() {
             return Err(UnauthFlightReject::BusyOrClosed);
         }
-        let dynamic_permit = match tier {
-            PreflightAuth::Static => None,
+        let (dynamic_permit, machine_slot_held) = match tier {
+            PreflightAuth::Static => (None, false),
             PreflightAuth::Dynamic => {
+                if !self
+                    .machine_limiter
+                    .try_take_dynamic_body_slot(&self.client_machine_key)
+                {
+                    self.release_authed_body_slot();
+                    return Err(UnauthFlightReject::BusyOrClosed);
+                }
                 match Arc::clone(&self.dynamic_authed_body_sem).try_acquire_owned() {
-                    Ok(p) => Some(p),
+                    Ok(p) => (Some(p), true),
                     Err(_) => {
+                        self.machine_limiter
+                            .release_dynamic_body_slot(&self.client_machine_key);
                         self.release_authed_body_slot();
                         return Err(UnauthFlightReject::BodyBudgetExhausted);
                     }
@@ -1075,10 +1151,14 @@ impl ConnAuthTracker {
         };
         let Ok(body_permit) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
             drop(dynamic_permit);
+            if machine_slot_held {
+                self.machine_limiter
+                    .release_dynamic_body_slot(&self.client_machine_key);
+            }
             self.release_authed_body_slot();
             return Err(UnauthFlightReject::BodyBudgetExhausted);
         };
-        Ok((body_permit, dynamic_permit))
+        Ok((body_permit, dynamic_permit, machine_slot_held))
     }
 
     /// Acquire the single-flight unauthenticated RPC ticket (and optional `32 KiB` body memory
@@ -1095,17 +1175,19 @@ impl ConnAuthTracker {
             let ConnPermitStage::Authed { tier, .. } = g.stage else {
                 return Err(UnauthFlightReject::BusyOrClosed);
             };
-            let (body_permit, dynamic_body_permit, body_slot_held) = if needs_body_budget {
-                let (bp, dp) = self.acquire_authed_body_permits(tier)?;
-                (Some(bp), dp, true)
-            } else {
-                (None, None, false)
-            };
+            let (body_permit, dynamic_body_permit, body_slot_held, machine_body_slot_held) =
+                if needs_body_budget {
+                    let (bp, dp, mh) = self.acquire_authed_body_permits(tier)?;
+                    (Some(bp), dp, true, mh)
+                } else {
+                    (None, None, false, false)
+                };
             return Ok(RpcFlightTicket::AlreadyAuthed {
                 tracker: Arc::clone(self),
                 body_permit,
                 dynamic_body_permit,
                 body_slot_held,
+                machine_body_slot_held,
             });
         }
 
@@ -1125,17 +1207,19 @@ impl ConnAuthTracker {
         match g.stage {
             ConnPermitStage::Authed { tier, .. } => {
                 drop(body_permit);
-                let (authed_permit, dynamic_body_permit, body_slot_held) = if needs_body_budget {
-                    let (bp, dp) = self.acquire_authed_body_permits(tier)?;
-                    (Some(bp), dp, true)
-                } else {
-                    (None, None, false)
-                };
+                let (authed_permit, dynamic_body_permit, body_slot_held, machine_body_slot_held) =
+                    if needs_body_budget {
+                        let (bp, dp, mh) = self.acquire_authed_body_permits(tier)?;
+                        (Some(bp), dp, true, mh)
+                    } else {
+                        (None, None, false, false)
+                    };
                 Ok(RpcFlightTicket::AlreadyAuthed {
                     tracker: Arc::clone(self),
                     body_permit: authed_permit,
                     dynamic_body_permit,
                     body_slot_held,
+                    machine_body_slot_held,
                 })
             }
             ConnPermitStage::Closed => Err(UnauthFlightReject::BusyOrClosed),
@@ -1173,9 +1257,6 @@ impl ConnAuthTracker {
         }
     }
 
-    /// Reserve global (plus dynamic-tier when `tier == PreflightAuth::Dynamic`), per-IP, and
-    /// per-`MachinePublicKey` capacity *after* preflight validation succeeds and *before* mutating
-    /// or persisting control-plane state.
     pub(crate) fn try_reserve(&self, tier: PreflightAuth) -> Option<AuthReservation> {
         {
             let g = self

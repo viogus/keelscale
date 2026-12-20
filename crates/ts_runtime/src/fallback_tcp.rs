@@ -37,7 +37,10 @@ use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -57,6 +60,8 @@ use tokio::sync::Semaphore;
 /// permanently materialize that many tasks + netstack sockets (remote FD/memory-exhaustion DoS).
 /// Over the cap, SYNs to *new* ports are dropped (no listener spawned) until a port is evicted.
 const MAX_PORTS: usize = 1024;
+/// Maximum active fallback ports attributed to a single source IP (`[M-10]`).
+const MAX_PORTS_PER_SRC: usize = 256;
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it is
 /// reaped (its task aborted and the port freed so a later packet can re-trigger it).
@@ -94,9 +99,13 @@ struct PortEntry {
     /// Monotonic generation tag distinguishing this listener from a later replacement on the same
     /// port if an exiting task races with idle reaping.
     generation: u64,
+    /// Source IP that triggered opening this port (for per-source quota accounting, `[M-10]`).
+    owner_src: Ipv4Addr,
+    /// Live accepted flows currently served on this port (prevents idle reap while busy).
+    live_flows: Arc<AtomicUsize>,
     /// Aborts the listener task on eviction / observer drop.
     handle: tokio::task::AbortHandle,
-    /// Last time an inbound packet for this port was observed (for idle eviction).
+    /// Last time an accepted flow was active on this port (never refreshed by bare SYNs).
     last: Instant,
 }
 
@@ -230,6 +239,7 @@ async fn run_observer(
     };
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let mut src_counts: HashMap<Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -238,15 +248,19 @@ async fn run_observer(
         tokio::select! {
             packet = raw.recv_bytes() => {
                 let packet = packet?;
-                let Some(port) = syn_dst_port(&packet) else {
+                let Some((src_ip, port)) = syn_src_and_dst_port(&packet) else {
                     continue;
                 };
-                if let Some(entry) = ports.get_mut(&port) {
-                    entry.last = Instant::now();
+                if ports.contains_key(&port) {
+                    // Do NOT refresh idle timer on bare SYNs so one peer cannot pin ports (`[M-10]`).
                     continue;
                 }
                 if ports.len() >= MAX_PORTS {
                     tracing::warn!(%port, "fallback-tcp: at max active ports ({MAX_PORTS}); dropping new port");
+                    continue;
+                }
+                if src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
+                    tracing::warn!(%port, %src_ip, "fallback-tcp: per-source port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
                 // Cold path only: skip ports an explicit listener already owns so a fallback
@@ -259,6 +273,12 @@ async fn run_observer(
                         continue;
                     }
                 }
+                if ports.contains_key(&port)
+                    || ports.len() >= MAX_PORTS
+                    || src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC
+                {
+                    continue;
+                }
                 let Some(inner) = inner.upgrade() else {
                     // Manager dropped; nothing left to serve.
                     return Ok(());
@@ -269,23 +289,55 @@ async fn run_observer(
                 let channel = channel.clone();
                 let exit_tx = exit_tx.clone();
                 let global_inflight = global_inflight.clone();
+                let live_flows = Arc::new(AtomicUsize::new(0));
+                let task_live = Arc::clone(&live_flows);
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = run_port(channel, port, inner, global_inflight).await {
+                    if let Err(e) = run_port(channel, port, inner, global_inflight, task_live).await {
                         tracing::warn!(%port, error = %e, "fallback-tcp listener exited");
                     }
                     let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { generation, handle, last: Instant::now() });
+                *src_counts.entry(src_ip).or_insert(0) += 1;
+                ports.insert(
+                    port,
+                    PortEntry {
+                        generation,
+                        owner_src: src_ip,
+                        live_flows,
+                        handle,
+                        last: Instant::now(),
+                    },
+                );
             }
             Some((port, generation)) = exit_rx.recv() => {
-                if ports.get(&port).is_some_and(|e| e.generation == generation) {
-                    ports.remove(&port);
+                if ports.get(&port).is_some_and(|e| e.generation == generation)
+                    && let Some(removed) = ports.remove(&port)
+                    && let Some(cnt) = src_counts.get_mut(&removed.owner_src)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        src_counts.remove(&removed.owner_src);
+                    }
                 }
             }
             _ = reap.tick() => {
+                let now = Instant::now();
                 let before = ports.len();
-                ports.retain(|_, e| e.last.elapsed() < PORT_IDLE);
+                ports.retain(|_, e| {
+                    if e.live_flows.load(Ordering::Acquire) > 0 {
+                        e.last = now;
+                        return true;
+                    }
+                    let keep = e.last.elapsed() < PORT_IDLE;
+                    if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            src_counts.remove(&e.owner_src);
+                        }
+                    }
+                    keep
+                });
                 let reaped = before - ports.len();
                 if reaped > 0 {
                     tracing::debug!(reaped, "fallback-tcp: reaped idle listeners");
@@ -302,6 +354,7 @@ async fn run_port(
     port: u16,
     inner: Arc<Mutex<Inner>>,
     global_inflight: Arc<Semaphore>,
+    live_flows: Arc<AtomicUsize>,
 ) -> Result<(), netstack::netcore::Error> {
     let listen_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
@@ -340,9 +393,18 @@ async fn run_port(
 
         match dispatch(&handlers, src, dst) {
             Some(conn_handler) => {
+                struct LiveGuard(Arc<AtomicUsize>);
+                impl Drop for LiveGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                live_flows.fetch_add(1, Ordering::AcqRel);
+                let guard = LiveGuard(Arc::clone(&live_flows));
                 tokio::spawn(async move {
                     let _permit = permit; // released when the handler future completes
                     let _global_permit = global_permit;
+                    let _live_guard = guard;
                     conn_handler(overlay).await;
                 });
             }
@@ -374,17 +436,22 @@ fn dispatch(handlers: &[Handler], src: SocketAddr, dst: SocketAddr) -> Option<Fa
 
 /// Parse a raw IPv4 packet and return its TCP destination port iff it is a connection-initiating
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
-fn syn_dst_port(packet: &[u8]) -> Option<u16> {
+fn syn_src_and_dst_port(packet: &[u8]) -> Option<(Ipv4Addr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
     if tcp.syn() && !tcp.ack() && tcp.dst_port() != 0 {
-        Some(tcp.dst_port())
+        Some((ip.src_addr(), tcp.dst_port()))
     } else {
         None
     }
+}
+
+#[cfg(test)]
+fn syn_dst_port(packet: &[u8]) -> Option<u16> {
+    syn_src_and_dst_port(packet).map(|(_, port)| port)
 }
 
 #[cfg(test)]

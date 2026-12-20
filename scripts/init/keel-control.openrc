@@ -34,12 +34,16 @@ keel_control_is_shared_dir() {
 }
 
 checkconfig() {
+    _cmd_clean=$(keel_control_clean_abs_path "${command}") || {
+        eerror "Refusing unsafe command '${command}'"
+        return 1
+    }
     _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || {
         eerror "Refusing unsafe keel_control_manifest '${keel_control_manifest}'"
         return 1
     }
     ebegin "Validating ${name} manifest (${_manifest_clean})"
-    "${command}" check --manifest "${_manifest_clean}" >/dev/null
+    "${_cmd_clean}" check --manifest "${_manifest_clean}" >/dev/null
     eend $?
 }
 
@@ -63,7 +67,7 @@ keel_control_valid_listen() {
 
 keel_control_valid_extra_args() {
     case "$1" in
-        *[\;\|\&\`\$\(\)\<\>\"\'\\]*) return 1 ;;
+        *[!A-Za-z0-9\ ._/:=,+@-]*) return 1 ;;
     esac
     return 0
 }
@@ -136,8 +140,12 @@ start_pre() {
 }
 
 reload() {
+    _cmd_clean=$(keel_control_clean_abs_path "${command}") || {
+        eerror "Refusing unsafe command '${command}'"
+        return 1
+    }
     checkconfig || return 1
     ebegin "Reloading ${name} TLS certificate and tailnet manifest"
-    start-stop-daemon --signal HUP --exec "${command}" --name "${procname}" --pidfile "${pidfile}"
+    start-stop-daemon --signal HUP --exec "${_cmd_clean}" --name "${procname}" --pidfile "${pidfile}"
     eend $?
 }

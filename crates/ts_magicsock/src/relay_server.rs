@@ -47,17 +47,11 @@ pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 ///   sessions.
 /// - `CLIENT_CTRL_*`, `SLOT_CTRL_*`, and `GLOBAL_CTRL_*` apply strictly AFTER AEAD verification
 ///   AND replay/generation/challenge validation (`[M-05]`).
-const GLOBAL_PRE_AEAD_BURST: u32 = 8192;
-const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 4096;
-const SLOT_PRE_AEAD_BURST: u32 = 1024;
-const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 512;
-const SLOT_VERIFIED_PRE_AEAD_BURST: u32 = 512;
-const SLOT_VERIFIED_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
+const GLOBAL_PRE_AEAD_BURST: u32 = 65_536;
+const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 32_768;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
-const SRC_PRE_AEAD_BURST: u32 = 128;
-const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 64;
-const VERIFIED_SRC_PRE_AEAD_BURST: u32 = 512;
-const VERIFIED_SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
+const SRC_PRE_AEAD_BURST: u32 = 256;
+const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
 const GLOBAL_CTRL_BURST: u32 = 1024;
 const GLOBAL_CTRL_REFILL_PER_SEC: u32 = 512;
 const CLIENT_CTRL_BURST: u32 = 48;
@@ -108,8 +102,6 @@ struct ClientSlot {
     bound: Option<BoundPeer>,
     pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
     pending_cursor: usize,
-    pre_aead_bucket: TokenBucket,
-    verified_pre_aead_bucket: TokenBucket,
     ctrl_bucket: TokenBucket,
     answer_ctrl_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
@@ -123,16 +115,6 @@ impl ClientSlot {
             bound: None,
             pending: [None; MAX_PENDING_CHALLENGES_PER_SLOT],
             pending_cursor: 0,
-            pre_aead_bucket: TokenBucket::new(
-                SLOT_PRE_AEAD_BURST,
-                SLOT_PRE_AEAD_REFILL_PER_SEC,
-                now,
-            ),
-            verified_pre_aead_bucket: TokenBucket::new(
-                SLOT_VERIFIED_PRE_AEAD_BURST,
-                SLOT_VERIFIED_PRE_AEAD_REFILL_PER_SEC,
-                now,
-            ),
             ctrl_bucket: TokenBucket::new(SLOT_CTRL_BURST, SLOT_CTRL_REFILL_PER_SEC, now),
             answer_ctrl_bucket: TokenBucket::new(
                 SLOT_ANSWER_CTRL_BURST,
@@ -266,7 +248,6 @@ struct RelayServerState {
     client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
     src_pre_aead_buckets: Vec<TokenBucket>,
-    verified_src_pre_aead_buckets: Vec<TokenBucket>,
     global_pre_aead_bucket: TokenBucket,
     global_ctrl_bucket: TokenBucket,
 }
@@ -289,14 +270,6 @@ impl RelayServerState {
                 TokenBucket::new(
                     SRC_PRE_AEAD_BURST,
                     SRC_PRE_AEAD_REFILL_PER_SEC,
-                    now
-                );
-                SRC_PRE_AEAD_SLOTS
-            ],
-            verified_src_pre_aead_buckets: vec![
-                TokenBucket::new(
-                    VERIFIED_SRC_PRE_AEAD_BURST,
-                    VERIFIED_SRC_PRE_AEAD_REFILL_PER_SEC,
                     now
                 );
                 SRC_PRE_AEAD_SLOTS
@@ -912,33 +885,15 @@ impl UdpRelayServerInner {
                 return;
             };
             let from_ip = from.ip().to_canonical();
-            let known_slot_ip = sess.slots[slot_idx]
+            // Pre-AEAD only exempts IPs already proven via an AEAD + challenge-verified `bound`
+            // address (never unverified `pending` entries), and never debits per-slot or shared
+            // verified-source buckets before AEAD (`[H-08]`).
+            let bound_slot_ip = sess.slots[slot_idx]
                 .bound
-                .is_some_and(|b| b.addr.ip().to_canonical() == from_ip)
-                || sess.slots[slot_idx]
-                    .pending
-                    .iter()
-                    .flatten()
-                    .any(|p| p.addr.ip().to_canonical() == from_ip);
-            let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
-            if known_slot_ip {
-                if !st.verified_src_pre_aead_buckets[src_idx].try_take(now) {
-                    return;
-                }
-                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                    return;
-                };
-                if !sess.slots[slot_idx].verified_pre_aead_bucket.try_take(now) {
-                    return;
-                }
-            } else {
+                .is_some_and(|b| b.addr.ip().to_canonical() == from_ip);
+            if !bound_slot_ip {
+                let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
                 if !st.src_pre_aead_buckets[src_idx].try_take(now) {
-                    return;
-                }
-                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                    return;
-                };
-                if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
                     return;
                 }
             }

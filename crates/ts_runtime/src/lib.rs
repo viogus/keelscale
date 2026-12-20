@@ -1057,10 +1057,9 @@ impl RuntimeQueryHandle {
         {
             return ts;
         }
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(i64::MAX)
+        // Fail closed when `ControlRunner` is unavailable so skewed/pre-NTP local clocks cannot
+        // admit expired keys (`[M-08]`).
+        i64::MAX
     }
 
     pub async fn peer_by_node_key(
@@ -1135,6 +1134,9 @@ impl RuntimeQueryHandle {
         else {
             return Ok(None);
         };
+        if node.expired || node.unsigned_peer_api_only {
+            return Ok(None);
+        }
         let Some(disco) = node.disco_key else {
             return Ok(None);
         };
@@ -1436,6 +1438,9 @@ impl Runtime {
         else {
             return Ok(None);
         };
+        if node.expired || node.unsigned_peer_api_only {
+            return Ok(None);
+        }
         let Some(disco) = node.disco_key else {
             return Ok(None);
         };
@@ -2138,6 +2143,9 @@ fn peer_whois_caps(
     peer_ip: core::net::IpAddr,
     self_node: &ts_control::Node,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
+    if peer_node.expired || peer_node.unsigned_peer_api_only {
+        return std::collections::BTreeMap::new();
+    }
     let self_ip: core::net::IpAddr = if peer_ip.is_ipv6() {
         self_node.tailnet_address.ipv6.addr().into()
     } else {

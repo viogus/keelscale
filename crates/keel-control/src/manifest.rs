@@ -864,13 +864,21 @@ impl TailnetManifest {
             if n.node_key.to_bytes().iter().all(|&b| b == 0) {
                 return Err(format!("node '{name}' has all-zero node_key"));
             }
+            if !ts_keys::is_contributory_x25519_public(&n.node_key.to_bytes()) {
+                return Err(format!("node '{name}' has low-order Curve25519 node_key"));
+            }
             if !seen_keys.insert(n.node_key) {
                 return Err(format!("duplicate node_key on node '{name}'"));
             }
-            if let Some(mk) = n.machine_key
-                && mk.to_bytes().iter().all(|&b| b == 0)
-            {
-                return Err(format!("node '{name}' has all-zero machine_key"));
+            if let Some(mk) = n.machine_key {
+                if mk.to_bytes().iter().all(|&b| b == 0) {
+                    return Err(format!("node '{name}' has all-zero machine_key"));
+                }
+                if !ts_keys::is_contributory_x25519_public(&mk.to_bytes()) {
+                    return Err(format!(
+                        "node '{name}' has low-order Curve25519 machine_key"
+                    ));
+                }
             }
             if is_reserved_tailnet_v4(n.ipv4) || !manifest.ipv4_pool.trunc().contains(&n.ipv4) {
                 return Err(format!(
@@ -1309,6 +1317,11 @@ pub fn export_from_headscale(
             .trim()
             .parse()
             .map_err(|e| format!("parse node_key on Headscale node {node_id}: {e}"))?;
+        if !ts_keys::is_contributory_x25519_public(&node_key.to_bytes()) {
+            return Err(format!(
+                "Headscale node {node_id} has non-contributory/low-order node_key"
+            ));
+        }
         let machine_key: Option<MachinePublicKey> = match hn
             .machine_key
             .as_deref()
@@ -1321,6 +1334,10 @@ pub fn export_from_headscale(
                     .map_err(|e| format!("parse machine_key on Headscale node {node_id}: {e}"))?;
                 if parsed.to_bytes().iter().all(|&b| b == 0) {
                     None
+                } else if !ts_keys::is_contributory_x25519_public(&parsed.to_bytes()) {
+                    return Err(format!(
+                        "Headscale node {node_id} has non-contributory/low-order machine_key"
+                    ));
                 } else {
                     Some(parsed)
                 }

@@ -480,6 +480,8 @@ fn run_cmd_stdout(bin: &str, argv: &[String]) -> Result<String, String> {
     let label = format!("{bin} {}", argv.join(" "));
     let mut child = Command::new(bin)
         .args(argv)
+        .env_clear()
+        .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -503,6 +505,8 @@ fn run_cmd(bin: &str, argv: &[String]) -> Result<(), String> {
     let label = format!("{bin} {}", argv.join(" "));
     let child = Command::new(bin)
         .args(argv)
+        .env_clear()
+        .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -573,6 +577,8 @@ fn run_resolvconf_add(if_name: &str, exclusive: bool, payload: &str) -> Result<(
     let label = format!("{RESOLVCONF_BIN} {}", argv.join(" "));
     let mut child = Command::new(RESOLVCONF_BIN)
         .args(&argv)
+        .env_clear()
+        .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1167,6 +1173,10 @@ impl HostNet for FreeBsdHostNet {
 
     fn dns_backend_active(&self) -> bool {
         self.resolvconf_if.is_some() || self.resolvconf_handled
+    }
+
+    fn has_active_exit_killswitch(&mut self) -> bool {
+        !self.installed_routes_v4.is_empty() || !self.installed_routes_v6.is_empty()
     }
 
     fn teardown(&mut self) {

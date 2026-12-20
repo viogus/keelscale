@@ -260,9 +260,25 @@ pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
         "/private/tmp",
     ];
     let norm = normalized_lexical_path(dir);
-    FORBIDDEN_SHARED_DIRS
+    if FORBIDDEN_SHARED_DIRS
         .iter()
         .any(|p| dir == Path::new(p) || norm == Path::new(p))
+    {
+        return true;
+    }
+    if !dir.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        let abs = cwd.join(dir);
+        let abs_norm = normalized_lexical_path(&abs);
+        if FORBIDDEN_SHARED_DIRS
+            .iter()
+            .any(|p| abs == Path::new(p) || abs_norm == Path::new(p))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn is_keel_owned_dir_name(dir: &Path) -> bool {
@@ -337,6 +353,100 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn is_allowed_os_symlink(cur: &Path, uid: u32) -> bool {
+    if uid != 0 {
+        return false;
+    }
+    // Allow only root-owned OS-standard top-level symlinks (`/var`, `/tmp`, `/etc`,
+    // `/run` at depth 2) or Debian/Ubuntu/Alpine `/var/run -> /run` (`[M-16]`).
+    let depth = cur.components().count();
+    let is_std_top = depth == 2 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc" | "/run"));
+    let is_var_run_symlink = cur == Path::new("/var/run")
+        && fs::read_link(cur).is_ok_and(|t| t == Path::new("/run") || t == Path::new("../run"));
+    is_std_top || is_var_run_symlink
+}
+
+#[cfg(unix)]
+fn validate_ancestor_stat(
+    cur: &Path,
+    uid: u32,
+    gid: u32,
+    is_dir: bool,
+    mode: u32,
+    euid: u32,
+    egid: u32,
+) -> Result<(), String> {
+    if !is_dir {
+        return Err(format!("ancestor {} is not a directory", cur.display()));
+    }
+    if uid != 0 && uid != euid {
+        return Err(format!(
+            "refusing state directory ancestor {} owned by uid {} (expected root or uid {})",
+            cur.display(),
+            uid,
+            euid
+        ));
+    }
+    let is_root_sticky = uid == 0 && (mode & 0o1000 != 0);
+    if mode & 0o002 != 0 && !is_root_sticky {
+        return Err(format!(
+            "refusing unsafe world-writable state directory ancestor {} (mode {:o}, uid {}, gid {})",
+            cur.display(),
+            mode & 0o7777,
+            uid,
+            gid
+        ));
+    }
+    if mode & 0o020 != 0 && !is_root_sticky && gid != 0 && gid != egid {
+        return Err(format!(
+            "refusing unsafe group-writable state directory ancestor {} (mode {:o}, uid {}, gid {})",
+            cur.display(),
+            mode & 0o7777,
+            uid,
+            gid
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_ancestor_component(
+    cur: &Path,
+    meta: &fs::Metadata,
+    euid: u32,
+    egid: u32,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if meta.file_type().is_symlink() {
+        if !is_allowed_os_symlink(cur, meta.uid()) {
+            return Err(format!(
+                "refusing symlinked state directory ancestor {}",
+                cur.display()
+            ));
+        }
+        let target_meta = fs::metadata(cur)
+            .map_err(|e| format!("stat target of symlinked ancestor {}: {e}", cur.display()))?;
+        if !target_meta.is_dir() || target_meta.uid() != 0 {
+            return Err(format!(
+                "refusing symlinked ancestor {} whose target is not a root-owned directory",
+                cur.display()
+            ));
+        }
+        return Ok(());
+    }
+    validate_ancestor_stat(
+        cur,
+        meta.uid(),
+        meta.gid(),
+        meta.is_dir(),
+        meta.permissions().mode(),
+        euid,
+        egid,
+    )
+}
+
+#[cfg(unix)]
 pub(crate) fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Err("refusing empty path".to_string());
@@ -356,6 +466,8 @@ pub(crate) fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
         &resolved
     };
     validate_no_dot_components(check_dir, "state path")?;
+    // SAFETY: `geteuid()` and `getegid()` read effective process IDs with no side effects.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let mut cur = PathBuf::new();
     for comp in check_dir.components() {
         match comp {
@@ -371,24 +483,7 @@ pub(crate) fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
             continue;
         }
         match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                // Allow only root-owned OS-standard top-level symlinks (`/var`, `/tmp`, `/etc`,
-                // `/run` at depth 2) or Debian/Ubuntu/Alpine `/var/run -> /run` (`[M-16]`).
-                use std::os::unix::fs::MetadataExt as _;
-                let depth = cur.components().count();
-                let is_std_top =
-                    depth == 2 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc" | "/run"));
-                let is_var_run_symlink = cur == Path::new("/var/run")
-                    && fs::read_link(&cur)
-                        .is_ok_and(|t| t == Path::new("/run") || t == Path::new("../run"));
-                if meta.uid() != 0 || (!is_std_top && !is_var_run_symlink) {
-                    return Err(format!(
-                        "refusing symlinked state directory ancestor {}",
-                        cur.display()
-                    ));
-                }
-            }
-            Ok(_) => {}
+            Ok(meta) => validate_ancestor_component(&cur, &meta, euid, egid)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => {
                 return Err(format!("stat ancestor {}: {e}", cur.display()));
@@ -400,27 +495,181 @@ pub(crate) fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        cur.push(comp.as_os_str());
-        if cur == Path::new("/") || cur.as_os_str().is_empty() {
-            continue;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned open file descriptor from `open`/`openat`.
+            unsafe {
+                libc::close(self.0);
+            }
         }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if !meta.is_dir() && !meta.file_type().is_symlink() {
-                    return Err(format!("ancestor {} is not a directory", cur.display()));
+    }
+
+    let resolved;
+    let target = if dir.is_absolute() {
+        dir
+    } else {
+        resolved = std::env::current_dir()
+            .map_err(|e| {
+                format!(
+                    "resolve current working directory for {}: {e}",
+                    dir.display()
+                )
+            })?
+            .join(dir);
+        &resolved
+    };
+    validate_no_dot_components(target, "directory")?;
+    let target = strip_trailing_slashes(target);
+    // SAFETY: `geteuid()` and `getegid()` read effective process IDs with no side effects.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+    // SAFETY: `c"/"` is a valid NUL-terminated path literal.
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "open root directory /: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut cur_fd = FdGuard(root_fd);
+    let mut cur = PathBuf::from("/");
+    let comps: Vec<_> = target
+        .components()
+        .filter(|c| !matches!(c, Component::RootDir))
+        .collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        cur.push(comp.as_os_str());
+        let name = CString::new(comp.as_os_str().as_bytes())
+            .map_err(|_| format!("invalid NUL byte in path component {}", cur.display()))?;
+        let mut created = false;
+        let mut followed_os_symlink = false;
+        // SAFETY: `cur_fd.0` is a valid open directory fd and `name` is NUL-terminated.
+        let mut fd = unsafe {
+            libc::openat(
+                cur_fd.0,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENOENT) => {
+                    // SAFETY: `cur_fd.0` is a valid open directory fd and `name` is NUL-terminated.
+                    if unsafe { libc::mkdirat(cur_fd.0, name.as_ptr(), 0o700) } != 0 {
+                        let mk_err = std::io::Error::last_os_error();
+                        if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                            return Err(format!("create directory {}: {mk_err}", cur.display()));
+                        }
+                    } else {
+                        created = true;
+                    }
+                    // SAFETY: `cur_fd.0` is a valid open directory fd and `name` is NUL-terminated.
+                    fd = unsafe {
+                        libc::openat(
+                            cur_fd.0,
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(format!(
+                            "open directory {}: {}",
+                            cur.display(),
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                }
+                Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                    // SAFETY: `lst` is initialized immediately by `fstatat` below.
+                    let mut lst: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: `cur_fd.0` is valid, `name` is NUL-terminated, `lst` is writable.
+                    if unsafe {
+                        libc::fstatat(cur_fd.0, name.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
+                    } != 0
+                        || (lst.st_mode & libc::S_IFMT) != libc::S_IFLNK
+                        || !is_allowed_os_symlink(&cur, lst.st_uid)
+                    {
+                        return Err(format!(
+                            "refusing symlinked or non-directory component {}",
+                            cur.display()
+                        ));
+                    }
+                    // SAFETY: `cur` was verified to be an allowed root-owned OS symlink above.
+                    fd = unsafe {
+                        libc::openat(
+                            cur_fd.0,
+                            name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(format!(
+                            "open symlinked OS ancestor {}: {}",
+                            cur.display(),
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    followed_os_symlink = true;
+                }
+                _ => {
+                    return Err(format!("open directory {}: {err}", cur.display()));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                builder
-                    .create(&cur)
-                    .map_err(|e| format!("create directory {}: {e}", cur.display()))?;
-            }
-            Err(e) => return Err(format!("stat directory {}: {e}", cur.display())),
         }
+        let next_fd = FdGuard(fd);
+        // SAFETY: `st` is initialized immediately by `fstat` on the valid open `next_fd.0`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `next_fd.0` is an open directory fd and `st` is writable.
+        if unsafe { libc::fstat(next_fd.0, &mut st) } != 0 {
+            return Err(format!(
+                "fstat directory {}: {}",
+                cur.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        if followed_os_symlink && (!is_dir || st.st_uid != 0) {
+            return Err(format!(
+                "refusing symlinked OS ancestor {} whose target is not a root-owned directory",
+                cur.display()
+            ));
+        }
+        if is_last {
+            if !is_dir || (st.st_uid != euid && st.st_uid != 0) {
+                return Err(format!(
+                    "refusing state directory {} owned by uid {} (expected uid {} or root)",
+                    cur.display(),
+                    st.st_uid,
+                    euid
+                ));
+            }
+            if created {
+                // SAFETY: `next_fd.0` is a valid directory fd owned by `euid` created above.
+                if unsafe { libc::fchmod(next_fd.0, 0o700) } != 0 {
+                    return Err(format!(
+                        "fchmod 0700 {}: {}",
+                        cur.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+        } else {
+            #[allow(clippy::useless_conversion)]
+            let mode_u32: u32 = st.st_mode.into();
+            validate_ancestor_stat(&cur, st.st_uid, st.st_gid, is_dir, mode_u32, euid, egid)?;
+        }
+        cur_fd = next_fd;
     }
     Ok(())
 }
@@ -1266,6 +1515,12 @@ mod tests {
         {
             assert!(check_no_symlink_ancestors(Path::new("/var/run/keelscale")).is_ok());
         }
+        // `[H-12]`: World-writable non-sticky ancestor must be rejected.
+        let writable_anc = dir.join("world_writable");
+        fs::create_dir_all(&writable_anc).unwrap();
+        fs::set_permissions(&writable_anc, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check_no_symlink_ancestors(&writable_anc.join("keelscale")).is_err());
+        assert!(create_dirs_private_stepwise(&writable_anc.join("keelscale")).is_err());
         drop(fs::remove_dir_all(&dir));
     }
 }

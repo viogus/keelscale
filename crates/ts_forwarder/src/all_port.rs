@@ -60,6 +60,8 @@ use crate::{
 /// SYNs/datagrams to *new* ports are dropped (no listener spawned) until a port is evicted.
 /// Dropping an over-cap port is fail-closed: nothing is dialed.
 pub(crate) const MAX_PORTS: usize = 1024;
+/// Maximum active all-port listeners attributed to a single source IP (`[M-10]`).
+const MAX_PORTS_PER_SRC: usize = 256;
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it
 /// is reaped (its task aborted and the port freed so a later packet can re-trigger it). Bounds
@@ -96,9 +98,13 @@ struct PortEntry {
     /// Monotonic generation tag distinguishing this listener from a later replacement on the same
     /// port if an exiting task races with idle reaping.
     generation: u64,
+    /// Source IP that triggered opening this port (for per-source quota accounting, `[M-10]`).
+    owner_src: core::net::Ipv4Addr,
+    /// Live accepted flows currently served on this port.
+    live_flows: Arc<AtomicUsize>,
     /// Aborts the listener task on eviction / manager drop.
     handle: tokio::task::AbortHandle,
-    /// Last time an inbound packet for this port was observed (for idle eviction).
+    /// Last time an accepted flow (TCP) or packet (UDP) kept this port active.
     last: Instant,
 }
 
@@ -132,6 +138,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     // generation spawned after an idle reap.
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -140,15 +147,19 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
         tokio::select! {
             packet = raw.recv_bytes() => {
                 let packet = packet?;
-                let Some(port) = syn_dst_port(&packet) else {
+                let Some((src_ip, port)) = syn_src_and_dst_port(&packet) else {
                     continue;
                 };
-                if let Some(entry) = ports.get_mut(&port) {
-                    entry.last = Instant::now();
+                if ports.contains_key(&port) {
+                    // Do NOT refresh idle timer on bare SYNs (`[M-10]`).
                     continue;
                 }
                 if ports.len() >= MAX_PORTS {
                     tracing::warn!(%port, "all-port: at max active tcp ports ({MAX_PORTS}); dropping new port");
+                    continue;
+                }
+                if src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
+                    tracing::warn!(%port, %src_ip, "all-port: per-source tcp port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
                 tracing::debug!(%port, "all-port: starting tcp listener on demand");
@@ -159,9 +170,11 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
                 let global_inflight = global_inflight.clone();
+                let live_flows = Arc::new(AtomicUsize::new(0));
+                let task_live = Arc::clone(&live_flows);
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None, None).await
+                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None, Some(task_live)).await
                     {
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
@@ -169,18 +182,48 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { generation, handle, last: Instant::now() });
+                *src_counts.entry(src_ip).or_insert(0) += 1;
+                ports.insert(
+                    port,
+                    PortEntry {
+                        generation,
+                        owner_src: src_ip,
+                        live_flows,
+                        handle,
+                        last: Instant::now(),
+                    },
+                );
             }
             Some((port, generation)) = exit_rx.recv() => {
                 // Remove only if the exiting task matches the currently installed generation (#2).
-                if ports.get(&port).is_some_and(|e| e.generation == generation) {
-                    ports.remove(&port);
+                if ports.get(&port).is_some_and(|e| e.generation == generation)
+                    && let Some(removed) = ports.remove(&port)
+                    && let Some(cnt) = src_counts.get_mut(&removed.owner_src)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        src_counts.remove(&removed.owner_src);
+                    }
                 }
             }
             _ = reap.tick() => {
+                let now = Instant::now();
                 let before = ports.len();
                 // Aborts each evicted listener via PortEntry::drop, freeing the port (#1).
-                ports.retain(|_, e| e.last.elapsed() < PORT_IDLE);
+                ports.retain(|_, e| {
+                    if e.live_flows.load(Ordering::Relaxed) > 0 {
+                        e.last = now;
+                        return true;
+                    }
+                    let keep = e.last.elapsed() < PORT_IDLE;
+                    if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            src_counts.remove(&e.owner_src);
+                        }
+                    }
+                    keep
+                });
                 let reaped = before - ports.len();
                 if reaped > 0 {
                     tracing::debug!(reaped, "all-port: reaped idle tcp listeners");
@@ -209,6 +252,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -217,7 +261,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
         tokio::select! {
             packet = raw.recv_bytes() => {
                 let packet = packet?;
-                let Some(port) = udp_dst_port(&packet) else {
+                let Some((src_ip, port)) = udp_src_and_dst_port(&packet) else {
                     continue;
                 };
                 if let Some(entry) = ports.get_mut(&port) {
@@ -228,6 +272,10 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     tracing::warn!(%port, "all-port: at max active udp ports ({MAX_PORTS}); dropping new port");
                     continue;
                 }
+                if src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
+                    tracing::warn!(%port, %src_ip, "all-port: per-source udp port cap reached ({MAX_PORTS_PER_SRC})");
+                    continue;
+                }
                 tracing::debug!(%port, "all-port: binding udp relay on demand");
                 next_gen = next_gen.wrapping_add(1);
                 let generation = next_gen;
@@ -236,9 +284,11 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
                 let global_flows = global_flows.clone();
+                let live_flows = Arc::new(AtomicUsize::new(0));
+                let task_live = Arc::clone(&live_flows);
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_udp_port(channel, port, routes, dialer, Some(global_flows), None, None).await
+                        run_udp_port(channel, port, routes, dialer, Some(global_flows), None, Some(task_live)).await
                     {
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
@@ -246,16 +296,46 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { generation, handle, last: Instant::now() });
+                *src_counts.entry(src_ip).or_insert(0) += 1;
+                ports.insert(
+                    port,
+                    PortEntry {
+                        generation,
+                        owner_src: src_ip,
+                        live_flows,
+                        handle,
+                        last: Instant::now(),
+                    },
+                );
             }
             Some((port, generation)) = exit_rx.recv() => {
-                if ports.get(&port).is_some_and(|e| e.generation == generation) {
-                    ports.remove(&port);
+                if ports.get(&port).is_some_and(|e| e.generation == generation)
+                    && let Some(removed) = ports.remove(&port)
+                    && let Some(cnt) = src_counts.get_mut(&removed.owner_src)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        src_counts.remove(&removed.owner_src);
+                    }
                 }
             }
             _ = reap.tick() => {
+                let now = Instant::now();
                 let before = ports.len();
-                ports.retain(|_, e| e.last.elapsed() < PORT_IDLE);
+                ports.retain(|_, e| {
+                    if e.live_flows.load(Ordering::Relaxed) > 0 {
+                        e.last = now;
+                        return true;
+                    }
+                    let keep = e.last.elapsed() < PORT_IDLE;
+                    if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            src_counts.remove(&e.owner_src);
+                        }
+                    }
+                    keep
+                });
                 let reaped = before - ports.len();
                 if reaped > 0 {
                     tracing::debug!(reaped, "all-port: reaped idle udp relays");
@@ -448,7 +528,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
 
 /// Parse a raw IPv4 packet and return its TCP destination port iff it is a connection-initiating
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
-fn syn_dst_port(packet: &[u8]) -> Option<u16> {
+fn syn_src_and_dst_port(packet: &[u8]) -> Option<(core::net::Ipv4Addr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
         return None;
@@ -456,21 +536,30 @@ fn syn_dst_port(packet: &[u8]) -> Option<u16> {
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
     // A connection-initiating SYN has SYN set and ACK clear; only non-zero ports can listen.
     if tcp.syn() && !tcp.ack() && tcp.dst_port() != 0 {
-        Some(tcp.dst_port())
+        Some((ip.src_addr(), tcp.dst_port()))
     } else {
         None
     }
 }
 
-/// Parse a raw IPv4 packet and return its non-zero UDP destination port. Non-UDP or malformed
-/// packets yield `None`.
-fn udp_dst_port(packet: &[u8]) -> Option<u16> {
+#[cfg(test)]
+fn syn_dst_port(packet: &[u8]) -> Option<u16> {
+    syn_src_and_dst_port(packet).map(|(_, port)| port)
+}
+
+/// Parse a raw IPv4 packet and return its source IP and non-zero UDP destination port.
+fn udp_src_and_dst_port(packet: &[u8]) -> Option<(core::net::Ipv4Addr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Udp {
         return None;
     }
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;
-    (udp.dst_port() != 0).then_some(udp.dst_port())
+    (udp.dst_port() != 0).then_some((ip.src_addr(), udp.dst_port()))
+}
+
+#[cfg(test)]
+fn udp_dst_port(packet: &[u8]) -> Option<u16> {
+    udp_src_and_dst_port(packet).map(|(_, port)| port)
 }
 
 #[cfg(test)]

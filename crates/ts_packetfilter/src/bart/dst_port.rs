@@ -41,12 +41,26 @@ pub struct DstMatchLookup {
 
     /// Cumulative allocated `u64` words across `dsts` and `ports` bitsets.
     bitset_words: usize,
+
+    /// Estimated structural `u64` words for `dstmatch_ids` entries and trie nodes (`[M-13]`).
+    structural_words: usize,
+}
+
+fn dst_structural_words(dst: &DstMatch) -> usize {
+    8usize.saturating_add(
+        dst.ips
+            .iter()
+            .map(|p| if p.addr().is_ipv6() { 16 } else { 4 })
+            .sum::<usize>(),
+    )
 }
 
 impl DstMatchLookup {
     #[inline]
     pub fn bitset_words(&self) -> usize {
         self.bitset_words
+            .saturating_add(self.structural_words)
+            .saturating_add(self.freelist.allocated_words())
     }
 
     pub fn insert(&mut self, rule: RuleId, dst: DstMatch) {
@@ -63,6 +77,9 @@ impl DstMatchLookup {
             _ = self.dstmatch_id_to_rule_id[free].insert(rule);
 
             self.dstmatch_ids.insert((rule, dst.clone()), free);
+            self.structural_words = self
+                .structural_words
+                .saturating_add(dst_structural_words(&dst));
 
             free
         } else {
@@ -71,6 +88,9 @@ impl DstMatchLookup {
             self.dstmatch_id_to_rule_id.push(Some(rule));
 
             self.dstmatch_ids.insert((rule, dst.clone()), idx);
+            self.structural_words = self
+                .structural_words
+                .saturating_add(dst_structural_words(&dst));
 
             idx
         };
@@ -150,7 +170,11 @@ impl DstMatchLookup {
 
         self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
 
-        if self.dstmatch_ids.remove(&(rule, dst.clone())).is_none() {
+        if self.dstmatch_ids.remove(&(rule, dst.clone())).is_some() {
+            self.structural_words = self
+                .structural_words
+                .saturating_sub(dst_structural_words(dst));
+        } else {
             debug_assert!(false, "dstmatch_ids missing entry for removed dst");
         }
 
@@ -179,6 +203,7 @@ impl DstMatchLookup {
         self.dsts.clear();
         self.dstmatch_id_to_rule_id.clear();
         self.bitset_words = 0;
+        self.structural_words = 0;
     }
 
     fn lookup_dstmatch_id(&self, rule: RuleId, dst: &DstMatch) -> Option<DstMatchId> {

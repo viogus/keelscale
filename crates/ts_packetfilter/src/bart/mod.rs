@@ -50,6 +50,36 @@ pub struct BartFilter {
 
     /// Cumulative allocated `u64` words across `srcs` and `ip_protos` bitsets.
     bitset_words: usize,
+
+    /// Estimated structural `u64` words across retained rulesets (`[M-13]`).
+    structural_words: usize,
+
+    /// Cumulative allocated `u64` words across `RulesetEntry::rule_ids` bitsets.
+    rule_id_words: usize,
+}
+
+fn ruleset_structural_words(rules: &[Rule]) -> usize {
+    rules
+        .iter()
+        .map(|r| {
+            8usize
+                .saturating_add(r.protos.len().div_ceil(8))
+                .saturating_add(
+                    r.src
+                        .caps
+                        .iter()
+                        .map(|c| c.len().saturating_add(24).div_ceil(8))
+                        .sum::<usize>(),
+                )
+                .saturating_add(
+                    r.src
+                        .pfxs
+                        .iter()
+                        .map(|p| if p.addr().is_ipv6() { 16 } else { 4 })
+                        .sum::<usize>(),
+                )
+        })
+        .sum()
 }
 
 fn pop_freelist(b: &mut DynBitset) -> Option<usize> {
@@ -80,6 +110,7 @@ struct RulesetEntry {
     /// This comes at the cost of significant weight of this field.
     ruleset: Ruleset,
     rule_ids: RuleBitset,
+    structural_words: usize,
 }
 
 impl RulesetEntry {
@@ -106,10 +137,14 @@ impl BartFilter {
             .map(|(name, ent)| (name.as_str(), ent.ruleset.as_slice()))
     }
 
-    /// Current cumulative allocated `u64` words across `srcs`, `ip_protos`, `caps`, and `dsts`.
+    /// Current cumulative allocated `u64` words across `srcs`, `ip_protos`, `caps`, `dsts`,
+    /// `rule_freelist`, `rule_ids`, and retained rule structure (`[H-02]`, `[M-13]`, `[L-05]`).
     #[inline]
     pub fn bitset_words(&self) -> usize {
         self.bitset_words
+            .saturating_add(self.structural_words)
+            .saturating_add(self.rule_id_words)
+            .saturating_add(self.rule_freelist.allocated_words())
             .saturating_add(self.caps.bitset_words())
             .saturating_add(self.dsts.bitset_words())
     }
@@ -125,13 +160,30 @@ impl BartFilter {
     pub fn try_insert_ruleset(&mut self, name: &str, ruleset: Ruleset, max_words: usize) -> bool {
         self.remove(name);
 
+        let entry_structural_words = ruleset_structural_words(&ruleset);
         let mut ent = RulesetEntry {
             ruleset,
             rule_ids: Default::default(),
+            structural_words: entry_structural_words,
         };
+        if self.bitset_words().saturating_add(entry_structural_words) > max_words {
+            FilterStorage::clear(self);
+            return false;
+        }
+        self.structural_words = self.structural_words.saturating_add(entry_structural_words);
 
         let mut word_delta: isize = 0;
         let mut exceeded = false;
+        let total_with_delta = |this: &Self, delta: isize, ent_words: usize| -> usize {
+            this.bitset_words
+                .saturating_add_signed(delta)
+                .saturating_add(this.structural_words)
+                .saturating_add(this.rule_id_words)
+                .saturating_add(ent_words)
+                .saturating_add(this.rule_freelist.allocated_words())
+                .saturating_add(this.caps.bitset_words())
+                .saturating_add(this.dsts.bitset_words())
+        };
         for rule in &ent.ruleset {
             let rule_id = if let Some(idx) = pop_freelist(&mut self.rule_freelist) {
                 idx
@@ -149,12 +201,7 @@ impl BartFilter {
                 let before = entry.allocated_words() as isize;
                 entry.set(rule_id);
                 word_delta += entry.allocated_words() as isize - before;
-                let cur_words = self
-                    .bitset_words
-                    .saturating_add_signed(word_delta)
-                    .saturating_add(self.caps.bitset_words())
-                    .saturating_add(self.dsts.bitset_words());
-                if cur_words > max_words {
+                if total_with_delta(self, word_delta, ent.rule_ids.allocated_words()) > max_words {
                     exceeded = true;
                     break;
                 }
@@ -165,12 +212,7 @@ impl BartFilter {
 
             for cap in &rule.src.caps {
                 self.caps.insert(cap, rule_id);
-                let cur_words = self
-                    .bitset_words
-                    .saturating_add_signed(word_delta)
-                    .saturating_add(self.caps.bitset_words())
-                    .saturating_add(self.dsts.bitset_words());
-                if cur_words > max_words {
+                if total_with_delta(self, word_delta, ent.rule_ids.allocated_words()) > max_words {
                     exceeded = true;
                     break;
                 }
@@ -192,12 +234,7 @@ impl BartFilter {
                         ts_bart::RouteModification::Insert(bs)
                     }
                 });
-                let cur_words = self
-                    .bitset_words
-                    .saturating_add_signed(word_delta)
-                    .saturating_add(self.caps.bitset_words())
-                    .saturating_add(self.dsts.bitset_words());
-                if cur_words > max_words {
+                if total_with_delta(self, word_delta, ent.rule_ids.allocated_words()) > max_words {
                     exceeded = true;
                     break;
                 }
@@ -208,12 +245,7 @@ impl BartFilter {
 
             for dstport in &rule.dst {
                 self.dsts.insert(rule_id, dstport.clone());
-                let cur_words = self
-                    .bitset_words
-                    .saturating_add_signed(word_delta)
-                    .saturating_add(self.caps.bitset_words())
-                    .saturating_add(self.dsts.bitset_words());
-                if cur_words > max_words {
+                if total_with_delta(self, word_delta, ent.rule_ids.allocated_words()) > max_words {
                     exceeded = true;
                     break;
                 }
@@ -221,12 +253,7 @@ impl BartFilter {
             if exceeded {
                 break;
             }
-            let cur_words = self
-                .bitset_words
-                .saturating_add_signed(word_delta)
-                .saturating_add(self.caps.bitset_words())
-                .saturating_add(self.dsts.bitset_words());
-            if cur_words > max_words {
+            if total_with_delta(self, word_delta, ent.rule_ids.allocated_words()) > max_words {
                 exceeded = true;
                 break;
             }
@@ -237,6 +264,9 @@ impl BartFilter {
             return false;
         }
         self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
+        self.rule_id_words = self
+            .rule_id_words
+            .saturating_add(ent.rule_ids.allocated_words());
         self.rulesets.insert(name.to_string(), ent);
         self.compact();
         true
@@ -247,6 +277,10 @@ impl BartFilter {
             return;
         };
 
+        self.structural_words = self.structural_words.saturating_sub(entry.structural_words);
+        self.rule_id_words = self
+            .rule_id_words
+            .saturating_sub(entry.rule_ids.allocated_words());
         self.rule_freelist.union_inplace(&entry.rule_ids);
 
         for rule_id in entry.rule_ids.bits() {
@@ -297,6 +331,9 @@ impl BartFilter {
 
         self.bitset_words = self.bitset_words.saturating_add_signed(word_delta);
         self.compact();
+        if self.rulesets.is_empty() {
+            FilterStorage::clear(self);
+        }
     }
 
     fn lookup(&self, info: &PacketInfo, caps: CapIter) -> DynBitset {
@@ -380,6 +417,8 @@ impl FilterStorage for BartFilter {
         self.rules_to_rulesets.clear();
         self.rulesets.clear();
         self.bitset_words = 0;
+        self.structural_words = 0;
+        self.rule_id_words = 0;
     }
 }
 
@@ -1023,5 +1062,33 @@ mod test {
         // After removing the ruleset, `CapLookup::compact` must leave accounted words exact (0).
         bart.remove("caps");
         assert_eq!(bart.bitset_words(), 0);
+    }
+
+    #[test]
+    fn l05_m13_checking_filter_try_insert_dyn_and_structural_accounting() {
+        let rule = Rule {
+            src: pf::SrcMatch {
+                pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+                caps: vec!["example.com/long-cap-name".to_string()],
+            },
+            protos: vec![IpProto::TCP, IpProto::UDP],
+            dst: vec![pf::DstMatch {
+                ips: vec!["2001:db8::/32".parse().unwrap()],
+                ports: 443..=443,
+            }],
+        };
+        let mut cf = pf::CheckingFilter(BartFilter::default(), BartFilter::default());
+        assert!(!cf.try_insert_dyn("tiny", &mut alloc::vec![rule.clone()].into_iter(), 4));
+        assert_eq!(cf.0.bitset_words(), 0);
+        assert_eq!(cf.1.bitset_words(), 0);
+        assert!(cf.try_insert_dyn(
+            "ok",
+            &mut alloc::vec![rule].into_iter(),
+            MAX_BART_BITSET_WORDS
+        ));
+        assert!(cf.0.bitset_words() >= 24);
+        cf.remove("ok");
+        assert_eq!(cf.0.bitset_words(), 0);
+        assert_eq!(cf.1.bitset_words(), 0);
     }
 }

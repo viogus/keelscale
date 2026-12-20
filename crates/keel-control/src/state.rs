@@ -939,6 +939,11 @@ impl ControlState {
                 "RegisterRequest NodeKey cannot be all zeros",
             ));
         }
+        if !ts_keys::is_contributory_x25519_public(&node_key.to_bytes()) {
+            return Err(WireRegisterResponse::rejected(
+                "RegisterRequest NodeKey cannot be a low-order Curve25519 point",
+            ));
+        }
         let now = Utc::now();
         let is_past_expiry = req.expiry.is_some_and(|exp| exp <= now);
         let supplied_auth = match req
@@ -1006,6 +1011,11 @@ impl ControlState {
                 return Err(WireRegisterResponse::rejected(
                     "declarative static manifest node cannot self-expire; remove it from tailnet.hujson",
                 ));
+            }
+            if is_past_expiry && orig_rec.expired {
+                let (uid, login, _) =
+                    resolve_wire_user(&guard.manifest, orig_rec.user_id, &orig_rec.tags);
+                return Err(WireRegisterResponse::expired(uid, &login));
             }
             if !is_past_expiry && orig_rec.expired {
                 if let Some(ref bk) = matched_bk {
@@ -1237,6 +1247,14 @@ impl ControlState {
                 false,
             );
         }
+        if !ts_keys::is_contributory_x25519_public(&node_key.to_bytes()) {
+            return (
+                WireRegisterResponse::rejected(
+                    "RegisterRequest NodeKey cannot be a low-order Curve25519 point",
+                ),
+                false,
+            );
+        }
 
         let supplied_auth = match req
             .auth
@@ -1349,10 +1367,13 @@ impl ControlState {
 
             if is_past_expiry {
                 let was_expired = cand.expired;
+                let (uid, login, _display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
+                if was_expired && !bound_new_static_mk {
+                    return (WireRegisterResponse::expired(uid, &login), false);
+                }
                 let durable_dyn = !cand.ephemeral;
                 cand.expired = true;
                 cand.last_seen = Some(now);
-                let (uid, login, _display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
                 let need_persist = self.state_path.is_some()
                     && (bound_new_static_mk || (!was_expired && durable_dyn));
                 if need_persist {
@@ -2357,22 +2378,13 @@ impl ControlState {
         session: &MapSessionGuard,
         visible_peers: &BTreeSet<i64>,
     ) -> bool {
-        if cur_rev != prev_rev.wrapping_add(1) {
-            return false;
-        }
-        let guard = self.lock_inner();
-        let Some((rev, changed_nid)) = guard.last_single_node_rev else {
-            return false;
-        };
-        if rev != cur_rev || changed_nid == session.node_id || visible_peers.contains(&changed_nid)
-        {
-            return false;
-        }
-        guard
-            .compiled_policy
-            .per_node
-            .get(&session.node_id)
-            .is_none_or(|np| !np.visible_peer_ids.contains(&changed_nid))
+        crate::state_helpers::can_skip_single_node_rev_inner(
+            &self.lock_inner(),
+            prev_rev,
+            cur_rev,
+            session.node_id,
+            visible_peers,
+        )
     }
 
     /// Build a `WireMapResponse` for a live `/machine/map` stream, returning `None` immediately if
@@ -2433,23 +2445,11 @@ impl ControlState {
         token: &str,
         caller_machine_key: Option<MachinePublicKey>,
     ) -> Option<PreflightAuth> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() || trimmed.len() > 128 {
-            return None;
-        }
-        let guard = self.lock_inner();
-        let probe_nid = guard.pending_ha_probes.get(trimmed)?.node_id;
-        let rec = guard.nodes.get(&probe_nid)?;
-        if let Some(caller_mk) = caller_machine_key
-            && rec.effective_machine_key() != Some(caller_mk)
-        {
-            return None;
-        }
-        Some(if rec.is_static {
-            PreflightAuth::Static
-        } else {
-            PreflightAuth::Dynamic
-        })
+        crate::state_helpers::can_accept_ha_pong_inner(
+            &self.lock_inner(),
+            token,
+            caller_machine_key,
+        )
     }
 
     /// Record a `HEAD /machine/ping-response?id=<token>` callback from an HA router.

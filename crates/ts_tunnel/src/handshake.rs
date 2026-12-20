@@ -221,6 +221,18 @@ pub struct ReceivedHandshake {
     handshake: HandshakeState,
 }
 
+/// Pre-`ss` lookup result supplied to [`ReceivedHandshake::new_checked_result`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreSsLookup {
+    /// Unknown peer public key or invalid/low-order static shared secret (`BadCrypto`).
+    UnknownOrInvalid,
+    /// Known peer with precomputed static-static shared secret `ss` and current throttle decision.
+    Known {
+        static_shared: [u8; 32],
+        has_tokens: bool,
+    },
+}
+
 /// Failure reason returned by [`ReceivedHandshake::new_checked_result`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandshakeParseError {
@@ -246,18 +258,30 @@ impl ReceivedHandshake {
         pkt: &HandshakeInitiation,
         my_static: &NodeKeyPair,
         macs: &MACReceiver,
-        allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
+        mut allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
     ) -> Option<ReceivedHandshake> {
-        Self::new_checked_result(pkt, my_static, macs, allow_peer_pre_ss_dh).ok()
+        let my_priv = x25519_dalek::StaticSecret::from(&my_static.private);
+        Self::new_checked_result(pkt, my_static, macs, |peer_static| {
+            let ss = my_priv.diffie_hellman(&x25519_dalek::PublicKey::from(peer_static.to_bytes()));
+            if !ss.was_contributory() {
+                return PreSsLookup::UnknownOrInvalid;
+            }
+            PreSsLookup::Known {
+                static_shared: *ss.as_bytes(),
+                has_tokens: allow_peer_pre_ss_dh(peer_static),
+            }
+        })
+        .ok()
     }
 
-    /// Variant of `new_checked` that distinguishes authentic-peer pre-`ss` throttling from
-    /// cryptographic or malformed failures (`[M-08]`).
+    /// Variant of `new_checked` that rejects unknown peer keys and verifies `timestamp_sealed`
+    /// symmetrically with the precomputed static-static shared secret `ss` strictly before
+    /// classifying a known peer as [`HandshakeParseError::PeerThrottled`] (`[M-08]`, `[H-05]`).
     pub(crate) fn new_checked_result(
         pkt: &HandshakeInitiation,
         my_static: &NodeKeyPair,
         macs: &MACReceiver,
-        mut allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
+        mut lookup_peer_pre_ss: impl FnMut(&NodePublicKey) -> PreSsLookup,
     ) -> Result<ReceivedHandshake, HandshakeParseError> {
         if !macs.verify_macs(pkt.as_bytes()) {
             return Err(HandshakeParseError::BadCrypto);
@@ -278,17 +302,24 @@ impl ReceivedHandshake {
             .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)
             .ok_or(HandshakeParseError::BadCrypto)?; // s
         let peer_static = NodePublicKey::from(peer_static_bytes);
-        if !allow_peer_pre_ss_dh(&peer_static) {
+        let PreSsLookup::Known {
+            mut static_shared,
+            has_tokens,
+        } = lookup_peer_pre_ss(&peer_static)
+        else {
+            return Err(HandshakeParseError::BadCrypto);
+        };
+        let handshake = handshake
+            .mix_key(&static_shared) // ss (precomputed per-peer static shared secret)
+            .decrypt(&pkt.timestamp_sealed, timestamp.as_mut_bytes())
+            .ok_or_else(|| {
+                zeroize::Zeroize::zeroize(&mut static_shared);
+                HandshakeParseError::BadCrypto
+            })?; // payload
+        zeroize::Zeroize::zeroize(&mut static_shared);
+        if !has_tokens {
             return Err(HandshakeParseError::PeerThrottled);
         }
-        let ss = my_static_dalek.diffie_hellman(&x25519_dalek::PublicKey::from(peer_static_bytes));
-        if !ss.was_contributory() {
-            return Err(HandshakeParseError::BadCrypto);
-        }
-        let handshake = handshake
-            .mix_key(ss.as_bytes()) // ss
-            .decrypt(&pkt.timestamp_sealed, timestamp.as_mut_bytes())
-            .ok_or(HandshakeParseError::BadCrypto)?; // payload
 
         Ok(ReceivedHandshake {
             handshake,

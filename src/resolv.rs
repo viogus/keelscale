@@ -220,7 +220,7 @@ fn apply_dns_at_inner(
                         return Err(err);
                     }
                     if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-                        apply_openwrt_standby_dnsmasq();
+                        apply_openwrt_standby_dnsmasq()?;
                     }
                     return Ok(());
                 }
@@ -310,7 +310,7 @@ fn apply_dns_at_inner(
     write_atomic_or_direct(&target, next.as_bytes(), 0o644)?;
     if openwrt_release_path.is_file() && resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
         if standby_only {
-            apply_openwrt_standby_dnsmasq();
+            apply_openwrt_standby_dnsmasq()?;
         } else {
             remove_openwrt_standby_dnsmasq();
         }
@@ -636,10 +636,10 @@ fn restore_symlink_atomic(target: &Path, link_target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn restart_openwrt_dnsmasq() {
+fn restart_openwrt_dnsmasq() -> io::Result<()> {
     let init_script = Path::new("/etc/init.d/dnsmasq");
     if !init_script.is_file() {
-        return;
+        return Ok(());
     }
     let mut cmd = std::process::Command::new(init_script);
     cmd.arg("restart")
@@ -648,34 +648,34 @@ fn restart_openwrt_dnsmasq() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        tracing::warn!("failed to spawn /etc/init.d/dnsmasq restart for standby DNS");
-        return;
-    };
+    let mut child = cmd.spawn()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
-                    tracing::warn!(%status, "/etc/init.d/dnsmasq restart exited non-zero");
+                if status.success() {
+                    return Ok(());
                 }
-                return;
+                return Err(io::Error::other(format!(
+                    "/etc/init.d/dnsmasq restart exited {status}"
+                )));
             }
             Ok(None) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     drop(child.kill());
                     drop(child.wait());
-                    tracing::warn!("/etc/init.d/dnsmasq restart timed out after 5s");
-                    return;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "/etc/init.d/dnsmasq restart timed out after 5s",
+                    ));
                 }
                 std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(25)));
             }
             Err(err) => {
                 drop(child.kill());
                 drop(child.wait());
-                tracing::warn!(error = %err, "waiting for /etc/init.d/dnsmasq restart failed");
-                return;
+                return Err(err);
             }
         }
     }
@@ -702,23 +702,72 @@ fn is_safe_openwrt_dnsmasq_dir(dir: &Path) -> bool {
     if s.is_empty() || s.ends_with('/') || s.contains("//") || s.chars().any(char::is_control) {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
+    let rest = s.strip_prefix("/tmp/").or_else(|| s.strip_prefix("/var/"));
+    if !rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/')) {
         return false;
-    };
+    }
     // SAFETY: `libc::geteuid()` is always safe to call and requires no preconditions.
     let euid = unsafe { libc::geteuid() };
-    meta.is_dir()
-        && !meta.file_type().is_symlink()
-        && (meta.uid() == 0 || meta.uid() == euid)
-        && (meta.permissions().mode() & 0o022) == 0
+    let mut cur = PathBuf::new();
+    let mut depth = 0usize;
+    for comp in dir.components() {
+        cur.push(comp.as_os_str());
+        depth += 1;
+        if depth == 1 {
+            continue;
+        }
+        let Ok(anc_meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if depth == 2 {
+            let is_var_to_tmp = cur == Path::new("/var")
+                && anc_meta.file_type().is_symlink()
+                && anc_meta.uid() == 0
+                && fs::read_link(&cur).is_ok_and(|t| {
+                    t == Path::new("/tmp")
+                        || (cfg!(target_os = "macos")
+                            && (t == Path::new("private/tmp")
+                                || t == Path::new("private/var")
+                                || t == Path::new("/private/tmp")
+                                || t == Path::new("/private/var")))
+                })
+                && fs::metadata(&cur).is_ok_and(|m| m.is_dir() && m.uid() == 0);
+            let is_macos_tmp = cfg!(target_os = "macos")
+                && cur == Path::new("/tmp")
+                && anc_meta.file_type().is_symlink()
+                && anc_meta.uid() == 0
+                && fs::read_link(&cur)
+                    .is_ok_and(|t| t == Path::new("private/tmp") || t == Path::new("/private/tmp"))
+                && fs::metadata(&cur).is_ok_and(|m| m.is_dir() && m.uid() == 0);
+            if !is_var_to_tmp
+                && !is_macos_tmp
+                && (anc_meta.file_type().is_symlink() || !anc_meta.is_dir())
+            {
+                return false;
+            }
+            continue;
+        }
+        if !anc_meta.is_dir()
+            || anc_meta.file_type().is_symlink()
+            || (anc_meta.uid() != 0 && anc_meta.uid() != euid)
+            || (anc_meta.permissions().mode() & 0o022) != 0
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn discover_openwrt_standby_dnsmasq_dirs(tmp_root: &Path, etc_dirs: &[&Path]) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let mut dirs = Vec::new();
+    let mut seen: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     let mut push_dir = |p: PathBuf| {
         if (p.starts_with("/tmp/") || p.starts_with("/var/") || p.starts_with(tmp_root))
             && is_safe_openwrt_dnsmasq_dir(&p)
-            && !dirs.contains(&p)
+            && let Ok(m) = fs::symlink_metadata(&p)
+            && seen.insert((m.dev(), m.ino()))
         {
             dirs.push(p);
         }
@@ -753,8 +802,10 @@ fn discover_openwrt_standby_dnsmasq_dirs(tmp_root: &Path, etc_dirs: &[&Path]) ->
                 && let Ok(text) = std::str::from_utf8(&raw)
             {
                 for line in text.lines() {
-                    if let Some(val) = line.trim().strip_prefix("conf-dir=") {
-                        let dir = val.split(',').next().unwrap_or("").trim();
+                    let code = line.split('#').next().unwrap_or("").trim();
+                    if let Some(val) = code.strip_prefix("conf-dir=") {
+                        let raw_dir = val.split(',').next().unwrap_or("").trim();
+                        let dir = raw_dir.trim_end_matches('/');
                         if !dir.is_empty() {
                             push_dir(PathBuf::from(dir));
                         }
@@ -766,7 +817,7 @@ fn discover_openwrt_standby_dnsmasq_dirs(tmp_root: &Path, etc_dirs: &[&Path]) ->
     dirs
 }
 
-fn apply_openwrt_standby_dnsmasq() {
+fn apply_openwrt_standby_dnsmasq() -> io::Result<()> {
     let dirs = discover_openwrt_standby_dnsmasq_dirs(
         Path::new("/tmp"),
         &[Path::new("/tmp/etc"), Path::new("/var/etc")],
@@ -774,15 +825,28 @@ fn apply_openwrt_standby_dnsmasq() {
     const CONTENTS: &[u8] =
         b"# Generated by keelscaled (openwrt-standby) -- do not edit\nno-resolv\nserver=100.100.100.100\n";
     let mut wrote_any = false;
+    let mut first_err: Option<io::Error> = None;
     for dir in dirs {
         let dropin = dir.join(OPENWRT_STANDBY_DROPIN_NAME);
-        if write_atomic_mode(&dropin, CONTENTS, 0o644).is_ok() {
-            wrote_any = true;
+        match write_atomic_mode(&dropin, CONTENTS, 0o644) {
+            Ok(()) => wrote_any = true,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
     }
-    if wrote_any {
-        restart_openwrt_dnsmasq();
+    if wrote_any
+        && let Err(err) = restart_openwrt_dnsmasq()
+        && first_err.is_none()
+    {
+        first_err = Some(err);
     }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn remove_openwrt_standby_dnsmasq() {
@@ -803,8 +867,8 @@ fn remove_openwrt_standby_dnsmasq() {
             }
         }
     }
-    if removed_any {
-        restart_openwrt_dnsmasq();
+    if removed_any && let Err(err) = restart_openwrt_dnsmasq() {
+        tracing::warn!(error = %err, "failed to restart OpenWrt dnsmasq after removing standby drop-in");
     }
 }
 
@@ -1764,6 +1828,14 @@ mod tests {
                 .any(|p| p == &sym_extra || p.ends_with("sym-conf.d")),
             "must reject trailing-slash symlink conf-dir="
         );
+
+        // `[M-12]`: Group/world-writable intermediate ancestor must be rejected.
+        let writable_parent = tmp_root.join("writable_anc");
+        let under_writable = writable_parent.join("dnsmasq.d");
+        fs::create_dir_all(&under_writable).unwrap();
+        fs::set_permissions(&writable_parent, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&under_writable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_safe_openwrt_dnsmasq_dir(&under_writable));
 
         drop(fs::remove_dir_all(&dir));
     }

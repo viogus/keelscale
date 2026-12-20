@@ -116,6 +116,10 @@ where
             }
         }
 
+        if *rem_pfxs < net.ip_proto.len() {
+            return None;
+        }
+        *rem_pfxs -= net.ip_proto.len();
         let protos = net
             .ip_proto
             .iter()

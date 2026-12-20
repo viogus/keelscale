@@ -635,6 +635,9 @@ pub(crate) fn host_routes_from_node(
     // selected `exit_id`.
     if let Some(peers) = peers {
         for peer in peers.peers().values() {
+            if peer.expired || peer.unsigned_peer_api_only {
+                continue;
+            }
             for route in peer.routes_to_install(accept_routes, exit_id) {
                 if let ipnet::IpNet::V4(v4) = route {
                     if is_forbidden_host_prefix(*route) {
@@ -708,6 +711,9 @@ pub(crate) fn populate_v6_routes(
 
     if let Some(peers) = peers {
         for peer in peers.peers().values() {
+            if peer.expired || peer.unsigned_peer_api_only {
+                continue;
+            }
             for route in peer.routes_to_install(accept_routes, exit_id) {
                 if let ipnet::IpNet::V6(v6) = route {
                     if is_forbidden_host_prefix(*route) {

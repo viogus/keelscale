@@ -248,7 +248,11 @@ impl MagicSock {
         let candidate = {
             let relay = lock(&self.relay_paths);
             let peer = challenge.remote_key;
-            let Some(path) = relay.get_slot(&peer, &server, vni) else {
+            let Some(owner_peer) = relay.resolve_challenge_owner(&peer, &server, vni) else {
+                tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
+                return Ok(());
+            };
+            let Some(path) = relay.get_slot(&owner_peer, &server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
@@ -265,6 +269,7 @@ impl MagicSock {
                 return Ok(());
             }
             (
+                owner_peer,
                 peer,
                 RelayHandshakeCommon {
                     vni,
@@ -274,13 +279,13 @@ impl MagicSock {
                 },
             )
         };
-        let (peer, common) = candidate;
+        let (owner_peer, peer, common) = candidate;
 
         let frame = disco::seal_relay_bind_answer(&self.our_disco, &server, common)?;
         let wire = disco::geneve_encap_disco(vni, true, &frame);
         {
             let mut relay = lock(&self.relay_paths);
-            let Some(path) = relay.get_slot_mut(&peer, &server, vni) else {
+            let Some(path) = relay.get_slot_mut(&owner_peer, &server, vni) else {
                 return Ok(());
             };
             if path.generation != common.generation || path.state >= HandshakeState::AnswerSent {
@@ -865,11 +870,6 @@ impl MagicSock {
         (self.disco_src_hasher.hash_one(key) as usize) % 1024
     }
 
-    fn disco_known_sender_slot(&self, sender: DiscoPublicKey) -> usize {
-        use std::hash::BuildHasher as _;
-        (self.disco_src_hasher.hash_one(sender.to_bytes()) as usize) % 1024
-    }
-
     fn collect_protected_disco_keys(&self) -> std::collections::HashSet<DiscoPublicKey> {
         let mut p = std::collections::HashSet::new();
         {
@@ -969,13 +969,11 @@ impl MagicSock {
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,
         from_ip: IpAddr,
-        claimed_sender: DiscoPublicKey,
+        _claimed_sender: DiscoPublicKey,
         known_ip_for_sender: bool,
     ) -> bool {
         const SRC_BURST_MT: u64 = 256_000;
         const SRC_REFILL_PER_SEC: u64 = 128;
-        const KNOWN_SENDER_BURST_MT: u64 = 4_096_000;
-        const KNOWN_SENDER_REFILL_PER_SEC: u64 = 2048;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
         const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         let now = Instant::now();
@@ -987,17 +985,6 @@ impl MagicSock {
                 now,
                 SRC_BURST_MT,
                 SRC_REFILL_PER_SEC,
-            ) {
-                return false;
-            }
-        } else {
-            let slot = self.disco_known_sender_slot(claimed_sender);
-            let mut known = lock(&self.udp_pre_aead_known_sender_buckets);
-            if !Self::refill_and_take_mt(
-                &mut known[slot],
-                now,
-                KNOWN_SENDER_BURST_MT,
-                KNOWN_SENDER_REFILL_PER_SEC,
             ) {
                 return false;
             }
@@ -1866,8 +1853,12 @@ impl MagicSock {
                                     })
                                 });
                             owner_and_best.filter(|&(owner, best)| {
+                                let from_matches = canonical_socket_addr(from) == best;
                                 !paths.iter().any(|(&other, pp)| {
-                                    other != owner && pp.best_addr(now) == Some(best)
+                                    other != owner
+                                        && (pp.best_addr(now) == Some(best)
+                                            || (!from_matches
+                                                && pp.has_verified_or_netmap_candidate(best)))
                                 })
                             })
                         };

@@ -378,7 +378,10 @@ impl Multiderp {
     pub fn region_for_node(&self, node: NodePublicKey) -> Option<RegionId> {
         let peer = {
             let db = poisoned_read(&self.peer_db);
-            let (id, _) = db.as_ref()?.get(&node)?;
+            let (id, peer_node) = db.as_ref()?.get(&node)?;
+            if peer_node.expired || peer_node.unsigned_peer_api_only {
+                return None;
+            }
             id
         };
         let observed = poisoned_read(&self.observed_routes).get(&peer).copied();
@@ -631,6 +634,17 @@ impl Multiderp {
     /// as activity). If the region is unknown (not in the last derp map) the frame is dropped with
     /// a warning. A full per-region queue also drops the frame; it is retried on the next cadence.
     pub async fn send_disco(&mut self, peer: NodePublicKey, region: RegionId, frame: Vec<u8>) {
+        let admitted = {
+            let db = poisoned_read(&self.peer_db);
+            db.as_ref().is_none_or(|d| {
+                d.get(&peer)
+                    .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+            })
+        };
+        if !admitted {
+            tracing::trace!("dropping disco relay to expired or unsigned peer");
+            return;
+        }
         let Some(region_info) = self.regions.get(&region).cloned() else {
             tracing::warn!(region_id = %region, "no derp region info, dropping disco frame");
             return;
@@ -1046,7 +1060,7 @@ async fn run_derp_once(
                             demux_relayed_disco(pkts, sock.as_deref(), src).await
                         }
                         None => RelayedDemux {
-                            data: pkts.into_iter().collect(),
+                            data: Vec::new(),
                             replies: Vec::new(),
                         },
                     };

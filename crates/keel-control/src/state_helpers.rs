@@ -1551,6 +1551,14 @@ pub(crate) fn try_register_existing_fast(
             false,
         ));
     }
+    if !ts_keys::is_contributory_x25519_public(&node_key.to_bytes()) {
+        return FastRegisterOutcome::Done((
+            super::wire::WireRegisterResponse::rejected(
+                "RegisterRequest NodeKey cannot be a low-order Curve25519 point",
+            ),
+            false,
+        ));
+    }
     let now = Utc::now();
     if req.expiry.is_some_and(|exp| exp <= now) {
         return FastRegisterOutcome::NeedsSlowPath {
@@ -2183,6 +2191,52 @@ pub(crate) fn record_ha_pong_inner(
         }
     }
     true
+}
+
+pub(crate) fn can_skip_single_node_rev_inner(
+    guard: &InnerState,
+    prev_rev: u64,
+    cur_rev: u64,
+    node_id: i64,
+    visible_peers: &BTreeSet<i64>,
+) -> bool {
+    if cur_rev != prev_rev.wrapping_add(1) {
+        return false;
+    }
+    let Some((rev, changed_nid)) = guard.last_single_node_rev else {
+        return false;
+    };
+    if rev != cur_rev || changed_nid == node_id || visible_peers.contains(&changed_nid) {
+        return false;
+    }
+    guard
+        .compiled_policy
+        .per_node
+        .get(&node_id)
+        .is_none_or(|np| !np.visible_peer_ids.contains(&changed_nid))
+}
+
+pub(crate) fn can_accept_ha_pong_inner(
+    guard: &InnerState,
+    token: &str,
+    caller_machine_key: Option<MachinePublicKey>,
+) -> Option<crate::state::PreflightAuth> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let probe_nid = guard.pending_ha_probes.get(trimmed)?.node_id;
+    let rec = guard.nodes.get(&probe_nid)?;
+    if let Some(caller_mk) = caller_machine_key
+        && rec.effective_machine_key() != Some(caller_mk)
+    {
+        return None;
+    }
+    Some(if rec.is_static {
+        crate::state::PreflightAuth::Static
+    } else {
+        crate::state::PreflightAuth::Dynamic
+    })
 }
 
 pub(crate) fn assert_invariants_inner(guard: &InnerState) {

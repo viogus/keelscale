@@ -13,7 +13,8 @@ use zerocopy::IntoBytes;
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{
-        Handshake, HandshakeParseError, ReceivedHandshake, SessionPair, initiate_handshake,
+        Handshake, HandshakeParseError, PreSsLookup, ReceivedHandshake, SessionPair,
+        initiate_handshake,
     },
     macs::{CookieGenerator, MACReceiver, MACSender},
     messages::{HandshakeResponse, Message, SessionId},
@@ -395,6 +396,10 @@ struct Peer {
     /// Once it exceeds [`MAX_TIMER_HANDSHAKES`] the peer gives up retransmitting (see
     /// [`Peer::handshake_timeout`]) rather than re-initiating every `REKEY_TIMEOUT` forever.
     handshake_attempts: u32,
+    /// Precomputed static-static X25519 shared secret (`ss = DH(S_our, S_peer)`) enabling
+    /// symmetric verification of `timestamp_sealed` before classifying a peer as
+    /// `PeerThrottled` (`[H-05]`).
+    static_shared: Option<zeroize::Zeroizing<[u8; 32]>>,
     /// Per-peer responder handshake-initiation millitoken bucket (`burst = 8`, `refill = 5/s`)
     /// throttling sustained initiation floods even when the sender holds a valid `mac2` cookie (`[M-11]`).
     handshake_recv_tokens_mt: u32,
@@ -419,9 +424,20 @@ struct Peer {
     last_mac2_bad_resp_refill: Option<Instant>,
 }
 
+fn compute_static_shared(
+    my_private: &ts_keys::NodePrivateKey,
+    peer_public: &NodePublicKey,
+) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    let ss = x25519_dalek::StaticSecret::from(my_private)
+        .diffie_hellman(&x25519_dalek::PublicKey::from(peer_public.to_bytes()));
+    ss.was_contributory()
+        .then(|| zeroize::Zeroizing::new(*ss.as_bytes()))
+}
+
 impl Peer {
-    fn new(id: PeerId, config: PeerConfig) -> Self {
+    fn new(id: PeerId, config: PeerConfig, my_private: &ts_keys::NodePrivateKey) -> Self {
         let macs = MACSender::new(&config.key);
+        let static_shared = compute_static_shared(my_private, &config.key);
         Self {
             id,
             config,
@@ -434,6 +450,7 @@ impl Peer {
             persistent_keepalive: None,
             new_handshake: None,
             handshake_attempts: 0,
+            static_shared,
             handshake_recv_tokens_mt: 8_000,
             last_handshake_recv_refill: None,
             unverified_bad_init_mt: 16_000,
@@ -1320,6 +1337,8 @@ impl Endpoint {
         self.state.cookies = CookieGenerator::new(&my_key.public);
         self.state.my_key = my_key;
         for peer in self.peers.values_mut() {
+            peer.static_shared =
+                compute_static_shared(&self.state.my_key.private, &peer.config.key);
             peer.shutdown(&mut self.state);
             peer.last_seen_timestamp = None;
             peer.send_another_keepalive = false;
@@ -1351,7 +1370,8 @@ impl Endpoint {
         match self.peers.get_mut(&id) {
             Some(peer) => {
                 if peer.config.key != cfg.key || peer.config.psk.as_ref() != cfg.psk.as_ref() {
-                    let mut old = core::mem::replace(peer, Peer::new(id, cfg));
+                    let mut old =
+                        core::mem::replace(peer, Peer::new(id, cfg, &self.state.my_key.private));
                     old.shutdown(&mut self.state);
                     self.state.ids.remove_peer(&old.config.key);
                     assert!(self.state.ids.add_peer(id, &peer.config.key));
@@ -1387,7 +1407,8 @@ impl Endpoint {
                     panic!("nodekey collision");
                 }
 
-                self.peers.insert(id, Peer::new(id, cfg));
+                self.peers
+                    .insert(id, Peer::new(id, cfg, &self.state.my_key.private));
                 None
             }
         }
@@ -1594,9 +1615,8 @@ impl Endpoint {
             if handshakes_processed >= MAX_HANDSHAKES_PER_RECV_BATCH {
                 continue;
             }
-            if self.process_one_handshake(from, packet, &mut ret) {
-                handshakes_processed += 1;
-            }
+            handshakes_processed += 1;
+            self.process_one_handshake(from, packet, &mut ret);
         }
 
         match packets_by_session {
@@ -1732,6 +1752,7 @@ impl Endpoint {
         if *handshakes_processed >= max_handshakes {
             return;
         }
+        *handshakes_processed += 1;
         let now = Instant::now();
         let under_load = self.state.load.record_initiation(now);
         let mut verified_mac2 = false;
@@ -1816,7 +1837,6 @@ impl Endpoint {
             }
         }
 
-        *handshakes_processed += 1;
         let completed = self
             .peers
             .get_mut(&target_peer_id)
@@ -1867,6 +1887,9 @@ impl Endpoint {
         if under_load {
             match from {
                 Some(from) => {
+                    if !self.peers.contains_key(&from) {
+                        return false;
+                    }
                     let binding = cookie_binding(from);
                     if !self
                         .state
@@ -1894,6 +1917,9 @@ impl Endpoint {
         // with a per-peer `CookieReply` instead of dropping legitimate traffic pre-DH.
         match from {
             Some(origin_id) => {
+                if !self.peers.contains_key(&origin_id) {
+                    return false;
+                }
                 if !verified_mac2 {
                     let unverified_ok = self.peers.get_mut(&origin_id).is_some_and(|p| {
                         p.has_bad_init_token(false, now) && p.has_replay_init_token(false, now)
@@ -1940,11 +1966,18 @@ impl Endpoint {
             &self.state.my_cookie,
             |peer_static| {
                 let Some(peer_id) = ids.get_by_nodekey(peer_static) else {
-                    return false;
+                    return PreSsLookup::UnknownOrInvalid;
                 };
-                peers
-                    .get_mut(&peer_id)
-                    .is_some_and(|p| p.has_handshake_tokens(now))
+                let Some(peer) = peers.get_mut(&peer_id) else {
+                    return PreSsLookup::UnknownOrInvalid;
+                };
+                let Some(ref ss) = peer.static_shared else {
+                    return PreSsLookup::UnknownOrInvalid;
+                };
+                PreSsLookup::Known {
+                    static_shared: **ss,
+                    has_tokens: peer.has_handshake_tokens(now),
+                }
             },
         ) {
             Ok(hs) => hs,

@@ -534,6 +534,9 @@ impl DirectManager {
     /// re-ping) and [`re_stun`](Self::re_stun) (on its own, no rebind), so the gate + server fetch +
     /// per-server fan-out live in one place.
     async fn stun_sweep_once(&self, sock: &MagicSock) {
+        if sock.only_tcp_443() {
+            return;
+        }
         if stun_probe_should_run(&self.peer_db) {
             // Go's `ReSTUN` re-runs `determineEndpoints`, the only place its endpoint tracker
             // expires anything (`wgengine/magicsock/magicsock.go:1405`, `:3695`).
@@ -1312,14 +1315,8 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
     }
 }
 
-/// Periodically send active STUN Binding Requests to the derp map's STUN servers, learning our
-/// reflexive (public) address even before any peer pongs.
-///
-/// Leak-safe by construction: every request is emitted from the *one* bound underlay socket (see
-/// [`MagicSock::send_stun_request`]) and only FixedAddr-v4 STUN servers are targeted (UseDns
-/// nodes are skipped by [`Multiderp::stun_servers_v4`] to avoid a DNS-leak / second egress). This
-/// complements — does not replace — the disco pong-harvest reflexive path; if the derp map lists
-/// no v4 STUN servers the request list is empty and we simply fall back to pong-harvest.
+/// Periodically send active STUN Binding Requests to the derp map's STUN servers from the one
+/// bound underlay socket (skipped completely when `only_tcp_443()` is enabled, `[M-11]`).
 async fn run_stun_prober(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
@@ -1344,7 +1341,9 @@ async fn run_stun_prober(
                 // [`should_do_periodic_restun`]). On-wire-equivalent to Go stopping its periodic
                 // timer, and auto-resumes with no netmap change the moment a peer appears or
                 // traffic returns.
-                if !should_do_periodic_restun(&peer_db, &activity, &force_background_stun) {
+                if sock.only_tcp_443()
+                    || !should_do_periodic_restun(&peer_db, &activity, &force_background_stun)
+                {
                     continue;
                 }
 

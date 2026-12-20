@@ -8,6 +8,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     vec,
+    vec::Vec,
 };
 use core::{
     net::IpAddr,
@@ -120,6 +121,8 @@ pub struct Netstack {
     /// Set of TCP socket handles awaiting graceful teardown mapped to the instant close started
     /// (`[H-06]`), bounded by [`MAX_PENDING_TCP_CLOSES`] and [`PENDING_TCP_CLOSE_TIMEOUT`].
     pending_tcp_closes: BTreeMap<SocketId, smoltcp::time::Instant>,
+    /// Aborted TCP sockets kept in `socket_set` until one egress pass transmits RST (`[M-06]`).
+    aborted_tcp_reap: Vec<SocketId>,
     last_now: smoltcp::time::Instant,
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
     connecting_tcp_sockets: BTreeSet<SocketId>,
@@ -213,6 +216,7 @@ impl Netstack {
             next_orphan_sweep: now + ORPHAN_SWEEP_INTERVAL,
             orphan_sweep_armed: false,
             pending_tcp_closes: Default::default(),
+            aborted_tcp_reap: Vec::new(),
             last_now: now,
             connecting_tcp_sockets: Default::default(),
             tcp_listeners: Default::default(),
@@ -460,9 +464,17 @@ impl Netstack {
         false
     }
 
+    /// Synchronize the netstack's cached timestamp before command handling (`[M-06]`).
+    pub fn sync_now(&mut self, now: smoltcp::time::Instant) {
+        self.last_now = now;
+    }
+
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
         self.last_now = now;
+        if !self.aborted_tcp_reap.is_empty() {
+            return Some(now);
+        }
         let socket_deadline = self.iface.poll_at(now, &self.socket_set);
         let mut deadline = socket_deadline;
         if self.tcp_socket_count > 0 && self.orphan_sweep_armed {
@@ -746,24 +758,81 @@ impl Netstack {
         }
     }
 
-    /// Queue a TCP socket handle for bounded graceful close reclamation (`[H-06]`).
+    /// Queue a forcibly aborted TCP socket to be removed after the next egress pass emits RST.
+    pub(crate) fn defer_aborted_tcp_reap(&mut self, handle: SocketId) {
+        if self.aborted_tcp_reap.len() >= MAX_PENDING_TCP_CLOSES {
+            let victim = self.aborted_tcp_reap.remove(0);
+            if self.socket_matches::<smoltcp::socket::tcp::Socket>(victim) {
+                self.remove_socket(victim);
+            }
+        }
+        self.aborted_tcp_reap.push(handle);
+    }
+
+    pub(crate) fn drain_aborted_tcp_reap(&mut self) {
+        if self.aborted_tcp_reap.is_empty() {
+            return;
+        }
+        let aborted = core::mem::take(&mut self.aborted_tcp_reap);
+        for handle in aborted {
+            if self.socket_matches::<smoltcp::socket::tcp::Socket>(handle) {
+                self.remove_socket(handle);
+            }
+        }
+    }
+
+    /// Queue a TCP socket handle for bounded graceful close reclamation (`[H-06]`, `[M-06]`).
     pub(crate) fn queue_pending_tcp_close(&mut self, handle: SocketId) {
         if !self.pending_tcp_closes.contains_key(&handle)
             && self.pending_tcp_closes.len() >= MAX_PENDING_TCP_CLOSES
-            && let Some(oldest) = self
-                .pending_tcp_closes
-                .iter()
-                .min_by_key(|pair| *pair.1)
-                .map(|(id, _)| *id)
         {
-            self.pending_tcp_closes.remove(&oldest);
-            if self.socket_matches::<smoltcp::socket::tcp::Socket>(oldest)
-                && !self.is_tcp_listener_socket(oldest)
-            {
-                self.socket_set
-                    .get_mut::<smoltcp::socket::tcp::Socket>(oldest.slot)
-                    .abort();
-                self.remove_socket(oldest);
+            // Prefer evicting the oldest socket from the remote IP occupying the most slots so one
+            // peer stalling `FinWait1` cannot evict unrelated peers' draining streams (`[M-06]`).
+            let mut per_ip: BTreeMap<smoltcp::wire::IpAddress, usize> = BTreeMap::new();
+            let mut entries = Vec::with_capacity(self.pending_tcp_closes.len());
+            for (&id, &started) in &self.pending_tcp_closes {
+                let ip = if self.socket_matches::<smoltcp::socket::tcp::Socket>(id) {
+                    self.socket_set
+                        .get::<smoltcp::socket::tcp::Socket>(id.slot)
+                        .remote_endpoint()
+                        .map(|ep| ep.addr)
+                } else {
+                    None
+                };
+                if let Some(ip) = ip {
+                    *per_ip.entry(ip).or_insert(0) += 1;
+                }
+                entries.push((id, started, ip));
+            }
+            let max_ip = per_ip
+                .into_iter()
+                .filter(|&(_, cnt)| cnt > 1)
+                .max_by_key(|&(_, cnt)| cnt)
+                .map(|(ip, _)| ip);
+            let victim = max_ip
+                .and_then(|target| {
+                    entries
+                        .iter()
+                        .filter(|(_, _, ip)| *ip == Some(target))
+                        .min_by_key(|(_, started, _)| *started)
+                        .map(|&(id, _, _)| id)
+                })
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .min_by_key(|(_, started, _)| *started)
+                        .map(|&(id, _, _)| id)
+                });
+            if let Some(oldest) = victim {
+                self.pending_tcp_closes.remove(&oldest);
+                if self.socket_matches::<smoltcp::socket::tcp::Socket>(oldest)
+                    && !self.is_tcp_listener_socket(oldest)
+                {
+                    self.socket_set
+                        .get_mut::<smoltcp::socket::tcp::Socket>(oldest.slot)
+                        .abort();
+                    self.defer_aborted_tcp_reap(oldest);
+                }
             }
         }
         self.pending_tcp_closes
@@ -887,6 +956,7 @@ impl Netstack {
         }
 
         // Some smoltcp wake paths need replay even if the poll result reports no state change.
+        self.drain_aborted_tcp_reap();
         self.pump_targeted_commands();
         self.reclaim_dropped_replies();
         let reclaimed = self.drain_tcp_closes(now);
@@ -1014,6 +1084,7 @@ impl Netstack {
         let result = self
             .iface
             .poll_egress(now, dev.as_mut().get_mut(), &mut self.socket_set);
+        self.drain_aborted_tcp_reap();
         match result {
             PollResult::SocketStateChanged => {
                 tracing::trace!("socket state changed");
@@ -1175,6 +1246,7 @@ where
             ..
         } = self.get_mut();
 
+        stack.last_now = *now;
         stack.reclaim_dropped_replies();
         stack.service_replay_deadline(*now);
         stack.ingress_budget_exhausted = false;

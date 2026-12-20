@@ -266,6 +266,9 @@ impl PeerTracker {
     fn whois_opt(&self, addr: std::net::SocketAddr) -> Option<crate::status::WhoIs> {
         let ip = crate::status::whois_addr(addr);
         let node = self.peer_by_tailnet_ip_opt(ip).cloned()?;
+        if node.expired || node.unsigned_peer_api_only {
+            return None;
+        }
         // Join the node's owning user id against the accumulated UserProfiles table. `None` when
         // control sent no profile for that user (e.g. tagged nodes with no human owner, or a
         // profile not yet delivered). The whole profile is handed over, not a flattened label:
@@ -1661,12 +1664,18 @@ impl PeerTracker {
             // together so the trust gate below verifies the new signature against the new key, never
             // a mismatched pair.
             if let Some(node_key) = patch.node_key {
-                let key_rotated = node_key != node.node_key;
+                let key_rotated = node_key != node.node_key
+                    && ts_keys::node_public_with_bad_old_prefix(node_key) != node.node_key;
+                let was_expired = node.expired;
                 node.node_key = node_key;
+                let clock_usable =
+                    self.expiry.control_now(now) >= ts_control::flag_expired_peers_epoch();
                 // Only clear client-set `expired` when the key genuinely rotated or the patch also
-                // supplies an expiry update; otherwise let `ExpiryManager` keep wire-expired keys
-                // sanitized (`[H-01]`).
-                if key_rotated || patch.node_key_expiry.is_some() {
+                // supplies an expiry update while control time is usable; otherwise let
+                // `ExpiryManager` keep wire-expired keys sanitized (`[H-01]`).
+                if key_rotated
+                    || (patch.node_key_expiry.is_some() && (!was_expired || clock_usable))
+                {
                     node.expired = false;
                 }
             }

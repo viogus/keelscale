@@ -108,12 +108,76 @@ pub(crate) fn is_safe_openwrt_conf_dir(
         if !rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/')) {
             return false;
         }
+        // Walk every ancestor under `/` when enforcing `/tmp|`/`/var/` prefix (`[M-12]`).
+        let mut cur = PathBuf::new();
+        let mut depth = 0usize;
+        for comp in path.components() {
+            cur.push(comp.as_os_str());
+            depth += 1;
+            if depth == 1 {
+                continue;
+            }
+            let Ok(anc_meta) = std::fs::symlink_metadata(&cur) else {
+                return false;
+            };
+            if depth == 2 {
+                let is_var_to_tmp = cur == Path::new("/var")
+                    && anc_meta.file_type().is_symlink()
+                    && is_trusted_openwrt_uid(&anc_meta, None)
+                    && std::fs::read_link(&cur).is_ok_and(|t| {
+                        t == Path::new("/tmp")
+                            || (cfg!(target_os = "macos")
+                                && (t == Path::new("private/tmp")
+                                    || t == Path::new("private/var")
+                                    || t == Path::new("/private/tmp")
+                                    || t == Path::new("/private/var")))
+                    })
+                    && std::fs::metadata(&cur)
+                        .is_ok_and(|m| m.is_dir() && is_trusted_openwrt_uid(&m, None));
+                let is_macos_tmp = cfg!(target_os = "macos")
+                    && cur == Path::new("/tmp")
+                    && anc_meta.file_type().is_symlink()
+                    && is_trusted_openwrt_uid(&anc_meta, None)
+                    && std::fs::read_link(&cur).is_ok_and(|t| {
+                        t == Path::new("private/tmp") || t == Path::new("/private/tmp")
+                    })
+                    && std::fs::metadata(&cur)
+                        .is_ok_and(|m| m.is_dir() && is_trusted_openwrt_uid(&m, None));
+                if !is_var_to_tmp
+                    && !is_macos_tmp
+                    && (anc_meta.file_type().is_symlink() || !anc_meta.is_dir())
+                {
+                    return false;
+                }
+                continue;
+            }
+            if !anc_meta.is_dir()
+                || anc_meta.file_type().is_symlink()
+                || !is_trusted_openwrt_uid(&anc_meta, allowed_uid)
+            {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if (anc_meta.permissions().mode() & 0o022) != 0 {
+                    return false;
+                }
+            }
+        }
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o022) != 0 {
+            return false;
+        }
     }
     is_trusted_openwrt_uid(&meta, allowed_uid)
 }
@@ -1059,6 +1123,10 @@ pub(super) mod imp {
             self.dns_if.is_some() || self.systemd_resolved_handled || !self.dnsmasq_files.is_empty()
         }
 
+        fn has_active_exit_killswitch(&mut self) -> bool {
+            self.core.has_active_exit_killswitch()
+        }
+
         fn teardown(&mut self) {
             // Revert `resolvectl` / OpenWrt `dnsmasq` split-DNS BEFORE tearing down
             // `100.100.100.100/32` and `self_v4` (and while the TUN interface still exists).
@@ -1084,9 +1152,43 @@ pub(super) mod imp {
         if is_systemd_resolved_active() {
             drop(run_resolvectl(&super::resolvectl_revert_argv(if_name)));
         }
-        if let Ok(conf_dirs) = discover_openwrt_dnsmasq_conf_dirs()
-            && !conf_dirs.is_empty()
-        {
+        if !std::path::Path::new("/etc/openwrt_release").is_file() {
+            return;
+        }
+        // SAFETY: `libc::geteuid()` is always safe to call and requires no preconditions.
+        let allowed_uid = Some(unsafe { libc::geteuid() });
+        let mut conf_dirs = discover_openwrt_dnsmasq_conf_dirs().unwrap_or_default();
+        let mut seen: std::collections::HashSet<(u64, u64)> = conf_dirs
+            .iter()
+            .filter_map(|p| {
+                use std::os::unix::fs::MetadataExt as _;
+                let m = std::fs::symlink_metadata(p).ok()?;
+                Some((m.dev(), m.ino()))
+            })
+            .collect();
+        let mut push_extra = |cand: std::path::PathBuf| {
+            use std::os::unix::fs::MetadataExt as _;
+            if !super::is_safe_openwrt_conf_dir(&cand, true, allowed_uid) {
+                return;
+            }
+            if let Ok(m) = std::fs::symlink_metadata(&cand)
+                && seen.insert((m.dev(), m.ino()))
+            {
+                conf_dirs.push(cand);
+            }
+        };
+        push_extra(std::path::PathBuf::from("/tmp/dnsmasq.d"));
+        if let Ok(rd) = std::fs::read_dir("/tmp") {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with("dnsmasq.")
+                    && name.ends_with(".d")
+                {
+                    push_extra(entry.path());
+                }
+            }
+        }
+        if !conf_dirs.is_empty() {
             let filename = format!("keelscale-{if_name}.conf");
             let mut stale: Vec<std::path::PathBuf> = conf_dirs
                 .into_iter()

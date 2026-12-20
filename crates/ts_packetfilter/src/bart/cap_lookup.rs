@@ -27,13 +27,17 @@ pub struct CapLookup {
 
     /// Cumulative allocated 64-bit words across `caps_to_rules` and `freelist` (`[H-09]`).
     bitset_words: usize,
+
+    /// Estimated heap bytes held by capability key strings and `BTreeMap` nodes (`[M-13]`).
+    string_bytes: usize,
 }
 
 impl CapLookup {
-    /// Current cumulative allocated `u64` words backing capability rule bitsets (`[H-09]`).
+    /// Current cumulative allocated `u64` words backing capability rule bitsets and keys (`[H-09]`, `[M-13]`).
     #[inline]
     pub fn bitset_words(&self) -> usize {
         self.bitset_words
+            .saturating_add(self.string_bytes.div_ceil(8))
     }
 
     /// Mark the given `cap_name` as accepting for the given `rule_id`.
@@ -50,11 +54,17 @@ impl CapLookup {
             popped
         } {
             self.ids.insert(cap_name.to_string(), id);
+            self.string_bytes = self
+                .string_bytes
+                .saturating_add(cap_name.len().saturating_add(32));
 
             id
         } else {
             let id = self.caps_to_rules.len();
             self.ids.insert(cap_name.to_string(), id);
+            self.string_bytes = self
+                .string_bytes
+                .saturating_add(cap_name.len().saturating_add(32));
             self.caps_to_rules.push(None);
 
             id
@@ -96,7 +106,11 @@ impl CapLookup {
                 self.bitset_words = self.bitset_words.saturating_sub(old.allocated_words());
             }
 
-            self.ids.remove(cap_name);
+            if self.ids.remove(cap_name).is_some() {
+                self.string_bytes = self
+                    .string_bytes
+                    .saturating_sub(cap_name.len().saturating_add(32));
+            }
             let before = self.freelist.allocated_words();
             self.freelist.set(id);
             self.bitset_words = self
@@ -114,6 +128,7 @@ impl CapLookup {
         self.ids.clear();
         self.freelist.clear_all();
         self.bitset_words = 0;
+        self.string_bytes = 0;
     }
 
     /// Resolve all rule IDs for which any of the `caps` in caps accepts.

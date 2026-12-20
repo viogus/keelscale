@@ -2250,6 +2250,20 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         }
         Ok(())
     }
+
+    pub(crate) fn has_active_exit_killswitch(&mut self) -> bool {
+        if self.rules_v4_installed || self.rules_v6_installed {
+            return true;
+        }
+        for family in [IpFamily::V4, IpFamily::V6] {
+            if let Ok(RuleDump::Supported(rules)) = self.backend.list_rules(family)
+                && rules.iter().any(|r| (5240..=5267).contains(&r.priority))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]

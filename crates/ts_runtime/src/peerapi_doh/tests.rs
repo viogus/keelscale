@@ -1528,3 +1528,12 @@ Content-Length: 4\r\n\r\nAAAA";
         "POST with duplicate Content-Length must be rejected"
     );
 }
+
+#[test]
+fn l04_incremental_chunked_decoder_handles_split_chunks_and_rejects_bad_size() {
+    let encoded = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let decoded = try_decode_chunked_body(encoded).unwrap().unwrap();
+    assert_eq!(decoded, b"hello world");
+    assert!(try_decode_chunked_body(b"5\r\nhel").unwrap().is_none());
+    assert!(try_decode_chunked_body(b"zz\r\n").is_err());
+}

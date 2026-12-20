@@ -906,14 +906,14 @@ async fn handle_noise_h2_request(
                     );
                 }
             };
-            let body_cap = if auth_tracker.is_authed() {
-                MAX_CONTROL_RPC_BODY_BYTES
+            let (body_cap, body_timeout) = if auth_tracker.is_authed() {
+                (MAX_CONTROL_RPC_BODY_BYTES, Duration::from_secs(3))
             } else {
-                MAX_UNAUTH_RPC_BODY_BYTES
+                (MAX_UNAUTH_RPC_BODY_BYTES, Duration::from_secs(10))
             };
             let body_started = std::time::Instant::now();
             let Ok(collected_res) = tokio::time::timeout(
-                Duration::from_secs(10),
+                body_timeout,
                 Limited::new(req.into_body(), body_cap).collect(),
             )
             .await
@@ -937,6 +937,7 @@ async fn handle_noise_h2_request(
                 .as_ref()
                 .is_some_and(|a| a.auth_key.trim().len() > MAX_REGISTER_AUTH_KEY_BYTES)
             {
+                auth_tracker.record_authed_preflight_reject(body_started.elapsed());
                 return text_response(
                     StatusCode::BAD_REQUEST,
                     "RegisterRequest auth key exceeds maximum length",
@@ -950,7 +951,10 @@ async fn handle_noise_h2_request(
             }
             let tier = match state.preflight_register(client_machine_key, &reg_req) {
                 Ok(t) => t,
-                Err(early_resp) => return encode_register_http_response(&early_resp),
+                Err(early_resp) => {
+                    auth_tracker.record_authed_preflight_reject(body_started.elapsed());
+                    return encode_register_http_response(&early_resp);
+                }
             };
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
                 return text_response(
@@ -986,14 +990,14 @@ async fn handle_noise_h2_request(
                     );
                 }
             };
-            let body_cap = if auth_tracker.is_authed() {
-                MAX_CONTROL_RPC_BODY_BYTES
+            let (body_cap, body_timeout) = if auth_tracker.is_authed() {
+                (MAX_CONTROL_RPC_BODY_BYTES, Duration::from_secs(3))
             } else {
-                MAX_UNAUTH_RPC_BODY_BYTES
+                (MAX_UNAUTH_RPC_BODY_BYTES, Duration::from_secs(10))
             };
             let body_started = std::time::Instant::now();
             let Ok(collected_res) = tokio::time::timeout(
-                Duration::from_secs(10),
+                body_timeout,
                 Limited::new(req.into_body(), body_cap).collect(),
             )
             .await
@@ -1014,7 +1018,10 @@ async fn handle_noise_h2_request(
             ticket.release_body_permit();
             let tier = match state.preflight_map(client_machine_key, &map_req) {
                 Ok(t) => t,
-                Err(rej) => return map_reject_http_response(rej),
+                Err(rej) => {
+                    auth_tracker.record_authed_preflight_reject(body_started.elapsed());
+                    return map_reject_http_response(rej);
+                }
             };
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
                 return text_response(

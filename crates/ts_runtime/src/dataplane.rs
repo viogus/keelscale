@@ -523,6 +523,8 @@ pub struct DataplaneActor {
     persistent_keepalive_interval: Option<std::time::Duration>,
     /// Live snapshot receiver of locally configured `--advertise-routes`.
     forward_routes_rx: tokio::sync::watch::Receiver<Arc<Vec<ipnet::IpNet>>>,
+    /// Whether IPv6 overlay traffic is enabled on this node (`[M-07]`).
+    enable_ipv6: bool,
     /// Most recent self-node control state (re-read when local advertised routes change).
     last_self_node: Option<Arc<ts_control::Node>>,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
@@ -724,6 +726,7 @@ impl Actor for DataplaneActor {
 
         let persistent_keepalive_interval = env.persistent_keepalive_interval;
         let forward_routes_rx = env.forward_routes_rx.clone();
+        let enable_ipv6 = env.enable_ipv6;
         let datapath_activity = env.datapath_activity.clone();
         let peer_activity = env.peer_activity.clone();
 
@@ -815,6 +818,7 @@ impl Actor for DataplaneActor {
             node_key_task,
             persistent_keepalive_interval,
             forward_routes_rx,
+            enable_ipv6,
             last_self_node: None,
             datapath_activity,
             peer_activity,
@@ -953,9 +957,10 @@ fn advertisement_targets(
 #[derive(Clone)]
 pub(crate) struct RefreshAdvertisedRoutes;
 
-pub(crate) fn build_outbound_src_filter(
+pub(crate) fn build_outbound_src_filter_for_family(
     node: &ts_control::Node,
     advertised_routes: &[ipnet::IpNet],
+    enable_ipv6: bool,
 ) -> Option<Arc<ts_bart::Table<()>>> {
     use ts_bart::RoutingTable as _;
 
@@ -967,9 +972,10 @@ pub(crate) fn build_outbound_src_filter(
         && advertised_routes
             .iter()
             .any(|a| matches!(a, ipnet::IpNet::V6(v6) if v6.prefix_len() == 0));
-    if has_approved_exit_v4 && has_approved_exit_v6 {
-        // When BOTH address families are approved as exit routes, answer peer flows from the
-        // forwarder any-IP netstack using arbitrary remote source IPs in both families.
+    if has_approved_exit_v4 && has_approved_exit_v6 && enable_ipv6 {
+        // When BOTH address families are approved as exit routes and IPv6 is enabled, answer peer
+        // flows from the forwarder any-IP netstack using arbitrary remote source IPs in both
+        // families.
         return None;
     }
 
@@ -979,10 +985,15 @@ pub(crate) fn build_outbound_src_filter(
         src_out.insert(ipnet::IpNet::V4(ipnet::Ipv4Net::default()), ());
     }
     if has_approved_exit_v6 {
+        // Still allow outbound `::/0` when IPv6 exit is approved so `ForwarderActor`'s stateless
+        // `reject_ipv6` TCP RST / ICMPv6 replies can egress even when `!enable_ipv6` (`[M-07]`).
         src_out.insert(ipnet::IpNet::V6(ipnet::Ipv6Net::default()), ());
     }
     for raw in &node.accepted_routes {
         let r = raw.trunc();
+        if !enable_ipv6 && matches!(r, ipnet::IpNet::V6(_)) {
+            continue;
+        }
         let unspec = match r {
             ipnet::IpNet::V4(v4) => v4.addr().is_unspecified(),
             ipnet::IpNet::V6(v6) => v6.addr().is_unspecified(),
@@ -998,6 +1009,14 @@ pub(crate) fn build_outbound_src_filter(
         }
     }
     Some(Arc::new(src_out))
+}
+
+#[cfg(test)]
+pub(crate) fn build_outbound_src_filter(
+    node: &ts_control::Node,
+    advertised_routes: &[ipnet::IpNet],
+) -> Option<Arc<ts_bart::Table<()>>> {
+    build_outbound_src_filter_for_family(node, advertised_routes, true)
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
@@ -1016,7 +1035,8 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
 
         self.last_self_node = Some(Arc::new(node.clone()));
         let advertised = self.forward_routes_rx.borrow().clone();
-        let src_filter_out = build_outbound_src_filter(node, &advertised);
+        let src_filter_out =
+            build_outbound_src_filter_for_family(node, &advertised, self.enable_ipv6);
 
         let self_addrs = advertisement_self_addrs(node);
         let mut local_flow_self_addrs = self_addrs.clone();
@@ -1050,7 +1070,8 @@ impl Message<RefreshAdvertisedRoutes> for DataplaneActor {
             return;
         };
         let advertised = self.forward_routes_rx.borrow().clone();
-        let src_filter_out = build_outbound_src_filter(&node, &advertised);
+        let src_filter_out =
+            build_outbound_src_filter_for_family(&node, &advertised, self.enable_ipv6);
         let mut dp = self.dataplane.inner().await;
         dp.src_filter_out = src_filter_out;
     }
@@ -1096,7 +1117,7 @@ fn apply_tunnel_peer(
     persistent_keepalive_interval: Option<std::time::Duration>,
 ) {
     let id = ts_tunnel::PeerId(id.0);
-    if node.expired {
+    if node.expired || node.unsigned_peer_api_only {
         wg.remove_peer(id);
         return;
     }

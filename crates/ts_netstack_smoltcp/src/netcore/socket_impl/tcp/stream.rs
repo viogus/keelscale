@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use bytes::{Bytes, BytesMut};
 use smoltcp::socket::tcp;
 
@@ -232,6 +234,7 @@ impl Netstack {
     /// [`PENDING_TCP_CLOSE_TIMEOUT`] (`[H-06]`).
     pub(crate) fn reap_closed_pending_tcp(&mut self) {
         let now = self.last_now;
+        let mut to_defer_reap = Vec::new();
         let mut pending = core::mem::take(&mut self.pending_tcp_closes);
         pending.retain(|&handle, &mut started| {
             // Covers a removed slot, a recycled slot of another generation/type, and any handle
@@ -244,19 +247,23 @@ impl Netstack {
                 (sock.state(), sock.send_queue())
             };
             let timed_out = now >= started + crate::netcore::PENDING_TCP_CLOSE_TIMEOUT;
-            let force_abort = timed_out
-                || (matches!(state, tcp::State::FinWait2 | tcp::State::TimeWait)
-                    && send_queue == 0);
-            let should_remove = state == tcp::State::Closed || force_abort;
-            if force_abort && state != tcp::State::Closed {
-                self.socket_set.get_mut::<tcp::Socket>(handle.slot).abort();
-            }
-            if should_remove {
+            let drained_fin =
+                matches!(state, tcp::State::FinWait2 | tcp::State::TimeWait) && send_queue == 0;
+            if state == tcp::State::Closed || drained_fin {
                 self.remove_socket(handle);
+                return false;
             }
-            !should_remove
+            if timed_out {
+                self.socket_set.get_mut::<tcp::Socket>(handle.slot).abort();
+                to_defer_reap.push(handle);
+                return false;
+            }
+            true
         });
         self.pending_tcp_closes = pending;
+        for handle in to_defer_reap {
+            self.defer_aborted_tcp_reap(handle);
+        }
     }
 
     /// Drop all TCP sockets that have finished closing.

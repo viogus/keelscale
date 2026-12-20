@@ -492,8 +492,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         }
 
         // Apply incremental CapGrant updates per ruleset before judging Tailnet-Lock state.
-        let sibling_pf_overflow_blocks_grants =
-            state_update.packetfilter_overflow && state_update.cap_grants.is_some();
+        let sibling_pf_overflow_blocks_grants = state_update.packetfilter_overflow;
         let mut local_grants_overflow = false;
         let mut grants_changed = false;
         if state_update.cap_grants_overflow || sibling_pf_overflow_blocks_grants {
@@ -611,6 +610,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             for r in rules {
                 dsts = dsts.saturating_add(r.dst.len());
                 pfxs = pfxs
+                    .saturating_add(r.protos.len())
                     .saturating_add(r.src.pfxs.len())
                     .saturating_add(r.src.caps.len())
                     .saturating_add(r.dst.iter().map(|d| d.ips.len()).sum());
@@ -703,6 +703,18 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                             if !pf_map.is_empty() {
                                 self.had_named_pf = true;
                             }
+                            // Symmetric latching on local PF overflow so grants committed earlier
+                            // in the same `StateUpdate` cannot survive a PF-only reset (`[M-09]`).
+                            self.cap_grants_state.clear();
+                            self.grants_overflow_latched = true;
+                            if state_update
+                                .cap_grants
+                                .as_ref()
+                                .is_some_and(|(_, m)| !m.is_empty())
+                            {
+                                self.had_named_grants = true;
+                            }
+                            grants_changed = true;
                         } else {
                             self.had_named_pf = if should_clear_pf {
                                 pf_map.iter().any(|(k, v)| {

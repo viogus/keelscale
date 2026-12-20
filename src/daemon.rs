@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -157,11 +157,12 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
             ctx.env_auto_boot_active.store(true, Ordering::Release);
         }
         boot_prefs.want_running = true;
-        if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &boot_prefs) {
+        if let Err(err) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+            &ctx.exit_guard,
+            &ctx.args,
+            &boot_prefs,
+        ) {
             tracing::error!(error = %err, "arming boot exit-node standby kill-switch failed");
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
-        } else {
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&boot_prefs));
         }
         let auth = if has_logged_in { None } else { env_auth };
         spawn_boot_retry_loop(Arc::clone(&ctx), auth);
@@ -203,8 +204,29 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     }
 
     let _lifecycle = ctx.lifecycle_lock.lock().await;
-    shutdown_device(&ctx).await;
-    ctx.exit_guard.teardown();
+    let preserve_standby = if !ctx.auto_boot_cancelled.load(Ordering::Acquire) {
+        ctx.state.lock().ok().and_then(|st| {
+            (st.prefs.has_logged_in
+                && st.prefs.want_running
+                && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, &st.prefs)
+                    .is_some())
+            .then(|| st.prefs.clone())
+        })
+    } else {
+        None
+    };
+    if let Some(ref prefs) = preserve_standby {
+        shutdown_device_preserving(&ctx, Some(prefs)).await;
+        drop(crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+            &ctx.exit_guard,
+            &ctx.args,
+            prefs,
+        ));
+        ctx.exit_guard.disarm_handoff_to_running_device();
+    } else {
+        shutdown_device(&ctx).await;
+        ctx.exit_guard.teardown();
+    }
     drop(std::fs::remove_file(&ctx.args.socket_path));
     Ok(())
 }
@@ -235,9 +257,9 @@ async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
                     ));
                 }
                 let mode = meta.permissions().mode();
-                if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                if mode & 0o002 != 0 {
                     return Err(format!(
-                        "refusing world-writable non-sticky socket parent {} (mode {:o})",
+                        "refusing world-writable socket parent {} (mode {:o})",
                         parent.display(),
                         mode & 0o7777
                     ));
@@ -318,21 +340,43 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
                 socket_path.display()
             )
         })?;
-    static BIND_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = BIND_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = parent.join(format!(".kb.{}.{}", std::process::id(), seq));
-    let stage_sock = stage_dir.join("s");
-    // Keep well below `sockaddr_un::sun_path` (~104 bytes on macOS / 108 on Linux).
-    if stage_sock.as_os_str().len() >= 98 {
-        return Err(format!(
-            "socket path too long for atomic 0700 staging: {}",
-            socket_path.display()
-        ));
-    }
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&stage_dir)
-        .map_err(|e| format!("create atomic 0700 stage dir {}: {e}", stage_dir.display()))?;
+    let rng = ring::rand::SystemRandom::new();
+    let (stage_dir, stage_sock) = {
+        use ring::rand::SecureRandom as _;
+        let mut chosen = None;
+        for _ in 0..8 {
+            let mut rnd = [0u8; 8];
+            rng.fill(&mut rnd)
+                .map_err(|_| "generate random Unix socket stage suffix".to_string())?;
+            let sd = parent.join(format!(
+                ".kb.{}.{:016x}",
+                std::process::id(),
+                u64::from_ne_bytes(rnd)
+            ));
+            let ss = sd.join("s");
+            // Keep well below `sockaddr_un::sun_path` (~104 bytes on macOS / 108 on Linux).
+            if ss.as_os_str().len() >= 98 {
+                return Err(format!(
+                    "socket path too long for atomic 0700 staging: {}",
+                    socket_path.display()
+                ));
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(&sd) {
+                Ok(()) => {
+                    chosen = Some((sd, ss));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "create atomic 0700 stage dir {}: {e}",
+                        sd.display()
+                    ));
+                }
+            }
+        }
+        chosen.ok_or_else(|| "exhausted random Unix socket stage dir attempts".to_string())?
+    };
     let bind_res = (|| -> Result<UnixListener, String> {
         std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("chmod 0700 stage dir {}: {e}", stage_dir.display()))?;
@@ -1191,17 +1235,30 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         // `[M-07]`, `[L-07]`: Arm or update the offline Linux/FreeBSD exit-node standby
         // kill-switch AND standby DNS pin BEFORE committing `next_prefs` to disk, failing closed
         // and rolling back if either fails.
-        ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs)?;
+        if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs) {
+            if !ctx.exit_guard.has_active_killswitch() {
+                crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+            } else {
+                crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
+            }
+            return Err(err);
+        }
         if let Err(err) =
             crate::daemon_exit_guard::try_reconcile_standby_dns(&ctx.args, Some(&next_prefs))
         {
-            drop(ctx.exit_guard.ensure_standby(&ctx.args, &prev_prefs));
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
+            drop(crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+                &ctx.exit_guard,
+                &ctx.args,
+                &prev_prefs,
+            ));
             return Err(format!("standby exit DNS pinning failed: {err}"));
         }
         if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
-            drop(ctx.exit_guard.ensure_standby(&ctx.args, &prev_prefs));
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
+            drop(crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+                &ctx.exit_guard,
+                &ctx.args,
+                &prev_prefs,
+            ));
             return Err(err);
         }
     } else if need_rebuild {
@@ -1528,7 +1585,7 @@ async fn start_or_replace_device_with_prefs(
     if ctx.device.read().await.is_none()
         && let Some(ref sb) = transition_standby
     {
-        ctx.exit_guard.ensure_standby(&ctx.args, sb)?;
+        crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)?;
     }
     shutdown_device_preserving(ctx, transition_standby.as_ref()).await;
     // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby
@@ -1536,7 +1593,7 @@ async fn start_or_replace_device_with_prefs(
     if ctx.device.read().await.is_none()
         && let Some(ref sb) = transition_standby
     {
-        ctx.exit_guard.ensure_standby(&ctx.args, sb)?;
+        crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)?;
     } else {
         ctx.exit_guard.teardown();
     }
@@ -1577,19 +1634,28 @@ async fn start_or_replace_device_with_prefs(
         if let Some((cancel_tx, ack, task)) = pre_watcher {
             stop_key_persist_watcher(&cancel_tx, &ack, task).await;
         }
-        let shutting_down =
-            *ctx.shutdown_rx.borrow() || ctx.auto_boot_cancelled.load(Ordering::Acquire);
-        let standby_after_abort = (!shutting_down)
-            .then(|| {
-                ctx.state.lock().ok().map(|st| {
-                    let mut persisted = st.prefs.clone();
-                    if ctx.env_auto_boot_active.load(Ordering::Acquire) {
-                        persisted.want_running = true;
-                    }
-                    persisted
-                })
-            })
-            .flatten();
+        let auto_cancelled = ctx.auto_boot_cancelled.load(Ordering::Acquire);
+        let shutting_down = *ctx.shutdown_rx.borrow() || auto_cancelled;
+        let standby_after_abort = ctx.state.lock().ok().and_then(|st| {
+            let mut persisted = st.prefs.clone();
+            if shutting_down {
+                if !auto_cancelled
+                    && persisted.has_logged_in
+                    && persisted.want_running
+                    && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, &persisted)
+                        .is_some()
+                {
+                    Some(persisted)
+                } else {
+                    None
+                }
+            } else {
+                if ctx.env_auto_boot_active.load(Ordering::Acquire) {
+                    persisted.want_running = true;
+                }
+                Some(persisted)
+            }
+        });
         if let Some(dev) = device {
             crate::daemon_exit_guard::configure_device_standby_on_shutdown(
                 &dev,
@@ -1608,14 +1674,20 @@ async fn start_or_replace_device_with_prefs(
                 .await;
             }
         }
-        if shutting_down {
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
-            ctx.exit_guard.teardown();
-        } else if let Some(persisted) = standby_after_abort {
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&persisted));
-            if let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted) {
+        if let Some(persisted) = standby_after_abort {
+            if let Err(e) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+                &ctx.exit_guard,
+                &ctx.args,
+                &persisted,
+            ) {
                 tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
             }
+            if shutting_down {
+                ctx.exit_guard.disarm_handoff_to_running_device();
+            }
+        } else {
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+            ctx.exit_guard.teardown();
         }
     }
 

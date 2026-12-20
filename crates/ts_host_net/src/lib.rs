@@ -154,6 +154,12 @@ pub trait HostNet: Send + Sync {
     fn dns_backend_active(&self) -> bool {
         true
     }
+
+    /// Whether a fail-closed exit-node kill-switch is currently armed in the host routing table
+    /// or RPDB (including partially installed or pre-existing crash-recovery rules).
+    fn has_active_exit_killswitch(&mut self) -> bool {
+        false
+    }
 }
 
 /// The tailnet's CGNAT range `100.64.0.0/10` (Go `tsaddr.CGNATRange`).

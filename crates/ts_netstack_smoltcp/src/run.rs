@@ -10,11 +10,11 @@ use tracing::Instrument;
 pub fn run_blocking(
     netstack: &mut netcore::Netstack,
     dev: &mut impl smoltcp::phy::Device,
-    mut now: impl FnMut() -> smoltcp::time::Instant,
+    mut now_fn: impl FnMut() -> smoltcp::time::Instant,
     poll_max_delay: Duration,
 ) {
     loop {
-        let now = now();
+        let now = now_fn();
         let span = tracing::trace_span!("loop", %now, delay = tracing::field::Empty).entered();
 
         netstack.poll_device_io(now, &mut *dev);
@@ -30,11 +30,13 @@ pub fn run_blocking(
 
         match netstack.wait_for_cmd_blocking(Some(delay)) {
             Ok(cmd) => {
+                netstack.sync_now(now_fn());
                 netstack.process_one_cmd(cmd);
                 // process any more commands pending in the channel before polling device i/o
                 netstack.process_cmds();
             }
             Err(netcore::flume::RecvTimeoutError::Timeout) => {
+                netstack.sync_now(now_fn());
                 netstack.reclaim_dropped_replies();
             }
             Err(netcore::flume::RecvTimeoutError::Disconnected) => {
@@ -57,12 +59,13 @@ pub async fn run(
     use futures_util::FutureExt;
 
     loop {
+        let now = clock();
+        netstack.sync_now(now);
         netstack.reclaim_dropped_replies();
         // Commands must get service even with a perpetually readable device.
         if netstack.ingress_budget().is_some() {
             netstack.process_cmds();
         }
-        let now = clock();
 
         let delay = netstack.poll_delay(now);
         let span = tracing::trace_span!("loop", %now, ?delay);
@@ -84,8 +87,10 @@ pub async fn run(
                 tracing::trace!(parent: &span, "timeout wakeup");
             },
             cmd = cmd_fut.instrument(span.clone()).fuse() => {
+                let wake_now = clock();
                 span.in_scope(|| {
                     tracing::trace!("command wakeup");
+                    netstack.sync_now(wake_now);
 
                     if let Some(cmd) = cmd {
                         netstack.process_one_cmd(cmd);

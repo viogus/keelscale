@@ -46,6 +46,13 @@ use super::{
 const MAX_TLS_HANDSHAKES: usize = 256;
 const MAX_TLS_HANDSHAKES_HARD: usize = 320;
 const MAX_HANDSHAKES_PER_IPV6_SLASH48: usize = 32;
+const MAX_HARD_HANDSHAKES_PER_IPV6_SLASH48: usize = MAX_HANDSHAKES_PER_IPV6_SLASH48 + 8;
+const PREAUTH_MAX_RATE_BUCKETS: usize = 4096;
+const PREAUTH_RATE_IDLE_TTL: Duration = Duration::from_secs(60);
+const PREAUTH_V4_BURST_MT: u64 = 48_000;
+const PREAUTH_V4_REFILL_PER_SEC: u64 = 16;
+const PREAUTH_V6_S48_BURST_MT: u64 = 96_000;
+const PREAUTH_V6_S48_REFILL_PER_SEC: u64 = 32;
 const MIN_HANDSHAKE_EVICT_GRACE: Duration = Duration::from_millis(1500);
 const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Maximum concurrent pre-auth handshakes (TLS + HTTP `/derp` upgrade + `ClientInfo` verification)
@@ -57,7 +64,7 @@ const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const MAX_HANDSHAKES_PER_IP: usize = 16;
 const IP_HANDSHAKE_WARN_INTERVAL_SECS: u64 = 10;
 const MAX_ACTIVE_CLIENTS: usize = 512;
-const MAX_CONNS_PER_KEY: usize = 4;
+const MAX_CONNS_PER_KEY: usize = 2;
 const MAX_SENT_TO_TRACKED: usize = 1024;
 const DATA_QUEUE_CAP: usize = 32;
 const DISCO_QUEUE_CAP: usize = 32;
@@ -488,6 +495,36 @@ impl ClientSet {
         Some(rx)
     }
 
+    /// When `client_sem` is saturated and a newly authorized key holds zero active connections,
+    /// reclaim a redundant connection from the key holding the most duplicate connections (`> 1`),
+    /// preferring non-preferred older sessions (`[H-04]`).
+    fn evict_excess_duplicate_conn(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Receiver<OwnedSemaphorePermit>> {
+        let victim_key = self
+            .by_key
+            .iter()
+            .filter(|(_, entry)| entry.conns.len() > 1)
+            .max_by_key(|(_, entry)| entry.conns.len())
+            .map(|(k, _)| *k)?;
+        let entry = self.by_key.get_mut(&victim_key)?;
+        let pos = entry
+            .conns
+            .iter()
+            .position(|h| !h.is_preferred)
+            .unwrap_or(0);
+        let evicted = entry.conns.remove(pos);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *evicted
+            .permit_handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        let _ = evicted.evict_tx.send(Some(
+            "evicted duplicate session under client capacity pressure",
+        ));
+        Some(rx)
+    }
+
     fn set_preferred(&mut self, key: NodePublicKey, conn_id: u64, is_preferred: bool) {
         let Some(entry) = self.by_key.get_mut(&key) else {
             return;
@@ -618,11 +655,13 @@ struct DerpHsPoolInner {
     slots: std::collections::BTreeMap<u64, DerpHsSlotEntry>,
     bucket_counts: HashMap<IpAddr, usize>,
     slash48_counts: HashMap<[u8; 6], usize>,
+    slash48_hard_counts: HashMap<[u8; 6], usize>,
 }
 
 pub(crate) struct DerpHsSlotGuard {
     state: Arc<DerpServerState>,
     slot_id: u64,
+    hard_s48: Option<[u8; 6]>,
     _hard_permit: OwnedSemaphorePermit,
 }
 
@@ -633,6 +672,14 @@ impl Drop for DerpHsSlotGuard {
             .hs_pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s48) = self.hard_s48
+            && let Some(cnt) = g.slash48_hard_counts.get_mut(&s48)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                g.slash48_hard_counts.remove(&s48);
+            }
+        }
         if let Some(removed) = g.slots.remove(&self.slot_id) {
             if let Some(cnt) = g.bucket_counts.get_mut(&removed.bucket) {
                 *cnt = cnt.saturating_sub(1);
@@ -694,11 +741,18 @@ impl Drop for IpHandshakeGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PreauthRateKey {
+    V4([u8; 4]),
+    V6Slash48([u8; 6]),
+}
+
 pub(crate) struct DerpServerState {
     keypair: DerpServerKeyPair,
     pub(crate) verifier: Arc<PeerVerifier>,
     handshake_hard_sem: Arc<Semaphore>,
     hs_pool: Mutex<DerpHsPoolInner>,
+    preauth_rates: Mutex<HashMap<PreauthRateKey, (u64, std::time::Instant)>>,
     ip_handshakes: Mutex<HashMap<IpAddr, usize>>,
     pub(crate) ip_handshake_drops: AtomicU64,
     last_ip_drop_warn_secs: AtomicU64,
@@ -718,6 +772,7 @@ impl DerpServerState {
                 next_id: 1,
                 ..DerpHsPoolInner::default()
             }),
+            preauth_rates: Mutex::new(HashMap::new()),
             ip_handshakes: Mutex::new(HashMap::new()),
             ip_handshake_drops: AtomicU64::new(0),
             last_ip_drop_warn_secs: AtomicU64::new(0),
@@ -726,6 +781,56 @@ impl DerpServerState {
             recheck_cursor: std::sync::atomic::AtomicUsize::new(0),
             clients: Mutex::new(ClientSet::default()),
         }
+    }
+
+    fn allow_preauth_accept(&self, peer_ip: IpAddr, now: std::time::Instant) -> bool {
+        let canon = peer_ip.to_canonical();
+        if canon.is_loopback() {
+            return true;
+        }
+        let (key, burst_mt, refill_per_sec) = match canon {
+            IpAddr::V4(v4) => (
+                PreauthRateKey::V4(v4.octets()),
+                PREAUTH_V4_BURST_MT,
+                PREAUTH_V4_REFILL_PER_SEC,
+            ),
+            IpAddr::V6(v6) => {
+                let mut s48 = [0u8; 6];
+                s48.copy_from_slice(&v6.octets()[..6]);
+                (
+                    PreauthRateKey::V6Slash48(s48),
+                    PREAUTH_V6_S48_BURST_MT,
+                    PREAUTH_V6_S48_REFILL_PER_SEC,
+                )
+            }
+        };
+        let mut map = self
+            .preauth_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= PREAUTH_MAX_RATE_BUCKETS && !map.contains_key(&key) {
+            map.retain(|_, (_, last)| now.saturating_duration_since(*last) < PREAUTH_RATE_IDLE_TTL);
+            if map.len() >= PREAUTH_MAX_RATE_BUCKETS {
+                return false;
+            }
+        }
+        let entry = map.entry(key).or_insert((burst_mt, now));
+        let elapsed_ms = now
+            .saturating_duration_since(entry.1)
+            .as_millis()
+            .min(60_000) as u64;
+        if elapsed_ms > 0 {
+            entry.0 = entry
+                .0
+                .saturating_add(elapsed_ms.saturating_mul(refill_per_sec))
+                .min(burst_mt);
+            entry.1 = now;
+        }
+        if entry.0 < 1_000 {
+            return false;
+        }
+        entry.0 -= 1_000;
+        true
     }
 
     pub(crate) fn try_acquire_handshake_slot(
@@ -740,17 +845,25 @@ impl DerpServerState {
         peer_ip: IpAddr,
         now: std::time::Instant,
     ) -> Option<(DerpHsSlotGuard, DerpHsCancelRx)> {
-        let hard_permit = Arc::clone(&self.handshake_hard_sem)
-            .try_acquire_owned()
-            .ok()?;
         let is_loopback = peer_ip.to_canonical().is_loopback();
         let bucket = handshake_rate_bucket(peer_ip);
         let incoming_s48 = ipv6_slash48_bucket(bucket);
+        let hard_s48 = if !is_loopback { incoming_s48 } else { None };
+        let hard_permit = match Arc::clone(&self.handshake_hard_sem).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => return None,
+        };
         let (slot_id, cancel_rx, evicted_tx) = {
             let mut g = self
                 .hs_pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(s48) = hard_s48
+                && g.slash48_hard_counts.get(&s48).copied().unwrap_or(0)
+                    >= MAX_HARD_HANDSHAKES_PER_IPV6_SLASH48
+            {
+                return None;
+            }
             let mut victim_cancel = None;
             let caller_s48_full = !is_loopback
                 && incoming_s48.is_some_and(|s48| {
@@ -777,22 +890,23 @@ impl DerpServerState {
                     })
                 });
                 let multi_non_loop = over_s48_non_loop.or_else(|| {
-                    g.slots.iter().find_map(|(&id, entry)| {
-                        (!entry.is_loopback
-                            && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
-                            .then_some(id)
-                    })
+                    g.slots
+                        .iter()
+                        .filter_map(|(&id, entry)| {
+                            if entry.is_loopback {
+                                return None;
+                            }
+                            let b_cnt = g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0);
+                            let s48_cnt = ipv6_slash48_bucket(entry.bucket)
+                                .and_then(|s48| g.slash48_counts.get(&s48).copied())
+                                .unwrap_or(0);
+                            let group_cnt = b_cnt.max(s48_cnt);
+                            (group_cnt > 1).then_some((group_cnt, id))
+                        })
+                        .max_by_key(|&(cnt, id)| (cnt, std::cmp::Reverse(id)))
+                        .map(|(_, id)| id)
                 });
-                let multi_s48_non_loop = multi_non_loop.or_else(|| {
-                    g.slots.iter().find_map(|(&id, entry)| {
-                        (!entry.is_loopback
-                            && ipv6_slash48_bucket(entry.bucket).is_some_and(|s48| {
-                                g.slash48_counts.get(&s48).copied().unwrap_or(0) > 1
-                            }))
-                        .then_some(id)
-                    })
-                });
-                let multi_any = multi_s48_non_loop.or_else(|| {
+                let multi_any = multi_non_loop.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1).then_some(id)
                     })
@@ -855,6 +969,9 @@ impl DerpServerState {
             if let Some(s48) = incoming_s48 {
                 *g.slash48_counts.entry(s48).or_insert(0) += 1;
             }
+            if let Some(s48) = hard_s48 {
+                *g.slash48_hard_counts.entry(s48).or_insert(0) += 1;
+            }
             (id, cancel_rx, victim_cancel)
         };
         if let Some(tx) = evicted_tx {
@@ -864,6 +981,7 @@ impl DerpServerState {
             DerpHsSlotGuard {
                 state: Arc::clone(self),
                 slot_id,
+                hard_s48,
                 _hard_permit: hard_permit,
             },
             DerpHsCancelRx(cancel_rx),
@@ -992,6 +1110,11 @@ pub(crate) async fn run_accept_loop(
             }
         };
 
+        if !state.allow_preauth_accept(peer_addr.ip(), std::time::Instant::now()) {
+            tracing::debug!(%peer_addr, "DERP pre-auth rate limit reached, dropping connection");
+            drop(tcp);
+            continue;
+        }
         let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
             state.note_ip_handshake_drop(peer_addr);
             drop(tcp);
@@ -1130,6 +1253,7 @@ async fn handle_tcp_conn(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 set.evict_oldest_for_key(&client_key)
+                    .or_else(|| set.evict_excess_duplicate_conn())
             };
             if let Some(rx) = handoff_rx {
                 match tokio::time::timeout(Duration::from_millis(250), rx).await {
@@ -1526,6 +1650,11 @@ where
     if ci.key.to_bytes() == [0u8; 32] {
         return Err(DerperError::Protocol(
             "rejecting all-zero client node key".into(),
+        ));
+    }
+    if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes()) {
+        return Err(DerperError::Protocol(
+            "rejecting low-order Curve25519 client node key".into(),
         ));
     }
     if ciphertext.len() > MAX_CLIENT_INFO_CIPHERTEXT {

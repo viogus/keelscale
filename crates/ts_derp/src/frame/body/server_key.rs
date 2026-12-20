@@ -23,10 +23,13 @@ pub struct ServerKey {
 }
 
 impl ServerKey {
-    /// Ensure the magic number for this serverkey is valid.
+    /// Ensure the magic number and server public key for this `ServerKey` frame are valid.
     pub fn validate(&self) -> Result<(), frame::Error> {
         if !self.magic.is_valid() {
             return Err(frame::Error::InvalidMagic);
+        }
+        if !ts_keys::is_contributory_x25519_public(&self.key.to_bytes()) {
+            return Err(frame::Error::InvalidKey);
         }
 
         Ok(())

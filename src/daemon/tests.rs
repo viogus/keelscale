@@ -1099,6 +1099,10 @@ async fn ensure_socket_available_rejects_world_writable_non_sticky_parent() {
 
     let err = ensure_socket_available(&sock).await.unwrap_err();
     assert!(err.contains("world-writable"));
+    // `[H-12]`: Sticky world-writable (0o1777) socket parent must also be rejected.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let sticky_err = ensure_socket_available(&sock).await.unwrap_err();
+    assert!(sticky_err.contains("world-writable"));
     drop(std::fs::remove_dir_all(&dir));
 }
 

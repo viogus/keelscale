@@ -134,6 +134,29 @@ pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedP
     }
 }
 
+/// Arm the standby exit-node kill-switch BEFORE pinning standby DNS, and restore DNS on error
+/// unless a fail-closed kill-switch remains active (`[H-10]`).
+pub(crate) fn arm_standby_and_reconcile_dns(
+    exit_guard: &DaemonExitGuard,
+    args: &DaemonArgs,
+    prefs: &PersistedPrefs,
+) -> Result<(), String> {
+    match exit_guard.ensure_standby(args, prefs) {
+        Ok(()) => {
+            reconcile_standby_dns(args, Some(prefs));
+            Ok(())
+        }
+        Err(err) => {
+            if exit_guard.has_active_killswitch() {
+                reconcile_standby_dns(args, Some(prefs));
+            } else {
+                reconcile_standby_dns(args, None);
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Default)]
 pub(crate) struct DaemonExitGuard {
@@ -179,6 +202,15 @@ impl DaemonExitGuard {
         Ok(())
     }
 
+    /// Whether the daemon-held `HostNet` currently has active exit-node kill-switch rules.
+    pub(crate) fn has_active_killswitch(&self) -> bool {
+        self.host
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|h| h.has_active_exit_killswitch()))
+            .unwrap_or(false)
+    }
+
     /// Hand off ownership of `table 5280` + RPDB rules `5240..5267` to a live `RunningDevice`
     /// without invoking `teardown()`.
     pub(crate) fn disarm_handoff_to_running_device(&self) {
@@ -222,6 +254,10 @@ impl DaemonExitGuard {
     ) -> Result<(), String> {
         drop(standby_exit_host_routes(args, prefs));
         Ok(())
+    }
+
+    pub(crate) fn has_active_killswitch(&self) -> bool {
+        false
     }
 
     pub(crate) fn disarm_handoff_to_running_device(&self) {}

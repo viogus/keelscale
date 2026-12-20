@@ -91,6 +91,18 @@ create_x25519_keypair_types!(
 /// out of a log or a `tailscale status` dump instead of looking like an ordinary key.
 const BAD_OLD_PREFIX: [u8; 6] = [109, 167, 116, 213, 215, 116];
 
+/// Return `true` iff `bytes` is a contributory X25519 public key (rejecting `[0u8; 32]` and all
+/// canonical/non-canonical encodings of the 8 Curve25519 low-order torsion points).
+#[must_use]
+pub fn is_contributory_x25519_public(bytes: &[u8; 32]) -> bool {
+    if *bytes == [0u8; 32] {
+        return false;
+    }
+    x25519_dalek::StaticSecret::from([9u8; 32])
+        .diffie_hellman(&x25519_dalek::PublicKey::from(*bytes))
+        .was_contributory()
+}
+
 /// Break a node's public key so nothing can communicate with it, returning a copy of `key` whose
 /// leading bytes are replaced by the `bad01` marker — Go `key.NodePublicWithBadOldPrefix`
 /// (`types/key/node.go`).
@@ -286,5 +298,15 @@ mod debug_redaction_tests {
         use core::str::FromStr;
         let bad = alloc::format!("nodekey:+1{}", "00".repeat(31));
         assert!(crate::NodePublicKey::from_str(&bad).is_err());
+    }
+
+    #[test]
+    fn l01_is_contributory_x25519_public_rejects_low_order_points() {
+        assert!(!crate::is_contributory_x25519_public(&[0u8; 32]));
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert!(!crate::is_contributory_x25519_public(&one));
+        let valid = crate::NodePrivateKey::random().public_key().to_bytes();
+        assert!(crate::is_contributory_x25519_public(&valid));
     }
 }

@@ -864,30 +864,71 @@ impl RelayPaths {
         }
     }
 
+    /// Resolve the owning active disco key for an inbound `0x05` `BindUdpRelayEndpointChallenge`,
+    /// including slots carried across a disco key rotation where the server still echoes the
+    /// pre-rotation `remote_key` (`[M-04]`).
+    pub(crate) fn resolve_challenge_owner(
+        &self,
+        remote_key: &DiscoPublicKey,
+        server: &DiscoPublicKey,
+        vni: u32,
+    ) -> Option<DiscoPublicKey> {
+        if self.get_slot(remote_key, server, vni).is_some() {
+            return Some(*remote_key);
+        }
+        self.by_peer.iter().find_map(|(&owner, slots)| {
+            slots
+                .iter()
+                .any(|s| {
+                    s.endpoint.server_disco == *server
+                        && s.endpoint.vni == vni
+                        && s.endpoint.client_disco.contains(remote_key)
+                })
+                .then_some(owner)
+        })
+    }
+
     /// Re-key relay path slots, incumbent hysteresis, and reverse `(addr, VNI)` attributions
-    /// when a peer rotates from `previous` to `current` (`[M-09]`).
+    /// when a peer rotates from `previous` to `current` (`[M-09]`, `[M-04]`).
     pub(crate) fn rekey_peer(&mut self, previous: &DiscoPublicKey, current: &DiscoPublicKey) {
         if previous == current {
             return;
         }
+        let mut moved_keys: Vec<RelaySlotKey> = Vec::new();
+        let mut dropped_keys: Vec<RelaySlotKey> = Vec::new();
         if let Some(prev_slots) = self.by_peer.remove(previous) {
             let entry = self.by_peer.entry(*current).or_default();
             for slot in prev_slots {
+                let key = slot.slot_key();
                 if entry.len() < MAX_RELAY_SLOTS_PER_PEER
-                    && !entry.iter().any(|s| s.slot_key() == slot.slot_key())
+                    && !entry
+                        .iter()
+                        .any(|s| s.endpoint.server_disco == slot.endpoint.server_disco)
                 {
+                    moved_keys.push(key);
                     entry.push(slot);
+                } else {
+                    dropped_keys.push(key);
                 }
             }
         }
-        if let Some(inc) = self.incumbent_slot.remove(previous) {
+        if let Some(inc) = self.incumbent_slot.remove(previous)
+            && moved_keys.contains(&inc)
+        {
             self.incumbent_slot.entry(*current).or_insert(inc);
         }
-        for (owner, _) in self.by_addr_vni.values_mut() {
-            if owner == previous {
-                *owner = *current;
+        self.by_addr_vni.retain(|&(_, vni), (owner, srv)| {
+            if owner != previous {
+                return true;
             }
-        }
+            if moved_keys.contains(&(*srv, vni)) {
+                *owner = *current;
+                true
+            } else {
+                let _ = dropped_keys.contains(&(*srv, vni));
+                false
+            }
+        });
     }
 
     /// Mutable access to `peer`'s primary/first relay slot (retained for single-slot unit tests).

@@ -72,6 +72,25 @@ where
         self.1.insert_dyn(name, &mut v.into_iter());
     }
 
+    fn try_insert_dyn(
+        &mut self,
+        name: &str,
+        ruleset: &mut dyn Iterator<Item = Rule>,
+        max_words: usize,
+    ) -> bool {
+        let v = ruleset.collect::<Vec<_>>();
+        let ok0 = self
+            .0
+            .try_insert_dyn(name, &mut v.iter().cloned(), max_words);
+        let ok1 = self.1.try_insert_dyn(name, &mut v.into_iter(), max_words);
+        if !ok0 || !ok1 {
+            self.0.clear();
+            self.1.clear();
+            return false;
+        }
+        true
+    }
+
     fn remove(&mut self, name: &str) {
         self.0.remove(name);
         self.1.remove(name);

@@ -308,11 +308,19 @@ async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
         }
         ResponseBodyFraming::Chunked => {
             let mut raw = buf[header_end..].to_vec();
+            let mut cursor = 0usize;
+            let mut state = ChunkDecodeState::SizeLine;
+            let mut decoded = Vec::new();
+            let mut total_raw = raw.len();
             loop {
-                if let Some(decoded) = try_decode_chunked_body(&raw)? {
+                if advance_chunked_decoder(&raw, &mut cursor, &mut state, &mut decoded)? {
                     return Ok(decoded);
                 }
-                if raw.len() > MAX_CLIENT_RESPONSE.saturating_add(4096) {
+                if cursor > 0 {
+                    raw.drain(..cursor);
+                    cursor = 0;
+                }
+                if total_raw > MAX_CLIENT_RESPONSE.saturating_add(4096) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "doh chunked response too large",
@@ -325,62 +333,111 @@ async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
                         "eof before doh chunked body terminator",
                     ));
                 }
+                total_raw = total_raw.saturating_add(n);
                 raw.extend_from_slice(&tmp[..n]);
             }
         }
     }
 }
 
-fn try_decode_chunked_body(raw: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
+enum ChunkDecodeState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf,
+    Trailers { empty_line: bool },
+}
+
+fn advance_chunked_decoder(
+    raw: &[u8],
+    cursor: &mut usize,
+    state: &mut ChunkDecodeState,
+    out: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     loop {
-        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let line = &raw[pos..pos + rel_crlf];
-        let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
-        let size_str = std::str::from_utf8(hex_part).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size utf8")
-        })?;
-        let chunk_len = usize::from_str_radix(size_str.trim(), 16).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size hex")
-        })?;
-        pos += rel_crlf + 2;
-        if chunk_len == 0 {
-            // Terminal `0\r\n` followed by optional trailers ending in `\r\n` (`\r\n` immediately
-            // when no trailers).
-            if raw[pos..].starts_with(b"\r\n") {
-                return Ok(Some(out));
+        match state {
+            ChunkDecodeState::SizeLine => {
+                let Some(rel_crlf) = raw[*cursor..].windows(2).position(|w| w == b"\r\n") else {
+                    return Ok(false);
+                };
+                let line = &raw[*cursor..*cursor + rel_crlf];
+                let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
+                let size_str = std::str::from_utf8(hex_part).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size utf8")
+                })?;
+                let chunk_len = usize::from_str_radix(size_str.trim(), 16).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size hex")
+                })?;
+                *cursor += rel_crlf + 2;
+                if chunk_len == 0 {
+                    *state = ChunkDecodeState::Trailers { empty_line: true };
+                } else {
+                    if out.len().saturating_add(chunk_len) > MAX_CLIENT_RESPONSE {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "doh chunked body exceeds MAX_CLIENT_RESPONSE",
+                        ));
+                    }
+                    *state = ChunkDecodeState::Data {
+                        remaining: chunk_len,
+                    };
+                }
             }
-            if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(Some(out));
+            ChunkDecodeState::Data { remaining } => {
+                let avail = raw.len().saturating_sub(*cursor);
+                if avail == 0 {
+                    return Ok(false);
+                }
+                let take = avail.min(*remaining);
+                out.extend_from_slice(&raw[*cursor..*cursor + take]);
+                *cursor += take;
+                *remaining -= take;
+                if *remaining == 0 {
+                    *state = ChunkDecodeState::DataCrlf;
+                }
             }
-            return Ok(None);
+            ChunkDecodeState::DataCrlf => {
+                let avail = raw.len().saturating_sub(*cursor);
+                if avail < 2 {
+                    return Ok(false);
+                }
+                if &raw[*cursor..*cursor + 2] != b"\r\n" {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "missing chunk trailing CRLF",
+                    ));
+                }
+                *cursor += 2;
+                *state = ChunkDecodeState::SizeLine;
+            }
+            ChunkDecodeState::Trailers { empty_line } => {
+                let Some(rel_crlf) = raw[*cursor..].windows(2).position(|w| w == b"\r\n") else {
+                    if raw[*cursor..].len() > 4096 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "doh chunked trailers too large",
+                        ));
+                    }
+                    return Ok(false);
+                };
+                *cursor += rel_crlf + 2;
+                if rel_crlf == 0 {
+                    return Ok(true);
+                }
+                *empty_line = false;
+            }
         }
-        if out.len().saturating_add(chunk_len) > MAX_CLIENT_RESPONSE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "doh chunked body exceeds MAX_CLIENT_RESPONSE",
-            ));
-        }
-        let Some(needed_end) = pos.checked_add(chunk_len).and_then(|p| p.checked_add(2)) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "chunk length overflow",
-            ));
-        };
-        if raw.len() < needed_end {
-            return Ok(None);
-        }
-        if &raw[pos + chunk_len..needed_end] != b"\r\n" {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing chunk trailing CRLF",
-            ));
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos = needed_end;
+    }
+}
+
+#[cfg(test)]
+fn try_decode_chunked_body(raw: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    let mut cursor = 0usize;
+    let mut state = ChunkDecodeState::SizeLine;
+    let mut out = Vec::new();
+    if advance_chunked_decoder(raw, &mut cursor, &mut state, &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
     }
 }
 

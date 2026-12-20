@@ -1066,10 +1066,12 @@ impl PeerPaths {
         let latency = now.saturating_duration_since(sent);
 
         let cand = self.candidates.entry(to).or_default();
-        if matches!(
-            cand.source,
-            CandidateSource::CallMeMaybe | CandidateSource::InboundPing
-        ) {
+        if from == to
+            && matches!(
+                cand.source,
+                CandidateSource::CallMeMaybe | CandidateSource::InboundPing
+            )
+        {
             cand.source = CandidateSource::Learned;
         }
         cand.latency = Some(latency);

@@ -49,7 +49,10 @@ impl SourceFilterUpdater {
             .resolve_exit_node(state_update.peers.peers().values());
 
         for (id, node) in state_update.peers.peers() {
-            if !node.expired && !node.unsigned_peer_api_only && !node.cap_map.is_empty() {
+            if node.expired || node.unsigned_peer_api_only {
+                continue;
+            }
+            if !node.cap_map.is_empty() {
                 let caps: Arc<[String]> = node.cap_map.keys().cloned().collect::<Vec<_>>().into();
                 for addr_net in &node.addresses {
                     let ip = addr_net.addr();
@@ -78,6 +81,9 @@ impl SourceFilterUpdater {
             // `env.accept_routes()` and the exit node resolved from `env.resolve_exit_node`), so a
             // peer can only source traffic from the exact subnets we route to it.
             for route in node.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
+                if !self.env.enable_ipv6 && matches!(route, ipnet::IpNet::V6(_)) {
+                    continue;
+                }
                 // Same forbidden-prefix gate as the outbound table in `route_updater.rs`.
                 if ts_control::is_forbidden_non_exit_prefix(route) {
                     continue;

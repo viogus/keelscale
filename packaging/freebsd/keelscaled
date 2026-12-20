@@ -80,7 +80,7 @@ keelscaled_valid_port()
 keelscaled_valid_extra_flags()
 {
     case "$1" in
-        *[\;\|\&\`\$\(\)\<\>\"\'\\]*) return 1 ;;
+        *[!A-Za-z0-9\ ._/:=,+@-]*) return 1 ;;
     esac
     return 0
 }
