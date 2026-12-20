@@ -10,6 +10,8 @@ use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use zerocopy::IntoBytes;
 
+mod load;
+use self::load::{HandshakeLoad, OriginPreDhBuckets, SessionBuckets, cookie_binding, refill_mt};
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{
@@ -405,27 +407,15 @@ struct Peer {
     /// throttling sustained initiation floods even when the sender holds a valid `mac2` cookie (`[M-11]`).
     handshake_recv_tokens_mt: u32,
     last_handshake_recv_refill: Option<Instant>,
-    /// Per-attributed-origin failed initiation DH gates (`[H-05]`): debited strictly when
-    /// `ReceivedHandshake::new_checked` returns `None`, so valid-AEAD replays and legitimate
-    /// roaming never drain them, and uncookie'd spoof floods cannot exhaust the `mac2`-verified
-    /// bucket needed for cookie challenge completion.
-    unverified_bad_init_mt: u32,
-    last_unverified_bad_init_refill: Option<Instant>,
+    /// Per-transport-origin unverified pre-DH and `CookieReply` gates (`[H-06]`):
+    /// `[0]` unauthenticated UDP, `[1]` authenticated relay/DERP.
+    origins: [OriginPreDhBuckets; 2],
     mac2_bad_init_mt: u32,
     last_mac2_bad_init_refill: Option<Instant>,
-    /// Per-origin valid-AEAD replay initiation DH gates (`[H-10]`).
-    unverified_replay_init_mt: u32,
-    last_unverified_replay_init_refill: Option<Instant>,
     mac2_replay_init_mt: u32,
     last_mac2_replay_init_refill: Option<Instant>,
-    /// Per-peer failed `HandshakeResponse` DH gates (`[H-12]`).
-    unverified_bad_resp_mt: u32,
-    last_unverified_bad_resp_refill: Option<Instant>,
     mac2_bad_resp_mt: u32,
     last_mac2_bad_resp_refill: Option<Instant>,
-    /// Per-origin `CookieReply` emission cap so pre-DH floods cannot amplify `CookieReply` work (`[H-05]`).
-    cookie_reply_mt: u32,
-    last_cookie_reply_refill: Option<Instant>,
 }
 
 fn compute_static_shared(
@@ -457,50 +447,24 @@ impl Peer {
             static_shared,
             handshake_recv_tokens_mt: 8_000,
             last_handshake_recv_refill: None,
-            unverified_bad_init_mt: 16_000,
-            last_unverified_bad_init_refill: None,
+            origins: [OriginPreDhBuckets::default(); 2],
             mac2_bad_init_mt: 8_000,
             last_mac2_bad_init_refill: None,
-            unverified_replay_init_mt: 8_000,
-            last_unverified_replay_init_refill: None,
             mac2_replay_init_mt: 8_000,
             last_mac2_replay_init_refill: None,
-            unverified_bad_resp_mt: 16_000,
-            last_unverified_bad_resp_refill: None,
             mac2_bad_resp_mt: 8_000,
             last_mac2_bad_resp_refill: None,
-            cookie_reply_mt: 256_000,
-            last_cookie_reply_refill: None,
         }
     }
 
-    fn refill_mt(
-        mt: &mut u32,
-        last_refill: &mut Option<Instant>,
+    fn has_bad_init_token(
+        &mut self,
+        verified_mac2: bool,
+        authenticated_origin: bool,
         now: Instant,
-        burst_mt: u32,
-        refill_per_sec: u64,
-    ) {
-        if let Some(last) = *last_refill {
-            let raw_ms = now.saturating_duration_since(last).as_millis();
-            let elapsed_ms = raw_ms.min(60_000) as u64;
-            if elapsed_ms > 0 {
-                let added = (elapsed_ms * refill_per_sec).min(u64::from(burst_mt)) as u32;
-                *mt = mt.saturating_add(added).min(burst_mt);
-                if *mt >= burst_mt || raw_ms >= 60_000 {
-                    *last_refill = Some(now);
-                } else {
-                    *last_refill = Some(last + Duration::from_millis(elapsed_ms));
-                }
-            }
-        } else {
-            *last_refill = Some(now);
-        }
-    }
-
-    fn has_bad_init_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+    ) -> bool {
         if verified_mac2 {
-            Self::refill_mt(
+            refill_mt(
                 &mut self.mac2_bad_init_mt,
                 &mut self.last_mac2_bad_init_refill,
                 now,
@@ -509,28 +473,26 @@ impl Peer {
             );
             self.mac2_bad_init_mt >= 1_000
         } else {
-            Self::refill_mt(
-                &mut self.unverified_bad_init_mt,
-                &mut self.last_unverified_bad_init_refill,
-                now,
-                16_000,
-                8,
-            );
-            self.unverified_bad_init_mt >= 1_000
+            self.origins[usize::from(authenticated_origin)].has_bad_init_token(now)
         }
     }
 
-    fn take_bad_init_token(&mut self, verified_mac2: bool) {
+    fn take_bad_init_token(&mut self, verified_mac2: bool, authenticated_origin: bool) {
         if verified_mac2 {
             self.mac2_bad_init_mt = self.mac2_bad_init_mt.saturating_sub(1_000);
         } else {
-            self.unverified_bad_init_mt = self.unverified_bad_init_mt.saturating_sub(1_000);
+            self.origins[usize::from(authenticated_origin)].take_bad_init_token();
         }
     }
 
-    fn has_replay_init_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+    fn has_replay_init_token(
+        &mut self,
+        verified_mac2: bool,
+        authenticated_origin: bool,
+        now: Instant,
+    ) -> bool {
         if verified_mac2 {
-            Self::refill_mt(
+            refill_mt(
                 &mut self.mac2_replay_init_mt,
                 &mut self.last_mac2_replay_init_refill,
                 now,
@@ -539,28 +501,26 @@ impl Peer {
             );
             self.mac2_replay_init_mt >= 1_000
         } else {
-            Self::refill_mt(
-                &mut self.unverified_replay_init_mt,
-                &mut self.last_unverified_replay_init_refill,
-                now,
-                8_000,
-                4,
-            );
-            self.unverified_replay_init_mt >= 1_000
+            self.origins[usize::from(authenticated_origin)].has_replay_init_token(now)
         }
     }
 
-    fn take_replay_init_token(&mut self, verified_mac2: bool) {
+    fn take_replay_init_token(&mut self, verified_mac2: bool, authenticated_origin: bool) {
         if verified_mac2 {
             self.mac2_replay_init_mt = self.mac2_replay_init_mt.saturating_sub(1_000);
         } else {
-            self.unverified_replay_init_mt = self.unverified_replay_init_mt.saturating_sub(1_000);
+            self.origins[usize::from(authenticated_origin)].take_replay_init_token();
         }
     }
 
-    fn has_bad_resp_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+    fn has_bad_resp_token(
+        &mut self,
+        verified_mac2: bool,
+        authenticated_origin: bool,
+        now: Instant,
+    ) -> bool {
         if verified_mac2 {
-            Self::refill_mt(
+            refill_mt(
                 &mut self.mac2_bad_resp_mt,
                 &mut self.last_mac2_bad_resp_refill,
                 now,
@@ -569,44 +529,25 @@ impl Peer {
             );
             self.mac2_bad_resp_mt >= 1_000
         } else {
-            Self::refill_mt(
-                &mut self.unverified_bad_resp_mt,
-                &mut self.last_unverified_bad_resp_refill,
-                now,
-                16_000,
-                8,
-            );
-            self.unverified_bad_resp_mt >= 1_000
+            self.origins[usize::from(authenticated_origin)].has_bad_resp_token(now)
         }
     }
 
-    fn take_bad_resp_token(&mut self, verified_mac2: bool) {
+    fn take_bad_resp_token(&mut self, verified_mac2: bool, authenticated_origin: bool) {
         if verified_mac2 {
             self.mac2_bad_resp_mt = self.mac2_bad_resp_mt.saturating_sub(1_000);
         } else {
-            self.unverified_bad_resp_mt = self.unverified_bad_resp_mt.saturating_sub(1_000);
+            self.origins[usize::from(authenticated_origin)].take_bad_resp_token();
         }
     }
 
-    fn try_take_cookie_reply_token(&mut self, now: Instant) -> bool {
-        Self::refill_mt(
-            &mut self.cookie_reply_mt,
-            &mut self.last_cookie_reply_refill,
-            now,
-            256_000,
-            32,
-        );
-        if self.cookie_reply_mt >= 1_000 {
-            self.cookie_reply_mt -= 1_000;
-            true
-        } else {
-            false
-        }
+    fn try_take_cookie_reply_token(&mut self, authenticated_origin: bool, now: Instant) -> bool {
+        self.origins[usize::from(authenticated_origin)].try_take_cookie_reply_token(now)
     }
 
     /// Non-consuming check whether the per-peer initiation bucket currently holds a token (`[H-08]`).
     fn has_handshake_tokens(&mut self, now: Instant) -> bool {
-        Self::refill_mt(
+        refill_mt(
             &mut self.handshake_recv_tokens_mt,
             &mut self.last_handshake_recv_refill,
             now,
@@ -617,7 +558,7 @@ impl Peer {
     }
 
     fn allow_handshake_initiation(&mut self, now: Instant) -> bool {
-        Self::refill_mt(
+        refill_mt(
             &mut self.handshake_recv_tokens_mt,
             &mut self.last_handshake_recv_refill,
             now,
@@ -1244,7 +1185,7 @@ struct EndpointState {
 
 impl EndpointState {
     fn allow_unattributed_under_load(&mut self, now: Instant) -> bool {
-        Peer::refill_mt(
+        refill_mt(
             &mut self.unattributed_under_load_mt,
             &mut self.unattributed_under_load_refill,
             now,
@@ -1259,7 +1200,7 @@ impl EndpointState {
     }
 
     fn has_unattributed_init_token(&mut self, now: Instant) -> bool {
-        Peer::refill_mt(
+        refill_mt(
             &mut self.unattributed_init_mt,
             &mut self.unattributed_init_refill,
             now,
@@ -1274,7 +1215,7 @@ impl EndpointState {
     }
 
     fn has_unattributed_replay_init_token(&mut self, now: Instant) -> bool {
-        Peer::refill_mt(
+        refill_mt(
             &mut self.unattributed_replay_init_mt,
             &mut self.unattributed_replay_init_refill,
             now,
@@ -1576,48 +1517,19 @@ impl Endpoint {
         from: Option<PeerId>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> RecvResult {
+        self.recv_from_origin(from, false, packets)
+    }
+
+    /// Receive packets attributed to `from`, specifying whether the origin transport authenticated
+    /// the sender (DERP/authenticated relay) versus an unauthenticated UDP source (`[H-06]`).
+    pub fn recv_from_origin(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> RecvResult {
         let mut ret = RecvResult::default();
         let mut handshakes: Vec<PacketMut> = Vec::new();
-        // Fast path: almost all high-throughput batches carry packets for a single WireGuard
-        // `SessionId`, avoiding an extra `Vec` allocation until a second distinct session appears;
-        // `Many` uses an insertion-ordered `Vec` rather than `HashMap` so multi-session batches
-        // crossing a rekey activation never process the new session out of wire order and evict
-        // `recv_prev` ahead of trailing packets on the retiring session (`[L-06]`).
-        enum SessionBuckets {
-            Empty,
-            Single(SessionId, Vec<PacketMut>),
-            Many(Vec<(SessionId, Vec<PacketMut>)>),
-        }
-        impl SessionBuckets {
-            fn push(&mut self, id: SessionId, packet: PacketMut) {
-                match self {
-                    Self::Empty => {
-                        let mut v = Vec::with_capacity(16);
-                        v.push(packet);
-                        *self = Self::Single(id, v);
-                    }
-                    Self::Single(existing, v) if *existing == id => {
-                        v.push(packet);
-                    }
-                    Self::Single(_, _) => {
-                        let Self::Single(existing, v) = std::mem::replace(self, Self::Empty) else {
-                            unreachable!()
-                        };
-                        let mut list = Vec::with_capacity(4);
-                        list.push((existing, v));
-                        list.push((id, vec![packet]));
-                        *self = Self::Many(list);
-                    }
-                    Self::Many(list) => {
-                        if let Some((_, bucket)) = list.iter_mut().find(|(sid, _)| *sid == id) {
-                            bucket.push(packet);
-                        } else {
-                            list.push((id, vec![packet]));
-                        }
-                    }
-                }
-            }
-        }
         let mut packets_by_session = SessionBuckets::Empty;
 
         for packet in packets {
@@ -1663,6 +1575,7 @@ impl Endpoint {
             }
             self.process_one_handshake(
                 from,
+                authenticated_origin,
                 packet,
                 digest,
                 &mut handshakes_processed,
@@ -1680,6 +1593,7 @@ impl Endpoint {
                 self.dispatch_session_packets(
                     session_id,
                     from,
+                    authenticated_origin,
                     &mut handshakes_processed,
                     MAX_HANDSHAKES_PER_RECV_BATCH,
                     &mut cookie_replies_sent,
@@ -1694,6 +1608,7 @@ impl Endpoint {
                     self.dispatch_session_packets(
                         session_id,
                         from,
+                        authenticated_origin,
                         &mut handshakes_processed,
                         MAX_HANDSHAKES_PER_RECV_BATCH,
                         &mut cookie_replies_sent,
@@ -1713,6 +1628,7 @@ impl Endpoint {
         &mut self,
         session_id: SessionId,
         from: Option<PeerId>,
+        authenticated_origin: bool,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -1774,6 +1690,7 @@ impl Endpoint {
             self.process_handshake_response(
                 target_peer_id,
                 from,
+                authenticated_origin,
                 handshakes_processed,
                 max_handshakes,
                 cookie_replies_sent,
@@ -1796,6 +1713,7 @@ impl Endpoint {
         &mut self,
         target_peer_id: PeerId,
         from: Option<PeerId>,
+        authenticated_origin: bool,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -1831,22 +1749,18 @@ impl Endpoint {
         if under_load {
             match from {
                 Some(origin_id) => {
-                    let binding = cookie_binding(origin_id);
+                    let binding = cookie_binding(origin_id, authenticated_origin);
                     if !self
                         .state
                         .cookies
                         .check_mac2(packet.as_bytes(), &binding, now)
                     {
                         if *cookie_replies_sent < max_cookie_replies
-                            && self
-                                .peers
-                                .get_mut(&origin_id)
-                                .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                            && self.peers.get_mut(&origin_id).is_some_and(|p| {
+                                p.try_take_cookie_reply_token(authenticated_origin, now)
+                            })
                         {
                             *cookie_replies_sent += 1;
-                            if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
-                                self.state.load.record_initiation(now);
-                            }
                             if let Some(reply) = self.state.cookies.create_reply(
                                 packet.as_bytes(),
                                 packet.sender_id,
@@ -1883,24 +1797,20 @@ impl Endpoint {
                     && !self
                         .peers
                         .get_mut(&origin_id)
-                        .is_some_and(|p| p.has_bad_resp_token(false, now))
+                        .is_some_and(|p| p.has_bad_resp_token(false, authenticated_origin, now))
                 {
-                    let binding = cookie_binding(origin_id);
+                    let binding = cookie_binding(origin_id, authenticated_origin);
                     if !self
                         .state
                         .cookies
                         .check_mac2(packet.as_bytes(), &binding, now)
                     {
                         if *cookie_replies_sent < max_cookie_replies
-                            && self
-                                .peers
-                                .get_mut(&origin_id)
-                                .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                            && self.peers.get_mut(&origin_id).is_some_and(|p| {
+                                p.try_take_cookie_reply_token(authenticated_origin, now)
+                            })
                         {
                             *cookie_replies_sent += 1;
-                            if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
-                                self.state.load.record_initiation(now);
-                            }
                             if let Some(reply) = self.state.cookies.create_reply(
                                 packet.as_bytes(),
                                 packet.sender_id,
@@ -1919,7 +1829,7 @@ impl Endpoint {
                     && !self
                         .peers
                         .get_mut(&origin_id)
-                        .is_some_and(|p| p.has_bad_resp_token(true, now))
+                        .is_some_and(|p| p.has_bad_resp_token(true, authenticated_origin, now))
                 {
                     return;
                 }
@@ -1941,7 +1851,7 @@ impl Endpoint {
             match from {
                 Some(origin_id) => {
                     if let Some(origin) = self.peers.get_mut(&origin_id) {
-                        origin.take_bad_resp_token(verified_mac2);
+                        origin.take_bad_resp_token(verified_mac2, authenticated_origin);
                     }
                 }
                 None => {
@@ -1955,6 +1865,7 @@ impl Endpoint {
     fn process_one_handshake(
         &mut self,
         from: Option<PeerId>,
+        authenticated_origin: bool,
         packet: PacketMut,
         init_digest: [u8; 16],
         handshakes_processed: &mut usize,
@@ -1991,22 +1902,18 @@ impl Endpoint {
                     if !self.peers.contains_key(&from) {
                         return false;
                     }
-                    let binding = cookie_binding(from);
+                    let binding = cookie_binding(from, authenticated_origin);
                     if !self
                         .state
                         .cookies
                         .check_mac2(init.as_bytes(), &binding, now)
                     {
                         if *cookie_replies_sent < max_cookie_replies
-                            && self
-                                .peers
-                                .get_mut(&from)
-                                .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                            && self.peers.get_mut(&from).is_some_and(|p| {
+                                p.try_take_cookie_reply_token(authenticated_origin, now)
+                            })
                         {
                             *cookie_replies_sent += 1;
-                            if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
-                                self.state.load.record_initiation(now);
-                            }
                             self.send_cookie_reply(from, init, &binding, now, out);
                         }
                         return false;
@@ -2034,25 +1941,22 @@ impl Endpoint {
                 }
                 if !verified_mac2 {
                     let unverified_ok = self.peers.get_mut(&origin_id).is_some_and(|p| {
-                        p.has_bad_init_token(false, now) && p.has_replay_init_token(false, now)
+                        p.has_bad_init_token(false, authenticated_origin, now)
+                            && p.has_replay_init_token(false, authenticated_origin, now)
                     });
                     if !unverified_ok {
-                        let binding = cookie_binding(origin_id);
+                        let binding = cookie_binding(origin_id, authenticated_origin);
                         if !self
                             .state
                             .cookies
                             .check_mac2(init.as_bytes(), &binding, now)
                         {
                             if *cookie_replies_sent < max_cookie_replies
-                                && self
-                                    .peers
-                                    .get_mut(&origin_id)
-                                    .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                                && self.peers.get_mut(&origin_id).is_some_and(|p| {
+                                    p.try_take_cookie_reply_token(authenticated_origin, now)
+                                })
                             {
                                 *cookie_replies_sent += 1;
-                                if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
-                                    self.state.load.record_initiation(now);
-                                }
                                 self.send_cookie_reply(origin_id, init, &binding, now, out);
                             }
                             return false;
@@ -2062,7 +1966,8 @@ impl Endpoint {
                 }
                 if verified_mac2
                     && !self.peers.get_mut(&origin_id).is_some_and(|p| {
-                        p.has_bad_init_token(true, now) && p.has_replay_init_token(true, now)
+                        p.has_bad_init_token(true, authenticated_origin, now)
+                            && p.has_replay_init_token(true, authenticated_origin, now)
                     })
                 {
                     tracing::trace!(
@@ -2116,7 +2021,7 @@ impl Endpoint {
                 match from {
                     Some(origin_id) => {
                         if let Some(origin) = self.peers.get_mut(&origin_id) {
-                            origin.take_replay_init_token(verified_mac2);
+                            origin.take_replay_init_token(verified_mac2, authenticated_origin);
                         }
                     }
                     None => {
@@ -2130,7 +2035,7 @@ impl Endpoint {
                 match from {
                     Some(origin_id) => {
                         if let Some(origin) = self.peers.get_mut(&origin_id) {
-                            origin.take_bad_init_token(verified_mac2);
+                            origin.take_bad_init_token(verified_mac2, authenticated_origin);
                         }
                     }
                     None => {
@@ -2157,7 +2062,7 @@ impl Endpoint {
             match from {
                 Some(origin_id) => {
                     if let Some(origin) = self.peers.get_mut(&origin_id) {
-                        origin.take_replay_init_token(verified_mac2);
+                        origin.take_replay_init_token(verified_mac2, authenticated_origin);
                     }
                 }
                 None => {
@@ -2401,70 +2306,6 @@ fn new_handshake_delay() -> Duration {
 /// `target` (which already carries Go's upward jitter). Kept small so the effective retransmit
 /// window stays within a few tens of ms of Go's `[5.000s, 5.334s)`.
 const HANDSHAKE_RETRANSMIT_COALESCE: Duration = Duration::from_millis(50);
-
-/// How many handshake initiations must arrive inside [`UNDER_LOAD_WINDOW`] before the endpoint
-/// treats itself as under load and starts demanding cookies.
-///
-/// wireguard-go trips at `UnderLoadQueueSize` = `QueueHandshakeSize / 8` = 128 initiations *queued
-/// at once* (`device.IsUnderLoad`, `device/device.go`). This engine is sans-io: it has no handshake
-/// queue to measure, because the embedder hands packets straight to [`Endpoint::recv_from`]. The
-/// same 128 is therefore applied as an arrival *rate* over one second, which is the closest
-/// faithful analogue — and far above anything legitimate traffic produces, since a peer re-initiates
-/// at most once per `REKEY_TIMEOUT` (5s), so 128/s implies hundreds of peers rekeying continuously.
-const UNDER_LOAD_INITIATIONS: u32 = 128;
-
-/// The window over which [`UNDER_LOAD_INITIATIONS`] is counted, and how long the under-load state
-/// sticks once tripped — wireguard-go `UnderLoadAfterTime` (`device/constants.go`), which keeps a
-/// device "under load" for one second after the last time its queue was full, so a bursty flood
-/// does not flip the mitigation on and off between packets.
-const UNDER_LOAD_WINDOW: Duration = Duration::from_secs(1);
-
-/// The arrival counter behind [`Endpoint::recv_from`]'s under-load decision.
-///
-/// Deliberately not a rolling histogram: Go's signal is a single queue-depth comparison, and the
-/// only thing either version has to get right is "many initiations arriving at once, recently".
-#[derive(Default)]
-struct HandshakeLoad {
-    /// Start of the current counting window and how many initiations have arrived in it.
-    window: Option<(Instant, u32)>,
-    /// While set and in the future, the endpoint is under load (Go's `underLoadUntil`).
-    under_load_until: Option<Instant>,
-}
-
-impl HandshakeLoad {
-    /// Record one arriving handshake initiation and report whether the endpoint is under load.
-    fn record_initiation(&mut self, now: Instant) -> bool {
-        match &mut self.window {
-            Some((start, count)) if now.saturating_duration_since(*start) < UNDER_LOAD_WINDOW => {
-                *count += 1;
-                if *count >= UNDER_LOAD_INITIATIONS {
-                    self.under_load_until = Some(now + UNDER_LOAD_WINDOW);
-                }
-            }
-            // First initiation, or the previous window has closed: start counting again.
-            window => *window = Some((now, 1)),
-        }
-        self.under_load(now)
-    }
-
-    /// Whether the endpoint is (still) under load, without recording an arrival.
-    fn under_load(&self, now: Instant) -> bool {
-        self.under_load_until.is_some_and(|until| until > now)
-    }
-}
-
-/// The cookie's return-routability binding for a peer (the `src` argument of wireguard-go's
-/// `CookieChecker.CreateReply`/`CheckMAC2`).
-///
-/// Go binds the cookie to the datagram's source address so that a cookie issued to one origin is
-/// worthless from another. The equivalent here is the underlay peer the datagram was attributed
-/// to, because that — not a source address — is where this engine sends the reply, and it is the
-/// underlay (magicsock's source-address-to-peer map, or a DERP frame's authenticated sender key)
-/// that decides the attribution. The property that matters is preserved: an origin that cannot
-/// receive the reply cannot compute the `mac2` we will demand.
-fn cookie_binding(peer: PeerId) -> [u8; 4] {
-    peer.0.to_le_bytes()
-}
 
 /// Max consecutive handshake-initiation retransmits before giving up (Go wireguard-go
 /// `MaxTimerHandshakes = RekeyAttemptTime / RekeyTimeout = 90s / 5s = 18`). After this many failed

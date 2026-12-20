@@ -199,8 +199,21 @@ impl NetmapCache {
         create_dir_private(&self.dir).await?;
 
         let tmp = self.dir.join(tmp_name);
-        write_private(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, self.dir.join(name)).await
+        if let Err(e) = write_private(&tmp, bytes).await {
+            drop(tokio::fs::remove_file(&tmp).await);
+            return Err(e);
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, self.dir.join(name)).await {
+            drop(tokio::fs::remove_file(&tmp).await);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(dir_file) = tokio::fs::File::open(&self.dir).await {
+                drop(dir_file.sync_all().await);
+            }
+        }
+        Ok(())
     }
 
     /// The cached netmap frame, or `None` when nothing has been cached (or it could not be read).
@@ -302,20 +315,28 @@ impl NetmapCache {
         Some(update)
     }
 
-    /// Load the persisted monotonic `ControlTime` watermark, if present and valid (`[H-02]`).
+    /// Load the persisted monotonic `ControlTime` watermark, if present and valid (`[H-02]`, `[M-01]`).
     pub async fn load_max_control_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let bytes = self.load_entry(MAX_CONTROL_TIME_FILE).await?;
         let text = core::str::from_utf8(&bytes).ok()?.trim();
         let unix = text.parse::<i64>().ok()?;
         let dt = chrono::DateTime::from_timestamp(unix, 0)?;
-        (dt >= crate::flag_expired_peers_epoch()).then_some(dt)
+        let year = chrono::Datelike::year(&dt);
+        ((1970..=9999).contains(&year) && dt >= crate::flag_expired_peers_epoch()).then_some(dt)
     }
 
-    /// Persist a monotonically advancing `ControlTime` watermark (`[H-02]`).
+    /// Persist a monotonically advancing `ControlTime` watermark (`[H-02]`, `[M-01]`).
     pub async fn store_max_control_time(&self, ct: chrono::DateTime<chrono::Utc>) {
-        if ct < crate::flag_expired_peers_epoch() {
+        let year = chrono::Datelike::year(&ct);
+        if !(1970..=9999).contains(&year) || ct < crate::flag_expired_peers_epoch() {
             return;
         }
+        static WATERMARK_STORE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = WATERMARK_STORE_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         if let Some(prev) = self.load_max_control_time().await
             && ct <= prev
         {
@@ -464,7 +485,8 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
     let mut file = opts.open(path).await?;
     file.write_all(bytes).await?;
-    file.flush().await
+    file.flush().await?;
+    file.sync_all().await
 }
 
 /// Read `path`, refusing to read anything but a regular file private to this user.

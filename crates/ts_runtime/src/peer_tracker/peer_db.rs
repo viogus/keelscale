@@ -253,7 +253,18 @@ impl PeerDb {
             }
         }
 
-        let old_live_snapshot = old.filter(|o| is_live(o) && !is_live(new)).cloned();
+        let old_live_snapshot = old
+            .filter(|o| {
+                is_live(o)
+                    && (!is_live(new)
+                        || o.id != new.id
+                        || o.node_key != new.node_key
+                        || o.disco_key != new.disco_key
+                        || canon_name(&o.hostname) != canon_name(&new.hostname)
+                        || o.fqdn_opt(false) != new.fqdn_opt(false)
+                        || o.tailnet_address != new.tailnet_address)
+            })
+            .cloned();
 
         if let Some(old_node) = old
             && (new.unsigned_peer_api_only || old_node.tailnet_address != new.tailnet_address)
@@ -274,7 +285,9 @@ impl PeerDb {
             }
         }
         if !new.unsigned_peer_api_only {
-            if !new.tailnet_address.ipv4.addr().is_unspecified() {
+            if !new.tailnet_address.ipv4.addr().is_unspecified()
+                && new.tailnet_address.ipv4.prefix_len() == 32
+            {
                 let v4_net: ipnet::IpNet = new.tailnet_address.ipv4.into();
                 if can_claim_unique(
                     self.index_state.ip_idx.lookup_prefix_exact(v4_net).copied(),
@@ -284,7 +297,9 @@ impl PeerDb {
                     self.index_state.ip_idx.insert(v4_net, id);
                 }
             }
-            if !new.tailnet_address.ipv6.addr().is_unspecified() {
+            if !new.tailnet_address.ipv6.addr().is_unspecified()
+                && new.tailnet_address.ipv6.prefix_len() == 128
+            {
                 let v6_net: ipnet::IpNet = new.tailnet_address.ipv6.into();
                 if can_claim_unique(
                     self.index_state.ip_idx.lookup_prefix_exact(v6_net).copied(),
@@ -550,7 +565,9 @@ impl PeerDb {
             }
         }
 
-        if !departed.tailnet_address.ipv4.addr().is_unspecified() {
+        if !departed.tailnet_address.ipv4.addr().is_unspecified()
+            && departed.tailnet_address.ipv4.prefix_len() == 32
+        {
             let v4_net: ipnet::IpNet = departed.tailnet_address.ipv4.into();
             let (need_v4, live_only) = needs_rehome(
                 &self.peers,
@@ -564,7 +581,9 @@ impl PeerDb {
                 self.index_state.ip_idx.insert(v4_net, cand);
             }
         }
-        if !departed.tailnet_address.ipv6.addr().is_unspecified() {
+        if !departed.tailnet_address.ipv6.addr().is_unspecified()
+            && departed.tailnet_address.ipv6.prefix_len() == 128
+        {
             let v6_net: ipnet::IpNet = departed.tailnet_address.ipv6.into();
             let (need_v6, live_only) = needs_rehome(
                 &self.peers,

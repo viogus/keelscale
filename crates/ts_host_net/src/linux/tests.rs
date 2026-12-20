@@ -6240,3 +6240,22 @@ fn h07_attached_lan_filters_reject_public_v4_supernets_and_global_v6_pios() {
         ]
     );
 }
+
+#[test]
+fn h12_has_active_exit_killswitch_fails_closed_on_list_rules_error_and_skips_disabled_v6() {
+    let b = FakeBackend::with_iface("keel0", 5);
+    let mut core = LinuxHostNetCore::new(
+        b.clone(),
+        StaticProbe {
+            kernel_v6: false,
+            iface_v6: false,
+        },
+    );
+    assert!(!core.has_active_exit_killswitch());
+
+    b.0.lock().unwrap().fail_list_rules = true;
+    assert!(
+        core.has_active_exit_killswitch(),
+        "has_active_exit_killswitch must fail closed (true) on Netlink list_rules error"
+    );
+}

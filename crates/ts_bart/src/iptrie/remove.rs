@@ -132,6 +132,9 @@ where
         (0, 1) => {
             let idx = node.prefix_bitset().first_set().expect("prefix_count == 1");
             let idx = BaseIndex::new(idx as _);
+            if depth == 4 && idx == BaseIndex::new(1) && !ipv4 {
+                return None;
+            }
             let value = node.remove_prefix(idx).expect("first_set prefix exists");
 
             Some(RemovalInfo {

@@ -28,6 +28,7 @@ pub(crate) enum SocketLiveness {
 /// Exclusive non-blocking advisory lock held for the full lifetime of a `keelscaled` instance so
 /// startup, standby kill-switch arming, socket replacement, and teardown never race across two
 /// concurrent daemon processes (`[M-08]`).
+#[derive(Debug)]
 pub(crate) struct DaemonSocketLock(File);
 
 impl Drop for DaemonSocketLock {
@@ -71,6 +72,15 @@ pub(crate) fn validate_socket_path(
 /// no world-writable or sticky `0o1777` parent, no forbidden shared system directory).
 pub(crate) fn validate_or_create_socket_parent(socket_path: &Path) -> Result<(), String> {
     let (_socket_path, parent, _file_name) = validate_socket_path(socket_path)?;
+    let probe_stage = parent
+        .join(format!(".kb.{}.{:016x}", std::process::id(), 0u64))
+        .join("s");
+    if probe_stage.as_os_str().len() >= 98 {
+        return Err(format!(
+            "socket path too long for atomic 0700 staging: {}",
+            socket_path.display()
+        ));
+    }
     crate::state::check_no_symlink_ancestors(parent)?;
     if crate::state::is_forbidden_shared_state_dir(parent) {
         return Err(format!(
@@ -100,6 +110,16 @@ pub(crate) fn validate_or_create_socket_parent(socket_path: &Path) -> Result<(),
                     mode & 0o7777
                 ));
             }
+            // SAFETY: `getegid` has no preconditions and never fails.
+            let egid = unsafe { libc::getegid() };
+            if (mode & 0o020) != 0 && meta.gid() != 0 && meta.gid() != egid {
+                return Err(format!(
+                    "refusing group-writable socket parent {} (mode {:o}, gid {})",
+                    parent.display(),
+                    mode & 0o7777,
+                    meta.gid()
+                ));
+            }
             let euid = current_euid();
             if !is_authorized_ipc_uid(meta.uid(), euid) {
                 return Err(format!(
@@ -120,6 +140,108 @@ pub(crate) fn validate_or_create_socket_parent(socket_path: &Path) -> Result<(),
         crate::state::fchmod_private_dir(parent)?;
     }
     Ok(())
+}
+
+/// Acquire the per-socket non-blocking exclusive `flock` for `cleanup-net` without ever creating
+/// the socket parent directory (`[H-12]`). Returns `Ok(None)` when the parent directory does not
+/// exist yet.
+pub(crate) fn acquire_cleanup_socket_lock(
+    socket_path: &Path,
+) -> Result<Option<DaemonSocketLock>, String> {
+    let (_socket_path, parent, file_name) = validate_socket_path(socket_path)?;
+    match std::fs::symlink_metadata(parent) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat socket parent {}: {e}", parent.display())),
+        Ok(meta) => {
+            crate::state::check_no_symlink_ancestors(parent)?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked socket parent {}",
+                    parent.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "socket parent {} is not a directory",
+                    parent.display()
+                ));
+            }
+            if crate::state::is_forbidden_shared_state_dir(parent) {
+                return Err(format!(
+                    "refusing shared system directory {} as socket parent",
+                    parent.display()
+                ));
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o002 != 0 {
+                return Err(format!(
+                    "refusing world-writable socket parent {} (mode {:o})",
+                    parent.display(),
+                    mode & 0o7777
+                ));
+            }
+            // SAFETY: `getegid` has no preconditions and never fails.
+            let egid = unsafe { libc::getegid() };
+            if (mode & 0o020) != 0 && meta.gid() != 0 && meta.gid() != egid {
+                return Err(format!(
+                    "refusing group-writable socket parent {} (mode {:o}, gid {})",
+                    parent.display(),
+                    mode & 0o7777,
+                    meta.gid()
+                ));
+            }
+            let euid = current_euid();
+            if !is_authorized_ipc_uid(meta.uid(), euid) {
+                return Err(format!(
+                    "refusing untrusted socket parent {} owned by uid {} (expected root or uid {})",
+                    parent.display(),
+                    meta.uid(),
+                    euid
+                ));
+            }
+        }
+    }
+    let lock_path = parent.join(format!(".{}.lock", file_name.to_string_lossy()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("open socket lock {}: {e}", lock_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat socket lock {}: {e}", lock_path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular socket lock {}",
+            lock_path.display()
+        ));
+    }
+    let euid = current_euid();
+    if !is_authorized_ipc_uid(meta.uid(), euid) {
+        return Err(format!(
+            "refusing socket lock {} owned by untrusted uid {} (expected root or uid {})",
+            lock_path.display(),
+            meta.uid(),
+            euid
+        ));
+    }
+    drop(file.set_permissions(std::fs::Permissions::from_mode(0o600)));
+    // SAFETY: `file` owns an open regular file descriptor; `LOCK_EX | LOCK_NB` never blocks.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::WouldBlock {
+            return Err(format!(
+                "refusing cleanup-net while keelscaled is active on {}",
+                socket_path.display()
+            ));
+        }
+        return Err(format!("lock socket guard {}: {err}", lock_path.display()));
+    }
+    Ok(Some(DaemonSocketLock(file)))
 }
 
 /// Acquire the per-socket non-blocking exclusive `flock` (`<parent>/.<socket_name>.lock`) after

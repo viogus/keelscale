@@ -569,7 +569,14 @@ impl UdpRelayServerInner {
         now: Instant,
     ) -> Option<RelayServerEndpoint> {
         let [a, b] = client_disco;
-        if self.only_tcp_443.load(Ordering::Acquire) || a == b {
+        let our_pub = self.our_disco.public_key();
+        if self.only_tcp_443.load(Ordering::Acquire)
+            || a == b
+            || a == our_pub
+            || b == our_pub
+            || !ts_keys::is_contributory_x25519_public(&a.to_bytes())
+            || !ts_keys::is_contributory_x25519_public(&b.to_bytes())
+        {
             return None;
         }
         let port = self.bound_addr.port();
@@ -899,6 +906,11 @@ impl UdpRelayServerInner {
         let Some(claimed_sender) = disco::peek_sender_pub(inner) else {
             return;
         };
+        if claimed_sender == self.our_disco.public_key()
+            || !ts_keys::is_contributory_x25519_public(&claimed_sender.to_bytes())
+        {
+            return;
+        }
         let mut rx_nonce = [0u8; 24];
         rx_nonce.copy_from_slice(&inner[38..62]);
         let cached_box = {
@@ -1057,6 +1069,9 @@ impl UdpRelayServerInner {
                 if let Ok(frame) =
                     disco::seal_relay_bind_challenge(&self.our_disco, &sender, challenge_reply)
                 {
+                    if self.only_tcp_443.load(Ordering::Acquire) {
+                        return;
+                    }
                     let wire = disco::geneve_encap_disco(vni, true, &frame);
                     drop(
                         crate::pktinfo::send_to_from(
@@ -1176,6 +1191,9 @@ impl UdpRelayServerInner {
             sess.expires_at = now + sess.steady_state_lifetime;
             (peer_idx, peer_addr, peer_lip)
         };
+        if self.only_tcp_443.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(true) =
             crate::pktinfo::send_to_from(&self.sock, datagram, dst, dst_local_ip, self.bound_addr)
                 .await
@@ -2037,11 +2055,23 @@ mod tests {
             "static_endpoints must bypass dynamic_ips enumeration"
         );
 
-        // Attacker floods 300 control frames across its 12 VNIs; per-client quota must contain
-        // the flood so honest_a can still immediately bind on `honest_ep.vni`.
-        let flood_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Attacker floods 300 control frames across its 12 VNIs from distinct attacker source IPs
+        // (avoiding `127.0.0.1`'s `src_pre_aead_buckets` slot, which `honest_sock` shares on macOS
+        // loopback); per-client/per-source quotas must contain the flood so honest_a can still
+        // immediately bind on `honest_ep.vni` over the live UDP socket.
+        let honest_slot = src_pre_aead_slot(
+            &srv.inner.src_bucket_hasher,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let mut distinct_addrs = (1u8..=250).filter_map(|last| {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, last));
+            (src_pre_aead_slot(&srv.inner.src_bucket_hasher, ip) != honest_slot)
+                .then_some(SocketAddr::new(ip, 50_000))
+        });
+        let attacker_addr_1 = distinct_addrs.next().expect("attacker_addr_1");
+        let attacker_addr_2 = distinct_addrs.next().expect("attacker_addr_2");
         for (i, &(vni, decoy)) in attacker_vnis.iter().cycle().take(300).enumerate() {
-            let bogus = disco::seal_relay_bind(
+            let mut bogus = disco::seal_relay_bind(
                 &attacker,
                 &srv_key.public_key(),
                 RelayHandshakeCommon {
@@ -2052,13 +2082,13 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut wire = disco::geneve_encap_disco(vni, true, &bogus);
             // Corrupt AEAD tag so it mimics a cheap spoofed flood under `attacker`'s sender_pub.
-            let last = wire.len() - 1;
-            wire[last] ^= 0xff;
-            flood_sock.send_to(&wire, relay_local).await.unwrap();
+            let last = bogus.len() - 1;
+            bogus[last] ^= 0xff;
+            srv.inner
+                .handle_control_disco(&mut bogus, attacker_addr_1, None, vni, Instant::now())
+                .await;
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let honest_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let honest_bind = disco::seal_relay_bind(
@@ -2103,13 +2133,21 @@ mod tests {
             },
         )
         .unwrap();
-        let mut spoof_wire = disco::geneve_encap_disco(shared_ep.vni, true, &spoof_template);
-        let slast = spoof_wire.len() - 1;
-        spoof_wire[slast] ^= 0xa5;
+        let mut spoof_inner = spoof_template;
+        let slast = spoof_inner.len() - 1;
+        spoof_inner[slast] ^= 0xa5;
         for _ in 0..120 {
-            flood_sock.send_to(&spoof_wire, relay_local).await.unwrap();
+            let mut frame = spoof_inner.clone();
+            srv.inner
+                .handle_control_disco(
+                    &mut frame,
+                    attacker_addr_2,
+                    None,
+                    shared_ep.vni,
+                    Instant::now(),
+                )
+                .await;
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
 
         let honest_ep2 = srv
             .allocate_endpoint([honest_a.public_key(), honest_b.public_key()])

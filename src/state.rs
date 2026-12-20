@@ -257,6 +257,10 @@ pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
         "/sys",
         "/private/etc",
         "/private/var",
+        "/private/var/run",
+        "/private/var/tmp",
+        "/private/var/db",
+        "/private/var/log",
         "/private/tmp",
     ];
     let norm = normalized_lexical_path(dir);

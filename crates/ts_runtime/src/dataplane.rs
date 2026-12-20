@@ -559,6 +559,9 @@ pub struct NewOverlayTransport;
 pub struct NewUnderlayTransport;
 
 #[derive(Debug, Clone, Copy)]
+pub struct NewAuthenticatedUnderlayTransport;
+
+#[derive(Debug, Clone, Copy)]
 pub struct RemoveUnderlayTransport(pub UnderlayTransportId);
 
 pub struct InstallCapture {
@@ -599,6 +602,27 @@ impl DataplaneActor {
         UnderlayToDataplane,
     ) {
         let (id, rx, tx) = self.dataplane.new_underlay_transport().await;
+        (
+            id,
+            UnderlayFromDataplane {
+                rx,
+                activity: self.peer_activity.clone(),
+            },
+            UnderlayToDataplane {
+                tx,
+                activity: self.peer_activity.clone(),
+            },
+        )
+    }
+
+    pub async fn new_authenticated_underlay_transport(
+        &self,
+    ) -> (
+        UnderlayTransportId,
+        UnderlayFromDataplane,
+        UnderlayToDataplane,
+    ) {
+        let (id, rx, tx) = self.dataplane.new_authenticated_underlay_transport().await;
         (
             id,
             UnderlayFromDataplane {
@@ -668,6 +692,22 @@ impl Message<NewUnderlayTransport> for DataplaneActor {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.new_underlay_transport().await
+    }
+}
+
+impl Message<NewAuthenticatedUnderlayTransport> for DataplaneActor {
+    type Reply = (
+        UnderlayTransportId,
+        UnderlayFromDataplane,
+        UnderlayToDataplane,
+    );
+
+    async fn handle(
+        &mut self,
+        _: NewAuthenticatedUnderlayTransport,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.new_authenticated_underlay_transport().await
     }
 }
 

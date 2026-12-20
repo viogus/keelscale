@@ -1459,21 +1459,22 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         CliCommand::CleanupNet { tun } => {
-            match crate::daemon_socket::probe_unix_socket_liveness(&socket) {
-                crate::daemon_socket::SocketLiveness::StaleOrAbsent => {}
-                crate::daemon_socket::SocketLiveness::Active => {
-                    return Err(format!(
-                        "refusing cleanup-net while keelscaled is active on {}",
-                        socket.display()
-                    ));
-                }
-                crate::daemon_socket::SocketLiveness::Unknown(e) => {
-                    return Err(format!(
-                        "refusing cleanup-net: cannot verify keelscaled socket {} is inactive: {e}",
-                        socket.display()
-                    ));
-                }
-            }
+            crate::daemon_socket::validate_socket_path(&socket)?;
+            let check_inactive = || match crate::daemon_socket::probe_unix_socket_liveness(&socket)
+            {
+                crate::daemon_socket::SocketLiveness::StaleOrAbsent => Ok(()),
+                crate::daemon_socket::SocketLiveness::Active => Err(format!(
+                    "refusing cleanup-net while keelscaled is active on {}",
+                    socket.display()
+                )),
+                crate::daemon_socket::SocketLiveness::Unknown(e) => Err(format!(
+                    "refusing cleanup-net: cannot verify keelscaled socket {} is inactive: {e}",
+                    socket.display()
+                )),
+            };
+            check_inactive()?;
+            let _lock = crate::daemon_socket::acquire_cleanup_socket_lock(&socket)?;
+            check_inactive()?;
             ts_host_net::cleanup_host_net(&tun).map_err(|e| e.to_string())
         }
         CliCommand::Version => print_version(&socket).await,

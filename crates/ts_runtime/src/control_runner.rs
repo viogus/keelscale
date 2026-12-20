@@ -110,7 +110,9 @@ pub struct ControlRunner {
     /// `StateUpdate::control_time` so self-node expiry and timer delays are immune to both static
     /// clock skew and post-boot NTP `CLOCK_REALTIME` jumps (`sysntpd` on RTC-less OpenWrt routers).
     control_clock: ControlClock,
+    boot_persisted_control_time: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
     last_persisted_control_time: Option<chrono::DateTime<chrono::Utc>>,
+    last_persisted_mono: Option<Instant>,
     /// Coalescing channel feeding the single background `max_control_time` writer task (`[M-04]`).
     control_time_tx: watch::Sender<Option<chrono::DateTime<chrono::Utc>>>,
     /// Public key reported expired by `RegisterResponse.NodeKeyExpired` during `on_start`, kept
@@ -952,7 +954,9 @@ impl Actor for ControlRunner {
                 }
                 cc
             },
+            boot_persisted_control_time: initial_ct_floor.map(|f| (f, Instant::now())),
             last_persisted_control_time: initial_ct_floor,
+            last_persisted_mono: None,
             control_time_tx,
             boot_expired_key,
             self_expiry_timer: AbortOnDrop(None),
@@ -1211,7 +1215,8 @@ fn local_now_utc() -> chrono::DateTime<chrono::Utc> {
 pub(crate) struct ControlClock {
     anchor: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
     local_mono_anchor: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
-    min_floor: Option<chrono::DateTime<chrono::Utc>>,
+    min_raw_floor: Option<chrono::DateTime<chrono::Utc>>,
+    min_floor_mono: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
 }
 
 fn saturating_add_elapsed(
@@ -1229,11 +1234,49 @@ impl ControlClock {
     }
 
     pub(crate) fn set_min_floor(&mut self, floor: chrono::DateTime<chrono::Utc>) {
+        self.set_min_floor_at(floor, Instant::now());
+    }
+
+    pub(crate) fn set_min_floor_at(
+        &mut self,
+        floor: chrono::DateTime<chrono::Utc>,
+        mono_now: Instant,
+    ) {
         let year = chrono::Datelike::year(&floor);
         if !(1970..=9999).contains(&year) || floor < ts_control::flag_expired_peers_epoch() {
             return;
         }
-        self.min_floor = Some(self.min_floor.map_or(floor, |prev| prev.max(floor)));
+        self.min_raw_floor = Some(self.min_raw_floor.map_or(floor, |prev| prev.max(floor)));
+        if self.floored_at(mono_now).is_none_or(|wm| floor > wm) {
+            self.min_floor_mono = Some((floor, mono_now));
+        }
+    }
+
+    fn floored_at(&self, mono_now: Instant) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.min_floor_mono
+            .map(|(f, at)| saturating_add_elapsed(f, mono_now.saturating_duration_since(at)))
+    }
+
+    fn effective_floor(
+        &self,
+        mono_now: Instant,
+        anchored: bool,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let wm = self.floored_at(mono_now);
+        if !anchored {
+            return match (wm, self.min_raw_floor) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        let skewed_wm = wm.map(|w| {
+            w.checked_sub_signed(chrono::TimeDelta::seconds(600))
+                .unwrap_or_else(ts_control::flag_expired_peers_epoch)
+        });
+        match (skewed_wm, self.min_raw_floor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn effective_local_now(
@@ -1256,7 +1299,7 @@ impl ControlClock {
         local_now: chrono::DateTime<chrono::Utc>,
     ) -> i64 {
         let eff = self.effective_local_now(local_now, mono_now);
-        let floored = match self.min_floor {
+        let floored = match self.effective_floor(mono_now, false) {
             Some(floor) => eff.max(floor),
             None => eff,
         };
@@ -1291,15 +1334,20 @@ impl ControlClock {
             tracing::warn!(%control_time, "ignoring out-of-bounds or pre-epoch MapResponse.ControlTime");
             return (false, false);
         }
-        if let Some(floor) = self.min_floor
+        if let Some(floor) = self.effective_floor(mono_now, true)
             && control_time < floor
         {
             tracing::warn!(%control_time, %floor, "ignoring MapResponse.ControlTime below monotonic watermark floor");
             return (false, false);
         }
         let eff_local = self.effective_local_now(local_now, mono_now);
+        let epoch_plus_year = ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
+        if eff_local >= epoch_plus_year && control_time > eff_local + chrono::TimeDelta::days(30) {
+            tracing::warn!(%control_time, %eff_local, "ignoring far-future MapResponse.ControlTime");
+            return (false, false);
+        }
         if self.anchor.is_none()
-            && eff_local >= ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365)
+            && eff_local >= epoch_plus_year
             && control_time < eff_local - chrono::TimeDelta::days(30)
         {
             tracing::warn!(%control_time, %eff_local, "ignoring extreme backward initial MapResponse.ControlTime");
@@ -1311,6 +1359,16 @@ impl ControlClock {
             Some((prev_ct, prev_at)) => {
                 let elapsed = mono_now.saturating_duration_since(prev_at);
                 let estimated = saturating_add_elapsed(prev_ct, elapsed);
+                if eff_local < epoch_plus_year
+                    && control_time > estimated + chrono::TimeDelta::hours(24)
+                {
+                    tracing::warn!(
+                        %control_time,
+                        %estimated,
+                        "ignoring pre-NTP forward jump in MapResponse.ControlTime"
+                    );
+                    return (false, false);
+                }
                 let diff_ms = control_time
                     .timestamp_millis()
                     .saturating_sub(estimated.timestamp_millis());
@@ -1344,7 +1402,7 @@ impl ControlClock {
             Some((ct, at)) => saturating_add_elapsed(ct, mono_now.saturating_duration_since(at)),
             None => eff_local,
         };
-        match self.min_floor {
+        match self.effective_floor(mono_now, self.anchor.is_some()) {
             Some(floor) => base.max(floor),
             None => base,
         }
@@ -1639,19 +1697,31 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     let capped_ct = if local_now >= epoch_plus_year {
                         Some(ct.min(local_now + chrono::TimeDelta::minutes(10)))
                     } else {
-                        self.last_persisted_control_time
-                            .map(|prior| ct.min(prior + chrono::TimeDelta::hours(24)))
+                        self.boot_persisted_control_time
+                            .map(|(boot_floor, boot_mono)| {
+                                ct.min(
+                                    saturating_add_elapsed(
+                                        boot_floor,
+                                        mono_now.saturating_duration_since(boot_mono),
+                                    ) + chrono::TimeDelta::hours(24),
+                                )
+                            })
                     };
                     if let Some(capped_ct) = capped_ct {
                         let watermark = capped_ct
                             .checked_sub_signed(chrono::TimeDelta::seconds(600))
                             .unwrap_or(capped_ct)
                             .max(ts_control::flag_expired_peers_epoch());
-                        if self
-                            .last_persisted_control_time
-                            .is_none_or(|prev| watermark >= prev + chrono::TimeDelta::seconds(60))
+                        let mono_ok = self.last_persisted_mono.is_none_or(|prev_m| {
+                            mono_now.saturating_duration_since(prev_m) >= Duration::from_secs(60)
+                        });
+                        if mono_ok
+                            && self.last_persisted_control_time.is_none_or(|prev| {
+                                watermark >= prev + chrono::TimeDelta::seconds(60)
+                            })
                         {
                             self.last_persisted_control_time = Some(watermark);
+                            self.last_persisted_mono = Some(mono_now);
                             self.control_time_tx.send_replace(Some(watermark));
                         }
                     }

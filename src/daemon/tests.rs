@@ -1323,3 +1323,52 @@ async fn m08_l02_h13_socket_lock_inode_unlink_liveness_empty_parent_and_sip_var_
         crate::state::check_no_symlink_ancestors(Path::new("/private/var/run")).unwrap();
     }
 }
+
+#[test]
+fn h12_m08_cleanup_socket_lock_and_path_validation() {
+    use crate::daemon_socket::{
+        acquire_cleanup_socket_lock, acquire_socket_lock, validate_or_create_socket_parent,
+    };
+
+    assert!(crate::state::is_forbidden_shared_state_dir(Path::new(
+        "/private/var/run"
+    )));
+    assert!(crate::state::is_forbidden_shared_state_dir(Path::new(
+        "/private/var/tmp"
+    )));
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("ks_h12_{}_{}", std::process::id(), nanos % 100_000));
+    let missing_parent = base.join("never_created");
+    let missing_sock = missing_parent.join("keel.sock");
+    assert!(
+        acquire_cleanup_socket_lock(&missing_sock)
+            .unwrap()
+            .is_none(),
+        "cleanup-net lock must return None without creating missing parent"
+    );
+    assert!(!missing_parent.exists());
+
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = base.join("keel.sock");
+    let held = acquire_socket_lock(&sock).unwrap();
+    let err = acquire_cleanup_socket_lock(&sock).unwrap_err();
+    assert!(err.contains("cleanup-net"), "unexpected error: {err}");
+    drop(held);
+    let acquired = acquire_cleanup_socket_lock(&sock).unwrap();
+    assert!(acquired.is_some());
+    drop(acquired);
+
+    let long_sock = base.join("a".repeat(80)).join("keel.sock");
+    let long_err = validate_or_create_socket_parent(&long_sock).unwrap_err();
+    assert!(
+        long_err.contains("too long"),
+        "unexpected error: {long_err}"
+    );
+    drop(std::fs::remove_dir_all(&base));
+}

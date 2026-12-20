@@ -6636,9 +6636,9 @@ async fn changed_active_disco_reprobes_an_unconfirmed_entry_under_the_new_key() 
         let a2d = lock(&sock.addr_to_disco);
         assert_eq!(
             a2d.get(&stale),
-            Some(&old),
-            "nothing was carried over, so the old key's attribution is not rewritten onto the \
-             new key; `retain_peers` drops it with the netmap update"
+            None,
+            "`[M-04]`: on `!moved`, stale attribution for the old key must be cleared immediately \
+             when the new key does not hold that candidate"
         );
     }
 }
@@ -8673,4 +8673,69 @@ async fn h06_h07_h08_m03_timed_replay_only_tcp_443_and_inbound_ping_guard() {
     assert!(!sock.has_udp_path(&p1));
     assert!(sock.best_addr(&p1).is_none());
     assert!(sock.best_addr_and_latency(&p1).is_none());
+}
+
+#[tokio::test]
+async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_reclaim() {
+    let our_disco = DiscoPrivateKey::random();
+    let p_old = DiscoPrivateKey::random().public_key();
+    let p_victim = DiscoPrivateKey::random().public_key();
+    let p_squatter = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([6u8; 32]),
+    )
+    .await
+    .unwrap();
+
+    // `[M-03]`: DERP nonce saturation must not affect UDP `recent_disco_nonces`.
+    let n_udp = [9u8; 24];
+    for i in 0..2_100u32 {
+        let mut n = [0u8; 24];
+        n[..4].copy_from_slice(&i.to_le_bytes());
+        sock.record_derp_disco_nonce(p_victim, n);
+    }
+    assert!(!sock.has_seen_disco_nonce(p_victim, n_udp));
+    assert!(!sock.record_disco_nonce(p_victim, n_udp));
+
+    // `[M-03]`: `retain_peers` keeps `inactive_disco` entries in `disco_boxes`.
+    let active_k = DiscoPrivateKey::random().public_key();
+    sock.paths
+        .lock()
+        .unwrap()
+        .entry(active_k)
+        .or_default()
+        .set_inactive_disco(Some(p_old));
+    drop(sock.get_or_cache_disco_box(p_old, false).unwrap());
+    sock.retain_peers(&std::collections::HashSet::from([active_k]));
+    assert!(sock.disco_boxes.lock().unwrap().contains_key(&p_old));
+
+    // `[M-04]`: unconfirmed InboundPing cannot squat another peer's DERP CallMeMaybe address,
+    // and a CallMeMaybe peer sending an InboundPing reclaims from an InboundPing-only squatter.
+    let cmm_ep: SocketAddr = "198.51.100.88:41641".parse().unwrap();
+    sock.paths
+        .lock()
+        .unwrap()
+        .entry(p_victim)
+        .or_default()
+        .add_call_me_maybe_candidates_at([cmm_ep], Instant::now());
+    sock.add_peer_endpoints(p_squatter, [cmm_ep]);
+    assert!(sock.addr_to_disco.lock().unwrap().get(&cmm_ep).is_none());
+    sock.add_peer_endpoints(p_victim, [cmm_ep]);
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&cmm_ep),
+        Some(&p_victim)
+    );
+
+    // `[H-05]`: `only_tcp_443` suppresses `select_udp_leg`, `relay_path`, `portmapped`, `reflexive_addrs`.
+    sock.set_portmapped(Some((cmm_ep, Instant::now() + Duration::from_secs(60))));
+    sock.note_reflexive(cmm_ep, crate::reflexive::ReflexiveSource::Stun);
+    sock.set_only_tcp_443(true);
+    assert!(sock.portmapped().is_none());
+    assert!(sock.reflexive_addrs().is_empty());
+    assert!(sock.select_udp_leg(&p_victim, Instant::now()).is_none());
+    assert!(sock.relay_path(&p_victim).is_none());
+    assert!(sock.relay_paths.lock().unwrap().peers().is_empty());
+    assert!(sock.active_udp_legs.lock().unwrap().is_empty());
 }

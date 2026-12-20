@@ -44,7 +44,10 @@ impl MagicSock {
             return false;
         }
         let m = crate::metrics::metrics();
-        if !endpoint.is_for_pair(&self.our_disco.public_key(), &peer) {
+        if !ts_keys::is_contributory_x25519_public(&endpoint.server_disco.to_bytes())
+            || endpoint.server_disco == self.our_disco.public_key()
+            || !endpoint.is_for_pair(&self.our_disco.public_key(), &peer)
+        {
             tracing::debug!(
                 %peer,
                 "dropping call-me-maybe-via: relay endpoint was not allocated for this pair"
@@ -141,6 +144,9 @@ impl MagicSock {
         vni: u32,
         control: bool,
     ) {
+        if self.only_tcp_443() {
+            return;
+        }
         if frame.len() > Self::MAX_DISCO_FRAME_LEN {
             return;
         }
@@ -568,6 +574,9 @@ impl MagicSock {
         addr: SocketAddr,
         vni: u32,
     ) -> Result<bool, Error> {
+        if self.only_tcp_443() {
+            return Ok(false);
+        }
         let tx_id = disco::random_tx_id();
         let recorded = {
             let mut relay = lock(&self.relay_paths);
@@ -621,6 +630,9 @@ impl MagicSock {
     /// confirmed relay paths quiet down symmetrically with direct paths once traffic stops for
     /// `SESSION_ACTIVE_TIMEOUT`, allowing idle server VNIs to expire cleanly.
     pub(super) async fn send_relay_pings_at(&self, now: Instant) -> Result<usize, Error> {
+        if self.only_tcp_443() {
+            return Ok(0);
+        }
         let candidates = {
             let mut relay = lock(&self.relay_paths);
             relay.prune_stale_slots(now);
@@ -665,12 +677,18 @@ impl MagicSock {
     /// CallMeMaybe-signaled, take priority over CallMeMaybeVia paths"), so
     /// [`send_wireguard`](Self::send_wireguard) consults [`best_addr`](Self::best_addr) first.
     pub fn relay_path(&self, peer: &DiscoPublicKey) -> Option<(SocketAddr, u32)> {
+        if self.only_tcp_443() {
+            return None;
+        }
         let now = Instant::now();
         lock(&self.relay_paths).best_usable(peer, now)?.usable(now)
     }
 
     /// The last measured round-trip latency over `peer`\'s confirmed relay path, if any.
     pub fn relay_latency(&self, peer: &DiscoPublicKey) -> Option<Duration> {
+        if self.only_tcp_443() {
+            return None;
+        }
         let now = Instant::now();
         let relay = lock(&self.relay_paths);
         let path = relay.best_usable(peer, now)?;
@@ -944,6 +962,11 @@ impl MagicSock {
         peer: DiscoPublicKey,
         rate_limit_uncached_udp: bool,
     ) -> Option<Arc<ts_disco_protocol::SalsaBox>> {
+        if !ts_keys::is_contributory_x25519_public(&peer.to_bytes())
+            || peer == self.our_disco.public_key()
+        {
+            return None;
+        }
         let stamp = self.disco_box_clock.fetch_add(1, Ordering::Relaxed);
         {
             let mut boxes = lock(&self.disco_boxes);
@@ -1015,6 +1038,8 @@ impl MagicSock {
         lock(&self.relay_alloc).clear();
         *lock(&self.cached_dynamic_relay_ips) = None;
         lock(&self.stun_in_flight).clear();
+        lock(&self.relay_paths).clear();
+        lock(&self.active_udp_legs).clear();
     }
 
     pub(super) fn has_seen_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
@@ -1051,6 +1076,37 @@ impl MagicSock {
         lock(&self.recent_disco_nonces)
             .get_mut(&sender)
             .is_some_and(|set| set.contains(&nonce, now))
+    }
+
+    /// Read-only check against the sender's DERP Disco box-nonce filter (`[M-03]`).
+    pub(super) fn has_seen_derp_disco_nonce(
+        &self,
+        sender: DiscoPublicKey,
+        nonce: [u8; 24],
+    ) -> bool {
+        let now = Instant::now();
+        lock(&self.recent_derp_disco_nonces)
+            .get_mut(&sender)
+            .is_some_and(|set| set.contains(&nonce, now))
+    }
+
+    /// Commit `nonce` into the sender's isolated DERP Disco box-nonce filter (`[M-03]`).
+    pub(super) fn record_derp_disco_nonce(&self, sender: DiscoPublicKey, nonce: [u8; 24]) -> bool {
+        let now = Instant::now();
+        let mut recent = lock(&self.recent_derp_disco_nonces);
+        if !recent.contains_key(&sender)
+            && recent.len() >= Self::MAX_DISCO_AUX_ENTRIES
+            && let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, set)| set.last_seen)
+                .map(|(&k, _)| k)
+        {
+            recent.remove(&oldest);
+        }
+        recent
+            .entry(sender)
+            .or_insert_with(|| TimedReplaySet::new(now))
+            .insert(nonce, now)
     }
 
     /// Commit `nonce` into the sender's two-generation 60s Disco box-nonce filter strictly after
@@ -1641,7 +1697,12 @@ impl MagicSock {
                 }
             }
         }
-        let inserted = lock(&self.reflexive).note(addr, source, now);
+        let mut refl = lock(&self.reflexive);
+        if self.only_tcp_443() {
+            return;
+        }
+        let inserted = refl.note(addr, source, now);
+        drop(refl);
         if inserted {
             crate::metrics::metrics().reflexive_learned.inc();
         }
@@ -1691,6 +1752,9 @@ impl MagicSock {
         {
             let now = Instant::now();
             let mut in_flight = lock(&self.stun_in_flight);
+            if self.only_tcp_443() {
+                return Err(Error::OnlyTcp443);
+            }
             // Drop transactions whose responses can no longer be trusted. Note the count cap below
             // — not this TTL — is the hard memory bound: we only insert on our own sends, so a
             // bursty caller can fill the map within one TTL window and the cap is what stops it.
@@ -1707,6 +1771,10 @@ impl MagicSock {
 
         let req = crate::stun::encode_binding_request(tx_id);
         let sock = self.try_sock().await?;
+        if self.only_tcp_443() {
+            lock(&self.stun_in_flight).remove(&tx_id);
+            return Err(Error::OnlyTcp443);
+        }
         let bound_addr = *lock(&self.bound_addr);
         crate::pktinfo::send_to_dual_stack(&sock, &req, server, bound_addr).await?;
         Ok(())
@@ -1956,6 +2024,11 @@ impl MagicSock {
                 if !self.try_take_udp_disco_token_for(sender) {
                     return Ok(());
                 }
+                if let Some(n) = rx_nonce
+                    && self.record_disco_nonce(sender, n)
+                {
+                    return Ok(());
+                }
                 let local_ip = self.sanitize_local_ip(local_ip);
                 let (latency, newly_confirmed, confirmed_target) = {
                     let now = Instant::now();
@@ -2016,11 +2089,6 @@ impl MagicSock {
                 // `note_reflexive` keeps only a global address, recorded as a peer observation
                 // that ages out. Locked disjointly from `paths` above (never nested).
                 if solicited {
-                    if let Some(n) = rx_nonce
-                        && self.record_disco_nonce(sender, n)
-                    {
-                        return Ok(());
-                    }
                     // A solicited pong matched an outstanding ping we sent — this confirms a direct
                     // path and feeds the direct-vs-DERP ratio.
                     crate::metrics::metrics().disco_pong_recv_solicited.inc();
@@ -2206,6 +2274,98 @@ impl MagicSock {
         }
         let paths = lock(&self.paths);
         paths.get(peer)?.best_addr_and_latency(Instant::now())
+    }
+
+    /// Drop all path state for peers absent from `live`.
+    ///
+    /// Called after a netmap update so peers removed from the tailnet stop being ping targets and
+    /// release their `addr -> disco` attributions, bounding the growth of both maps.
+    pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
+        let _owners = lock(&self.endpoint_owners);
+        let mut paths = lock(&self.paths);
+        paths.retain(|peer, _| live.contains(peer));
+        let live_inactive: std::collections::HashSet<DiscoPublicKey> = paths
+            .values()
+            .filter_map(|pp| pp.inactive_disco())
+            .collect();
+        drop(paths);
+
+        let dead_addrs: Vec<SocketAddr> = {
+            let a2d = lock(&self.addr_to_disco);
+            a2d.iter()
+                .filter_map(|(&addr, peer)| (!live.contains(peer)).then_some(addr))
+                .collect()
+        };
+        let fallback_owners = self.find_fallback_owners(&dead_addrs, None);
+        let mut released = Vec::new();
+        {
+            let mut a2d = lock(&self.addr_to_disco);
+            for addr in dead_addrs {
+                if a2d.get(&addr).is_some_and(|p| !live.contains(p)) {
+                    if let Some(&fallback) = fallback_owners.get(&addr) {
+                        a2d.insert(addr, fallback);
+                    } else {
+                        a2d.remove(&addr);
+                        released.push(addr);
+                    }
+                }
+            }
+        }
+        if !released.is_empty() {
+            let mut connected = lock(&self.connected);
+            for addr in released {
+                connected.remove(addr);
+            }
+        }
+
+        let mut active_legs = lock(&self.active_udp_legs);
+        active_legs.retain(|peer, _| live.contains(peer));
+        drop(active_legs);
+
+        let mut live_relay_servers = std::collections::HashSet::new();
+        let mut relay = lock(&self.relay_paths);
+        let dead_relay: Vec<DiscoPublicKey> = relay
+            .peers()
+            .into_iter()
+            .filter(|peer| !live.contains(peer))
+            .collect();
+        for peer in dead_relay {
+            relay.remove(&peer);
+        }
+        for peer in relay.peers() {
+            for slot in relay.slots(&peer) {
+                live_relay_servers.insert(slot.endpoint.server_disco);
+            }
+        }
+        drop(relay);
+
+        let keep_aux = |k: &DiscoPublicKey| {
+            live.contains(k) || live_inactive.contains(k) || live_relay_servers.contains(k)
+        };
+        {
+            let mut boxes = lock(&self.disco_boxes);
+            boxes.retain(|k, _| keep_aux(k));
+        }
+        {
+            let mut sb = lock(&self.udp_disco_sender_buckets);
+            sb.retain(|k, _| keep_aux(k));
+        }
+        {
+            let mut rp = lock(&self.recent_ping_txids);
+            rp.retain(|k, _| keep_aux(k));
+        }
+        {
+            let mut rn = lock(&self.recent_disco_nonces);
+            rn.retain(|k, _| keep_aux(k));
+        }
+        {
+            let mut drn = lock(&self.recent_derp_disco_nonces);
+            drn.retain(|k, _| keep_aux(k));
+        }
+
+        if let Some(srv) = self.relay_server() {
+            srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
+        }
     }
 }
 

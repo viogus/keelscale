@@ -1329,34 +1329,28 @@ async fn handle_tcp_conn(
     fr.decoder_mut().enter_established();
     drop((hs_permit, ip_permit));
 
-    let (client_permit, pending_guard) = match Arc::clone(&state.client_sem).try_acquire_owned() {
-        Ok(p) => {
-            let mut set = state
-                .clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            set.begin_pending_handoff(client_key);
-            let guard = PendingHandoffGuard {
-                state: Arc::clone(&state),
-                key: client_key,
-                armed: true,
-            };
-            (p, guard)
-        }
-        Err(_) => {
-            // Track in-flight handoffs per key so concurrent handshakes from one key cannot fall
-            // through into `evict_excess_duplicate_conn()` and kick other clients (`[M-02]`, `[M-01]`).
-            let (handoff_rx, pending_guard) = {
-                let mut set = state
-                    .clients
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let acquire_res = {
+        let mut set = state
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match Arc::clone(&state.client_sem).try_acquire_owned() {
+            Ok(p) => {
+                set.begin_pending_handoff(client_key);
+                Ok((
+                    p,
+                    PendingHandoffGuard {
+                        state: Arc::clone(&state),
+                        key: client_key,
+                        armed: true,
+                    },
+                ))
+            }
+            Err(_) => {
+                // Track in-flight handoffs per key atomically with `try_acquire_owned` so
+                // concurrent handshakes from one key cannot fall through into
+                // `evict_excess_duplicate_conn()` and kick other clients (`[M-02]`, `[M-01]`, `[L-02]`).
                 let (active, prior_pending) = set.begin_pending_handoff(client_key);
-                let guard = PendingHandoffGuard {
-                    state: Arc::clone(&state),
-                    key: client_key,
-                    armed: true,
-                };
                 let rx = set.evict_oldest_for_key(&client_key).or_else(|| {
                     if active == 0 && prior_pending == 0 {
                         set.evict_excess_duplicate_conn()
@@ -1364,8 +1358,20 @@ async fn handle_tcp_conn(
                         None
                     }
                 });
-                (rx, guard)
-            };
+                Err((
+                    rx,
+                    PendingHandoffGuard {
+                        state: Arc::clone(&state),
+                        key: client_key,
+                        armed: true,
+                    },
+                ))
+            }
+        }
+    };
+    let (client_permit, pending_guard) = match acquire_res {
+        Ok(pair) => pair,
+        Err((handoff_rx, pending_guard)) => {
             let permit = if let Some(rx) = handoff_rx {
                 match tokio::time::timeout(Duration::from_millis(250), rx).await {
                     Ok(Ok(p)) => p,

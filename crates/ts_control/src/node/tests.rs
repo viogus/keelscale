@@ -1357,3 +1357,32 @@ fn c03_h03_unsigned_peer_clamps_ips_dns_and_preserves_wire_caps() {
     assert!(bad_node.addresses.is_empty());
     assert!(bad_node.accepted_routes.is_empty());
 }
+
+#[test]
+fn l03_h09_unspecified_rejected_and_signed_tailnet_address_clamped() {
+    let wire_non_host = ts_control_serde::Node {
+        addresses: vec![
+            "100.64.0.0/10".parse().unwrap(),
+            "fd7a:115c:a1e0::/48".parse().unwrap(),
+        ],
+        ..Default::default()
+    };
+    let node = Node::from(&wire_non_host);
+    assert!(node.tailnet_address.ipv4.addr().is_unspecified());
+    assert!(node.tailnet_address.ipv6.addr().is_unspecified());
+    assert!(
+        !node
+            .tailnet_address
+            .contains(std::net::Ipv4Addr::UNSPECIFIED.into())
+    );
+    assert!(
+        !node
+            .tailnet_address
+            .contains(std::net::Ipv6Addr::UNSPECIFIED.into())
+    );
+
+    let sel_v4 = ExitNodeSelector::Ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+    let sel_v6 = ExitNodeSelector::Ip(std::net::Ipv6Addr::UNSPECIFIED.into());
+    assert!(sel_v4.resolve([&node].into_iter()).is_none());
+    assert!(sel_v6.resolve([&node].into_iter()).is_none());
+}

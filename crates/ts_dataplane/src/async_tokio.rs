@@ -182,6 +182,7 @@ pub struct DataPlane {
     transports_changed: tokio::sync::Notify,
 
     underlay_down: DataplaneToUnderlay,
+    auth_underlay_down: DataplaneToUnderlay,
     overlay_up: DataplaneToOverlay,
 
     next_underlay_transport: AtomicU32,
@@ -253,12 +254,16 @@ struct CoreState {
 struct PollState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
     from_overlay: DataplaneFromOverlay,
-    /// Queue for packets entering the data plane ("coming up") from underlay transports.
+    /// Queue for packets entering the data plane ("coming up") from unauthenticated UDP underlay transports.
     from_underlay: DataplaneFromUnderlay,
+    /// Queue for packets entering the data plane from authenticated relay/DERP underlay transports (`[H-06]`).
+    from_auth_underlay: DataplaneFromUnderlay,
     /// Remainder of an overlay batch split at `MAX_COALESCED_PKTS`.
     pending_overlay: Option<Vec<PacketMut>>,
-    /// One already-popped underlay batch left over after coalescing same-peer batches or splitting.
+    /// One already-popped unauthenticated underlay batch left over after coalescing/splitting.
     pending_underlay: Option<(PeerId, Vec<PacketMut>)>,
+    /// One already-popped authenticated underlay batch left over after coalescing/splitting.
+    pending_auth_underlay: Option<(PeerId, Vec<PacketMut>)>,
     /// Consecutive turns spent draining underlay batches without checking overlay.
     underlay_streak: u8,
     /// Consecutive turns spent draining overlay batches without checking underlay.
@@ -343,6 +348,7 @@ impl DataPlane {
     pub fn new(my_key: NodeKeyPair) -> Self {
         let (overlay_up, overlay_down) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
         let (underlay_down, underlay_up) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
+        let (auth_underlay_down, auth_underlay_up) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
 
         let sync = crate::DataPlane::new(my_key);
         let acl_drops = sync.acl_drops.clone();
@@ -350,6 +356,7 @@ impl DataPlane {
 
         Self {
             underlay_down,
+            auth_underlay_down,
             overlay_up,
 
             next_overlay_transport: Default::default(),
@@ -372,8 +379,10 @@ impl DataPlane {
             poll_state: Mutex::new(PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
+                from_auth_underlay: auth_underlay_up,
                 pending_overlay: None,
                 pending_underlay: None,
+                pending_auth_underlay: None,
                 underlay_streak: 0,
                 overlay_streak: 0,
                 fast_turns: 0,
@@ -432,6 +441,32 @@ impl DataPlane {
         self.transports_changed.notify_one();
 
         (id, rx, self.underlay_down.clone())
+    }
+
+    /// Allocate a new authenticated relay/DERP underlay transport whose inbound packets are
+    /// isolated from unauthenticated UDP pre-DH and `CookieReply` budgets (`[H-06]`).
+    pub async fn new_authenticated_underlay_transport(
+        &self,
+    ) -> (
+        UnderlayTransportId,
+        DataplaneFromUnderlay,
+        DataplaneToUnderlay,
+    ) {
+        let id = self
+            .next_underlay_transport
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .into();
+
+        let (tx, rx) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
+
+        {
+            let mut rest = self.core_state.lock().await;
+            rest.underlay_transports.insert(id, tx);
+        }
+
+        self.transports_changed.notify_one();
+
+        (id, rx, self.auth_underlay_down.clone())
     }
 
     /// Allocate a new overlay transport.
@@ -537,7 +572,11 @@ impl DataPlane {
     pub async fn step(&self) {
         enum SelectResult {
             OverlayDown(Vec<PacketMut>),
-            UnderlayUp(PeerId, Vec<PacketMut>),
+            UnderlayUp {
+                peer_id: PeerId,
+                authenticated: bool,
+                packets: Vec<PacketMut>,
+            },
             TransportsChanged,
             Event,
         }
@@ -586,6 +625,35 @@ impl DataPlane {
             };
 
             let try_take_underlay = |ps: &mut PollState| -> Option<SelectResult> {
+                if let Some((peer_id, first)) = ps
+                    .pending_auth_underlay
+                    .take()
+                    .or_else(|| ps.from_auth_underlay.try_recv().ok())
+                {
+                    let PollState {
+                        from_auth_underlay,
+                        pending_auth_underlay,
+                        underlay_streak,
+                        overlay_streak,
+                        fast_turns,
+                        ..
+                    } = ps;
+                    *overlay_streak = 0;
+                    *underlay_streak = underlay_streak.saturating_add(1);
+                    *fast_turns = fast_turns.saturating_add(1);
+                    let underlay_pkts = coalesce_same_peer_underlay(
+                        peer_id,
+                        first,
+                        from_auth_underlay,
+                        pending_auth_underlay,
+                    );
+                    tracing::trace!(%peer_id, authenticated = true, n_underlay_pkts = underlay_pkts.len());
+                    return Some(SelectResult::UnderlayUp {
+                        peer_id,
+                        authenticated: true,
+                        packets: underlay_pkts,
+                    });
+                }
                 let (peer_id, first) = ps
                     .pending_underlay
                     .take()
@@ -603,8 +671,12 @@ impl DataPlane {
                 *fast_turns = fast_turns.saturating_add(1);
                 let underlay_pkts =
                     coalesce_same_peer_underlay(peer_id, first, from_underlay, pending_underlay);
-                tracing::trace!(%peer_id, n_underlay_pkts = underlay_pkts.len());
-                Some(SelectResult::UnderlayUp(peer_id, underlay_pkts))
+                tracing::trace!(%peer_id, authenticated = false, n_underlay_pkts = underlay_pkts.len());
+                Some(SelectResult::UnderlayUp {
+                    peer_id,
+                    authenticated: false,
+                    packets: underlay_pkts,
+                })
             };
 
             if event_due {
@@ -638,8 +710,10 @@ impl DataPlane {
                     let PollState {
                         from_overlay: overlay_down,
                         from_underlay: underlay_up,
+                        from_auth_underlay: auth_underlay_up,
                         pending_overlay,
                         pending_underlay,
+                        pending_auth_underlay,
                         underlay_streak,
                         overlay_streak,
                         fast_turns,
@@ -661,6 +735,26 @@ impl DataPlane {
                             SelectResult::OverlayDown(overlay_pkts)
                         }
 
+                        auth_pkts = auth_underlay_up.recv() => {
+                            let Some((peer_id, first)) = auth_pkts else {
+                                tokio::task::yield_now().await;
+                                return;
+                            };
+                            let underlay_pkts = coalesce_same_peer_underlay(
+                                peer_id,
+                                first,
+                                auth_underlay_up,
+                                pending_auth_underlay,
+                            );
+                            tracing::trace!(%peer_id, authenticated = true, n_underlay_pkts = underlay_pkts.len());
+
+                            SelectResult::UnderlayUp {
+                                peer_id,
+                                authenticated: true,
+                                packets: underlay_pkts,
+                            }
+                        }
+
                         underlay_pkts = underlay_up.recv() => {
                             let Some((peer_id, first)) = underlay_pkts else {
                                 tokio::task::yield_now().await;
@@ -672,9 +766,13 @@ impl DataPlane {
                                 underlay_up,
                                 pending_underlay,
                             );
-                            tracing::trace!(%peer_id, n_underlay_pkts = underlay_pkts.len());
+                            tracing::trace!(%peer_id, authenticated = false, n_underlay_pkts = underlay_pkts.len());
 
-                            SelectResult::UnderlayUp(peer_id, underlay_pkts)
+                            SelectResult::UnderlayUp {
+                                peer_id,
+                                authenticated: false,
+                                packets: underlay_pkts,
+                            }
                         }
 
                         _ = self.transports_changed.notified() => {
@@ -710,7 +808,11 @@ impl DataPlane {
 
                 (Some(to_peers), Some(loopback))
             }
-            SelectResult::UnderlayUp(peer_id, underlay_up) => {
+            SelectResult::UnderlayUp {
+                peer_id,
+                authenticated,
+                packets: underlay_up,
+            } => {
                 let InboundResult {
                     to_local,
                     to_peers,
@@ -722,7 +824,11 @@ impl DataPlane {
                     // is no second consumer here yet.
                     rejected_flows: _,
                     handshake_responded_peers: responded,
-                } = core.sync.process_inbound_from(Some(peer_id), underlay_up);
+                } = core.sync.process_inbound_from_origin(
+                    Some(peer_id),
+                    authenticated,
+                    underlay_up,
+                );
 
                 learned_disco_keys = learned;
                 handshake_responded_peers = responded;

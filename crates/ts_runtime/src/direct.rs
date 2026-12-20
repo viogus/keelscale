@@ -2380,6 +2380,9 @@ impl Message<Arc<PeerState>> for DirectManager {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+        if msg.from_cache {
+            return;
+        }
         let live_self = self.live_self_node_seen.load(Ordering::Acquire);
         if live_self && let Some(sock) = self.sock.as_ref() {
             let previous = poisoned_read(&self.peer_db).clone();

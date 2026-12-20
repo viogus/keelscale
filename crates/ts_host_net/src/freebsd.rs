@@ -661,7 +661,7 @@ pub fn freebsd_resolvconf_available() -> bool {
 /// Register or remove the FreeBSD `openresolv` fail-closed standby DNS fragment (`keelstandby0`).
 pub fn set_freebsd_standby_resolvconf(enable: bool) -> Result<(), HostNetError> {
     if !enable {
-        if Path::new(RESOLVCONF_BIN).is_file() {
+        if resolvconf_available() {
             run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
         }
         return Ok(());
@@ -679,7 +679,7 @@ pub fn set_freebsd_standby_resolvconf(enable: bool) -> Result<(), HostNetError> 
 /// fragment, prune orphaned `/1` loopback `-blackhole` exit kill-switch routes (`[H-06]`), and
 /// destroy the orphaned `if_tun` clone (caller already validated `valid_tun_cleanup_name`).
 pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
-    if Path::new(RESOLVCONF_BIN).is_file() {
+    if resolvconf_available() {
         run_resolvconf_del_ignore(if_name);
         run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
     }
@@ -1155,7 +1155,7 @@ impl HostNet for FreeBsdHostNet {
             if let Some(prev_if) = self.resolvconf_if.take() {
                 run_resolvconf_del_ignore(&prev_if);
             }
-            if Path::new(RESOLVCONF_BIN).is_file() {
+            if resolvconf_available() {
                 run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
             }
             self.resolvconf_handled = !dns.nameservers.is_empty()
@@ -1220,12 +1220,6 @@ impl HostNet for FreeBsdHostNet {
 
     fn teardown(&mut self) {
         self.resolvconf_handled = false;
-        if let Some(prev_if) = self.resolvconf_if.take() {
-            run_resolvconf_del_ignore(&prev_if);
-        }
-        if Path::new(RESOLVCONF_BIN).is_file() {
-            run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
-        }
         for &entry in &self.installed_routes_v6 {
             run_route_del_v6_ignore(&self.if_name, entry);
         }
@@ -1234,6 +1228,17 @@ impl HostNet for FreeBsdHostNet {
             run_route_del_v4_ignore(&self.if_name, entry);
         }
         self.installed_routes_v4.clear();
+        let killswitch_stuck = self.has_active_exit_killswitch();
+        if let Some(prev_if) = self.resolvconf_if.take() {
+            if !killswitch_stuck || prev_if != STANDBY_RESOLVCONF_IF {
+                run_resolvconf_del_ignore(&prev_if);
+            } else {
+                self.resolvconf_if = Some(prev_if);
+            }
+        }
+        if !killswitch_stuck && resolvconf_available() {
+            run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
+        }
         self.installed_self_v4 = None;
         self.installed_self_v6 = None;
     }

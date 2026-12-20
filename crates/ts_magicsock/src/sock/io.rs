@@ -18,6 +18,9 @@ impl MagicSock {
     /// caller keeps the peer on DERP rather than leaking via a host dial. Both legs go out of the
     /// one bound socket, so neither is a second egress.
     pub async fn send_wireguard(&self, peer: &DiscoPublicKey, data: &[u8]) -> Result<(), Error> {
+        if self.only_tcp_443() {
+            return Ok(());
+        }
         let m = crate::metrics::metrics();
         let leg = self
             .select_udp_leg(peer, Instant::now())
@@ -70,6 +73,9 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         pkts: &[P],
     ) -> Result<(), Error> {
+        if self.only_tcp_443() {
+            return Ok(());
+        }
         let mut rest = pkts;
         if pkts.len() > 1 && !self.only_tcp_443() {
             let direct = match self.select_udp_leg(peer, Instant::now()) {
@@ -821,9 +827,12 @@ impl MagicSock {
                 self.answer_derp_ping(sender, tx_id, src, Some(rx_nonce))
             }
             Ok((Inbound::CallMeMaybe { sender, endpoints }, rx_nonce)) => {
+                if self.only_tcp_443() {
+                    return RelayedDisco::Consumed;
+                }
                 let m = crate::metrics::metrics();
                 if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
-                    if self.record_disco_nonce(sender, rx_nonce) {
+                    if self.record_derp_disco_nonce(sender, rx_nonce) {
                         return RelayedDisco::Consumed;
                     }
                     m.disco_call_me_maybe_recv.inc();
@@ -855,12 +864,13 @@ impl MagicSock {
                         .inc();
                     return RelayedDisco::Consumed;
                 }
-                if self.record_disco_nonce(sender, rx_nonce) {
+                if self.has_seen_derp_disco_nonce(sender, rx_nonce)
+                    || !self.allow_derp_peer_signal(sender, 1)
+                    || self.record_derp_disco_nonce(sender, rx_nonce)
+                {
                     return RelayedDisco::Consumed;
                 }
-                if self.allow_derp_peer_signal(sender, 1) {
-                    self.start_relay_handshake(sender, endpoint).await;
-                }
+                self.start_relay_handshake(sender, endpoint).await;
                 RelayedDisco::Consumed
             }
             Ok((
@@ -957,7 +967,9 @@ impl MagicSock {
             return RelayedDisco::Consumed;
         }
 
-        if self.has_seen_ping(sender, tx_id) {
+        if self.has_seen_ping(sender, tx_id)
+            || rx_nonce.is_some_and(|n| self.has_seen_derp_disco_nonce(sender, n))
+        {
             return RelayedDisco::Consumed;
         }
         if !self.allow_derp_peer_signal(sender, 4) {
@@ -967,7 +979,7 @@ impl MagicSock {
             return RelayedDisco::Consumed;
         }
         if let Some(n) = rx_nonce
-            && self.record_disco_nonce(sender, n)
+            && self.record_derp_disco_nonce(sender, n)
         {
             return RelayedDisco::Consumed;
         }

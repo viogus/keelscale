@@ -1912,4 +1912,47 @@ mod h01_m04_control_clock_tests {
         // Anchored `now_utc` remains >= `min_floor`.
         assert!(clock.now_utc(mono0 + Duration::from_secs(1), pre_epoch) >= floor);
     }
+
+    #[test]
+    fn h07_control_clock_monotonic_floor_and_forward_jump_guards() {
+        let floor = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pre_epoch = chrono::DateTime::from_timestamp(1_000_000_000, 0).unwrap();
+        let mono0 = Instant::now();
+        let mut clock = ControlClock::default();
+        clock.set_min_floor_at(floor, mono0);
+
+        // Unanchored `now_utc` advances monotonically from floor.
+        let after_2h = mono0 + Duration::from_secs(7_200);
+        assert!(clock.now_utc(after_2h, pre_epoch) >= floor + chrono::TimeDelta::seconds(7_200));
+
+        // Stale `ControlTime == floor` after > 600s uptime is rejected.
+        assert_eq!(
+            clock.observe_with_local(floor, pre_epoch, after_2h),
+            (false, false)
+        );
+
+        // Far-future sample > local + 30d rejected when local clock is post-epoch.
+        let mut cc2 = ControlClock::default();
+        assert_eq!(
+            cc2.observe_with_local(floor + chrono::TimeDelta::days(31), floor, mono0),
+            (false, false)
+        );
+
+        // Pre-NTP mid-stream forward jump > 24h rejected.
+        let mut cc3 = ControlClock::default();
+        assert_eq!(
+            cc3.observe_with_local(floor, pre_epoch, mono0),
+            (true, true)
+        );
+        assert_eq!(
+            cc3.observe_with_local(
+                floor + chrono::TimeDelta::hours(25),
+                pre_epoch,
+                mono0 + Duration::from_secs(10),
+            ),
+            (false, false)
+        );
+    }
 }

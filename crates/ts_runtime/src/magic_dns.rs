@@ -513,6 +513,9 @@ fn is_blocked_unrouted_overlay_v4(
     if live_overlay_routed_by_peers_v4(peers, accept_routes, ip) {
         return false;
     }
+    if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
+        return true;
+    }
     let in_local_lan = local_subnets_v4.iter().any(|net| net.contains(&ip));
     peers
         .peers()
@@ -647,6 +650,9 @@ impl OverlayRouteSnapshot {
         }
         if self.overlay_prefixes_v4.iter().any(|net| net.contains(&ip)) {
             return false;
+        }
+        if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
+            return true;
         }
         let in_local_lan = self.local_subnets_v4.iter().any(|net| net.contains(&ip));
         self.blocked_prefixes_v4.iter().any(|net| {

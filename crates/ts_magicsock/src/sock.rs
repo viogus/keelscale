@@ -314,8 +314,11 @@ pub struct MagicSock {
     /// Ping replays before emitting a Pong.
     /// Two-generation time-windowed per-peer ping txid deduplication (`[H-06]`).
     recent_ping_txids: Mutex<HashMap<DiscoPublicKey, relay_disco::TimedReplaySet<disco::TxId>>>,
-    /// Two-generation time-windowed per-sender 24-byte Disco box-nonce deduplication (`[H-06]`).
+    /// Two-generation time-windowed per-sender 24-byte Disco box-nonce deduplication for UDP/Geneve (`[H-06]`).
     recent_disco_nonces: Mutex<HashMap<DiscoPublicKey, relay_disco::TimedReplaySet<[u8; 24]>>>,
+    /// Isolated two-generation DERP Disco box-nonce deduplication so DERP floods cannot saturate
+    /// a peer's UDP/Geneve nonce set (`[M-03]`).
+    recent_derp_disco_nonces: Mutex<HashMap<DiscoPublicKey, relay_disco::TimedReplaySet<[u8; 24]>>>,
     /// Per-peer `(peer, signal_kind)` millitoken rate-limit buckets throttling inbound DERP
     /// `CallMeMaybe` forced ping sweeps and `CallMeMaybeVia` bind fan-out bursts.
     derp_signal_buckets: Mutex<HashMap<(DiscoPublicKey, u8), (u32, Instant)>>,
@@ -485,6 +488,7 @@ impl MagicSock {
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
             recent_disco_nonces: Default::default(),
+            recent_derp_disco_nonces: Default::default(),
             derp_signal_buckets: Default::default(),
             handshake_generation: std::sync::atomic::AtomicU32::new(initial_gen),
             relay_server: Mutex::new(None),
@@ -629,6 +633,9 @@ impl MagicSock {
             return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
         }
         let sock = self.try_sock().await?;
+        if self.only_tcp_443() {
+            return Ok((false, false));
+        }
         let connected = {
             let mut c = lock(&self.connected);
             if c.enabled() {
@@ -797,8 +804,11 @@ impl MagicSock {
         if on {
             self.clear_udp_state_for_only_tcp_443();
         }
-        if let Some(srv) = self.relay_server() {
-            srv.set_only_tcp_443(on);
+        {
+            let guard = lock(&self.relay_server);
+            if let Some(srv) = guard.as_ref() {
+                srv.set_only_tcp_443(on);
+            }
         }
     }
 
@@ -953,6 +963,9 @@ impl MagicSock {
 
     /// Current reflexive (STUN / pong-learned) public endpoints observed on this socket.
     pub fn reflexive_addrs(&self) -> Vec<SocketAddr> {
+        if self.only_tcp_443() {
+            return Vec::new();
+        }
         lock(&self.reflexive).addrs()
     }
 
@@ -1372,14 +1385,18 @@ impl MagicSock {
     /// Install (or with `None`, clear) the port-mapped endpoint and the instant its local trust
     /// ends. The runtime's port-mapper driver calls this on every mapping change.
     pub fn set_portmapped(&self, mapping: Option<(SocketAddr, Instant)>) {
+        let mut pm = lock(&self.portmapped);
         if self.only_tcp_443() && mapping.is_some() {
             return;
         }
-        *lock(&self.portmapped) = mapping;
+        *pm = mapping;
     }
 
     /// The port-mapped endpoint, if one is installed and its trust has not ended.
     pub fn portmapped(&self) -> Option<SocketAddr> {
+        if self.only_tcp_443() {
+            return None;
+        }
         let mut pm = lock(&self.portmapped);
         match *pm {
             Some((addr, expires)) if Instant::now() < expires => Some(addr),
@@ -1522,9 +1539,27 @@ impl MagicSock {
             crate::path::LearnedCandidates { accepted, evicted },
             live_other_claims,
             other_holders,
+            peer_had_cmm,
+            other_cmm_claims,
         ) = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
+            let mut peer_had_cmm = std::collections::HashSet::new();
+            let mut other_cmm_claims = std::collections::HashSet::new();
+            for &ep in &eps {
+                let canon = canonical_socket_addr(ep);
+                if paths
+                    .get(&peer)
+                    .is_some_and(|pp| pp.has_call_me_maybe_candidate(canon))
+                {
+                    peer_had_cmm.insert(canon);
+                }
+                for (&other, pp) in paths.iter() {
+                    if other != peer && pp.has_call_me_maybe_candidate(canon) {
+                        other_cmm_claims.insert(canon);
+                    }
+                }
+            }
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
                 .add_inbound_ping_candidates_at(eps, now);
@@ -1544,7 +1579,13 @@ impl MagicSock {
                     }
                 }
             }
-            (learned, other_claims, holders)
+            (
+                learned,
+                other_claims,
+                holders,
+                peer_had_cmm,
+                other_cmm_claims,
+            )
         };
 
         tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
@@ -1573,11 +1614,20 @@ impl MagicSock {
                         "ignoring learned candidate claimed by another peer"
                     );
                 }
-                Some(existing) if other_holders.contains(&(*ep, *existing)) => {
+                Some(existing)
+                    if other_holders.contains(&(*ep, *existing))
+                        && !(peer_had_cmm.contains(ep) && !other_cmm_claims.contains(ep)) =>
+                {
                     tracing::debug!(
                         %ep,
                         existing = %existing,
                         "refusing unconfirmed InboundPing overwrite of live peer attribution"
+                    );
+                }
+                None if other_cmm_claims.contains(ep) && !peer_had_cmm.contains(ep) => {
+                    tracing::debug!(
+                        %ep,
+                        "refusing unconfirmed InboundPing claim over another peer's CallMeMaybe address"
                     );
                 }
                 _ => {
@@ -1865,8 +1915,49 @@ impl MagicSock {
         };
         self.migrate_disco_relay_state(previous, current);
         if !moved {
-            // Nothing was carried over, so leave attribution alone: any entry still pointing at the
-            // old key is dropped by the `retain_peers` that follows a netmap update.
+            let stale_addrs: Vec<SocketAddr> = lock(&self.addr_to_disco)
+                .iter()
+                .filter_map(|(&addr, owner)| (owner == previous).then_some(addr))
+                .collect();
+            if !stale_addrs.is_empty() {
+                let fallback_owners = self.find_fallback_owners(&stale_addrs, Some(previous));
+                let cur_has_cand: std::collections::HashSet<SocketAddr> = {
+                    let paths = lock(&self.paths);
+                    paths
+                        .get(current)
+                        .map(|pp| {
+                            stale_addrs
+                                .iter()
+                                .copied()
+                                .filter(|&a| pp.has_candidate(a))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let mut released = Vec::new();
+                {
+                    let mut a2d = lock(&self.addr_to_disco);
+                    for addr in stale_addrs {
+                        if a2d.get(&addr) != Some(previous) {
+                            continue;
+                        }
+                        if cur_has_cand.contains(&addr) {
+                            a2d.insert(addr, *current);
+                        } else if let Some(&fb) = fallback_owners.get(&addr) {
+                            a2d.insert(addr, fb);
+                        } else {
+                            a2d.remove(&addr);
+                            released.push(addr);
+                        }
+                    }
+                }
+                if !released.is_empty() {
+                    let mut connected = lock(&self.connected);
+                    for addr in released {
+                        connected.remove(addr);
+                    }
+                }
+            }
             return needs_probe;
         }
 
@@ -1877,87 +1968,6 @@ impl MagicSock {
             }
         }
         needs_probe
-    }
-
-    /// Drop all path state for peers absent from `live`.
-    ///
-    /// Called after a netmap update so peers removed from the tailnet stop being ping targets and
-    /// release their `addr -> disco` attributions, bounding the growth of both maps.
-    pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
-        let _owners = lock(&self.endpoint_owners);
-        let mut paths = lock(&self.paths);
-        paths.retain(|peer, _| live.contains(peer));
-        drop(paths);
-
-        let dead_addrs: Vec<SocketAddr> = {
-            let a2d = lock(&self.addr_to_disco);
-            a2d.iter()
-                .filter_map(|(&addr, peer)| (!live.contains(peer)).then_some(addr))
-                .collect()
-        };
-        let fallback_owners = self.find_fallback_owners(&dead_addrs, None);
-        let mut released = Vec::new();
-        {
-            let mut a2d = lock(&self.addr_to_disco);
-            for addr in dead_addrs {
-                if a2d.get(&addr).is_some_and(|p| !live.contains(p)) {
-                    if let Some(&fallback) = fallback_owners.get(&addr) {
-                        a2d.insert(addr, fallback);
-                    } else {
-                        a2d.remove(&addr);
-                        released.push(addr);
-                    }
-                }
-            }
-        }
-        if !released.is_empty() {
-            let mut connected = lock(&self.connected);
-            for addr in released {
-                connected.remove(addr);
-            }
-        }
-
-        let mut active_legs = lock(&self.active_udp_legs);
-        active_legs.retain(|peer, _| live.contains(peer));
-        drop(active_legs);
-
-        let mut live_relay_servers = std::collections::HashSet::new();
-        let mut relay = lock(&self.relay_paths);
-        let dead_relay: Vec<DiscoPublicKey> = relay
-            .peers()
-            .into_iter()
-            .filter(|peer| !live.contains(peer))
-            .collect();
-        for peer in dead_relay {
-            relay.remove(&peer);
-        }
-        for peer in relay.peers() {
-            for slot in relay.slots(&peer) {
-                live_relay_servers.insert(slot.endpoint.server_disco);
-            }
-        }
-        drop(relay);
-
-        {
-            let mut boxes = lock(&self.disco_boxes);
-            boxes.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
-        }
-        {
-            let mut sb = lock(&self.udp_disco_sender_buckets);
-            sb.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
-        }
-        {
-            let mut rp = lock(&self.recent_ping_txids);
-            rp.retain(|k, _| live.contains(k));
-        }
-        {
-            let mut rn = lock(&self.recent_disco_nonces);
-            rn.retain(|k, _| live.contains(k));
-        }
-
-        if let Some(srv) = self.relay_server() {
-            srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
-        }
     }
 
     /// Prune active `UdpRelayServer` VNI sessions that no longer satisfy `keep` (for example,
@@ -2011,6 +2021,9 @@ impl MagicSock {
     }
 
     pub async fn send_pings_at(&self, now: Instant) -> Result<usize, Error> {
+        if self.only_tcp_443() {
+            return Ok(0);
+        }
         let direct = if self.path_policy().allows_direct() {
             // Snapshot the work to do without holding the lock across awaits.
             let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
@@ -2070,7 +2083,7 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         now: Instant,
     ) -> Result<usize, Error> {
-        if !self.path_policy().allows_direct() {
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
             return Ok(0);
         }
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
@@ -2108,7 +2121,7 @@ impl MagicSock {
     /// the same lock, so a periodic [`send_pings`](Self::send_pings) in the same window will floor
     /// them rather than double-probe. Pinging an unknown peer (no path entry) is a no-op.
     pub async fn send_pings_to_peer_now(&self, peer: &DiscoPublicKey) -> Result<usize, Error> {
-        if !self.path_policy().allows_direct() {
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
             return Ok(0);
         }
         let now = Instant::now();

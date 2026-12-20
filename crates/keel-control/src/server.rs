@@ -933,12 +933,32 @@ async fn handle_noise_h2_request(
                 (MAX_UNAUTH_RPC_BODY_BYTES, Duration::from_secs(10))
             };
             let body_started = std::time::Instant::now();
-            let Ok(collected_res) = tokio::time::timeout(
+            struct BodyReadCancelGuard<'a> {
+                tracker: &'a crate::admission::ConnAuthTracker,
+                started: std::time::Instant,
+                armed: bool,
+            }
+            impl Drop for BodyReadCancelGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let elapsed = self.started.elapsed();
+                        self.tracker.record_authed_body_dwell(elapsed);
+                        self.tracker.record_body_read_failure(elapsed);
+                    }
+                }
+            }
+            let mut body_cancel_guard = BodyReadCancelGuard {
+                tracker: &auth_tracker,
+                started: body_started,
+                armed: auth_tracker.is_authed(),
+            };
+            let collected_res_opt = tokio::time::timeout(
                 body_timeout,
                 Limited::new(req.into_body(), body_cap).collect(),
             )
-            .await
-            else {
+            .await;
+            body_cancel_guard.armed = false;
+            let Ok(collected_res) = collected_res_opt else {
                 auth_tracker.record_authed_body_dwell(body_started.elapsed());
                 auth_tracker.record_body_timeout();
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
@@ -1032,12 +1052,32 @@ async fn handle_noise_h2_request(
                 (MAX_UNAUTH_RPC_BODY_BYTES, Duration::from_secs(10))
             };
             let body_started = std::time::Instant::now();
-            let Ok(collected_res) = tokio::time::timeout(
+            struct BodyReadCancelGuard<'a> {
+                tracker: &'a crate::admission::ConnAuthTracker,
+                started: std::time::Instant,
+                armed: bool,
+            }
+            impl Drop for BodyReadCancelGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let elapsed = self.started.elapsed();
+                        self.tracker.record_authed_body_dwell(elapsed);
+                        self.tracker.record_body_read_failure(elapsed);
+                    }
+                }
+            }
+            let mut body_cancel_guard = BodyReadCancelGuard {
+                tracker: &auth_tracker,
+                started: body_started,
+                armed: auth_tracker.is_authed(),
+            };
+            let collected_res_opt = tokio::time::timeout(
                 body_timeout,
                 Limited::new(req.into_body(), body_cap).collect(),
             )
-            .await
-            else {
+            .await;
+            body_cancel_guard.armed = false;
+            let Ok(collected_res) = collected_res_opt else {
                 auth_tracker.record_authed_body_dwell(body_started.elapsed());
                 auth_tracker.record_body_timeout();
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");

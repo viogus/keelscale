@@ -367,4 +367,19 @@ mod test {
             Some(&2)
         );
     }
+
+    #[test]
+    fn l07_removing_v6_64_at_depth4_preserves_v4_32() {
+        let mut node = DefaultNode::EMPTY.clone();
+        let v4: ipnet::IpNet = "10.0.0.1/32".parse().unwrap();
+        let v6: ipnet::IpNet = "0a00:0001::/64".parse().unwrap();
+        assert!(crate::iptrie::insert(&mut node, v4, 100).is_none());
+        assert!(crate::iptrie::insert(&mut node, v6, 200).is_none());
+        assert_eq!(crate::iptrie::remove(&mut node, v6), Some(200));
+        assert_eq!(
+            crate::iptrie::lookup::lookup_prefix_exact(&node, v4),
+            Some(&100)
+        );
+        assert_eq!(crate::iptrie::lookup::lookup_prefix_exact(&node, v6), None);
+    }
 }

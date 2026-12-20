@@ -2982,3 +2982,39 @@ async fn initial_tun_overlay_bind_v4_populates_dns_view_and_survives_delta_rebui
     );
     assert_eq!(dns_view.borrow().tun_overlay_bind_v4, None);
 }
+
+#[test]
+fn h08_unrouted_non_reserved_tailscale_cgnat_ip_is_blocked_after_peers_load() {
+    use crate::magic_dns::{DnsView, TunForwardPlan, tun_forward_plan};
+
+    let live_peer = exit_peer("peer-live", "100.64.0.9", 0);
+    let db = Arc::new(peer_db_from(&[&live_peer]));
+    let view = DnsView {
+        cfg: ts_control::DnsConfig {
+            magic_dns: true,
+            search_domains: vec!["ts.net".into()],
+            ..Default::default()
+        },
+        peers: Some(db),
+        self_node: Some(fixture_node()),
+        exit_doh: None,
+        enable_ipv6: false,
+        accept_dns: true,
+        serve_tailnet_when_unaccepted: true,
+        host_fallback_resolvers: Vec::new(),
+        accept_routes: true,
+        exit_node_configured: false,
+        exit_node_unsatisfied: false,
+        tun_overlay_bind_v4: None,
+        local_subnets_v4: vec!["192.168.10.0/24".parse().unwrap()],
+    };
+    assert_eq!(
+        tun_forward_plan(
+            &view,
+            vec![UpstreamTarget::Udp("100.64.99.99:53".parse().unwrap())],
+            true
+        ),
+        TunForwardPlan::Upstreams(Vec::new()),
+        "unrouted non-reserved Tailscale CGNAT IP must be blocked instead of hitting UnderlayHost"
+    );
+}

@@ -180,7 +180,16 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     }
 
     let (listener, sock_inode) =
-        crate::daemon_socket::bind_unix_socket_with_inode(&ctx.args.socket_path)?;
+        match crate::daemon_socket::bind_unix_socket_with_inode(&ctx.args.socket_path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                ctx.exit_guard.teardown();
+                if !ctx.exit_guard.has_active_killswitch() {
+                    crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+                }
+                return Err(err);
+            }
+        };
     if should_auto_boot {
         let auth = if has_logged_in { None } else { env_auth };
         spawn_boot_retry_loop(Arc::clone(&ctx), auth);
@@ -223,13 +232,13 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     drop(listener);
 
     let _lifecycle = ctx.lifecycle_lock.lock().await;
+    let pre_shutdown_prefs = ctx.state.lock().ok().map(|st| st.prefs.clone());
     let preserve_standby = if !ctx.auto_boot_cancelled.load(Ordering::Acquire) {
-        ctx.state.lock().ok().and_then(|st| {
-            (st.prefs.has_logged_in
-                && st.prefs.want_running
-                && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, &st.prefs)
-                    .is_some())
-            .then(|| st.prefs.clone())
+        pre_shutdown_prefs.as_ref().and_then(|prefs| {
+            (prefs.has_logged_in
+                && prefs.want_running
+                && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, prefs).is_some())
+            .then(|| prefs.clone())
         })
     } else {
         None
@@ -243,8 +252,8 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         ));
         ctx.exit_guard.disarm_handoff_to_running_device();
     } else {
-        shutdown_device(&ctx).await;
-        ctx.exit_guard.teardown();
+        let _ =
+            teardown_device_and_exit_guard_non_preserving(&ctx, pre_shutdown_prefs.as_ref()).await;
     }
     Ok(())
 }
@@ -380,6 +389,7 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             ctx.auto_boot_cancelled.store(true, Ordering::Release);
             ctx.env_auto_boot_active.store(false, Ordering::Release);
             let _lifecycle = ctx.lifecycle_lock.lock().await;
+            let pre_down_prefs = ctx.state.lock().ok().map(|st| st.prefs.clone());
             {
                 let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
                 let snapshot = ctx.state.lock().ok().map(|st| {
@@ -413,8 +423,11 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                     }
                 }
             }
-            shutdown_device(ctx).await;
-            ctx.exit_guard.teardown();
+            if teardown_device_and_exit_guard_non_preserving(ctx, pre_down_prefs.as_ref()).await {
+                return IpcResponse::Error {
+                    message: "tailnet session stopped, but exit-node kill-switch rules could not be fully removed (host remains fail-closed)".to_string(),
+                };
+            }
             IpcResponse::Ok(Box::new(ResponsePayload::Message {
                 message: "keelscaled stopped tailnet session".to_string(),
             }))
@@ -1516,15 +1529,23 @@ async fn start_or_replace_device_with_prefs(
         }
         let auto_cancelled = ctx.auto_boot_cancelled.load(Ordering::Acquire);
         let shutting_down = *ctx.shutdown_rx.borrow() || auto_cancelled;
-        let standby_after_abort = ctx.state.lock().ok().and_then(|st| {
-            crate::daemon_exit_guard::standby_prefs_after_abort(
-                &ctx.args,
-                &st.prefs,
-                shutting_down,
-                auto_cancelled,
-                ctx.env_auto_boot_active.load(Ordering::Acquire),
-            )
-        });
+        let (pre_abort_prefs, standby_after_abort) = ctx
+            .state
+            .lock()
+            .ok()
+            .map(|st| {
+                (
+                    Some(st.prefs.clone()),
+                    crate::daemon_exit_guard::standby_prefs_after_abort(
+                        &ctx.args,
+                        &st.prefs,
+                        shutting_down,
+                        auto_cancelled,
+                        ctx.env_auto_boot_active.load(Ordering::Acquire),
+                    ),
+                )
+            })
+            .unwrap_or((None, None));
         if let Some(dev) = device {
             crate::daemon_exit_guard::configure_device_standby_on_shutdown(
                 &dev,
@@ -1559,8 +1580,21 @@ async fn start_or_replace_device_with_prefs(
                 ctx.exit_guard.disarm_handoff_to_running_device();
             }
         } else {
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
             ctx.exit_guard.teardown();
+            if ctx.exit_guard.has_active_killswitch() {
+                if pre_abort_prefs.as_ref().is_some_and(|p| {
+                    p.accept_dns
+                        && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p)
+                            .is_some()
+                }) {
+                    crate::daemon_exit_guard::reconcile_standby_dns(
+                        &ctx.args,
+                        pre_abort_prefs.as_ref(),
+                    );
+                }
+            } else {
+                crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+            }
         }
     }
 
@@ -2189,11 +2223,7 @@ fn spawn_key_persist_watcher(
     })
 }
 
-async fn shutdown_device(ctx: &Arc<DaemonCtx>) {
-    shutdown_device_preserving(ctx, None).await;
-}
-
-async fn shutdown_device_preserving(
+async fn shutdown_device_without_dns_reconcile(
     ctx: &Arc<DaemonCtx>,
     preserve_standby: Option<&PersistedPrefs>,
 ) {
@@ -2227,9 +2257,34 @@ async fn shutdown_device_preserving(
         if !clean {
             tracing::warn!("engine shutdown timed out after 5s");
         }
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
+    }
+}
+
+async fn shutdown_device_preserving(
+    ctx: &Arc<DaemonCtx>,
+    preserve_standby: Option<&PersistedPrefs>,
+) {
+    shutdown_device_without_dns_reconcile(ctx, preserve_standby).await;
+    crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
+}
+
+async fn teardown_device_and_exit_guard_non_preserving(
+    ctx: &Arc<DaemonCtx>,
+    fallback_prefs: Option<&PersistedPrefs>,
+) -> bool {
+    shutdown_device_without_dns_reconcile(ctx, None).await;
+    ctx.exit_guard.teardown();
+    if ctx.exit_guard.has_active_killswitch() {
+        if fallback_prefs.is_some_and(|p| {
+            p.accept_dns
+                && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
+        }) {
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, fallback_prefs);
+        }
+        true
     } else {
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
+        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+        false
     }
 }
 

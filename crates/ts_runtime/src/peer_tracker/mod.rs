@@ -184,6 +184,8 @@ impl EndpointDisco {
 pub struct PeerTracker {
     peer_db: PeerDb,
     seen_state_update: bool,
+    seen_live_state_update: bool,
+    has_live_peers: bool,
     pending_requests: Vec<Pending>,
     /// Latest peer snapshot, published on every netmap update so embedders can watch for peer
     /// changes ([`WatchNetmap`]).
@@ -337,6 +339,8 @@ impl Actor for PeerTracker {
             peer_db: PeerDb::default(),
             pending_requests: Default::default(),
             seen_state_update: false,
+            seen_live_state_update: false,
+            has_live_peers: true,
             peer_watch,
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
@@ -748,6 +752,8 @@ pub(crate) struct PeerState {
     /// applying the netmap, so the flag and the peer set land on the endpoints together. A snapshot
     /// published for some other reason (a disco-key switch, an expiry, a TKA eviction) carries the
     /// attribute's current value too, which is harmless — the push is idempotent.
+    /// Whether this snapshot originates from an unvalidated disk-cached netmap replay (`[H-10]`).
+    pub from_cache: bool,
     pub silent_disco: bool,
 }
 
@@ -771,6 +777,15 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         msg: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
+        // Track whether peers came strictly from cached netmap replay so `DirectManager` never
+        // dials UDP/STUN/relay on unvalidated cached endpoints before live control replies (`[H-10]`).
+        if msg.from_cache && !self.seen_live_state_update {
+            self.has_live_peers = false;
+        } else if !msg.from_cache {
+            self.seen_live_state_update = true;
+            self.has_live_peers = true;
+        }
+
         // Accumulate user profiles first — control sends them incrementally and a response may
         // carry profiles with no peer delta (or peers that reference a profile from an earlier
         // response), so this must happen before the no-peer-update early return below.
@@ -843,6 +858,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                         upserts: clock_expired_upserts,
                         deletions: HashSet::default(),
                         peers: Arc::new(self.peer_db.clone()),
+                        from_cache: !self.has_live_peers,
                         silent_disco: self.silent_disco(),
                     }))
                     .await
@@ -917,6 +933,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 upserts,
                 deletions,
                 peers: Arc::new(self.peer_db.clone()),
+                from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
             }))
             .await
@@ -951,6 +968,7 @@ impl Message<PeerDiscoKeyAdvertisement> for PeerTracker {
                 upserts: HashSet::from_iter([msg.peer]),
                 deletions: HashSet::default(),
                 peers: Arc::new(self.peer_db.clone()),
+                from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
             }))
             .await
@@ -983,6 +1001,7 @@ impl Message<DiscoKeyObserved> for PeerTracker {
                 upserts: HashSet::from_iter([msg.peer]),
                 deletions: HashSet::default(),
                 peers: Arc::new(self.peer_db.clone()),
+                from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
             }))
             .await
@@ -1034,6 +1053,7 @@ impl Message<ExpiryTimerFired> for PeerTracker {
                 upserts,
                 deletions: HashSet::default(),
                 peers: Arc::new(self.peer_db.clone()),
+                from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
             }))
             .await
@@ -1064,6 +1084,7 @@ impl Message<RepublishState> for PeerTracker {
                 upserts: HashSet::default(),
                 deletions: HashSet::default(),
                 peers: Arc::new(self.peer_db.clone()),
+                from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
             }))
             .await
@@ -1783,6 +1804,8 @@ impl PeerTracker {
         Self {
             peer_db: PeerDb::default(),
             seen_state_update: false,
+            seen_live_state_update: false,
+            has_live_peers: true,
             pending_requests: Vec::new(),
             peer_watch,
             user_profiles: HashMap::new(),
@@ -1820,6 +1843,7 @@ impl PeerTracker {
                     reply.send(
                         self.peer_db
                             .get_route(ip.into())
+                            .filter(|(_id, node)| !node.expired && !node.unsigned_peer_api_only)
                             .map(|(_id, node)| node.clone())
                             .collect(),
                     );

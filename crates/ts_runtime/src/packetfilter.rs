@@ -524,7 +524,13 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                     || (!self.had_named_grants && base_grants.is_some() && named_grants.is_empty());
             if self.grants_overflow_latched && !is_full_grant_reset {
                 // Keep lockdown latched until control sends a full reset (`"*": null`, or a
-                // base-only update when no named rulesets were ever present) (`[H-16]`).
+                // base-only update when no named rulesets were ever present) (`[H-16]`, `[M-05]`).
+                if !named_grants.is_empty() {
+                    self.had_named_grants = true;
+                }
+                if base_grants.as_ref().is_some_and(|v| !v.is_empty()) || !named_grants.is_empty() {
+                    self.ever_had_cap_grants = true;
+                }
                 self.cap_grants_state.clear();
                 self.grants_overflow_latched = true;
                 grants_changed = true;
@@ -652,6 +658,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                     let is_full_pf_reset = should_clear_pf
                         || (!self.had_named_pf && pf_ruleset.is_some() && pf_map.is_empty());
                     if self.pf_overflow_latched && !is_full_pf_reset {
+                        if !pf_map.is_empty() {
+                            self.had_named_pf = true;
+                        }
                         ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
                         self.pf_overflow_latched = true;
                     } else {
@@ -1727,5 +1736,76 @@ mod unlocked_node_tests {
         filter_rx.changed().await.unwrap();
         assert!(!filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
         assert!(!*health_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn m05_latched_overflow_drop_records_named_pf_and_grants() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env =
+            crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, forwarder_cfg());
+        let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
+        let (filter_tx, mut filter_rx) = watch::channel(None);
+        let (health_tx, _health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
+        let mut self_node = peer(1, false);
+        self_node.addresses = vec!["100.64.0.1/32".parse().unwrap()];
+        self_node.tailnet_address.ipv4 = "100.64.0.1/32".parse().unwrap();
+
+        // Trigger base-only overflow lockdown (neither named pf nor named grants seen yet).
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                node: Some(self_node),
+                peer_update: Some(ts_control::PeerUpdate::Full(vec![peer(10, false)])),
+                packetfilter_overflow: true,
+                overflow_had_named_filters: false,
+                packetfilter: Some((None, Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+
+        // While latched, deliver a named packetfilter ruleset (dropped by latch); it must set
+        // `had_named_pf = true` so a subsequent base-only update cannot clear lockdown.
+        let mut named = BTreeMap::new();
+        named.insert(
+            "ruleset-a".to_owned(),
+            Some(vec![tcp_rule("100.64.0.10/32")]),
+        );
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((None, named)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        // Sync by querying an unrelated message or checking latest watch value after mailbox drain.
+        let mut clear_map = BTreeMap::new();
+        clear_map.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            filter_rx.borrow().as_ref().unwrap().0.is_lockdown(),
+            "base-only update after dropped named ruleset must keep lockdown latched"
+        );
+        // Full `"*": null` reset clears lockdown.
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), clear_map)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        assert!(!filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
     }
 }

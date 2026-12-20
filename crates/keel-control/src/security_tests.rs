@@ -1998,3 +1998,74 @@ fn h04_short_dynamic_dwell_charges_and_idle_buckets_stay_bounded() {
     }
     assert!(limiter.tracked_machine_count() <= super::admission::MAX_IDLE_DWELL_ENTRIES + 1);
 }
+
+#[test]
+fn h01_sub_3ms_dwell_refill_zero_gate_lru_and_post_disconnect_charge() {
+    use super::admission::{
+        ConnAuthTracker, ConnectionPools, EvictingStagePool, HandshakeRateLimiter,
+        MachineSessionLimiter,
+    };
+    use super::state::PreflightAuth;
+
+    let limiter = Arc::new(MachineSessionLimiter::new(2, 4));
+    let mk_exhaust = ts_keys::MachinePrivateKey::random().public_key();
+    let (tx, rx) = watch::channel(false);
+    let guard = limiter
+        .try_reserve(mk_exhaust)
+        .unwrap()
+        .activate(PreflightAuth::Dynamic, tx);
+
+    // Exhaust the 4s dwell budget deep into negative debt (`-4_000ms`) so the 4,128-entry loop
+    // cannot refill it back above zero mid-test.
+    assert!(limiter.record_dynamic_body_dwell(&mk_exhaust, Duration::from_millis(8_000)));
+    assert!(*rx.borrow());
+    // Zero/negative budget must reject both dynamic body slots and fresh reservations.
+    assert!(!limiter.try_take_dynamic_body_slot(&mk_exhaust));
+    assert!(!limiter.has_dynamic_dwell_budget(&mk_exhaust));
+    drop(guard);
+
+    // Fill idle entries past `MAX_IDLE_DWELL_ENTRIES` with full-budget machines and verify the
+    // penalized `<= 0`-budget machine is retained over full-budget idle victims.
+    for i in 0..(super::admission::MAX_IDLE_DWELL_ENTRIES + 32) {
+        let mut bytes = [0xAAu8; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let m = ts_keys::MachinePublicKey::from(bytes);
+        let (t, _r) = watch::channel(false);
+        let g = limiter
+            .try_reserve(m)
+            .unwrap()
+            .activate(PreflightAuth::Dynamic, t);
+        limiter.record_dynamic_body_dwell(&m, Duration::from_millis(1));
+        drop(g);
+    }
+    assert!(
+        !limiter.has_dynamic_dwell_budget(&mk_exhaust),
+        "penalized dynamic machine must not be evicted ahead of nearly-full idle victims"
+    );
+
+    // Post-disconnect `record_authed_body_dwell` must still charge the dynamic machine via
+    // immutable `committed_tier`.
+    let pools = ConnectionPools::new();
+    let stage = Arc::new(EvictingStagePool::new(4, 4, "h01-stage"));
+    let ip_lim = Arc::new(HandshakeRateLimiter::new(4, "h01-ip"));
+    let (slot_guard, _srx) = stage
+        .try_acquire("198.51.100.10".parse().unwrap(), &ip_lim)
+        .unwrap();
+    let mk_disc = ts_keys::MachinePrivateKey::random().public_key();
+    let (ctx_tx, _ctx_rx) = watch::channel(false);
+    let tracker = ConnAuthTracker::new(
+        "198.51.100.10".parse().unwrap(),
+        mk_disc,
+        slot_guard,
+        ctx_tx,
+        &pools,
+    );
+    let res = tracker.try_reserve(PreflightAuth::Dynamic).unwrap();
+    assert!(tracker.commit(res));
+    tracker.close_on_disconnect();
+    tracker.record_authed_body_dwell(Duration::from_millis(4_500));
+    assert!(
+        !pools.machine_limiter.has_dynamic_dwell_budget(&mk_disc),
+        "dynamic dwell must still be charged after close_on_disconnect()"
+    );
+}

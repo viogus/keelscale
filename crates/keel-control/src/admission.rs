@@ -656,11 +656,15 @@ impl EvictingStagePool {
     }
 }
 
+const MAX_DWELL_BUDGET_US: i64 = (MAX_AUTHED_BODY_DWELL_BUDGET_MS * 1_000) as i64;
+const MIN_DWELL_DEBT_US: i64 = -2 * MAX_DWELL_BUDGET_US;
+
 struct MachineSlotState {
     inflight_total: usize,
     dynamic_body_inflight: usize,
-    dwell_budget_ms: u64,
+    dwell_budget_us: i64,
     dwell_last: Instant,
+    idle_since: Instant,
     active_slots: BTreeMap<u64, (PreflightAuth, watch::Sender<bool>)>,
 }
 
@@ -672,15 +676,30 @@ impl MachineSlotState {
     }
 
     fn refill_dwell(&mut self, now: Instant) {
-        let since_ms = u64::try_from(now.saturating_duration_since(self.dwell_last).as_millis())
-            .unwrap_or(60_000)
-            .min(60_000);
-        self.dwell_last = now;
-        let refill = since_ms.saturating_mul(AUTHED_BODY_DWELL_REFILL_MS_PER_SEC) / 1_000;
-        self.dwell_budget_ms = self
-            .dwell_budget_ms
-            .saturating_add(refill)
-            .min(MAX_AUTHED_BODY_DWELL_BUDGET_MS);
+        if self.dwell_budget_us >= MAX_DWELL_BUDGET_US {
+            self.dwell_budget_us = MAX_DWELL_BUDGET_US;
+            self.dwell_last = now;
+            return;
+        }
+        let since_us = u64::try_from(now.saturating_duration_since(self.dwell_last).as_micros())
+            .unwrap_or(60_000_000)
+            .min(60_000_000);
+        let refill_us = since_us.saturating_mul(AUTHED_BODY_DWELL_REFILL_MS_PER_SEC) / 1_000;
+        if refill_us == 0 {
+            return;
+        }
+        let next = self
+            .dwell_budget_us
+            .saturating_add(i64::try_from(refill_us).unwrap_or(MAX_DWELL_BUDGET_US))
+            .min(MAX_DWELL_BUDGET_US);
+        if next >= MAX_DWELL_BUDGET_US {
+            self.dwell_last = now;
+        } else {
+            let consumed_us =
+                (refill_us.saturating_mul(1_000)) / AUTHED_BODY_DWELL_REFILL_MS_PER_SEC;
+            self.dwell_last += Duration::from_micros(consumed_us);
+        }
+        self.dwell_budget_us = next;
     }
 
     fn should_prune_when_idle(&mut self, now: Instant) -> bool {
@@ -688,7 +707,7 @@ impl MachineSlotState {
             return false;
         }
         self.refill_dwell(now);
-        self.dwell_budget_ms >= MAX_AUTHED_BODY_DWELL_BUDGET_MS
+        self.dwell_budget_us >= MAX_DWELL_BUDGET_US
     }
 }
 
@@ -702,19 +721,20 @@ fn prune_idle_dwell_entries(
         return;
     }
     let to_drop = idle_count - MAX_IDLE_DWELL_ENTRIES;
-    let mut victims: Vec<(Instant, MachinePublicKey)> = by_machine
+    let mut victims: Vec<(std::cmp::Reverse<i64>, Instant, MachinePublicKey)> = by_machine
         .iter()
         .filter(|(_, st)| st.is_idle())
-        .map(|(mk, st)| (st.dwell_last, *mk))
+        .map(|(mk, st)| (std::cmp::Reverse(st.dwell_budget_us), st.idle_since, *mk))
         .collect();
-    victims.sort_by_key(|(ts, _)| *ts);
-    for (_, mk) in victims.into_iter().take(to_drop) {
+    victims.sort_by_key(|(budget, idle_since, _)| (*budget, *idle_since));
+    for (_, _, mk) in victims.into_iter().take(to_drop) {
         by_machine.remove(&mk);
     }
 }
 
 struct MachineLimiterInner {
     next_id: u64,
+    last_idle_prune: Instant,
     by_machine: HashMap<MachinePublicKey, MachineSlotState>,
 }
 
@@ -743,15 +763,23 @@ impl Drop for MachineReservation {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+        let (remove, became_idle) = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            st.should_prune_when_idle(now)
+            let idle = st.is_idle();
+            if idle {
+                st.idle_since = now;
+            }
+            (st.should_prune_when_idle(now), idle)
         } else {
-            false
+            (false, false)
         };
         if remove {
             g.by_machine.remove(&self.machine_key);
-        } else {
+        } else if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES
+            || (became_idle
+                && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
+        {
+            g.last_idle_prune = now;
             prune_idle_dwell_entries(&mut g.by_machine, now);
         }
     }
@@ -771,16 +799,24 @@ impl Drop for MachineSessionGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+        let (remove, became_idle) = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
             st.active_slots.remove(&self.slot_id);
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            st.should_prune_when_idle(now)
+            let idle = st.is_idle();
+            if idle {
+                st.idle_since = now;
+            }
+            (st.should_prune_when_idle(now), idle)
         } else {
-            false
+            (false, false)
         };
         if remove {
             g.by_machine.remove(&self.machine_key);
-        } else {
+        } else if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES
+            || (became_idle
+                && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
+        {
+            g.last_idle_prune = now;
             prune_idle_dwell_entries(&mut g.by_machine, now);
         }
     }
@@ -793,6 +829,7 @@ impl MachineSessionLimiter {
             hard_max_inflight: hard_max_inflight.max(max_active).max(1),
             inner: Mutex::new(MachineLimiterInner {
                 next_id: 1,
+                last_idle_prune: Instant::now(),
                 by_machine: HashMap::new(),
             }),
         }
@@ -807,7 +844,21 @@ impl MachineSessionLimiter {
             .len()
     }
 
+    pub(crate) fn has_dynamic_dwell_budget(&self, machine_key: &MachinePublicKey) -> bool {
+        let now = Instant::now();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(st) = g.by_machine.get_mut(machine_key) else {
+            return true;
+        };
+        st.refill_dwell(now);
+        st.dwell_budget_us > 0
+    }
+
     pub(crate) fn try_take_dynamic_body_slot(&self, machine_key: &MachinePublicKey) -> bool {
+        let now = Instant::now();
         let mut g = self
             .inner
             .lock()
@@ -815,7 +866,10 @@ impl MachineSessionLimiter {
         let Some(st) = g.by_machine.get_mut(machine_key) else {
             return false;
         };
-        if st.dynamic_body_inflight >= MAX_AUTHED_BODY_INFLIGHT_PER_DYNAMIC_MACHINE {
+        st.refill_dwell(now);
+        if st.dwell_budget_us <= 0
+            || st.dynamic_body_inflight >= MAX_AUTHED_BODY_INFLIGHT_PER_DYNAMIC_MACHINE
+        {
             return false;
         }
         st.dynamic_body_inflight += 1;
@@ -828,46 +882,73 @@ impl MachineSessionLimiter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remove = if let Some(st) = g.by_machine.get_mut(machine_key) {
+        let (remove, became_idle) = if let Some(st) = g.by_machine.get_mut(machine_key) {
             st.dynamic_body_inflight = st.dynamic_body_inflight.saturating_sub(1);
-            st.should_prune_when_idle(now)
+            let idle = st.is_idle();
+            if idle {
+                st.idle_since = now;
+            }
+            (st.should_prune_when_idle(now), idle)
         } else {
-            false
+            (false, false)
         };
         if remove {
             g.by_machine.remove(machine_key);
-        } else {
+        } else if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES
+            || (became_idle
+                && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
+        {
+            g.last_idle_prune = now;
             prune_idle_dwell_entries(&mut g.by_machine, now);
         }
     }
 
-    /// Charge body-read elapsed time to a dynamic machine's dwell bucket (`[H-04]`).
+    /// Charge body-read elapsed time to a dynamic machine's dwell bucket (`[H-04]`, `[H-01]`).
     /// Returns `true` (and cancels the machine's active sessions) if cumulative slow-body dwell
-    /// exceeds [`MAX_AUTHED_BODY_DWELL_BUDGET_MS`].
+    /// pushes the machine's signed dwell budget below zero.
     pub(crate) fn record_dynamic_body_dwell(
         &self,
         machine_key: &MachinePublicKey,
         elapsed: Duration,
     ) -> bool {
-        let charge_ms = u64::try_from(elapsed.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
+        let charge_us =
+            i64::try_from(elapsed.as_micros().max(1_000)).unwrap_or(MAX_DWELL_BUDGET_US * 2);
         let now = Instant::now();
         let cancels: Vec<watch::Sender<bool>> = {
             let mut g = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(st) = g.by_machine.get_mut(machine_key) else {
-                return false;
-            };
+            let st = g
+                .by_machine
+                .entry(*machine_key)
+                .or_insert_with(|| MachineSlotState {
+                    inflight_total: 0,
+                    dynamic_body_inflight: 0,
+                    dwell_budget_us: MAX_DWELL_BUDGET_US,
+                    dwell_last: now,
+                    idle_since: now,
+                    active_slots: BTreeMap::new(),
+                });
             st.refill_dwell(now);
-            if st.dwell_budget_ms >= charge_ms {
-                st.dwell_budget_ms -= charge_ms;
+            st.dwell_budget_us = (st.dwell_budget_us - charge_us).max(MIN_DWELL_DEBT_US);
+            if st.is_idle() {
+                st.idle_since = now;
+            }
+            let exceeded = st.dwell_budget_us < 0;
+            let active_cancels = if exceeded {
+                st.active_slots.values().map(|(_, tx)| tx.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES {
+                g.last_idle_prune = now;
+                prune_idle_dwell_entries(&mut g.by_machine, now);
+            }
+            if !exceeded {
                 return false;
             }
-            st.dwell_budget_ms = 0;
-            st.active_slots.values().map(|(_, tx)| tx.clone()).collect()
+            active_cancels
         };
         for tx in cancels {
             tx.send_replace(true);
@@ -911,14 +992,16 @@ impl MachineSessionLimiter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
         let st = g
             .by_machine
             .entry(machine_key)
             .or_insert_with(|| MachineSlotState {
                 inflight_total: 0,
                 dynamic_body_inflight: 0,
-                dwell_budget_ms: MAX_AUTHED_BODY_DWELL_BUDGET_MS,
-                dwell_last: Instant::now(),
+                dwell_budget_us: MAX_DWELL_BUDGET_US,
+                dwell_last: now,
+                idle_since: now,
                 active_slots: BTreeMap::new(),
             });
         if st.inflight_total >= self.hard_max_inflight {
@@ -1089,6 +1172,7 @@ pub(crate) struct ConnAuthTracker {
     peer_ip: IpAddr,
     client_machine_key: MachinePublicKey,
     authed: AtomicBool,
+    committed_tier: AtomicU8,
     authed_cancel_tx: watch::Sender<bool>,
     authed_body_timeouts: AtomicU8,
     authed_body_inflight: AtomicU8,
@@ -1211,6 +1295,7 @@ impl ConnAuthTracker {
             peer_ip,
             client_machine_key,
             authed: AtomicBool::new(false),
+            committed_tier: AtomicU8::new(0),
             authed_cancel_tx,
             authed_body_timeouts: AtomicU8::new(0),
             authed_body_inflight: AtomicU8::new(0),
@@ -1274,17 +1359,7 @@ impl ConnAuthTracker {
         if !self.is_authed() {
             return;
         }
-        let is_dynamic = matches!(
-            self.gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .stage,
-            ConnPermitStage::Authed {
-                tier: PreflightAuth::Dynamic,
-                ..
-            }
-        );
-        if is_dynamic
+        if self.committed_tier.load(Ordering::Acquire) == 2
             && self
                 .machine_limiter
                 .record_dynamic_body_dwell(&self.client_machine_key, elapsed)
@@ -1529,6 +1604,15 @@ impl ConnAuthTracker {
         let dynamic_permit = match tier {
             PreflightAuth::Static => None,
             PreflightAuth::Dynamic => {
+                if !self
+                    .machine_limiter
+                    .has_dynamic_dwell_budget(&self.client_machine_key)
+                {
+                    tracing::warn!(
+                        "dynamic authenticated Noise HTTP/2 machine dwell budget exhausted"
+                    );
+                    return None;
+                }
                 let Ok(p) = Arc::clone(&self.dynamic_session_sem).try_acquire_owned() else {
                     tracing::warn!(
                         "dynamic authenticated Noise HTTP/2 session cap reached (static reserve preserved)"
@@ -1573,6 +1657,11 @@ impl ConnAuthTracker {
                     machine_res,
                 } = reservation
                 {
+                    let tier_code = match tier {
+                        PreflightAuth::Static => 1,
+                        PreflightAuth::Dynamic => 2,
+                    };
+                    self.committed_tier.store(tier_code, Ordering::Release);
                     let machine_guard = machine_res.activate(tier, self.authed_cancel_tx.clone());
                     g.stage = ConnPermitStage::Authed {
                         tier,

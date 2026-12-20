@@ -1089,6 +1089,13 @@ impl RelayPaths {
         self.by_peer.remove(peer);
     }
 
+    /// Drop every peer-relay path and reverse address mapping (`[H-05]`).
+    pub(crate) fn clear(&mut self) {
+        self.by_peer.clear();
+        self.by_addr_vni.clear();
+        self.incumbent_slot.clear();
+    }
+
     /// Every peer key currently tracked in `by_peer`.
     pub(crate) fn peers(&self) -> Vec<DiscoPublicKey> {
         self.by_peer.keys().copied().collect()

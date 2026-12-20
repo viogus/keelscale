@@ -2380,3 +2380,63 @@ async fn m05_live_to_expired_rehomes_unique_indices_and_clears_routes() {
         "expired peer must be removed from route_idx"
     );
 }
+
+#[tokio::test]
+async fn m06_h10_live_to_live_rehome_and_from_cache_flag() {
+    let mut db = PeerDb::default();
+    let mut live_a = peer_node("dup-host", [51u8; 32]);
+    live_a.id = 200;
+    live_a.stable_id = StableNodeId("a-live-2".to_string());
+    let mut live_b = live_a.clone();
+    live_b.stable_id = StableNodeId("b-live-2".to_string());
+    live_b.id = 201;
+    let id_a = db.upsert(&live_a);
+    let id_b = db.upsert(&live_b);
+    assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_b));
+
+    // Mutating B's hostname while keeping B live must re-home `dup-host` back to live sibling A.
+    live_b.hostname = "renamed-host".to_string();
+    db.upsert(&live_b);
+    assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_a));
+    assert_eq!(db.get(&"renamed-host").map(|(id, _)| id), Some(id_b));
+
+    // `[H-10]`: cached replay publishes `from_cache: true`, cleared once a live update arrives.
+    use crate::actor::Spawn as _;
+    struct FromCacheTap(Arc<std::sync::Mutex<Vec<bool>>>);
+    impl Actor for FromCacheTap {
+        type Args = Arc<std::sync::Mutex<Vec<bool>>>;
+        type Error = Error;
+        async fn on_start(s: Self::Args, _r: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(s))
+        }
+    }
+    impl Message<Arc<PeerState>> for FromCacheTap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _c: &mut Context<Self, Self::Reply>) {
+            self.0.lock().expect("tap").push(m.from_cache);
+        }
+    }
+    let env = test_env();
+    let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+    let tap = FromCacheTap::spawn(seen.clone());
+    let tracker = PeerTracker::spawn(env.clone());
+    env.subscribe::<Arc<PeerState>>(&tap).await.unwrap();
+    drop(tracker.ask(AllPeers).await.unwrap());
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![live_a.clone()])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 1).await;
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![live_a])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(*seen.lock().unwrap(), vec![true, false]);
+}

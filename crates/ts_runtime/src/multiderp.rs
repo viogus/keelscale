@@ -31,7 +31,10 @@ use ts_transport::{
 use crate::{
     Env, Error,
     actor::{Actor, ActorRef, Context, DelegatedReply, Message, SendError},
-    dataplane::{DataplaneActor, NewUnderlayTransport, UnderlayFromDataplane, UnderlayToDataplane},
+    dataplane::{
+        DataplaneActor, NewAuthenticatedUnderlayTransport, UnderlayFromDataplane,
+        UnderlayToDataplane,
+    },
     derp_latency::DerpLatencyMeasurement,
     peer_tracker::{PeerDb, PeerState},
 };
@@ -156,7 +159,11 @@ impl Multiderp {
         let (region_tx, mut region_rx) = watch::channel(region);
         let mut node_key_rx = self.env.watch_node_keys();
 
-        let (transport_id, mut up, down) = match self.dataplane.ask(NewUnderlayTransport).await {
+        let (transport_id, mut up, down) = match self
+            .dataplane
+            .ask(NewAuthenticatedUnderlayTransport)
+            .await
+        {
             Ok(val) => val,
             Err(SendError::ActorNotRunning(..) | SendError::ActorStopped) => {
                 if !*shutdown.borrow() {

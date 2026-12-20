@@ -235,6 +235,9 @@ impl ExitNodeSelector {
                 .min()
                 .cloned();
         }
+        if matches!(self, ExitNodeSelector::Ip(ip) if ip.is_unspecified()) {
+            return None;
+        }
         peers
             .filter(|node| !node.expired && !node.unsigned_peer_api_only)
             .filter(|node| match self {
@@ -1141,6 +1144,9 @@ pub struct TailnetAddress {
 impl TailnetAddress {
     /// Report whether `addr` matches either address in this [`TailnetAddress`].
     pub fn contains(&self, addr: IpAddr) -> bool {
+        if addr.is_unspecified() {
+            return false;
+        }
         match addr {
             IpAddr::V4(a) => self.ipv4.addr() == a,
             IpAddr::V6(a) => self.ipv6.addr() == a,
@@ -1247,7 +1253,19 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             }
             (safe_v4, safe_v6, Some(clamped))
         } else {
-            (ipv4, ipv6, None)
+            // Require host prefixes and reject unspecified addresses even on signed peers so
+            // `TailnetAddress` / `PeerDb::ip_idx` never index a subnet or `0.0.0.0`/`::` (`[H-09]`).
+            let safe_v4 = if ipv4.prefix_len() == 32 && !ipv4.addr().is_unspecified() {
+                ipv4
+            } else {
+                UNSPEC_V4
+            };
+            let safe_v6 = if ipv6.prefix_len() == 128 && !ipv6.addr().is_unspecified() {
+                ipv6
+            } else {
+                UNSPEC_V6
+            };
+            (safe_v4, safe_v6, None)
         };
 
         let (addresses, accepted_routes) = if let Some(clamped) = unsigned_clamped_addrs {

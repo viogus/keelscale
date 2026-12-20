@@ -91,22 +91,13 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
         let routes = routes.borrow().clone();
         let dialer = dialer.clone();
         let accepted_flows = accepted_flows.clone();
-        let live_guard = live_flows.as_ref().map(|c| {
-            struct LiveFlowGuard(Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for LiveFlowGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            LiveFlowGuard(Arc::clone(c))
-        });
+        let live_flows = live_flows.clone();
         tokio::spawn(async move {
-            // Hold permits and live-flow guard for the whole splice lifetime; released on drop.
+            // Hold permits for the whole splice lifetime; live-flow gauge increments strictly after
+            // `dial_tcp` succeeds (`[M-07]`).
             let _permit = permit;
             let _global = global_permit;
-            let _live_guard = live_guard;
-            splice_one(overlay, routes, dialer, accepted_flows).await;
+            splice_one(overlay, routes, dialer, accepted_flows, live_flows).await;
         });
     }
 }
@@ -117,6 +108,7 @@ async fn splice_one<D: RealDialer>(
     routes: RouteTable,
     dialer: Arc<D>,
     accepted_flows: Option<Arc<std::sync::atomic::AtomicU64>>,
+    live_flows: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) {
     // The original packet destination, captured under any-IP acceptance. This is what the peer
     // intended to reach, and what we must dial.
@@ -145,6 +137,16 @@ async fn splice_one<D: RealDialer>(
             return;
         }
     };
+    struct LiveFlowGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for LiveFlowGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _live_guard = live_flows.map(|c| {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LiveFlowGuard(c)
+    });
     if let Some(cnt) = accepted_flows {
         cnt.fetch_add(1, std::sync::atomic::Ordering::Release);
     }

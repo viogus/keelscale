@@ -1610,7 +1610,10 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         } else {
             TeardownRuleOutcome::Clean
         };
-        let v4_stuck = matches!(v4_outcome, TeardownRuleOutcome::Stuck);
+        let v4_stuck = matches!(
+            v4_outcome,
+            TeardownRuleOutcome::Stuck | TeardownRuleOutcome::UnknownNoFallback
+        );
         if !v4_stuck {
             self.rules_v4_installed = false;
             self.rules_v4_suppress_main = None;
@@ -2256,8 +2259,13 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             return true;
         }
         for family in [IpFamily::V4, IpFamily::V6] {
-            let Ok(RuleDump::Supported(rules)) = self.backend.list_rules(family) else {
+            if family == IpFamily::V6 && !self.probe.kernel_ipv6_enabled() {
                 continue;
+            }
+            let rules = match self.backend.list_rules(family) {
+                Ok(RuleDump::Supported(rules)) => rules,
+                Ok(RuleDump::Unsupported) => continue,
+                Err(_) => return true,
             };
             let [s5267, _, s5265, _, _, _] = ordered_rule_specs(family);
             if rules.iter().any(|r| r.matches(&s5267)) {

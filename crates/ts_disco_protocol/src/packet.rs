@@ -212,6 +212,9 @@ impl Packet<Plaintext> {
         receiver: &DiscoPublicKey,
         nonce: [u8; Header::NONCE_LEN],
     ) -> Result<&mut Packet<Encrypted>, Error> {
+        if !ts_keys::is_contributory_x25519_public(&receiver.to_bytes()) {
+            return Err(Error::CryptoFailed);
+        }
         let bx = crypto_box::SalsaBox::new(&receiver.into(), &secret.into());
         self.encrypt_in_place_with_box(secret.public_key(), &bx, nonce)
     }
@@ -533,7 +536,41 @@ impl Packet<Encrypted> {
         &mut self,
         secret: &DiscoPrivateKey,
     ) -> Result<&mut Packet<Plaintext>, Error> {
+        if !ts_keys::is_contributory_x25519_public(&self.header.sender_pub.to_bytes()) {
+            return Err(Error::CryptoFailed);
+        }
         let bx = crypto_box::SalsaBox::new(&self.header.sender_pub.into(), &secret.into());
         self.decrypt_in_place_with_box(&bx)
+    }
+}
+
+#[cfg(test)]
+mod h04_tests {
+    use super::*;
+
+    #[test]
+    fn h04_non_contributory_x25519_keys_rejected_in_encrypt_and_decrypt() {
+        let secret = DiscoPrivateKey::random();
+        let zero_pub = DiscoPublicKey::from([0u8; 32]);
+        let mut buf = [0u8; 256];
+        let pkt =
+            Packet::<Plaintext>::init_raw_message(&mut buf, MessageType::Ping, |_| {}).unwrap();
+        assert!(matches!(
+            pkt.encrypt_in_place(&secret, &zero_pub, [2u8; 24]),
+            Err(Error::CryptoFailed)
+        ));
+
+        let mut enc_buf = [0u8; 256];
+        let peer = DiscoPrivateKey::random();
+        let enc_pkt =
+            Packet::<Plaintext>::init_raw_message(&mut enc_buf, MessageType::Ping, |_| {}).unwrap();
+        let enc = enc_pkt
+            .encrypt_in_place(&secret, &peer.public_key(), [3u8; 24])
+            .unwrap();
+        enc.header.sender_pub = zero_pub;
+        assert!(matches!(
+            enc.decrypt_in_place(&peer),
+            Err(Error::CryptoFailed)
+        ));
     }
 }

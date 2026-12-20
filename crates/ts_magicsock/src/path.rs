@@ -616,6 +616,13 @@ impl PeerPaths {
             .is_some_and(|c| c.source == CandidateSource::Netmap)
     }
 
+    /// Whether `addr` is currently tracked as an authenticated DERP `CallMeMaybe` candidate (`[M-04]`).
+    pub(crate) fn has_call_me_maybe_candidate(&self, addr: SocketAddr) -> bool {
+        self.candidates
+            .get(&addr)
+            .is_some_and(|c| c.source == CandidateSource::CallMeMaybe)
+    }
+
     /// Whether `addr` is backed by control-plane netmap authority OR a `Pong`-confirmed direct UDP
     /// path (excluding unverified `CallMeMaybe` and `InboundPing` claims, `[H-06]`, `[M-04]`).
     pub fn has_verified_or_netmap_candidate(&self, addr: SocketAddr) -> bool {

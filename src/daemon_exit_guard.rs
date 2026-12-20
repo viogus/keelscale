@@ -121,8 +121,12 @@ pub(crate) fn try_reconcile_standby_dns(
     let keep_standby_dns = cfg!(any(target_os = "linux", target_os = "freebsd"))
         && prefs.is_some_and(|p| p.accept_dns && standby_exit_host_routes(args, p).is_some());
     if cfg!(target_os = "freebsd") && ts_host_net::freebsd_resolvconf_available() {
-        return ts_host_net::set_freebsd_standby_resolvconf(keep_standby_dns)
+        let res = ts_host_net::set_freebsd_standby_resolvconf(keep_standby_dns)
             .map_err(|e| std::io::Error::other(e.to_string()));
+        if !keep_standby_dns {
+            drop(crate::resolv::restore_dns(&args.state_dir));
+        }
+        return res;
     }
     if keep_standby_dns {
         crate::resolv::apply_standby_exit_dns(&args.state_dir)

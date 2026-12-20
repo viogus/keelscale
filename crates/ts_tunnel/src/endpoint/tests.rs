@@ -2,6 +2,7 @@ use std::time::Duration as StdDuration;
 
 use zerocopy::TryFromBytes;
 
+use super::load::{UNDER_LOAD_INITIATIONS, UNDER_LOAD_WINDOW};
 use super::*;
 use crate::{config::PeerConfig, session::ReceiveSession};
 
@@ -2903,14 +2904,12 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
         .remove(&b_peer)
         .expect("B response");
 
-    // Flood A with 140 forged `HandshakeResponse` packets targeting A's active initiated session ID
-    // (corrupting the encrypted empty tag so `finish()` would fail if reached, while keeping header
-    // + receiver_id intact): this must cap synchronous crypto per batch (`<= 16`) AND trip
-    // `HandshakeLoad::under_load` (`>= 128` arrivals).
+    // Single peer's 140 forged `HandshakeResponse` packets must NOT trip global `under_load`
+    // (cookie rejections never feed `HandshakeLoad::record_initiation`, `[H-06]`), while per-peer
+    // `!has_bad_resp_token` still challenges `a_peer`'s un-cookied `genuine_resp` with `CookieReply`.
     let mut forged = genuine_resp[0].clone();
     {
         let bytes = forged.as_mut();
-        // Flip a byte inside `empty` (offset 44..60) and recompute `mac1` via B's MACGenerator for A.
         bytes[48] ^= 0xFF;
     }
     let mac_gen_for_a = MACSender::new(&a_static.public);
@@ -2925,24 +2924,54 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
         );
     }
     assert!(
-        a_ep.state.load.under_load(Instant::now()),
-        "HandshakeResponse flood must trip HandshakeLoad::under_load"
+        !a_ep.state.load.under_load(Instant::now()),
+        "single peer's forged HandshakeResponse flood must not trip global HandshakeLoad::under_load"
     );
 
-    // While `a_ep` is under load, an attributed `HandshakeResponse` with valid `mac1` and missing
-    // `mac2` must be answered with a 64-byte `CookieReply` (type 3) BEFORE running X25519!
-    let under_load_res = a_ep.recv_from(Some(a_peer), genuine_resp);
-    assert!(
-        under_load_res.sessions_established.is_empty(),
-        "un-cookied HandshakeResponse under load must require mac2 before completing X25519"
-    );
-    let replies = under_load_res
+    let per_peer_res = a_ep.recv_from(Some(a_peer), genuine_resp.clone());
+    assert!(per_peer_res.sessions_established.is_empty());
+    let replies = per_peer_res
         .to_peers
         .get(&a_peer)
-        .expect("under-load HandshakeResponse must emit CookieReply");
+        .expect("exhausted peer HandshakeResponse must emit CookieReply");
     assert_eq!(replies.len(), 1);
     assert!(matches!(
         Message::try_from(replies[0].as_ref()),
+        Ok(Message::CookieReply(_))
+    ));
+
+    // Across 9 distinct peers sending 16 admitted forged responses each (9 * 16 = 144 >= 128),
+    // global `HandshakeLoad::under_load` trips and challenges un-cookied responses from fresh peers.
+    for idx in 10..18u32 {
+        let pid = PeerId(idx);
+        let kp = NodeKeyPair::new();
+        a_ep.upsert_peer(
+            pid,
+            PeerConfig {
+                key: kp.public,
+                psk: rand::random::<crate::config::Psk>(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        let mut p_batch = Vec::with_capacity(16);
+        for _ in 0..16 {
+            p_batch.push(forged.clone());
+        }
+        drop(a_ep.recv_from(Some(pid), p_batch));
+    }
+    assert!(
+        a_ep.state.load.under_load(Instant::now()),
+        "multi-peer admitted HandshakeResponse DH flood must trip HandshakeLoad::under_load"
+    );
+    let under_load_res = a_ep.recv_from(Some(PeerId(10)), genuine_resp);
+    assert!(under_load_res.sessions_established.is_empty());
+    let ul_replies = under_load_res
+        .to_peers
+        .get(&PeerId(10))
+        .expect("under-load HandshakeResponse must emit CookieReply");
+    assert_eq!(ul_replies.len(), 1);
+    assert!(matches!(
+        Message::try_from(ul_replies[0].as_ref()),
         Ok(Message::CookieReply(_))
     ));
 }
@@ -2993,13 +3022,28 @@ fn h02_responder_consumes_cookie_reply_for_challenged_handshake_response() {
         "first response has no mac2 before any cookie"
     );
 
-    // Put initiator A under load using valid-`mac1` dummy initiations targeting A across batches
-    // (batch-overflow drops past `MAX_HANDSHAKES_PER_RECV_BATCH = 16` do not inflate load, `[M-08]`).
-    let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS)
+    // Put initiator A under load using valid-`mac1` initiations across 9 distinct peers
+    // (`9 * 16 = 144 >= 128` admitted DHs), since `[H-06]` prevents a single peer's CookieReply
+    // rejections from inflating global `HandshakeLoad::under_load`.
+    let flood: Vec<PacketMut> = (0..16)
         .map(|i| mac1_flood_initiation(i, a_static.public))
         .collect();
-    for chunk in flood.chunks(16) {
-        drop(a_ep.recv_from(Some(a_peer), chunk.to_vec()));
+    drop(a_ep.recv_from(Some(a_peer), flood));
+    for idx in 10..18u32 {
+        let pid = PeerId(idx);
+        let kp = NodeKeyPair::new();
+        a_ep.upsert_peer(
+            pid,
+            PeerConfig {
+                key: kp.public,
+                psk: rand::random::<crate::config::Psk>(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        let p_flood: Vec<PacketMut> = (0..16)
+            .map(|i| mac1_flood_initiation(idx * 100 + i, a_static.public))
+            .collect();
+        drop(a_ep.recv_from(Some(pid), p_flood));
     }
     assert!(a_ep.state.load.under_load(Instant::now()));
 
@@ -3127,7 +3171,7 @@ fn h05_cross_peer_bad_init_throttles_origin_without_starving_victim() {
             .peers
             .get_mut(&r_peer_m)
             .unwrap()
-            .has_bad_init_token(false, Instant::now()),
+            .has_bad_init_token(false, false, Instant::now()),
         "malicious origin M must exhaust its unverified bad-init bucket"
     );
 
@@ -3249,14 +3293,14 @@ fn h03_m07_cross_peer_bad_resp_cookie_reply_and_peer_throttled_mac1() {
             .peers
             .get_mut(&r_peer_m)
             .unwrap()
-            .has_bad_resp_token(false, Instant::now()),
+            .has_bad_resp_token(false, false, Instant::now()),
         "origin M must exhaust its own bad_resp bucket"
     );
     assert!(
         r_ep.peers
             .get_mut(&r_peer_v)
             .unwrap()
-            .has_bad_resp_token(false, Instant::now()),
+            .has_bad_resp_token(false, false, Instant::now()),
         "victim V's bad_resp bucket must remain untouched"
     );
 
@@ -3322,7 +3366,11 @@ fn h06_m06_replay_with_mutated_sender_id_and_throttled_replay_budget() {
     let first_resp = b_ep.recv_from(Some(b_peer), init.clone());
     assert_eq!(first_resp.to_peers.get(&b_peer).map(Vec::len), Some(1));
     let tokens_after_first = b_ep.peers.get(&b_peer).unwrap().handshake_recv_tokens_mt;
-    let replay_after_first = b_ep.peers.get(&b_peer).unwrap().unverified_replay_init_mt;
+    let replay_after_first =
+        b_ep.peers
+            .get_mut(&b_peer)
+            .unwrap()
+            .has_replay_init_token(false, false, Instant::now());
 
     // Replay the captured initiation with a mutated sender_id and recomputed mac1 (`[H-06]`).
     let mut mutated = init[0].clone();
@@ -3341,7 +3389,10 @@ fn h06_m06_replay_with_mutated_sender_id_and_throttled_replay_budget() {
         "mutated sender_id replay must not drain victim handshake_recv_tokens"
     );
     assert_eq!(
-        b_ep.peers.get(&b_peer).unwrap().unverified_replay_init_mt,
+        b_ep.peers
+            .get_mut(&b_peer)
+            .unwrap()
+            .has_replay_init_token(false, false, Instant::now()),
         replay_after_first,
         "mutated sender_id replay must be dropped before charging replay_init"
     );
@@ -3353,7 +3404,21 @@ fn h05_cookie_replies_capped_per_batch_under_load() {
     let (a_peer, b_peer) = (PeerId(1), PeerId(2));
     let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
 
-    // Put responder under load by priming 48 distinct initiations into a single recv_from batch.
+    // Exhaust `b_peer`'s unverified UDP pre-DH budget first so the 48-packet batch actually hits
+    // the `CookieReply` path rather than stopping silently at `MAX_HANDSHAKES_PER_RECV_BATCH`.
+    let mac_gen = MACSender::new(&b_static.public);
+    for seed in 0..2u8 {
+        let mut bad_batch = Vec::with_capacity(8);
+        for i in 0..8u8 {
+            a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+            let mut bad = first_initiation(&mut a_ep, a_peer).remove(0);
+            bad.as_mut()[44] ^= seed.wrapping_mul(31).wrapping_add(i).wrapping_add(1);
+            let _ = mac_gen.write_macs(bad.as_mut());
+            bad_batch.push(bad);
+        }
+        drop(b_ep.recv_from(Some(b_peer), bad_batch));
+    }
+
     let mut batch = Vec::with_capacity(48);
     for _ in 0..48 {
         a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
@@ -3361,10 +3426,85 @@ fn h05_cookie_replies_capped_per_batch_under_load() {
         batch.push(init[0].clone());
     }
     let out = b_ep.recv_from(Some(b_peer), batch);
-    let replies = out.to_peers.get(&b_peer).map_or(0, Vec::len);
-    assert!(
-        replies <= super::MAX_COOKIE_REPLIES_PER_RECV_BATCH,
-        "CookieReply burst ({replies}) exceeded MAX_COOKIE_REPLIES_PER_RECV_BATCH ({})",
-        super::MAX_COOKIE_REPLIES_PER_RECV_BATCH
+    let replies = out
+        .to_peers
+        .get(&b_peer)
+        .expect("CookieReply batch must be emitted");
+    assert_eq!(
+        replies.len(),
+        super::MAX_COOKIE_REPLIES_PER_RECV_BATCH,
+        "CookieReply burst must hit and cap at MAX_COOKIE_REPLIES_PER_RECV_BATCH"
     );
+    assert!(
+        replies
+            .iter()
+            .all(|pkt| matches!(Message::try_from(pkt.as_ref()), Ok(Message::CookieReply(_))))
+    );
+}
+
+#[test]
+fn h06_authenticated_origin_isolated_from_unauthenticated_udp_flood() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    // Exhaust `b_peer`'s unauthenticated UDP pre-DH budget and capture a cookie bound to `false`.
+    let mac_gen = MACSender::new(&b_static.public);
+    for seed in 0..2u8 {
+        let mut bad_batch = Vec::with_capacity(8);
+        for i in 0..8u8 {
+            a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+            let mut bad = first_initiation(&mut a_ep, a_peer).remove(0);
+            bad.as_mut()[44] ^= seed.wrapping_mul(17).wrapping_add(i).wrapping_add(1);
+            let _ = mac_gen.write_macs(bad.as_mut());
+            bad_batch.push(bad);
+        }
+        drop(b_ep.recv_from_origin(Some(b_peer), false, bad_batch));
+    }
+
+    // UDP un-cookied initiation is challenged with a `CookieReply` bound to `authenticated = false`.
+    a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+    let udp_init = first_initiation(&mut a_ep, a_peer);
+    let udp_challenge = b_ep.recv_from_origin(Some(b_peer), false, udp_init.clone());
+    let udp_replies = udp_challenge.to_peers.get(&b_peer).expect("UDP cookie");
+    assert!(matches!(
+        Message::try_from(udp_replies[0].as_ref()),
+        Ok(Message::CookieReply(_))
+    ));
+    let Ok(Message::HandshakeInitiation(init_ref)) = Message::try_from(udp_init[0].as_ref()) else {
+        panic!("expected HandshakeInitiation");
+    };
+    let udp_cookie_reply = b_ep
+        .state
+        .cookies
+        .create_reply(
+            init_ref.as_bytes(),
+            init_ref.sender_id,
+            &super::cookie_binding(b_peer, false),
+            Instant::now(),
+        )
+        .expect("udp cookie");
+    assert!(
+        !b_ep.state.cookies.check_mac2(
+            init_ref.as_bytes(),
+            &super::cookie_binding(b_peer, true),
+            Instant::now()
+        ),
+        "unsigned initiation must not pass authenticated mac2 binding"
+    );
+    let _ = udp_cookie_reply;
+
+    // A genuine initiation over authenticated relay (`true`) must still succeed immediately!
+    a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+    let auth_init = first_initiation(&mut a_ep, a_peer);
+    let auth_out = b_ep.recv_from_origin(Some(b_peer), true, auth_init);
+    let auth_replies = auth_out
+        .to_peers
+        .get(&b_peer)
+        .expect("authenticated relay initiation must succeed");
+    assert_eq!(auth_replies.len(), 1);
+    assert!(matches!(
+        Message::try_from(auth_replies[0].as_ref()),
+        Ok(Message::HandshakeResponse(_))
+    ));
 }

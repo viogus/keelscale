@@ -165,6 +165,7 @@ impl MagicSock {
 
     /// Attach (or detach) a running [`UdpRelayServer`] on this node.
     pub fn set_relay_server(&self, server: Option<Arc<UdpRelayServer>>) {
+        let mut slot = lock(&self.relay_server);
         if let Some(srv) = &server {
             srv.set_allow_private_addrs(self.allow_private_relay_addrs());
             srv.set_only_tcp_443(self.only_tcp_443());
@@ -185,7 +186,7 @@ impl MagicSock {
                 collect_usable_non_loopback_ips(&iface_src, &extra)
             }));
         }
-        *lock(&self.relay_server) = server;
+        *slot = server;
     }
 
     /// Re-key peer-relay path slots, active UDP leg hysteresis, and pending/attempt tracking
@@ -277,7 +278,12 @@ impl MagicSock {
                 out.push(ip);
             }
         }
-        *lock(&self.cached_dynamic_relay_ips) = Some((now, allow_private, out.clone()));
+        let mut cache = lock(&self.cached_dynamic_relay_ips);
+        if self.only_tcp_443() {
+            *cache = None;
+            return Vec::new();
+        }
+        *cache = Some((now, allow_private, out.clone()));
         out
     }
 
@@ -377,6 +383,9 @@ impl MagicSock {
     /// `peer` as of `now`, updating anti-flap hysteresis state.
     pub fn select_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
         let policy = self.path_policy();
+        if self.only_tcp_443() {
+            return None;
+        }
         let relay_cost_override = self.relay_cost_permille();
 
         let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality)> =
@@ -449,8 +458,14 @@ impl MagicSock {
     /// Live summary of `peer`'s active UDP leg (`Direct` or `PeerRelay`), including EWMA RTT,
     /// rolling probe loss percentage, and effective quality/cost score.
     pub fn peer_udp_path_summary(&self, peer: &DiscoPublicKey) -> Option<PeerUdpPathSummary> {
+        if self.only_tcp_443() {
+            return None;
+        }
         let now = Instant::now();
         let policy = self.path_policy();
+        if self.only_tcp_443() {
+            return None;
+        }
         let relay_cost_override = self.relay_cost_permille();
         let leg = self.select_udp_leg(peer, now)?;
         match leg {
@@ -584,6 +599,9 @@ impl MagicSock {
         target_peer: &DiscoPublicKey,
         now: Instant,
     ) -> (Vec<DiscoPublicKey>, Vec<DiscoPublicKey>) {
+        if self.only_tcp_443() {
+            return (Vec::new(), Vec::new());
+        }
         lock(&self.relay_paths).server_health_for_peer(target_peer, now)
     }
 
@@ -593,6 +611,9 @@ impl MagicSock {
         target_peer: &DiscoPublicKey,
         now: Instant,
     ) -> Vec<DiscoPublicKey> {
+        if self.only_tcp_443() {
+            return Vec::new();
+        }
         lock(&self.relay_paths).usable_servers_for_peer(target_peer, now)
     }
 
@@ -615,12 +636,19 @@ impl MagicSock {
             return Ok(None);
         }
         let our_pub = self.our_disco.public_key();
-        if target_peer_disco == our_pub || relay_server_disco == our_pub {
+        if target_peer_disco == our_pub
+            || relay_server_disco == our_pub
+            || !ts_keys::is_contributory_x25519_public(&relay_server_disco.to_bytes())
+            || !ts_keys::is_contributory_x25519_public(&target_peer_disco.to_bytes())
+        {
             return Ok(None);
         }
         let now = Instant::now();
         let generation = {
             let mut st = lock(&self.relay_alloc);
+            if self.only_tcp_443() {
+                return Ok(None);
+            }
             st.prune(now);
             if st.pending_by_gen.len() >= MAX_PENDING_RELAY_ALLOCS {
                 return Ok(None);
@@ -693,7 +721,10 @@ impl MagicSock {
         {
             return RelayedDisco::Consumed;
         }
-        if self.record_disco_nonce(sender, rx_nonce) || !self.allow_derp_peer_signal(sender, 3) {
+        if self.has_seen_derp_disco_nonce(sender, rx_nonce)
+            || !self.allow_derp_peer_signal(sender, 3)
+            || self.record_derp_disco_nonce(sender, rx_nonce)
+        {
             return RelayedDisco::Consumed;
         }
         let [a, b] = client_disco;
@@ -751,7 +782,10 @@ impl MagicSock {
         {
             return;
         }
-        if self.record_disco_nonce(sender, rx_nonce) || !self.allow_derp_peer_signal(sender, 2) {
+        if self.has_seen_derp_disco_nonce(sender, rx_nonce)
+            || !self.allow_derp_peer_signal(sender, 2)
+            || self.record_derp_disco_nonce(sender, rx_nonce)
+        {
             return;
         }
         let our_pub = self.our_disco.public_key();
@@ -825,6 +859,9 @@ impl MagicSock {
         };
         {
             let mut st = lock(&self.relay_alloc);
+            if self.only_tcp_443() {
+                return;
+            }
             if st.ready_via.len() >= MAX_READY_VIA_ANNOUNCEMENTS {
                 st.ready_via.pop_front();
             }
@@ -844,6 +881,9 @@ impl MagicSock {
 
     /// Drain all queued [`ViaAnnouncement`]s produced by completed relay allocations.
     pub fn drain_via_announcements(&self) -> Vec<ViaAnnouncement> {
+        if self.only_tcp_443() {
+            return Vec::new();
+        }
         let mut st = lock(&self.relay_alloc);
         st.ready_via.drain(..).collect()
     }
