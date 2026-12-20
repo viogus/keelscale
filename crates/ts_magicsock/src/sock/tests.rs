@@ -8407,3 +8407,50 @@ async fn h07_call_me_maybe_defers_addr_to_disco_binding_until_pong() {
             .is_some_and(|pp| pp.has_candidate(cand))
     );
 }
+
+#[tokio::test]
+async fn h05_add_peer_endpoints_blocks_squatting_and_changed_active_disco_rekeys_relay() {
+    let our_disco = DiscoPrivateKey::random();
+    let victim_disco = DiscoPrivateKey::random().public_key();
+    let attacker_disco = DiscoPrivateKey::random().public_key();
+    let new_victim_disco = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco.clone(),
+        NodePublicKey::from([1u8; 32]),
+    )
+    .await
+    .unwrap();
+    let ep: SocketAddr = "198.51.100.90:41641".parse().unwrap();
+
+    // Victim advertises `ep` in netmap, then attacker tries to claim it after `a2d` entry is gone.
+    sock.set_netmap_endpoints(victim_disco, [ep]);
+    sock.addr_to_disco.lock().unwrap().remove(&ep);
+    sock.add_peer_endpoints(attacker_disco, [ep]);
+    assert!(
+        !sock.addr_to_disco.lock().unwrap().contains_key(&ep),
+        "attacker must not squat unclaimed addr_to_disco owned by victim's live netmap candidate"
+    );
+
+    // Seed an active relay path under `victim_disco`, then rotate to `new_victim_disco`.
+    let fx = RelayFixture {
+        server: DiscoPrivateKey::random(),
+        peer: DiscoPrivateKey::random(),
+        peer_node: NodePublicKey::from([9u8; 32]),
+        addr: "127.0.0.1:41641".parse().unwrap(),
+        vni: 77,
+    };
+    let old_pub = fx.peer.public_key();
+    let relayed_ep = fx.endpoint(our_disco.public_key());
+    {
+        let mut rp = sock.relay_paths.lock().unwrap();
+        assert!(rp.insert(old_pub, relayed_ep, 1));
+    }
+    sock.changed_active_disco(&old_pub, &new_victim_disco);
+    let rp = sock.relay_paths.lock().unwrap();
+    assert!(rp.get_by_vni(&old_pub, fx.vni).is_none());
+    assert!(
+        rp.get_by_vni(&new_victim_disco, fx.vni).is_some(),
+        "changed_active_disco must migrate relay path slots to the new disco key"
+    );
+}

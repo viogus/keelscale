@@ -344,15 +344,11 @@ mod self_node_key_expired_tests {
         ));
         assert_eq!(boot_latch3, None);
 
-        // 5. Extreme `DateTime::<Utc>::MAX_UTC` never panics, and sub-1s cumulative drift
-        //    eventually crosses the 1s threshold to re-anchor `ControlClock`.
+        // 5. Extreme `DateTime::<Utc>::MAX_UTC` is rejected (`[H-08]`) without panicking, and
+        //    sub-1s cumulative drift eventually crosses the 1s threshold to re-anchor.
         let mut max_clock = ControlClock::default();
-        assert!(max_clock.observe(DateTime::<Utc>::MAX_UTC, mono_t0));
-        assert_eq!(
-            max_clock.now_utc(mono_t0 + Duration::from_secs(10), pre_ntp_local),
-            DateTime::<Utc>::MAX_UTC
-        );
-        assert!(!max_clock.observe(DateTime::<Utc>::MAX_UTC, mono_t0 + Duration::from_secs(1)));
+        assert!(!max_clock.observe(DateTime::<Utc>::MAX_UTC, mono_t0));
+        assert!(!max_clock.is_anchored());
 
         let mut drift_clock = ControlClock::default();
         assert!(drift_clock.observe(control_t, mono_t0));

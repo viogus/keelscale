@@ -1191,6 +1191,26 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(
             Ok(Some(parse_get(query_str)))
         }
         "POST" => {
+            // Strictly reject ambiguous framing (`Transfer-Encoding`, duplicate `Content-Length`,
+            // or duplicate `Content-Type`) per RFC 9112 §6.3 (`[M-13]`).
+            let mut cl_count = 0usize;
+            let mut ct_count = 0usize;
+            for h in req.headers.iter() {
+                if h.name.is_empty() {
+                    break;
+                }
+                if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                    return Ok(Some(DohRequest::BadRequest));
+                }
+                if h.name.eq_ignore_ascii_case("content-length") {
+                    cl_count += 1;
+                } else if h.name.eq_ignore_ascii_case("content-type") {
+                    ct_count += 1;
+                }
+            }
+            if cl_count != 1 || ct_count != 1 {
+                return Ok(Some(DohRequest::BadRequest));
+            }
             let content_length =
                 header_value(&req, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
             let Some(len) = content_length else {
@@ -1271,13 +1291,16 @@ fn get_accept_allows_doh(req: &httparse::Request<'_, '_>) -> bool {
         }
         if h.name.eq_ignore_ascii_case("host")
             && let Ok(v) = std::str::from_utf8(h.value)
-            && v.trim() == "peer"
         {
-            host_is_peer = true;
+            let trimmed = v.trim();
+            if trimmed == "peer"
+                || trimmed.parse::<std::net::IpAddr>().is_ok()
+                || trimmed.parse::<std::net::SocketAddr>().is_ok()
+            {
+                host_is_peer = true;
+            }
         }
-        if h.name.eq_ignore_ascii_case("x-tailscale-peerapi")
-            || h.name.eq_ignore_ascii_case("content-type")
-        {
+        if h.name.eq_ignore_ascii_case("x-tailscale-peerapi") {
             saw_non_cors_header = true;
         }
         if h.name.eq_ignore_ascii_case("accept") {

@@ -127,7 +127,7 @@ impl Netstack {
                             }
                         }
                         tcp::State::Closed => {
-                            self.pending_tcp_closes.insert(half_open);
+                            self.queue_pending_tcp_close(half_open);
                         }
                         tcp::State::Listen
                         | tcp::State::SynSent
@@ -144,7 +144,7 @@ impl Netstack {
                             self.socket_set
                                 .get_mut::<tcp::Socket>(half_open.slot)
                                 .abort();
-                            self.pending_tcp_closes.insert(half_open);
+                            self.queue_pending_tcp_close(half_open);
                         }
                     }
                 }
@@ -172,7 +172,7 @@ impl Netstack {
                         }
                         tcp::State::Closed => {
                             tracing::debug!(?accept, ?state, "accept socket closed; reclaiming");
-                            self.pending_tcp_closes.insert(accept);
+                            self.queue_pending_tcp_close(accept);
                             continue;
                         }
                         tcp::State::Listen
@@ -189,7 +189,7 @@ impl Netstack {
                                 "accept socket in unexpected state; aborting and reclaiming"
                             );
                             sock.abort();
-                            self.pending_tcp_closes.insert(accept);
+                            self.queue_pending_tcp_close(accept);
                             continue;
                         }
                     }
@@ -202,7 +202,7 @@ impl Netstack {
                             "accepted tcp socket missing endpoints; aborting and reclaiming"
                         );
                         sock.abort();
-                        self.pending_tcp_closes.insert(accept);
+                        self.queue_pending_tcp_close(accept);
                         continue;
                     };
                     // Under any-IP acceptance, `local_endpoint` is the original packet
@@ -232,9 +232,8 @@ impl Netstack {
                 if self.socket_matches::<tcp::Socket>(listener.current_socket_handle) {
                     self.socket_set
                         .get_mut::<tcp::Socket>(listener.current_socket_handle.slot)
-                        .close();
-                    self.pending_tcp_closes
-                        .insert(listener.current_socket_handle);
+                        .abort();
+                    self.remove_socket(listener.current_socket_handle);
                 }
 
                 let accept_handles = listener
@@ -246,8 +245,8 @@ impl Netstack {
                     if self.socket_matches::<tcp::Socket>(pending_accept) {
                         self.socket_set
                             .get_mut::<tcp::Socket>(pending_accept.slot)
-                            .close();
-                        self.pending_tcp_closes.insert(pending_accept);
+                            .abort();
+                        self.remove_socket(pending_accept);
                     }
                 }
 
@@ -344,8 +343,8 @@ impl Netstack {
                     current_socket_state = %state,
                     listening_on = %local_endpoint,
                     "partially-established listening socket reset or closed");
-                self.socket_set.get_mut::<tcp::Socket>(current.slot).close();
-                self.pending_tcp_closes.insert(current);
+                self.socket_set.get_mut::<tcp::Socket>(current.slot).abort();
+                self.queue_pending_tcp_close(current);
             }
         }
 
@@ -441,7 +440,7 @@ impl Netstack {
             // synchronously, which is exactly the state `drain_tcp_closes` reaps.
             if self.socket_matches::<tcp::Socket>(victim) {
                 self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
-                self.pending_tcp_closes.insert(victim);
+                self.queue_pending_tcp_close(victim);
             }
             // Same diagnostic guard as the accept-path close: under a sustained flood every shed
             // victim lands here, and `drain_tcp_closes` only runs once per poll, so a burst can
@@ -494,7 +493,7 @@ impl Netstack {
             };
             if self.socket_matches::<tcp::Socket>(victim) {
                 self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
-                self.pending_tcp_closes.insert(victim);
+                self.queue_pending_tcp_close(victim);
             }
         }
     }
@@ -577,7 +576,7 @@ mod tests {
         // One shed (room for the incoming one), and it's the OLDEST (FIFO).
         assert_eq!(queue_len(&stack, lh), 3, "must leave room for one more");
         assert!(
-            stack.pending_tcp_closes.contains(&handles[0]),
+            stack.pending_tcp_closes.contains_key(&handles[0]),
             "the oldest half-open must be the one aborted + queued for close"
         );
         let remaining: Vec<_> = stack.tcp_listeners[&lh]
@@ -669,7 +668,7 @@ mod tests {
 
         assert_eq!(queue_len(&stack, lh), 2, "one established socket shed");
         assert!(
-            stack.pending_tcp_closes.contains(&established[0]),
+            stack.pending_tcp_closes.contains_key(&established[0]),
             "the OLDEST established-unaccepted socket is shed when no half-open remain"
         );
     }
@@ -695,7 +694,7 @@ mod tests {
 
         // The oldest was shed and queued for close...
         let victim = handles[0];
-        assert!(stack.pending_tcp_closes.contains(&victim));
+        assert!(stack.pending_tcp_closes.contains_key(&victim));
         // ...and `abort()` put it in `Closed` synchronously, so the socket is still present now.
         assert_eq!(
             stack.socket_set.get::<tcp::Socket>(victim.slot).state(),
@@ -706,7 +705,7 @@ mod tests {
         stack.drain_tcp_closes(stack.next_orphan_sweep);
 
         assert!(
-            !stack.pending_tcp_closes.contains(&victim),
+            !stack.pending_tcp_closes.contains_key(&victim),
             "drain removed the victim from the pending list"
         );
         assert!(

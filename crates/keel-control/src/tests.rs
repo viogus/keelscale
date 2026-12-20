@@ -2184,3 +2184,71 @@ fn public_url_https_guard_strict_policy_user_validation_and_special_mode_bits() 
         );
     }
 }
+
+#[tokio::test]
+async fn m02_durable_register_fast_to_slow_consumes_single_token() {
+    use std::sync::Arc;
+
+    let dir = TempControlDir::new("m02-durable-single");
+    let state_path = dir.path().join("control-state.json");
+    let secret = "keel-m02-durable-single-secret";
+    let sha = sha256_hex(secret);
+    let hujson = format!(
+        r#"{{
+            "domain": "durable.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:edge": ["admin@example.net"] }},
+            "bootstrap_keys": [{{ "key_sha256": "{sha}", "tags": ["tag:edge"], "ephemeral": false }}]
+        }}"#
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).unwrap();
+    let state = Arc::new(
+        super::state::ControlState::new_with_state_file(manifest, None, Some(state_path)).unwrap(),
+    );
+    let node = NodeState::generate();
+    let (resp, should_persist) = state.handle_register(
+        node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            version: 109,
+            node_key: Some(node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(resp.machine_authorized, "register must authorize: {resp:?}");
+    assert!(should_persist, "new durable node must persist");
+    // Reset bucket, then bump `version` via `handle_register_prechecked_async` to enter
+    // `try_register_existing_fast` -> `NeedsSlowPath { durable_prechecked: true }`.
+    state.lock_inner().machine_durable_persist_buckets.clear();
+    let (resp2, _unexpired_flag) = state
+        .handle_register_prechecked_async(
+            node.machine_keys.public,
+            super::wire::WireRegisterRequest {
+                version: 110,
+                node_key: Some(node.node_keys.public),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        resp2.machine_authorized,
+        "re-register must authorize: {resp2:?}"
+    );
+    // MACHINE_DURABLE_PERSIST_BURST is 16; exactly 1 token was debited so 15 more succeed immediately.
+    let now = std::time::Instant::now();
+    let mut g = state.lock_inner();
+    let mut remaining = 0usize;
+    while g.allow_durable_persist(node.machine_keys.public, now) {
+        remaining += 1;
+        if remaining > 20 {
+            break;
+        }
+    }
+    assert_eq!(
+        remaining, 15,
+        "durable fast->slow registration must debit exactly 1 durable token (not 2)"
+    );
+}

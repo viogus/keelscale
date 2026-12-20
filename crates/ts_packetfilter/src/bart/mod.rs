@@ -106,10 +106,12 @@ impl BartFilter {
             .map(|(name, ent)| (name.as_str(), ent.ruleset.as_slice()))
     }
 
-    /// Current cumulative allocated `u64` words across `srcs`, `ip_protos`, and `dsts`.
+    /// Current cumulative allocated `u64` words across `srcs`, `ip_protos`, `caps`, and `dsts`.
     #[inline]
     pub fn bitset_words(&self) -> usize {
-        self.bitset_words.saturating_add(self.dsts.bitset_words())
+        self.bitset_words
+            .saturating_add(self.caps.bitset_words())
+            .saturating_add(self.dsts.bitset_words())
     }
 
     /// Insert a ruleset under the given name. If it already exists, its state
@@ -147,10 +149,34 @@ impl BartFilter {
                 let before = entry.allocated_words() as isize;
                 entry.set(rule_id);
                 word_delta += entry.allocated_words() as isize - before;
+                let cur_words = self
+                    .bitset_words
+                    .saturating_add_signed(word_delta)
+                    .saturating_add(self.caps.bitset_words())
+                    .saturating_add(self.dsts.bitset_words());
+                if cur_words > max_words {
+                    exceeded = true;
+                    break;
+                }
+            }
+            if exceeded {
+                break;
             }
 
             for cap in &rule.src.caps {
                 self.caps.insert(cap, rule_id);
+                let cur_words = self
+                    .bitset_words
+                    .saturating_add_signed(word_delta)
+                    .saturating_add(self.caps.bitset_words())
+                    .saturating_add(self.dsts.bitset_words());
+                if cur_words > max_words {
+                    exceeded = true;
+                    break;
+                }
+            }
+            if exceeded {
+                break;
             }
 
             for &pfx in &rule.src.pfxs {
@@ -166,6 +192,18 @@ impl BartFilter {
                         ts_bart::RouteModification::Insert(bs)
                     }
                 });
+                let cur_words = self
+                    .bitset_words
+                    .saturating_add_signed(word_delta)
+                    .saturating_add(self.caps.bitset_words())
+                    .saturating_add(self.dsts.bitset_words());
+                if cur_words > max_words {
+                    exceeded = true;
+                    break;
+                }
+            }
+            if exceeded {
+                break;
             }
 
             for dstport in &rule.dst {
@@ -173,6 +211,7 @@ impl BartFilter {
                 let cur_words = self
                     .bitset_words
                     .saturating_add_signed(word_delta)
+                    .saturating_add(self.caps.bitset_words())
                     .saturating_add(self.dsts.bitset_words());
                 if cur_words > max_words {
                     exceeded = true;
@@ -185,6 +224,7 @@ impl BartFilter {
             let cur_words = self
                 .bitset_words
                 .saturating_add_signed(word_delta)
+                .saturating_add(self.caps.bitset_words())
                 .saturating_add(self.dsts.bitset_words());
             if cur_words > max_words {
                 exceeded = true;
@@ -952,5 +992,36 @@ mod test {
             }],
         };
         assert!(!bart.try_insert_ruleset("overflow", vec![rule], MAX_BART_BITSET_WORDS));
+    }
+
+    #[test]
+    fn h09_cap_lookup_counts_toward_bitset_words_and_compact_stays_exact() {
+        let mut bart = BartFilter::default();
+        let caps: Vec<String> = (0..64)
+            .map(|i| alloc::format!("example.com/cap-{i}"))
+            .collect();
+        let rule = Rule {
+            src: pf::SrcMatch {
+                pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+                caps,
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![pf::DstMatch {
+                ips: vec!["100.64.0.2/32".parse().unwrap()],
+                ports: 443..=443,
+            }],
+        };
+        assert!(bart.try_insert_ruleset("caps", vec![rule.clone()], MAX_BART_BITSET_WORDS));
+        assert!(
+            bart.bitset_words() > 0,
+            "CapLookup words must be included in BartFilter::bitset_words()"
+        );
+        // Tight budget rejects capability flood inside try_insert_ruleset.
+        let mut tiny = BartFilter::default();
+        assert!(!tiny.try_insert_ruleset("caps", vec![rule], 4));
+
+        // After removing the ruleset, `CapLookup::compact` must leave accounted words exact (0).
+        bart.remove("caps");
+        assert_eq!(bart.bitset_words(), 0);
     }
 }

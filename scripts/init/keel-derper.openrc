@@ -16,9 +16,21 @@ depend() {
 }
 
 start_pre() {
-    checkpath --directory --mode 0700 /etc/derper
-    checkpath --file --mode 0600 /var/log/keel-derper.log
-    checkpath --file --mode 0600 /var/log/keel-derper.err
+    for d in /etc/derper /var/log; do
+        if [ -L "$d" ]; then
+            eerror "Refusing symlinked directory '$d'"
+            return 1
+        fi
+    done
+    for logf in /var/log/keel-derper.log /var/log/keel-derper.err; do
+        if [ -L "$logf" ] || { [ -e "$logf" ] && [ ! -f "$logf" ]; }; then
+            eerror "Refusing symlinked or non-regular log path '$logf'"
+            return 1
+        fi
+    done
+    checkpath --directory --mode 0700 /etc/derper || return 1
+    checkpath --file --mode 0600 /var/log/keel-derper.log || return 1
+    checkpath --file --mode 0600 /var/log/keel-derper.err || return 1
     for logf in /var/log/keel-derper.log /var/log/keel-derper.err; do
         if [ -f "$logf" ] && [ ! -L "$logf" ] && [ "$(wc -c < "$logf")" -gt 5242880 ]; then
             (
@@ -26,6 +38,7 @@ start_pre() {
                 tmp=$(mktemp "${logf}.XXXXXX") && \
                     tail -c 1048576 "$logf" > "$tmp" && \
                     chmod 0600 "$tmp" && \
+                    [ ! -L "$logf" ] && \
                     mv -f "$tmp" "$logf" || rm -f "${tmp:-}"
             )
         fi

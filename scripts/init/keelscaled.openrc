@@ -42,6 +42,10 @@ start_pre() {
 }
 
 stop_post() {
+    if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' /var/lib/keelscale/state.json 2>/dev/null \
+        && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' /var/lib/keelscale/state.json 2>/dev/null; then
+        return 0
+    fi
     if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
         /usr/local/bin/keelscaled cleanup-net --tun keel0 || true
     elif command -v ip >/dev/null 2>&1; then

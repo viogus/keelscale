@@ -49,13 +49,15 @@ pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 ///   AND replay/generation/challenge validation (`[M-05]`).
 const GLOBAL_PRE_AEAD_BURST: u32 = 8192;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 4096;
-const SLOT_PRE_AEAD_BURST: u32 = 256;
-const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
+const SLOT_PRE_AEAD_BURST: u32 = 1024;
+const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 512;
 const SLOT_VERIFIED_PRE_AEAD_BURST: u32 = 512;
 const SLOT_VERIFIED_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
 const SRC_PRE_AEAD_BURST: u32 = 128;
 const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 64;
+const VERIFIED_SRC_PRE_AEAD_BURST: u32 = 512;
+const VERIFIED_SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
 const GLOBAL_CTRL_BURST: u32 = 1024;
 const GLOBAL_CTRL_REFILL_PER_SEC: u32 = 512;
 const CLIENT_CTRL_BURST: u32 = 48;
@@ -64,7 +66,7 @@ const SLOT_CTRL_BURST: u32 = 24;
 const SLOT_CTRL_REFILL_PER_SEC: u32 = 12;
 const SLOT_ANSWER_CTRL_BURST: u32 = 24;
 const SLOT_ANSWER_CTRL_REFILL_PER_SEC: u32 = 12;
-const MAX_RECENT_BIND_NONCES_PER_SLOT: usize = 16;
+const MAX_RECENT_BIND_NONCES_PER_SLOT: usize = 32;
 
 /// Lifetime of a newly allocated relay session while waiting for clients to complete the 3-way bind.
 pub const DEFAULT_RELAY_BIND_LIFETIME: Duration = Duration::from_secs(30);
@@ -82,7 +84,7 @@ const MAX_VNI: u32 = 0x00FF_FFFF;
 /// host interface IPs).
 pub type DynamicRelayIps = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
 
-const MAX_PENDING_CHALLENGES_PER_SLOT: usize = 4;
+const MAX_PENDING_CHALLENGES_PER_SLOT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingChallenge {
@@ -233,21 +235,17 @@ impl RelaySession {
     }
 }
 
-fn src_pre_aead_slot(
-    hasher: &std::collections::hash_map::RandomState,
-    vni: u32,
-    ip: IpAddr,
-) -> usize {
+fn src_pre_aead_slot(hasher: &std::collections::hash_map::RandomState, ip: IpAddr) -> usize {
     use std::hash::BuildHasher as _;
     let key = match ip.to_canonical() {
-        IpAddr::V4(v4) => (0u8, vni, {
+        IpAddr::V4(v4) => (0u8, {
             let mut b = [0u8; 6];
             b[..4].copy_from_slice(&v4.octets());
             b
         }),
         IpAddr::V6(v6) => {
             let o = v6.octets();
-            (1u8, vni, [o[0], o[1], o[2], o[3], o[4], o[5]])
+            (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]])
         }
     };
     (hasher.hash_one(key) as usize) % SRC_PRE_AEAD_SLOTS
@@ -268,6 +266,7 @@ struct RelayServerState {
     client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
     src_pre_aead_buckets: Vec<TokenBucket>,
+    verified_src_pre_aead_buckets: Vec<TokenBucket>,
     global_pre_aead_bucket: TokenBucket,
     global_ctrl_bucket: TokenBucket,
 }
@@ -290,6 +289,14 @@ impl RelayServerState {
                 TokenBucket::new(
                     SRC_PRE_AEAD_BURST,
                     SRC_PRE_AEAD_REFILL_PER_SEC,
+                    now
+                );
+                SRC_PRE_AEAD_SLOTS
+            ],
+            verified_src_pre_aead_buckets: vec![
+                TokenBucket::new(
+                    VERIFIED_SRC_PRE_AEAD_BURST,
+                    VERIFIED_SRC_PRE_AEAD_REFILL_PER_SEC,
                     now
                 );
                 SRC_PRE_AEAD_SLOTS
@@ -493,6 +500,25 @@ impl UdpRelayServer {
             .cached_self_ips
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (None, Vec::new());
+    }
+
+    /// Install a fallback local-interface IP provider only if none is currently configured
+    /// (`[L-04]`), preserving a live `Weak<MagicSock>` provider wired by `relay_driver`.
+    pub(crate) fn ensure_local_self_ips(&self, provider: DynamicRelayIps) {
+        let mut guard = self
+            .inner
+            .local_self_ips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(provider);
+            drop(guard);
+            *self
+                .inner
+                .cached_self_ips
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (None, Vec::new());
+        }
     }
 
     /// Configure whether RFC 1918 / IPv6 ULA addresses from dynamic host/STUN discovery may be
@@ -894,12 +920,18 @@ impl UdpRelayServerInner {
                     .iter()
                     .flatten()
                     .any(|p| p.addr.ip().to_canonical() == from_ip);
+            let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
             if known_slot_ip {
+                if !st.verified_src_pre_aead_buckets[src_idx].try_take(now) {
+                    return;
+                }
+                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                    return;
+                };
                 if !sess.slots[slot_idx].verified_pre_aead_bucket.try_take(now) {
                     return;
                 }
             } else {
-                let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, vni, from_ip);
                 if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                     return;
                 }
@@ -1006,14 +1038,18 @@ impl UdpRelayServerInner {
                     } else {
                         let mut c = [0u8; BIND_UDP_RELAY_CHALLENGE_LEN];
                         rand::rng().fill_bytes(&mut c);
-                        let cursor = slot.pending_cursor % MAX_PENDING_CHALLENGES_PER_SLOT;
-                        slot.pending[cursor] = Some(PendingChallenge {
+                        let target_idx = slot
+                            .pending
+                            .iter()
+                            .position(Option::is_none)
+                            .unwrap_or(slot.pending_cursor % MAX_PENDING_CHALLENGES_PER_SLOT);
+                        slot.pending[target_idx] = Some(PendingChallenge {
                             addr: from,
                             local_ip: rx_local_ip,
                             generation: common.generation,
                             challenge: c,
                         });
-                        slot.pending_cursor = (cursor + 1) % MAX_PENDING_CHALLENGES_PER_SLOT;
+                        slot.pending_cursor = (target_idx + 1) % MAX_PENDING_CHALLENGES_PER_SLOT;
                         (c, rx_local_ip)
                     };
                     (
@@ -1084,19 +1120,6 @@ impl UdpRelayServerInner {
                 if !sess.slots[idx].answer_ctrl_bucket.try_take(now) {
                     return;
                 }
-                let client_ok = st
-                    .client_ctrl_buckets
-                    .entry(claimed_sender)
-                    .or_insert_with(|| {
-                        TokenBucket::new(CLIENT_CTRL_BURST, CLIENT_CTRL_REFILL_PER_SEC, now)
-                    })
-                    .try_take(now);
-                if !client_ok || !st.global_ctrl_bucket.try_take(now) {
-                    return;
-                }
-                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                    return;
-                };
                 let slot = &mut sess.slots[idx];
                 if let Some(p) = slot.pending[pidx].take() {
                     slot.bound = Some(BoundPeer {
@@ -2192,5 +2215,98 @@ mod tests {
         .expect("dropping UdpRelayServer must release UDP socket immediately without Arc leak");
         assert_eq!(rebound.local_addr(), bound_addr);
         rebound.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn h04_cross_vni_src_pre_aead_and_answer_bucket_isolation() {
+        let srv_key = DiscoPrivateKey::random();
+        let a_key = DiscoPrivateKey::random();
+        let b_key = DiscoPrivateKey::random();
+        let srv = UdpRelayServer::bind_on(
+            "127.0.0.1:0".parse().unwrap(),
+            srv_key.clone(),
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await
+        .unwrap();
+
+        let ip_v4: IpAddr = "198.51.100.77".parse().unwrap();
+        let ip_v6_a: IpAddr = "2001:db8:aaaa:1111::1".parse().unwrap();
+        let ip_v6_b: IpAddr = "2001:db8:aaaa:9999::2".parse().unwrap();
+        // `src_pre_aead_slot` is VNI-independent and collapses IPv6 `/48`.
+        assert_eq!(
+            src_pre_aead_slot(&srv.inner.src_bucket_hasher, ip_v6_a),
+            src_pre_aead_slot(&srv.inner.src_bucket_hasher, ip_v6_b)
+        );
+        let _ = src_pre_aead_slot(&srv.inner.src_bucket_hasher, ip_v4);
+
+        let ep = srv
+            .allocate_endpoint([a_key.public_key(), b_key.public_key()])
+            .expect("allocated VNI");
+        let from_a: SocketAddr = "198.51.100.77:55555".parse().unwrap();
+        let now = Instant::now();
+        let mut bind_frame = disco::seal_relay_bind(
+            &a_key,
+            &srv_key.public_key(),
+            RelayHandshakeCommon {
+                vni: ep.vni,
+                generation: 1,
+                remote_key: b_key.public_key(),
+                challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+            },
+        )
+        .unwrap();
+        srv.inner
+            .handle_control_disco(&mut bind_frame, from_a, None, ep.vni, now)
+            .await;
+
+        let challenge = {
+            let mut st = lock_state(&srv.inner.state);
+            // Drain `ctrl_bucket`, `client_ctrl_buckets`, and `global_ctrl_bucket` (0x04 path).
+            let a_pub = a_key.public_key();
+            if let Some(cb) = st.client_ctrl_buckets.get_mut(&a_pub) {
+                while cb.try_take(now) {}
+            }
+            while st.global_ctrl_bucket.try_take(now) {}
+            let sess = st.sessions_by_vni.get_mut(&ep.vni).unwrap();
+            let slot_idx = sess.slot_index(&a_pub).unwrap();
+            while sess.slots[slot_idx].ctrl_bucket.try_take(now) {}
+            sess.slots[slot_idx]
+                .pending
+                .iter()
+                .flatten()
+                .next()
+                .expect("pending challenge must exist")
+                .challenge
+        };
+
+        // Challenge-matched 0x06 answer must still bind using isolated `answer_ctrl_bucket`.
+        let mut ans = disco::seal_relay_bind_answer(
+            &a_key,
+            &srv_key.public_key(),
+            RelayHandshakeCommon {
+                vni: ep.vni,
+                generation: 1,
+                remote_key: b_key.public_key(),
+                challenge,
+            },
+        )
+        .unwrap();
+        srv.inner
+            .handle_control_disco(&mut ans, from_a, None, ep.vni, now)
+            .await;
+        let bound = {
+            let st = lock_state(&srv.inner.state);
+            let sess = st.sessions_by_vni.get(&ep.vni).unwrap();
+            let idx = sess.slot_index(&a_key.public_key()).unwrap();
+            sess.slots[idx].bound.map(|b| b.addr)
+        };
+        assert_eq!(
+            bound,
+            Some(from_a),
+            "0x06 answer must remain isolated from 0x04 ctrl buckets"
+        );
+        srv.shutdown().await;
     }
 }

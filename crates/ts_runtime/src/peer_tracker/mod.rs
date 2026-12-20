@@ -1198,6 +1198,9 @@ impl PeerTracker {
             tracing::debug!(?peer, "disco received for an unknown peer; ignoring");
             return false;
         };
+        if existing.expired || existing.unsigned_peer_api_only {
+            return false;
+        }
 
         let node = existing.clone();
         let Some(disco) = self.endpoint_disco.get_mut(&node.node_key) else {
@@ -1658,13 +1661,14 @@ impl PeerTracker {
             // together so the trust gate below verifies the new signature against the new key, never
             // a mismatched pair.
             if let Some(node_key) = patch.node_key {
+                let key_rotated = node_key != node.node_key;
                 node.node_key = node_key;
-                // Control restated the key, so this node's own break of it (if the peer had
-                // expired) no longer applies: clear the client-set flag and let the expiry pass in
-                // `upsert_from_control` decide again against the (possibly also patched) expiry.
-                // Go gets this for free — it patches a pristine node and re-runs `flagExpiredPeers`
-                // over the result.
-                node.expired = false;
+                // Only clear client-set `expired` when the key genuinely rotated or the patch also
+                // supplies an expiry update; otherwise let `ExpiryManager` keep wire-expired keys
+                // sanitized (`[H-01]`).
+                if key_rotated || patch.node_key_expiry.is_some() {
+                    node.expired = false;
+                }
             }
 
             let id = self.upsert_from_control(&node, now);

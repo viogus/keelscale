@@ -12,9 +12,11 @@ use zerocopy::IntoBytes;
 
 use crate::{
     config::{PeerConfig, PeerId},
-    handshake::{Handshake, ReceivedHandshake, SessionPair, initiate_handshake},
+    handshake::{
+        Handshake, HandshakeParseError, ReceivedHandshake, SessionPair, initiate_handshake,
+    },
     macs::{CookieGenerator, MACReceiver, MACSender},
-    messages::{CookieReply, HandshakeResponse, Message, SessionId},
+    messages::{HandshakeResponse, Message, SessionId},
     session::{ReceiveSession, TransmitSession},
     time::{TAI64N, TAI64NClock},
 };
@@ -753,166 +755,19 @@ impl Peer {
         true
     }
 
-    #[tracing::instrument(level = "trace", skip_all, fields(?session_id, n_packets = packets.len()))]
-    fn recv(
+    fn finish_handshake_response(
         &mut self,
         endpoint: &mut EndpointState,
-        from: Option<PeerId>,
-        handshakes_processed: &mut usize,
-        max_handshakes: usize,
-        session_id: SessionId,
-        mut packets: Vec<PacketMut>,
-        out: &mut RecvResult,
-    ) {
-        let pre_len = packets.len();
-
-        packets.retain_mut(|packet| match Message::try_from(packet.as_ref()) {
-            Err(()) => {
-                tracing::trace!("dropping invalid packet");
-                false
-            }
-            Ok(Message::TransportDataHeader(_)) => true,
-            Ok(Message::HandshakeResponse(resp)) => {
-                self.recv_handshake_response(
-                    endpoint,
-                    from,
-                    handshakes_processed,
-                    max_handshakes,
-                    resp,
-                    out,
-                );
-                false
-            }
-            Ok(Message::CookieReply(resp)) => {
-                self.recv_cookie_reply(resp);
-                false
-            }
-            Ok(Message::HandshakeInitiation(_)) => {
-                debug_assert!(
-                    false,
-                    "handshake initiations should have been filtered out prior to calling recv"
-                );
-                tracing::warn!("unexpected handshake init in recv");
-                false
-            }
-        });
-
-        let post_len = packets.len();
-        if post_len != pre_len {
-            tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
-        }
-
-        self.recv_transport_data(endpoint, session_id, packets, out);
-    }
-
-    fn recv_cookie_reply(&mut self, packet: &CookieReply) {
-        let Some(handshake_mac1) = self.handshake.mac1_for_cookie_reply(packet.receiver_id) else {
-            tracing::trace!("dropping cookie reply with no matching in-flight handshake mac1");
-            return;
-        };
-        self.cookie_sender.receive_cookie(packet, handshake_mac1);
-    }
-
-    fn recv_handshake_response(
-        &mut self,
-        endpoint: &mut EndpointState,
-        from: Option<PeerId>,
-        handshakes_processed: &mut usize,
-        max_handshakes: usize,
         packet: &HandshakeResponse,
+        now: Instant,
         out: &mut RecvResult,
-    ) {
-        // Verify cheap Blake2s `mac1` AND active initiated session ID strictly BEFORE debiting
-        // the per-batch handshake budget or bumping global `under_load` (`[M-12]`, `[H-08]`).
-        if !endpoint.my_cookie.verify_macs(packet.as_bytes()) {
-            tracing::trace!("dropping handshake response with an invalid mac1");
-            return;
-        }
-        if !self.handshake.matches_initiated_id(packet.receiver_id) {
-            tracing::trace!("dropping unsolicited handshake response for unknown initiated id");
-            return;
-        }
-        if *handshakes_processed >= max_handshakes {
-            let _ = endpoint.load.record_initiation(Instant::now());
-            return;
-        }
-        let now = Instant::now();
-        let under_load = endpoint.load.record_initiation(now);
-        *handshakes_processed += 1;
-        let mut verified_mac2 = false;
-        if under_load {
-            match from {
-                Some(from) => {
-                    let binding = cookie_binding(from);
-                    if !endpoint
-                        .cookies
-                        .check_mac2(packet.as_bytes(), &binding, now)
-                    {
-                        if let Some(reply) = endpoint.cookies.create_reply(
-                            packet.as_bytes(),
-                            packet.sender_id,
-                            &binding,
-                            now,
-                        ) {
-                            tracing::debug!(
-                                peer_id = ?from,
-                                "under load: answering a handshake response with a cookie"
-                            );
-                            out.queue_to_peer(from)
-                                .push(PacketMut::from(reply.as_bytes()));
-                        }
-                        return;
-                    }
-                    verified_mac2 = true;
-                }
-                None => {
-                    if !endpoint.allow_unattributed_under_load(now) {
-                        return;
-                    }
-                }
-            }
-        }
-        if !verified_mac2 && !self.has_bad_resp_token(false, now) {
-            match from {
-                Some(from_id) => {
-                    let binding = cookie_binding(from_id);
-                    if !endpoint
-                        .cookies
-                        .check_mac2(packet.as_bytes(), &binding, now)
-                    {
-                        if let Some(reply) = endpoint.cookies.create_reply(
-                            packet.as_bytes(),
-                            packet.sender_id,
-                            &binding,
-                            now,
-                        ) {
-                            out.queue_to_peer(from_id)
-                                .push(PacketMut::from(reply.as_bytes()));
-                        }
-                        return;
-                    }
-                    verified_mac2 = true;
-                }
-                None => return,
-            }
-        }
-        if verified_mac2 && !self.has_bad_resp_token(true, now) {
-            return;
-        }
-        if from.is_none() && !endpoint.has_unattributed_init_token(now) {
-            return;
-        }
-
+    ) -> bool {
         let Some(session) =
             self.handshake
                 .finish(packet, &self.config.psk, &endpoint.my_cookie, now)
         else {
-            self.take_bad_resp_token(verified_mac2);
-            if from.is_none() {
-                endpoint.take_unattributed_init_token();
-            }
             tracing::debug!("handshake response failed to complete");
-            return;
+            return false;
         };
 
         // Handshake completed: reset the give-up retransmit counter (Go wireguard-go
@@ -950,6 +805,7 @@ impl Peer {
         // `BeginSymmetricSession` / `timersHandshakeComplete` for a received handshake response).
         // The caller turns this into the actual send — see [`Endpoint::send_priority_message`].
         out.note_session_established(self.id);
+        true
     }
 
     fn recv_transport_data(
@@ -1336,9 +1192,9 @@ struct EndpointState {
     /// Rate limiter for replayed unattributed (`from == None`) initiation DH attempts (`[H-10]`).
     unattributed_replay_init_mt: u32,
     unattributed_replay_init_refill: Option<Instant>,
-    /// Ring buffer of the last 128 accepted initiation `mac1` tags to drop exact replays pre-DH
-    /// without charging either the victim's or the origin's rate buckets (`[H-10]`).
-    recent_init_mac1s: Box<[[u8; 16]; 128]>,
+    /// Ring buffer of the last 512 accepted initiation `mac1` tags to drop exact replays pre-DH
+    /// without charging either the victim's or the origin's rate buckets (`[H-10]`, `[M-08]`).
+    recent_init_mac1s: Box<[[u8; 16]; 512]>,
     recent_init_mac1_pos: usize,
     recent_init_mac1_len: usize,
     ids: IdMap,
@@ -1428,7 +1284,7 @@ impl Endpoint {
                 unattributed_init_refill: None,
                 unattributed_replay_init_mt: 16_000,
                 unattributed_replay_init_refill: None,
-                recent_init_mac1s: Box::new([[0u8; 16]; 128]),
+                recent_init_mac1s: Box::new([[0u8; 16]; 512]),
                 recent_init_mac1_pos: 0,
                 recent_init_mac1_len: 0,
                 ids: Default::default(),
@@ -1718,7 +1574,6 @@ impl Endpoint {
         }
 
         const MAX_HANDSHAKES_PER_RECV_BATCH: usize = 16;
-        let now_batch = Instant::now();
         let mut handshakes_processed = 0usize;
         for packet in handshakes {
             let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
@@ -1727,7 +1582,7 @@ impl Endpoint {
             };
             // Verify `mac1` BEFORE counting toward `MAX_HANDSHAKES_PER_RECV_BATCH` or bumping
             // `state.load` so forged packets without our public key cannot starve valid handshakes
-            // or trigger permanent `under_load` cookie mode (`[M-12]`).
+            // or trigger permanent `under_load` cookie mode (`[M-12]`, `[M-07]`).
             if !self.state.my_cookie.verify_macs(init.as_bytes()) {
                 tracing::trace!("dropping handshake initiation with an invalid mac1");
                 continue;
@@ -1737,45 +1592,37 @@ impl Endpoint {
                 continue;
             }
             if handshakes_processed >= MAX_HANDSHAKES_PER_RECV_BATCH {
-                let _ = self.state.load.record_initiation(now_batch);
                 continue;
             }
-            handshakes_processed += 1;
-            self.process_one_handshake(from, packet, &mut ret);
+            if self.process_one_handshake(from, packet, &mut ret) {
+                handshakes_processed += 1;
+            }
         }
-
-        let mut dispatch_session =
-            |session_id: SessionId, packets: Vec<PacketMut>, hs_used: &mut usize| {
-                let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                    tracing::debug!(?session_id, "session not found");
-                    return;
-                };
-                let Some(peer) = self.peers.get_mut(peer_id) else {
-                    tracing::warn!(?peer_id, "no peer found");
-                    return;
-                };
-
-                peer.recv(
-                    &mut self.state,
-                    from,
-                    hs_used,
-                    MAX_HANDSHAKES_PER_RECV_BATCH,
-                    session_id,
-                    packets,
-                    &mut ret,
-                );
-            };
 
         match packets_by_session {
             SessionBuckets::Empty => {}
             SessionBuckets::Single(session_id, packets) => {
                 tracing::trace!(n = 1, "processing packets");
-                dispatch_session(session_id, packets, &mut handshakes_processed);
+                self.dispatch_session_packets(
+                    session_id,
+                    from,
+                    &mut handshakes_processed,
+                    MAX_HANDSHAKES_PER_RECV_BATCH,
+                    packets,
+                    &mut ret,
+                );
             }
             SessionBuckets::Many(list) => {
                 tracing::trace!(n = list.len(), "processing packets");
                 for (session_id, packets) in list {
-                    dispatch_session(session_id, packets, &mut handshakes_processed);
+                    self.dispatch_session_packets(
+                        session_id,
+                        from,
+                        &mut handshakes_processed,
+                        MAX_HANDSHAKES_PER_RECV_BATCH,
+                        packets,
+                        &mut ret,
+                    );
                 }
             }
         }
@@ -1783,26 +1630,231 @@ impl Endpoint {
         ret
     }
 
+    fn dispatch_session_packets(
+        &mut self,
+        session_id: SessionId,
+        from: Option<PeerId>,
+        handshakes_processed: &mut usize,
+        max_handshakes: usize,
+        mut packets: Vec<PacketMut>,
+        out: &mut RecvResult,
+    ) {
+        let Some(&target_peer_id) = self.state.ids.get_by_session_id(&session_id) else {
+            tracing::debug!(?session_id, "session not found");
+            return;
+        };
+        if !self.peers.contains_key(&target_peer_id) {
+            tracing::warn!(?target_peer_id, "no peer found");
+            return;
+        }
+        let pre_len = packets.len();
+        let mut resp_packets = Vec::new();
+        packets.retain_mut(|packet| match Message::try_from(packet.as_ref()) {
+            Err(()) => {
+                tracing::trace!("dropping invalid packet");
+                false
+            }
+            Ok(Message::TransportDataHeader(_)) => true,
+            Ok(Message::HandshakeResponse(_)) => {
+                resp_packets.push(packet.clone());
+                false
+            }
+            Ok(Message::CookieReply(resp)) => {
+                if from.is_some_and(|origin_id| origin_id != target_peer_id) {
+                    tracing::trace!(?from, ?target_peer_id, "dropping cross-peer cookie reply");
+                    return false;
+                }
+                if let Some(peer) = self.peers.get_mut(&target_peer_id) {
+                    let Some(handshake_mac1) =
+                        peer.handshake.mac1_for_cookie_reply(resp.receiver_id)
+                    else {
+                        tracing::trace!(
+                            "dropping cookie reply with no matching in-flight handshake mac1"
+                        );
+                        return false;
+                    };
+                    peer.cookie_sender.receive_cookie(resp, handshake_mac1);
+                }
+                false
+            }
+            Ok(Message::HandshakeInitiation(_)) => {
+                debug_assert!(
+                    false,
+                    "handshake initiations should have been filtered out prior to calling recv"
+                );
+                tracing::warn!("unexpected handshake init in recv");
+                false
+            }
+        });
+        for pkt in resp_packets {
+            let Ok(Message::HandshakeResponse(resp)) = Message::try_from(pkt.as_ref()) else {
+                continue;
+            };
+            self.process_handshake_response(
+                target_peer_id,
+                from,
+                handshakes_processed,
+                max_handshakes,
+                resp,
+                out,
+            );
+        }
+        let post_len = packets.len();
+        if post_len != pre_len {
+            tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
+        }
+        if let Some(peer) = self.peers.get_mut(&target_peer_id) {
+            peer.recv_transport_data(&mut self.state, session_id, packets, out);
+        }
+    }
+
+    fn process_handshake_response(
+        &mut self,
+        target_peer_id: PeerId,
+        from: Option<PeerId>,
+        handshakes_processed: &mut usize,
+        max_handshakes: usize,
+        packet: &HandshakeResponse,
+        out: &mut RecvResult,
+    ) {
+        if !self.state.my_cookie.verify_macs(packet.as_bytes()) {
+            tracing::trace!("dropping handshake response with an invalid mac1");
+            return;
+        }
+        if !self
+            .peers
+            .get(&target_peer_id)
+            .is_some_and(|p| p.handshake.matches_initiated_id(packet.receiver_id))
+        {
+            tracing::trace!("dropping unsolicited handshake response for unknown initiated id");
+            return;
+        }
+        if *handshakes_processed >= max_handshakes {
+            return;
+        }
+        let now = Instant::now();
+        let under_load = self.state.load.record_initiation(now);
+        let mut verified_mac2 = false;
+        if under_load {
+            match from {
+                Some(origin_id) => {
+                    let binding = cookie_binding(origin_id);
+                    if !self
+                        .state
+                        .cookies
+                        .check_mac2(packet.as_bytes(), &binding, now)
+                    {
+                        if let Some(reply) = self.state.cookies.create_reply(
+                            packet.as_bytes(),
+                            packet.sender_id,
+                            &binding,
+                            now,
+                        ) {
+                            tracing::debug!(
+                                peer_id = ?origin_id,
+                                "under load: answering a handshake response with a cookie"
+                            );
+                            out.queue_to_peer(origin_id)
+                                .push(PacketMut::from(reply.as_bytes()));
+                        }
+                        return;
+                    }
+                    verified_mac2 = true;
+                }
+                None => {
+                    if !self.state.allow_unattributed_under_load(now) {
+                        return;
+                    }
+                }
+            }
+        }
+        // Charge `bad_resp` strictly to `from` (`origin_id`), never to target victim `target_peer_id`
+        // (`[H-03]`); unattributed (`from == None`) frames use only `unattributed_init_mt`.
+        match from {
+            Some(origin_id) => {
+                if !self.peers.contains_key(&origin_id) {
+                    return;
+                }
+                if !verified_mac2
+                    && !self
+                        .peers
+                        .get_mut(&origin_id)
+                        .is_some_and(|p| p.has_bad_resp_token(false, now))
+                {
+                    let binding = cookie_binding(origin_id);
+                    if !self
+                        .state
+                        .cookies
+                        .check_mac2(packet.as_bytes(), &binding, now)
+                    {
+                        if let Some(reply) = self.state.cookies.create_reply(
+                            packet.as_bytes(),
+                            packet.sender_id,
+                            &binding,
+                            now,
+                        ) {
+                            out.queue_to_peer(origin_id)
+                                .push(PacketMut::from(reply.as_bytes()));
+                        }
+                        return;
+                    }
+                    verified_mac2 = true;
+                }
+                if verified_mac2
+                    && !self
+                        .peers
+                        .get_mut(&origin_id)
+                        .is_some_and(|p| p.has_bad_resp_token(true, now))
+                {
+                    return;
+                }
+            }
+            None => {
+                if !self.state.has_unattributed_init_token(now) {
+                    return;
+                }
+            }
+        }
+
+        *handshakes_processed += 1;
+        let completed = self
+            .peers
+            .get_mut(&target_peer_id)
+            .is_some_and(|p| p.finish_handshake_response(&mut self.state, packet, now, out));
+        if !completed {
+            match from {
+                Some(origin_id) => {
+                    if let Some(origin) = self.peers.get_mut(&origin_id) {
+                        origin.take_bad_resp_token(verified_mac2);
+                    }
+                }
+                None => {
+                    self.state.take_unattributed_init_token();
+                }
+            }
+        }
+    }
+
     fn process_one_handshake(
         &mut self,
         from: Option<PeerId>,
         packet: PacketMut,
         out: &mut RecvResult,
-    ) {
+    ) -> bool {
         let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
             tracing::debug!("message parsing failed");
-            return;
+            return false;
         };
 
         // `mac1` is checked first so unauthenticated frames without knowledge of our node public
         // key cannot trip `under_load` cookie mode (`[M-12]`).
         if !self.state.my_cookie.verify_macs(init.as_bytes()) {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
-            return;
+            return false;
         }
         if self.state.seen_init_mac1(&init.mac1) {
             tracing::trace!("dropping replayed handshake initiation matching recent mac1");
-            return;
+            return false;
         }
         let now = Instant::now();
         let under_load = self.state.load.record_initiation(now);
@@ -1822,14 +1874,14 @@ impl Endpoint {
                         .check_mac2(init.as_bytes(), &binding, now)
                     {
                         self.send_cookie_reply(from, init, &binding, now, out);
-                        return;
+                        return false;
                     }
                 }
                 None => {
                     // Fail-closed rate cap when `from == None` under load (`[H-08]`): without an
                     // underlay origin to challenge with `mac2`, throttle strictly before X25519 DH.
                     if !self.state.allow_unattributed_under_load(now) {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -1854,7 +1906,7 @@ impl Endpoint {
                             .check_mac2(init.as_bytes(), &binding, now)
                         {
                             self.send_cookie_reply(origin_id, init, &binding, now, out);
-                            return;
+                            return false;
                         }
                         verified_mac2 = true;
                     }
@@ -1868,21 +1920,21 @@ impl Endpoint {
                         ?origin_id,
                         "dropping initiation: mac2 bad/replay-init DH gate throttled"
                     );
-                    return;
+                    return false;
                 }
             }
             None => {
                 if !self.state.has_unattributed_init_token(now)
                     || !self.state.has_unattributed_replay_init_token(now)
                 {
-                    return;
+                    return false;
                 }
             }
         }
 
         let ids = &self.state.ids;
         let peers = &mut self.peers;
-        let Some(handshake) = ReceivedHandshake::new_checked(
+        let handshake = match ReceivedHandshake::new_checked_result(
             init,
             &self.state.my_key,
             &self.state.my_cookie,
@@ -1894,29 +1946,39 @@ impl Endpoint {
                     .get_mut(&peer_id)
                     .is_some_and(|p| p.has_handshake_tokens(now))
             },
-        ) else {
-            match from {
-                Some(origin_id) => {
-                    if let Some(origin) = self.peers.get_mut(&origin_id) {
-                        origin.take_bad_init_token(verified_mac2);
+        ) {
+            Ok(hs) => hs,
+            Err(HandshakeParseError::PeerThrottled) => {
+                // Authentic peer throttled pre-`ss`: record `mac1` so exact replays cannot re-burn
+                // ephemeral DH, without debiting `origin`'s `bad_init` bucket (`[M-08]`).
+                self.state.record_init_mac1(init.mac1);
+                tracing::trace!("peer throttled pre-ss-DH");
+                return true;
+            }
+            Err(HandshakeParseError::BadCrypto) => {
+                match from {
+                    Some(origin_id) => {
+                        if let Some(origin) = self.peers.get_mut(&origin_id) {
+                            origin.take_bad_init_token(verified_mac2);
+                        }
+                    }
+                    None => {
+                        self.state.take_unattributed_init_token();
                     }
                 }
-                None => {
-                    self.state.take_unattributed_init_token();
-                }
+                tracing::trace!("parsing received handshake failed");
+                return true;
             }
-            tracing::trace!("parsing received handshake failed or peer throttled pre-ss-DH");
-            return;
         };
         self.state.record_init_mac1(init.mac1);
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
             tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
-            return;
+            return true;
         };
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             tracing::error!(?peer_id, "no peer entry for peer id");
-            return;
+            return true;
         };
 
         let was_replay = peer.respond_to_handshake(&mut self.state, handshake, now, out);
@@ -1932,6 +1994,7 @@ impl Endpoint {
                 }
             }
         }
+        true
     }
 
     /// Queue a cookie reply to `from` in answer to `init` (wireguard-go

@@ -919,6 +919,7 @@ async fn reauth_enqueues_reauth_command() {
     let (state_tx, _state_rx) = broadcast::channel(4);
     let mut client = AsyncControlClient {
         connected_rx: watch::channel(false).1,
+        lagged_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         base_url: "https://control.example/".parse().unwrap(),
         state_tx,
         command_tx,

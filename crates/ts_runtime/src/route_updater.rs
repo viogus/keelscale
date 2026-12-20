@@ -550,12 +550,16 @@ fn split_inbound_routes(
     forwarder_transport: OverlayTransportId,
     is_tun_mode: bool,
     snat_subnet_routes: bool,
+    enable_ipv6: bool,
     advertised_routes: &[ipnet::IpNet],
 ) -> ts_bart::Table<InboundRouteAction> {
     let mut out = ts_bart::Table::default();
 
     for &accepted_route in &node.accepted_routes {
         let r = accepted_route.trunc();
+        if !enable_ipv6 && matches!(r, ipnet::IpNet::V6(_)) {
+            continue;
+        }
         // Forbidden (host-local / cloud-infra) prefixes are rejected BEFORE any self-address or
         // subnet classification so control can never smuggle them in via `addresses`/VIPs.
         if ts_control::is_forbidden_non_exit_prefix(&r) {
@@ -600,6 +604,7 @@ impl RouteUpdater {
             self.forwarder_overlay_transport,
             self.is_tun_mode,
             self.env.snat_subnet_routes,
+            self.env.enable_ipv6,
             &advertised,
         );
 
@@ -748,7 +753,7 @@ mod tests {
             "0.0.0.0/0".parse().unwrap(),
         ];
 
-        let table = split_inbound_routes(&node, app, fwd, false, true, &advertised);
+        let table = split_inbound_routes(&node, app, fwd, false, true, true, &advertised);
 
         // Own tailnet host addresses terminate in the application netstack.
         assert_eq!(routed_transport(&table, "100.64.0.7"), Some(app));
@@ -762,12 +767,12 @@ mod tests {
         assert_eq!(routed_transport(&table, "8.8.8.8"), Some(fwd));
 
         // In TUN mode with `--snat-subnet-routes=false`, non-/0 subnet routes go to `keel0` (`app`).
-        let tun_l3 = split_inbound_routes(&node, app, fwd, true, false, &advertised);
+        let tun_l3 = split_inbound_routes(&node, app, fwd, true, false, true, &advertised);
         assert_eq!(routed_transport(&tun_l3, "192.168.1.5"), Some(app));
         assert_eq!(routed_transport(&tun_l3, "8.8.8.8"), Some(fwd));
 
         // In TUN mode with `--snat-subnet-routes=true`, non-/0 subnet routes go to `fwd` for SNAT.
-        let tun_snat = split_inbound_routes(&node, app, fwd, true, true, &advertised);
+        let tun_snat = split_inbound_routes(&node, app, fwd, true, true, true, &advertised);
         assert_eq!(routed_transport(&tun_snat, "192.168.1.5"), Some(fwd));
         assert_eq!(routed_transport(&tun_snat, "8.8.8.8"), Some(fwd));
     }
@@ -790,7 +795,7 @@ mod tests {
         // Local node advertised ONLY 192.168.1.0/24 (NOT 172.17/16, NOT 0.0.0.0/0).
         let advertised: Vec<ipnet::IpNet> = vec!["192.168.1.0/24".parse().unwrap()];
         for snat in [true, false] {
-            let table = split_inbound_routes(&node, app, fwd, true, snat, &advertised);
+            let table = split_inbound_routes(&node, app, fwd, true, snat, true, &advertised);
             let want_subnet = if snat { fwd } else { app };
             assert_eq!(routed_transport(&table, "100.64.0.7"), Some(app));
             assert_eq!(routed_transport(&table, "100.64.99.1"), Some(app));
@@ -806,7 +811,7 @@ mod tests {
         // subnets for `app` (raw `keel0` L3 injection): longest-prefix-match falls through only to
         // `0.0.0.0/0 -> Some(fwd)` where `HostExitDialer` enforces SSRF/RFC1918 blocks.
         let exit_only: Vec<ipnet::IpNet> = vec!["0.0.0.0/0".parse().unwrap()];
-        let table_exit = split_inbound_routes(&node, app, fwd, true, false, &exit_only);
+        let table_exit = split_inbound_routes(&node, app, fwd, true, false, true, &exit_only);
         for ip in ["192.168.1.42", "172.17.0.2", "100.100.100.200", "8.8.8.8"] {
             let route = routed_transport(&table_exit, ip);
             assert_ne!(route, Some(app), "{ip} must never enter raw keel0 L3 path");
@@ -838,5 +843,23 @@ mod tests {
             out, derp_underlay,
             "no direct-ready peers => unchanged derp map"
         );
+    }
+
+    #[test]
+    fn inbound_split_omits_ipv6_routes_when_ipv6_disabled() {
+        let app = OverlayTransportId(0);
+        let fwd = OverlayTransportId(1);
+        let mut node = split_router_node();
+        node.accepted_routes.push("fd00:1234::/48".parse().unwrap());
+        let advertised: Vec<ipnet::IpNet> = vec![
+            "192.168.1.0/24".parse().unwrap(),
+            "fd00:1234::/48".parse().unwrap(),
+        ];
+
+        let table = split_inbound_routes(&node, app, fwd, true, true, false, &advertised);
+        assert_eq!(routed_transport(&table, "100.64.0.7"), Some(app));
+        assert_eq!(routed_transport(&table, "192.168.1.5"), Some(fwd));
+        assert_eq!(routed_transport(&table, "fd7a:115c:a1e0::7"), None);
+        assert_eq!(routed_transport(&table, "fd00:1234::1"), None);
     }
 }

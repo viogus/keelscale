@@ -24,14 +24,31 @@ pub struct CapLookup {
     /// Set of free [`CapId`]s to be reused. New ids are allocated from the freelist
     /// first to minimize sparseness in `caps_to_rules`.
     freelist: DynBitset,
+
+    /// Cumulative allocated 64-bit words across `caps_to_rules` and `freelist` (`[H-09]`).
+    bitset_words: usize,
 }
 
 impl CapLookup {
+    /// Current cumulative allocated `u64` words backing capability rule bitsets (`[H-09]`).
+    #[inline]
+    pub fn bitset_words(&self) -> usize {
+        self.bitset_words
+    }
+
     /// Mark the given `cap_name` as accepting for the given `rule_id`.
     pub fn insert(&mut self, cap_name: &str, rule_id: RuleId) -> CapId {
         let id = if let Some(&id) = self.ids.get(cap_name) {
             id
-        } else if let Some(id) = crate::bart::pop_freelist(&mut self.freelist) {
+        } else if let Some(id) = {
+            let before = self.freelist.allocated_words();
+            let popped = crate::bart::pop_freelist(&mut self.freelist);
+            self.bitset_words = self
+                .bitset_words
+                .saturating_add(self.freelist.allocated_words())
+                .saturating_sub(before);
+            popped
+        } {
             self.ids.insert(cap_name.to_string(), id);
 
             id
@@ -43,7 +60,13 @@ impl CapLookup {
             id
         };
 
-        self.caps_to_rules[id].get_or_insert_default().set(rule_id);
+        let entry = self.caps_to_rules[id].get_or_insert_default();
+        let before = entry.allocated_words();
+        entry.set(rule_id);
+        self.bitset_words = self
+            .bitset_words
+            .saturating_add(entry.allocated_words())
+            .saturating_sub(before);
 
         id
     }
@@ -55,19 +78,31 @@ impl CapLookup {
         };
 
         let remove = if let Some(Some(rules)) = self.caps_to_rules.get_mut(id) {
+            let before = rules.allocated_words();
             rules.clear(rule_id);
+            self.bitset_words = self
+                .bitset_words
+                .saturating_add(rules.allocated_words())
+                .saturating_sub(before);
             rules.is_empty()
         } else {
             false
         };
 
         if remove {
-            if let Some(ent) = self.caps_to_rules.get_mut(id) {
-                *ent = None;
-            };
+            if let Some(ent) = self.caps_to_rules.get_mut(id)
+                && let Some(old) = ent.take()
+            {
+                self.bitset_words = self.bitset_words.saturating_sub(old.allocated_words());
+            }
 
             self.ids.remove(cap_name);
+            let before = self.freelist.allocated_words();
             self.freelist.set(id);
+            self.bitset_words = self
+                .bitset_words
+                .saturating_add(self.freelist.allocated_words())
+                .saturating_sub(before);
         }
 
         self.compact();
@@ -78,6 +113,7 @@ impl CapLookup {
         self.caps_to_rules.clear();
         self.ids.clear();
         self.freelist.clear_all();
+        self.bitset_words = 0;
     }
 
     /// Resolve all rule IDs for which any of the `caps` in caps accepts.
@@ -95,7 +131,13 @@ impl CapLookup {
             self.caps_to_rules.pop();
         }
 
+        let before = self.freelist.allocated_words();
         self.freelist.zero_from(self.caps_to_rules.len());
+        let after = self.freelist.allocated_words();
+        self.bitset_words = self
+            .bitset_words
+            .saturating_add(after)
+            .saturating_sub(before);
     }
 }
 

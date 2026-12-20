@@ -116,6 +116,40 @@ impl RelayAllocState {
     }
 }
 
+fn collect_usable_non_loopback_ips(
+    iface_source: &crate::local_addrs::InterfaceAddrSource,
+    extra: &[IpAddr],
+) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut push_usable = |raw: IpAddr| {
+        let ip = raw.to_canonical();
+        let usable = match ip {
+            IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_unspecified()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast()
+            }
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
+        };
+        if usable && !out.contains(&ip) {
+            out.push(ip);
+        }
+    };
+    if let Ok(ifaces) = iface_source() {
+        for iface in ifaces {
+            if iface.up && !iface.loopback_iface {
+                push_usable(iface.ip);
+            }
+        }
+    }
+    for &ip in extra {
+        push_usable(ip);
+    }
+    out
+}
+
 impl MagicSock {
     /// Builder: install the ACL capability authorizer for inbound `0x08` relay allocation requests.
     pub fn with_relay_alloc_authorizer(mut self, auth: RelayAllocAuthorizer) -> Self {
@@ -127,31 +161,55 @@ impl MagicSock {
     pub fn set_relay_server(&self, server: Option<Arc<UdpRelayServer>>) {
         if let Some(srv) = &server {
             srv.set_allow_private_addrs(self.allow_private_relay_addrs());
+            let iface_src = Arc::clone(&self.interface_addrs);
+            let seed: Vec<IpAddr> = self
+                .self_endpoints()
+                .into_iter()
+                .map(|ep| ep.addr.ip())
+                .collect();
+            srv.ensure_local_self_ips(Arc::new(move || {
+                collect_usable_non_loopback_ips(&iface_src, &seed)
+            }));
         }
         *lock(&self.relay_server) = server;
     }
 
-    /// All non-loopback, non-unspecified local interface IPs (regardless of
-    /// `allow_private_relay_addrs`) used to reject relay self-loopback datagrams (`[M-07]`).
-    pub fn local_non_loopback_ips(&self) -> Vec<IpAddr> {
-        let mut out = Vec::new();
-        for ep in self.self_endpoints() {
-            let ip = ep.addr.ip().to_canonical();
-            let usable = match ip {
-                IpAddr::V4(v4) => {
-                    !v4.is_loopback()
-                        && !v4.is_link_local()
-                        && !v4.is_unspecified()
-                        && !v4.is_multicast()
-                        && !v4.is_broadcast()
-                }
-                IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
-            };
-            if usable && !out.contains(&ip) {
-                out.push(ip);
+    /// Re-key peer-relay path slots, active UDP leg hysteresis, and pending/attempt tracking
+    /// when a peer rotates its active disco key (`[M-09]`).
+    pub(super) fn migrate_disco_relay_state(
+        &self,
+        previous: &DiscoPublicKey,
+        current: &DiscoPublicKey,
+    ) {
+        lock(&self.relay_paths).rekey_peer(previous, current);
+        {
+            let mut legs = lock(&self.active_udp_legs);
+            if let Some(prev_leg) = legs.remove(previous) {
+                legs.entry(*current).or_insert(prev_leg);
             }
         }
-        out
+        {
+            let mut alloc = lock(&self.relay_alloc);
+            for pending in alloc.pending_by_gen.values_mut() {
+                if pending.target_peer_disco == *previous {
+                    pending.target_peer_disco = *current;
+                }
+            }
+            if let Some(win) = alloc.attempts_by_target.remove(previous) {
+                alloc.attempts_by_target.entry(*current).or_insert(win);
+            }
+        }
+    }
+
+    /// All non-loopback, non-unspecified local interface IPs (regardless of
+    /// `allow_private_relay_addrs`) used to reject relay self-loopback datagrams (`[M-07]`, `[L-04]`).
+    pub fn local_non_loopback_ips(&self) -> Vec<IpAddr> {
+        let extra: Vec<IpAddr> = self
+            .self_endpoints()
+            .into_iter()
+            .map(|ep| ep.addr.ip())
+            .collect();
+        collect_usable_non_loopback_ips(&self.interface_addrs, &extra)
     }
 
     /// Return the currently attached [`UdpRelayServer`], if any.

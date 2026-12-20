@@ -1090,7 +1090,7 @@ pub(super) mod imp {
             let filename = format!("keelscale-{if_name}.conf");
             let mut stale: Vec<std::path::PathBuf> = conf_dirs
                 .into_iter()
-                .map(|dir| dir.join(&filename))
+                .flat_map(|dir| [dir.join(&filename), dir.join("keelscale-standby.conf")])
                 .collect();
             teardown_openwrt_dnsmasq_at(&mut stale, reload_openwrt_dnsmasq);
         }

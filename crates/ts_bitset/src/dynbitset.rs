@@ -16,10 +16,16 @@ pub struct DynBitset<const WORDS: usize = 1, const VEC_SIZE: usize = 1> {
 impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
     const BITSET_WIDTH: usize = WORDS * 64;
 
-    /// Number of allocated 64-bit words currently backing this bitset.
+    /// Number of allocated 64-bit words currently backing this bitset (counting actual spilled
+    /// heap capacity so retained allocations cannot hide behind logical `len`, `[H-10]`).
     #[inline]
     pub fn allocated_words(&self) -> usize {
-        self.inner.len() * WORDS
+        let chunks = if self.inner.spilled() {
+            self.inner.capacity()
+        } else {
+            self.inner.len()
+        };
+        chunks * WORDS
     }
 
     /// Shrink the backing storage to fit the actual set bits.
@@ -33,6 +39,9 @@ impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
     pub fn clear_all(&mut self) {
         self.offset = 0;
         self.inner.clear();
+        if self.inner.spilled() {
+            self.inner.shrink_to_fit();
+        }
     }
 
     /// Zero all bits after and including the specified bit.
@@ -89,6 +98,12 @@ impl<const WORDS: usize, const VEC_SIZE: usize> DynBitset<WORDS, VEC_SIZE> {
         }
         if self.inner.is_empty() {
             self.offset = 0;
+        }
+        if self.inner.spilled()
+            && (self.inner.len() <= VEC_SIZE
+                || self.inner.capacity() > self.inner.len().saturating_mul(2).max(VEC_SIZE * 2))
+        {
+            self.inner.shrink_to_fit();
         }
     }
 }
@@ -684,5 +699,27 @@ mod test {
         a.clear(65_535);
         assert!(a.is_empty());
         assert_eq!(a.allocated_words(), 0);
+    }
+
+    #[test]
+    fn h10_allocated_words_tracks_spilled_capacity_and_normalizes() {
+        let mut bs = TestBitset::EMPTY;
+        for idx in (0..256).step_by(64) {
+            bs.set(idx);
+        }
+        let words_before = bs.allocated_words();
+        assert!(
+            words_before >= 1,
+            "spilled chunks must report allocated words"
+        );
+        for idx in (64..256).step_by(64) {
+            bs.clear(idx);
+        }
+        assert!(
+            bs.allocated_words() <= words_before,
+            "normalize/clear must shrink excess capacity"
+        );
+        bs.clear_all();
+        assert_eq!(bs.allocated_words(), 0);
     }
 }

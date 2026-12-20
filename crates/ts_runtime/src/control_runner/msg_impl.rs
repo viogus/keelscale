@@ -240,6 +240,16 @@ impl Message<ControlNowUnix> for ControlRunner {
         _: ControlNowUnix,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        if !self.control_clock.is_anchored() {
+            let local_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok());
+            return match local_ts {
+                Some(ts) if ts >= ts_control::FLAG_EXPIRED_PEERS_EPOCH_UNIX => ts,
+                _ => i64::MAX,
+            };
+        }
         self.control_clock
             .now_utc(Instant::now(), local_now_utc())
             .timestamp()

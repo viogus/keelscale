@@ -911,6 +911,7 @@ async fn handle_noise_h2_request(
             } else {
                 MAX_UNAUTH_RPC_BODY_BYTES
             };
+            let body_started = std::time::Instant::now();
             let Ok(collected_res) = tokio::time::timeout(
                 Duration::from_secs(10),
                 Limited::new(req.into_body(), body_cap).collect(),
@@ -921,13 +922,16 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
+                auth_tracker.record_body_read_failure(body_started.elapsed());
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
+                auth_tracker.record_body_read_failure(body_started.elapsed());
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
             drop(body_bytes);
+            ticket.release_body_permit();
             if reg_req
                 .auth
                 .as_ref()
@@ -957,7 +961,6 @@ async fn handle_noise_h2_request(
             let (reg_resp, _) = state
                 .handle_register_prechecked_async(client_machine_key, reg_req)
                 .await;
-            ticket.release_body_permit();
             if reg_resp.machine_authorized
                 && !reg_resp.node_key_expired
                 && reg_resp.error.is_empty()
@@ -988,6 +991,7 @@ async fn handle_noise_h2_request(
             } else {
                 MAX_UNAUTH_RPC_BODY_BYTES
             };
+            let body_started = std::time::Instant::now();
             let Ok(collected_res) = tokio::time::timeout(
                 Duration::from_secs(10),
                 Limited::new(req.into_body(), body_cap).collect(),
@@ -998,13 +1002,16 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
+                auth_tracker.record_body_read_failure(body_started.elapsed());
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
             let Ok(map_req) = serde_json::from_slice::<WireMapRequest>(&body_bytes) else {
+                auth_tracker.record_body_read_failure(body_started.elapsed());
                 return text_response(StatusCode::BAD_REQUEST, "invalid MapRequest JSON");
             };
             drop(body_bytes);
+            ticket.release_body_permit();
             let tier = match state.preflight_map(client_machine_key, &map_req) {
                 Ok(t) => t,
                 Err(rej) => return map_reject_http_response(rej),
@@ -1015,7 +1022,6 @@ async fn handle_noise_h2_request(
                     "authenticated session capacity reached",
                 );
             };
-            ticket.release_body_permit();
             let compress_zstd = map_req.compress.eq_ignore_ascii_case("zstd");
             let omit_peers = map_req.omit_peers;
             let read_only = map_req.read_only;

@@ -731,6 +731,7 @@ pub(super) fn is_valid_upstream_v4(addr: SocketAddr, self_v4: Option<Ipv4Addr>) 
     // port-53 VPC resolver while blocking `169.254.169.254` IMDS and every other link-local IP.
     const AWS_VPC_DNS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 253);
     const AZURE_WIRESERVER_V4: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
+    const ALIYUN_IMDS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
     let SocketAddr::V4(v4) = addr else {
         return false;
     };
@@ -747,6 +748,7 @@ pub(super) fn is_valid_upstream_v4(addr: SocketAddr, self_v4: Option<Ipv4Addr>) 
         && !ip.is_broadcast()
         && !is_this_or_reserved
         && ip != AZURE_WIRESERVER_V4
+        && ip != ALIYUN_IMDS_V4
         && self_v4 != Some(ip)
 }
 

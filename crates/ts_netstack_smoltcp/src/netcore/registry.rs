@@ -76,7 +76,7 @@ mod tests {
         assert_eq!(generation, handle.generation);
         assert!(stack.socket_matches::<tcp::Socket>(handle));
         assert!(!stack.socket_matches::<udp::Socket>(handle));
-        stack.pending_tcp_closes.insert(handle);
+        stack.pending_tcp_closes.insert(handle, Instant::ZERO);
         stack.remove_socket(handle);
         assert_eq!(stack.handle_gen(handle.slot), None);
         assert!(!stack.socket_matches::<tcp::Socket>(handle));
@@ -172,7 +172,7 @@ mod tests {
         );
         let h = stack.add_socket(udp);
         // Deliberately inject a stale close to exercise the defense beyond removal cleanup.
-        stack.pending_tcp_closes.insert(h);
+        stack.pending_tcp_closes.insert(h, Instant::ZERO);
         assert!(!stack.drain_tcp_closes(Instant::ZERO));
         assert!(stack.socket_matches::<udp::Socket>(h));
         assert!(stack.pending_tcp_closes.is_empty());

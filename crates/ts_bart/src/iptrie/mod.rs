@@ -64,7 +64,9 @@ where
         }
     }
 
-    false
+    // A depth-4 node can carry an IPv4 `/32` at `BaseIndex::new(1)` when coexisting with a
+    // longer IPv6 prefix sharing the first 4 octets (`[L-10]`).
+    node.prefix_count() != 0 && node.get_prefix_exact(BaseIndex::new(1)).is_some()
 }
 
 #[cfg(test)]
@@ -287,5 +289,42 @@ mod test {
 
             proptest::prop_assert!(node.is_empty());
         }
+    }
+
+    #[test]
+    fn l10_depth4_contains_and_split_stack_v6_32_compression() {
+        use crate::RoutingTable as _;
+
+        // Single-trie depth-4 `BaseIndex::new(1)` coexistence: `contains` matches `lookup_address`.
+        let mut node = Node::<u32>::EMPTY;
+        let v4: ipnet::IpNet = "1.2.3.4/32".parse().unwrap();
+        let v6_long: ipnet::IpNet = "0102:0304::1/128".parse().unwrap();
+        let v4_ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let v6_long_ip: IpAddr = "0102:0304::1".parse().unwrap();
+        assert!(insert(&mut node, v4, 42).is_none());
+        assert!(insert(&mut node, v6_long, 99).is_none());
+        assert!(contains(&node, v4_ip));
+        assert_eq!(lookup_address(&node, v4_ip), Some(&42));
+        assert!(contains(&node, v6_long_ip));
+
+        // SplitStackTable: removing `::/33` while `::/32` survives at depth 4 must keep `::/32`
+        // as an IPv6 prefix (never misclassified as IPv4 `0.0.0.0/32`).
+        let mut table = crate::Table::<u32>::default();
+        let v4_def: ipnet::IpNet = "0.0.0.0/0".parse().unwrap();
+        let v6_32: ipnet::IpNet = "::/32".parse().unwrap();
+        let v6_33: ipnet::IpNet = "::/33".parse().unwrap();
+        assert!(table.insert(v4_def, 1).is_none());
+        assert!(table.insert(v4, 2).is_none());
+        assert!(table.insert(v6_32, 3).is_none());
+        assert!(table.insert(v6_33, 4).is_none());
+
+        assert_eq!(table.remove(v6_33), Some(4));
+        assert_eq!(table.lookup_prefix_exact(v6_32), Some(&3));
+        assert_eq!(table.lookup_prefix_exact(v4), Some(&2));
+        assert_eq!(table.remove(v6_32), Some(3));
+        assert_eq!(table.remove(v4), Some(2));
+        assert_eq!(table.remove(v4_def), Some(1));
+        assert_eq!(table.size4(), 0);
+        assert_eq!(table.size6(), 0);
     }
 }

@@ -205,7 +205,7 @@ impl Netstack {
                 let sock = get_socket_mut!(self, tcp::Socket, Some(handle));
                 sock.close();
 
-                self.pending_tcp_closes.insert(handle);
+                self.queue_pending_tcp_close(handle);
 
                 Response::Ok
             }
@@ -227,17 +227,30 @@ impl Netstack {
         }
     }
 
-    /// Immediately remove any sockets in `pending_tcp_closes` that have already reached `Closed`.
+    /// Immediately remove any sockets in `pending_tcp_closes` that have reached `Closed`,
+    /// drained `FinWait2`/`TimeWait` (`send_queue() == 0`), or exceeded
+    /// [`PENDING_TCP_CLOSE_TIMEOUT`] (`[H-06]`).
     pub(crate) fn reap_closed_pending_tcp(&mut self) {
+        let now = self.last_now;
         let mut pending = core::mem::take(&mut self.pending_tcp_closes);
-        pending.retain(|&handle| {
+        pending.retain(|&handle, &mut started| {
             // Covers a removed slot, a recycled slot of another generation/type, and any handle
             // still owned by a `TcpListener` (whose own close/backlog paths own teardown).
             if !self.socket_matches::<tcp::Socket>(handle) || self.is_tcp_listener_socket(handle) {
                 return false;
             }
-            let should_remove =
-                self.socket_set.get::<tcp::Socket>(handle.slot).state() == tcp::State::Closed;
+            let (state, send_queue) = {
+                let sock = self.socket_set.get::<tcp::Socket>(handle.slot);
+                (sock.state(), sock.send_queue())
+            };
+            let timed_out = now >= started + crate::netcore::PENDING_TCP_CLOSE_TIMEOUT;
+            let force_abort = timed_out
+                || (matches!(state, tcp::State::FinWait2 | tcp::State::TimeWait)
+                    && send_queue == 0);
+            let should_remove = state == tcp::State::Closed || force_abort;
+            if force_abort && state != tcp::State::Closed {
+                self.socket_set.get_mut::<tcp::Socket>(handle.slot).abort();
+            }
             if should_remove {
                 self.remove_socket(handle);
             }
@@ -249,6 +262,7 @@ impl Netstack {
     /// Drop all TCP sockets that have finished closing.
     #[tracing::instrument(level = "trace", skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self, now: smoltcp::time::Instant) -> bool {
+        self.last_now = now;
         let before = self.tcp_socket_count;
         // Reset connects historically disappeared before the next replay, producing missing_socket.
         // Check only outstanding connects so the bounded orphan cadence preserves that behavior.
@@ -345,7 +359,7 @@ impl Netstack {
                 (t.state() == tcp::State::Closed
                     && !t.can_recv()
                     && !owned.contains(&id)
-                    && !self.pending_tcp_closes.contains(&id))
+                    && !self.pending_tcp_closes.contains_key(&id))
                 .then_some(id)
             })
             .collect();
@@ -388,7 +402,7 @@ impl Netstack {
 
             _ => {
                 tracing::warn!("connecting socket was reset or closed");
-                self.pending_tcp_closes.insert(handle);
+                self.queue_pending_tcp_close(handle);
                 Response::Error(Error::ConnectionReset)
             }
         }
@@ -830,7 +844,7 @@ mod reap_tests {
                 .get::<tcp::Socket>(accepted.slot)
                 .can_recv()
         );
-        assert!(!stack.pending_tcp_closes.contains(&accepted));
+        assert!(!stack.pending_tcp_closes.contains_key(&accepted));
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);
 

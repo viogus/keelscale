@@ -28,7 +28,7 @@ use super::{
     },
     policy::{CompiledTailnetPolicy, PolicyNode, compile_policy},
     state_helpers::{
-        FastMapOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES,
+        FastMapOutcome, FastRegisterOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES,
         MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS,
         allocate_dynamic_ipv4, allocate_dynamic_ipv6, allocate_next_node_id,
         apply_hostinfo_to_record, assert_invariants_inner, bootstrap_key_allows_node_key,
@@ -1170,9 +1170,9 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: WireRegisterRequest,
     ) -> (WireRegisterResponse, bool) {
-        {
+        let durable_prechecked = {
             let mut guard = self.lock_inner();
-            if let Some(fast) = try_register_existing_fast(
+            match try_register_existing_fast(
                 &mut guard,
                 &self.rev_tx,
                 self.state_path.is_some(),
@@ -1180,15 +1180,16 @@ impl ControlState {
                 client_machine_key,
                 &req,
             ) {
-                return fast;
+                FastRegisterOutcome::Done(fast) => return fast,
+                FastRegisterOutcome::NeedsSlowPath { durable_prechecked } => durable_prechecked,
             }
-        }
+        };
         self.yield_for_pending_reload().await;
         let _async_tx = self.async_write_lock.lock().await;
         if self.state_path.is_some() {
             let st = Arc::clone(self);
             match tokio::task::spawn_blocking(move || {
-                st.handle_register_inner(client_machine_key, req, true)
+                st.handle_register_inner(client_machine_key, req, true, durable_prechecked)
             })
             .await
             {
@@ -1199,7 +1200,7 @@ impl ControlState {
                 ),
             }
         } else {
-            self.handle_register_inner(client_machine_key, req, true)
+            self.handle_register_inner(client_machine_key, req, true, durable_prechecked)
         }
     }
 
@@ -1208,7 +1209,7 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: WireRegisterRequest,
     ) -> (WireRegisterResponse, bool) {
-        self.handle_register_inner(client_machine_key, req, false)
+        self.handle_register_inner(client_machine_key, req, false, false)
     }
 
     fn handle_register_inner(
@@ -1216,6 +1217,7 @@ impl ControlState {
         client_machine_key: MachinePublicKey,
         req: WireRegisterRequest,
         quota_prechecked: bool,
+        durable_prechecked: bool,
     ) -> (WireRegisterResponse, bool) {
         if !quota_prechecked && !self.try_acquire_register_quota(client_machine_key, &req) {
             return (
@@ -1505,7 +1507,8 @@ impl ControlState {
                 }
             }
             if self.state_path.is_some() && (durable_changed || cross_key_evict.is_some()) {
-                if !unexpired
+                if !durable_prechecked
+                    && !unexpired
                     && cross_key_evict.is_none()
                     && !cand.is_static
                     && !guard.allow_durable_persist(client_machine_key, Instant::now())

@@ -497,7 +497,7 @@ impl MagicSock {
             disco_box_clock: std::sync::atomic::AtomicU64::new(1),
             disco_src_hasher: std::collections::hash_map::RandomState::new(),
             udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
-            udp_pre_aead_src_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
+            udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
             udp_pre_aead_known_sender_buckets: Mutex::new(Box::new([(4_096_000, now_init); 1024])),
             udp_pre_aead_sender_buckets: Mutex::default(),
@@ -1610,10 +1610,11 @@ impl MagicSock {
         }
         for ep in &accepted {
             match a2d.get(ep) {
-                Some(existing) if *existing != peer && live_other_claims.contains(ep) => {
+                Some(existing) if *existing == peer => {}
+                _ if live_other_claims.contains(ep) => {
                     tracing::debug!(
                         %ep,
-                        "ignoring learned candidate for already-attributed address"
+                        "ignoring learned candidate claimed by another peer"
                     );
                 }
                 _ => {
@@ -1899,6 +1900,7 @@ impl MagicSock {
                 None => (false, false),
             }
         };
+        self.migrate_disco_relay_state(previous, current);
         if !moved {
             // Nothing was carried over, so leave attribution alone: any entry still pointing at the
             // old key is dropped by the `retain_peers` that follows a netmap update.

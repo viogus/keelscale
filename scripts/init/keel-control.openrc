@@ -49,9 +49,23 @@ keel_control_clean_abs_path() {
         _p="${_p%/}"
     done
     case "${_p}" in
-        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*|*[!A-Za-z0-9._/-]*) return 1 ;;
     esac
     printf '%s\n' "${_p}"
+}
+
+keel_control_valid_listen() {
+    case "$1" in
+        ""|*[!A-Za-z0-9.:_\[\]%-]*) return 1 ;;
+    esac
+    return 0
+}
+
+keel_control_valid_extra_args() {
+    case "$1" in
+        *[\;\|\&\`\$\(\)\<\>\"\'\\]*) return 1 ;;
+    esac
+    return 0
 }
 
 start_pre() {
@@ -88,7 +102,7 @@ start_pre() {
         eerror "Refusing shared or symlinked noise-key directory '${noise_dir}'"
         return 1
     fi
-    checkpath --directory --mode 0700 "${noise_dir}"
+    checkpath --directory --mode 0700 "${noise_dir}" || return 1
     for _log_clean in "${_out_clean}" "${_err_clean}"; do
         log_dir=$(dirname "${_log_clean}")
         if [ -L "$log_dir" ] || [ -L "${_log_clean}" ] || { [ -e "${_log_clean}" ] && [ ! -f "${_log_clean}" ]; }; then
@@ -107,6 +121,14 @@ start_pre() {
             )
         fi
     done
+    if ! keel_control_valid_listen "${keel_control_listen}"; then
+        eerror "Refusing unsafe keel_control_listen '${keel_control_listen}'"
+        return 1
+    fi
+    if ! keel_control_valid_extra_args "${keel_control_extra_args}"; then
+        eerror "Refusing unsafe shell metacharacters in keel_control_extra_args"
+        return 1
+    fi
     output_log="${_out_clean}"
     error_log="${_err_clean}"
     command_args="serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${keel_control_extra_args}"

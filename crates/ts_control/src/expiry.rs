@@ -99,6 +99,8 @@ struct PristinePeer {
     /// Expiry timestamp that triggered local flagging, preventing backward `ControlTime` skew from
     /// resurrecting a peer whose expiry was never actually extended (`[H-01]`).
     expired_at_expiry: Option<DateTime<Utc>>,
+    /// Whether control explicitly asserted `expired == true` for this memoized key (`[H-01]`).
+    wire_expired: bool,
 }
 
 /// Tracks expired peers and the local-to-control clock delta, and mutates peers to reflect expiry.
@@ -227,12 +229,13 @@ impl ExpiryManager {
     }
 
     /// Control's estimated current time — Go `LocalBackend.ControlNow`: `local_now` shifted by the
-    /// stored [`clock_delta`](Self::clock_delta), saturating safely instead of panicking on
+    /// stored [`clock_delta`](Self::clock_delta), floored against the monotonic `Instant` anchor
+    /// when `local_now` jumps backward (`[M-01]`), saturating safely instead of panicking on
     /// arithmetic overflow. Every expiry comparison is made against this, not against the raw local
     /// clock.
     #[must_use]
     pub fn control_now(&self, local_now: DateTime<Utc>) -> DateTime<Utc> {
-        local_now
+        let raw_est = local_now
             .checked_add_signed(self.clock_delta)
             .unwrap_or_else(|| {
                 if self.clock_delta >= TimeDelta::zero() {
@@ -240,14 +243,44 @@ impl ExpiryManager {
                 } else {
                     DateTime::<Utc>::MIN_UTC
                 }
-            })
+            });
+        if let Some((anchor_ct, anchor_local, anchor_mono)) = self.control_time_anchor
+            && local_now < anchor_local
+        {
+            let elapsed = TimeDelta::from_std(
+                std::time::Instant::now().saturating_duration_since(anchor_mono),
+            )
+            .unwrap_or(TimeDelta::zero());
+            let mono_est = anchor_ct
+                .checked_add_signed(elapsed)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            return raw_est.max(mono_est);
+        }
+        raw_est
     }
 
     /// Control's estimated current time, or `None` when it overflows or lands before
     /// [`flag_expired_peers_epoch`] — the guard both `flagExpiredPeers` and `nextPeerExpiry` apply
     /// before doing anything at all.
     fn usable_control_now(&self, local_now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let control_now = local_now.checked_add_signed(self.clock_delta)?;
+        let control_now = if let Some((anchor_ct, anchor_local, anchor_mono)) =
+            self.control_time_anchor
+            && local_now < anchor_local
+        {
+            let elapsed = TimeDelta::from_std(
+                std::time::Instant::now().saturating_duration_since(anchor_mono),
+            )
+            .unwrap_or(TimeDelta::zero());
+            let mono_est = anchor_ct
+                .checked_add_signed(elapsed)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            match local_now.checked_add_signed(self.clock_delta) {
+                Some(raw) => raw.max(mono_est),
+                None => mono_est,
+            }
+        } else {
+            local_now.checked_add_signed(self.clock_delta)?
+        };
         (control_now >= flag_expired_peers_epoch()).then_some(control_now)
     }
 
@@ -300,10 +333,14 @@ impl ExpiryManager {
                         (Some(exp), Some(old_exp)) => {
                             exp > old_exp
                                 && exp > control_now
-                                && (!peer.expired || peer.node_key == broken_pristine)
+                                && ((!peer.expired && !pristine.wire_expired)
+                                    || (!peer.expired && peer.node_key == pristine.node_key)
+                                    || (peer.expired
+                                        && !pristine.wire_expired
+                                        && peer.node_key == broken_pristine))
                         }
                         (Some(exp), None) => !peer.expired && exp > control_now,
-                        (None, _) => !peer.expired,
+                        (None, _) => false,
                     };
                     if extended {
                         let pristine = self
@@ -324,14 +361,30 @@ impl ExpiryManager {
                             first_transition: true,
                         });
                     }
+                    let already_sanitized = peer.expired
+                        && peer.underlay_addresses.is_empty()
+                        && peer.derp_region.is_none()
+                        && peer.node_key == broken_pristine;
+                    // If control explicitly asserted `peer.expired == true` with unsanitized wire
+                    // fields, latch `wire_expired` and raise `expired_at_expiry` so a subsequent
+                    // pass over the sanitized copy cannot misinterpret `node_key == broken_pristine`
+                    // as an extension (`[H-01]`). Do not latch on a locally-sanitized copy from
+                    // `reevaluate_expiry`.
+                    if peer.expired
+                        && !already_sanitized
+                        && let Some(memo) = self.previously_expired.get_mut(&peer.stable_id)
+                    {
+                        memo.wire_expired = true;
+                        memo.expired_at_expiry =
+                            match (memo.expired_at_expiry, peer.node_key_expiry) {
+                                (Some(old_exp), Some(new_exp)) => Some(old_exp.max(new_exp)),
+                                (old_exp, new_exp) => old_exp.or(new_exp).or(Some(control_now)),
+                            };
+                    }
                     // Same key without a valid expiry extension (e.g. control restating an
                     // expired peer during a <=599s backward ControlTime step): keep the memo and
                     // keep the peer expired/sanitized (`[H-03]`).
-                    if peer.expired
-                        && peer.underlay_addresses.is_empty()
-                        && peer.derp_region.is_none()
-                        && peer.node_key == broken_pristine
-                    {
+                    if already_sanitized {
                         return None;
                     }
                     let mut sanitized = peer.clone();
@@ -350,15 +403,48 @@ impl ExpiryManager {
             }
         }
 
-        // Already expired (control said so, or we flagged it on an earlier pass). Still sanitize
+        // Already expired (control said so, or we flagged it on an earlier pass). Record/update
+        // `previously_expired` with `wire_expired = true` so subsequent `PeersChangedPatch` or
+        // backward `ControlTime` skew cannot resurrect a wire-expired key (`[H-01]`), and sanitize
         // wire-flagged expired peers that arrived with live endpoints, DERP region, or unbroken key
-        // (`[H-02]`), otherwise stop here so we do not re-log on every netmap.
+        // (`[H-02]`).
         if peer.expired {
             let broken_key = ts_keys::node_public_with_bad_old_prefix(peer.node_key);
-            if peer.underlay_addresses.is_empty()
+            let is_sanitized_input = peer.underlay_addresses.is_empty()
                 && peer.derp_region.is_none()
-                && peer.node_key == broken_key
-            {
+                && peer.node_key == broken_key;
+            self.previously_expired
+                .entry(peer.stable_id.clone())
+                .and_modify(|memo| {
+                    let memo_broken = ts_keys::node_public_with_bad_old_prefix(memo.node_key);
+                    let matches_memo_broken = is_sanitized_input
+                        && peer.underlay_addresses.is_empty()
+                        && peer.derp_region.is_none()
+                        && peer.node_key == memo_broken;
+                    if peer.node_key != memo.node_key && peer.node_key != memo_broken {
+                        memo.node_key = peer.node_key;
+                        memo.underlay_addresses.clear();
+                        memo.derp_region = None;
+                        memo.wire_expired = true;
+                    } else if !matches_memo_broken {
+                        memo.wire_expired = true;
+                    }
+                    if memo.wire_expired {
+                        memo.expired_at_expiry =
+                            match (memo.expired_at_expiry, peer.node_key_expiry) {
+                                (Some(old_exp), Some(new_exp)) => Some(old_exp.max(new_exp)),
+                                (old_exp, new_exp) => old_exp.or(new_exp).or(Some(control_now)),
+                            };
+                    }
+                })
+                .or_insert_with(|| PristinePeer {
+                    node_key: peer.node_key,
+                    underlay_addresses: Vec::new(),
+                    derp_region: None,
+                    expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
+                    wire_expired: true,
+                });
+            if is_sanitized_input {
                 return None;
             }
             let mut sanitized = peer.clone();
@@ -383,6 +469,7 @@ impl ExpiryManager {
                     underlay_addresses: peer.underlay_addresses.clone(),
                     derp_region: peer.derp_region,
                     expired_at_expiry: peer.node_key_expiry,
+                    wire_expired: false,
                 },
             )
             .is_none();
@@ -447,11 +534,13 @@ impl ExpiryManager {
         }
 
         let next = next?;
-        // Convert control-time `next` back to local wall-clock time when the local clock lags
-        // behind control (`clock_delta > 0`), so `next - local_now` fires on time rather than late
-        // by `clock_delta` (`[M-08]`). When `clock_delta <= 0`, preserve upstream Go's floor check.
-        let next = if self.clock_delta > TimeDelta::zero() {
-            next.checked_sub_signed(self.clock_delta)?
+        // Convert control-time `next` back to local wall-clock time when the effective clock runs
+        // ahead of `local_now` (`effective_delta > 0`, including after backward wall-clock jumps
+        // floored by the monotonic anchor `[M-01]`), so `next - local_now` fires on time rather than
+        // late (`[M-08]`). When `effective_delta <= 0`, preserve upstream Go's floor check.
+        let effective_delta = control_now - local_now;
+        let next = if effective_delta > TimeDelta::zero() {
+            next.checked_sub_signed(effective_delta)?
         } else {
             next
         };
@@ -916,5 +1005,58 @@ mod tests {
             .expect("strict expiry extension must restore peer");
         assert!(!restored.peer.expired);
         assert_eq!(restored.peer.node_key, local_p.node_key);
+    }
+
+    #[test]
+    fn h01_m01_wire_expired_non_resurrection_none_expiry_and_monotonic_local_floor() {
+        let mut em = ExpiryManager::new();
+        let t0 = now();
+        em.on_control_time(t0, t0);
+
+        // Pass 1: wire-expired peer with a past expiry is sanitized and memoized as `wire_expired`.
+        let orig_exp = t0 - TimeDelta::minutes(10);
+        let mut wp = peer("wire-exp", 11, Some(orig_exp));
+        wp.expired = true;
+        wp.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+        let san1 = em
+            .flag_expired_peer(&wp, t0)
+            .expect("pass 1 must sanitize wire-expired peer");
+        assert!(san1.peer.expired);
+        assert_ne!(san1.peer.node_key, wp.node_key);
+
+        // Pass 2: unflagged/future expiry without key rotation must NOT resurrect a wire-expired peer.
+        let mut restated_future = san1.peer.clone();
+        restated_future.node_key_expiry = Some(t0 + TimeDelta::hours(1));
+        assert!(
+            em.flag_expired_peer(&restated_future, t0).is_none(),
+            "wire-expired peer must not be resurrected by future expiry alone"
+        );
+        restated_future.expired = false;
+        let resan = em
+            .flag_expired_peer(&restated_future, t0)
+            .expect("unflagging restated wire-expired peer must re-sanitize");
+        assert!(resan.peer.expired);
+        assert!(resan.peer.derp_region.is_none());
+
+        // `(None, _)` must never restore a locally expired peer.
+        let mut em_none = ExpiryManager::new();
+        let lp = peer("loc-none", 12, Some(orig_exp));
+        let fl = em_none.flag_expired_peer(&lp, t0).unwrap();
+        let mut cleared_exp = fl.peer.clone();
+        cleared_exp.node_key_expiry = None;
+        assert!(
+            em_none.flag_expired_peer(&cleared_exp, t0).is_none(),
+            "clearing node_key_expiry to None must not resurrect locally expired peer"
+        );
+
+        // Backward local wall-clock jump must stay floored on the monotonic anchor (`[M-01]`).
+        let mut em_clock = ExpiryManager::new();
+        em_clock.on_control_time(t0, t0);
+        let jumped_back = t0 - TimeDelta::hours(2);
+        let floored = em_clock.control_now(jumped_back);
+        assert!(
+            floored >= t0,
+            "control_now must floor backward local wall-clock step at anchor: {floored} < {t0}"
+        );
     }
 }

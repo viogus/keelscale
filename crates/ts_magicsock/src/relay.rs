@@ -864,6 +864,32 @@ impl RelayPaths {
         }
     }
 
+    /// Re-key relay path slots, incumbent hysteresis, and reverse `(addr, VNI)` attributions
+    /// when a peer rotates from `previous` to `current` (`[M-09]`).
+    pub(crate) fn rekey_peer(&mut self, previous: &DiscoPublicKey, current: &DiscoPublicKey) {
+        if previous == current {
+            return;
+        }
+        if let Some(prev_slots) = self.by_peer.remove(previous) {
+            let entry = self.by_peer.entry(*current).or_default();
+            for slot in prev_slots {
+                if entry.len() < MAX_RELAY_SLOTS_PER_PEER
+                    && !entry.iter().any(|s| s.slot_key() == slot.slot_key())
+                {
+                    entry.push(slot);
+                }
+            }
+        }
+        if let Some(inc) = self.incumbent_slot.remove(previous) {
+            self.incumbent_slot.entry(*current).or_insert(inc);
+        }
+        for (owner, _) in self.by_addr_vni.values_mut() {
+            if owner == previous {
+                *owner = *current;
+            }
+        }
+    }
+
     /// Mutable access to `peer`'s primary/first relay slot (retained for single-slot unit tests).
     #[cfg(test)]
     pub(crate) fn get_mut(&mut self, peer: &DiscoPublicKey) -> Option<&mut RelayPath> {

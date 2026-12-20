@@ -626,7 +626,7 @@ pub(super) async fn up_pump(
                             .await,
                         ),
                     };
-                    tx.send_async(p.as_ref()).await;
+                    let _ = tx.try_send(p.as_ref());
                 }
                 // Authoritative reply (fast path): write it back into the TUN inline.
                 Intercept::Reply { response, src } => {
@@ -804,7 +804,7 @@ pub(super) async fn spawn_dns_tcp_netstack(
             rx: down_rx,
             tx: up_tx,
         },
-    ) = netstack::piped(config);
+    ) = netstack::piped_ingress_bounded(config, 256, 256 * 1024);
     let channel = netstack.command_channel();
 
     joinset.spawn(async move {

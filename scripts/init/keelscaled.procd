@@ -53,6 +53,10 @@ service_stopped() {
     echo "keelscaled still running after stop timeout; skipping post-stop cleanup" >&2
     return 0
   fi
+  if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' /etc/keelscale/state.json 2>/dev/null \
+      && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' /etc/keelscale/state.json 2>/dev/null; then
+    return 0
+  fi
   if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
     /usr/local/bin/keelscaled cleanup-net --tun tailscale0 || true
   elif command -v ip >/dev/null 2>&1; then

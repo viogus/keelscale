@@ -23,13 +23,18 @@ pin_project_lite::pin_project! {
         #[pin]
         inner: T,
         chunk: Option<B>,
+        consecutive_empty_chunks: usize,
     }
 }
 
 impl<T, B> FramedIo<T, B> {
     /// Construct a new `FramedIo` around the inner `Stream` + `Sink`.
     pub const fn new(inner: T) -> Self {
-        Self { inner, chunk: None }
+        Self {
+            inner,
+            chunk: None,
+            consecutive_empty_chunks: 0,
+        }
     }
 
     /// Convert this into the inner I
@@ -91,7 +96,6 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<&[u8]>> {
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 32;
-        let mut empty_chunks = 0usize;
         loop {
             if self.as_mut().has_chunk() {
                 let buf = self.project().chunk.as_ref().map_or(&[][..], |c| c.chunk());
@@ -100,8 +104,10 @@ where
                 match self.as_mut().project().inner.poll_next(cx) {
                     Poll::Ready(Some(Ok(chunk))) => {
                         if chunk.remaining() == 0 {
-                            empty_chunks += 1;
-                            if empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                            let this = self.as_mut().project();
+                            *this.consecutive_empty_chunks =
+                                this.consecutive_empty_chunks.saturating_add(1);
+                            if *this.consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
                                 return Poll::Ready(Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     "excessive consecutive empty Noise records",
@@ -109,7 +115,9 @@ where
                             }
                             continue;
                         }
-                        *self.as_mut().project().chunk = Some(chunk);
+                        let this = self.as_mut().project();
+                        *this.consecutive_empty_chunks = 0;
+                        *this.chunk = Some(chunk);
                     }
                     Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err.into())),
                     Poll::Ready(None) => return Poll::Ready(Ok(&[])),
@@ -187,6 +195,53 @@ mod tests {
             .read(&mut buf)
             .await
             .expect_err("must reject empty-chunk flood");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    struct PendingInterleavedStream {
+        events: VecDeque<Option<bytes::Bytes>>,
+    }
+
+    impl futures_util::Stream for PendingInterleavedStream {
+        type Item = std::io::Result<bytes::Bytes>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.events.pop_front() {
+                Some(Some(b)) => Poll::Ready(Some(Ok(b))),
+                Some(None) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h02_pending_interleaved_empty_chunks_reject_and_data_resets_counter() {
+        let mut events = VecDeque::new();
+        for _ in 0..31 {
+            events.push_back(Some(bytes::Bytes::new()));
+            events.push_back(None);
+        }
+        // Non-empty chunk resets consecutive counter.
+        events.push_back(Some(bytes::Bytes::from_static(b"ok")));
+        let mut io_ok = FramedIo::new(PendingInterleavedStream { events });
+        let mut buf = [0u8; 16];
+        let n = io_ok.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ok");
+        assert_eq!(io_ok.consecutive_empty_chunks, 0);
+
+        let mut flood = VecDeque::new();
+        for _ in 0..=32 {
+            flood.push_back(Some(bytes::Bytes::new()));
+            flood.push_back(None);
+        }
+        let mut io_bad = FramedIo::new(PendingInterleavedStream { events: flood });
+        let err = io_bad
+            .read(&mut buf)
+            .await
+            .expect_err("32+ empty chunks interleaved with Pending must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

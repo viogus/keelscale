@@ -1517,6 +1517,12 @@ pub(crate) fn try_open_map_session_fast(
     FastMapOutcome::Done(Ok((node_id, node_key, stream_id, ping_rx, cancel_rx)))
 }
 
+/// Outcome of the lock-free `/machine/register` fast path (`[H-10]`, `[M-02]`).
+pub(crate) enum FastRegisterOutcome {
+    Done((super::wire::WireRegisterResponse, bool)),
+    NeedsSlowPath { durable_prechecked: bool },
+}
+
 /// Try to handle `/machine/register` for an already-known, active, non-persisting node (e.g. a
 /// pinned or already-bound static node or ephemeral dynamic node) purely in memory (`[H-10]`).
 pub(crate) fn try_register_existing_fast(
@@ -1526,13 +1532,19 @@ pub(crate) fn try_register_existing_fast(
     reload_in_flight: bool,
     client_machine_key: MachinePublicKey,
     req: &super::wire::WireRegisterRequest,
-) -> Option<(super::wire::WireRegisterResponse, bool)> {
+) -> FastRegisterOutcome {
     if reload_in_flight {
-        return None;
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
     }
-    let node_key = req.node_key?;
+    let Some(node_key) = req.node_key else {
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
+    };
     if node_key.to_bytes().iter().all(|&b| b == 0) {
-        return Some((
+        return FastRegisterOutcome::Done((
             super::wire::WireRegisterResponse::rejected(
                 "RegisterRequest NodeKey cannot be all zeros",
             ),
@@ -1541,24 +1553,38 @@ pub(crate) fn try_register_existing_fast(
     }
     let now = Utc::now();
     if req.expiry.is_some_and(|exp| exp <= now) {
-        return None;
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
     }
     if let Some(old_key) = req.old_node_key
         && old_key != node_key
         && guard.key_to_id.contains_key(&old_key)
     {
-        return None;
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
     }
-    let &existing_id = guard.key_to_id.get(&node_key)?;
+    let Some(&existing_id) = guard.key_to_id.get(&node_key) else {
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
+    };
     let manifest = Arc::clone(&guard.manifest);
     let route_budget = remaining_dyn_route_budget(guard, Some(existing_id));
-    let orig_rec = guard.nodes.get(&existing_id)?;
+    let Some(orig_rec) = guard.nodes.get(&existing_id) else {
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
+    };
     if orig_rec.persist_in_flight || orig_rec.expired {
-        return None;
+        return FastRegisterOutcome::NeedsSlowPath {
+            durable_prechecked: false,
+        };
     }
     if let Some(pinned) = orig_rec.pinned_machine_key {
         if pinned != client_machine_key {
-            return Some((
+            return FastRegisterOutcome::Done((
                 super::wire::WireRegisterResponse::rejected(
                     "Noise machine_key does not match manifest pinned machine_key",
                 ),
@@ -1567,9 +1593,13 @@ pub(crate) fn try_register_existing_fast(
         }
     } else {
         // Needs TOFU persistence when `bound_machine_key` is still `None`.
-        let bound = orig_rec.bound_machine_key?;
+        let Some(bound) = orig_rec.bound_machine_key else {
+            return FastRegisterOutcome::NeedsSlowPath {
+                durable_prechecked: false,
+            };
+        };
         if bound != client_machine_key {
-            return Some((
+            return FastRegisterOutcome::Done((
                 super::wire::WireRegisterResponse::rejected(
                     "Noise machine_key mismatch for registered node_key",
                 ),
@@ -1621,15 +1651,19 @@ pub(crate) fn try_register_existing_fast(
         }
     }
     if has_state_path && durable_changed {
-        if !cand.is_static && !guard.allow_durable_persist(client_machine_key, Instant::now()) {
-            return Some((
-                super::wire::WireRegisterResponse::rejected(
-                    "per-machine durable register rate limit exceeded",
-                ),
-                false,
-            ));
+        let mut durable_prechecked = false;
+        if !cand.is_static {
+            if !guard.allow_durable_persist(client_machine_key, Instant::now()) {
+                return FastRegisterOutcome::Done((
+                    super::wire::WireRegisterResponse::rejected(
+                        "per-machine durable register rate limit exceeded",
+                    ),
+                    false,
+                ));
+            }
+            durable_prechecked = true;
         }
-        return None;
+        return FastRegisterOutcome::NeedsSlowPath { durable_prechecked };
     }
     let (uid, login, display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
     if let Some(live) = guard.nodes.get_mut(&existing_id) {
@@ -1643,7 +1677,7 @@ pub(crate) fn try_register_existing_fast(
             bump_revision_for_node(guard, rev_tx, Some(existing_id));
         }
     }
-    Some((
+    FastRegisterOutcome::Done((
         super::wire::WireRegisterResponse::authorized(uid, &login, display.as_deref()),
         false,
     ))

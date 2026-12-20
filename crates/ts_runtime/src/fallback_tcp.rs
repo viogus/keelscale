@@ -117,6 +117,8 @@ struct Inner {
     observer: Option<tokio::task::AbortHandle>,
     /// Application-netstack channel the observer and per-port listeners run on.
     channel: Channel,
+    /// Manager-scoped cap on concurrent fallback TCP connection handlers (`[L-07]`).
+    global_inflight: Arc<Semaphore>,
 }
 
 /// Manages the fallback-TCP handler registry and the lifecycle of the raw-SYN observer.
@@ -131,12 +133,14 @@ impl FallbackTcpManager {
     /// Build a manager bound to the application netstack `channel`. The observer is not started
     /// until the first handler is registered.
     pub fn new(channel: Channel) -> Self {
+        const MAX_GLOBAL_INFLIGHT: usize = 2048;
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 handlers: BTreeMap::new(),
                 next_id: 0,
                 observer: None,
                 channel,
+                global_inflight: Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT)),
             })),
         }
     }
@@ -217,8 +221,13 @@ async fn run_observer(
 
     // A per-port listener task sends its `(port, generation)` back when it exits so the observer
     // removes it from the active set without evicting a newer generation spawned after reaping.
-    const MAX_GLOBAL_INFLIGHT: usize = 2048;
-    let global_inflight = Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT));
+    let global_inflight = {
+        let Some(arc) = inner.upgrade() else {
+            return Ok(());
+        };
+        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&g.global_inflight)
+    };
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut next_gen: u64 = 0;
@@ -367,7 +376,7 @@ fn dispatch(handlers: &[Handler], src: SocketAddr, dst: SocketAddr) -> Option<Fa
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
 fn syn_dst_port(packet: &[u8]) -> Option<u16> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Tcp {
+    if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;

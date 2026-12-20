@@ -254,6 +254,12 @@ impl MapPollWatchdog {
     }
 }
 
+impl Drop for MapPollWatchdog {
+    fn drop(&mut self) {
+        self.connected.send_replace(false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
@@ -510,5 +516,14 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn l01_drop_clears_connected_watch_state() {
+        let (connected, status) = watch::channel(true);
+        let watchdog = MapPollWatchdog::new(connected);
+        assert!(*status.borrow());
+        drop(watchdog);
+        assert!(!*status.borrow());
     }
 }

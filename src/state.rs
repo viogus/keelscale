@@ -337,19 +337,51 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
+pub(crate) fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("refusing empty path".to_string());
+    }
+    let resolved;
+    let check_dir = if dir.is_absolute() {
+        dir
+    } else {
+        resolved = std::env::current_dir()
+            .map_err(|e| {
+                format!(
+                    "resolve current working directory for {}: {e}",
+                    dir.display()
+                )
+            })?
+            .join(dir);
+        &resolved
+    };
+    validate_no_dot_components(check_dir, "state path")?;
     let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        cur.push(comp.as_os_str());
+    for comp in check_dir.components() {
+        match comp {
+            std::path::Component::ParentDir | std::path::Component::CurDir => {
+                return Err(format!(
+                    "refusing non-normalized path component in {}",
+                    dir.display()
+                ));
+            }
+            _ => cur.push(comp.as_os_str()),
+        }
         if cur == Path::new("/") {
             continue;
         }
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                // Allow OS-standard root-owned directory symlinks only at top-level (`/var`, `/tmp`, `/etc`).
+                // Allow only root-owned OS-standard top-level symlinks (`/var`, `/tmp`, `/etc`,
+                // `/run` at depth 2) or Debian/Ubuntu/Alpine `/var/run -> /run` (`[M-16]`).
                 use std::os::unix::fs::MetadataExt as _;
                 let depth = cur.components().count();
-                if meta.uid() != 0 || depth > 2 {
+                let is_std_top =
+                    depth == 2 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc" | "/run"));
+                let is_var_run_symlink = cur == Path::new("/var/run")
+                    && fs::read_link(&cur)
+                        .is_ok_and(|t| t == Path::new("/run") || t == Path::new("../run"));
+                if meta.uid() != 0 || (!is_std_top && !is_var_run_symlink) {
                     return Err(format!(
                         "refusing symlinked state directory ancestor {}",
                         cur.display()
@@ -361,6 +393,33 @@ fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
             Err(e) => {
                 return Err(format!("stat ancestor {}: {e}", cur.display()));
             }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp.as_os_str());
+        if cur == Path::new("/") || cur.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.is_dir() && !meta.file_type().is_symlink() {
+                    return Err(format!("ancestor {} is not a directory", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder
+                    .create(&cur)
+                    .map_err(|e| format!("create directory {}: {e}", cur.display()))?;
+            }
+            Err(e) => return Err(format!("stat directory {}: {e}", cur.display())),
         }
     }
     Ok(())
@@ -420,10 +479,10 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
                 && !parent.as_os_str().is_empty()
                 && !parent.exists()
             {
-                let mut pbuilder = fs::DirBuilder::new();
-                pbuilder.recursive(true).mode(0o700);
-                pbuilder
-                    .create(parent)
+                #[cfg(unix)]
+                create_dirs_private_stepwise(parent)?;
+                #[cfg(not(unix))]
+                fs::create_dir_all(parent)
                     .map_err(|e| format!("create parent directory {}: {e}", parent.display()))?;
             }
             // Use non-recursive `create` on the final leaf so a concurrent `mkdir` race surfaces
@@ -1198,6 +1257,15 @@ mod tests {
         let nested = sym.join("keelscale");
         assert!(check_no_symlink_ancestors(&nested).is_err());
         assert!(check_no_symlink_ancestors(&real.join("keelscale")).is_ok());
+        let rel_sym = dir.join("rel_sym");
+        std::os::unix::fs::symlink("real", &rel_sym).unwrap();
+        assert!(check_no_symlink_ancestors(&rel_sym.join("keelscale")).is_err());
+        assert!(check_no_symlink_ancestors(Path::new("relative/../keelscale")).is_err());
+        if let Ok(t) = fs::read_link("/var/run")
+            && (t == Path::new("/run") || t == Path::new("../run"))
+        {
+            assert!(check_no_symlink_ancestors(Path::new("/var/run/keelscale")).is_ok());
+        }
         drop(fs::remove_dir_all(&dir));
     }
 }

@@ -450,7 +450,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
 fn syn_dst_port(packet: &[u8]) -> Option<u16> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Tcp {
+    if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
@@ -466,7 +466,7 @@ fn syn_dst_port(packet: &[u8]) -> Option<u16> {
 /// packets yield `None`.
 fn udp_dst_port(packet: &[u8]) -> Option<u16> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Udp {
+    if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Udp {
         return None;
     }
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;

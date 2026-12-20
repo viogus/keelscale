@@ -209,10 +209,14 @@ impl DeviceQueryHandle {
         if let Ok(me) = self.self_node().await
             && me.node_key == key
         {
-            return is_node_key_admitted(me.expired, me.key_expired_at_unix(now));
+            return !me.unsigned_peer_api_only
+                && is_node_key_admitted(me.expired, me.key_expired_at_unix(now));
         }
         match self.runtime.peer_by_node_key(key).await {
-            Ok(Some(peer)) => is_node_key_admitted(peer.expired, peer.key_expired_at_unix(now)),
+            Ok(Some(peer)) => {
+                !peer.unsigned_peer_api_only
+                    && is_node_key_admitted(peer.expired, peer.key_expired_at_unix(now))
+            }
             _ => false,
         }
     }
@@ -907,13 +911,9 @@ impl Device {
     /// in Go). A key with no expiry is never expired. See [`Device::self_key_expiry_unix`] for the
     /// reactive-rotation note.
     pub async fn self_key_expired(&self) -> Result<bool, Error> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            // An unreadable clock (pre-epoch) is treated as the far future so a time-limited key
-            // looks expired — fail-safe toward prompting re-auth rather than trusting a stale key.
-            .unwrap_or(i64::MAX);
-        Ok(self.self_node().await?.key_expired_at_unix(now))
+        let now = self.runtime.query_handle().control_now_unix().await;
+        let me = self.self_node().await?;
+        Ok(me.expired || me.key_expired_at_unix(now))
     }
 
     /// Admit or reject a WireGuard [`ts_keys::NodePublicKey`] against the running node's current

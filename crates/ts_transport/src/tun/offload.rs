@@ -907,6 +907,12 @@ fn transport_checksum_valid(pkt: &[u8], iph_len: usize, proto: u8, is_v6: bool) 
     let Some((_, trans_len)) = gro_wire_lengths(pkt.len(), iph_len, is_v6) else {
         return false;
     };
+    if proto == PROTO_UDP
+        && (pkt.len() < iph_len + UDP_HDR_LEN
+            || read_be16(&pkt[iph_len + UDP_CSUM_OFF..iph_len + UDP_CSUM_OFF + 2]) == 0)
+    {
+        return false;
+    }
     let psum = pseudo_header_no_fold(
         proto,
         &pkt[addr_off..addr_off + addr_len],
@@ -1849,5 +1855,34 @@ mod tests {
         .encode(&mut gso)
         .unwrap();
         assert_eq!(estimate_rx_slots(&gso, 1408), 1366);
+    }
+
+    #[test]
+    fn l09_transport_checksum_valid_rejects_zero_udp_checksum() {
+        // IPv4 UDP packet with checksum == 0x0000 (invalid for GRO coalescing).
+        let mut v4_udp = vec![0u8; 20 + 8];
+        v4_udp[0] = 0x45;
+        v4_udp[2..4].copy_from_slice(&(28u16).to_be_bytes());
+        v4_udp[9] = PROTO_UDP;
+        v4_udp[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        v4_udp[16..20].copy_from_slice(&[100, 64, 0, 2]);
+        v4_udp[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        v4_udp[22..24].copy_from_slice(&53u16.to_be_bytes());
+        v4_udp[24..26].copy_from_slice(&8u16.to_be_bytes());
+        v4_udp[26..28].copy_from_slice(&0u16.to_be_bytes());
+        assert!(!transport_checksum_valid(&v4_udp, 20, PROTO_UDP, false));
+
+        // IPv6 UDP packet with checksum == 0x0000 (RFC 8200 mandatory checksum).
+        let mut v6_udp = vec![0u8; 40 + 8];
+        v6_udp[0] = 0x60;
+        v6_udp[4..6].copy_from_slice(&8u16.to_be_bytes());
+        v6_udp[6] = PROTO_UDP;
+        v6_udp[8..24].copy_from_slice(&[0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6_udp[24..40].copy_from_slice(&[0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        v6_udp[40..42].copy_from_slice(&40000u16.to_be_bytes());
+        v6_udp[42..44].copy_from_slice(&53u16.to_be_bytes());
+        v6_udp[44..46].copy_from_slice(&8u16.to_be_bytes());
+        v6_udp[46..48].copy_from_slice(&0u16.to_be_bytes());
+        assert!(!transport_checksum_valid(&v6_udp, 40, PROTO_UDP, true));
     }
 }

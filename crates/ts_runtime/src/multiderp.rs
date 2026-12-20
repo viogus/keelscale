@@ -396,13 +396,22 @@ impl Multiderp {
     pub fn relay_codes_for_peers(&self, ids: Vec<PeerId>) -> HashMap<PeerId, String> {
         let observed = poisoned_read(&self.observed_routes);
         let peer_db = poisoned_read(&self.peer_db);
+        let active_ids: Vec<PeerId> = ids
+            .into_iter()
+            .filter(|id| {
+                peer_db
+                    .as_ref()
+                    .and_then(|db| db.get(id))
+                    .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+            })
+            .collect();
         relay_codes_for_peers(
-            &ids,
+            &active_ids,
             |id| {
                 peer_db
                     .as_ref()
                     .and_then(|db| db.get(&id))
-                    .filter(|(_, node)| !node.expired)
+                    .filter(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
                     .and_then(|(_, node)| node.derp_region)
                     .or_else(|| observed.get(&id).copied())
             },
@@ -503,9 +512,10 @@ impl Multiderp {
                                 servers.push(addr);
                             }
                         }
-                    } else if !to_lookup
-                        .iter()
-                        .any(|(h, p, _, _, _)| h == &srv.hostname && *p == stun_port)
+                    } else if to_lookup.len() < 32
+                        && !to_lookup
+                            .iter()
+                            .any(|(h, p, _, _, _)| h == &srv.hostname && *p == stun_port)
                     {
                         to_lookup.push((
                             srv.hostname.clone(),
@@ -519,9 +529,14 @@ impl Multiderp {
             }
 
             if !to_lookup.is_empty() {
+                const MAX_STUN_DNS_CACHE_ENTRIES: usize = 256;
+                const MAX_STUN_DNS_CONCURRENCY: usize = 8;
+                let sem = Arc::new(tokio::sync::Semaphore::new(MAX_STUN_DNS_CONCURRENCY));
                 let mut js = JoinSet::new();
                 for (host, port, allow_v4, allow_v6_srv, allow_loopback_host) in to_lookup {
+                    let sem = Arc::clone(&sem);
                     js.spawn(async move {
+                        let _permit = sem.acquire_owned().await.ok();
                         let res = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, async {
                             ts_http_util::lookup_host_marked(host.as_str(), port).await
                         })
@@ -556,10 +571,31 @@ impl Multiderp {
                             )
                         })
                         .collect();
-                    dns_cache
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert((host, port), (Instant::now(), ok, allowed_addrs.clone()));
+                    {
+                        let mut cache = dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+                        let now_ins = Instant::now();
+                        if cache.len() >= MAX_STUN_DNS_CACHE_ENTRIES
+                            && !cache.contains_key(&(host.clone(), port))
+                        {
+                            cache.retain(|_, (at, ok_flag, _)| {
+                                let ttl = if *ok_flag {
+                                    DNS_CACHE_TTL
+                                } else {
+                                    NEGATIVE_DNS_CACHE_TTL
+                                };
+                                now_ins.saturating_duration_since(*at) < ttl
+                            });
+                            if cache.len() >= MAX_STUN_DNS_CACHE_ENTRIES
+                                && let Some(oldest) = cache
+                                    .iter()
+                                    .min_by_key(|(_, (at, _, _))| *at)
+                                    .map(|(k, _)| k.clone())
+                            {
+                                cache.remove(&oldest);
+                            }
+                        }
+                        cache.insert((host, port), (now_ins, ok, allowed_addrs.clone()));
+                    }
                     for addr in allowed_addrs {
                         let family_ok = match addr {
                             SocketAddr::V4(_) => allow_v4,
@@ -810,6 +846,9 @@ impl ts_transport::PeerLookup<PeerId, NodePublicKey> for PeerDbLookup<'_> {
         let db = db.as_ref()?;
 
         let (_, node) = db.get(&id)?;
+        if node.expired || node.unsigned_peer_api_only {
+            return None;
+        }
         Some(node.node_key)
     }
 }
@@ -819,7 +858,10 @@ impl ts_transport::PeerLookup<NodePublicKey, PeerId> for PeerDbLookup<'_> {
         let db = poisoned_read(self.0);
         let db = db.as_ref()?;
 
-        let (id, _) = db.get(&key)?;
+        let (id, node) = db.get(&key)?;
+        if node.expired || node.unsigned_peer_api_only {
+            return None;
+        }
 
         Some(id)
     }
@@ -1361,8 +1403,11 @@ impl Message<Arc<PeerState>> for Multiderp {
         // Prune observed routes for peers that left the netmap, so a departed/reassigned peer can't
         // pin a stale region forever (bounds the map to the live peer set). Done before swapping the
         // db so the retain reads the incoming snapshot.
-        poisoned_write(&self.observed_routes)
-            .retain(|peer_id, _| msg.peers.peers().contains_key(peer_id));
+        poisoned_write(&self.observed_routes).retain(|peer_id, _| {
+            msg.peers
+                .get(peer_id)
+                .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+        });
 
         let mut db = poisoned_write(&self.peer_db);
         *db = Some(msg.peers.clone());

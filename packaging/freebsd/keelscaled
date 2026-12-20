@@ -64,9 +64,25 @@ keelscaled_clean_abs_path()
         _p="${_p%/}"
     done
     case "${_p}" in
-        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*|*[!A-Za-z0-9._/-]*) return 1 ;;
     esac
     printf '%s\n' "${_p}"
+}
+
+keelscaled_valid_port()
+{
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -le 65535 ]
+}
+
+keelscaled_valid_extra_flags()
+{
+    case "$1" in
+        *[\;\|\&\`\$\(\)\<\>\"\'\\]*) return 1 ;;
+    esac
+    return 0
 }
 
 keelscaled_is_shared_dir()
@@ -84,6 +100,9 @@ keelscaled_is_shared_dir()
 keelscaled_prestart()
 {
     rc_flags=""
+    _bin_clean=$(keelscaled_clean_abs_path "${keelscaled_bin}") || err 1 "refusing unsafe keelscaled_bin '${keelscaled_bin}'"
+    keelscaled_valid_port "${keelscaled_port}" || err 1 "refusing unsafe keelscaled_port '${keelscaled_port}'"
+    keelscaled_valid_extra_flags "${_keel_extra_flags}" || err 1 "refusing unsafe shell metacharacters in keelscaled_flags"
     if ! keelscaled_valid_tun "${keelscaled_tun}"; then
         err 1 "refusing unsafe keelscaled_tun '${keelscaled_tun}' (must match keel* or tailscale*, <=15 [A-Za-z0-9._-])"
     fi
@@ -115,8 +134,8 @@ keelscaled_prestart()
     if [ -L "${_log_clean}" ] || { [ -e "${_log_clean}" ] && [ ! -f "${_log_clean}" ]; }; then
         err 1 "refusing symlinked or non-regular keelscaled_logfile '${keelscaled_logfile}'"
     fi
-    if [ -e "${_sock_clean}" ] && [ ! -S "${_sock_clean}" ]; then
-        err 1 "refusing non-socket keelscaled_socket '${keelscaled_socket}'"
+    if [ -L "${_sock_clean}" ] || { [ -e "${_sock_clean}" ] && [ ! -S "${_sock_clean}" ]; }; then
+        err 1 "refusing symlinked or non-socket keelscaled_socket '${keelscaled_socket}'"
     fi
     log_dir=$(dirname "${_log_clean}")
     if [ -L "${log_dir}" ]; then
@@ -146,14 +165,22 @@ keelscaled_prestart()
         fi
     fi
 
-    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${keelscaled_bin}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_extra_flags}"
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_extra_flags}"
 }
 
 keelscaled_poststop()
 {
+    _state_clean=$(keelscaled_clean_abs_path "${keelscaled_state_dir}") || _state_clean=""
+    if [ -n "${_state_clean}" ] \
+        && grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "${_state_clean}/state.json" 2>/dev/null \
+        && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "${_state_clean}/state.json" 2>/dev/null; then
+        rm -f "${pidfile}"
+        return 0
+    fi
     _sock_clean=$(keelscaled_clean_abs_path "${keelscaled_socket}") || _sock_clean=""
-    if [ -x "${keelscaled_bin}" ] && [ -n "${_sock_clean}" ] && keelscaled_valid_tun "${keelscaled_tun}"; then
-        "${keelscaled_bin}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" 2>/dev/null || true
+    _bin_clean=$(keelscaled_clean_abs_path "${keelscaled_bin}") || _bin_clean=""
+    if [ -n "${_bin_clean}" ] && [ -x "${_bin_clean}" ] && [ -n "${_sock_clean}" ] && keelscaled_valid_tun "${keelscaled_tun}"; then
+        "${_bin_clean}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" 2>/dev/null || true
     elif [ -x /sbin/ifconfig ] && keelscaled_valid_tun "${keelscaled_tun}"; then
         /sbin/ifconfig "${keelscaled_tun}" destroy 2>/dev/null || true
     fi

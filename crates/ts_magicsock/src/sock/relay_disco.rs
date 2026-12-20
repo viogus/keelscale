@@ -51,19 +51,19 @@ impl MagicSock {
         }
 
         let mut refused: Vec<SocketAddr> = Vec::new();
-        let addrs: Vec<SocketAddr> = endpoint
-            .addr_ports
-            .iter()
-            .copied()
-            .filter(|addr| {
-                let ok = self.relay_addr_allowed(addr);
-                if !ok {
-                    tracing::debug!(%addr, "dropping non-pingable relay candidate address");
-                    refused.push(*addr);
-                }
-                ok
-            })
-            .collect();
+        let mut addrs: Vec<SocketAddr> = Vec::new();
+        for &addr in &endpoint.addr_ports {
+            let ok = self.relay_addr_allowed(&addr);
+            if !ok {
+                tracing::debug!(%addr, "dropping non-pingable relay candidate address");
+                refused.push(addr);
+                continue;
+            }
+            let canon = canonical_socket_addr(addr);
+            if !addrs.contains(&canon) {
+                addrs.push(canon);
+            }
+        }
         if !refused.is_empty() {
             m.peer_relay_addr_refused.add(refused.len() as i64);
         }
@@ -359,7 +359,10 @@ impl MagicSock {
         }
 
         m.disco_ping_recv.inc();
-        let pong = disco::seal_pong(&self.our_disco, &sender, tx_id, from)?;
+        let pong = match self.get_or_cache_disco_box(sender, false) {
+            Some(bx) => disco::seal_pong_with_box(self.our_disco.public_key(), &bx, tx_id, from)?,
+            None => disco::seal_pong(&self.our_disco, &sender, tx_id, from)?,
+        };
         let wire = disco::geneve_encap_disco(vni, false, &pong);
         // Refused under only-tcp-443 like every other UDP send, and then `disco_pong_sent` — which
         // means "a datagram left the socket" — must not move.
@@ -973,8 +976,6 @@ impl MagicSock {
         const SRC_REFILL_PER_SEC: u64 = 128;
         const KNOWN_SENDER_BURST_MT: u64 = 4_096_000;
         const KNOWN_SENDER_REFILL_PER_SEC: u64 = 2048;
-        const SENDER_BURST_MT: u64 = 4_096_000;
-        const SENDER_REFILL_PER_SEC: u64 = 2048;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
         const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         let now = Instant::now();
@@ -989,8 +990,7 @@ impl MagicSock {
             ) {
                 return false;
             }
-        }
-        if known_ip_for_sender {
+        } else {
             let slot = self.disco_known_sender_slot(claimed_sender);
             let mut known = lock(&self.udp_pre_aead_known_sender_buckets);
             if !Self::refill_and_take_mt(
@@ -999,23 +999,6 @@ impl MagicSock {
                 KNOWN_SENDER_BURST_MT,
                 KNOWN_SENDER_REFILL_PER_SEC,
             ) {
-                return false;
-            }
-        } else {
-            let mut senders = lock(&self.udp_pre_aead_sender_buckets);
-            if senders.len() >= Self::MAX_DISCO_AUX_ENTRIES
-                && !senders.contains_key(&claimed_sender)
-                && let Some(evict) = senders
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(&k, _)| k)
-            {
-                senders.remove(&evict);
-            }
-            let entry = senders
-                .entry(claimed_sender)
-                .or_insert((SENDER_BURST_MT, now));
-            if !Self::refill_and_take_mt(entry, now, SENDER_BURST_MT, SENDER_REFILL_PER_SEC) {
                 return false;
             }
         }
@@ -1064,7 +1047,10 @@ impl MagicSock {
             let mut senders = lock(&self.udp_disco_sender_buckets);
             if senders.len() >= Self::MAX_DISCO_AUX_ENTRIES
                 && !senders.contains_key(&sender)
-                && let Some(evict) = senders.keys().next().copied()
+                && let Some(evict) = senders
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&k, _)| k)
             {
                 senders.remove(&evict);
             }
@@ -1177,7 +1163,10 @@ impl MagicSock {
                 let mut buckets = lock(&self.derp_uncached_dh_buckets);
                 if buckets.len() >= Self::MAX_DISCO_AUX_ENTRIES
                     && !buckets.contains_key(derp_src)
-                    && let Some(evict) = buckets.keys().next().copied()
+                    && let Some(evict) = buckets
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(&k, _)| k)
                 {
                     buckets.remove(&evict);
                 }
@@ -1770,7 +1759,12 @@ impl MagicSock {
                         }
                     }
                 }
-                let pong = disco::seal_pong(&self.our_disco, &sender, tx_id, from)?;
+                let pong = match self.get_or_cache_disco_box(sender, false) {
+                    Some(bx) => {
+                        disco::seal_pong_with_box(self.our_disco.public_key(), &bx, tx_id, from)?
+                    }
+                    None => disco::seal_pong(&self.our_disco, &sender, tx_id, from)?,
+                };
                 // A pong is UDP like any other disco frame, so the TCP-443-only gate refuses it —
                 // silently, and without moving `disco_pong_sent`. The peer that pinged us falls
                 // back to DERP for us exactly as it would for a node it cannot reach directly.
@@ -1884,9 +1878,13 @@ impl MagicSock {
                         if let Some((owner, confirmed_ep)) = confirmed_target
                             && !to_reclaim.iter().any(|(a, _)| *a == confirmed_ep)
                         {
+                            let from_matches = canonical_socket_addr(from) == confirmed_ep;
                             let paths = lock(&self.paths);
                             let other_holds = paths.iter().any(|(&other, pp)| {
-                                other != owner && pp.best_addr(now) == Some(confirmed_ep)
+                                other != owner
+                                    && (pp.best_addr(now) == Some(confirmed_ep)
+                                        || (!from_matches
+                                            && pp.has_verified_or_netmap_candidate(confirmed_ep)))
                             });
                             if !other_holds {
                                 to_reclaim.push((confirmed_ep, owner));

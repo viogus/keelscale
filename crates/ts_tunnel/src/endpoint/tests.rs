@@ -60,7 +60,7 @@ fn bare_endpoint_state() -> EndpointState {
         unattributed_init_refill: None,
         unattributed_replay_init_mt: 16_000,
         unattributed_replay_init_refill: None,
-        recent_init_mac1s: Box::new([[0u8; 16]; 128]),
+        recent_init_mac1s: Box::new([[0u8; 16]; 512]),
         recent_init_mac1_pos: 0,
         recent_init_mac1_len: 0,
         my_key,
@@ -2917,11 +2917,13 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
     let _ = mac_gen_for_a.write_macs(forged.as_mut());
 
     let flood_batch: Vec<PacketMut> = (0..140).map(|_| forged.clone()).collect();
-    let flood_res = a_ep.recv_from(Some(a_peer), flood_batch);
-    assert!(
-        flood_res.sessions_established.is_empty(),
-        "forged HandshakeResponse flood must not establish any session"
-    );
+    for chunk in flood_batch.chunks(16) {
+        let flood_res = a_ep.recv_from(Some(a_peer), chunk.to_vec());
+        assert!(
+            flood_res.sessions_established.is_empty(),
+            "forged HandshakeResponse flood must not establish any session"
+        );
+    }
     assert!(
         a_ep.state.load.under_load(Instant::now()),
         "HandshakeResponse flood must trip HandshakeLoad::under_load"
@@ -2991,11 +2993,14 @@ fn h02_responder_consumes_cookie_reply_for_challenged_handshake_response() {
         "first response has no mac2 before any cookie"
     );
 
-    // Put initiator A under load using valid-`mac1` dummy initiations targeting A.
+    // Put initiator A under load using valid-`mac1` dummy initiations targeting A across batches
+    // (batch-overflow drops past `MAX_HANDSHAKES_PER_RECV_BATCH = 16` do not inflate load, `[M-08]`).
     let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS)
         .map(|i| mac1_flood_initiation(i, a_static.public))
         .collect();
-    drop(a_ep.recv_from(Some(a_peer), flood));
+    for chunk in flood.chunks(16) {
+        drop(a_ep.recv_from(Some(a_peer), chunk.to_vec()));
+    }
     assert!(a_ep.state.load.under_load(Instant::now()));
 
     // A challenges B's HandshakeResponse with a CookieReply bound to B's response mac1.
@@ -3182,4 +3187,128 @@ fn h10_h11_h12_replay_cookie_challenge_and_bad_resp_gates() {
             assert!(res.to_peers.is_empty());
         }
     }
+}
+
+#[test]
+fn h03_m07_cross_peer_bad_resp_cookie_reply_and_peer_throttled_mac1() {
+    let (m_static, v_static, r_static) =
+        (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+    let (m_peer, v_peer, r_peer_m, r_peer_v) = (PeerId(1), PeerId(2), PeerId(10), PeerId(20));
+    let mut m_ep = Endpoint::new(m_static.clone());
+    let mut v_ep = Endpoint::new(v_static.clone());
+    let mut r_ep = Endpoint::new(r_static.clone());
+    let psk = [0u8; 32];
+    for (ep, id, key) in [
+        (&mut m_ep, m_peer, r_static.public),
+        (&mut v_ep, v_peer, r_static.public),
+        (&mut r_ep, r_peer_m, m_static.public),
+    ] {
+        ep.upsert_peer(
+            id,
+            PeerConfig {
+                key,
+                psk: psk.into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+    }
+    r_ep.upsert_peer(
+        r_peer_v,
+        PeerConfig {
+            key: v_static.public,
+            psk: psk.into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // R initiates to V; extract R's initiated session id.
+    let r_init = first_initiation(&mut r_ep, r_peer_v);
+    let r_init_resp = v_ep.recv_from(Some(v_peer), r_init);
+    let real_resp = r_init_resp.to_peers.get(&v_peer).unwrap()[0].clone();
+
+    // Attacker M replays a forged HandshakeResponse carrying R's `initiated_id` for V.
+    let mut forged_resp = real_resp.clone();
+    forged_resp.as_mut()[48] ^= 0xff;
+    let _ = MACSender::new(&r_static.public).write_macs(forged_resp.as_mut());
+    for i in 0..17 {
+        let out = r_ep.recv_from(Some(r_peer_m), [forged_resp.clone()]);
+        if i == 16 {
+            let replies = out
+                .to_peers
+                .get(&r_peer_m)
+                .expect("forged response must charge origin M and emit CookieReply to M");
+            assert!(matches!(
+                Message::try_from(replies[0].as_ref()),
+                Ok(Message::CookieReply(_))
+            ));
+        }
+        assert!(!out.to_peers.contains_key(&r_peer_v));
+    }
+    assert!(
+        !r_ep
+            .peers
+            .get_mut(&r_peer_m)
+            .unwrap()
+            .has_bad_resp_token(false, Instant::now()),
+        "origin M must exhaust its own bad_resp bucket"
+    );
+    assert!(
+        r_ep.peers
+            .get_mut(&r_peer_v)
+            .unwrap()
+            .has_bad_resp_token(false, Instant::now()),
+        "victim V's bad_resp bucket must remain untouched"
+    );
+
+    // Cross-peer CookieReply from M claiming V's session id must be dropped cleanly.
+    let v_sess_id = {
+        let Ok(Message::HandshakeResponse(resp_ref)) = Message::try_from(real_resp.as_ref()) else {
+            panic!("expected HandshakeResponse");
+        };
+        resp_ref.receiver_id
+    };
+    let fake_reply = m_ep
+        .state
+        .cookies
+        .create_reply(real_resp.as_ref(), v_sess_id, b"fake", Instant::now())
+        .expect("cookie reply");
+    let cookie_out = r_ep.recv_from(Some(r_peer_m), [PacketMut::from(fake_reply.as_bytes())]);
+    assert!(cookie_out.to_peers.is_empty());
+
+    // Victim V's genuine HandshakeResponse still completes the session.
+    let ok_out = r_ep.recv_from(Some(r_peer_v), [real_resp]);
+    assert_eq!(ok_out.to_peers.get(&r_peer_v).map(Vec::len), Some(1));
+
+    // Exhaust M's per-peer handshake token bucket, then verify the next valid initiation hits
+    // `PeerThrottled` yet still records `mac1` in the replay ring without debiting `bad_init`.
+    let mut throttled_init = None;
+    for i in 0..32 {
+        m_ep.peers.get_mut(&m_peer).unwrap().handshake = Handshake::none();
+        let m_init = only_to_peer(
+            &m_ep
+                .send(HashMap::from([(
+                    m_peer,
+                    vec![PacketMut::from(format!("ping-{i}").as_bytes())],
+                )]))
+                .to_peers,
+            m_peer,
+            "M init",
+        );
+        let out = r_ep.recv_from(Some(r_peer_m), m_init.clone());
+        if out.to_peers.is_empty() {
+            throttled_init = Some(m_init);
+            break;
+        }
+    }
+    let m_init = throttled_init.expect("M must hit PeerThrottled within 32 rapid initiations");
+    let Ok(Message::HandshakeInitiation(init2_ref)) = Message::try_from(m_init[0].as_ref()) else {
+        panic!("expected HandshakeInitiation");
+    };
+    let mac1_2 = init2_ref.mac1;
+    assert!(
+        r_ep.state.seen_init_mac1(&mac1_2),
+        "PeerThrottled valid initiation must still record mac1 in replay ring"
+    );
+    let replay2 = r_ep.recv_from(Some(r_peer_m), m_init);
+    assert!(replay2.to_peers.is_empty());
 }

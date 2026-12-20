@@ -1458,3 +1458,73 @@ fn h10_dns_source_allowed_rejects_expired_and_unsigned_peers() {
     assert!(!dns_source_allowed(&v, Some(allow_all.0.as_ref()), src_ip));
     let _ = &mut allow_all;
 }
+
+#[tokio::test]
+async fn m13_doh_get_accepts_ip_port_host_and_post_rejects_smuggling_headers() {
+    let raw_get = b"GET /dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB HTTP/1.1\r\n\
+Host: 100.64.0.2:53880\r\n\
+Accept: application/dns-message\r\n\r\n";
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tokio::io::AsyncWriteExt::write_all(&mut client, raw_get)
+        .await
+        .unwrap();
+    drop(client);
+    let parsed = read_request(&mut server, raw_get.to_vec(), raw_get.len())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(parsed, DohRequest::Query(_)),
+        "GET with Host: <ip>:<port> and Accept: application/dns-message must succeed"
+    );
+
+    let te_post = b"POST /dns-query HTTP/1.1\r\n\
+Host: 100.64.0.2:53880\r\n\
+Content-Type: application/dns-message\r\n\
+Content-Length: 4\r\n\
+Transfer-Encoding: chunked\r\n\r\nAAAA";
+    let (mut client_te, mut server_te) = tokio::io::duplex(4096);
+    tokio::io::AsyncWriteExt::write_all(&mut client_te, te_post)
+        .await
+        .unwrap();
+    drop(client_te);
+    let te_parsed = read_request(
+        &mut server_te,
+        te_post.to_vec(),
+        te_post.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(te_parsed, DohRequest::BadRequest),
+        "POST with Transfer-Encoding must be rejected"
+    );
+
+    let dup_cl_post = b"POST /dns-query HTTP/1.1\r\n\
+Host: 100.64.0.2:53880\r\n\
+Content-Type: application/dns-message\r\n\
+Content-Length: 4\r\n\
+Content-Length: 4\r\n\r\nAAAA";
+    let (mut client_cl, mut server_cl) = tokio::io::duplex(4096);
+    tokio::io::AsyncWriteExt::write_all(&mut client_cl, dup_cl_post)
+        .await
+        .unwrap();
+    drop(client_cl);
+    let cl_parsed = read_request(
+        &mut server_cl,
+        dup_cl_post.to_vec(),
+        dup_cl_post
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()
+            + 4,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(cl_parsed, DohRequest::BadRequest),
+        "POST with duplicate Content-Length must be rejected"
+    );
+}

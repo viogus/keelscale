@@ -106,7 +106,24 @@ pub fn seal_pong(
     Ok(buf)
 }
 
-/// Serialize and seal a disco [`CallMeMaybe`] addressed to `receiver`.
+/// Serialize and seal a disco [`Pong`] using a cached [`SalsaBox`] (`[L-05]`).
+pub fn seal_pong_with_box(
+    our_pub: DiscoPublicKey,
+    bx: &SalsaBox,
+    tx_id: TxId,
+    src: SocketAddr,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; Packet::size_for_message(Pong::size())];
+
+    let pkt = Packet::init_from_bytes::<Pong>(&mut buf, |pong| {
+        pong.tx_id = tx_id;
+        pong.src = Endpoint::from(src);
+    })?;
+
+    pkt.encrypt_in_place_with_box(our_pub, bx, random_nonce())?;
+
+    Ok(buf)
+}
 ///
 /// `endpoints` are the candidate addresses we believe we're reachable on; the peer will
 /// disco-ping them to try to open a direct path. This message is normally sent over DERP to

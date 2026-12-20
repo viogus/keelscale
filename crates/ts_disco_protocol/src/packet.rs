@@ -181,17 +181,16 @@ impl Packet<Plaintext> {
         Self::try_mut_from_bytes(b).map_err(From::from)
     }
 
-    /// Encrypt this packet, converting it to a [`Packet<Encrypted>`].
-    pub fn encrypt_in_place(
+    /// Encrypt this packet using a precomputed [`crypto_box::SalsaBox`], converting it to a
+    /// [`Packet<Encrypted>`].
+    pub fn encrypt_in_place_with_box(
         &mut self,
-        secret: &DiscoPrivateKey,
-        receiver: &DiscoPublicKey,
+        our_pub: DiscoPublicKey,
+        bx: &crypto_box::SalsaBox,
         nonce: [u8; Header::NONCE_LEN],
     ) -> Result<&mut Packet<Encrypted>, Error> {
-        let bx = crypto_box::SalsaBox::new(&receiver.into(), &secret.into());
-
         self.header.magic = Header::MAGIC;
-        self.header.sender_pub = secret.public_key();
+        self.header.sender_pub = our_pub;
         self.header.nonce = nonce;
 
         let tag = bx
@@ -204,6 +203,17 @@ impl Packet<Plaintext> {
         let ret = Packet::mut_from_bytes(bs)?;
 
         Ok(ret)
+    }
+
+    /// Encrypt this packet, converting it to a [`Packet<Encrypted>`].
+    pub fn encrypt_in_place(
+        &mut self,
+        secret: &DiscoPrivateKey,
+        receiver: &DiscoPublicKey,
+        nonce: [u8; Header::NONCE_LEN],
+    ) -> Result<&mut Packet<Encrypted>, Error> {
+        let bx = crypto_box::SalsaBox::new(&receiver.into(), &secret.into());
+        self.encrypt_in_place_with_box(secret.public_key(), &bx, nonce)
     }
 
     /// Report the type of the message stored in this packet, if it is recognized.

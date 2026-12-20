@@ -177,6 +177,7 @@ pub struct AsyncControlClient {
     state_tx: broadcast::Sender<Arc<StateUpdate>>,
     command_tx: mpsc::Sender<Command>,
     connected_rx: watch::Receiver<bool>,
+    lagged_notify: Arc<tokio::sync::Notify>,
     _tasks: JoinSet<()>,
 }
 
@@ -429,12 +430,14 @@ impl AsyncControlClient {
             }
         });
 
+        let lagged_notify_ret = Arc::clone(&lagged_notify);
         Ok((
             Self {
                 base_url: control_url.clone(),
                 state_tx,
                 command_tx,
                 connected_rx,
+                lagged_notify: lagged_notify_ret,
                 _tasks: tasks,
             },
             netmap_stream_with_lag_notify(state_rx, Some(lagged_notify)),
@@ -572,7 +575,10 @@ impl AsyncControlClient {
 
     /// Get a stream of all netmap updates.
     pub fn netmap_stream(&self) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync + use<> {
-        netmap_stream(self.state_tx.subscribe())
+        netmap_stream_with_lag_notify(
+            self.state_tx.subscribe(),
+            Some(Arc::clone(&self.lagged_notify)),
+        )
     }
 }
 
@@ -1243,6 +1249,7 @@ async fn run_with_lag_notify(
                 res = fut => res,
                 () = notified => {
                     tracing::warn!("reconnecting map stream after broadcast consumer lagged to force full netmap resync");
+                    connected_tx.send_replace(false);
                     session = MapSession::default();
                     Ok(())
                 }
@@ -1963,12 +1970,6 @@ fn sanitize_non_loopback_derp_map(derp_map: &mut crate::DerpMap) {
         });
     }
     derp_map.retain(|_, region| !region.servers.is_empty());
-}
-
-fn netmap_stream(
-    rx: broadcast::Receiver<Arc<StateUpdate>>,
-) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync {
-    netmap_stream_with_lag_notify(rx, None)
 }
 
 fn netmap_stream_with_lag_notify(

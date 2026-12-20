@@ -1197,13 +1197,18 @@ fn saturating_add_elapsed(
 }
 
 impl ControlClock {
+    pub(crate) fn is_anchored(&self) -> bool {
+        self.anchor.is_some()
+    }
+
     pub(crate) fn observe(
         &mut self,
         control_time: chrono::DateTime<chrono::Utc>,
         mono_now: Instant,
     ) -> bool {
-        if control_time < ts_control::flag_expired_peers_epoch() {
-            tracing::warn!(%control_time, "ignoring pre-epoch MapResponse.ControlTime");
+        let year = chrono::Datelike::year(&control_time);
+        if !(1970..=9999).contains(&year) || control_time < ts_control::flag_expired_peers_epoch() {
+            tracing::warn!(%control_time, "ignoring out-of-bounds or pre-epoch MapResponse.ControlTime");
             return false;
         }
         const MAX_BACKWARD_SKEW_MS: i64 = 10 * 60 * 1_000;

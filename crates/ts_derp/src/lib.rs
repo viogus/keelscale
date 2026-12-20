@@ -150,7 +150,11 @@ impl ServerConnInfo {
                 url::Url::parse(&format!("https://{addr}:{}", self.https_port)).map(Some)
             }
             IpUsage::UseDns => {
-                url::Url::parse(&format!("https://{}:{}", self.hostname, self.https_port)).map(Some)
+                let host = self.hostname.trim();
+                if !crate::dial::is_valid_derp_hostname(host) {
+                    return Err(url::ParseError::InvalidDomainCharacter);
+                }
+                url::Url::parse(&format!("https://{host}:{}", self.https_port)).map(Some)
             }
         }
     }
@@ -166,10 +170,14 @@ impl ServerConnInfo {
                 url::Url::parse(&format!("https://[{addr}]:{}", self.https_port)).map(Some)
             }
             IpUsage::UseDns => {
-                let host = if self.hostname.contains(':') && !self.hostname.starts_with('[') {
-                    format!("[{}]", self.hostname)
+                let raw = self.hostname.trim();
+                if !crate::dial::is_valid_derp_hostname(raw) {
+                    return Err(url::ParseError::InvalidDomainCharacter);
+                }
+                let host = if raw.contains(':') && !raw.starts_with('[') {
+                    format!("[{raw}]")
                 } else {
-                    self.hostname.clone()
+                    raw.to_owned()
                 };
                 url::Url::parse(&format!("https://{host}:{}", self.https_port)).map(Some)
             }

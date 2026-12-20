@@ -1080,13 +1080,39 @@ pub async fn connect_host_marked(
     };
 
     let mut last_err = None;
+    const MAX_CONNECT_ADDRS: usize = 8;
+    let deadline = timeout.map(|d| {
+        tokio::time::Instant::now() + d.saturating_mul(3).min(std::time::Duration::from_secs(15))
+    });
+    let mut attempts = 0usize;
     for addr in resolved {
         if let Some(v6) = want_v6
             && addr.is_ipv6() != v6
         {
             continue;
         }
-        match connect_tcp_marked(addr, timeout).await {
+        if attempts >= MAX_CONNECT_ADDRS {
+            break;
+        }
+        let attempt_timeout = match (timeout, deadline) {
+            (Some(per_addr), Some(dl)) => {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    last_err.get_or_insert_with(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "connect deadline exceeded",
+                        )
+                    });
+                    break;
+                }
+                Some(per_addr.min(rem))
+            }
+            (Some(per_addr), None) => Some(per_addr),
+            (None, _) => None,
+        };
+        attempts += 1;
+        match connect_tcp_marked(addr, attempt_timeout).await {
             Ok(s) => return Ok(s),
             Err(e) => last_err = Some(e),
         }

@@ -53,9 +53,25 @@ keel_control_clean_abs_path()
         _p="${_p%/}"
     done
     case "${_p}" in
-        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*) return 1 ;;
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*|*[!A-Za-z0-9._/-]*) return 1 ;;
     esac
     printf '%s\n' "${_p}"
+}
+
+keel_control_valid_listen()
+{
+    case "$1" in
+        ""|*[!A-Za-z0-9.:_\[\]%-]*) return 1 ;;
+    esac
+    return 0
+}
+
+keel_control_valid_extra_flags()
+{
+    case "$1" in
+        *[\;\|\&\`\$\(\)\<\>\"\'\\]*) return 1 ;;
+    esac
+    return 0
 }
 
 keel_control_is_shared_dir()
@@ -72,16 +88,20 @@ keel_control_is_shared_dir()
 
 keel_control_configtest()
 {
-    if [ ! -x "${keel_control_bin}" ]; then
-        err 1 "missing executable keel_control_bin '${keel_control_bin}'"
+    _bin_clean=$(keel_control_clean_abs_path "${keel_control_bin}") || err 1 "refusing unsafe keel_control_bin '${keel_control_bin}'"
+    if [ ! -x "${_bin_clean}" ]; then
+        err 1 "missing executable keel_control_bin '${_bin_clean}'"
     fi
     _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || err 1 "refusing unsafe keel_control_manifest '${keel_control_manifest}'"
-    "${keel_control_bin}" check --manifest "${_manifest_clean}"
+    "${_bin_clean}" check --manifest "${_manifest_clean}"
 }
 
 keel_control_prestart()
 {
     rc_flags=""
+    _bin_clean=$(keel_control_clean_abs_path "${keel_control_bin}") || err 1 "refusing unsafe keel_control_bin '${keel_control_bin}'"
+    keel_control_valid_listen "${keel_control_listen}" || err 1 "refusing unsafe keel_control_listen '${keel_control_listen}'"
+    keel_control_valid_extra_flags "${_keel_ctl_extra_flags}" || err 1 "refusing unsafe shell metacharacters in keel_control_flags"
     _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || err 1 "refusing unsafe keel_control_manifest '${keel_control_manifest}'"
     _cert_clean=$(keel_control_clean_abs_path "${keel_control_cert}") || err 1 "refusing unsafe keel_control_cert '${keel_control_cert}'"
     _key_clean=$(keel_control_clean_abs_path "${keel_control_key}") || err 1 "refusing unsafe keel_control_key '${keel_control_key}'"
@@ -127,7 +147,7 @@ keel_control_prestart()
         fi
     fi
 
-    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${keel_control_bin}\" serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${_keel_ctl_extra_flags}"
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${_keel_ctl_extra_flags}"
     keel_control_configtest
 }
 

@@ -389,13 +389,21 @@ impl PacketfilterUpdater {
                 rule.src
                     .pfxs
                     .len()
+                    .saturating_add(rule.src.caps.len())
                     .saturating_add(rule.dst.iter().map(|d| d.ips.len()).sum())
             })
             .sum();
+        let pf_has_base = self
+            .pf_state
+            .iter_rulesets()
+            .any(|(k, _)| k == ts_packetfilter::DEFAULT_RULESET_NAME);
+        let grants_has_base = self
+            .cap_grants_state
+            .contains_key(ts_packetfilter::DEFAULT_RULESET_NAME);
         let exceeded = self.pf_overflow_latched
             || self.grants_overflow_latched
-            || self.pf_state.ruleset_len() > MAX_NAMED_RULESETS
-            || self.cap_grants_state.len() > MAX_NAMED_RULESETS
+            || self.pf_state.ruleset_len() > MAX_NAMED_RULESETS + usize::from(pf_has_base)
+            || self.cap_grants_state.len() > MAX_NAMED_RULESETS + usize::from(grants_has_base)
             || total_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES
             || total_dsts > MAX_TOTAL_DST_MATCHES
             || total_pfxs > ts_packetfilter::serde_state::MAX_EXPANDED_PF_PREFIXES_TOTAL;
@@ -452,16 +460,15 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             && let Some(self_node) = state_update.node.as_ref()
         {
             let v4_ok = ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4);
-            let v6_ok = self.env.enable_ipv6
-                && ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6);
+            let v6_ok = ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6);
             if v4_ok || v6_ok {
-                let mut next_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
-                // `[H-09]` Preserve existing valid same-family addresses if one family becomes
-                // invalid in a partial update, and include all valid host addresses in `addresses`.
+                // Always include IPv6 self addresses and VIPs in `ShieldsUpFilter` even when
+                // `!enable_ipv6`, preventing inbound IPv6 delivery bypasses (`[M-11]`).
+                let mut next_addrs = self_node_addresses(self_node, true);
                 for addr in &self.self_addrs {
                     let keep = match addr {
                         std::net::IpAddr::V4(_) => !v4_ok,
-                        std::net::IpAddr::V6(_) => self.env.enable_ipv6 && !v6_ok,
+                        std::net::IpAddr::V6(_) => !v6_ok,
                     };
                     if keep && !next_addrs.contains(addr) {
                         next_addrs.push(*addr);
@@ -472,7 +479,6 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                     let expected_len = if ip.is_ipv4() { 32 } else { 128 };
                     if pfx.prefix_len() == expected_len
                         && !ip.is_unspecified()
-                        && (!ip.is_ipv6() || self.env.enable_ipv6)
                         && !next_addrs.contains(&ip)
                     {
                         next_addrs.push(ip);
@@ -486,16 +492,23 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         }
 
         // Apply incremental CapGrant updates per ruleset before judging Tailnet-Lock state.
-        let sibling_overflow_blocks_pf =
-            state_update.cap_grants_overflow && state_update.packetfilter.is_some();
+        let sibling_pf_overflow_blocks_grants =
+            state_update.packetfilter_overflow && state_update.cap_grants.is_some();
+        let mut local_grants_overflow = false;
         let mut grants_changed = false;
-        if state_update.cap_grants_overflow {
+        if state_update.cap_grants_overflow || sibling_pf_overflow_blocks_grants {
             self.cap_grants_state.clear();
             self.grants_overflow_latched = true;
+            if state_update.cap_grants_overflow
+                || state_update
+                    .cap_grants
+                    .as_ref()
+                    .is_some_and(|(_, m)| !m.is_empty())
+            {
+                self.had_named_grants = true;
+            }
             grants_changed = true;
-        } else if !state_update.packetfilter_overflow
-            && let Some((base_grants, named_grants)) = &state_update.cap_grants
-        {
+        } else if let Some((base_grants, named_grants)) = &state_update.cap_grants {
             let is_full_grant_reset =
                 ts_packetfilter::serde_state::should_clear_storage(named_grants)
                     || (!self.had_named_grants && base_grants.is_some() && named_grants.is_empty());
@@ -557,13 +570,19 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                     .flatten()
                     .map(ts_packetfilter::serde_state::estimate_cap_grant_bytes)
                     .sum();
-                if next_grants.len() > MAX_NAMED_RULESETS + 1
+                let grants_limit = MAX_NAMED_RULESETS
+                    + usize::from(next_grants.contains_key(ts_packetfilter::DEFAULT_RULESET_NAME));
+                if next_grants.len() > grants_limit
                     || grant_count > ts_packetfilter::serde_state::MAX_RETAINED_CAP_GRANTS
                     || src_items > ts_packetfilter::serde_state::MAX_CAP_GRANT_SRC_ITEMS_TOTAL
                     || grant_bytes > ts_packetfilter::serde_state::MAX_CAP_GRANT_BYTES_TOTAL
                 {
                     self.cap_grants_state.clear();
                     self.grants_overflow_latched = true;
+                    local_grants_overflow = true;
+                    if !named_grants.is_empty() {
+                        self.had_named_grants = true;
+                    }
                 } else {
                     self.had_named_grants = if clears_grants {
                         named_grants
@@ -578,6 +597,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                 grants_changed = true;
             }
         }
+        let sibling_overflow_blocks_pf = (state_update.cap_grants_overflow
+            || local_grants_overflow)
+            && state_update.packetfilter.is_some();
 
         // Track the unlocked peers *before* judging the filter: a single response carries both, and
         // a filter compiled against last response's peer set is exactly the gap this check closes.
@@ -598,6 +620,14 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         let filter_changed = if state_update.packetfilter_overflow || sibling_overflow_blocks_pf {
             ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
             self.pf_overflow_latched = true;
+            if state_update.packetfilter_overflow
+                || state_update
+                    .packetfilter
+                    .as_ref()
+                    .is_some_and(|(_, m)| !m.is_empty())
+            {
+                self.had_named_pf = true;
+            }
             true
         } else {
             match &state_update.packetfilter {
@@ -652,7 +682,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                         let proj_pfxs: usize = projected.values().map(|(_, _, p)| *p).sum();
                         let total_grants: usize =
                             self.cap_grants_state.values().map(Vec::len).sum();
-                        if projected.len() > MAX_NAMED_RULESETS + 1
+                        let pf_limit = MAX_NAMED_RULESETS
+                            + usize::from(
+                                projected.contains_key(ts_packetfilter::DEFAULT_RULESET_NAME),
+                            );
+                        if projected.len() > pf_limit
                             || proj_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES
                             || proj_dsts > MAX_TOTAL_DST_MATCHES
                             || proj_pfxs
@@ -666,6 +700,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                         {
                             ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
                             self.pf_overflow_latched = true;
+                            if !pf_map.is_empty() {
+                                self.had_named_pf = true;
+                            }
                         } else {
                             self.had_named_pf = if should_clear_pf {
                                 pf_map.iter().any(|(k, v)| {
@@ -1289,13 +1326,36 @@ mod unlocked_node_tests {
         assert!(cap_grants_rx.borrow().is_empty());
         assert!(*health_rx.borrow());
 
-        // Removing the overflowing ruleset restores normal filtering and cap grants.
+        // Partial removal (`"r-000": null`) without `"*": null` keeps the named-overflow latch (`[H-07]`).
         let mut shrink_grants = BTreeMap::new();
         shrink_grants.insert("r-000".to_owned(), None);
         filter_rx.mark_unchanged();
         updater
             .tell(Arc::new(ts_control::StateUpdate {
                 cap_grants: Some((None, shrink_grants)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), filter_rx.changed())
+                .await
+                .is_err(),
+            "partial named removal must not clear named overflow latch"
+        );
+        assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+        assert!(*health_rx.borrow());
+
+        // Full `"*": null` reset with MAX_NAMED_RULESETS restores normal filtering and cap grants.
+        let mut reset_grants = BTreeMap::new();
+        reset_grants.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
+        for i in 1..=MAX_NAMED_RULESETS {
+            reset_grants.insert(format!("r-{i:03}"), Some(vec![grant.clone()]));
+        }
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                cap_grants: Some((None, reset_grants)),
                 ..Default::default()
             }))
             .await
@@ -1422,10 +1482,132 @@ mod unlocked_node_tests {
         );
         assert!(*health_rx.borrow());
 
-        // A valid bounded cap_grants update clears the latch.
+        // Base-only empty update without `"*": null` keeps the overflow latch (`[H-07]`).
         filter_rx.mark_unchanged();
         updater
             .tell(Arc::new(ts_control::StateUpdate {
+                cap_grants: Some((Some(Vec::new()), Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), filter_rx.changed())
+                .await
+                .is_err(),
+            "base-only update must not lift cap_grants_overflow latch"
+        );
+        assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+        assert!(*health_rx.borrow());
+
+        // An explicit `"*": null` reset clears the latch.
+        let mut clear_map = BTreeMap::new();
+        clear_map.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                cap_grants: Some((Some(Vec::new()), clear_map)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        assert!(!filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+        assert!(!*health_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn h07_m11_named_overflow_latch_sibling_pf_overflow_and_shieldsup_v6() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut cfg = forwarder_cfg();
+        cfg.block_incoming = true;
+        cfg.enable_ipv6 = false;
+        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
+        let (cap_grants_tx, cap_grants_rx) = watch::channel(Default::default());
+        let (filter_tx, mut filter_rx) = watch::channel(None);
+        let (health_tx, health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
+
+        let grant = ts_packetfilter::serde_state::CapGrant {
+            src_pfxs: vec!["100.64.0.10/32".parse().unwrap()],
+            src_node_caps: Vec::new(),
+            dst_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+            caps: [("example.com/cap".to_owned(), vec!["\"read\"".to_owned()])].into(),
+        };
+
+        // Seed self node with IPv6 address + valid packetfilter + cap_grants.
+        let mut self_node = peer(1, false);
+        self_node.addresses = vec![
+            "100.64.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        ];
+        self_node.tailnet_address.ipv4 = "100.64.0.1/32".parse().unwrap();
+        self_node.tailnet_address.ipv6 = "fd7a:115c:a1e0::1/128".parse().unwrap();
+        deliver(
+            &updater,
+            &mut filter_rx,
+            Arc::new(ts_control::StateUpdate {
+                node: Some(self_node),
+                peer_update: Some(ts_control::PeerUpdate::Full(vec![peer(10, false)])),
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), Default::default())),
+                cap_grants: Some((Some(vec![grant]), Default::default())),
+                ..Default::default()
+            }),
+        )
+        .await;
+        // ShieldsUp must block IPv6 self-address even when `!enable_ipv6` (`[M-11]`).
+        let v6_info = ts_packetfilter::PacketInfo {
+            src: "fd7a:115c:a1e0::10".parse().unwrap(),
+            dst: "fd7a:115c:a1e0::1".parse().unwrap(),
+            ip_proto: ts_packetfilter::IpProto::TCP,
+            port: 443,
+            l4: ts_packetfilter::L4Header::Tcp { flags: 0x02 },
+        };
+        assert!(
+            !filter_rx
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .0
+                .can_access(&v6_info, std::iter::empty::<&str>()),
+            "ShieldsUp must block IPv6 self-address even when !enable_ipv6"
+        );
+
+        // Trigger named packetfilter overflow without `"*": null`; sibling cap_grants must clear & lock down.
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter_overflow: true,
+                packetfilter: Some((None, Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+        assert!(*health_rx.borrow());
+        assert!(cap_grants_rx.borrow().is_empty());
+
+        // A clean non-`"*": null` delta (empty map) may republish, but MUST stay in LockdownFilter.
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+        assert!(*health_rx.borrow());
+
+        // Explicit `"*": null` reset lifts the overflow latch.
+        filter_rx.mark_unchanged();
+        let mut reset_named = BTreeMap::new();
+        reset_named.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), reset_named)),
                 cap_grants: Some((Some(Vec::new()), Default::default())),
                 ..Default::default()
             }))

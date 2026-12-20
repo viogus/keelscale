@@ -157,9 +157,11 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
             ctx.env_auto_boot_active.store(true, Ordering::Release);
         }
         boot_prefs.want_running = true;
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&boot_prefs));
         if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &boot_prefs) {
             tracing::error!(error = %err, "arming boot exit-node standby kill-switch failed");
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+        } else {
+            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&boot_prefs));
         }
         let auth = if has_logged_in { None } else { env_auth };
         spawn_boot_retry_loop(Arc::clone(&ctx), auth);
@@ -210,7 +212,14 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
 async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
     crate::state::validate_no_dot_components(socket_path, "socket path")?;
     let socket_path = crate::state::strip_trailing_slashes(socket_path);
+    crate::state::check_no_symlink_ancestors(socket_path)?;
     if let Some(parent) = socket_path.parent() {
+        if crate::state::is_forbidden_shared_state_dir(parent) {
+            return Err(format!(
+                "refusing shared system directory {} as socket parent",
+                parent.display()
+            ));
+        }
         match std::fs::symlink_metadata(parent) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -244,24 +253,12 @@ async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if crate::state::is_forbidden_shared_state_dir(parent) {
-                    return Err(format!(
-                        "refusing shared system directory {} as newly created socket parent",
-                        parent.display()
-                    ));
-                }
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder
-                    .create(parent)
-                    .map_err(|e| format!("create socket dir {}: {e}", parent.display()))?;
+                crate::state::create_dirs_private_stepwise(parent)?;
                 crate::state::fchmod_private_dir(parent)?;
             }
             Err(e) => return Err(format!("stat socket parent {}: {e}", parent.display())),
         }
-        if !crate::state::is_forbidden_shared_state_dir(parent)
-            && crate::state::is_keel_owned_dir_name(parent)
-        {
+        if crate::state::is_keel_owned_dir_name(parent) {
             crate::state::fchmod_private_dir(parent)?;
         }
     }

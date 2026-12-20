@@ -249,6 +249,7 @@ pub(super) fn peers_with_udp_path(
     for id in ids {
         if let Some((_, node)) = db.get(&id)
             && !node.expired
+            && !node.unsigned_peer_api_only
             && let Some(disco) = node.disco_key
             && sock.has_udp_path(&disco)
         {
@@ -276,6 +277,7 @@ pub(super) fn peer_udp_paths(
     for id in ids {
         if let Some((_, node)) = db.get(&id)
             && !node.expired
+            && !node.unsigned_peer_api_only
             && let Some(disco) = node.disco_key
             && let Some(summary) = sock.peer_udp_path_summary(&disco)
         {
@@ -581,7 +583,11 @@ async fn drive_relay_alloc_round(
             .peers()
             .values()
             .filter_map(|node| {
-                if node.expired || node.online == Some(false) || !node.cap.is_relay_capable() {
+                if node.expired
+                    || node.unsigned_peer_api_only
+                    || node.online == Some(false)
+                    || !node.cap.is_relay_capable()
+                {
                     return None;
                 }
                 let disco = node.disco_key?;

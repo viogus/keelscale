@@ -57,6 +57,13 @@ pub const DEFAULT_INGRESS_BUDGET: usize = 128;
 /// immediate mid-ingress `reap_closed_pending_tcp` pass during SYN floods.
 const PENDING_CLOSE_MID_POLL_REAP_THRESHOLD: usize = 64;
 
+/// Hard cap on sockets awaiting graceful `FIN` teardown (`[H-06]`).
+const MAX_PENDING_TCP_CLOSES: usize = 512;
+
+/// Maximum time a socket dropped by upper layers may remain in `FinWait1`/`FinWait2`/`LastAck`
+/// before it is forcefully aborted and reclaimed (`[H-06]`).
+const PENDING_TCP_CLOSE_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(10);
+
 /// Maximum delay from an rx-empty consumer socket reaching Closed to reclamation.
 const ORPHAN_SWEEP_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(100);
 
@@ -110,9 +117,10 @@ pub struct Netstack {
     /// changes state while the stack is driven, so an idle stack sets no timer of its own.
     orphan_sweep_armed: bool,
 
-    /// Set of TCP socket handles that are expected to close in the future, held onto for
-    /// graceful shutdown.
-    pending_tcp_closes: BTreeSet<SocketId>,
+    /// Set of TCP socket handles awaiting graceful teardown mapped to the instant close started
+    /// (`[H-06]`), bounded by [`MAX_PENDING_TCP_CLOSES`] and [`PENDING_TCP_CLOSE_TIMEOUT`].
+    pending_tcp_closes: BTreeMap<SocketId, smoltcp::time::Instant>,
+    last_now: smoltcp::time::Instant,
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
     connecting_tcp_sockets: BTreeSet<SocketId>,
 
@@ -205,6 +213,7 @@ impl Netstack {
             next_orphan_sweep: now + ORPHAN_SWEEP_INTERVAL,
             orphan_sweep_armed: false,
             pending_tcp_closes: Default::default(),
+            last_now: now,
             connecting_tcp_sockets: Default::default(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
@@ -453,11 +462,16 @@ impl Netstack {
 
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
+        self.last_now = now;
         let socket_deadline = self.iface.poll_at(now, &self.socket_set);
         let mut deadline = socket_deadline;
         if self.tcp_socket_count > 0 && self.orphan_sweep_armed {
             deadline =
                 Some(deadline.map_or(self.next_orphan_sweep, |d| d.min(self.next_orphan_sweep)));
+        }
+        if let Some(soonest_close) = self.pending_tcp_closes.values().min().copied() {
+            let close_dl = soonest_close + PENDING_TCP_CLOSE_TIMEOUT;
+            deadline = Some(deadline.map_or(close_dl, |d| d.min(close_dl)));
         }
         if let Some(replay) = &self.targeted_replay
             && replay.pending_queues > 0
@@ -732,6 +746,31 @@ impl Netstack {
         }
     }
 
+    /// Queue a TCP socket handle for bounded graceful close reclamation (`[H-06]`).
+    pub(crate) fn queue_pending_tcp_close(&mut self, handle: SocketId) {
+        if !self.pending_tcp_closes.contains_key(&handle)
+            && self.pending_tcp_closes.len() >= MAX_PENDING_TCP_CLOSES
+            && let Some(oldest) = self
+                .pending_tcp_closes
+                .iter()
+                .min_by_key(|pair| *pair.1)
+                .map(|(id, _)| *id)
+        {
+            self.pending_tcp_closes.remove(&oldest);
+            if self.socket_matches::<smoltcp::socket::tcp::Socket>(oldest)
+                && !self.is_tcp_listener_socket(oldest)
+            {
+                self.socket_set
+                    .get_mut::<smoltcp::socket::tcp::Socket>(oldest.slot)
+                    .abort();
+                self.remove_socket(oldest);
+            }
+        }
+        self.pending_tcp_closes
+            .entry(handle)
+            .or_insert(self.last_now);
+    }
+
     /// Abort a TCP socket, which sends the peer a RST on the next egress, and queue it for
     /// `drain_tcp_closes` to remove.
     fn abort_and_reclaim_tcp(&mut self, handle: SocketId) {
@@ -739,7 +778,7 @@ impl Netstack {
             self.socket_set
                 .get_mut::<smoltcp::socket::tcp::Socket>(handle.slot)
                 .abort();
-            self.pending_tcp_closes.insert(handle);
+            self.queue_pending_tcp_close(handle);
         }
     }
 
@@ -775,6 +814,7 @@ impl Netstack {
         // Unfortunately poll_egress is O(n) in the number of sockets, but that's an unavoidable
         // cost of correctness given the design of smoltcp.
 
+        self.last_now = now;
         self.reclaim_dropped_replies();
         self.service_replay_deadline(now);
         let mut changed = false;
@@ -878,6 +918,7 @@ impl Netstack {
         now: smoltcp::time::Instant,
         mut dev: Pin<&mut (impl AsyncWakeDevice + smoltcp::phy::Device + Unpin)>,
     ) -> Poll<bool> {
+        self.last_now = now;
         let mut changed = false;
         let mut polled_successfully = false;
         let mut processed = false;
@@ -967,6 +1008,7 @@ impl Netstack {
         mut dev: Pin<&mut (impl AsyncWakeDevice + smoltcp::phy::Device + Unpin)>,
     ) -> Poll<bool> {
         core::task::ready!(dev.as_mut().poll_tx(cx));
+        self.last_now = now;
         self.metrics.record(Metric::EgressPasses, 1);
 
         let result = self
@@ -1663,8 +1705,8 @@ mod handle_aba_tests {
         assert!(stack.handle_gen(handle.slot).is_some());
 
         // Insert the SAME handle twice, as overlapping close paths can do.
-        stack.pending_tcp_closes.insert(handle);
-        stack.pending_tcp_closes.insert(handle);
+        stack.queue_pending_tcp_close(handle);
+        stack.queue_pending_tcp_close(handle);
 
         assert_eq!(stack.pending_tcp_closes.len(), 1);
 
@@ -1698,7 +1740,7 @@ mod handle_aba_tests {
             smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0u8; 64]),
         );
         let handle = stack.add_socket(sock);
-        stack.pending_tcp_closes.insert(handle);
+        stack.queue_pending_tcp_close(handle);
 
         // The socket is reclaimed elsewhere (orphan reap, an explicit Close, ...) and a UDP bind
         // recycles the slot, handing back an EQUAL slot.
@@ -1717,7 +1759,7 @@ mod handle_aba_tests {
             "the freed TCP slot must be reused"
         );
         // Re-inject the stale TCP close to verify `reap_closed_pending_tcp` also ignores it.
-        stack.pending_tcp_closes.insert(handle);
+        stack.queue_pending_tcp_close(handle);
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);
 
@@ -1778,5 +1820,58 @@ mod teardown_delivery_tests {
         stack.process_cmds();
         assert!(stack.pending_ack.is_empty());
         assert!(stack.socket_registry.is_empty());
+    }
+
+    #[test]
+    fn h06_pending_tcp_close_timeout_and_listener_close_reclaim_sockets() {
+        use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        // Queue a TCP socket for close and verify `PENDING_TCP_CLOSE_TIMEOUT` (10s) aborts & removes it.
+        let sock = TcpSocket::new(
+            TcpSocketBuffer::new(alloc::vec![0u8; 64]),
+            TcpSocketBuffer::new(alloc::vec![0u8; 64]),
+        );
+        let id = stack.add_socket(sock);
+        stack.last_now = Instant::from_secs(0);
+        stack.queue_pending_tcp_close(id);
+        assert_eq!(stack.pending_tcp_closes.len(), 1);
+        assert!(stack.drain_tcp_closes(Instant::from_secs(11)));
+        // After abort removes or drains at timeout: verify socket slot removed immediately!
+        assert!(
+            stack.socket_registry.is_empty() && stack.pending_tcp_closes.is_empty(),
+            "timed-out pending TCP close must abort and remove socket from socket_set"
+        );
+
+        // `TcpListenCommand::Close` must immediately reclaim the listener socket.
+        let (resp, rx) = crate::netcore::reply_pair();
+        stack.process_one_cmd(crate::netcore::Request {
+            handle: None,
+            command: crate::netcore::tcp::listen::Command::Listen {
+                local_endpoint: "0.0.0.0:12345".parse().unwrap(),
+            }
+            .into(),
+            resp,
+        });
+        let listener_id = match rx.try_recv().unwrap() {
+            crate::netcore::Response::TcpListen(
+                crate::netcore::tcp::listen::Response::Listening { handle },
+            ) => handle,
+            other => panic!("expected Listening, got {other:?}"),
+        };
+        assert_eq!(stack.socket_registry.len(), 1);
+        let (close_resp, _close_rx) = crate::netcore::reply_pair();
+        stack.process_one_cmd(crate::netcore::Request {
+            handle: None,
+            command: crate::netcore::tcp::listen::Command::Close {
+                handle: listener_id,
+            }
+            .into(),
+            resp: close_resp,
+        });
+        assert!(
+            stack.socket_registry.is_empty() && stack.pending_tcp_closes.is_empty(),
+            "TcpListenCommand::Close must reclaim listener socket immediately"
+        );
     }
 }

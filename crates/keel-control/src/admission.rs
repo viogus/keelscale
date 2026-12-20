@@ -45,6 +45,9 @@ pub const STATIC_RESERVED_AUTHED_BODY_READS: usize = 64;
 pub const MAX_DYNAMIC_AUTHED_BODY_READS: usize =
     MAX_CONCURRENT_AUTHED_BODY_READS - STATIC_RESERVED_AUTHED_BODY_READS;
 pub const MAX_AUTHED_BODY_TIMEOUTS_PER_CONN: u8 = 2;
+pub const MAX_AUTHED_BODY_INFLIGHT_PER_CONN: u8 = 2;
+pub const MAX_AUTHED_BODY_STRIKES_PER_CONN: u8 = 4;
+const SLOW_BODY_FAILURE_THRESHOLD: Duration = Duration::from_secs(2);
 /// Minimum grace window (`1.5s`) during which a newly admitted single-connection `/64` bucket
 /// cannot be evicted by other single-connection `/64` buckets, defeating `/48` handshake churn DoS
 /// while still evicting multi-connection buckets immediately and stalled connections after `1.5s`.
@@ -202,6 +205,51 @@ impl HandshakeRateLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let max_mt = self.max_millitokens;
+        let refill_rate = self.refill_per_sec;
+        let limit = self.limit;
+
+        let drop_s48_if_rejected = if refill_rate > 0
+            && let Some(s48) = bucket.v6_slash48()
+        {
+            let max_s48_mt = max_mt.saturating_mul(4);
+            let s48_refill = refill_rate.saturating_mul(4);
+            let was_absent = !g.per_v6_slash48.contains_key(&s48);
+            if was_absent && g.per_v6_slash48.len() >= MAX_TRACKED_IP_BUCKETS {
+                g.per_v6_slash48
+                    .retain(|_, (_, last)| now.saturating_duration_since(*last) < BUCKET_IDLE_TTL);
+                if g.per_v6_slash48.len() >= MAX_TRACKED_IP_BUCKETS
+                    && let Some(oldest) = g
+                        .per_v6_slash48
+                        .iter()
+                        .min_by_key(|(_, (_, last))| *last)
+                        .map(|(&k, _)| k)
+                {
+                    g.per_v6_slash48.remove(&oldest);
+                }
+            }
+            let (s48_mt, s48_last) = g.per_v6_slash48.entry(s48).or_insert((max_s48_mt, now));
+            let raw_elapsed = now.saturating_duration_since(*s48_last);
+            let raw_ms = raw_elapsed.as_millis();
+            let elapsed_ms = raw_ms.min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = elapsed_ms.saturating_mul(u64::from(s48_refill));
+                *s48_mt = s48_mt.saturating_add(added).min(max_s48_mt);
+                if *s48_mt >= max_s48_mt || raw_ms >= 60_000 {
+                    *s48_last = now;
+                } else {
+                    *s48_last += Duration::from_millis(elapsed_ms);
+                }
+            }
+            if *s48_mt < 1000 {
+                Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+                return None;
+            }
+            was_absent.then_some(s48)
+        } else {
+            None
+        };
+
         if !g.per_bucket.contains_key(&bucket) && g.per_bucket.len() >= MAX_TRACKED_IP_BUCKETS {
             g.per_bucket.retain(|_, st| {
                 st.active > 0 || now.saturating_duration_since(st.last_refill) < BUCKET_IDLE_TTL
@@ -217,15 +265,15 @@ impl HandshakeRateLimiter {
                 {
                     g.per_bucket.remove(&idle_key);
                 } else {
+                    if let Some(s48) = drop_s48_if_rejected {
+                        g.per_v6_slash48.remove(&s48);
+                    }
                     Self::note_drop(&mut g, peer_ip, self.limit, self.label, now);
                     return None;
                 }
             }
         }
 
-        let max_mt = self.max_millitokens;
-        let refill_rate = self.refill_per_sec;
-        let limit = self.limit;
         let entry = g.per_bucket.entry(bucket).or_insert(BucketEntry {
             active: 0,
             millitokens: max_mt,
@@ -255,50 +303,17 @@ impl HandshakeRateLimiter {
             if drop_idle_if_rejected {
                 g.per_bucket.remove(&bucket);
             }
+            if let Some(s48) = drop_s48_if_rejected {
+                g.per_v6_slash48.remove(&s48);
+            }
             Self::note_drop(&mut g, peer_ip, limit, self.label, now);
             return None;
         }
 
         if refill_rate > 0
             && let Some(s48) = bucket.v6_slash48()
+            && let Some((s48_mt, _)) = g.per_v6_slash48.get_mut(&s48)
         {
-            let max_s48_mt = max_mt.saturating_mul(4);
-            let s48_refill = refill_rate.saturating_mul(4);
-            if !g.per_v6_slash48.contains_key(&s48)
-                && g.per_v6_slash48.len() >= MAX_TRACKED_IP_BUCKETS
-            {
-                g.per_v6_slash48
-                    .retain(|_, (_, last)| now.saturating_duration_since(*last) < BUCKET_IDLE_TTL);
-                if g.per_v6_slash48.len() >= MAX_TRACKED_IP_BUCKETS
-                    && let Some(oldest) = g
-                        .per_v6_slash48
-                        .iter()
-                        .min_by_key(|(_, (_, last))| *last)
-                        .map(|(&k, _)| k)
-                {
-                    g.per_v6_slash48.remove(&oldest);
-                }
-            }
-            let (s48_mt, s48_last) = g.per_v6_slash48.entry(s48).or_insert((max_s48_mt, now));
-            let raw_elapsed = now.saturating_duration_since(*s48_last);
-            let raw_ms = raw_elapsed.as_millis();
-            let elapsed_ms = raw_ms.min(60_000) as u64;
-            if elapsed_ms > 0 {
-                let added = elapsed_ms.saturating_mul(u64::from(s48_refill));
-                *s48_mt = s48_mt.saturating_add(added).min(max_s48_mt);
-                if *s48_mt >= max_s48_mt || raw_ms >= 60_000 {
-                    *s48_last = now;
-                } else {
-                    *s48_last += Duration::from_millis(elapsed_ms);
-                }
-            }
-            if *s48_mt < 1000 {
-                if drop_idle_if_rejected {
-                    g.per_bucket.remove(&bucket);
-                }
-                Self::note_drop(&mut g, peer_ip, limit, self.label, now);
-                return None;
-            }
             *s48_mt -= 1000;
         }
 
@@ -481,14 +496,7 @@ impl EvictingStagePool {
                 } else {
                     None
                 };
-                let multi_non_loop = caller_s48_victim.or_else(|| {
-                    g.slots.iter().find_map(|(&id, entry)| {
-                        (!entry.is_loopback
-                            && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
-                            .then_some(id)
-                    })
-                });
-                let over_s48_non_loop = multi_non_loop.or_else(|| {
+                let over_s48_non_loop = caller_s48_victim.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (!entry.is_loopback
                             && entry.bucket.v6_slash48().is_some_and(|s48| {
@@ -498,7 +506,14 @@ impl EvictingStagePool {
                         .then_some(id)
                     })
                 });
-                let multi_s48_non_loop = over_s48_non_loop.or_else(|| {
+                let multi_non_loop = over_s48_non_loop.or_else(|| {
+                    g.slots.iter().find_map(|(&id, entry)| {
+                        (!entry.is_loopback
+                            && g.bucket_counts.get(&entry.bucket).copied().unwrap_or(0) > 1)
+                            .then_some(id)
+                    })
+                });
+                let multi_s48_non_loop = multi_non_loop.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (!entry.is_loopback
                             && entry.bucket.v6_slash48().is_some_and(|s48| {
@@ -863,6 +878,8 @@ pub(crate) struct ConnAuthTracker {
     authed: AtomicBool,
     authed_cancel_tx: watch::Sender<bool>,
     authed_body_timeouts: AtomicU8,
+    authed_body_inflight: AtomicU8,
+    authed_body_strikes: AtomicU8,
     gate: Mutex<GateInner>,
     unauth_body_sem: Arc<Semaphore>,
     authed_body_sem: Arc<Semaphore>,
@@ -875,8 +892,10 @@ pub(crate) struct ConnAuthTracker {
 
 pub(crate) enum RpcFlightTicket {
     AlreadyAuthed {
+        tracker: Arc<ConnAuthTracker>,
         body_permit: Option<OwnedSemaphorePermit>,
         dynamic_body_permit: Option<OwnedSemaphorePermit>,
+        body_slot_held: bool,
     },
     Unauthed {
         tracker: Arc<ConnAuthTracker>,
@@ -889,11 +908,17 @@ impl RpcFlightTicket {
     pub(crate) fn release_body_permit(&mut self) {
         match self {
             Self::AlreadyAuthed {
+                tracker,
                 body_permit,
                 dynamic_body_permit,
+                body_slot_held,
             } => {
                 drop(body_permit.take());
                 drop(dynamic_body_permit.take());
+                if *body_slot_held {
+                    *body_slot_held = false;
+                    tracker.release_authed_body_slot();
+                }
             }
             Self::Unauthed { body_permit, .. } => {
                 drop(body_permit.take());
@@ -910,11 +935,22 @@ impl RpcFlightTicket {
 
 impl Drop for RpcFlightTicket {
     fn drop(&mut self) {
-        if let Self::Unauthed {
-            tracker, succeeded, ..
-        } = self
-        {
-            tracker.finish_unauth_rpc(*succeeded);
+        match self {
+            Self::AlreadyAuthed {
+                tracker,
+                body_slot_held,
+                ..
+            } => {
+                if *body_slot_held {
+                    *body_slot_held = false;
+                    tracker.release_authed_body_slot();
+                }
+            }
+            Self::Unauthed {
+                tracker, succeeded, ..
+            } => {
+                tracker.finish_unauth_rpc(*succeeded);
+            }
         }
     }
 }
@@ -940,6 +976,8 @@ impl ConnAuthTracker {
             authed: AtomicBool::new(false),
             authed_cancel_tx,
             authed_body_timeouts: AtomicU8::new(0),
+            authed_body_inflight: AtomicU8::new(0),
+            authed_body_strikes: AtomicU8::new(0),
             gate: Mutex::new(GateInner {
                 stage: ConnPermitStage::Unauthed {
                     _unauth_slot: unauth_slot,
@@ -974,20 +1012,73 @@ impl ConnAuthTracker {
         }
     }
 
+    pub(crate) fn record_body_read_failure(&self, elapsed: Duration) {
+        if self.is_authed() && elapsed >= SLOW_BODY_FAILURE_THRESHOLD {
+            let prev = self.authed_body_strikes.fetch_add(1, Ordering::AcqRel);
+            if prev.saturating_add(1) >= MAX_AUTHED_BODY_STRIKES_PER_CONN {
+                self.force_close_conn();
+            }
+        }
+    }
+
+    fn try_take_authed_body_slot(&self) -> bool {
+        let mut cur = self.authed_body_inflight.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_AUTHED_BODY_INFLIGHT_PER_CONN {
+                return false;
+            }
+            match self.authed_body_inflight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn release_authed_body_slot(&self) {
+        let mut cur = self.authed_body_inflight.load(Ordering::Acquire);
+        loop {
+            match self.authed_body_inflight.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
     fn acquire_authed_body_permits(
         &self,
         tier: PreflightAuth,
-    ) -> Option<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>), UnauthFlightReject> {
+        if !self.try_take_authed_body_slot() {
+            return Err(UnauthFlightReject::BusyOrClosed);
+        }
         let dynamic_permit = match tier {
             PreflightAuth::Static => None,
-            PreflightAuth::Dynamic => Some(
-                Arc::clone(&self.dynamic_authed_body_sem)
-                    .try_acquire_owned()
-                    .ok()?,
-            ),
+            PreflightAuth::Dynamic => {
+                match Arc::clone(&self.dynamic_authed_body_sem).try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        self.release_authed_body_slot();
+                        return Err(UnauthFlightReject::BodyBudgetExhausted);
+                    }
+                }
+            }
         };
-        let body_permit = Arc::clone(&self.authed_body_sem).try_acquire_owned().ok()?;
-        Some((body_permit, dynamic_permit))
+        let Ok(body_permit) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
+            drop(dynamic_permit);
+            self.release_authed_body_slot();
+            return Err(UnauthFlightReject::BodyBudgetExhausted);
+        };
+        Ok((body_permit, dynamic_permit))
     }
 
     /// Acquire the single-flight unauthenticated RPC ticket (and optional `32 KiB` body memory
@@ -1004,17 +1095,17 @@ impl ConnAuthTracker {
             let ConnPermitStage::Authed { tier, .. } = g.stage else {
                 return Err(UnauthFlightReject::BusyOrClosed);
             };
-            let (body_permit, dynamic_body_permit) = if needs_body_budget {
-                let Some((bp, dp)) = self.acquire_authed_body_permits(tier) else {
-                    return Err(UnauthFlightReject::BodyBudgetExhausted);
-                };
-                (Some(bp), dp)
+            let (body_permit, dynamic_body_permit, body_slot_held) = if needs_body_budget {
+                let (bp, dp) = self.acquire_authed_body_permits(tier)?;
+                (Some(bp), dp, true)
             } else {
-                (None, None)
+                (None, None, false)
             };
             return Ok(RpcFlightTicket::AlreadyAuthed {
+                tracker: Arc::clone(self),
                 body_permit,
                 dynamic_body_permit,
+                body_slot_held,
             });
         }
 
@@ -1034,17 +1125,17 @@ impl ConnAuthTracker {
         match g.stage {
             ConnPermitStage::Authed { tier, .. } => {
                 drop(body_permit);
-                let (authed_permit, dynamic_body_permit) = if needs_body_budget {
-                    let Some((bp, dp)) = self.acquire_authed_body_permits(tier) else {
-                        return Err(UnauthFlightReject::BodyBudgetExhausted);
-                    };
-                    (Some(bp), dp)
+                let (authed_permit, dynamic_body_permit, body_slot_held) = if needs_body_budget {
+                    let (bp, dp) = self.acquire_authed_body_permits(tier)?;
+                    (Some(bp), dp, true)
                 } else {
-                    (None, None)
+                    (None, None, false)
                 };
                 Ok(RpcFlightTicket::AlreadyAuthed {
+                    tracker: Arc::clone(self),
                     body_permit: authed_permit,
                     dynamic_body_permit,
+                    body_slot_held,
                 })
             }
             ConnPermitStage::Closed => Err(UnauthFlightReject::BusyOrClosed),
@@ -1167,5 +1258,65 @@ impl ConnAuthTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.stage = ConnPermitStage::Closed;
         g.unauth_rpc_inflight = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m03_v6_slash48_short_circuits_before_per_bucket_and_evicts_over_s48_first() {
+        let lim = Arc::new(HandshakeRateLimiter::with_token_bucket(
+            64, 2, 1, "test-s48",
+        ));
+        let t0 = Instant::now();
+        // Burst for `/48` is 4x per-`/64` burst = 8 tokens. Drain across 8 distinct `/64`s.
+        for i in 0..8u16 {
+            let ip: IpAddr = format!("2001:db8:cafe:{i:x}::1").parse().unwrap();
+            let g = lim.try_acquire_at(ip, t0).expect("s48 token");
+            drop(g);
+        }
+        let before_len = lim.inner.lock().unwrap().per_bucket.len();
+        assert_eq!(before_len, 8);
+        // 9th distinct `/64` in the exhausted `/48` must short-circuit without inserting into `per_bucket`.
+        let blocked: IpAddr = "2001:db8:cafe:ffff::1".parse().unwrap();
+        assert!(lim.try_acquire_at(blocked, t0).is_none());
+        assert_eq!(lim.inner.lock().unwrap().per_bucket.len(), before_len);
+
+        // `EvictingStagePool` must evict `over_s48_non_loop` ahead of `multi_non_loop`.
+        let cap = MAX_STAGE_SLOTS_PER_IPV6_SLASH48 + 2;
+        let pool = Arc::new(EvictingStagePool::new(cap, cap + 8, "test-evict"));
+        let ip_lim = Arc::new(HandshakeRateLimiter::with_token_bucket(
+            64, 64, 10, "evict-ip",
+        ));
+        let mut guards = Vec::new();
+        let mut rxs = Vec::new();
+        // 2 slots from same IPv4 (`multi_non_loop`).
+        let v4_multi: IpAddr = "198.51.100.10".parse().unwrap();
+        for _ in 0..2 {
+            let (g, rx) = pool.try_acquire_at(v4_multi, &ip_lim, t0).unwrap();
+            guards.push(g);
+            rxs.push(rx);
+        }
+        // `MAX_STAGE_SLOTS_PER_IPV6_SLASH48` slots across distinct `/64`s in one IPv6 `/48`.
+        let mut v6_rxs = Vec::new();
+        for i in 0..MAX_STAGE_SLOTS_PER_IPV6_SLASH48 {
+            let ip: IpAddr = format!("2001:db8:beef:{i:x}::1").parse().unwrap();
+            let (g, rx) = pool.try_acquire_at(ip, &ip_lim, t0).unwrap();
+            guards.push(g);
+            v6_rxs.push(rx);
+        }
+        // Incoming distinct IPv4 must evict one of the over-cap `/48` slots, NOT the 2-slot IPv4.
+        let newcomer: IpAddr = "203.0.113.5".parse().unwrap();
+        let (_ng, _nrx) = pool.try_acquire_at(newcomer, &ip_lim, t0).unwrap();
+        assert!(
+            rxs.iter().all(|rx| !*rx.0.borrow()),
+            "multi_non_loop IPv4 must not be evicted before over_s48_non_loop"
+        );
+        assert!(
+            v6_rxs.iter().any(|rx| *rx.0.borrow()),
+            "an over_s48_non_loop slot must be evicted first"
+        );
     }
 }

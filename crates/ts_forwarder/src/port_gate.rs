@@ -77,6 +77,13 @@ pub(crate) type PortRef = (Proto, u16, u32);
 /// One held packet tagged with its originating IPv4 source address.
 type HeldPacket = (core::net::Ipv4Addr, Vec<u8>);
 
+#[derive(Clone, Copy)]
+struct FragEntry {
+    key: (core::net::Ipv4Addr, core::net::Ipv4Addr, u16, IpProtocol),
+    port: u16,
+    seen_at: u32,
+}
+
 struct Inner {
     ingress: WakingPipeSender,
     batch_ingress: bool,
@@ -85,6 +92,7 @@ struct Inner {
     udp: Vec<Slot>,
     held: HashMap<(Proto, u16), Vec<HeldPacket>>,
     held_bytes: usize,
+    frags: std::collections::VecDeque<FragEntry>,
     next_generation: u32,
     /// Ports that are opening, open or closing, across both protocols.
     active: usize,
@@ -142,6 +150,7 @@ impl PortGate {
             udp: vec![closed; 1 << 16],
             held: HashMap::new(),
             held_bytes: 0,
+            frags: std::collections::VecDeque::with_capacity(64),
             next_generation: 1,
             active: 0,
             max_active,
@@ -204,9 +213,16 @@ impl PortGate {
             let Ok(ip) = Ipv4Packet::new_checked(packet) else {
                 return Admit::Dropped;
             };
+            let src_ip = ip.src_addr();
             let dst_ip = ip.dst_addr();
             let proto_hdr = ip.next_header();
+            let ip_id = ip.ident();
+            let is_frag = ip.more_frags() || ip.frag_offset() != 0;
             let is_first_frag = ip.frag_offset() == 0;
+            let now_s = inner.now();
+            const FRAG_TTL_SECS: u32 = 5;
+            const MAX_FRAG_ENTRIES: usize = 64;
+            let frag_key = (src_ip, dst_ip, ip_id, proto_hdr);
             let opt_port =
                 if is_first_frag && matches!(proto_hdr, IpProtocol::Tcp | IpProtocol::Udp) {
                     let payload = ip.payload();
@@ -214,9 +230,20 @@ impl PortGate {
                         return Admit::Dropped;
                     }
                     Some(u16::from_be_bytes([payload[2], payload[3]]))
+                } else if is_frag {
+                    inner
+                        .frags
+                        .retain(|f| now_s.saturating_sub(f.seen_at) < FRAG_TTL_SECS);
+                    inner
+                        .frags
+                        .iter()
+                        .find_map(|f| (f.key == frag_key).then_some(f.port))
                 } else {
                     None
                 };
+            if is_frag && !is_first_frag && opt_port.is_none() {
+                return Admit::Dropped;
+            }
             let check_sa = core::net::SocketAddr::new(
                 core::net::IpAddr::V4(dst_ip),
                 opt_port.filter(|&p| p != 0).unwrap_or(1),
@@ -246,6 +273,40 @@ impl PortGate {
                     Some(_) => {}
                 }
             }
+            if is_frag {
+                let Some(port) = opt_port.filter(|&p| p != 0) else {
+                    return Admit::Dropped;
+                };
+                let proto = match proto_hdr {
+                    IpProtocol::Tcp => Proto::Tcp,
+                    IpProtocol::Udp => Proto::Udp,
+                    _ => return Admit::Dropped,
+                };
+                if inner.slots(proto)[port as usize].state != State::Open {
+                    return Admit::Dropped;
+                }
+                if is_first_frag {
+                    inner
+                        .frags
+                        .retain(|f| now_s.saturating_sub(f.seen_at) < FRAG_TTL_SECS);
+                    if let Some(existing) = inner.frags.iter_mut().find(|f| f.key == frag_key) {
+                        existing.port = port;
+                        existing.seen_at = now_s;
+                    } else {
+                        if inner.frags.len() >= MAX_FRAG_ENTRIES {
+                            inner.frags.pop_front();
+                        }
+                        inner.frags.push_back(FragEntry {
+                            key: frag_key,
+                            port,
+                            seen_at: now_s,
+                        });
+                    }
+                }
+                return inner.pass(packet, admit);
+            }
+        } else if inner.routes.is_some() {
+            return Admit::Dropped;
         }
 
         let Some((proto, port, initiating, src_ip, _dst_ip)) = classify(packet) else {
@@ -257,7 +318,9 @@ impl PortGate {
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
             State::Open => {
-                if initiating {
+                // Only UDP refreshes idle TTL from ingress; active TCP flows are already kept
+                // alive via `busy(Proto::Tcp, port)` so bare SYNs cannot pin ports open (`[M-10]`).
+                if initiating && proto == Proto::Udp {
                     slot.last = now;
                 }
                 inner.pass(packet, admit)
@@ -646,11 +709,12 @@ mod tests {
             p
         };
         assert_eq!(g.ingress(&v6), Admit::Passed);
+        // Orphaned trailing IPv4 fragment without a recorded first fragment is dropped (`[M-10]`).
         let mut frag = udp(53);
         Ipv4Packet::new_unchecked(&mut frag).set_frag_offset(8);
-        assert_eq!(g.ingress(&frag), Admit::Passed);
+        assert_eq!(g.ingress(&frag), Admit::Dropped);
         assert!(reqs.0.try_recv().is_err());
-        assert_eq!(drain(&mut ns).len(), 3);
+        assert_eq!(drain(&mut ns).len(), 2);
     }
 
     #[test]
@@ -882,10 +946,11 @@ mod tests {
     #[test]
     fn m11_routes_configured_drops_unadvertised_frags_port0_and_non_tcp_udp_while_passing_valid_trailing_frag()
      {
-        let (g, _reqs, _ns) = gate(16);
-        let (_tx, rx) = tokio::sync::watch::channel(crate::class::RouteTable::new(["10.0.0.0/24"
-            .parse::<ipnet::IpNet>()
-            .unwrap()]));
+        let (g, mut reqs, _ns) = gate(16);
+        let (_tx, rx) = tokio::sync::watch::channel(crate::class::RouteTable::new([
+            "10.0.0.0/24".parse::<ipnet::IpNet>().unwrap(),
+            "169.254.0.0/16".parse::<ipnet::IpNet>().unwrap(),
+        ]));
         g.set_routes(rx);
 
         let mut unadv_frag = udp(53);
@@ -904,10 +969,78 @@ mod tests {
             .set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
         assert_eq!(g.ingress(&icmp_adv), Admit::Dropped);
 
-        let mut valid_frag = udp(53);
-        Ipv4Packet::new_unchecked(&mut valid_frag)
+        // Orphaned trailing fragment with no preceding first fragment must be dropped (`[M-10]`).
+        let mut orphan_frag = udp(53);
+        Ipv4Packet::new_unchecked(&mut orphan_frag)
             .set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
-        Ipv4Packet::new_unchecked(&mut valid_frag).set_frag_offset(8);
+        Ipv4Packet::new_unchecked(&mut orphan_frag).set_ident(0x1111);
+        Ipv4Packet::new_unchecked(&mut orphan_frag).set_frag_offset(8);
+        assert_eq!(g.ingress(&orphan_frag), Admit::Dropped);
+
+        // Open UDP port 53 first (fragments to closed ports are dropped pre-stack), then verify
+        // first fragment + matching trailing fragment to an advertised open port pass.
+        let mut open_q = udp(53);
+        Ipv4Packet::new_unchecked(&mut open_q).set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(g.ingress(&open_q), Admit::Held);
+        let req = reqs.0.try_recv().unwrap();
+        assert_eq!((req.0, req.1), (Proto::Udp, 53));
+        g.mark_open(req);
+
+        let mut first_frag = udp(53);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut first_frag);
+            ip.set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
+            ip.set_ident(0x4242);
+            ip.set_more_frags(true);
+            ip.set_frag_offset(0);
+        }
+        assert_eq!(g.ingress(&first_frag), Admit::Passed);
+
+        let mut valid_frag = udp(53);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut valid_frag);
+            ip.set_dst_addr(core::net::Ipv4Addr::new(10, 0, 0, 5));
+            ip.set_ident(0x4242);
+            ip.set_frag_offset(8);
+        }
         assert_eq!(g.ingress(&valid_frag), Admit::Passed);
+
+        // First + trailing fragments to AWS IMDS (`169.254.169.254:53`) are both dropped.
+        let mut meta_first = udp(53);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut meta_first);
+            ip.set_dst_addr(core::net::Ipv4Addr::new(169, 254, 169, 254));
+            ip.set_ident(0x9999);
+            ip.set_more_frags(true);
+            ip.set_frag_offset(0);
+        }
+        assert_eq!(g.ingress(&meta_first), Admit::Dropped);
+        let mut meta_tail = udp(53);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut meta_tail);
+            ip.set_dst_addr(core::net::Ipv4Addr::new(169, 254, 169, 254));
+            ip.set_ident(0x9999);
+            ip.set_frag_offset(8);
+        }
+        assert_eq!(g.ingress(&meta_tail), Admit::Dropped);
+
+        // AWS VPC DNS (`169.254.169.253:53`) carve-out passes first + trailing fragments on open UDP 53.
+        let mut vpc_first = udp(53);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut vpc_first);
+            ip.set_dst_addr(core::net::Ipv4Addr::new(169, 254, 169, 253));
+            ip.set_ident(0x9998);
+            ip.set_more_frags(true);
+            ip.set_frag_offset(0);
+        }
+        assert_eq!(g.ingress(&vpc_first), Admit::Passed);
+        let mut vpc_tail = udp(53);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut vpc_tail);
+            ip.set_dst_addr(core::net::Ipv4Addr::new(169, 254, 169, 253));
+            ip.set_ident(0x9998);
+            ip.set_frag_offset(8);
+        }
+        assert_eq!(g.ingress(&vpc_tail), Admit::Passed);
     }
 }

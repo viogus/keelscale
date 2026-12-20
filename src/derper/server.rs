@@ -442,6 +442,7 @@ struct ClientHandle {
     disco_tx: mpsc::Sender<OutboundPacket>,
     ctrl_tx: mpsc::Sender<ControlFrame>,
     evict_tx: watch::Sender<Option<&'static str>>,
+    permit_handoff: Arc<Mutex<Option<tokio::sync::oneshot::Sender<OwnedSemaphorePermit>>>>,
 }
 
 #[derive(Default)]
@@ -467,18 +468,24 @@ impl ClientSet {
         entry.conns.push(handle);
     }
 
-    fn evict_oldest_for_key(&mut self, key: &NodePublicKey) -> bool {
-        let Some(entry) = self.by_key.get_mut(key) else {
-            return false;
-        };
+    fn evict_oldest_for_key(
+        &mut self,
+        key: &NodePublicKey,
+    ) -> Option<tokio::sync::oneshot::Receiver<OwnedSemaphorePermit>> {
+        let entry = self.by_key.get_mut(key)?;
         if entry.conns.is_empty() {
-            return false;
+            return None;
         }
         let evicted = entry.conns.remove(0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *evicted
+            .permit_handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
         let _ = evicted
             .evict_tx
             .send(Some("evicted older session on same-key reconnect"));
-        true
+        Some(rx)
     }
 
     fn set_preferred(&mut self, key: NodePublicKey, conn_id: u64, is_preferred: bool) {
@@ -1115,30 +1122,25 @@ async fn handle_tcp_conn(
         Ok(p) => p,
         Err(_) => {
             // If this authenticated key already owns an active session, evict the oldest
-            // session for that same key so a legitimate reconnect is not locked out when
-            // `client_sem` is saturated (`[L-02]`).
-            let evicted_same_key = {
+            // session for that same key and hand its `OwnedSemaphorePermit` directly to this
+            // reconnect so competing handshakes cannot steal the freed slot (`[L-02]`, `[M-05]`).
+            let handoff_rx = {
                 let mut set = state
                     .clients
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 set.evict_oldest_for_key(&client_key)
             };
-            if evicted_same_key {
-                let mut acquired = None;
-                for _ in 0..5 {
-                    if let Ok(p) = Arc::clone(&state.client_sem).try_acquire_owned() {
-                        acquired = Some(p);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                match acquired {
-                    Some(p) => p,
-                    None => {
-                        tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
-                        return;
-                    }
+            if let Some(rx) = handoff_rx {
+                match tokio::time::timeout(Duration::from_millis(250), rx).await {
+                    Ok(Ok(p)) => p,
+                    _ => match Arc::clone(&state.client_sem).try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
+                            return;
+                        }
+                    },
                 }
             } else {
                 tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
@@ -1188,7 +1190,7 @@ async fn run_derp_session(
     peer_addr: SocketAddr,
     state: Arc<DerpServerState>,
     mut verified_gen: u64,
-    _client_permit: OwnedSemaphorePermit,
+    client_permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let conn_id = state.alloc_conn_id();
@@ -1196,6 +1198,7 @@ async fn run_derp_session(
     let (disco_tx, mut disco_rx) = mpsc::channel::<OutboundPacket>(DISCO_QUEUE_CAP);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(CTRL_QUEUE_CAP);
     let (evict_tx, mut evict_rx) = watch::channel::<Option<&'static str>>(None);
+    let permit_handoff = Arc::new(Mutex::new(None));
 
     // Close the `SIGHUP` revocation race (`L-1`/`L-04`): if a reload bumped `verifier` generation
     // after `perform_derp_handshake` verified `client_key` and before registering in `clients`,
@@ -1238,6 +1241,7 @@ async fn run_derp_session(
                 disco_tx,
                 ctrl_tx: ctrl_tx.clone(),
                 evict_tx,
+                permit_handoff: Arc::clone(&permit_handoff),
             },
         );
     }
@@ -1335,6 +1339,8 @@ async fn run_derp_session(
         client_key: NodePublicKey,
         conn_id: u64,
         write_handle: Option<tokio::task::JoinHandle<()>>,
+        client_permit: Option<OwnedSemaphorePermit>,
+        permit_handoff: Arc<Mutex<Option<tokio::sync::oneshot::Sender<OwnedSemaphorePermit>>>>,
     }
 
     impl Drop for ClientSessionGuard {
@@ -1350,6 +1356,15 @@ async fn run_derp_session(
             if let Some(handle) = self.write_handle.take() {
                 handle.abort();
             }
+            if let Some(permit) = self.client_permit.take()
+                && let Some(tx) = self
+                    .permit_handoff
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            {
+                drop(tx.send(permit));
+            }
         }
     }
 
@@ -1358,6 +1373,8 @@ async fn run_derp_session(
         client_key,
         conn_id,
         write_handle: Some(write_handle),
+        client_permit: Some(client_permit),
+        permit_handoff,
     };
 
     let mut awaiting_ping_ack = false;

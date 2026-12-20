@@ -221,6 +221,13 @@ pub struct ReceivedHandshake {
     handshake: HandshakeState,
 }
 
+/// Failure reason returned by [`ReceivedHandshake::new_checked_result`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandshakeParseError {
+    BadCrypto,
+    PeerThrottled,
+}
+
 impl ReceivedHandshake {
     /// Process a peer's handshake initiation message.
     #[cfg(test)]
@@ -234,26 +241,33 @@ impl ReceivedHandshake {
 
     /// Process a peer's handshake initiation message, running `allow_peer_pre_ss_dh` on the
     /// decrypted static peer public key strictly before performing the second (`ss`) X25519 DH.
+    #[cfg(test)]
     pub(crate) fn new_checked(
         pkt: &HandshakeInitiation,
         my_static: &NodeKeyPair,
         macs: &MACReceiver,
-        mut allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
+        allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
     ) -> Option<ReceivedHandshake> {
+        Self::new_checked_result(pkt, my_static, macs, allow_peer_pre_ss_dh).ok()
+    }
+
+    /// Variant of `new_checked` that distinguishes authentic-peer pre-`ss` throttling from
+    /// cryptographic or malformed failures (`[M-08]`).
+    pub(crate) fn new_checked_result(
+        pkt: &HandshakeInitiation,
+        my_static: &NodeKeyPair,
+        macs: &MACReceiver,
+        mut allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
+    ) -> Result<ReceivedHandshake, HandshakeParseError> {
         if !macs.verify_macs(pkt.as_bytes()) {
-            return None;
+            return Err(HandshakeParseError::BadCrypto);
         };
 
-        // Cookie (under-load DoS) enforcement deliberately does NOT live here: it needs the
-        // endpoint's load state and the origin the packet was attributed to, neither of which
-        // belongs in the core Noise handshake. See `Endpoint::recv_from`, which runs the mac1
-        // check, the under-load decision and the cookie challenge before it ever gets here — so
-        // by this point the X25519 work below has already been judged worth doing.
         let peer_ephemeral = x25519_dalek::PublicKey::from(pkt.ephemeral_pub);
         let my_static_dalek = x25519_dalek::StaticSecret::from(&my_static.private);
         let es = my_static_dalek.diffie_hellman(&peer_ephemeral);
         if !es.was_contributory() {
-            return None;
+            return Err(HandshakeParseError::BadCrypto);
         }
         let mut peer_static_bytes = [0; 32];
         let mut timestamp = TAI64N::new_zeroed();
@@ -261,20 +275,22 @@ impl ReceivedHandshake {
             .mix_hash(&pkt.ephemeral_pub) // e
             .mix_key(&pkt.ephemeral_pub) // e (extra mixing required by psk variant)
             .mix_key(es.as_bytes()) // es (reversed because this is the responder)
-            .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)?; // s
+            .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)
+            .ok_or(HandshakeParseError::BadCrypto)?; // s
         let peer_static = NodePublicKey::from(peer_static_bytes);
         if !allow_peer_pre_ss_dh(&peer_static) {
-            return None;
+            return Err(HandshakeParseError::PeerThrottled);
         }
         let ss = my_static_dalek.diffie_hellman(&x25519_dalek::PublicKey::from(peer_static_bytes));
         if !ss.was_contributory() {
-            return None;
+            return Err(HandshakeParseError::BadCrypto);
         }
         let handshake = handshake
             .mix_key(ss.as_bytes()) // ss
-            .decrypt(&pkt.timestamp_sealed, timestamp.as_mut_bytes())?; // payload
+            .decrypt(&pkt.timestamp_sealed, timestamp.as_mut_bytes())
+            .ok_or(HandshakeParseError::BadCrypto)?; // payload
 
-        Some(ReceivedHandshake {
+        Ok(ReceivedHandshake {
             handshake,
             timestamp,
             peer_static,
