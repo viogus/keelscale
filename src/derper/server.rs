@@ -47,7 +47,10 @@ const MAX_TLS_HANDSHAKES: usize = 256;
 const MAX_TLS_HANDSHAKES_HARD: usize = 320;
 const MAX_HANDSHAKES_PER_IPV6_SLASH48: usize = 32;
 const MAX_HARD_HANDSHAKES_PER_IPV6_SLASH48: usize = MAX_HANDSHAKES_PER_IPV6_SLASH48 + 8;
+#[cfg(not(test))]
 const PREAUTH_MAX_RATE_BUCKETS: usize = 4096;
+#[cfg(test)]
+pub(super) const PREAUTH_MAX_RATE_BUCKETS: usize = 4096;
 const PREAUTH_RATE_IDLE_TTL: Duration = Duration::from_secs(60);
 const PREAUTH_V4_BURST_MT: u64 = 48_000;
 const PREAUTH_V4_REFILL_PER_SEC: u64 = 16;
@@ -456,11 +459,35 @@ struct ClientHandle {
 struct NodeClients {
     conns: Vec<ClientHandle>,
     sent_to: HashSet<NodePublicKey>,
+    pending_handoffs: usize,
+}
+
+struct PendingHandoffGuard {
+    state: Arc<DerpServerState>,
+    key: NodePublicKey,
+}
+
+impl Drop for PendingHandoffGuard {
+    fn drop(&mut self) {
+        let mut set = self
+            .state
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.release_pending_handoff(&self.key);
+    }
 }
 
 #[derive(Default)]
-struct ClientSet {
+pub(super) struct ClientSet {
     by_key: HashMap<NodePublicKey, NodeClients>,
+}
+
+#[cfg(test)]
+impl ClientSet {
+    pub(super) fn has_key(&self, key: &NodePublicKey) -> bool {
+        self.by_key.contains_key(key)
+    }
 }
 
 impl ClientSet {
@@ -583,13 +610,34 @@ impl ClientSet {
         }
     }
 
-    fn unregister(&mut self, key: NodePublicKey, conn_id: u64) {
+    pub(super) fn begin_pending_handoff(&mut self, key: NodePublicKey) -> (usize, usize) {
+        let entry = self.by_key.entry(key).or_default();
+        let active = entry.conns.len();
+        let prior_pending = entry.pending_handoffs;
+        entry.pending_handoffs = entry.pending_handoffs.saturating_add(1);
+        (active, prior_pending)
+    }
+
+    pub(super) fn release_pending_handoff(&mut self, key: &NodePublicKey) {
+        let Some(entry) = self.by_key.get_mut(key) else {
+            return;
+        };
+        entry.pending_handoffs = entry.pending_handoffs.saturating_sub(1);
+        if entry.conns.is_empty() && entry.pending_handoffs == 0 {
+            self.by_key.remove(key);
+        }
+    }
+
+    pub(super) fn unregister(&mut self, key: NodePublicKey, conn_id: u64) {
         let sent_to_notify = {
             let Some(entry) = self.by_key.get_mut(&key) else {
                 return;
             };
             entry.conns.retain(|h| h.conn_id != conn_id);
             if !entry.conns.is_empty() {
+                return;
+            }
+            if entry.pending_handoffs > 0 {
                 return;
             }
             self.by_key.remove(&key).map(|e| e.sent_to)
@@ -783,7 +831,12 @@ impl DerpServerState {
         }
     }
 
-    fn allow_preauth_accept(&self, peer_ip: IpAddr, now: std::time::Instant) -> bool {
+    #[cfg(test)]
+    pub(super) fn preauth_rates_len(&self) -> usize {
+        self.preauth_rates.lock().unwrap().len()
+    }
+
+    pub(super) fn allow_preauth_accept(&self, peer_ip: IpAddr, now: std::time::Instant) -> bool {
         let canon = peer_ip.to_canonical();
         if canon.is_loopback() {
             return true;
@@ -811,26 +864,36 @@ impl DerpServerState {
         if map.len() >= PREAUTH_MAX_RATE_BUCKETS && !map.contains_key(&key) {
             map.retain(|_, (_, last)| now.saturating_duration_since(*last) < PREAUTH_RATE_IDLE_TTL);
             if map.len() >= PREAUTH_MAX_RATE_BUCKETS {
-                return false;
+                Self::evict_oldest_preauth_bucket(&mut map);
             }
         }
         let entry = map.entry(key).or_insert((burst_mt, now));
-        let elapsed_ms = now
-            .saturating_duration_since(entry.1)
-            .as_millis()
-            .min(60_000) as u64;
+        let raw_ms = now.saturating_duration_since(entry.1).as_millis();
+        let elapsed_ms = raw_ms.min(60_000) as u64;
         if elapsed_ms > 0 {
-            entry.0 = entry
-                .0
-                .saturating_add(elapsed_ms.saturating_mul(refill_per_sec))
-                .min(burst_mt);
-            entry.1 = now;
+            let added = elapsed_ms.saturating_mul(refill_per_sec);
+            entry.0 = entry.0.saturating_add(added).min(burst_mt);
+            if entry.0 >= burst_mt || raw_ms >= 60_000 {
+                entry.1 = now;
+            } else {
+                entry.1 += Duration::from_millis(elapsed_ms);
+            }
         }
         if entry.0 < 1_000 {
             return false;
         }
         entry.0 -= 1_000;
         true
+    }
+
+    fn evict_oldest_preauth_bucket(map: &mut HashMap<PreauthRateKey, (u64, std::time::Instant)>) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, last))| *last)
+            .map(|(&k, _)| k)
+        {
+            map.remove(&oldest);
+        }
     }
 
     pub(crate) fn try_acquire_handshake_slot(
@@ -1244,16 +1307,26 @@ async fn handle_tcp_conn(
     let client_permit = match Arc::clone(&state.client_sem).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            // If this authenticated key already owns an active session, evict the oldest
-            // session for that same key and hand its `OwnedSemaphorePermit` directly to this
-            // reconnect so competing handshakes cannot steal the freed slot (`[L-02]`, `[M-05]`).
-            let handoff_rx = {
+            // Track in-flight handoffs per key so concurrent handshakes from one key cannot fall
+            // through into `evict_excess_duplicate_conn()` and kick other clients (`[M-02]`).
+            let (handoff_rx, _pending_guard) = {
                 let mut set = state
                     .clients
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                set.evict_oldest_for_key(&client_key)
-                    .or_else(|| set.evict_excess_duplicate_conn())
+                let (active, prior_pending) = set.begin_pending_handoff(client_key);
+                let guard = PendingHandoffGuard {
+                    state: Arc::clone(&state),
+                    key: client_key,
+                };
+                let rx = set.evict_oldest_for_key(&client_key).or_else(|| {
+                    if active == 0 && prior_pending == 0 {
+                        set.evict_excess_duplicate_conn()
+                    } else {
+                        None
+                    }
+                });
+                (rx, guard)
             };
             if let Some(rx) = handoff_rx {
                 match tokio::time::timeout(Duration::from_millis(250), rx).await {
@@ -1652,11 +1725,6 @@ where
             "rejecting all-zero client node key".into(),
         ));
     }
-    if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes()) {
-        return Err(DerperError::Protocol(
-            "rejecting low-order Curve25519 client node key".into(),
-        ));
-    }
     if ciphertext.len() > MAX_CLIENT_INFO_CIPHERTEXT {
         return Err(DerperError::Protocol(format!(
             "ClientInfo ciphertext exceeds {MAX_CLIENT_INFO_CIPHERTEXT} bytes"
@@ -1678,6 +1746,11 @@ where
             ci.key
         )));
     };
+    if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes()) {
+        return Err(DerperError::Protocol(
+            "rejecting non-canonical or low-order Curve25519 client node key".into(),
+        ));
+    }
 
     let cbox = SalsaBox::new(&(&ci.key).into(), &(&state.keypair.private).into());
     let plaintext = cbox

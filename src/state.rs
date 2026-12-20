@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read as _, Write as _},
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Component, Path, PathBuf},
     str::FromStr as _,
 };
@@ -568,7 +568,7 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
                     // SAFETY: `cur_fd.0` is a valid open directory fd and `name` is NUL-terminated.
                     if unsafe { libc::mkdirat(cur_fd.0, name.as_ptr(), 0o700) } != 0 {
                         let mk_err = std::io::Error::last_os_error();
-                        if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                        if is_last || mk_err.raw_os_error() != Some(libc::EEXIST) {
                             return Err(format!("create directory {}: {mk_err}", cur.display()));
                         }
                     } else {
@@ -590,7 +590,7 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
                         ));
                     }
                 }
-                Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EMLINK) => {
                     // SAFETY: `lst` is initialized immediately by `fstatat` below.
                     let mut lst: libc::stat = unsafe { std::mem::zeroed() };
                     // SAFETY: `cur_fd.0` is valid, `name` is NUL-terminated, `lst` is writable.
@@ -646,6 +646,14 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
             ));
         }
         if is_last {
+            #[allow(clippy::useless_conversion)]
+            let mode_u32: u32 = st.st_mode.into();
+            if followed_os_symlink {
+                return Err(format!(
+                    "refusing symlinked state directory {}",
+                    cur.display()
+                ));
+            }
             if !is_dir || (st.st_uid != euid && st.st_uid != 0) {
                 return Err(format!(
                     "refusing state directory {} owned by uid {} (expected uid {} or root)",
@@ -654,8 +662,24 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
                     euid
                 ));
             }
-            if created {
-                // SAFETY: `next_fd.0` is a valid directory fd owned by `euid` created above.
+            if !created && (mode_u32 & 0o002) != 0 {
+                return Err(format!(
+                    "refusing world-writable state directory {} (mode {:o})",
+                    cur.display(),
+                    mode_u32 & 0o7777
+                ));
+            }
+            if !created && (mode_u32 & 0o020) != 0 && st.st_gid != 0 && st.st_gid != egid {
+                return Err(format!(
+                    "refusing unsafe group-writable state directory {} (mode {:o}, gid {})",
+                    cur.display(),
+                    mode_u32 & 0o7777,
+                    st.st_gid
+                ));
+            }
+            if created || is_keel_owned_dir_name(&cur) {
+                // SAFETY: `next_fd.0` is a valid directory fd owned by `euid` or root, pinned
+                // without following symlinks.
                 if unsafe { libc::fchmod(next_fd.0, 0o700) } != 0 {
                     return Err(format!(
                         "fchmod 0700 {}: {}",
@@ -690,65 +714,42 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         ));
     }
     #[cfg(unix)]
-    check_no_symlink_ancestors(dir)?;
-    let created = match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing symlinked directory {}", dir.display()));
-            }
-            if !meta.is_dir() {
-                return Err(format!("path {} is not a directory", dir.display()));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                // SAFETY: `geteuid()` reads the process effective UID with no memory side effects.
-                let euid = unsafe { libc::geteuid() };
-                if meta.uid() != euid && meta.uid() != 0 {
-                    return Err(format!(
-                        "refusing state directory {} owned by uid {} (expected uid {} or root)",
-                        dir.display(),
-                        meta.uid(),
-                        euid
-                    ));
-                }
-                let mode = meta.permissions().mode();
-                if mode & 0o002 != 0 {
-                    return Err(format!(
-                        "refusing world-writable state directory {} (mode {:o})",
-                        dir.display(),
-                        mode & 0o7777
-                    ));
-                }
-            }
-            false
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.exists()
-            {
-                #[cfg(unix)]
-                create_dirs_private_stepwise(parent)?;
-                #[cfg(not(unix))]
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create parent directory {}: {e}", parent.display()))?;
-            }
-            // Use non-recursive `create` on the final leaf so a concurrent `mkdir` race surfaces
-            // `AlreadyExists` instead of silently succeeding on an attacker-owned directory (`[L-09]`).
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder
-                .create(dir)
-                .map_err(|e| format!("create directory {}: {e}", dir.display()))?;
-            true
-        }
-        Err(e) => return Err(format!("stat directory {}: {e}", dir.display())),
-    };
-    if created || is_keel_owned_dir_name(dir) {
-        fchmod_private_dir(dir)?;
+    {
+        create_dirs_private_stepwise(dir)
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let created = match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing symlinked directory {}", dir.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("path {} is not a directory", dir.display()));
+                }
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.exists()
+                {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("create parent directory {}: {e}", parent.display())
+                    })?;
+                }
+                fs::DirBuilder::new()
+                    .create(dir)
+                    .map_err(|e| format!("create directory {}: {e}", dir.display()))?;
+                true
+            }
+            Err(e) => return Err(format!("stat directory {}: {e}", dir.display())),
+        };
+        if created || is_keel_owned_dir_name(dir) {
+            fchmod_private_dir(dir)?;
+        }
+        Ok(())
+    }
 }
 
 /// Load existing state or initialize and atomically persist a fresh `0600` state file.

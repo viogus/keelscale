@@ -219,8 +219,11 @@ fn apply_dns_at_inner(
                         drop(fs::remove_file(backup_path));
                         return Err(err);
                     }
-                    if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-                        apply_openwrt_standby_dnsmasq()?;
+                    if resolv_path == Path::new(DEFAULT_RESOLV_CONF)
+                        && let Err(err) = apply_openwrt_standby_dnsmasq()
+                    {
+                        drop(restore_dns_at(resolv_path, backup_path));
+                        return Err(err);
                     }
                     return Ok(());
                 }
@@ -310,7 +313,10 @@ fn apply_dns_at_inner(
     write_atomic_or_direct(&target, next.as_bytes(), 0o644)?;
     if openwrt_release_path.is_file() && resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
         if standby_only {
-            apply_openwrt_standby_dnsmasq()?;
+            if let Err(err) = apply_openwrt_standby_dnsmasq() {
+                drop(restore_dns_at(resolv_path, backup_path));
+                return Err(err);
+            }
         } else {
             remove_openwrt_standby_dnsmasq();
         }
@@ -725,6 +731,7 @@ fn is_safe_openwrt_dnsmasq_dir(dir: &Path) -> bool {
                 && anc_meta.uid() == 0
                 && fs::read_link(&cur).is_ok_and(|t| {
                     t == Path::new("/tmp")
+                        || t == Path::new("tmp")
                         || (cfg!(target_os = "macos")
                             && (t == Path::new("private/tmp")
                                 || t == Path::new("private/var")
@@ -844,6 +851,9 @@ fn apply_openwrt_standby_dnsmasq() -> io::Result<()> {
         first_err = Some(err);
     }
     if let Some(err) = first_err {
+        if wrote_any {
+            remove_openwrt_standby_dnsmasq();
+        }
         return Err(err);
     }
     Ok(())

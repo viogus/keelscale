@@ -420,10 +420,13 @@ async fn read_headers<S: tokio::io::AsyncRead + Unpin>(
 ) -> std::io::Result<Option<(Vec<u8>, usize)>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
+    let mut scanned = 0usize;
     loop {
-        if let Some(pos) = find_header_end(&buf) {
-            return Ok(Some((buf, pos)));
+        let start = scanned.saturating_sub(3);
+        if let Some(rel) = find_header_end(&buf[start..]) {
+            return Ok(Some((buf, start + rel)));
         }
+        scanned = buf.len();
         if buf.len() > MAX_HEADERS {
             // No terminator within the cap: treat as a malformed/abusive request. Returning the
             // oversized buffer with header_end past the end lets the caller emit 400 deterministically

@@ -146,7 +146,18 @@ impl PeerDb {
             return id;
         }
 
-        maybe_update_idx(new, old, |x| &x.node_key, &mut self.index_state.nk_idx, id);
+        let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
+        let can_claim_unique =
+            |existing: Option<PeerId>, peers: &HashMap<PeerId, Node>, incoming: &Node| -> bool {
+                let Some(owner) = existing else {
+                    return true;
+                };
+                if owner == id || is_live(incoming) {
+                    return true;
+                }
+                !peers.get(&owner).is_some_and(is_live)
+            };
+
         maybe_update_idx(
             new,
             old,
@@ -154,106 +165,159 @@ impl PeerDb {
             &mut self.index_state.stableid_idx,
             id,
         );
-        maybe_update_idx(new, old, |x| &x.id, &mut self.index_state.control_idx, id);
 
-        maybe_update(
+        // `control_idx` tracks control node IDs for patch/delete routing, without letting an
+        // unsigned or expired record shadow a live signed peer (`[H-09]`).
+        if let Some(old_node) = old
+            && (old_node.id != new.id || new.unsigned_peer_api_only)
+        {
+            delete_if_owned(&mut self.index_state.control_idx, &old_node.id, id);
+        }
+        if can_claim_unique(
+            self.index_state.control_idx.get(&new.id).copied(),
+            &self.peers,
             new,
-            old,
-            |x| &x.disco_key,
-            &mut self.index_state.disco_idx,
-            |old, idx| {
-                if let Some(key) = &old.disco_key {
-                    delete_if_owned(idx, key, id);
-                }
-            },
-            |new, idx| {
-                if let Some(key) = &new.disco_key {
-                    idx.insert(*key, id);
-                }
-            },
-        );
+        ) {
+            self.index_state.control_idx.insert(new.id, id);
+        }
 
-        // Store both `hostname` and fqdn (no trailing dot) in the `name_idx` index. This _does not_
-        // preserve uniqueness for `hostname`; as documented on external API such as
-        // `tailscale::Device::peer_by_name`, there may be collisions in this field (typically when
-        // nodes are shared into the tailnet with the same name as an existing tailnet device).
-        //
-        // We don't resolve this conflict here and make it the caller's problem to include the fqdn
-        // if there is ambiguity; the index just stores the most recently updated node with a given
-        // hostname.
-        //
-        // Also, this index is overloaded to store both the fqdn and the hostname, but this is
-        // fine since the fqdn always includes `.`, while the hostname never does, so they're always
-        // distinguishable.
-        maybe_update(
-            new,
-            old,
-            |x| (&x.hostname, &x.tailnet),
-            &mut self.index_state.name_idx,
-            |old, idx| {
-                delete_if_owned(idx, &canon_name(&old.hostname), id);
+        // `unsigned_peer_api_only` peers are excluded completely from `nk_idx`, `disco_idx`,
+        // `name_idx`, `ip_idx`, and `route_idx`; `expired` peers never overwrite live signed peers
+        // in shared indices (`[H-09]`).
+        if let Some(old_node) = old
+            && (new.unsigned_peer_api_only || old_node.node_key != new.node_key)
+        {
+            delete_if_owned(&mut self.index_state.nk_idx, &old_node.node_key, id);
+        }
+        if !new.unsigned_peer_api_only
+            && can_claim_unique(
+                self.index_state.nk_idx.get(&new.node_key).copied(),
+                &self.peers,
+                new,
+            )
+        {
+            self.index_state.nk_idx.insert(new.node_key, id);
+        }
 
-                if let Some(fqdn) = old.fqdn_opt(false) {
-                    delete_if_owned(idx, &canon_name(&fqdn), id);
-                }
-            },
-            |new, idx| {
-                idx.insert(canon_name(&new.hostname), id);
+        if let Some(old_node) = old
+            && let Some(old_dk) = &old_node.disco_key
+            && (new.unsigned_peer_api_only || old_node.disco_key != new.disco_key)
+        {
+            delete_if_owned(&mut self.index_state.disco_idx, old_dk, id);
+        }
+        if !new.unsigned_peer_api_only
+            && let Some(dk) = &new.disco_key
+            && can_claim_unique(
+                self.index_state.disco_idx.get(dk).copied(),
+                &self.peers,
+                new,
+            )
+        {
+            self.index_state.disco_idx.insert(*dk, id);
+        }
 
-                if let Some(fqdn) = new.fqdn_opt(false) {
-                    idx.insert(canon_name(&fqdn), id);
+        // Store both `hostname` and fqdn (no trailing dot) in the `name_idx` index for signed
+        // peers only (`[H-09]`).
+        if let Some(old_node) = old
+            && (new.unsigned_peer_api_only
+                || old_node.hostname != new.hostname
+                || old_node.tailnet != new.tailnet)
+        {
+            delete_if_owned(
+                &mut self.index_state.name_idx,
+                &canon_name(&old_node.hostname),
+                id,
+            );
+            if let Some(fqdn) = old_node.fqdn_opt(false) {
+                delete_if_owned(&mut self.index_state.name_idx, &canon_name(&fqdn), id);
+            }
+        }
+        if !new.unsigned_peer_api_only {
+            let host_key = canon_name(&new.hostname);
+            if can_claim_unique(
+                self.index_state.name_idx.get(&host_key).copied(),
+                &self.peers,
+                new,
+            ) {
+                self.index_state.name_idx.insert(host_key, id);
+            }
+            if let Some(fqdn) = new.fqdn_opt(false) {
+                let fqdn_key = canon_name(&fqdn);
+                if can_claim_unique(
+                    self.index_state.name_idx.get(&fqdn_key).copied(),
+                    &self.peers,
+                    new,
+                ) {
+                    self.index_state.name_idx.insert(fqdn_key, id);
                 }
-            },
-        );
+            }
+        }
 
-        maybe_update(
-            new,
-            old,
-            |x| &x.tailnet_address,
-            &mut self.index_state.ip_idx,
-            |old, idx| {
-                if !old.tailnet_address.ipv4.addr().is_unspecified() {
-                    delete_ip_if_owned(idx, old.tailnet_address.ipv4.into(), id);
+        if let Some(old_node) = old
+            && (new.unsigned_peer_api_only || old_node.tailnet_address != new.tailnet_address)
+        {
+            if !old_node.tailnet_address.ipv4.addr().is_unspecified() {
+                delete_ip_if_owned(
+                    &mut self.index_state.ip_idx,
+                    old_node.tailnet_address.ipv4.into(),
+                    id,
+                );
+            }
+            if !old_node.tailnet_address.ipv6.addr().is_unspecified() {
+                delete_ip_if_owned(
+                    &mut self.index_state.ip_idx,
+                    old_node.tailnet_address.ipv6.into(),
+                    id,
+                );
+            }
+        }
+        if !new.unsigned_peer_api_only {
+            if !new.tailnet_address.ipv4.addr().is_unspecified() {
+                let v4_net: ipnet::IpNet = new.tailnet_address.ipv4.into();
+                if can_claim_unique(
+                    self.index_state.ip_idx.lookup_prefix(v4_net).copied(),
+                    &self.peers,
+                    new,
+                ) {
+                    self.index_state.ip_idx.insert(v4_net, id);
                 }
-                if !old.tailnet_address.ipv6.addr().is_unspecified() {
-                    delete_ip_if_owned(idx, old.tailnet_address.ipv6.into(), id);
+            }
+            if !new.tailnet_address.ipv6.addr().is_unspecified() {
+                let v6_net: ipnet::IpNet = new.tailnet_address.ipv6.into();
+                if can_claim_unique(
+                    self.index_state.ip_idx.lookup_prefix(v6_net).copied(),
+                    &self.peers,
+                    new,
+                ) {
+                    self.index_state.ip_idx.insert(v6_net, id);
                 }
-            },
-            |new, idx| {
-                if !new.tailnet_address.ipv4.addr().is_unspecified() {
-                    idx.insert(new.tailnet_address.ipv4.into(), id);
-                }
-                if !new.tailnet_address.ipv6.addr().is_unspecified() {
-                    idx.insert(new.tailnet_address.ipv6.into(), id);
-                }
-            },
-        );
+            }
+        }
 
-        maybe_update(
-            new,
-            old,
-            |x| &x.accepted_routes,
-            &mut self.index_state,
-            |old, idx| {
-                for &route in &old.accepted_routes {
-                    idx.remove_route(route, id);
-                }
-            },
-            |new, idx| {
-                for &route in &new.accepted_routes {
-                    idx.route_idx.modify(route, |val| {
-                        if let Some(val) = val {
-                            if !val.contains(&id) {
-                                val.push(id);
-                            }
-                            return RouteModification::Noop;
+        if let Some(old_node) = old
+            && (new.unsigned_peer_api_only || old_node.accepted_routes != new.accepted_routes)
+        {
+            for &route in &old_node.accepted_routes {
+                self.index_state.remove_route(route, id);
+            }
+        }
+        if !new.unsigned_peer_api_only {
+            for &route in &new.accepted_routes {
+                self.index_state.route_idx.modify(route, |val| {
+                    if let Some(val) = val {
+                        if !val.contains(&id) {
+                            val.push(id);
                         }
+                        return RouteModification::Noop;
+                    }
+                    RouteModification::Insert(smallvec::smallvec![id])
+                });
+            }
+        }
 
-                        RouteModification::Insert(smallvec::smallvec![id])
-                    });
-                }
-            },
-        );
+        if new.unsigned_peer_api_only {
+            self.set_inactive_disco_key(id, None);
+        }
 
         self.peers.insert(id, new.clone());
 
@@ -350,7 +414,12 @@ impl PeerDb {
             idx.inactive_disco_idx.remove(&previous);
         }
 
-        if let Some(key) = key {
+        if let Some(key) = key
+            && self
+                .peers
+                .get(&id)
+                .is_some_and(|n| !n.unsigned_peer_api_only && !n.expired)
+        {
             idx.inactive_disco.insert(id, key);
             idx.inactive_disco_idx.insert(key, id);
         }

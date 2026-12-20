@@ -1,6 +1,7 @@
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 
@@ -39,8 +40,8 @@ pub struct BartFilter {
     dsts: DstMatchLookup,
     ip_protos: BTreeMap<IpProto, RuleBitset>,
 
-    /// Lookup rule id -> ruleset name.
-    rules_to_rulesets: Vec<Option<String>>,
+    /// Lookup rule id -> shared ruleset name (`Arc<str>` avoids `O(|name| * |rules|)` clones, `[H-11]`).
+    rules_to_rulesets: Vec<Option<Arc<str>>>,
 
     /// Unallocated rule IDs that should be claimed by new rules.
     rule_freelist: RuleBitset,
@@ -58,12 +59,26 @@ pub struct BartFilter {
     rule_id_words: usize,
 }
 
-fn ruleset_structural_words(rules: &[Rule]) -> usize {
+fn ruleset_structural_words(name: &str, rules: &[Rule]) -> usize {
+    let name_words = if name.is_empty() {
+        0
+    } else {
+        name.len().saturating_add(32).div_ceil(8)
+    };
     rules
         .iter()
         .map(|r| {
-            8usize
-                .saturating_add(r.protos.len().div_ceil(8))
+            // Base rule metadata + `Option<Arc<str>>` slot (2 words) + 1 word per `IpProto`
+            // (8 bytes each) + `DstMatch` vector slots (4 words each even when `ips` is empty)
+            // + caps + src/dst prefixes (`[H-11]`).
+            10usize
+                .saturating_add(r.protos.len())
+                .saturating_add(
+                    r.dst
+                        .iter()
+                        .map(|d| 4usize.saturating_add(d.ips.len().saturating_mul(5)))
+                        .sum::<usize>(),
+                )
                 .saturating_add(
                     r.src
                         .caps
@@ -71,15 +86,9 @@ fn ruleset_structural_words(rules: &[Rule]) -> usize {
                         .map(|c| c.len().saturating_add(24).div_ceil(8))
                         .sum::<usize>(),
                 )
-                .saturating_add(
-                    r.src
-                        .pfxs
-                        .iter()
-                        .map(|p| if p.addr().is_ipv6() { 16 } else { 4 })
-                        .sum::<usize>(),
-                )
+                .saturating_add(r.src.pfxs.len().saturating_mul(4))
         })
-        .sum()
+        .fold(name_words, usize::saturating_add)
 }
 
 fn pop_freelist(b: &mut DynBitset) -> Option<usize> {
@@ -160,7 +169,8 @@ impl BartFilter {
     pub fn try_insert_ruleset(&mut self, name: &str, ruleset: Ruleset, max_words: usize) -> bool {
         self.remove(name);
 
-        let entry_structural_words = ruleset_structural_words(&ruleset);
+        let entry_structural_words = ruleset_structural_words(name, &ruleset);
+        let shared_name: Option<Arc<str>> = Some(Arc::from(name));
         let mut ent = RulesetEntry {
             ruleset,
             rule_ids: Default::default(),
@@ -194,7 +204,7 @@ impl BartFilter {
             };
 
             ent.rule_ids.set(rule_id);
-            self.rules_to_rulesets[rule_id] = Some(name.to_string());
+            self.rules_to_rulesets[rule_id] = shared_name.clone();
 
             for proto in &rule.protos {
                 let entry = self.ip_protos.entry(*proto).or_default();
@@ -1090,5 +1100,36 @@ mod test {
         cf.remove("ok");
         assert_eq!(cf.0.bitset_words(), 0);
         assert_eq!(cf.1.bitset_words(), 0);
+    }
+
+    #[test]
+    fn h11_large_ruleset_name_shares_single_arc_and_enforces_budget() {
+        let name = "r".repeat(128 * 1024);
+        let rules: Vec<Rule> = (0..4u16)
+            .map(|p| Rule {
+                src: pf::SrcMatch {
+                    pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+                    caps: Vec::new(),
+                },
+                protos: vec![IpProto::TCP],
+                dst: vec![pf::DstMatch {
+                    ips: vec!["100.64.0.2/32".parse().unwrap()],
+                    ports: (1000 + p)..=(1000 + p),
+                }],
+            })
+            .collect();
+        let mut bart = BartFilter::default();
+        assert!(bart.try_insert_ruleset(&name, rules.clone(), MAX_BART_BITSET_WORDS));
+        let first_arc = bart.rules_to_rulesets[0].as_ref().unwrap();
+        for slot in &bart.rules_to_rulesets[1..] {
+            assert!(
+                Arc::ptr_eq(first_arc, slot.as_ref().unwrap()),
+                "all rules in a ruleset must share a single Arc<str> name allocation"
+            );
+        }
+        // Budget smaller than single name's words must fail closed.
+        let mut tiny = BartFilter::default();
+        assert!(!tiny.try_insert_ruleset(&name, rules, 1024));
+        assert!(tiny.rules_to_rulesets.is_empty());
     }
 }

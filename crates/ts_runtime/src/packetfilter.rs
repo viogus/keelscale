@@ -596,9 +596,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                 grants_changed = true;
             }
         }
-        let sibling_overflow_blocks_pf = (state_update.cap_grants_overflow
-            || local_grants_overflow)
-            && state_update.packetfilter.is_some();
+        let sibling_overflow_blocks_pf = state_update.cap_grants_overflow || local_grants_overflow;
 
         // Track the unlocked peers *before* judging the filter: a single response carries both, and
         // a filter compiled against last response's peer set is exactly the gap this check closes.
@@ -1358,7 +1356,8 @@ mod unlocked_node_tests {
         assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
         assert!(*health_rx.borrow());
 
-        // Full `"*": null` reset with MAX_NAMED_RULESETS restores normal filtering and cap grants.
+        // Full `"*": null` reset with MAX_NAMED_RULESETS (+ symmetric base packetfilter) restores
+        // normal filtering and cap grants (`[M-09]`).
         let mut reset_grants = BTreeMap::new();
         reset_grants.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
         for i in 1..=MAX_NAMED_RULESETS {
@@ -1367,6 +1366,7 @@ mod unlocked_node_tests {
         filter_rx.mark_unchanged();
         updater
             .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), Default::default())),
                 cap_grants: Some((None, reset_grants)),
                 ..Default::default()
             }))
@@ -1512,12 +1512,32 @@ mod unlocked_node_tests {
         assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
         assert!(*health_rx.borrow());
 
-        // An explicit `"*": null` reset clears the latch.
+        // A `cap_grants`-only `"*": null` reset leaves the sibling `pf_overflow_latched` latched
+        // (`[M-09]`) until `packetfilter` is also reset.
         let mut clear_map = BTreeMap::new();
         clear_map.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
         filter_rx.mark_unchanged();
         updater
             .tell(Arc::new(ts_control::StateUpdate {
+                cap_grants: Some((Some(Vec::new()), clear_map.clone())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), filter_rx.changed())
+                .await
+                .is_err(),
+            "cap_grants-only reset must keep sibling pf_overflow_latched locked down"
+        );
+        assert!(filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+        assert!(*health_rx.borrow());
+
+        // Symmetric `packetfilter` full base reset lifts the remaining latch.
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![tcp_rule("100.64.0.10/32")]), Default::default())),
                 cap_grants: Some((Some(Vec::new()), clear_map)),
                 ..Default::default()
             }))

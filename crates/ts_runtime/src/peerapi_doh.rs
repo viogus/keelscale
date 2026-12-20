@@ -263,11 +263,14 @@ async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
+    let mut scanned = 0usize;
 
     let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
+        let start = scanned.saturating_sub(3);
+        if let Some(rel) = find_header_end(&buf[start..]) {
+            break start + rel;
         }
+        scanned = buf.len();
         if buf.len() > MAX_CLIENT_RESPONSE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -309,7 +312,7 @@ async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
         ResponseBodyFraming::Chunked => {
             let mut raw = buf[header_end..].to_vec();
             let mut cursor = 0usize;
-            let mut state = ChunkDecodeState::SizeLine;
+            let mut state = ChunkDecodeState::SizeLine { scanned: 0 };
             let mut decoded = Vec::new();
             let mut total_raw = raw.len();
             loop {
@@ -340,11 +343,14 @@ async fn read_doh_response<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 1024;
+const MAX_CHUNK_TRAILERS_BYTES: usize = 4096;
+
 enum ChunkDecodeState {
-    SizeLine,
+    SizeLine { scanned: usize },
     Data { remaining: usize },
     DataCrlf,
-    Trailers { empty_line: bool },
+    Trailers { total_bytes: usize },
 }
 
 fn advance_chunked_decoder(
@@ -355,21 +361,50 @@ fn advance_chunked_decoder(
 ) -> std::io::Result<bool> {
     loop {
         match state {
-            ChunkDecodeState::SizeLine => {
-                let Some(rel_crlf) = raw[*cursor..].windows(2).position(|w| w == b"\r\n") else {
+            ChunkDecodeState::SizeLine { scanned } => {
+                let avail = raw.len().saturating_sub(*cursor);
+                let search_from = (*scanned).saturating_sub(1).min(avail);
+                let Some(rel_crlf) = raw[*cursor + search_from..]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .map(|p| search_from + p)
+                else {
+                    if avail > MAX_CHUNK_SIZE_LINE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "doh chunk size line too large",
+                        ));
+                    }
+                    *scanned = avail;
                     return Ok(false);
                 };
+                if rel_crlf > MAX_CHUNK_SIZE_LINE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "doh chunk size line too large",
+                    ));
+                }
                 let line = &raw[*cursor..*cursor + rel_crlf];
                 let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
-                let size_str = std::str::from_utf8(hex_part).map_err(|_| {
+                let trimmed = hex_part.trim_ascii();
+                if trimmed.is_empty()
+                    || trimmed.len() > 16
+                    || !trimmed.iter().all(u8::is_ascii_hexdigit)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid chunk size hex",
+                    ));
+                }
+                let size_str = std::str::from_utf8(trimmed).map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size utf8")
                 })?;
-                let chunk_len = usize::from_str_radix(size_str.trim(), 16).map_err(|_| {
+                let chunk_len = usize::from_str_radix(size_str, 16).map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size hex")
                 })?;
                 *cursor += rel_crlf + 2;
                 if chunk_len == 0 {
-                    *state = ChunkDecodeState::Trailers { empty_line: true };
+                    *state = ChunkDecodeState::Trailers { total_bytes: 0 };
                 } else {
                     if out.len().saturating_add(chunk_len) > MAX_CLIENT_RESPONSE {
                         return Err(std::io::Error::new(
@@ -407,11 +442,11 @@ fn advance_chunked_decoder(
                     ));
                 }
                 *cursor += 2;
-                *state = ChunkDecodeState::SizeLine;
+                *state = ChunkDecodeState::SizeLine { scanned: 0 };
             }
-            ChunkDecodeState::Trailers { empty_line } => {
+            ChunkDecodeState::Trailers { total_bytes } => {
                 let Some(rel_crlf) = raw[*cursor..].windows(2).position(|w| w == b"\r\n") else {
-                    if raw[*cursor..].len() > 4096 {
+                    if total_bytes.saturating_add(raw[*cursor..].len()) > MAX_CHUNK_TRAILERS_BYTES {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "doh chunked trailers too large",
@@ -419,11 +454,18 @@ fn advance_chunked_decoder(
                     }
                     return Ok(false);
                 };
-                *cursor += rel_crlf + 2;
+                let consumed = rel_crlf + 2;
+                *total_bytes = total_bytes.saturating_add(consumed);
+                if *total_bytes > MAX_CHUNK_TRAILERS_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "doh chunked trailers too large",
+                    ));
+                }
+                *cursor += consumed;
                 if rel_crlf == 0 {
                     return Ok(true);
                 }
-                *empty_line = false;
             }
         }
     }
@@ -432,7 +474,7 @@ fn advance_chunked_decoder(
 #[cfg(test)]
 fn try_decode_chunked_body(raw: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
     let mut cursor = 0usize;
-    let mut state = ChunkDecodeState::SizeLine;
+    let mut state = ChunkDecodeState::SizeLine { scanned: 0 };
     let mut out = Vec::new();
     if advance_chunked_decoder(raw, &mut cursor, &mut state, &mut out)? {
         Ok(Some(out))

@@ -13,6 +13,7 @@ use crate::{
 pub struct SourceFilterUpdater {
     env: Env,
     last_peer_state: Option<Arc<PeerState>>,
+    last_self_node: Option<ts_control::Node>,
 }
 
 impl Actor for SourceFilterUpdater {
@@ -21,12 +22,14 @@ impl Actor for SourceFilterUpdater {
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.subscribe::<crate::route_updater::ActiveExitNode>(&slf)
             .await?;
 
         Ok(Self {
             env,
             last_peer_state: None,
+            last_self_node: None,
         })
     }
 }
@@ -80,8 +83,23 @@ impl SourceFilterUpdater {
             // route table in `route_updater.rs` (both call `Node::routes_to_install` with the same
             // `env.accept_routes()` and the exit node resolved from `env.resolve_exit_node`), so a
             // peer can only source traffic from the exact subnets we route to it.
+            let local_ipv6_exit_approved = self.last_self_node.as_ref().is_some_and(|n| {
+                n.advertises_exit_v6()
+                    && crate::route_updater::is_locally_advertised_exit(
+                        &ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
+                        &self.env.forward_routes_rx.borrow(),
+                    )
+            });
             for route in node.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                if !self.env.enable_ipv6 && matches!(route, ipnet::IpNet::V6(_)) {
+                // Retain peers' `/128` self IPv6 addresses when local IPv6 exit is approved so
+                // `ForwarderActor::reject_ipv6` TCP RST / ICMPv6 replies pass inbound/outbound
+                // checks even when `!enable_ipv6` (`[M-10]`).
+                let allow_reject_v6_host = local_ipv6_exit_approved
+                    && matches!(route, ipnet::IpNet::V6(v6) if v6.prefix_len() == 128 && node.is_self_address(route));
+                if !self.env.enable_ipv6
+                    && matches!(route, ipnet::IpNet::V6(_))
+                    && !allow_reject_v6_host
+                {
                     continue;
                 }
                 // Same forbidden-prefix gate as the outbound table in `route_updater.rs`.
@@ -117,6 +135,23 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
     ) {
         self.rebuild_and_publish(&state_update).await;
         self.last_peer_state = Some(state_update);
+    }
+}
+
+impl Message<Arc<ts_control::StateUpdate>> for SourceFilterUpdater {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: Arc<ts_control::StateUpdate>,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if let Some(node) = msg.node.as_ref() {
+            self.last_self_node = Some(node.clone());
+            if let Some(ref state) = self.last_peer_state {
+                self.rebuild_and_publish(state).await;
+            }
+        }
     }
 }
 

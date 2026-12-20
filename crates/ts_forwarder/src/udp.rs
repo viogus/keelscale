@@ -98,6 +98,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     global_flows: Option<Arc<Semaphore>>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live: Option<Arc<AtomicUsize>>,
+    forwarded_packets: Option<Arc<AtomicU64>>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     let bind_addr = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port);
     let overlay = Arc::new(channel.udp_bind(bind_addr).await?);
@@ -184,6 +185,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             peer,
                             dialed.spoof_src,
                             last.clone(),
+                            forwarded_packets.clone(),
                             now_ms,
                         );
                         flows.insert(
@@ -205,6 +207,8 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 if let Err(e) = real.send(&payload).await {
                     tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
                     flows.remove(&(peer, dst));
+                } else if let Some(ref pkts) = forwarded_packets {
+                    pkts.fetch_add(1, Ordering::Relaxed);
                 }
             }
             _ = reap.tick() => {
@@ -234,6 +238,7 @@ fn spawn_reply_pump(
     peer: SocketAddr,
     spoof_src: IpAddr,
     last: Arc<AtomicU64>,
+    forwarded_packets: Option<Arc<AtomicU64>>,
     now_ms: impl Fn() -> u64 + Send + 'static,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
@@ -268,6 +273,9 @@ fn spawn_reply_pump(
                 }
             };
             last.store(now_ms(), Ordering::Relaxed);
+            if let Some(ref pkts) = forwarded_packets {
+                pkts.fetch_add(1, Ordering::Relaxed);
+            }
             if let Err(e) = overlay.send_to_from(peer, spoof_src, &pkt).await {
                 tracing::debug!(%peer, %spoof_src, len = pkt.len(), error = %e, "udp reply dropped");
             }

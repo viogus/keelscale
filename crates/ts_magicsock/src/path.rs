@@ -624,6 +624,12 @@ impl PeerPaths {
             .is_some_and(|c| matches!(c.source, CandidateSource::Netmap | CandidateSource::Learned))
     }
 
+    /// Whether `addr` is both the current `best_addr` AND backed by control-plane netmap
+    /// authority or a same-source `Pong`-confirmed direct UDP candidate (`[M-05]`).
+    pub fn has_verified_best_addr(&self, addr: SocketAddr, now: Instant) -> bool {
+        self.best_addr(now) == Some(addr) && self.has_verified_or_netmap_candidate(addr)
+    }
+
     /// Whether `ip` (canonicalized) matches any control-plane netmap or `Pong`-confirmed direct UDP
     /// candidate for this peer (excluding unverified `CallMeMaybe` and `InboundPing`, `[H-06]`, `[M-04]`).
     pub fn has_verified_or_netmap_ip(&self, ip: std::net::IpAddr) -> bool {

@@ -91,11 +91,26 @@ create_x25519_keypair_types!(
 /// out of a log or a `tailscale status` dump instead of looking like an ordinary key.
 const BAD_OLD_PREFIX: [u8; 6] = [109, 167, 116, 213, 215, 116];
 
-/// Return `true` iff `bytes` is a contributory X25519 public key (rejecting `[0u8; 32]` and all
-/// canonical/non-canonical encodings of the 8 Curve25519 low-order torsion points).
+/// Return `true` iff `bytes` is a canonical little-endian Curve25519 field element (`u < 2^255 - 19`,
+/// with bit 255 cleared) so equivalent non-canonical encodings cannot bypass `[u8; 32]` equality
+/// checks (`[H-05]`).
+#[must_use]
+pub fn is_canonical_x25519_public(bytes: &[u8; 32]) -> bool {
+    if (bytes[31] & 0x80) != 0 {
+        return false;
+    }
+    if bytes[31] == 0x7f && bytes[1..31] == [0xff; 30] && bytes[0] >= 0xed {
+        return false;
+    }
+    true
+}
+
+/// Return `true` iff `bytes` is a canonical, contributory X25519 public key (rejecting
+/// non-canonical encodings with bit 255 set or `u >= 2^255 - 19`, `[0u8; 32]`, and all 8 Curve25519
+/// low-order torsion points, `[H-05]`).
 #[must_use]
 pub fn is_contributory_x25519_public(bytes: &[u8; 32]) -> bool {
-    if *bytes == [0u8; 32] {
+    if !is_canonical_x25519_public(bytes) || *bytes == [0u8; 32] {
         return false;
     }
     x25519_dalek::StaticSecret::from([9u8; 32])
@@ -308,5 +323,14 @@ mod debug_redaction_tests {
         assert!(!crate::is_contributory_x25519_public(&one));
         let valid = crate::NodePrivateKey::random().public_key().to_bytes();
         assert!(crate::is_contributory_x25519_public(&valid));
+        // `[H-05]` non-canonical high-bit and >= 2^255 - 19 encodings must be rejected.
+        let mut high_bit = valid;
+        high_bit[31] |= 0x80;
+        assert!(!crate::is_contributory_x25519_public(&high_bit));
+        let mut prime = [0xffu8; 32];
+        prime[0] = 0xed;
+        prime[31] = 0x7f;
+        assert!(!crate::is_contributory_x25519_public(&prime));
+        assert!(!crate::is_contributory_x25519_public(&[0xffu8; 32]));
     }
 }

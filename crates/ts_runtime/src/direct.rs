@@ -1673,6 +1673,9 @@ async fn send_call_me_maybe(
     disco: DiscoPublicKey,
     netmap_region: Option<ts_derp::RegionId>,
 ) {
+    if sock.only_tcp_443() {
+        return;
+    }
     let region = match netmap_region {
         Some(region) => Some(region),
         None => relay.region_for_node(node_key).await,
@@ -1720,7 +1723,10 @@ async fn run_call_me_maybe(
             _ = interval.tick() => {
                 // Skip direct DERP `CallMeMaybe` endpoint advertisements when `relay-only`
                 // forbids direct UDP paths or before we have a reflexive/port-mapped candidate.
-                if !sock.path_policy().allows_direct() || !have_reflexive(&sock) {
+                if sock.only_tcp_443()
+                    || !sock.path_policy().allows_direct()
+                    || !have_reflexive(&sock)
+                {
                     continue;
                 }
 
@@ -2155,7 +2161,7 @@ impl Actor for DirectManager {
                 Some(f) => f(),
                 None => crate::portmap::system_client(&settings.options),
             };
-            let handle = crate::portmap::PortmapHandle::new(mapper);
+            let handle = crate::portmap::PortmapHandle::new_deferred(mapper);
             let peers_db = peer_db.clone();
             let gate_db = peer_db.clone();
             let activity = env.datapath_activity.clone();
@@ -2169,6 +2175,7 @@ impl Actor for DirectManager {
                 }),
                 port_map_tx,
                 renew_while_idle: settings.options.renew_while_idle,
+                initial_kick: false,
                 restun_delay: stun_probe_delay,
                 poll: crate::portmap::POLL_INTERVAL,
                 shutdown: env.shutdown.clone(),
@@ -2286,6 +2293,7 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         #[cfg(feature = "portmapper")]
         if let (Some(node), Some(pm)) = (msg.node.as_ref(), &self.portmap) {
             pm.set_only_tcp_443(node.only_tcp_443());
+            pm.mark_ready_and_kick(!node.only_tcp_443());
         }
     }
 }

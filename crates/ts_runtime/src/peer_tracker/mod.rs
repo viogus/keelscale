@@ -30,10 +30,10 @@ fn disco_key_is_zero(key: &DiscoPublicKey) -> bool {
     key.to_bytes() == [0u8; DiscoPublicKey::KEY_LEN_BYTES]
 }
 
-/// Normalize a disco key as it arrives from control: the all-zero key means "absent", exactly as
-/// Go's `IsZero()` checks in `endpoint.updateDiscoKey` read it.
+/// Normalize a disco key as it arrives from control: the all-zero or non-canonical/low-order
+/// key means "absent" (`[H-05]`).
 fn disco_key_from_control(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey> {
-    key.filter(|k| !disco_key_is_zero(k))
+    key.filter(|k| !disco_key_is_zero(k) && ts_keys::is_contributory_x25519_public(&k.to_bytes()))
 }
 
 /// The local wall clock as a UTC timestamp.
@@ -232,11 +232,17 @@ pub struct PeerTracker {
 impl PeerTracker {
     fn peer_by_name_opt(&self, name: &str) -> Option<&Node> {
         // Canonicalization (case + trailing dot) is handled inside the name index lookup.
-        self.peer_db.get(&name).map(|(_id, node)| node)
+        self.peer_db
+            .get(&name)
+            .map(|(_id, node)| node)
+            .filter(|n| !n.unsigned_peer_api_only)
     }
 
     fn peer_by_tailnet_ip_opt(&self, ip: IpAddr) -> Option<&Node> {
-        self.peer_db.get(&ip).map(|(_id, node)| node)
+        self.peer_db
+            .get(&ip)
+            .map(|(_id, node)| node)
+            .filter(|n| !n.unsigned_peer_api_only)
     }
 
     /// Build the peer entries for a [`Status`](crate::Status) snapshot from the current peer db.
@@ -323,6 +329,7 @@ impl Actor for PeerTracker {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.subscribe::<PeerDiscoKeyAdvertisement>(&slf).await?;
         env.subscribe::<DiscoKeyObserved>(&slf).await?;
+        env.subscribe::<SetControlTimeFloor>(&slf).await?;
 
         let (peer_watch, _) = watch::channel(Vec::new());
 
@@ -743,6 +750,18 @@ pub(crate) struct PeerState {
     pub silent_disco: bool,
 }
 
+/// Persisted monotonic `ControlTime` watermark delivered to `PeerTracker` on boot (`[H-02]`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SetControlTimeFloor(pub chrono::DateTime<chrono::Utc>);
+
+impl Message<SetControlTimeFloor> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetControlTimeFloor, _ctx: &mut Context<Self, Self::Reply>) {
+        self.expiry.set_min_control_time_floor(msg.0);
+    }
+}
+
 impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     type Reply = ();
 
@@ -1087,8 +1106,11 @@ impl PeerTracker {
     ///
     /// [`magicsock.Conn.HandleDiscoKeyAdvertisement`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/magicsock.go
     fn learn_disco_key(&mut self, peer: PeerId, key: DiscoPublicKey) -> bool {
-        if disco_key_is_zero(&key) {
-            tracing::debug!(?peer, "TSMP-advertised disco key is the zero key; ignoring");
+        if disco_key_is_zero(&key) || !ts_keys::is_contributory_x25519_public(&key.to_bytes()) {
+            tracing::debug!(
+                ?peer,
+                "TSMP-advertised disco key is zero, non-canonical, or low-order; ignoring"
+            );
             return false;
         }
 
@@ -1263,15 +1285,20 @@ impl PeerTracker {
     ///
     /// [`endpoint.updateFromNode`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/endpoint.go
     fn upsert_from_control(&mut self, node: &Node, now: chrono::DateTime<chrono::Utc>) -> PeerId {
-        // The expiry pass, at the one site every peer install funnels through — Go
-        // `flagExpiredPeers`, which runs over the whole netmap on the way in. A peer whose key
-        // expiry has passed (judged against CONTROL's clock) is rewritten, never dropped: it keeps
-        // its identity so `whois`, `status` and a peerAPI dial can all say *why* it is unreachable,
-        // but it loses its endpoints, its home DERP and its usable node key. `None` is the ordinary
-        // case — no transition — and costs no clone.
-        let flagged = self.expiry.flag_expired_peer(node, now);
-        // Log the transition, not the rewrite: control restates an expired peer unflagged on every
-        // full netmap, so without this the line (and the reader's alarm) would repeat forever.
+        self.upsert_from_control_inner(node, now, true)
+    }
+
+    fn upsert_from_control_inner(
+        &mut self,
+        node: &Node,
+        now: chrono::DateTime<chrono::Utc>,
+        is_wire_node: bool,
+    ) -> PeerId {
+        let flagged = if is_wire_node {
+            self.expiry.flag_expired_peer(node, now)
+        } else {
+            self.expiry.flag_expired_peer_from_patch(node, now)
+        };
         if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
             if flagged.peer.expired {
                 tracing::info!(
@@ -1289,6 +1316,10 @@ impl PeerTracker {
         let node = flagged.as_ref().map_or(node, |flagged| &flagged.peer);
 
         let node_key = node.node_key;
+        if node.unsigned_peer_api_only {
+            self.endpoint_disco.remove(&node_key);
+            return self.store_disco(node, EndpointDisco::default());
+        }
         let from_control = disco_key_from_control(node.disco_key);
 
         let disco = self.endpoint_disco.entry(node_key).or_default();
@@ -1297,8 +1328,6 @@ impl PeerTracker {
         }
         let disco = *disco;
 
-        // No key material from either source: Go nils the endpoint's `disco` pointer, so a peer
-        // that has never had a disco key costs us no entry either.
         if disco.is_empty() {
             self.endpoint_disco.remove(&node_key);
         }
@@ -1423,7 +1452,7 @@ impl PeerTracker {
             .peer_db
             .peers()
             .values()
-            .filter_map(|peer| self.expiry.flag_expired_peer(peer, now))
+            .filter_map(|peer| self.expiry.flag_expired_peer_from_patch(peer, now))
             .collect::<Vec<ts_control::FlaggedPeer>>();
 
         if flagged.is_empty() {
@@ -1446,7 +1475,7 @@ impl PeerTracker {
                      breaking its node key"
                 );
             }
-            upserts.insert(self.upsert_from_control(&flagged.peer, now));
+            upserts.insert(self.upsert_from_control_inner(&flagged.peer, now, false));
         }
         self.prune_endpoint_disco();
 
@@ -1588,7 +1617,7 @@ impl PeerTracker {
             // losing the key control actually gave us. Same reasoning as the patch fold's own
             // restatement, applied to every peer because every peer is re-installed here.
             node.disco_key = self.control_disco_key(&node.node_key);
-            upserts.insert(self.upsert_from_control(&node, now));
+            upserts.insert(self.upsert_from_control_inner(&node, now, false));
         }
 
         (upserts, deletions)
@@ -1680,7 +1709,7 @@ impl PeerTracker {
                 }
             }
 
-            let id = self.upsert_from_control(&node, now);
+            let id = self.upsert_from_control_inner(&node, now, false);
             upserts.insert(id);
         }
 

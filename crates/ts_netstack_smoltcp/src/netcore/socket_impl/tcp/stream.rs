@@ -307,7 +307,7 @@ impl Netstack {
                 self.orphan_sweep_armed = true;
             }
         }
-        self.tcp_socket_count != before
+        (self.tcp_socket_count != before) || !self.aborted_tcp_reap.is_empty()
     }
 
     /// Reclaim consumer-owned TCP sockets that reached `Closed` without ever being queued for close.
@@ -366,7 +366,8 @@ impl Netstack {
                 (t.state() == tcp::State::Closed
                     && !t.can_recv()
                     && !owned.contains(&id)
-                    && !self.pending_tcp_closes.contains_key(&id))
+                    && !self.pending_tcp_closes.contains_key(&id)
+                    && !self.aborted_tcp_reap.contains(&id))
                 .then_some(id)
             })
             .collect();
@@ -656,7 +657,16 @@ mod connect_tests {
             c.stack.socket_set.get::<tcp::Socket>(c.handle.slot).state(),
             tcp::State::Closed
         );
-        c.stack.drain_tcp_closes(c.stack.next_orphan_sweep);
+        assert!(
+            c.stack.aborted_tcp_reap.contains(&c.handle),
+            "reclaim_undelivered must defer aborted socket reap until RST egress"
+        );
+        assert!(c.stack.drain_tcp_closes(c.stack.next_orphan_sweep));
+        assert!(
+            present(&c.stack, c.handle),
+            "aborted socket must remain in socket_set until post-egress reap"
+        );
+        c.stack.drain_aborted_tcp_reap();
         assert!(!present(&c.stack, c.handle));
     }
 
@@ -1466,5 +1476,29 @@ mod reap_tests {
         assert!(stack.connecting_tcp_sockets.is_empty());
         assert_eq!(stack.metrics.counts().orphan_sweeps, 0);
         assert_eq!(stack.metrics.counts().orphan_socket_visits, 0);
+    }
+
+    #[test]
+    fn m07_reap_orphaned_closed_tcp_skips_deferred_aborted_rst_sockets() {
+        let mut stack = Netstack::new(
+            Config {
+                loopback: true,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let socket = stack.new_tcp_socket();
+        let handle = stack.add_socket(socket);
+        stack.defer_aborted_tcp_reap(handle);
+        stack.reap_orphaned_closed_tcp();
+        assert!(
+            stack.handle_gen(handle.slot).is_some(),
+            "socket queued in aborted_tcp_reap must survive orphan reap until RST egress"
+        );
+        stack.drain_aborted_tcp_reap();
+        assert!(
+            stack.handle_gen(handle.slot).is_none(),
+            "drain_aborted_tcp_reap must reclaim socket after egress"
+        );
     }
 }

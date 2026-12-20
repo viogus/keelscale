@@ -234,8 +234,17 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
 async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
     crate::state::validate_no_dot_components(socket_path, "socket path")?;
     let socket_path = crate::state::strip_trailing_slashes(socket_path);
-    crate::state::check_no_symlink_ancestors(socket_path)?;
-    if let Some(parent) = socket_path.parent() {
+    let parent_for_check = match socket_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => std::borrow::Cow::Borrowed(p),
+        _ => std::borrow::Cow::Owned(
+            std::env::current_dir()
+                .map_err(|e| format!("resolve cwd for {}: {e}", socket_path.display()))?,
+        ),
+    };
+    crate::state::check_no_symlink_ancestors(&parent_for_check)?;
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         if crate::state::is_forbidden_shared_state_dir(parent) {
             return Err(format!(
                 "refusing shared system directory {} as socket parent",
@@ -1086,6 +1095,15 @@ async fn rebuild_device_with_rollback(
             } else {
                 tracing::warn!("rebuild failed; restored previous device configuration");
             }
+        } else if !has_running
+            && !err.starts_with("daemon shutting down")
+            && let Err(re) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+                &ctx.exit_guard,
+                &ctx.args,
+                prev_prefs,
+            )
+        {
+            tracing::error!(error = %re, "restoring standby exit guard after failed offline rebuild failed");
         }
         return Err(err);
     }
@@ -1236,29 +1254,32 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         // kill-switch AND standby DNS pin BEFORE committing `next_prefs` to disk, failing closed
         // and rolling back if either fails.
         if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs) {
-            if !ctx.exit_guard.has_active_killswitch() {
-                crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
-            } else {
-                crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, Some(&prev_prefs));
-            }
+            crate::daemon_exit_guard::reconcile_dns_after_ensure_error(
+                &ctx.exit_guard,
+                &ctx.args,
+                &prev_prefs,
+                &next_prefs,
+            );
             return Err(err);
         }
         if let Err(err) =
             crate::daemon_exit_guard::try_reconcile_standby_dns(&ctx.args, Some(&next_prefs))
         {
-            drop(crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+            crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
                 &prev_prefs,
-            ));
+                &next_prefs,
+            );
             return Err(format!("standby exit DNS pinning failed: {err}"));
         }
         if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
-            drop(crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+            crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
                 &prev_prefs,
-            ));
+                &next_prefs,
+            );
             return Err(err);
         }
     } else if need_rebuild {
@@ -1637,28 +1658,21 @@ async fn start_or_replace_device_with_prefs(
         let auto_cancelled = ctx.auto_boot_cancelled.load(Ordering::Acquire);
         let shutting_down = *ctx.shutdown_rx.borrow() || auto_cancelled;
         let standby_after_abort = ctx.state.lock().ok().and_then(|st| {
-            let mut persisted = st.prefs.clone();
-            if shutting_down {
-                if !auto_cancelled
-                    && persisted.has_logged_in
-                    && persisted.want_running
-                    && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, &persisted)
-                        .is_some()
-                {
-                    Some(persisted)
-                } else {
-                    None
-                }
-            } else {
-                if ctx.env_auto_boot_active.load(Ordering::Acquire) {
-                    persisted.want_running = true;
-                }
-                Some(persisted)
-            }
+            crate::daemon_exit_guard::standby_prefs_after_abort(
+                &ctx.args,
+                &st.prefs,
+                shutting_down,
+                auto_cancelled,
+                ctx.env_auto_boot_active.load(Ordering::Acquire),
+            )
         });
         if let Some(dev) = device {
             crate::daemon_exit_guard::configure_device_standby_on_shutdown(
                 &dev,
+                &ctx.args,
+                standby_after_abort.as_ref(),
+            );
+            crate::daemon_exit_guard::pre_pin_standby_dns_before_teardown(
                 &ctx.args,
                 standby_after_abort.as_ref(),
             );
@@ -2340,6 +2354,7 @@ async fn shutdown_device_preserving(
             &ctx.args,
             preserve_standby,
         );
+        crate::daemon_exit_guard::pre_pin_standby_dns_before_teardown(&ctx.args, preserve_standby);
         // Sync after `device.shutdown` completes so any registration confirmation or rollback
         // finalized during runner teardown is captured on disk, and `HostGuard::drop` restores
         // transient openresolv/resolvectl/dnsmasq state BEFORE standby DNS is pinned (`[H-19]`).

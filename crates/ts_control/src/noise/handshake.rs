@@ -108,7 +108,7 @@ impl Handshake {
             return Err(Error::HandshakeFailed);
         }
         let rs_bytes: [u8; 32] = state.get_rs().ok_or(Error::HandshakeFailed)?;
-        if rs_bytes.iter().all(|&b| b == 0) {
+        if !ts_keys::is_contributory_x25519_public(&rs_bytes) {
             return Err(Error::HandshakeFailed);
         }
         let client_machine_key = MachinePublicKey::from(rs_bytes);

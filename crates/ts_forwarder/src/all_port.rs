@@ -102,6 +102,9 @@ struct PortEntry {
     owner_src: core::net::Ipv4Addr,
     /// Live accepted flows currently served on this port.
     live_flows: Arc<AtomicUsize>,
+    /// Monotonic count of completed TCP accepts or validated UDP packets (`[M-11]`).
+    activity_count: Arc<core::sync::atomic::AtomicU64>,
+    last_activity_count: u64,
     /// Aborts the listener task on eviction / manager drop.
     handle: tokio::task::AbortHandle,
     /// Last time an accepted flow (TCP) or packet (UDP) kept this port active.
@@ -172,9 +175,11 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let global_inflight = global_inflight.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
                 let task_live = Arc::clone(&live_flows);
+                let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
+                let task_activity = Arc::clone(&activity_count);
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None, Some(task_live)).await
+                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None, Some(task_live), Some(task_activity)).await
                     {
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
@@ -189,6 +194,8 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         generation,
                         owner_src: src_ip,
                         live_flows,
+                        activity_count,
+                        last_activity_count: 0,
                         handle,
                         last: Instant::now(),
                     },
@@ -211,7 +218,10 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let before = ports.len();
                 // Aborts each evicted listener via PortEntry::drop, freeing the port (#1).
                 ports.retain(|_, e| {
-                    if e.live_flows.load(Ordering::Relaxed) > 0 {
+                    let cur_act = e.activity_count.load(Ordering::Relaxed);
+                    if e.live_flows.load(Ordering::Relaxed) > 0 || cur_act != e.last_activity_count
+                    {
+                        e.last_activity_count = cur_act;
                         e.last = now;
                         return true;
                     }
@@ -264,8 +274,8 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let Some((src_ip, port)) = udp_src_and_dst_port(&packet) else {
                     continue;
                 };
-                if let Some(entry) = ports.get_mut(&port) {
-                    entry.last = Instant::now();
+                if ports.contains_key(&port) {
+                    // Never refresh UDP idle TTL from raw unvalidated packets (`[M-11]`).
                     continue;
                 }
                 if ports.len() >= MAX_PORTS {
@@ -286,9 +296,11 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let global_flows = global_flows.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
                 let task_live = Arc::clone(&live_flows);
+                let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
+                let task_activity = Arc::clone(&activity_count);
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_udp_port(channel, port, routes, dialer, Some(global_flows), None, Some(task_live)).await
+                        run_udp_port(channel, port, routes, dialer, Some(global_flows), None, Some(task_live), Some(task_activity)).await
                     {
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
@@ -303,6 +315,8 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         generation,
                         owner_src: src_ip,
                         live_flows,
+                        activity_count,
+                        last_activity_count: 0,
                         handle,
                         last: Instant::now(),
                     },
@@ -323,7 +337,10 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let now = Instant::now();
                 let before = ports.len();
                 ports.retain(|_, e| {
-                    if e.live_flows.load(Ordering::Relaxed) > 0 {
+                    let cur_act = e.activity_count.load(Ordering::Relaxed);
+                    if e.live_flows.load(Ordering::Relaxed) > 0 || cur_act != e.last_activity_count
+                    {
+                        e.last_activity_count = cur_act;
                         e.last = now;
                         return true;
                     }
@@ -381,6 +398,8 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
         generation: u32,
         abort: tokio::task::AbortHandle,
         live_flows: Option<Arc<AtomicUsize>>,
+        activity_count: Arc<core::sync::atomic::AtomicU64>,
+        last_activity_count: core::sync::atomic::AtomicU64,
     }
     let mut listeners: HashMap<(Proto, u16), Listener> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -393,9 +412,14 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
         let (proto, port, generation) = port_ref;
         tracing::debug!(?proto, %port, generation, "all-port: opening listener for gated port");
         let live_flows = Some(Arc::new(AtomicUsize::new(0)));
+        let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let (channel, routes, dialer) = (channel.clone(), routes.clone(), dialer.clone());
         let (global_tcp, global_udp) = (global_tcp.clone(), global_udp.clone());
-        let (port_live, ready_tx) = (live_flows.clone(), ready_tx.clone());
+        let (port_live, port_act, ready_tx) = (
+            live_flows.clone(),
+            Arc::clone(&activity_count),
+            ready_tx.clone(),
+        );
         let abort = tasks.spawn(async move {
             let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
             let listener = async move {
@@ -409,6 +433,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             Some(global_tcp),
                             Some(registered_tx),
                             port_live,
+                            Some(port_act),
                         )
                         .await
                     }
@@ -421,6 +446,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             Some(global_udp),
                             Some(registered_tx),
                             port_live,
+                            Some(port_act),
                         )
                         .await
                     }
@@ -445,6 +471,8 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                 generation,
                 abort,
                 live_flows,
+                activity_count,
+                last_activity_count: core::sync::atomic::AtomicU64::new(0),
             },
         );
         // The gate only asks for a new generation once the previous one has ended.
@@ -495,10 +523,14 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
             }
             _ = reap.tick() => {
                 let busy = |proto, port| {
-                    listeners
-                        .get(&(proto, port))
-                        .and_then(|l| l.live_flows.as_ref())
-                        .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
+                    listeners.get(&(proto, port)).is_some_and(|l| {
+                        let cur_act = l.activity_count.load(Ordering::Relaxed);
+                        let prev_act = l.last_activity_count.swap(cur_act, Ordering::Relaxed);
+                        l.live_flows
+                            .as_ref()
+                            .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
+                            || cur_act != prev_act
+                    })
                 };
                 for port_ref @ (proto, port, generation) in
                     gate.claim_for_teardown(PORT_IDLE, PORT_OPEN_TIMEOUT, busy)

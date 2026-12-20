@@ -689,6 +689,23 @@ impl RelayPaths {
         Some((found, found.endpoint.server_disco))
     }
 
+    /// Whether an inbound relayed `Pong` matches a pending in-flight `tx_id` on `vni` (`[H-08]`).
+    pub(crate) fn has_solicited_pong(
+        &self,
+        peer: &DiscoPublicKey,
+        tx_id: &TxId,
+        from: SocketAddr,
+        vni: u32,
+    ) -> bool {
+        self.by_peer.get(peer).is_some_and(|slots| {
+            slots.iter().any(|p| {
+                p.endpoint.vni == vni
+                    && p.in_flight.contains_key(tx_id)
+                    && p.accepts_pong_from(from)
+            })
+        })
+    }
+
     /// Disambiguated mutable slot lookup for an inbound relayed `Pong` with `tx_id` from `from` on
     /// `vni`: matches the exact slot holding `tx_id` in `in_flight` first so colliding VNIs across
     /// two distinct relay servers can never steal or discard each other's pongs.

@@ -60,9 +60,9 @@ fn bare_endpoint_state() -> EndpointState {
         unattributed_init_refill: None,
         unattributed_replay_init_mt: 16_000,
         unattributed_replay_init_refill: None,
-        recent_init_mac1s: Box::new([[0u8; 16]; 512]),
-        recent_init_mac1_pos: 0,
-        recent_init_mac1_len: 0,
+        recent_init_digests: Box::new([[0u8; 16]; 512]),
+        recent_init_digest_pos: 0,
+        recent_init_digest_len: 0,
         my_key,
         ids: IdMap::default(),
         timestamps: Default::default(),
@@ -3160,10 +3160,10 @@ fn h10_h11_h12_replay_cookie_challenge_and_bad_resp_gates() {
     let Ok(Message::HandshakeInitiation(init_ref)) = Message::try_from(init[0].as_ref()) else {
         panic!("expected HandshakeInitiation");
     };
-    let mac1 = init_ref.mac1;
+    let digest = b_ep.state.init_replay_digest(init_ref);
     let first_resp = b_ep.recv_from(Some(b_peer), init.clone());
     assert_eq!(first_resp.to_peers.get(&b_peer).map(Vec::len), Some(1));
-    assert!(b_ep.state.seen_init_mac1(&mac1));
+    assert!(b_ep.state.seen_init_digest(&digest));
     // Replaying exact initiation is dropped pre-DH without loading or answering.
     let replay_resp = b_ep.recv_from(Some(b_peer), init);
     assert!(replay_resp.to_peers.is_empty());
@@ -3304,11 +3304,45 @@ fn h03_m07_cross_peer_bad_resp_cookie_reply_and_peer_throttled_mac1() {
     let Ok(Message::HandshakeInitiation(init2_ref)) = Message::try_from(m_init[0].as_ref()) else {
         panic!("expected HandshakeInitiation");
     };
-    let mac1_2 = init2_ref.mac1;
+    let digest2 = r_ep.state.init_replay_digest(init2_ref);
     assert!(
-        r_ep.state.seen_init_mac1(&mac1_2),
-        "PeerThrottled valid initiation must still record mac1 in replay ring"
+        r_ep.state.seen_init_digest(&digest2),
+        "PeerThrottled valid initiation must still record digest in replay ring"
     );
     let replay2 = r_ep.recv_from(Some(r_peer_m), m_init);
     assert!(replay2.to_peers.is_empty());
+}
+
+#[test]
+fn h06_m06_replay_with_mutated_sender_id_and_throttled_replay_budget() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+    let init = first_initiation(&mut a_ep, a_peer);
+    let first_resp = b_ep.recv_from(Some(b_peer), init.clone());
+    assert_eq!(first_resp.to_peers.get(&b_peer).map(Vec::len), Some(1));
+    let tokens_after_first = b_ep.peers.get(&b_peer).unwrap().handshake_recv_tokens_mt;
+    let replay_after_first = b_ep.peers.get(&b_peer).unwrap().unverified_replay_init_mt;
+
+    // Replay the captured initiation with a mutated sender_id and recomputed mac1 (`[H-06]`).
+    let mut mutated = init[0].clone();
+    let raw = mutated.as_mut();
+    raw[4] ^= 0xff;
+    raw[5] ^= 0x55;
+    let _ = MACSender::new(&b_static.public).write_macs(raw);
+    let replay_resp = b_ep.recv_from(Some(b_peer), [mutated]);
+    assert!(
+        replay_resp.to_peers.is_empty(),
+        "mutated sender_id replay must be dropped pre-DH by recent_init_digests"
+    );
+    assert_eq!(
+        b_ep.peers.get(&b_peer).unwrap().handshake_recv_tokens_mt,
+        tokens_after_first,
+        "mutated sender_id replay must not drain victim handshake_recv_tokens"
+    );
+    assert_eq!(
+        b_ep.peers.get(&b_peer).unwrap().unverified_replay_init_mt,
+        replay_after_first,
+        "mutated sender_id replay must be dropped before charging replay_init"
+    );
 }

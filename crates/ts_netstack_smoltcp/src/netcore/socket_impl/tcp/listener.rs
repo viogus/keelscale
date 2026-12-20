@@ -440,7 +440,7 @@ impl Netstack {
             // synchronously, which is exactly the state `drain_tcp_closes` reaps.
             if self.socket_matches::<tcp::Socket>(victim) {
                 self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
-                self.queue_pending_tcp_close(victim);
+                self.defer_aborted_tcp_reap(victim);
             }
             // Same diagnostic guard as the accept-path close: under a sustained flood every shed
             // victim lands here, and `drain_tcp_closes` only runs once per poll, so a burst can
@@ -493,7 +493,7 @@ impl Netstack {
             };
             if self.socket_matches::<tcp::Socket>(victim) {
                 self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
-                self.queue_pending_tcp_close(victim);
+                self.defer_aborted_tcp_reap(victim);
             }
         }
     }
@@ -576,8 +576,8 @@ mod tests {
         // One shed (room for the incoming one), and it's the OLDEST (FIFO).
         assert_eq!(queue_len(&stack, lh), 3, "must leave room for one more");
         assert!(
-            stack.pending_tcp_closes.contains_key(&handles[0]),
-            "the oldest half-open must be the one aborted + queued for close"
+            stack.aborted_tcp_reap.contains(&handles[0]),
+            "the oldest half-open must be the one aborted + deferred for RST egress"
         );
         let remaining: Vec<_> = stack.tcp_listeners[&lh]
             .half_open_queue
@@ -604,6 +604,7 @@ mod tests {
 
         assert_eq!(queue_len(&stack, lh), 3, "below bound: nothing shed");
         assert!(stack.pending_tcp_closes.is_empty());
+        assert!(stack.aborted_tcp_reap.is_empty());
     }
 
     /// A wildly over-full queue (e.g. backlog lowered at runtime, or many arrivals between pumps) is
@@ -628,9 +629,9 @@ mod tests {
             "drained to backlog-1 so the incoming push lands at the bound"
         );
         assert_eq!(
-            stack.pending_tcp_closes.len(),
+            stack.aborted_tcp_reap.len(),
             9,
-            "every shed socket is queued for close"
+            "every shed socket is deferred for RST egress before reap"
         );
     }
 
@@ -668,7 +669,7 @@ mod tests {
 
         assert_eq!(queue_len(&stack, lh), 2, "one established socket shed");
         assert!(
-            stack.pending_tcp_closes.contains_key(&established[0]),
+            stack.aborted_tcp_reap.contains(&established[0]),
             "the OLDEST established-unaccepted socket is shed when no half-open remain"
         );
     }
@@ -692,9 +693,9 @@ mod tests {
 
         stack.enforce_listen_backlog(lh);
 
-        // The oldest was shed and queued for close...
+        // The oldest was shed and deferred for RST egress before reap...
         let victim = handles[0];
-        assert!(stack.pending_tcp_closes.contains_key(&victim));
+        assert!(stack.aborted_tcp_reap.contains(&victim));
         // ...and `abort()` put it in `Closed` synchronously, so the socket is still present now.
         assert_eq!(
             stack.socket_set.get::<tcp::Socket>(victim.slot).state(),
@@ -702,15 +703,24 @@ mod tests {
             "abort() reaches Closed synchronously"
         );
 
-        stack.drain_tcp_closes(stack.next_orphan_sweep);
+        assert!(
+            stack.drain_tcp_closes(stack.next_orphan_sweep),
+            "drain_tcp_closes signals pending post-egress abort reap"
+        );
+        assert!(
+            stack.socket_set.iter().any(|(h, _)| h == victim.slot),
+            "aborted socket must remain in socket_set until RST egress completes"
+        );
+
+        stack.drain_aborted_tcp_reap();
 
         assert!(
-            !stack.pending_tcp_closes.contains_key(&victim),
-            "drain removed the victim from the pending list"
+            !stack.aborted_tcp_reap.contains(&victim),
+            "drain_aborted_tcp_reap removed the victim from the deferred list"
         );
         assert!(
             !stack.socket_set.iter().any(|(h, _)| h == victim.slot),
-            "drain removed the victim from the socket set (buffers freed)"
+            "drain_aborted_tcp_reap removed the victim from the socket set (buffers freed)"
         );
     }
 
@@ -1145,6 +1155,13 @@ mod tests {
             stack.pending_tcp_closes.is_empty(),
             "reap_closed_pending_tcp must free aborted victims immediately"
         );
+        assert!(
+            stack.aborted_tcp_reap.len() <= crate::netcore::MAX_PENDING_TCP_CLOSES,
+            "aborted_tcp_reap must stay bounded by MAX_PENDING_TCP_CLOSES"
+        );
+        assert_eq!(stack.aborted_tcp_reap.len(), 33);
+        stack.drain_aborted_tcp_reap();
+        assert!(stack.aborted_tcp_reap.is_empty());
         // Only the 8 active LISTEN sockets + `total_queued` half-open sockets remain in `socket_set`.
         assert_eq!(stack.socket_set.iter().count(), 8 + total_queued);
     }

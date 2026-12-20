@@ -250,6 +250,8 @@ fn wait_child_with_timeout(
 fn run_route(argv: &[String]) -> Result<(), HostNetError> {
     let label = format!("{ROUTE_BIN} {}", argv.join(" "));
     let child = Command::new(ROUTE_BIN)
+        .env_clear()
+        .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
         .args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -274,6 +276,8 @@ fn run_route_ignore(argv: &[String]) {
 /// Feed `script` to `scutil` on stdin, mapping failures/timeouts to `Err(Dns)`.
 fn run_scutil(script: &str) -> Result<(), HostNetError> {
     let mut child = Command::new(SCUTIL_BIN)
+        .env_clear()
+        .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

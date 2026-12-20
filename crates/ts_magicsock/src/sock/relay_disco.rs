@@ -144,6 +144,11 @@ impl MagicSock {
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
             return;
         };
+        if frame.len() < 62 {
+            return;
+        }
+        let mut rx_nonce = [0u8; 24];
+        rx_nonce.copy_from_slice(&frame[38..62]);
         // Pre-DH check (`[M-10]`): reject Geneve disco frames targeting a VNI/sender with no
         // matching active relay slot before running X25519 scalar multiplication.
         let (expects, known_ip) = lock(&self.relay_paths).expects_disco_sender_from(
@@ -161,9 +166,6 @@ impl MagicSock {
         if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, known_ip) {
             return;
         }
-        // Verify XSalsa20-Poly1305 AEAD authenticity using the cached `SalsaBox` strictly BEFORE
-        // debiting per-sender / global token buckets so forged `Header::sender_pub` packets cannot
-        // starve a genuine peer's or the node's Disco quota (`[H-02]`, `[H-13]`).
         let Some(bx) = self.get_or_cache_disco_box(claimed_sender, true) else {
             return;
         };
@@ -174,9 +176,11 @@ impl MagicSock {
                 return;
             }
         };
-        if !self.try_take_udp_disco_token_for(claimed_sender) {
+        if self.is_replayed_disco_nonce(claimed_sender, rx_nonce) {
             return;
         }
+        // Charge `try_take_udp_disco_token_for` strictly AFTER message-type, replay, solicited,
+        // and challenge state checks inside each arm (`[H-08]`).
         // The restriction is on the branches that put a datagram back on the wire at `from`, and
         // only those. Message class decides: a challenge is answered and then pinged at `from`, a
         // relayed ping is ponged at `from`, so for those two `from` is a host-sourced send target
@@ -248,10 +252,17 @@ impl MagicSock {
         let candidate = {
             let relay = lock(&self.relay_paths);
             let peer = challenge.remote_key;
+            if peer == self.our_disco.public_key() {
+                tracing::debug!(%from, "dropping relay challenge naming self as remote_key");
+                return Ok(());
+            }
             let Some(owner_peer) = relay.resolve_challenge_owner(&peer, &server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
+            if owner_peer == self.our_disco.public_key() {
+                return Ok(());
+            }
             let Some(path) = relay.get_slot(&owner_peer, &server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
@@ -279,7 +290,10 @@ impl MagicSock {
                 },
             )
         };
-        let (owner_peer, peer, common) = candidate;
+        let (owner_peer, _peer, common) = candidate;
+        if !self.try_take_udp_disco_token_for(server) {
+            return Ok(());
+        }
 
         let frame = disco::seal_relay_bind_answer(&self.our_disco, &server, common)?;
         let wire = disco::geneve_encap_disco(vni, true, &frame);
@@ -295,9 +309,9 @@ impl MagicSock {
         }
         self.send_relay_datagram(&wire, from).await?;
 
-        // The binding is now established as far as the server is concerned; a ping/pong with the
-        // peer through it is what proves the whole path actually carries traffic.
-        self.send_relay_ping_for_slot(peer, server, from, vni)
+        // Pass `owner_peer` (post-rotation active disco key), NOT pre-rotation `challenge.remote_key`
+        // (`[M-04]`).
+        self.send_relay_ping_for_slot(owner_peer, server, from, vni)
             .await?;
         Ok(())
     }
@@ -355,6 +369,14 @@ impl MagicSock {
         if !bound {
             tracing::debug!(%from, "dropping relayed ping: node key not bound to sender disco key");
             m.disco_ping_recv_rejected.inc();
+            return Ok(());
+        }
+        if self.has_seen_ping(sender, tx_id) {
+            tracing::trace!(%sender, %from, ?tx_id, vni, "dropping replayed relayed disco ping");
+            m.disco_ping_recv_rejected.inc();
+            return Ok(());
+        }
+        if !self.try_take_udp_disco_token_for(sender) {
             return Ok(());
         }
         if self.is_replayed_ping(sender, tx_id) {
@@ -434,6 +456,12 @@ impl MagicSock {
     ) {
         let m = crate::metrics::metrics();
         m.disco_pong_recv.inc();
+        if !lock(&self.relay_paths).has_solicited_pong(&sender, &tx_id, from, vni) {
+            return;
+        }
+        if !self.try_take_udp_disco_token_for(sender) {
+            return;
+        }
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
         let Some(path) = relay.get_for_inbound_pong_mut(&sender, &tx_id, from, vni) else {
@@ -966,6 +994,76 @@ impl MagicSock {
         Self::refill_and_take_mt(&mut buckets[slot], now, 128_000, 64)
     }
 
+    pub(super) fn clear_udp_state_for_only_tcp_443(&self) {
+        lock(&self.reflexive).clear();
+        *lock(&self.portmapped) = None;
+        lock(&self.relay_alloc).clear();
+    }
+
+    pub(super) fn has_seen_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
+        lock(&self.recent_ping_txids)
+            .get(&sender)
+            .is_some_and(|(ring, _)| ring.contains(&tx_id))
+    }
+
+    /// Record `(sender, tx_id)` in a per-peer bounded ring; returns `true` if already seen (replay).
+    pub(super) fn is_replayed_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
+        const MAX_RECENT_PINGS_PER_PEER: usize = 64;
+        const MAX_RECENT_PING_PEERS: usize = 1024;
+        let now = Instant::now();
+        let mut recent = lock(&self.recent_ping_txids);
+        if !recent.contains_key(&sender)
+            && recent.len() >= MAX_RECENT_PING_PEERS
+            && let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            recent.remove(&oldest);
+        }
+        let (ring, last_seen) = recent
+            .entry(sender)
+            .or_insert_with(|| (VecDeque::new(), now));
+        *last_seen = now;
+        if ring.contains(&tx_id) {
+            return true;
+        }
+        if ring.len() >= MAX_RECENT_PINGS_PER_PEER {
+            ring.pop_front();
+        }
+        ring.push_back(tx_id);
+        false
+    }
+
+    /// Bounded per-sender 64-entry 24-byte Disco box-nonce ring dropping replays before debiting
+    /// `32/s` (`[H-08]`).
+    pub(super) fn is_replayed_disco_nonce(&self, sender: DiscoPublicKey, nonce: [u8; 24]) -> bool {
+        const MAX_RECENT_NONCES_PER_PEER: usize = 64;
+        let now = Instant::now();
+        let mut recent = lock(&self.recent_disco_nonces);
+        if !recent.contains_key(&sender)
+            && recent.len() >= Self::MAX_DISCO_AUX_ENTRIES
+            && let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            recent.remove(&oldest);
+        }
+        let (ring, last_seen) = recent
+            .entry(sender)
+            .or_insert_with(|| (VecDeque::new(), now));
+        *last_seen = now;
+        if ring.contains(&nonce) {
+            return true;
+        }
+        if ring.len() >= MAX_RECENT_NONCES_PER_PEER {
+            ring.pop_front();
+        }
+        ring.push_back(nonce);
+        false
+    }
+
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,
         from_ip: IpAddr,
@@ -974,11 +1072,25 @@ impl MagicSock {
     ) -> bool {
         const SRC_BURST_MT: u64 = 256_000;
         const SRC_REFILL_PER_SEC: u64 = 128;
+        const KNOWN_BURST_MT: u64 = 1_024_000;
+        const KNOWN_REFILL_PER_SEC: u64 = 512;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
         const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         let now = Instant::now();
-        if !known_ip_for_sender {
-            let slot = self.disco_src_slot(from_ip);
+        let slot = self.disco_src_slot(from_ip);
+        if known_ip_for_sender {
+            // Bounded per-source pre-AEAD cap even for known peers/relays so one IP cannot drain
+            // the global `32,768/s` pre-AEAD bucket (`[H-07]`).
+            let mut known_buckets = lock(&self.udp_pre_aead_known_buckets);
+            if !Self::refill_and_take_mt(
+                &mut known_buckets[slot],
+                now,
+                KNOWN_BURST_MT,
+                KNOWN_REFILL_PER_SEC,
+            ) {
+                return false;
+            }
+        } else {
             let mut src_buckets = lock(&self.udp_pre_aead_src_buckets);
             if !Self::refill_and_take_mt(
                 &mut src_buckets[slot],
@@ -1056,10 +1168,12 @@ impl MagicSock {
         datagram: &mut [u8],
         from_ip: IpAddr,
     ) -> Option<Inbound> {
-        if datagram.len() > Self::MAX_DISCO_FRAME_LEN {
+        if datagram.len() > Self::MAX_DISCO_FRAME_LEN || datagram.len() < 62 {
             return None;
         }
         let claimed_sender = disco::peek_sender_pub(datagram)?;
+        let mut rx_nonce = [0u8; 24];
+        rx_nonce.copy_from_slice(&datagram[38..62]);
         let (known_in_paths, known_ip) = {
             let paths = lock(&self.paths);
             let known_in_paths = paths.contains_key(&claimed_sender)
@@ -1107,7 +1221,7 @@ impl MagicSock {
                 return None;
             }
         };
-        if !self.try_take_udp_disco_token_for(claimed_sender) {
+        if self.is_replayed_disco_nonce(claimed_sender, rx_nonce) {
             return None;
         }
         Some(msg)
@@ -1720,6 +1834,14 @@ impl MagicSock {
                     m.disco_ping_recv_rejected.inc();
                     return Ok(());
                 }
+                if self.has_seen_ping(sender, tx_id) {
+                    tracing::trace!(%sender, %from, ?tx_id, "dropping replayed disco ping");
+                    m.disco_ping_recv_rejected.inc();
+                    return Ok(());
+                }
+                if !self.try_take_udp_disco_token_for(sender) {
+                    return Ok(());
+                }
                 if self.is_replayed_ping(sender, tx_id) {
                     tracing::trace!(%sender, %from, ?tx_id, "dropping replayed disco ping");
                     m.disco_ping_recv_rejected.inc();
@@ -1772,6 +1894,22 @@ impl MagicSock {
             Inbound::Pong { sender, tx_id, src } => {
                 // Count every inbound pong, solicited or not, before classifying it.
                 crate::metrics::metrics().disco_pong_recv.inc();
+                let is_solicited = {
+                    let paths = lock(&self.paths);
+                    paths
+                        .get(&sender)
+                        .is_some_and(|pp| pp.in_flight_target(&tx_id).is_some())
+                        || paths.values().any(|pp| {
+                            pp.inactive_disco() == Some(sender)
+                                && pp.in_flight_target(&tx_id).is_some()
+                        })
+                };
+                if !is_solicited {
+                    return Ok(());
+                }
+                if !self.try_take_udp_disco_token_for(sender) {
+                    return Ok(());
+                }
                 let local_ip = self.sanitize_local_ip(local_ip);
                 let (latency, newly_confirmed, confirmed_target) = {
                     let now = Instant::now();
@@ -1844,11 +1982,21 @@ impl MagicSock {
                             let paths = lock(&self.paths);
                             let owner_and_best = paths
                                 .get(&sender)
-                                .and_then(|pp| pp.best_addr(now).map(|b| (sender, b)))
+                                .and_then(|pp| {
+                                    pp.best_addr(now)
+                                        .filter(|&b| pp.has_verified_or_netmap_candidate(b))
+                                        .map(|b| (sender, b))
+                                })
                                 .or_else(|| {
                                     paths.iter().find_map(|(&active, pp)| {
                                         (pp.inactive_disco() == Some(sender))
-                                            .then(|| pp.best_addr(now).map(|b| (active, b)))
+                                            .then(|| {
+                                                pp.best_addr(now)
+                                                    .filter(|&b| {
+                                                        pp.has_verified_or_netmap_candidate(b)
+                                                    })
+                                                    .map(|b| (active, b))
+                                            })
                                             .flatten()
                                     })
                                 });
@@ -1856,7 +2004,7 @@ impl MagicSock {
                                 let from_matches = canonical_socket_addr(from) == best;
                                 !paths.iter().any(|(&other, pp)| {
                                     other != owner
-                                        && (pp.best_addr(now) == Some(best)
+                                        && (pp.has_verified_best_addr(best, now)
                                             || (!from_matches
                                                 && pp.has_verified_or_netmap_candidate(best)))
                                 })
@@ -1871,13 +2019,16 @@ impl MagicSock {
                         {
                             let from_matches = canonical_socket_addr(from) == confirmed_ep;
                             let paths = lock(&self.paths);
+                            let owner_verified = paths.get(&owner).is_some_and(|pp| {
+                                pp.has_verified_or_netmap_candidate(confirmed_ep)
+                            });
                             let other_holds = paths.iter().any(|(&other, pp)| {
                                 other != owner
-                                    && (pp.best_addr(now) == Some(confirmed_ep)
+                                    && (pp.has_verified_best_addr(confirmed_ep, now)
                                         || (!from_matches
                                             && pp.has_verified_or_netmap_candidate(confirmed_ep)))
                             });
-                            if !other_holds {
+                            if owner_verified && !other_holds {
                                 to_reclaim.push((confirmed_ep, owner));
                             }
                         }

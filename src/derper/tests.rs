@@ -1639,3 +1639,67 @@ async fn m06_recheck_verify_socket_aborts_immediately_on_shutdown_with_hung_veri
     drop(accept_task.await);
     ipc_task.abort();
 }
+
+#[test]
+fn h03_preauth_accept_evicts_oldest_instead_of_global_lockout() {
+    use super::server::PREAUTH_MAX_RATE_BUCKETS;
+    use ts_keys::DerpServerKeyPair;
+
+    let verifier = Arc::new(PeerVerifier::new(None, None));
+    let state = DerpServerState::new(DerpServerKeyPair::new(), verifier);
+    let base = std::time::Instant::now();
+    for i in 0..PREAUTH_MAX_RATE_BUCKETS {
+        let a = ((i >> 8) & 0xff) as u8;
+        let b = (i & 0xff) as u8;
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, a, b));
+        assert!(
+            state.allow_preauth_accept(ip, base + Duration::from_millis(i as u64)),
+            "bucket {i} must be admitted"
+        );
+    }
+    let fresh = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 42));
+    assert!(
+        state.allow_preauth_accept(
+            fresh,
+            base + Duration::from_millis((PREAUTH_MAX_RATE_BUCKETS + 1) as u64)
+        ),
+        "fresh IP must evict oldest preauth bucket rather than failing closed globally"
+    );
+    assert_eq!(state.preauth_rates_len(), PREAUTH_MAX_RATE_BUCKETS);
+}
+
+#[test]
+fn m01_parse_authorized_keys_accepts_empty_sentinel_and_rejects_blank() {
+    use super::verify::parse_authorized_keys;
+
+    let p = Path::new("/tmp/authorized_keys");
+    let keys = parse_authorized_keys(b"# keel-control-empty-allowlist\n", p).unwrap();
+    assert!(keys.is_empty());
+    assert!(
+        parse_authorized_keys(b"", p).is_err(),
+        "raw truncated empty allowlist file must fail closed"
+    );
+}
+
+#[test]
+fn m02_pending_handoff_prevents_unregister_until_released() {
+    use super::server::ClientSet;
+
+    let mut set = ClientSet::default();
+    let k = NodeKeyPair::new().public;
+    assert_eq!(set.begin_pending_handoff(k), (0, 0));
+    assert_eq!(set.begin_pending_handoff(k), (0, 1));
+    assert!(set.has_key(&k));
+    set.unregister(k, 1);
+    assert!(
+        set.has_key(&k),
+        "unregister must retain entry while pending_handoffs > 0"
+    );
+    set.release_pending_handoff(&k);
+    assert!(set.has_key(&k));
+    set.release_pending_handoff(&k);
+    assert!(
+        !set.has_key(&k),
+        "dropping last pending handoff must remove empty entry"
+    );
+}

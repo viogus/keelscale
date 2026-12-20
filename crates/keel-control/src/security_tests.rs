@@ -1854,3 +1854,104 @@ fn m01_l02_m02_wire_bounds_fec0_rejected_and_reap_sync_bumps_revision() {
     );
     assert!(!state.lock_inner().key_to_id.contains_key(&dyn_nk));
 }
+
+#[test]
+fn h04_l01_m01_m03_machine_limiter_tier_pin_sentinel_and_stage_pool_s48() {
+    use super::server::MachineSessionLimiter;
+
+    // [M-01] `sync_authorized_keys_file` writes explicit empty-allowlist sentinel.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("kc_m01_{}_{}", std::process::id(), nanos % 100_000));
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = dir.join("authorized_keys");
+    crate::sync_authorized_keys_file(&out, &[], None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "# keel-control-empty-allowlist\n"
+    );
+    drop(fs::remove_dir_all(&dir));
+
+    // [H-04] `evict_unauthorized`, dynamic body inflight retention across guard drops, and dwell cancellation.
+    let limiter = Arc::new(MachineSessionLimiter::new(2, 4));
+    let mk_a = ts_keys::MachinePrivateKey::random().public_key();
+    let mk_b = ts_keys::MachinePrivateKey::random().public_key();
+    let (tx_a, rx_a) = watch::channel(false);
+    let (tx_b, rx_b) = watch::channel(false);
+    let guard_a = limiter.try_reserve(mk_a).unwrap().activate(tx_a);
+    let guard_b = limiter.try_reserve(mk_b).unwrap().activate(tx_b);
+    let evicted = limiter.evict_unauthorized(|mk| *mk == mk_b);
+    assert_eq!(evicted, 1);
+    assert!(*rx_a.borrow());
+    assert!(!*rx_b.borrow());
+    drop(guard_a);
+
+    assert!(limiter.try_take_dynamic_body_slot(&mk_b));
+    assert!(limiter.try_take_dynamic_body_slot(&mk_b));
+    assert!(!limiter.try_take_dynamic_body_slot(&mk_b));
+    drop(guard_b);
+    // Reconnect attempt must still observe the 2 retained in-flight dynamic body slots.
+    assert!(!limiter.try_take_dynamic_body_slot(&mk_b));
+    limiter.release_dynamic_body_slot(&mk_b);
+    assert!(limiter.try_take_dynamic_body_slot(&mk_b));
+    limiter.release_dynamic_body_slot(&mk_b);
+    limiter.release_dynamic_body_slot(&mk_b);
+
+    let (tx_d, rx_d) = watch::channel(false);
+    let guard_d = limiter.try_reserve(mk_b).unwrap().activate(tx_d);
+    for _ in 0..9 {
+        limiter.record_dynamic_body_dwell(&mk_b, Duration::from_millis(500));
+    }
+    assert!(
+        *rx_d.borrow(),
+        "exceeding 4000ms dynamic dwell budget must cancel the session"
+    );
+    drop(guard_d);
+
+    // [L-01] `check_rpc_tier` blocks `Static -> Dynamic` downgrade on a connection.
+    let pools = ConnectionPools::new();
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    let (unauth_slot, _cancel_rx) = pools
+        .unauth_h2_pool
+        .try_acquire(peer_ip, &pools.unauth_h2_ip_limiter)
+        .unwrap();
+    let (authed_tx, _authed_rx) = watch::channel(false);
+    let tracker = ConnAuthTracker::new(peer_ip, mk_a, unauth_slot, authed_tx, &pools);
+    let static_res = tracker
+        .try_reserve(super::state::PreflightAuth::Static)
+        .unwrap();
+    assert!(tracker.commit(static_res));
+    assert!(tracker.check_rpc_tier(super::state::PreflightAuth::Static));
+    assert!(!tracker.check_rpc_tier(super::state::PreflightAuth::Dynamic));
+
+    // [M-03] `EvictingStagePool` enforces per-IPv6-/48 hard cap across distinct /64s.
+    let pool = Arc::new(EvictingStagePool::new(128, 128, "test-s48"));
+    let ip_limiter = Arc::new(HandshakeRateLimiter::new(128, "test-s48-ip"));
+    let mut guards = Vec::new();
+    let base = Instant::now();
+    for i in 0..super::admission::MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48 {
+        let ip: std::net::IpAddr = format!("2001:db8:abcd:{i:x}::1").parse().unwrap();
+        let (g, _rx) = pool
+            .try_acquire_at(ip, &ip_limiter, base + Duration::from_millis(i as u64))
+            .expect("slot within /48 hard cap must succeed");
+        guards.push(g);
+    }
+    let overflow_ip: std::net::IpAddr = "2001:db8:abcd:ffff::1".parse().unwrap();
+    assert!(
+        pool.try_acquire_at(
+            overflow_ip,
+            &ip_limiter,
+            base + Duration::from_millis(10_000),
+        )
+        .is_none(),
+        "distinct /64 inside the same /48 must be capped by MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48"
+    );
+}

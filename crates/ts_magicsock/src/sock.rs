@@ -184,7 +184,7 @@ pub struct MagicSock {
     /// local trust ends. Set by the runtime's port-mapper driver; dropped from
     /// [`self_endpoints`](Self::self_endpoints) once expired, and cleared by
     /// [`rebind`](Self::rebind) because the mapping targets the old socket's port.
-    portmapped: Mutex<Option<(SocketAddr, Instant)>>,
+    portmapped: Arc<Mutex<Option<(SocketAddr, Instant)>>>,
     /// Outstanding STUN Binding Requests, keyed by the transaction id we sent. The value is the
     /// [`Instant`] we sent at, so stale transactions can be pruned (see [`STUN_TX_TTL`]).
     ///
@@ -314,6 +314,9 @@ pub struct MagicSock {
     /// Ping replays before emitting a Pong.
     /// Bounded per-peer ring of recently accepted ping txids (anti-replay without cross-peer eviction, `[H-07]`).
     recent_ping_txids: Mutex<HashMap<DiscoPublicKey, (VecDeque<disco::TxId>, Instant)>>,
+    /// Per-sender recent 24-byte Disco box-nonce ring dropping replays before debiting `32/s` (`[H-08]`).
+    #[allow(clippy::type_complexity)]
+    recent_disco_nonces: Mutex<HashMap<DiscoPublicKey, (VecDeque<[u8; 24]>, Instant)>>,
     /// Per-peer `(peer, signal_kind)` millitoken rate-limit buckets throttling inbound DERP
     /// `CallMeMaybe` forced ping sweeps and `CallMeMaybeVia` bind fan-out bursts.
     derp_signal_buckets: Mutex<HashMap<(DiscoPublicKey, u8), (u32, Instant)>>,
@@ -347,6 +350,7 @@ pub struct MagicSock {
     disco_src_hasher: std::collections::hash_map::RandomState,
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    udp_pre_aead_known_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
@@ -464,7 +468,7 @@ impl MagicSock {
             addr_to_disco: Default::default(),
             endpoint_owners: Mutex::new(()),
             reflexive: Default::default(),
-            portmapped: Mutex::new(None),
+            portmapped: Arc::new(Mutex::new(None)),
             stun_in_flight: Default::default(),
             binding_verifier: None,
             peer_cap_version: None,
@@ -481,6 +485,7 @@ impl MagicSock {
             path_confirmed_notify: Arc::new(Notify::new()),
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
+            recent_disco_nonces: Default::default(),
             derp_signal_buckets: Default::default(),
             handshake_generation: std::sync::atomic::AtomicU32::new(initial_gen),
             relay_server: Mutex::new(None),
@@ -497,6 +502,7 @@ impl MagicSock {
             disco_src_hasher: std::collections::hash_map::RandomState::new(),
             udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
+            udp_pre_aead_known_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
@@ -739,35 +745,6 @@ impl MagicSock {
         }
     }
 
-    /// Record `(sender, tx_id)` in a per-peer bounded ring; returns `true` if already seen (replay).
-    fn is_replayed_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
-        const MAX_RECENT_PINGS_PER_PEER: usize = 64;
-        const MAX_RECENT_PING_PEERS: usize = 1024;
-        let now = Instant::now();
-        let mut recent = lock(&self.recent_ping_txids);
-        if !recent.contains_key(&sender)
-            && recent.len() >= MAX_RECENT_PING_PEERS
-            && let Some(oldest) = recent
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(&k, _)| k)
-        {
-            recent.remove(&oldest);
-        }
-        let (ring, last_seen) = recent
-            .entry(sender)
-            .or_insert_with(|| (VecDeque::new(), now));
-        *last_seen = now;
-        if ring.contains(&tx_id) {
-            return true;
-        }
-        if ring.len() >= MAX_RECENT_PINGS_PER_PEER {
-            ring.pop_front();
-        }
-        ring.push_back(tx_id);
-        false
-    }
-
     /// Count `len` bytes the kernel accepted for `addr` on `sock` toward a connected socket.
     /// Skipped when a [`rebind`](Self::rebind) has published another socket since: a connected
     /// socket opened now would share the old socket's port. The check is made under the
@@ -816,6 +793,12 @@ impl MagicSock {
                 "control changed TCP-443-only mode; UDP sends from the underlay socket are \
                  refused while it is on and every peer rides DERP",
             );
+        }
+        if on {
+            self.clear_udp_state_for_only_tcp_443();
+        }
+        if let Some(srv) = self.relay_server() {
+            srv.set_only_tcp_443(on);
         }
     }
 
@@ -1221,6 +1204,9 @@ impl MagicSock {
     /// counts towards "mapping varies by destination"; callers that derive those facts use the
     /// second element.
     pub fn self_endpoints_with_stun(&self) -> (Vec<SelfEndpoint>, Vec<SocketAddr>) {
+        if self.only_tcp_443() {
+            return (Vec::new(), Vec::new());
+        }
         // Candidates are gathered per kind, then emitted in Go's priority order (portmapped,
         // STUN, STUN4LocalPort, local; `magicsock.determineEndpoints`) and de-duplicated by
         // address, the first (highest-priority) kind winning.
@@ -1595,7 +1581,7 @@ impl MagicSock {
             for &ep in &learned.accepted {
                 if paths.iter().any(|(&other, pp)| {
                     other != peer
-                        && (pp.best_addr(now) == Some(ep)
+                        && (pp.has_verified_best_addr(ep, now)
                             || pp.has_verified_or_netmap_candidate(ep))
                 }) {
                     other_claims.insert(ep);
@@ -1706,7 +1692,7 @@ impl MagicSock {
                 if exclude == Some(&other_peer) {
                     continue;
                 }
-                if pp.best_addr(now) == Some(addr) {
+                if pp.has_verified_best_addr(addr, now) {
                     confirmed_owner = Some(other_peer);
                     break;
                 }
@@ -1764,7 +1750,7 @@ impl MagicSock {
             for &ep in &eps {
                 if paths.iter().any(|(&other, pp)| {
                     other != peer
-                        && (pp.best_addr(now) == Some(ep)
+                        && (pp.has_verified_best_addr(ep, now)
                             || pp.has_verified_or_netmap_candidate(ep))
                 }) {
                     other_claims.insert(ep);

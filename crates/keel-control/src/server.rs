@@ -38,7 +38,9 @@ pub use super::admission::{
     MAX_UNAUTH_RPC_BODY_BYTES, MIN_STAGE_EVICT_GRACE, STATIC_RESERVED_NOISE_SESSIONS,
 };
 use super::{
-    admission::{ConnAuthTracker, StageCancelRx, StageSlotGuard, UnauthFlightReject},
+    admission::{
+        ActiveMapStreamGuard, ConnAuthTracker, StageCancelRx, StageSlotGuard, UnauthFlightReject,
+    },
     state::{ControlState, MapReject, MapSessionGuard},
     state_helpers::{MAX_REGISTER_AUTH_KEY_BYTES, matches_external_ping_response_path},
     wire::{
@@ -463,6 +465,18 @@ async fn handle_outer_stream<S>(
             }
         } => {
             tracing::debug!(%peer_ip, "closing unauthenticated post-101 Noise HTTP/2 session after deadline");
+        }
+        _ = async {
+            let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
+            idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                idle_tick.tick().await;
+                if auth_tracker.is_streamless_idle(Duration::from_secs(60)) {
+                    break;
+                }
+            }
+        } => {
+            tracing::debug!(%peer_ip, %client_machine_key, "closing idle streamless authenticated Noise HTTP/2 session");
         }
         _ = async {
             while !*shutdown_rx.borrow() {
@@ -926,8 +940,10 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
+            let body_elapsed = body_started.elapsed();
+            auth_tracker.record_authed_body_dwell(body_elapsed);
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
-                auth_tracker.record_body_read_failure(body_started.elapsed());
+                auth_tracker.record_body_read_failure(body_elapsed);
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
             drop(body_bytes);
@@ -937,13 +953,14 @@ async fn handle_noise_h2_request(
                 .as_ref()
                 .is_some_and(|a| a.auth_key.trim().len() > MAX_REGISTER_AUTH_KEY_BYTES)
             {
-                auth_tracker.record_authed_preflight_reject(body_started.elapsed());
+                auth_tracker.record_authed_preflight_reject(body_elapsed);
                 return text_response(
                     StatusCode::BAD_REQUEST,
                     "RegisterRequest auth key exceeds maximum length",
                 );
             }
             if !state.try_acquire_register_quota(client_machine_key, &reg_req) {
+                auth_tracker.record_authed_preflight_reject(body_elapsed);
                 return text_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "per-machine register rate limit exceeded",
@@ -952,10 +969,17 @@ async fn handle_noise_h2_request(
             let tier = match state.preflight_register(client_machine_key, &reg_req) {
                 Ok(t) => t,
                 Err(early_resp) => {
-                    auth_tracker.record_authed_preflight_reject(body_started.elapsed());
+                    auth_tracker.record_authed_preflight_reject(body_elapsed);
                     return encode_register_http_response(&early_resp);
                 }
             };
+            if !auth_tracker.check_rpc_tier(tier) {
+                auth_tracker.record_authed_preflight_reject(body_elapsed);
+                return text_response(
+                    StatusCode::FORBIDDEN,
+                    "cross-tier dynamic RPC on static-authenticated connection not permitted",
+                );
+            }
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -971,6 +995,8 @@ async fn handle_noise_h2_request(
                 && auth_tracker.commit(reservation)
             {
                 ticket.mark_succeeded();
+            } else {
+                auth_tracker.record_authed_preflight_reject(body_elapsed);
             }
             encode_register_http_response(&reg_resp)
         }
@@ -1010,8 +1036,10 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
+            let body_elapsed = body_started.elapsed();
+            auth_tracker.record_authed_body_dwell(body_elapsed);
             let Ok(map_req) = serde_json::from_slice::<WireMapRequest>(&body_bytes) else {
-                auth_tracker.record_body_read_failure(body_started.elapsed());
+                auth_tracker.record_body_read_failure(body_elapsed);
                 return text_response(StatusCode::BAD_REQUEST, "invalid MapRequest JSON");
             };
             drop(body_bytes);
@@ -1019,10 +1047,17 @@ async fn handle_noise_h2_request(
             let tier = match state.preflight_map(client_machine_key, &map_req) {
                 Ok(t) => t,
                 Err(rej) => {
-                    auth_tracker.record_authed_preflight_reject(body_started.elapsed());
+                    auth_tracker.record_authed_preflight_reject(body_elapsed);
                     return map_reject_http_response(rej);
                 }
             };
+            if !auth_tracker.check_rpc_tier(tier) {
+                auth_tracker.record_authed_preflight_reject(body_elapsed);
+                return text_response(
+                    StatusCode::FORBIDDEN,
+                    "cross-tier dynamic RPC on static-authenticated connection not permitted",
+                );
+            }
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1040,7 +1075,10 @@ async fn handle_noise_h2_request(
                     .await
                 {
                     Ok(id) => id,
-                    Err(rej) => return map_reject_http_response(rej),
+                    Err(rej) => {
+                        auth_tracker.record_authed_preflight_reject(body_elapsed);
+                        return map_reject_http_response(rej);
+                    }
                 };
                 if !auth_tracker.commit(reservation) {
                     return text_response(StatusCode::SERVICE_UNAVAILABLE, "connection closed");
@@ -1071,13 +1109,17 @@ async fn handle_noise_h2_request(
                 .await
             {
                 Ok(ok) => ok,
-                Err(rej) => return map_reject_http_response(rej),
+                Err(rej) => {
+                    auth_tracker.record_authed_preflight_reject(body_elapsed);
+                    return map_reject_http_response(rej);
+                }
             };
             if !auth_tracker.commit(reservation) {
                 drop(session_guard);
                 return text_response(StatusCode::SERVICE_UNAVAILABLE, "connection closed");
             }
             ticket.mark_succeeded();
+            let active_stream_guard = auth_tracker.enter_map_stream();
 
             // Zero-window H2 defense (`[M-10]`): if this map stream is cancelled (revocation on
             // `SIGHUP`, self-expiry, `OldNodeKey` rotation, `MAX_MAP_STREAMS_PER_NODE` eviction,
@@ -1129,6 +1171,7 @@ async fn handle_noise_h2_request(
                 compress_zstd,
                 keep_alive,
                 Arc::clone(&auth_tracker),
+                active_stream_guard,
             );
             let mut resp = Response::new(stream_body);
             *resp.status_mut() = StatusCode::OK;
@@ -1177,6 +1220,7 @@ struct MapStreamCtx {
     pending_frame: Bytes,
     drain_progress: Arc<std::sync::atomic::AtomicU64>,
     drain_active: Arc<std::sync::atomic::AtomicBool>,
+    _active_stream_guard: ActiveMapStreamGuard,
 }
 
 const H2_FRAME_CHUNK_BYTES: usize = 16 * 1024;
@@ -1240,6 +1284,7 @@ fn build_map_stream_body(
     compress_zstd: bool,
     want_keepalive: bool,
     tracker: Arc<ConnAuthTracker>,
+    active_stream_guard: ActiveMapStreamGuard,
 ) -> RpcBody {
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + MAP_KEEPALIVE_INTERVAL,
@@ -1275,6 +1320,7 @@ fn build_map_stream_body(
             pending_frame: Bytes::new(),
             drain_progress,
             drain_active,
+            _active_stream_guard: active_stream_guard,
         },
         done_guard,
     );

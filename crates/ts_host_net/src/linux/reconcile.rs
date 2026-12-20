@@ -2256,10 +2256,25 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             return true;
         }
         for family in [IpFamily::V4, IpFamily::V6] {
-            if let Ok(RuleDump::Supported(rules)) = self.backend.list_rules(family)
-                && rules.iter().any(|r| (5240..=5267).contains(&r.priority))
-            {
+            let Ok(RuleDump::Supported(rules)) = self.backend.list_rules(family) else {
+                continue;
+            };
+            let [s5267, _, s5265, _, _, _] = ordered_rule_specs(family);
+            if rules.iter().any(|r| r.matches(&s5267)) {
                 return true;
+            }
+            if rules.iter().any(|r| r.matches(&s5265)) {
+                let has_blackholes =
+                    match self.backend.list_table_routes(family, KEEL_ROUTE_TABLE_ID) {
+                        Ok(routes) => routes.iter().any(|r| {
+                            r.dst_len == 1
+                                && matches!(dumped_route_action(r), Some(RouteAction::Blackhole))
+                        }),
+                        Err(_) => true,
+                    };
+                if has_blackholes {
+                    return true;
+                }
             }
         }
         false

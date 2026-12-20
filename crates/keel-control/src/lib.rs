@@ -137,10 +137,14 @@ pub fn sync_authorized_keys_file(
         ));
     }
 
-    let mut rendered = String::with_capacity(keys.len() * 74);
-    for k in keys {
-        rendered.push_str(&k.to_string());
-        rendered.push('\n');
+    let mut rendered = String::with_capacity(keys.len().max(1) * 74);
+    if keys.is_empty() {
+        rendered.push_str("# keel-control-empty-allowlist\n");
+    } else {
+        for k in keys {
+            rendered.push_str(&k.to_string());
+            rendered.push('\n');
+        }
     }
 
     let tmp_path = atomic_sibling_tmp_path(out_path, random_tmp_nonce())?;
@@ -345,6 +349,10 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
     let auth_out = cfg.authorized_keys_out.clone();
     let pid_file = cfg.derper_pid_file.clone();
 
+    let pools = server::ConnectionPools::new();
+    let ha_machine_limiter = Arc::clone(&pools.machine_limiter);
+    let reload_machine_limiter = Arc::clone(&pools.machine_limiter);
+
     let reload_state = Arc::clone(&state_for_tasks);
     let reload_shutdown = shutdown_rx.clone();
     let reload_task = tokio::spawn(async move {
@@ -353,6 +361,7 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
             initial_stamp,
             cert_resolver,
             reload_state,
+            reload_machine_limiter,
             #[cfg(unix)]
             sighup,
             reload_shutdown,
@@ -441,12 +450,13 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
                 }
                 _ = ticker.tick() => {
                     ha_state.tick_ha_probes();
+                    ha_machine_limiter
+                        .evict_unauthorized(|mk| ha_state.has_active_authorized_machine(mk));
                 }
             }
         }
     });
 
-    let pools = server::ConnectionPools::new();
     #[cfg(test)]
     let test_session_sem = Arc::clone(&pools.session_sem);
     #[cfg(test)]
@@ -525,6 +535,7 @@ async fn watch_control_reloads(
     mut last_manifest_stamp: FileStamp,
     cert_resolver: Option<Arc<ReloadableCertResolver>>,
     state: Arc<state::ControlState>,
+    reload_machine_limiter: Arc<admission::MachineSessionLimiter>,
     #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -609,6 +620,8 @@ async fn watch_control_reloads(
                 let grants_len = validated.raw.grants.len();
                 match state.reload_manifest_async(validated).await {
                     Ok(()) => {
+                        reload_machine_limiter
+                            .evict_unauthorized(|mk| state.has_active_authorized_machine(mk));
                         last_manifest_stamp = stamp;
                         tracing::info!(
                             path = %manifest_path.display(),

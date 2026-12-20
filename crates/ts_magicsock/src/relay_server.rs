@@ -49,6 +49,8 @@ pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 ///   AND replay/generation/challenge validation (`[M-05]`).
 const GLOBAL_PRE_AEAD_BURST: u32 = 65_536;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 32_768;
+const SLOT_PRE_AEAD_BURST: u32 = 512;
+const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
 const SRC_PRE_AEAD_BURST: u32 = 256;
 const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
@@ -104,6 +106,7 @@ struct ClientSlot {
     pending_cursor: usize,
     ctrl_bucket: TokenBucket,
     answer_ctrl_bucket: TokenBucket,
+    pre_aead_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
 
@@ -119,6 +122,11 @@ impl ClientSlot {
             answer_ctrl_bucket: TokenBucket::new(
                 SLOT_ANSWER_CTRL_BURST,
                 SLOT_ANSWER_CTRL_REFILL_PER_SEC,
+                now,
+            ),
+            pre_aead_bucket: TokenBucket::new(
+                SLOT_PRE_AEAD_BURST,
+                SLOT_PRE_AEAD_REFILL_PER_SEC,
                 now,
             ),
             recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
@@ -354,6 +362,7 @@ struct UdpRelayServerInner {
     src_bucket_hasher: std::collections::hash_map::RandomState,
     allow_loopback: AtomicBool,
     allow_private_addrs: AtomicBool,
+    only_tcp_443: AtomicBool,
     has_private_static_endpoints: AtomicBool,
     state: Arc<Mutex<RelayServerState>>,
 }
@@ -411,6 +420,7 @@ impl UdpRelayServer {
             src_bucket_hasher: std::collections::hash_map::RandomState::new(),
             allow_loopback: AtomicBool::new(is_loopback),
             allow_private_addrs: AtomicBool::new(false),
+            only_tcp_443: AtomicBool::new(false),
             has_private_static_endpoints: AtomicBool::new(has_private_static),
             state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
         });
@@ -502,6 +512,17 @@ impl UdpRelayServer {
             .store(allow, Ordering::Relaxed);
     }
 
+    /// Enable or disable `only-tcp-443` silencing on the relay server, clearing active VNI
+    /// sessions immediately when enabled (`[H-10]`).
+    pub fn set_only_tcp_443(&self, on: bool) {
+        self.inner.only_tcp_443.store(on, Ordering::Relaxed);
+        if on {
+            let mut st = lock_state(&self.inner.state);
+            st.sessions_by_vni.clear();
+            st.prune_aux_tables();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn allow_loopback_for_test(&self) {
         self.inner.allow_loopback.store(true, Ordering::Relaxed);
@@ -548,7 +569,7 @@ impl UdpRelayServerInner {
         now: Instant,
     ) -> Option<RelayServerEndpoint> {
         let [a, b] = client_disco;
-        if a == b {
+        if self.only_tcp_443.load(Ordering::Relaxed) || a == b {
             return None;
         }
         let port = self.bound_addr.port();
@@ -811,6 +832,9 @@ impl UdpRelayServerInner {
         from: SocketAddr,
         local_ip: Option<IpAddr>,
     ) {
+        if self.only_tcp_443.load(Ordering::Relaxed) {
+            return;
+        }
         let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
             return;
         };
@@ -891,7 +915,13 @@ impl UdpRelayServerInner {
             let bound_slot_ip = sess.slots[slot_idx]
                 .bound
                 .is_some_and(|b| b.addr.ip().to_canonical() == from_ip);
-            if !bound_slot_ip {
+            if bound_slot_ip {
+                // Dedicated per-slot pre-AEAD ceiling keeps one bound slot (or spoofed bound IP)
+                // from exhausting the global `32,768/s` pre-AEAD bucket (`[H-07]`).
+                if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
+                    return;
+                }
+            } else {
                 let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
                 if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                     return;
@@ -1108,6 +1138,9 @@ impl UdpRelayServerInner {
         vni: u32,
         now: Instant,
     ) {
+        if self.only_tcp_443.load(Ordering::Relaxed) {
+            return;
+        }
         let (peer_idx, dst, dst_local_ip) = {
             let mut st = lock_state(&self.state);
             let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {

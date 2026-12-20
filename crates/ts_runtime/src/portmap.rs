@@ -74,14 +74,35 @@ pub(crate) struct PortmapHandle {
     mapper: Arc<dyn PortMapper>,
     kick: Arc<Notify>,
     only_tcp_443: Arc<AtomicBool>,
+    ready_for_probes: Arc<AtomicBool>,
 }
 
 impl PortmapHandle {
+    #[cfg(test)]
     pub(crate) fn new(mapper: Arc<dyn PortMapper>) -> Self {
         Self {
             mapper,
             kick: Arc::new(Notify::new()),
             only_tcp_443: Arc::new(AtomicBool::new(false)),
+            ready_for_probes: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Variant delaying gateway UDP probes until the first `SelfNode` confirms `!only_tcp_443`
+    /// (`[H-10]`).
+    pub(crate) fn new_deferred(mapper: Arc<dyn PortMapper>) -> Self {
+        Self {
+            mapper,
+            kick: Arc::new(Notify::new()),
+            only_tcp_443: Arc::new(AtomicBool::new(false)),
+            ready_for_probes: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn mark_ready_and_kick(&self, kick_now: bool) {
+        let was_ready = self.ready_for_probes.swap(true, Ordering::SeqCst);
+        if !was_ready && kick_now && !self.only_tcp_443.load(Ordering::SeqCst) {
+            self.kick();
         }
     }
 
@@ -174,6 +195,9 @@ pub(crate) struct DriverArgs {
     pub port_map_tx: watch::Sender<Option<PortMapFacets>>,
     /// Renew at the renewal point while idle, as long as there are peers.
     pub renew_while_idle: bool,
+    /// Whether `run_driver` should trigger an immediate probe round on start (`false` in
+    /// `DirectManager::on_start` until the first `SelfNode` arrives, `[H-10]`).
+    pub initial_kick: bool,
     /// The ReSTUN cadence (jittered 20–26 s in production).
     pub restun_delay: fn() -> Duration,
     /// The network and clock poll interval ([`POLL_INTERVAL`] in production).
@@ -196,7 +220,10 @@ fn apply_state(a: &DriverArgs, state: &PortmapState) {
 
 /// One activity-driven round.
 async fn tick(a: &DriverArgs, warned_port_zero: &mut bool) {
-    if a.handle.only_tcp_443.load(Ordering::SeqCst) || a.sock.only_tcp_443() {
+    if !a.handle.ready_for_probes.load(Ordering::SeqCst)
+        || a.handle.only_tcp_443.load(Ordering::SeqCst)
+        || a.sock.only_tcp_443()
+    {
         return;
     }
     // Nothing bound (a rebind's gap, or a rebind that failed to bind): the cached address has no
@@ -236,7 +263,9 @@ pub(crate) async fn run_driver(mut a: DriverArgs) {
     let mut restun = Box::pin(tokio::time::sleep((a.restun_delay)()));
     let mut warned_port_zero = false;
     let mut last_wake: Option<Instant> = None;
-    a.handle.kick();
+    if a.initial_kick {
+        a.handle.kick();
+    }
 
     while !*a.shutdown.borrow() {
         let sched = mapper.schedule();
@@ -273,6 +302,12 @@ pub(crate) async fn run_driver(mut a: DriverArgs) {
                 apply_state(&a, &state);
             }
             _ = poll.tick() => {
+                if !a.handle.ready_for_probes.load(Ordering::SeqCst)
+                    || a.handle.only_tcp_443.load(Ordering::SeqCst)
+                    || a.sock.only_tcp_443()
+                {
+                    continue;
+                }
                 // A network found or changed is a link change: Go re-runs endpoint discovery
                 // (and so the port mapper) for it, idle or not.
                 let found = mapper.check_network().await == ts_portmapper::NetCheck::Changed;
@@ -423,6 +458,7 @@ pub(crate) mod tests {
             restun_gate: Arc::new(move || r.load(Ordering::SeqCst)),
             port_map_tx,
             renew_while_idle,
+            initial_kick: true,
             restun_delay,
             poll: POLL,
             shutdown: shutdown_rx,
@@ -801,6 +837,7 @@ pub(crate) mod tests {
             restun_gate: Arc::new(|| false),
             port_map_tx,
             renew_while_idle: false,
+            initial_kick: true,
             restun_delay: never_restun,
             poll: Duration::from_secs(3600),
             shutdown: shutdown_rx,
@@ -937,6 +974,19 @@ pub(crate) mod tests {
         }))
         .await;
         assert!(s.direct.ask(PortmapClient).await.unwrap().is_some());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            NEVER_LOOKUPS.load(Ordering::SeqCst),
+            lookups,
+            "deferred until first SelfNode ([H-10])"
+        );
+        s.env
+            .publish(Arc::new(ts_control::StateUpdate {
+                node: Some(crate::peer_tracker::tests::peer_node("self", [1u8; 32])),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
         until("stub lookup", || {
             NEVER_LOOKUPS.load(Ordering::SeqCst) > lookups
         })
@@ -1012,6 +1062,13 @@ pub(crate) mod tests {
         let tap = AdvTap::spawn(seen.clone());
         s.env
             .subscribe::<EndpointAdvertisement>(&tap)
+            .await
+            .unwrap();
+        s.env
+            .publish(Arc::new(ts_control::StateUpdate {
+                node: Some(crate::peer_tracker::tests::peer_node("self", [1u8; 32])),
+                ..Default::default()
+            }))
             .await
             .unwrap();
 

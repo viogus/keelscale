@@ -1062,11 +1062,13 @@ impl HostNet for FreeBsdHostNet {
             local_subnets_v6: routes.local_subnets_v6.clone(),
             ..Default::default()
         };
+        // Adopt any surviving kernel FIB-0 `/1` blackhole routes BEFORE planning/FIB checks so
+        // an early error never leaves `has_active_exit_killswitch` reporting `false` (`[H-12]`).
+        self.adopt_existing_blackhole_routes(&pre_routes.if_name);
         let (desired_v4, desired_v6) = plan_freebsd_routes(&pre_routes, underlay_fib)?;
         if let Some(fib) = underlay_fib {
             verify_freebsd_underlay_fib_usable(fib)?;
         }
-        self.adopt_existing_blackhole_routes(&pre_routes.if_name);
         self.reconcile_routes_with(
             &pre_routes.if_name,
             &desired_v4,
@@ -1176,6 +1178,11 @@ impl HostNet for FreeBsdHostNet {
     }
 
     fn has_active_exit_killswitch(&mut self) -> bool {
+        if !self.installed_routes_v4.is_empty() || !self.installed_routes_v6.is_empty() {
+            return true;
+        }
+        let if_name = self.if_name.clone();
+        self.adopt_existing_blackhole_routes(&if_name);
         !self.installed_routes_v4.is_empty() || !self.installed_routes_v6.is_empty()
     }
 

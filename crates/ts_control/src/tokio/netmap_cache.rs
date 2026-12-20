@@ -77,6 +77,10 @@ pub const NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS: &str = "disable-cache-network-ma
 /// File name of the cached netmap frame under [`NetmapCache`]'s directory.
 pub const NETMAP_CACHE_FILE: &str = "netmap.json";
 
+/// File name of the persisted monotonic `ControlTime` watermark (`[H-02]`).
+pub const MAX_CONTROL_TIME_FILE: &str = "max_control_time";
+const MAX_CONTROL_TIME_TMP_FILE: &str = "max_control_time.tmp";
+
 /// Name of the temporary file the cache writes before renaming it over [`NETMAP_CACHE_FILE`], so a
 /// crash mid-write cannot leave a half-written netmap behind for the next cold start to read.
 const NETMAP_CACHE_TMP_FILE: &str = "netmap.json.tmp";
@@ -295,6 +299,38 @@ impl NetmapCache {
         }
 
         Some(update)
+    }
+
+    /// Load the persisted monotonic `ControlTime` watermark, if present and valid (`[H-02]`).
+    pub async fn load_max_control_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let bytes = self.load_entry(MAX_CONTROL_TIME_FILE).await?;
+        let text = core::str::from_utf8(&bytes).ok()?.trim();
+        let unix = text.parse::<i64>().ok()?;
+        let dt = chrono::DateTime::from_timestamp(unix, 0)?;
+        (dt >= crate::flag_expired_peers_epoch()).then_some(dt)
+    }
+
+    /// Persist a monotonically advancing `ControlTime` watermark (`[H-02]`).
+    pub async fn store_max_control_time(&self, ct: chrono::DateTime<chrono::Utc>) {
+        if ct < crate::flag_expired_peers_epoch() {
+            return;
+        }
+        if let Some(prev) = self.load_max_control_time().await
+            && ct <= prev
+        {
+            return;
+        }
+        let body = format!("{}\n", ct.timestamp());
+        if let Err(e) = self
+            .store_entry(
+                MAX_CONTROL_TIME_FILE,
+                MAX_CONTROL_TIME_TMP_FILE,
+                body.as_bytes(),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "persisting monotonic ControlTime watermark");
+        }
     }
 }
 

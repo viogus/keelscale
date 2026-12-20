@@ -1861,11 +1861,10 @@ async fn unauthenticated_ping_source_is_not_learned() {
 
 /// The `CallMeMaybe` half: a peer behind the same router advertises its LAN address over DERP.
 /// Its private and carrier-grade NAT endpoints are learned and the forbidden ones dropped.
-/// Our ping of the LAN address is answered through the router's hairpin, so the pong comes
-/// from another address than the one pinged. As in Go, it confirms the pinged address. Go also
-/// attributes the pong's own source to the peer (`handlePongConnLocked`); this tree does not
-/// yet, so that source is neither a candidate nor attributed. An unsolicited pong changes
-/// nothing.
+/// Under `[M-05]`, a cross-source (hairpin) pong selects the pinged address as `best_addr` for
+/// outbound probes, **without** binding or reclaiming either the unverified `CallMeMaybe` target
+/// or the pong's own source in `addr_to_disco` until a same-source pong confirms the candidate.
+/// An unsolicited pong changes nothing.
 #[tokio::test]
 async fn private_cmm_and_asymmetric_pong() {
     let fx = LanFixture::new().await;
@@ -1904,10 +1903,20 @@ async fn private_cmm_and_asymmetric_pong() {
 
     fx.pong(lan, hairpin).await;
     assert_eq!(fx.node.best_addr(&peer), Some(lan));
+    assert!(
+        fx.receive(b"wireguard", lan).await.is_none(),
+        "[M-05] cross-source Pong must not bind unverified CallMeMaybe endpoint into addr_to_disco"
+    );
+    assert!(!lock(&fx.node.addr_to_disco).contains_key(&lan));
+    assert!(!fx.node.candidate_addrs(&peer).contains(&hairpin));
+    assert!(!lock(&fx.node.addr_to_disco).contains_key(&hairpin));
+
+    // A same-source Pong promotes the CallMeMaybe candidate to Learned and binds addr_to_disco.
+    fx.pong(lan, lan).await;
     let data = fx
         .receive(b"wireguard", lan)
         .await
-        .expect("data from a confirmed CallMeMaybe endpoint is accepted");
+        .expect("data from a same-source confirmed CallMeMaybe endpoint is accepted");
     assert_eq!(data.from_disco, peer);
     assert!(!fx.node.candidate_addrs(&peer).contains(&hairpin));
     assert!(!lock(&fx.node.addr_to_disco).contains_key(&hairpin));
@@ -8452,5 +8461,161 @@ async fn h05_add_peer_endpoints_blocks_squatting_and_changed_active_disco_rekeys
     assert!(
         rp.get_by_vni(&new_victim_disco, fx.vni).is_some(),
         "changed_active_disco must migrate relay path slots to the new disco key"
+    );
+}
+
+#[tokio::test]
+async fn h07_known_ip_pre_aead_bucket_caps_single_source_without_starving_global() {
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        NodePublicKey::from([1u8; 32]),
+    )
+    .await
+    .unwrap();
+    let peer_a = DiscoPrivateKey::random().public_key();
+    let peer_b = DiscoPrivateKey::random().public_key();
+    let attacker_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let other_ip: IpAddr = "203.0.113.20".parse().unwrap();
+    for i in 0..1_024 {
+        assert!(
+            sock.try_take_udp_pre_aead_disco_token(attacker_ip, peer_a, true),
+            "known IP token {i} within 1024 burst must pass"
+        );
+    }
+    assert!(
+        !sock.try_take_udp_pre_aead_disco_token(attacker_ip, peer_a, true),
+        "known IP 1025th token must be rate-limited"
+    );
+    assert!(
+        sock.try_take_udp_pre_aead_disco_token(other_ip, peer_b, true),
+        "single known IP must not drain the global 32,768/s pre-AEAD bucket"
+    );
+}
+
+#[tokio::test]
+async fn h08_replayed_udp_disco_ping_does_not_drain_sender_bucket() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = NodePublicKey::from([2u8; 32]);
+    let peer_disco = DiscoPrivateKey::random();
+    let peer_pub = peer_disco.public_key();
+    let sock = MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+    let from: SocketAddr = "198.51.100.55:41641".parse().unwrap();
+    let tx_id: disco::TxId = rand::random();
+    let wire = disco::seal_ping(&peer_disco, our_node, &our_disco.public_key(), tx_id).unwrap();
+
+    for _ in 0..100 {
+        let mut copy = wire.clone();
+        if let Some(msg) = sock.open_udp_disco_prechecked(&mut copy, from.ip()) {
+            sock.handle_disco(msg, from, None).await.unwrap();
+        }
+    }
+    let remaining_mt = sock
+        .udp_disco_sender_buckets
+        .lock()
+        .unwrap()
+        .get(&peer_pub)
+        .map(|(mt, _)| *mt)
+        .unwrap_or(32_000);
+    assert!(
+        remaining_mt >= 31_000,
+        "replayed UDP Disco Ping must not drain sender bucket (remaining_mt={remaining_mt})"
+    );
+    assert!(sock.try_take_udp_disco_token_for(peer_pub));
+}
+
+#[tokio::test]
+async fn m04_post_rekey_relay_challenge_immediately_sends_relayed_ping_to_new_disco() {
+    let us = DiscoPrivateKey::random();
+    let (a, mut sends) = relay_client(&us).await;
+    let fx = RelayFixture::new(91);
+    let generation = begin_handshake(&a, &fx, &us, &mut sends).await;
+
+    let rotated = DiscoPrivateKey::random();
+    a.changed_active_disco(&fx.peer.public_key(), &rotated.public_key());
+
+    let mut challenge = fx.challenge(us.public_key(), fx.vni, generation, 7);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+
+    let (_, answer_wire) = sends.try_recv().expect("0x06 bind answer must be sent");
+    let mut answer = expect_relay_frame(&answer_wire, fx.vni, true);
+    assert!(matches!(
+        disco::open(&fx.server, &mut answer),
+        Ok(Inbound::BindUdpRelayEndpointAnswer { .. })
+    ));
+
+    let (_, ping_wire) = sends
+        .try_recv()
+        .expect("immediate relayed ping sealed to rotated owner_peer must be sent");
+    let mut ping = expect_relay_frame(&ping_wire, fx.vni, false);
+    assert!(matches!(
+        disco::open(&rotated, &mut ping),
+        Ok(Inbound::Ping { .. })
+    ));
+}
+
+#[tokio::test]
+async fn m05_cross_source_pong_for_call_me_maybe_does_not_bind_unverified_target() {
+    let our_disco = DiscoPrivateKey::random();
+    let peer_disco = DiscoPrivateKey::random();
+    let peer_pub = peer_disco.public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco.clone(),
+        NodePublicKey::from([3u8; 32]),
+    )
+    .await
+    .unwrap()
+    .with_binding_verifier(allow_all());
+
+    let cmm_ep: SocketAddr = "198.51.100.88:41641".parse().unwrap();
+    let alt_ep: SocketAddr = "198.51.100.99:55555".parse().unwrap();
+    // 1. Unclaimed CallMeMaybe target: cross-source Pong must bind neither `cmm_ep` nor `alt_ep`.
+    sock.add_call_me_maybe_endpoints(peer_pub, [cmm_ep]);
+    let tx_id: disco::TxId = rand::random();
+    sock.paths
+        .lock()
+        .unwrap()
+        .entry(peer_pub)
+        .or_default()
+        .note_ping_sent_tracked(tx_id, cmm_ep, Instant::now(), true);
+
+    let mut pong = disco::seal_pong(&peer_disco, &our_disco.public_key(), tx_id, alt_ep).unwrap();
+    let msg = disco::open(&our_disco, &mut pong).unwrap();
+    sock.handle_disco(msg, alt_ep, None).await.unwrap();
+
+    {
+        let a2d = sock.addr_to_disco.lock().unwrap();
+        assert!(
+            !a2d.contains_key(&cmm_ep),
+            "cross-source Pong must not bind unverified CallMeMaybe target address"
+        );
+        assert!(
+            !a2d.contains_key(&alt_ep),
+            "cross-source Pong source must not be attributed into addr_to_disco"
+        );
+    }
+
+    // 2. Victim-owned netmap target: attacker's cross-source Pong must never hijack `cmm_ep`.
+    let victim_pub = DiscoPrivateKey::random().public_key();
+    sock.set_netmap_endpoints(victim_pub, [cmm_ep]);
+    let tx_id2: disco::TxId = rand::random();
+    sock.paths
+        .lock()
+        .unwrap()
+        .entry(peer_pub)
+        .or_default()
+        .note_ping_sent_tracked(tx_id2, cmm_ep, Instant::now(), true);
+    let mut pong2 = disco::seal_pong(&peer_disco, &our_disco.public_key(), tx_id2, alt_ep).unwrap();
+    let msg2 = disco::open(&our_disco, &mut pong2).unwrap();
+    sock.handle_disco(msg2, alt_ep, None).await.unwrap();
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&cmm_ep),
+        Some(&victim_pub),
+        "cross-source Pong must not hijack victim's netmap-owned addr_to_disco entry"
     );
 }

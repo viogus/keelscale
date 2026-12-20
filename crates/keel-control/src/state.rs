@@ -19,31 +19,26 @@ use tokio::sync::{Notify, mpsc, watch};
 use ts_keys::{MachinePublicKey, NodePublicKey};
 
 use super::{
-    manifest::{
-        MAX_SAFE_ENTITY_ID, ValidatedManifest, is_invalid_tailnet_v6, is_reserved_tailnet_v4,
-        parse_sha256_hex, validate_non_exit_route,
-    },
-    persist::{
-        PersistedControlState, PersistedDynamicNode, load_persisted_state, save_persisted_state,
-    },
+    manifest::{MAX_SAFE_ENTITY_ID, ValidatedManifest, validate_non_exit_route},
+    persist::{PersistedControlState, load_persisted_state, save_persisted_state},
     policy::{CompiledTailnetPolicy, PolicyNode, compile_policy},
     state_helpers::{
-        FastMapOutcome, FastRegisterOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES,
-        MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS,
-        allocate_dynamic_ipv4, allocate_dynamic_ipv6, allocate_next_node_id,
-        apply_hostinfo_to_record, assert_invariants_inner, bootstrap_key_allows_node_key,
-        bootstrap_principal_matches_record, build_map_response_checked_inner,
-        build_persisted_state, build_persisted_state_from_nodes,
+        FastMapOutcome, FastRegisterOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES, NodeRecord,
+        UNSTREAMED_EPHEMERAL_TTL_SECS, allocate_dynamic_ipv4, allocate_dynamic_ipv6,
+        allocate_next_node_id, apply_hostinfo_to_record, assert_invariants_inner,
+        bootstrap_key_allows_node_key, bootstrap_principal_matches_record,
+        build_map_response_checked_inner, build_persisted_state, build_persisted_state_from_nodes,
         build_persisted_state_with_override, bump_revision, bump_revision_for_node,
         check_dyn_active_quotas, check_dyn_active_quotas_excluding_stale,
         check_or_select_bk_retained_eviction, clear_ha_probe_state, commit_cand_onto_live,
         commit_map_fields_onto_live, elect_primary_routes, evict_stream_signal,
-        filter_advertised_routes_for_record, match_bootstrap_key_digest,
-        reap_and_sync_unstreamed_ephemerals, recompute_derived, record_ha_pong_inner,
-        remaining_dyn_route_budget, resolve_wire_user, select_expired_dyn_eviction,
-        sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
-        try_open_map_session_fast, try_register_existing_fast, unique_node_name,
-        update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
+        filter_advertised_routes_for_record, has_active_authorized_machine_inner,
+        match_bootstrap_key_digest, reap_and_sync_unstreamed_ephemerals, recompute_derived,
+        record_ha_pong_inner, remaining_dyn_route_budget, resolve_wire_user,
+        restore_persisted_dynamic_nodes, select_expired_dyn_eviction, sha256_auth_secret,
+        tick_ha_probes_inner, try_apply_map_update_fast, try_open_map_session_fast,
+        try_register_existing_fast, unique_node_name, update_record_from_map_req,
+        validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -194,7 +189,7 @@ impl ControlState {
                 loaded_state
                     .as_ref()
                     .and_then(|ps| ps.static_machine_bindings.get(&sn.node_key).copied())
-                    .filter(|mk| mk.to_bytes().iter().any(|&b| b != 0))
+                    .filter(|mk| ts_keys::is_contributory_x25519_public(&mk.to_bytes()))
             });
             let rec = NodeRecord {
                 id: sn.id,
@@ -234,140 +229,17 @@ impl ControlState {
         }
 
         if let Some(ref ps) = loaded_state {
-            let active_bk_by_digest: HashMap<[u8; 32], &super::manifest::ResolvedBootstrapKey> =
-                manifest_arc
-                    .bootstrap_keys
-                    .iter()
-                    .map(|bk| (bk.digest, bk))
-                    .collect();
-            let mut next_id = nodes
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let mut restored_dynamic = 0usize;
-            let mut total_dyn_routes = 0usize;
-
-            // Prioritize active (`!expired`) dynamic nodes ahead of `expired` ones so expired
-            // records can never crowd out active nodes if a file approaches `MAX_DYNAMIC_NODES`.
-            let mut ordered_pd: Vec<&PersistedDynamicNode> = ps
-                .dynamic_nodes
-                .iter()
-                .filter(|pd| !pd.expired)
-                .chain(ps.dynamic_nodes.iter().filter(|pd| pd.expired))
-                .collect();
-            ordered_pd.sort_by_key(|pd| (pd.expired, pd.id));
-
-            for pd in ordered_pd {
-                if restored_dynamic >= MAX_DYNAMIC_NODES {
-                    break;
-                }
-                if pd.node_key.to_bytes().iter().all(|&b| b == 0)
-                    || pd.machine_key.to_bytes().iter().all(|&b| b == 0)
-                {
-                    continue;
-                }
-                let Ok(digest) = parse_sha256_hex(&pd.bootstrap_key_sha256) else {
-                    continue;
-                };
-                let Some(bk) = active_bk_by_digest.get(&digest) else {
-                    continue;
-                };
-                if bk.ephemeral || !bootstrap_key_allows_node_key(bk, pd.node_key) {
-                    continue;
-                }
-                if key_to_id.contains_key(&pd.node_key)
-                    || is_reserved_tailnet_v4(pd.ipv4)
-                    || used_v4.contains(&pd.ipv4)
-                    || !manifest_arc.raw.ipv4_pool.trunc().contains(&pd.ipv4)
-                    || pd.ipv6.is_some_and(|v6| {
-                        is_invalid_tailnet_v6(v6)
-                            || used_v6.contains(&v6)
-                            || manifest_arc
-                                .raw
-                                .ipv6_pool
-                                .is_some_and(|pool6| !pool6.trunc().contains(&v6))
-                    })
-                {
-                    continue;
-                }
-
-                let id = if (1..=MAX_SAFE_ENTITY_ID).contains(&pd.id) && !nodes.contains_key(&pd.id)
-                {
-                    next_id = next_id.max(pd.id.saturating_add(1));
-                    pd.id
-                } else {
-                    while nodes.contains_key(&next_id) {
-                        let Some(bumped) =
-                            next_id.checked_add(1).filter(|&v| v <= MAX_SAFE_ENTITY_ID)
-                        else {
-                            break;
-                        };
-                        next_id = bumped;
-                    }
-                    if !(1..=MAX_SAFE_ENTITY_ID).contains(&next_id) || nodes.contains_key(&next_id)
-                    {
-                        continue;
-                    }
-                    let assigned = next_id;
-                    next_id = next_id.saturating_add(1);
-                    assigned
-                };
-                let name = unique_node_name(&pd.name, &used_names, id);
-                let disco_key = pd
-                    .disco_key
-                    .filter(|dk| dk.to_bytes().iter().any(|&b| b != 0));
-                let home_derp = pd.home_derp.filter(|&r| r > 0);
-                let mut rec = NodeRecord {
-                    id,
-                    is_static: false,
-                    allow_tofu: false,
-                    ephemeral: false,
-                    bootstrap_key_digest: Some(digest),
-                    name: name.clone(),
-                    user_id: bk.user_id,
-                    node_key: pd.node_key,
-                    pinned_machine_key: None,
-                    bound_machine_key: Some(pd.machine_key),
-                    disco_key,
-                    ipv4: pd.ipv4,
-                    ipv6: pd.ipv6,
-                    tags: bk.tags.clone(),
-                    static_approved_routes: bk.auto_approve_routes.clone(),
-                    advertised_routes: Vec::new(),
-                    has_reported_hostinfo: false,
-                    hostinfo: WireHostInfo::default(),
-                    endpoints: Vec::new(),
-                    home_derp,
-                    cap: if pd.cap > 0 { pd.cap } else { DEFAULT_NODE_CAP },
-                    created: pd.created,
-                    last_seen: pd.last_seen,
-                    active_stream_ids: BTreeSet::new(),
-                    persist_in_flight: false,
-                    expired: pd.expired,
-                };
-                let rem_approved =
-                    MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
-                let clean_routes = filter_advertised_routes_for_record(
-                    &rec,
-                    pd.advertised_routes.iter().copied(),
-                    &manifest_arc,
-                    rem_approved,
-                );
-                rec.has_reported_hostinfo = !clean_routes.is_empty();
-                rec.advertised_routes = clean_routes.clone();
-                rec.hostinfo.routable_ips = clean_routes;
-                total_dyn_routes += rec.candidate_approved_routes(&manifest_arc).len();
-                used_v4.insert(rec.ipv4);
-                if let Some(v6) = rec.ipv6 {
-                    used_v6.insert(v6);
-                }
-                used_names.insert(name);
-                key_to_id.insert(rec.node_key, rec.id);
-                nodes.insert(rec.id, rec);
-                restored_dynamic += 1;
-            }
+            restore_persisted_dynamic_nodes(
+                ps,
+                &manifest_arc,
+                &mut nodes,
+                &mut key_to_id,
+                &mut used_v4,
+                &mut used_v6,
+                &mut used_names,
+                MAX_DYNAMIC_NODES,
+                DEFAULT_NODE_CAP,
+            );
         }
 
         let mut inner = InnerState {
@@ -2475,6 +2347,12 @@ impl ControlState {
             caller_machine_key,
             caller_ip,
         )
+    }
+
+    /// Whether `mk` still backs an authorized static manifest entry or non-expired dynamic node
+    /// (`[H-04]`).
+    pub fn has_active_authorized_machine(&self, mk: &MachinePublicKey) -> bool {
+        has_active_authorized_machine_inner(&self.lock_inner(), mk)
     }
 
     /// Verify internal `nodes <-> key_to_id` bijection and IPv4 uniqueness invariants (used by

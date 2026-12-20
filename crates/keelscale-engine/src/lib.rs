@@ -455,7 +455,9 @@ impl Device {
     /// caller's system resolver remains responsible for them. IPv6 is intentionally not resolved —
     /// this fork operates IPv4-only on the tailnet.
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
-        if let Some(peer) = self.peer_by_name(name).await? {
+        if let Some(peer) = self.peer_by_name(name).await?
+            && !peer.expired
+        {
             let ip = peer.tailnet_address.ipv4.addr();
             return Ok((!ip.is_unspecified()).then_some(ip));
         }
@@ -753,7 +755,10 @@ impl Device {
                     .ask(ts_runtime::peer_tracker::PeerByName { name: name.clone() })
                     .await
                     .map_err(ts_runtime::Error::from)?;
-                if let Some(peer) = peer {
+                if let Some(peer) = peer
+                    && !peer.expired
+                    && !peer.unsigned_peer_api_only
+                {
                     let ip = peer.tailnet_address.ipv4.addr();
                     return Ok((!ip.is_unspecified()).then_some(ip));
                 }

@@ -45,6 +45,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
     global_inflight: Option<Arc<Semaphore>>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live_flows: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    accepted_flows: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     let listen_addr = std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
@@ -58,6 +59,9 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
 
     loop {
         let overlay = listener.accept().await?;
+        if let Some(ref cnt) = accepted_flows {
+            cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Acquire a slot up front; if none is free we are at capacity, so drop the flow rather
         // than spawn an unbounded task. Dropping is fail-closed: it never direct-dials.
         let Ok(permit) = inflight.clone().try_acquire_owned() else {
@@ -255,7 +259,7 @@ mod tests {
             let d = dialer.clone();
             let g = global.clone();
             tokio::spawn(async move {
-                let _ = run_tcp_port(ch, port, rx, d, Some(g), None, None).await;
+                let _ = run_tcp_port(ch, port, rx, d, Some(g), None, None, None).await;
             });
         }
 

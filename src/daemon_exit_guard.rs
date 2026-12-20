@@ -134,6 +134,80 @@ pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedP
     }
 }
 
+/// Pre-pin `/etc/resolv.conf` and OpenWrt `keelscale-standby.conf` before `HostGuard::drop`
+/// tears down transient per-interface DNS, closing the multi-second cleartext leak window (`[H-12]`).
+pub(crate) fn pre_pin_standby_dns_before_teardown(
+    args: &DaemonArgs,
+    prefs: Option<&PersistedPrefs>,
+) {
+    let keep_standby_dns = cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && prefs.is_some_and(|p| p.accept_dns && standby_exit_host_routes(args, p).is_some());
+    if keep_standby_dns && let Err(err) = crate::resolv::apply_standby_exit_dns(&args.state_dir) {
+        tracing::warn!(error = %err, "pre-pinning standby exit resolv.conf before teardown failed");
+    }
+}
+
+/// Reconcile standby DNS after `ensure_standby(next_prefs)` fails, preserving DNS pin if a
+/// fail-closed kernel kill-switch remains active for either `prev_prefs` or `next_prefs` (`[H-12]`).
+pub(crate) fn reconcile_dns_after_ensure_error(
+    exit_guard: &DaemonExitGuard,
+    args: &DaemonArgs,
+    prev_prefs: &PersistedPrefs,
+    next_prefs: &PersistedPrefs,
+) {
+    if exit_guard.has_active_killswitch() {
+        let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
+            prev_prefs
+        } else {
+            next_prefs
+        };
+        reconcile_standby_dns(args, Some(dns_prefs));
+    } else {
+        reconcile_standby_dns(args, None);
+    }
+}
+
+/// Roll back offline standby exit guard + DNS to `prev_prefs`, keeping standby DNS pinned if a
+/// stuck kernel kill-switch from `next_prefs` remains active (`[H-12]`).
+pub(crate) fn rollback_offline_standby(
+    exit_guard: &DaemonExitGuard,
+    args: &DaemonArgs,
+    prev_prefs: &PersistedPrefs,
+    next_prefs: &PersistedPrefs,
+) {
+    drop(arm_standby_and_reconcile_dns(exit_guard, args, prev_prefs));
+    if exit_guard.has_active_killswitch() && standby_exit_host_routes(args, prev_prefs).is_none() {
+        reconcile_standby_dns(args, Some(next_prefs));
+    }
+}
+
+/// Compute the standby exit-guard preferences to keep armed after a startup abort (`[H-12]`).
+pub(crate) fn standby_prefs_after_abort(
+    args: &DaemonArgs,
+    persisted: &PersistedPrefs,
+    shutting_down: bool,
+    auto_cancelled: bool,
+    env_auto_boot_active: bool,
+) -> Option<PersistedPrefs> {
+    let mut out = persisted.clone();
+    if shutting_down {
+        if !auto_cancelled
+            && out.has_logged_in
+            && out.want_running
+            && standby_exit_host_routes(args, &out).is_some()
+        {
+            Some(out)
+        } else {
+            None
+        }
+    } else {
+        if env_auto_boot_active {
+            out.want_running = true;
+        }
+        Some(out)
+    }
+}
+
 /// Arm the standby exit-node kill-switch BEFORE pinning standby DNS, and restore DNS on error
 /// unless a fail-closed kill-switch remains active (`[H-10]`).
 pub(crate) fn arm_standby_and_reconcile_dns(

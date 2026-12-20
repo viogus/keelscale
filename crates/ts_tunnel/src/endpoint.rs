@@ -1209,11 +1209,12 @@ struct EndpointState {
     /// Rate limiter for replayed unattributed (`from == None`) initiation DH attempts (`[H-10]`).
     unattributed_replay_init_mt: u32,
     unattributed_replay_init_refill: Option<Instant>,
-    /// Ring buffer of the last 512 accepted initiation `mac1` tags to drop exact replays pre-DH
-    /// without charging either the victim's or the origin's rate buckets (`[H-10]`, `[M-08]`).
-    recent_init_mac1s: Box<[[u8; 16]; 512]>,
-    recent_init_mac1_pos: usize,
-    recent_init_mac1_len: usize,
+    /// Ring buffer of the last 512 accepted initiation BLAKE2s digests covering
+    /// `(my_pub, ephemeral_pub, static_pub_sealed, timestamp_sealed)` — excluding malleable
+    /// `sender_id` so exact replays with mutated `sender_id` are dropped pre-DH (`[H-06]`).
+    recent_init_digests: Box<[[u8; 16]; 512]>,
+    recent_init_digest_pos: usize,
+    recent_init_digest_len: usize,
     ids: IdMap,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
@@ -1265,18 +1266,38 @@ impl EndpointState {
         self.unattributed_replay_init_mt = self.unattributed_replay_init_mt.saturating_sub(1_000);
     }
 
-    fn seen_init_mac1(&self, mac1: &[u8; 16]) -> bool {
-        self.recent_init_mac1s[..self.recent_init_mac1_len].contains(mac1)
+    fn init_replay_digest(&self, init: &crate::messages::HandshakeInitiation) -> [u8; 16] {
+        use blake2::{Blake2s256, Digest};
+        let mut h = Blake2s256::new();
+        h.update(b"keelscale-wg-init-replay-v1");
+        h.update(self.my_key.public.as_bytes());
+        h.update(init.ephemeral_pub);
+        h.update(init.static_pub_sealed);
+        h.update(init.timestamp_sealed);
+        let full = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
     }
 
-    fn record_init_mac1(&mut self, mac1: [u8; 16]) {
-        if self.seen_init_mac1(&mac1) {
+    fn seen_init_digest(&self, digest: &[u8; 16]) -> bool {
+        self.recent_init_digests[..self.recent_init_digest_len].contains(digest)
+    }
+
+    fn record_init_digest(&mut self, digest: [u8; 16]) {
+        if self.seen_init_digest(&digest) {
             return;
         }
-        self.recent_init_mac1s[self.recent_init_mac1_pos] = mac1;
-        self.recent_init_mac1_pos = (self.recent_init_mac1_pos + 1) % self.recent_init_mac1s.len();
-        self.recent_init_mac1_len =
-            (self.recent_init_mac1_len + 1).min(self.recent_init_mac1s.len());
+        self.recent_init_digests[self.recent_init_digest_pos] = digest;
+        self.recent_init_digest_pos =
+            (self.recent_init_digest_pos + 1) % self.recent_init_digests.len();
+        self.recent_init_digest_len =
+            (self.recent_init_digest_len + 1).min(self.recent_init_digests.len());
+    }
+
+    fn clear_init_digests(&mut self) {
+        self.recent_init_digest_pos = 0;
+        self.recent_init_digest_len = 0;
     }
 }
 
@@ -1301,9 +1322,9 @@ impl Endpoint {
                 unattributed_init_refill: None,
                 unattributed_replay_init_mt: 16_000,
                 unattributed_replay_init_refill: None,
-                recent_init_mac1s: Box::new([[0u8; 16]; 512]),
-                recent_init_mac1_pos: 0,
-                recent_init_mac1_len: 0,
+                recent_init_digests: Box::new([[0u8; 16]; 512]),
+                recent_init_digest_pos: 0,
+                recent_init_digest_len: 0,
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
@@ -1336,6 +1357,7 @@ impl Endpoint {
         self.state.my_cookie = MACReceiver::new(&my_key.public);
         self.state.cookies = CookieGenerator::new(&my_key.public);
         self.state.my_key = my_key;
+        self.state.clear_init_digests();
         for peer in self.peers.values_mut() {
             peer.static_shared =
                 compute_static_shared(&self.state.my_key.private, &peer.config.key);
@@ -1608,15 +1630,21 @@ impl Endpoint {
                 tracing::trace!("dropping handshake initiation with an invalid mac1");
                 continue;
             }
-            if self.state.seen_init_mac1(&init.mac1) {
-                tracing::trace!("dropping replayed handshake initiation matching recent mac1");
+            let digest = self.state.init_replay_digest(init);
+            if self.state.seen_init_digest(&digest) {
+                tracing::trace!("dropping replayed handshake initiation matching recent digest");
                 continue;
             }
             if handshakes_processed >= MAX_HANDSHAKES_PER_RECV_BATCH {
                 continue;
             }
-            handshakes_processed += 1;
-            self.process_one_handshake(from, packet, &mut ret);
+            self.process_one_handshake(
+                from,
+                packet,
+                &mut handshakes_processed,
+                MAX_HANDSHAKES_PER_RECV_BATCH,
+                &mut ret,
+            );
         }
 
         match packets_by_session {
@@ -1737,6 +1765,11 @@ impl Endpoint {
         packet: &HandshakeResponse,
         out: &mut RecvResult,
     ) {
+        if let Some(origin_id) = from
+            && !self.peers.contains_key(&origin_id)
+        {
+            return;
+        }
         if !self.state.my_cookie.verify_macs(packet.as_bytes()) {
             tracing::trace!("dropping handshake response with an invalid mac1");
             return;
@@ -1752,7 +1785,6 @@ impl Endpoint {
         if *handshakes_processed >= max_handshakes {
             return;
         }
-        *handshakes_processed += 1;
         let now = Instant::now();
         let under_load = self.state.load.record_initiation(now);
         let mut verified_mac2 = false;
@@ -1837,6 +1869,7 @@ impl Endpoint {
             }
         }
 
+        *handshakes_processed += 1;
         let completed = self
             .peers
             .get_mut(&target_peer_id)
@@ -1859,8 +1892,15 @@ impl Endpoint {
         &mut self,
         from: Option<PeerId>,
         packet: PacketMut,
+        handshakes_processed: &mut usize,
+        max_handshakes: usize,
         out: &mut RecvResult,
     ) -> bool {
+        if let Some(origin_id) = from
+            && !self.peers.contains_key(&origin_id)
+        {
+            return false;
+        }
         let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
             tracing::debug!("message parsing failed");
             return false;
@@ -1872,8 +1912,12 @@ impl Endpoint {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
             return false;
         }
-        if self.state.seen_init_mac1(&init.mac1) {
-            tracing::trace!("dropping replayed handshake initiation matching recent mac1");
+        let init_digest = self.state.init_replay_digest(init);
+        if self.state.seen_init_digest(&init_digest) {
+            tracing::trace!("dropping replayed handshake initiation matching recent digest");
+            return false;
+        }
+        if *handshakes_processed >= max_handshakes {
             return false;
         }
         let now = Instant::now();
@@ -1958,6 +2002,9 @@ impl Endpoint {
             }
         }
 
+        // Count against `MAX_HANDSHAKES_PER_RECV_BATCH` only once pre-DH cookie/token gates pass
+        // and we actually execute X25519 DH (`[M-06]`).
+        *handshakes_processed += 1;
         let ids = &self.state.ids;
         let peers = &mut self.peers;
         let handshake = match ReceivedHandshake::new_checked_result(
@@ -1982,9 +2029,20 @@ impl Endpoint {
         ) {
             Ok(hs) => hs,
             Err(HandshakeParseError::PeerThrottled) => {
-                // Authentic peer throttled pre-`ss`: record `mac1` so exact replays cannot re-burn
-                // ephemeral DH, without debiting `origin`'s `bad_init` bucket (`[M-08]`).
-                self.state.record_init_mac1(init.mac1);
+                // Authentic peer throttled pre-`ss`: record initiation digest AND debit the
+                // origin's `replay_init` bucket so fresh-ephemeral replays cannot burn unbounded
+                // `es` X25519 DH CPU (`[H-06]`).
+                self.state.record_init_digest(init_digest);
+                match from {
+                    Some(origin_id) => {
+                        if let Some(origin) = self.peers.get_mut(&origin_id) {
+                            origin.take_replay_init_token(verified_mac2);
+                        }
+                    }
+                    None => {
+                        self.state.take_unattributed_replay_init_token();
+                    }
+                }
                 tracing::trace!("peer throttled pre-ss-DH");
                 return true;
             }
@@ -2003,7 +2061,7 @@ impl Endpoint {
                 return true;
             }
         };
-        self.state.record_init_mac1(init.mac1);
+        self.state.record_init_digest(init_digest);
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
             tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");

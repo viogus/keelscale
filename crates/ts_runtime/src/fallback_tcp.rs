@@ -103,6 +103,9 @@ struct PortEntry {
     owner_src: Ipv4Addr,
     /// Live accepted flows currently served on this port (prevents idle reap while busy).
     live_flows: Arc<AtomicUsize>,
+    /// Monotonic count of completed TCP accepts on this port (`[M-11]`).
+    accepted_flows: Arc<std::sync::atomic::AtomicU64>,
+    last_accepted_flows: u64,
     /// Aborts the listener task on eviction / observer drop.
     handle: tokio::task::AbortHandle,
     /// Last time an accepted flow was active on this port (never refreshed by bare SYNs).
@@ -291,8 +294,13 @@ async fn run_observer(
                 let global_inflight = global_inflight.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
                 let task_live = Arc::clone(&live_flows);
+                let accepted_flows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let task_accepted = Arc::clone(&accepted_flows);
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = run_port(channel, port, inner, global_inflight, task_live).await {
+                    if let Err(e) =
+                        run_port(channel, port, inner, global_inflight, task_live, task_accepted)
+                            .await
+                    {
                         tracing::warn!(%port, error = %e, "fallback-tcp listener exited");
                     }
                     let _ = exit_tx.try_send((port, generation));
@@ -305,6 +313,8 @@ async fn run_observer(
                         generation,
                         owner_src: src_ip,
                         live_flows,
+                        accepted_flows,
+                        last_accepted_flows: 0,
                         handle,
                         last: Instant::now(),
                     },
@@ -325,7 +335,10 @@ async fn run_observer(
                 let now = Instant::now();
                 let before = ports.len();
                 ports.retain(|_, e| {
-                    if e.live_flows.load(Ordering::Acquire) > 0 {
+                    let cur_acc = e.accepted_flows.load(Ordering::Acquire);
+                    if e.live_flows.load(Ordering::Acquire) > 0 || cur_acc != e.last_accepted_flows
+                    {
+                        e.last_accepted_flows = cur_acc;
                         e.last = now;
                         return true;
                     }
@@ -355,6 +368,7 @@ async fn run_port(
     inner: Arc<Mutex<Inner>>,
     global_inflight: Arc<Semaphore>,
     live_flows: Arc<AtomicUsize>,
+    accepted_flows: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(), netstack::netcore::Error> {
     let listen_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
@@ -364,6 +378,7 @@ async fn run_port(
 
     loop {
         let overlay = listener.accept().await?;
+        accepted_flows.fetch_add(1, Ordering::Release);
         let Ok(permit) = inflight.clone().try_acquire_owned() else {
             tracing::warn!(
                 %port,

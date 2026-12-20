@@ -114,6 +114,12 @@ impl RelayAllocState {
         self.attempts_by_target
             .retain(|_, w| now.saturating_duration_since(w.window_start) < attempt_ttl);
     }
+
+    pub(super) fn clear(&mut self) {
+        self.pending_by_gen.clear();
+        self.attempts_by_target.clear();
+        self.ready_via.clear();
+    }
 }
 
 fn collect_usable_non_loopback_ips(
@@ -161,17 +167,20 @@ impl MagicSock {
     pub fn set_relay_server(&self, server: Option<Arc<UdpRelayServer>>) {
         if let Some(srv) = &server {
             srv.set_allow_private_addrs(self.allow_private_relay_addrs());
+            srv.set_only_tcp_443(self.only_tcp_443());
             let iface_src = Arc::clone(&self.interface_addrs);
             let reflexive_src = Arc::clone(&self.reflexive);
-            let initial_portmapped = lock(&self.portmapped).map(|(sa, _)| sa.ip());
+            let portmapped_src = Arc::clone(&self.portmapped);
             srv.ensure_local_self_ips(Arc::new(move || {
                 let mut extra: Vec<IpAddr> = lock(&reflexive_src)
                     .addrs()
                     .into_iter()
                     .map(|sa| sa.ip())
                     .collect();
-                if let Some(pm_ip) = initial_portmapped {
-                    extra.push(pm_ip);
+                if let Some((sa, exp)) = *lock(&portmapped_src)
+                    && Instant::now() < exp
+                {
+                    extra.push(sa.ip());
                 }
                 collect_usable_non_loopback_ips(&iface_src, &extra)
             }));
@@ -666,6 +675,9 @@ impl MagicSock {
         generation: u32,
         src: DerpSource,
     ) -> RelayedDisco {
+        if self.only_tcp_443() {
+            return RelayedDisco::Consumed;
+        }
         if !self.derp_sender_is_relay_capable(&src.node_key)
             || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
             || !self.allow_derp_peer_signal(sender, 3)
@@ -718,6 +730,9 @@ impl MagicSock {
         endpoint: RelayServerEndpoint,
         src: DerpSource,
     ) {
+        if self.only_tcp_443() {
+            return;
+        }
         if !self.derp_sender_is_relay_capable(&src.node_key)
             || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
             || !self.allow_derp_peer_signal(sender, 2)

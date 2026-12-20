@@ -1147,3 +1147,120 @@ fn ipc_request_timeout_gives_up_and_set_165s_budget() {
         Duration::from_secs(60)
     );
 }
+
+#[tokio::test]
+async fn c01_ensure_socket_available_unlinks_stale_socket_and_rejects_live_listener() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ks_c01_{}_{}", std::process::id(), nanos % 10_000));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = dir.join("keelscaled.sock");
+
+    // Active keelscaled answering `IpcRequest::Version` must be refused.
+    let live = UnixListener::bind(&sock).unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = live.accept().await {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+            let (r, mut w) = stream.into_split();
+            let mut br = tokio::io::BufReader::new(r);
+            let mut line = String::new();
+            drop(br.read_line(&mut line).await);
+            let resp =
+                crate::ipc::IpcResponse::Ok(Box::new(crate::ipc::ResponsePayload::Version {
+                    version: "0.9.2".to_string(),
+                    pid: std::process::id(),
+                    uptime_secs: 1,
+                }));
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            drop(w.write_all(out.as_bytes()).await);
+        }
+    });
+    let live_err = ensure_socket_available(&sock).await.unwrap_err();
+    assert!(
+        live_err.contains("already active"),
+        "expected already active error, got: {live_err}"
+    );
+    srv.await.unwrap();
+
+    // After the listener exits, the stale S_IFSOCK inode remains on disk; recovery must unlink it.
+    assert!(sock.exists());
+    ensure_socket_available(&sock)
+        .await
+        .expect("stale Unix socket must be unlinked instead of failing ancestor check");
+    assert!(!sock.exists());
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
+    let unit_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/init/keelscaled.service"
+    );
+    let unit = std::fs::read_to_string(unit_path).unwrap();
+    let line = unit
+        .lines()
+        .find(|l| l.starts_with("ExecStopPost="))
+        .expect("ExecStopPost line missing");
+    let raw = line
+        .strip_prefix("ExecStopPost=/bin/sh -c '")
+        .and_then(|s| s.strip_suffix('\''))
+        .expect("unexpected ExecStopPost format");
+    // Simulate systemd EXTRACT_CUNESCAPE (`\" -> "`, `$$ -> $`).
+    let unescaped = raw.replace("\\\"", "\"").replace("$$", "$");
+    assert!(
+        !unescaped.contains("\\\""),
+        "ExecStopPost must not contain escaped quotes that systemd strips"
+    );
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ks_h01_{}_{}", std::process::id(), nanos % 10_000));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let patched = unescaped
+        .replace(
+            "/var/lib/keelscale/state.json",
+            &state_path.display().to_string(),
+        )
+        .replace("/usr/local/bin/keelscaled", "/usr/bin/false");
+
+    // Case (a): exit-node standby JSON exits 0 without calling cleanup-net or ip.
+    std::fs::write(
+        &state_path,
+        r#"{"want_running":true,"exit_node":"100.64.0.2"}"#,
+    )
+    .unwrap();
+    let out_standby = std::process::Command::new("/bin/sh")
+        .args(["-c", &patched])
+        .output()
+        .unwrap();
+    assert!(
+        out_standby.status.success(),
+        "standby ExecStopPost failed: {}",
+        String::from_utf8_lossy(&out_standby.stderr)
+    );
+
+    // Case (b): non-exit JSON runs through cleanly without syntax errors.
+    std::fs::write(&state_path, r#"{"want_running":false,"exit_node":null}"#).unwrap();
+    let out_down = std::process::Command::new("/bin/sh")
+        .args(["-c", &patched])
+        .output()
+        .unwrap();
+    assert!(
+        out_down.status.success(),
+        "non-exit ExecStopPost failed: {}",
+        String::from_utf8_lossy(&out_down.stderr)
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}

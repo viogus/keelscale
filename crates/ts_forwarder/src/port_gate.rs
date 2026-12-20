@@ -317,14 +317,7 @@ impl PortGate {
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
-            State::Open => {
-                // Only UDP refreshes idle TTL from ingress; active TCP flows are already kept
-                // alive via `busy(Proto::Tcp, port)` so bare SYNs cannot pin ports open (`[M-10]`).
-                if initiating && proto == Proto::Udp {
-                    slot.last = now;
-                }
-                inner.pass(packet, admit)
-            }
+            State::Open => inner.pass(packet, admit),
             State::Opening if initiating => inner.hold(proto, port, src_ip, packet),
             State::Closing if initiating => {
                 if inner.active_by_src.get(&src_ip).copied().unwrap_or(0) >= per_src_cap {
@@ -485,7 +478,13 @@ impl PortGate {
                 let port = port as u16;
                 let age = now.saturating_sub(slot.last);
                 match slot.state {
-                    State::Open if age >= idle && !busy(proto, port) => {}
+                    State::Open if busy(proto, port) => {
+                        // Refresh idle timestamp whenever a flow or accepted/forwarded counter
+                        // proved genuine activity since the last sweep (`[M-11]`).
+                        slot.last = now;
+                        continue;
+                    }
+                    State::Open if age >= idle => {}
                     State::Opening if age >= open_timeout => stale_opening.push((proto, port)),
                     _ => continue,
                 }

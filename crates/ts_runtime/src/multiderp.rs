@@ -636,7 +636,7 @@ impl Multiderp {
     pub async fn send_disco(&mut self, peer: NodePublicKey, region: RegionId, frame: Vec<u8>) {
         let admitted = {
             let db = poisoned_read(&self.peer_db);
-            db.as_ref().is_none_or(|d| {
+            db.as_ref().is_some_and(|d| {
                 d.get(&peer)
                     .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
             })

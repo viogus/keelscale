@@ -62,8 +62,13 @@ pub(crate) fn parse_authorized_keys(
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     let mut keys = HashSet::new();
+    let mut saw_empty_sentinel = false;
     for (idx, line) in body.lines().enumerate() {
         let line_no = idx + 1;
+        if line.trim() == "# keel-control-empty-allowlist" {
+            saw_empty_sentinel = true;
+            continue;
+        }
         let token = line.split('#').next().unwrap_or("").trim();
         if token.is_empty() {
             continue;
@@ -96,7 +101,7 @@ pub(crate) fn parse_authorized_keys(
             keys.insert(key);
         }
     }
-    if keys.is_empty() {
+    if keys.is_empty() && !saw_empty_sentinel {
         return Err(DerperError::Policy(format!(
             "authorized keys file {} contains no node public keys",
             path.display()

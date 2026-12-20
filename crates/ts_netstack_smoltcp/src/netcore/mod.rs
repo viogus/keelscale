@@ -123,6 +123,7 @@ pub struct Netstack {
     pending_tcp_closes: BTreeMap<SocketId, smoltcp::time::Instant>,
     /// Aborted TCP sockets kept in `socket_set` until one egress pass transmits RST (`[M-06]`).
     aborted_tcp_reap: Vec<SocketId>,
+    tx_backpressured: bool,
     last_now: smoltcp::time::Instant,
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
     connecting_tcp_sockets: BTreeSet<SocketId>,
@@ -217,6 +218,7 @@ impl Netstack {
             orphan_sweep_armed: false,
             pending_tcp_closes: Default::default(),
             aborted_tcp_reap: Vec::new(),
+            tx_backpressured: false,
             last_now: now,
             connecting_tcp_sockets: Default::default(),
             tcp_listeners: Default::default(),
@@ -472,11 +474,14 @@ impl Netstack {
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
         self.last_now = now;
-        if !self.aborted_tcp_reap.is_empty() {
+        if !self.aborted_tcp_reap.is_empty() && !self.tx_backpressured {
             return Some(now);
         }
         let socket_deadline = self.iface.poll_at(now, &self.socket_set);
         let mut deadline = socket_deadline;
+        if self.tx_backpressured && deadline.is_some_and(|d| d <= now) {
+            deadline = Some(now + smoltcp::time::Duration::from_millis(1));
+        }
         if self.tcp_socket_count > 0 && self.orphan_sweep_armed {
             deadline =
                 Some(deadline.map_or(self.next_orphan_sweep, |d| d.min(self.next_orphan_sweep)));
@@ -847,7 +852,7 @@ impl Netstack {
             self.socket_set
                 .get_mut::<smoltcp::socket::tcp::Socket>(handle.slot)
                 .abort();
-            self.queue_pending_tcp_close(handle);
+            self.defer_aborted_tcp_reap(handle);
         }
     }
 
@@ -1077,7 +1082,15 @@ impl Netstack {
         now: smoltcp::time::Instant,
         mut dev: Pin<&mut (impl AsyncWakeDevice + smoltcp::phy::Device + Unpin)>,
     ) -> Poll<bool> {
-        core::task::ready!(dev.as_mut().poll_tx(cx));
+        match dev.as_mut().poll_tx(cx) {
+            Poll::Ready(()) => {
+                self.tx_backpressured = false;
+            }
+            Poll::Pending => {
+                self.tx_backpressured = true;
+                return Poll::Pending;
+            }
+        }
         self.last_now = now;
         self.metrics.record(Metric::EgressPasses, 1);
 

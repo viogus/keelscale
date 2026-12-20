@@ -19,11 +19,11 @@ mod tsmp_disco_key_tests {
     use super::{peer_node, test_env};
 
     /// The key a peer advertises, and a second one for the re-advertise case.
-    const ADVERTISED: [u8; 32] = [0xa5u8; 32];
+    const ADVERTISED: [u8; 32] = [0x25u8; 32];
     const READVERTISED: [u8; 32] = [0x5au8; 32];
     /// The (staler) key control has for that same peer, and the one control eventually catches up
     /// to.
-    const FROM_CONTROL: [u8; 32] = [0xc0u8; 32];
+    const FROM_CONTROL: [u8; 32] = [0x40u8; 32];
     const CONTROL_CAUGHT_UP: [u8; 32] = [0x0cu8; 32];
 
     /// The node key of the single peer these tests use.
@@ -2265,4 +2265,71 @@ fn user_profile_best_label_prefers_login() {
         groups: Vec::new(),
     };
     assert_eq!(empty.best_label(), None);
+}
+
+#[tokio::test]
+async fn h05_peer_tracker_rejects_non_canonical_and_low_order_disco_keys() {
+    let mut tracker = PeerTracker::for_test(test_env());
+    let mut n = peer_node("canon-dk", [11u8; 32]);
+    let mut non_canon = ts_keys::DiscoPrivateKey::random().public_key().to_bytes();
+    non_canon[31] |= 0x80;
+    n.disco_key = Some(DiscoPublicKey::from(non_canon));
+    tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![n.clone()]), local_now());
+    let (peer_id, stored) = tracker
+        .peer_db
+        .get(&n.node_key)
+        .expect("signed peer stored");
+    assert!(
+        stored.disco_key.is_none(),
+        "non-canonical control disco_key must be rejected"
+    );
+
+    let mut p = [0xffu8; 32];
+    p[0] = 0xed;
+    p[31] = 0x7f;
+    assert!(
+        !tracker.learn_disco_key(peer_id, DiscoPublicKey::from(p)),
+        "TSMP learn_disco_key must reject >= 2^255 - 19 encoding"
+    );
+    assert!(
+        !tracker.learn_disco_key(peer_id, DiscoPublicKey::from([0u8; 32])),
+        "TSMP learn_disco_key must reject low-order zero key"
+    );
+}
+
+#[tokio::test]
+async fn h09_unsigned_peer_api_only_never_shadows_signed_peer_or_dns() {
+    let mut tracker = PeerTracker::for_test(test_env());
+    let signed = peer_node("victim", [21u8; 32]);
+    let mut spoof = signed.clone();
+    spoof.id = 2;
+    spoof.stable_id = StableNodeId("spoof-unsigned".to_string());
+    spoof.unsigned_peer_api_only = true;
+    tracker.apply_peer_update(
+        &ts_control::PeerUpdate::Full(vec![signed.clone(), spoof]),
+        local_now(),
+    );
+
+    let db = &tracker.peer_db;
+    let (_, by_nk) = db.get(&signed.node_key).expect("signed node_key lookup");
+    assert_eq!(by_nk.id, signed.id);
+    assert!(!by_nk.unsigned_peer_api_only);
+    let signed_v4 = IpAddr::V4(signed.tailnet_address.ipv4.addr());
+    let (_, by_ip) = db.get(&signed_v4).expect("signed ipv4 lookup");
+    assert_eq!(by_ip.id, signed.id);
+    let (_, by_name) = db.get(&"victim").expect("signed hostname lookup");
+    assert_eq!(by_name.id, signed.id);
+
+    // Unsigned-only peer alone must not enter PeerDb unique indices (so DnsView/routing skip it).
+    let mut tracker2 = PeerTracker::for_test(test_env());
+    let mut only_unsigned = peer_node("ghost", [22u8; 32]);
+    only_unsigned.unsigned_peer_api_only = true;
+    tracker2.apply_peer_update(
+        &ts_control::PeerUpdate::Full(vec![only_unsigned.clone()]),
+        local_now(),
+    );
+    assert!(tracker2.peer_db.get(&only_unsigned.node_key).is_none());
+    let ghost_v4 = IpAddr::V4(only_unsigned.tailnet_address.ipv4.addr());
+    assert!(tracker2.peer_db.get(&ghost_v4).is_none());
+    assert!(tracker2.peer_db.get(&"ghost").is_none());
 }

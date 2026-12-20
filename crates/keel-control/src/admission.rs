@@ -59,6 +59,11 @@ pub const MIN_STAGE_EVICT_GRACE: Duration = Duration::from_millis(1500);
 /// [`MIN_STAGE_EVICT_GRACE`]; slots from `/48`s at or above this threshold are evicted immediately
 /// without waiting for `MIN_STAGE_EVICT_GRACE`.
 pub const MAX_STAGE_SLOTS_PER_IPV6_SLASH48: usize = 32;
+/// Hard ceiling on live + cancelling slots held by a single IPv6 `/48` across `/64`s so rapid
+/// self-eviction cannot drain `hard_sem` headroom (`[M-03]`).
+pub const MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48: usize = MAX_STAGE_SLOTS_PER_IPV6_SLASH48 + 8;
+pub const MAX_AUTHED_BODY_DWELL_BUDGET_MS: u64 = 4_000;
+const AUTHED_BODY_DWELL_REFILL_MS_PER_SEC: u64 = 400;
 pub const MAX_UNAUTH_FAILURES_PER_CONN: u8 = 2;
 
 const MAX_TRACKED_IP_BUCKETS: usize = 4096;
@@ -368,6 +373,7 @@ struct EvictingPoolInner {
     slots: BTreeMap<u64, StageSlotEntry>,
     bucket_counts: HashMap<IpBucket, usize>,
     slash48_counts: HashMap<[u8; 6], usize>,
+    slash48_hard_counts: HashMap<[u8; 6], usize>,
     evicted_total: u64,
     last_warn: Option<Instant>,
 }
@@ -410,6 +416,7 @@ impl StageCancelRx {
 pub(crate) struct StageSlotGuard {
     pool: Arc<EvictingStagePool>,
     slot_id: u64,
+    slash48: Option<[u8; 6]>,
     _hard_permit: OwnedSemaphorePermit,
     _ip_guard: BucketGuard,
 }
@@ -421,6 +428,14 @@ impl Drop for StageSlotGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s48) = self.slash48
+            && let Some(cnt) = g.slash48_hard_counts.get_mut(&s48)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                g.slash48_hard_counts.remove(&s48);
+            }
+        }
         if let Some(removed) = g.slots.remove(&self.slot_id) {
             if let Some(cnt) = g.bucket_counts.get_mut(&removed.bucket) {
                 *cnt = cnt.saturating_sub(1);
@@ -451,6 +466,7 @@ impl EvictingStagePool {
                 slots: BTreeMap::new(),
                 bucket_counts: HashMap::new(),
                 slash48_counts: HashMap::new(),
+                slash48_hard_counts: HashMap::new(),
                 evicted_total: 0,
                 last_warn: None,
             }),
@@ -483,6 +499,15 @@ impl EvictingStagePool {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !is_loopback
+                && let Some(s48) = incoming_s48
+                && g.slash48_hard_counts.get(&s48).copied().unwrap_or(0)
+                    >= MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48
+            {
+                drop(g);
+                ip_guard.refund();
+                return None;
+            }
             let mut victim_cancel = None;
             let caller_s48_full = !is_loopback
                 && incoming_s48.is_some_and(|s48| {
@@ -609,6 +634,9 @@ impl EvictingStagePool {
             *g.bucket_counts.entry(bucket).or_insert(0) += 1;
             if let Some(s48) = incoming_s48 {
                 *g.slash48_counts.entry(s48).or_insert(0) += 1;
+                if !is_loopback {
+                    *g.slash48_hard_counts.entry(s48).or_insert(0) += 1;
+                }
             }
             (id, cancel_rx, victim_cancel)
         };
@@ -619,6 +647,7 @@ impl EvictingStagePool {
             StageSlotGuard {
                 pool: Arc::clone(self),
                 slot_id,
+                slash48: (!is_loopback).then_some(incoming_s48).flatten(),
                 _hard_permit: hard_permit,
                 _ip_guard: ip_guard,
             },
@@ -630,6 +659,8 @@ impl EvictingStagePool {
 struct MachineSlotState {
     inflight_total: usize,
     dynamic_body_inflight: usize,
+    dwell_budget_ms: u64,
+    dwell_last: Instant,
     active_slots: BTreeMap<u64, watch::Sender<bool>>,
 }
 
@@ -664,7 +695,7 @@ impl Drop for MachineReservation {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            st.inflight_total == 0 && st.active_slots.is_empty()
+            st.inflight_total == 0 && st.active_slots.is_empty() && st.dynamic_body_inflight == 0
         } else {
             false
         };
@@ -690,7 +721,7 @@ impl Drop for MachineSessionGuard {
         let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
             st.active_slots.remove(&self.slot_id);
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            st.inflight_total == 0 && st.active_slots.is_empty()
+            st.inflight_total == 0 && st.active_slots.is_empty() && st.dynamic_body_inflight == 0
         } else {
             false
         };
@@ -732,9 +763,84 @@ impl MachineSessionLimiter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(st) = g.by_machine.get_mut(machine_key) {
+        let remove = if let Some(st) = g.by_machine.get_mut(machine_key) {
             st.dynamic_body_inflight = st.dynamic_body_inflight.saturating_sub(1);
+            st.inflight_total == 0 && st.active_slots.is_empty() && st.dynamic_body_inflight == 0
+        } else {
+            false
+        };
+        if remove {
+            g.by_machine.remove(machine_key);
         }
+    }
+
+    /// Charge body-read elapsed time to a dynamic machine's dwell bucket (`[H-04]`).
+    /// Returns `true` (and cancels the machine's active sessions) if cumulative slow-body dwell
+    /// exceeds [`MAX_AUTHED_BODY_DWELL_BUDGET_MS`].
+    pub(crate) fn record_dynamic_body_dwell(
+        &self,
+        machine_key: &MachinePublicKey,
+        elapsed: Duration,
+    ) -> bool {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms < 250 {
+            return false;
+        }
+        let now = Instant::now();
+        let cancels: Vec<watch::Sender<bool>> = {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(st) = g.by_machine.get_mut(machine_key) else {
+                return false;
+            };
+            let since_ms = u64::try_from(now.saturating_duration_since(st.dwell_last).as_millis())
+                .unwrap_or(60_000)
+                .min(60_000);
+            st.dwell_last = now;
+            let refill = since_ms.saturating_mul(AUTHED_BODY_DWELL_REFILL_MS_PER_SEC) / 1_000;
+            st.dwell_budget_ms = st
+                .dwell_budget_ms
+                .saturating_add(refill)
+                .min(MAX_AUTHED_BODY_DWELL_BUDGET_MS);
+            if st.dwell_budget_ms >= elapsed_ms {
+                st.dwell_budget_ms -= elapsed_ms;
+                return false;
+            }
+            st.dwell_budget_ms = 0;
+            st.active_slots.values().cloned().collect()
+        };
+        for tx in cancels {
+            tx.send_replace(true);
+        }
+        true
+    }
+
+    /// Cancel all active authenticated Noise H2 connections whose `MachinePublicKey` fails
+    /// `is_authorized` (e.g. after `SIGHUP` revocation or dynamic expiry, `[H-04]`).
+    pub(crate) fn evict_unauthorized<F>(&self, mut is_authorized: F) -> usize
+    where
+        F: FnMut(&MachinePublicKey) -> bool,
+    {
+        let cancels: Vec<watch::Sender<bool>> = {
+            let g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut out = Vec::new();
+            for (mk, st) in &g.by_machine {
+                if !st.active_slots.is_empty() && !is_authorized(mk) {
+                    out.extend(st.active_slots.values().cloned());
+                }
+            }
+            out
+        };
+        let count = cancels.len();
+        for tx in cancels {
+            tx.send_replace(true);
+        }
+        count
     }
 
     pub(crate) fn try_reserve(
@@ -751,6 +857,8 @@ impl MachineSessionLimiter {
             .or_insert_with(|| MachineSlotState {
                 inflight_total: 0,
                 dynamic_body_inflight: 0,
+                dwell_budget_ms: MAX_AUTHED_BODY_DWELL_BUDGET_MS,
+                dwell_last: Instant::now(),
                 active_slots: BTreeMap::new(),
             });
         if st.inflight_total >= self.hard_max_inflight {
@@ -904,6 +1012,15 @@ struct GateInner {
 /// - [`Self::close_on_disconnect`] immediately drops the held stage permit (`_unauth_slot` or
 ///   `_session_permit`) when `handle_outer_stream` exits so detached Hyper stream tasks can never
 ///   pin `hard_sem` or late-promote a closed connection.
+pub(crate) struct ActiveMapStreamGuard(Arc<ConnAuthTracker>);
+
+impl Drop for ActiveMapStreamGuard {
+    fn drop(&mut self) {
+        self.0.active_map_streams.fetch_sub(1, Ordering::AcqRel);
+        self.0.touch_activity();
+    }
+}
+
 pub(crate) struct ConnAuthTracker {
     peer_ip: IpAddr,
     client_machine_key: MachinePublicKey,
@@ -913,6 +1030,8 @@ pub(crate) struct ConnAuthTracker {
     authed_body_inflight: AtomicU8,
     authed_body_strikes: AtomicU8,
     authed_preflight_rejects: AtomicU8,
+    active_map_streams: std::sync::atomic::AtomicUsize,
+    last_activity: Mutex<Instant>,
     gate: Mutex<GateInner>,
     unauth_body_sem: Arc<Semaphore>,
     authed_body_sem: Arc<Semaphore>,
@@ -1027,6 +1146,8 @@ impl ConnAuthTracker {
             authed_body_inflight: AtomicU8::new(0),
             authed_body_strikes: AtomicU8::new(0),
             authed_preflight_rejects: AtomicU8::new(0),
+            active_map_streams: std::sync::atomic::AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
             gate: Mutex::new(GateInner {
                 stage: ConnPermitStage::Unauthed {
                     _unauth_slot: unauth_slot,
@@ -1050,6 +1171,72 @@ impl ConnAuthTracker {
 
     pub(crate) fn force_close_conn(&self) {
         self.authed_cancel_tx.send_replace(true);
+    }
+
+    pub(crate) fn touch_activity(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    pub(crate) fn is_streamless_idle(&self, max_idle: Duration) -> bool {
+        if !self.is_authed()
+            || self.active_map_streams.load(Ordering::Acquire) > 0
+            || self.authed_body_inflight.load(Ordering::Acquire) > 0
+        {
+            return false;
+        }
+        let last = *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.elapsed() >= max_idle
+    }
+
+    pub(crate) fn enter_map_stream(self: &Arc<Self>) -> ActiveMapStreamGuard {
+        self.touch_activity();
+        self.active_map_streams.fetch_add(1, Ordering::AcqRel);
+        ActiveMapStreamGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn record_authed_body_dwell(&self, elapsed: Duration) {
+        if !self.is_authed() {
+            return;
+        }
+        let is_dynamic = matches!(
+            self.gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stage,
+            ConnPermitStage::Authed {
+                tier: PreflightAuth::Dynamic,
+                ..
+            }
+        );
+        if is_dynamic
+            && self
+                .machine_limiter
+                .record_dynamic_body_dwell(&self.client_machine_key, elapsed)
+        {
+            self.force_close_conn();
+        }
+    }
+
+    /// Ensure a connection authenticated as `PreflightAuth::Static` cannot run a `Dynamic` RPC
+    /// without passing dynamic body/session admission (`[L-01]`).
+    pub(crate) fn check_rpc_tier(&self, tier: PreflightAuth) -> bool {
+        let g = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !matches!(
+            g.stage,
+            ConnPermitStage::Authed {
+                tier: PreflightAuth::Static,
+                ..
+            } if tier == PreflightAuth::Dynamic
+        )
     }
 
     pub(crate) fn record_body_timeout(&self) {
@@ -1167,6 +1354,7 @@ impl ConnAuthTracker {
         self: &Arc<Self>,
         needs_body_budget: bool,
     ) -> Result<RpcFlightTicket, UnauthFlightReject> {
+        self.touch_activity();
         if self.is_authed() {
             let g = self
                 .gate

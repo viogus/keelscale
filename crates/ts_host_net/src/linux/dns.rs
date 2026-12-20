@@ -126,6 +126,7 @@ pub(crate) fn is_safe_openwrt_conf_dir(
                     && is_trusted_openwrt_uid(&anc_meta, None)
                     && std::fs::read_link(&cur).is_ok_and(|t| {
                         t == Path::new("/tmp")
+                            || t == Path::new("tmp")
                             || (cfg!(target_os = "macos")
                                 && (t == Path::new("private/tmp")
                                     || t == Path::new("private/var")

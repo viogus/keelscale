@@ -238,6 +238,7 @@ impl DnsView {
             .peers
             .as_ref()
             .and_then(|p| p.get(&name).map(|(_, n)| n.clone()))
+            .filter(|n| !n.expired && !n.unsigned_peer_api_only)
         {
             return Some(node);
         }
@@ -353,6 +354,7 @@ impl DnsView {
             .peers
             .as_ref()
             .and_then(|p| p.get(&ip).map(|(_, n)| n.clone()))
+            .filter(|n| !n.expired && !n.unsigned_peer_api_only)
         {
             return Some(node);
         }
@@ -449,24 +451,31 @@ impl DnsView {
 }
 
 fn overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
-    peers.peers().values().any(|peer| {
-        let is_peer_v4_host = |net: &ipnet::IpNet| {
-            matches!(net, ipnet::IpNet::V4(v4) if v4.prefix_len() == 32 && v4.addr() == ip)
-                && !ts_control::is_forbidden_non_exit_prefix(net)
-        };
-        let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
-        if is_peer_v4_host(&primary) || peer.addresses.iter().any(is_peer_v4_host) {
-            return true;
-        }
-        peer.routes_to_install(accept_routes, None)
-            .filter(|route| !ts_control::is_forbidden_non_exit_prefix(route))
-            .any(|route| {
-                matches!(
-                    route,
-                    ipnet::IpNet::V4(v4) if v4.prefix_len() >= 2 && v4.contains(&ip)
-                )
-            })
-    })
+    peers
+        .peers()
+        .values()
+        .filter(|peer| !peer.unsigned_peer_api_only)
+        .any(|peer| {
+            let is_peer_v4_host = |net: &ipnet::IpNet| {
+                matches!(net, ipnet::IpNet::V4(v4) if v4.prefix_len() == 32 && v4.addr() == ip)
+                    && !ts_control::is_forbidden_non_exit_prefix(net)
+            };
+            let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
+            if is_peer_v4_host(&primary) || peer.addresses.iter().any(is_peer_v4_host) {
+                return true;
+            }
+            if peer.expired {
+                return false;
+            }
+            peer.routes_to_install(accept_routes, None)
+                .filter(|route| !ts_control::is_forbidden_non_exit_prefix(route))
+                .any(|route| {
+                    matches!(
+                        route,
+                        ipnet::IpNet::V4(v4) if v4.prefix_len() >= 2 && v4.contains(&ip)
+                    )
+                })
+        })
 }
 
 /// Owned snapshot of overlay IPv4 routing policy for deferred TUN-mode DoH runtime bootstrap.
@@ -484,7 +493,11 @@ impl OverlayRouteSnapshot {
     fn from_view(view: &DnsView, recursive: bool) -> Self {
         let mut overlay_prefixes_v4 = Vec::new();
         if let Some(peers) = view.peers.as_ref() {
-            for peer in peers.peers().values() {
+            for peer in peers
+                .peers()
+                .values()
+                .filter(|peer| !peer.unsigned_peer_api_only)
+            {
                 let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
                 let mut push_host = |net: &ipnet::IpNet| {
                     if let ipnet::IpNet::V4(v4) = net
@@ -499,15 +512,17 @@ impl OverlayRouteSnapshot {
                 for addr in &peer.addresses {
                     push_host(addr);
                 }
-                for route in peer
-                    .routes_to_install(view.accept_routes, None)
-                    .filter(|r| !ts_control::is_forbidden_non_exit_prefix(r))
-                {
-                    if let ipnet::IpNet::V4(v4) = route
-                        && v4.prefix_len() >= 2
-                        && !overlay_prefixes_v4.contains(v4)
+                if !peer.expired {
+                    for route in peer
+                        .routes_to_install(view.accept_routes, None)
+                        .filter(|r| !ts_control::is_forbidden_non_exit_prefix(r))
                     {
-                        overlay_prefixes_v4.push(*v4);
+                        if let ipnet::IpNet::V4(v4) = route
+                            && v4.prefix_len() >= 2
+                            && !overlay_prefixes_v4.contains(v4)
+                        {
+                            overlay_prefixes_v4.push(*v4);
+                        }
                     }
                 }
             }

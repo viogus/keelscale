@@ -316,8 +316,20 @@ impl RouteUpdater {
             // here without changing it there. Both read the live `accept_routes` cell, so a runtime
             // `set_accept_routes` toggle re-filters both on the next recompute (driven by the
             // `RepublishState` kick), keeping them coupled.
+            let local_ipv6_exit_approved = self.last_self_node.as_ref().is_some_and(|n| {
+                n.advertises_exit_v6()
+                    && is_locally_advertised_exit(
+                        &ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
+                        &self.env.forward_routes_rx.borrow(),
+                    )
+            });
             for route in peer.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                if !self.env.enable_ipv6 && matches!(route, ipnet::IpNet::V6(_)) {
+                let allow_reject_v6_host = local_ipv6_exit_approved
+                    && matches!(route, ipnet::IpNet::V6(v6) if v6.prefix_len() == 128 && peer.is_self_address(route));
+                if !self.env.enable_ipv6
+                    && matches!(route, ipnet::IpNet::V6(_))
+                    && !allow_reject_v6_host
+                {
                     continue;
                 }
                 if ts_control::is_forbidden_non_exit_prefix(route) {
