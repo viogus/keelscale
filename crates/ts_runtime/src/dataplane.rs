@@ -1016,8 +1016,19 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
         let src_filter_out = build_outbound_src_filter(node, &advertised);
 
         let self_addrs = advertisement_self_addrs(node);
+        let mut local_flow_self_addrs = self_addrs.clone();
+        let magic_dns_ip = IpAddr::from(std::net::Ipv4Addr::new(100, 100, 100, 100));
+        if !local_flow_self_addrs.contains(&magic_dns_ip) {
+            local_flow_self_addrs.push(magic_dns_ip);
+        }
+        for vip in node.service_addresses() {
+            if !vip.is_unspecified() && !local_flow_self_addrs.contains(&vip) {
+                local_flow_self_addrs.push(vip);
+            }
+        }
         let mut dp = self.dataplane.inner().await;
         dp.src_filter_out = src_filter_out;
+        dp.local_flow_self_addrs = local_flow_self_addrs;
         if self_addrs != self.disco_advertisement.self_addrs {
             self.disco_advertisement.self_addrs = self_addrs;
             dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
@@ -1148,6 +1159,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         }
     }
 

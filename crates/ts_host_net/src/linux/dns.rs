@@ -29,7 +29,21 @@ pub(crate) fn is_systemd_resolved_active_at(
     {
         return true;
     }
-    run_stub.is_file() || run_resolv.is_file()
+    // `[H-15]` Having `/run/systemd/resolve/*.conf` on disk alone does NOT mean `systemd-resolved`
+    // owns `/etc/resolv.conf`; require `/etc/resolv.conf` to actually point at the local stub
+    // (`127.0.0.53` / `127.0.0.54`) when one of the runtime files exists.
+    if (run_stub.is_file() || run_resolv.is_file())
+        && let Ok(contents) = std::fs::read_to_string(resolv_conf)
+    {
+        return contents.lines().any(|line| {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            trimmed.strip_prefix("nameserver").is_some_and(|rest| {
+                let ns = rest.trim();
+                ns == "127.0.0.53" || ns == "127.0.0.54"
+            })
+        });
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]

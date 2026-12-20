@@ -437,7 +437,7 @@ impl Multiderp {
         tokio::spawn(async move {
             let mut servers = Vec::new();
             let now = Instant::now();
-            let mut to_lookup: Vec<(String, u16, bool, bool)> = Vec::new();
+            let mut to_lookup: Vec<(String, u16, bool, bool, bool)> = Vec::new();
 
             for (_id, region) in &regions {
                 for srv in &region.servers {
@@ -445,18 +445,20 @@ impl Multiderp {
                         continue;
                     };
                     if let ts_derp::IpUsage::FixedAddr(v4) = srv.ipv4
-                        && ts_derp::dial::is_permitted_derp_dial_ip(
+                        && ts_derp::dial::is_permitted_derp_dial_ip_with_loopback(
                             std::net::IpAddr::V4(v4),
                             &srv.hostname,
+                            srv.allow_loopback_host,
                         )
                     {
                         servers.push(SocketAddr::V4(SocketAddrV4::new(v4, stun_port)));
                     }
                     if allow_v6
                         && let ts_derp::IpUsage::FixedAddr(v6) = srv.ipv6
-                        && ts_derp::dial::is_permitted_derp_dial_ip(
+                        && ts_derp::dial::is_permitted_derp_dial_ip_with_loopback(
                             std::net::IpAddr::V6(v6),
                             &srv.hostname,
+                            srv.allow_loopback_host,
                         )
                     {
                         servers.push(SocketAddr::V6(SocketAddrV6::new(v6, stun_port, 0, 0)));
@@ -490,9 +492,10 @@ impl Multiderp {
                                 }
                             };
                             if family_ok
-                                && ts_derp::dial::is_permitted_derp_dial_ip(
+                                && ts_derp::dial::is_permitted_derp_dial_ip_with_loopback(
                                     addr.ip(),
                                     &srv.hostname,
+                                    srv.allow_loopback_host,
                                 )
                                 && !servers.contains(&addr)
                             {
@@ -501,13 +504,14 @@ impl Multiderp {
                         }
                     } else if !to_lookup
                         .iter()
-                        .any(|(h, p, _, _)| h == &srv.hostname && *p == stun_port)
+                        .any(|(h, p, _, _, _)| h == &srv.hostname && *p == stun_port)
                     {
                         to_lookup.push((
                             srv.hostname.clone(),
                             stun_port,
                             !matches!(srv.ipv4, ts_derp::IpUsage::Disable),
                             allow_v6 && !matches!(srv.ipv6, ts_derp::IpUsage::Disable),
+                            srv.allow_loopback_host,
                         ));
                     }
                 }
@@ -515,18 +519,19 @@ impl Multiderp {
 
             if !to_lookup.is_empty() {
                 let mut js = JoinSet::new();
-                for (host, port, allow_v4, allow_v6_srv) in to_lookup {
+                for (host, port, allow_v4, allow_v6_srv, allow_loopback_host) in to_lookup {
                     js.spawn(async move {
                         let res = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, async {
                             ts_http_util::lookup_host_marked(host.as_str(), port).await
                         })
                         .await;
-                        (host, port, allow_v4, allow_v6_srv, res)
+                        (host, port, allow_v4, allow_v6_srv, allow_loopback_host, res)
                     });
                 }
 
                 while let Some(joined) = js.join_next().await {
-                    let Ok((host, port, allow_v4, allow_v6_srv, res)) = joined else {
+                    let Ok((host, port, allow_v4, allow_v6_srv, allow_loopback_host, res)) = joined
+                    else {
                         continue;
                     };
                     let (ok, addrs) = match res {
@@ -542,7 +547,13 @@ impl Multiderp {
                     };
                     let allowed_addrs: Vec<SocketAddr> = addrs
                         .into_iter()
-                        .filter(|a| ts_derp::dial::is_permitted_derp_dial_ip(a.ip(), &host))
+                        .filter(|a| {
+                            ts_derp::dial::is_permitted_derp_dial_ip_with_loopback(
+                                a.ip(),
+                                &host,
+                                allow_loopback_host,
+                            )
+                        })
                         .collect();
                     dns_cache
                         .lock()

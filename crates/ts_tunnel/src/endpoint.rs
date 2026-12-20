@@ -419,19 +419,25 @@ impl Peer {
         }
     }
 
-    fn allow_handshake_initiation(&mut self, now: Instant) -> bool {
+    /// Non-consuming check whether the per-peer initiation bucket currently holds a token (`[H-08]`).
+    fn has_handshake_tokens(&mut self, now: Instant) -> bool {
         const BURST_MT: u32 = 8_000;
         const REFILL_PER_SEC: u64 = 5;
+        self.refill_handshake_tokens(now, BURST_MT, REFILL_PER_SEC);
+        self.handshake_recv_tokens_mt >= 1_000
+    }
+
+    fn refill_handshake_tokens(&mut self, now: Instant, burst_mt: u32, refill_per_sec: u64) {
         if let Some(last) = self.last_handshake_recv_refill {
             let raw_ms = now.saturating_duration_since(last).as_millis();
             let elapsed_ms = raw_ms.min(60_000) as u64;
             if elapsed_ms > 0 {
-                let added = (elapsed_ms * REFILL_PER_SEC).min(u64::from(BURST_MT)) as u32;
+                let added = (elapsed_ms * refill_per_sec).min(u64::from(burst_mt)) as u32;
                 self.handshake_recv_tokens_mt = self
                     .handshake_recv_tokens_mt
                     .saturating_add(added)
-                    .min(BURST_MT);
-                if self.handshake_recv_tokens_mt >= BURST_MT || raw_ms >= 60_000 {
+                    .min(burst_mt);
+                if self.handshake_recv_tokens_mt >= burst_mt || raw_ms >= 60_000 {
                     self.last_handshake_recv_refill = Some(now);
                 } else {
                     self.last_handshake_recv_refill =
@@ -441,6 +447,10 @@ impl Peer {
         } else {
             self.last_handshake_recv_refill = Some(now);
         }
+    }
+
+    fn allow_handshake_initiation(&mut self, now: Instant) -> bool {
+        self.refill_handshake_tokens(now, 8_000, 5);
         if self.handshake_recv_tokens_mt < 1_000 {
             return false;
         }
@@ -680,11 +690,14 @@ impl Peer {
         packet: &HandshakeResponse,
         out: &mut RecvResult,
     ) {
-        // Verify cheap Blake2s `mac1` strictly BEFORE debiting the per-batch handshake budget or
-        // bumping the global `under_load` cookie detector so unauthenticated garbage frames cannot
-        // starve legitimate completions or force permanent cookie mode (`[M-12]`).
+        // Verify cheap Blake2s `mac1` AND active initiated session ID strictly BEFORE debiting
+        // the per-batch handshake budget or bumping global `under_load` (`[M-12]`, `[H-08]`).
         if !endpoint.my_cookie.verify_macs(packet.as_bytes()) {
             tracing::trace!("dropping handshake response with an invalid mac1");
+            return;
+        }
+        if !self.handshake.matches_initiated_id(packet.receiver_id) {
+            tracing::trace!("dropping unsolicited handshake response for unknown initiated id");
             return;
         }
         let now = Instant::now();
@@ -1140,6 +1153,9 @@ struct EndpointState {
     /// Arrival counter for inbound handshake initiations: the under-load signal that decides
     /// whether an initiation has to carry a valid `mac2`.
     load: HandshakeLoad,
+    /// Rate limiter for unattributed (`from == None`) initiations when `under_load` (`[H-08]`).
+    unattributed_under_load_mt: u32,
+    unattributed_under_load_refill: Option<Instant>,
     ids: IdMap,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
@@ -1160,6 +1176,8 @@ impl Endpoint {
                 my_cookie,
                 cookies,
                 load: Default::default(),
+                unattributed_under_load_mt: 16_000,
+                unattributed_under_load_refill: None,
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
@@ -1533,22 +1551,66 @@ impl Endpoint {
         // with a cookie reply and costs us one Blake2s plus one XChaCha20-Poly1305 seal, not the
         // two X25519 operations the initiation is asking for. A flood with a forged origin never
         // sees the reply, so it never gets past this point.
-        if under_load && let Some(from) = from {
-            let binding = cookie_binding(from);
-            if !self
-                .state
-                .cookies
-                .check_mac2(init.as_bytes(), &binding, now)
-            {
-                self.send_cookie_reply(from, init, &binding, now, out);
-                return;
+        if under_load {
+            match from {
+                Some(from) => {
+                    let binding = cookie_binding(from);
+                    if !self
+                        .state
+                        .cookies
+                        .check_mac2(init.as_bytes(), &binding, now)
+                    {
+                        self.send_cookie_reply(from, init, &binding, now, out);
+                        return;
+                    }
+                }
+                None => {
+                    // Fail-closed rate cap when `from == None` under load (`[H-08]`): without an
+                    // underlay origin to challenge with `mac2`, throttle strictly before X25519 DH.
+                    if let Some(last) = self.state.unattributed_under_load_refill {
+                        let raw_ms = now.saturating_duration_since(last).as_millis();
+                        let elapsed_ms = raw_ms.min(60_000) as u64;
+                        if elapsed_ms > 0 {
+                            let added = (elapsed_ms * 8).min(16_000) as u32;
+                            self.state.unattributed_under_load_mt = self
+                                .state
+                                .unattributed_under_load_mt
+                                .saturating_add(added)
+                                .min(16_000);
+                            if self.state.unattributed_under_load_mt >= 16_000 || raw_ms >= 60_000 {
+                                self.state.unattributed_under_load_refill = Some(now);
+                            } else {
+                                self.state.unattributed_under_load_refill =
+                                    Some(last + Duration::from_millis(elapsed_ms));
+                            }
+                        }
+                    } else {
+                        self.state.unattributed_under_load_refill = Some(now);
+                    }
+                    if self.state.unattributed_under_load_mt < 1_000 {
+                        return;
+                    }
+                    self.state.unattributed_under_load_mt -= 1_000;
+                }
             }
         }
 
-        let Some(handshake) =
-            ReceivedHandshake::new(init, &self.state.my_key, &self.state.my_cookie)
-        else {
-            tracing::error!("parsing received handshake failed");
+        let ids = &self.state.ids;
+        let peers = &mut self.peers;
+        let Some(handshake) = ReceivedHandshake::new_checked(
+            init,
+            &self.state.my_key,
+            &self.state.my_cookie,
+            |peer_static| {
+                let Some(peer_id) = ids.get_by_nodekey(peer_static) else {
+                    return false;
+                };
+                peers
+                    .get_mut(&peer_id)
+                    .is_some_and(|p| p.has_handshake_tokens(now))
+            },
+        ) else {
+            tracing::trace!("parsing received handshake failed or peer throttled pre-ss-DH");
             return;
         };
 

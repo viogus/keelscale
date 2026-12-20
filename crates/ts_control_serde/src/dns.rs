@@ -11,14 +11,14 @@ use serde::{Deserializer, Serializer};
 /// `MapResponse::dns_config` is `Some`, i.e. a present DNS snapshot; a `null` inner slice means "no
 /// resolvers / no domains / …" (empty), never "unchanged" (that is the parent `Option` being `None`).
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::dns_extra_records_null_to_default")],
     Map      => #[serde(default, deserialize_with = "crate::util::dns_btreemap_null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::dns_btreemap_null_to_default")],
+    BTreeMap => #[serde(default, deserialize_with = "crate::util::dns_routes_null_to_default")],
 )]
 #[derive(serde::Deserialize, Debug, Clone, Default)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Config<'a> {
     /// DNS resolvers to use, in order of preference.
+    #[serde(default, deserialize_with = "crate::util::dns_vec_null_to_default")]
     pub resolvers: Vec<Option<Resolver<'a>>>,
 
     /// Map of DNS name suffixes to a set of resolvers to use.
@@ -37,12 +37,18 @@ pub struct Config<'a> {
     /// in a configuration that doesn't work yet without explicit default resolvers.
     ///
     /// See: <https://github.com/tailscale/tailscale/issues/1743>
+    #[serde(default, deserialize_with = "crate::util::dns_vec_null_to_default")]
     pub fallback_resolvers: Vec<Option<Resolver<'a>>>,
 
     /// Search domains to use.
     ///
     /// Must be FQDNs _without_ the trailing dot.
-    #[serde(borrow, rename = "Domains")]
+    #[serde(
+        borrow,
+        default,
+        rename = "Domains",
+        deserialize_with = "crate::util::dns_vec_null_to_default"
+    )]
     pub search_domains: Vec<&'a str>,
 
     /// Turns on MagicDNS, i.e. automatic resolution of hostnames for devices in the netmap.
@@ -53,16 +59,25 @@ pub struct Config<'a> {
 
     /// The IP addresses of the global nameservers to use.
     #[deprecated = "only used when MapRequest.version ∈ [9, 14]"]
+    #[serde(default, deserialize_with = "crate::util::dns_vec_null_to_default")]
     pub nameservers: Vec<IpAddr>,
 
     /// The set of DNS names for which control will assist with provisioning TLS certs.
     ///
     /// These names are FQDNs without trailing periods, and without any `_acme-challenge.`
     /// prefix.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::dns_vec_null_to_default"
+    )]
     pub cert_domains: Vec<&'a str>,
 
     /// Extra DNS records to add to the MagicDNS config.
+    #[serde(
+        default,
+        deserialize_with = "crate::util::dns_extra_records_null_to_default"
+    )]
     pub extra_records: Vec<Record<'a>>,
 
     /// The DNS suffixes that the node, when being an exit node DNS proxy, should not
@@ -76,7 +91,11 @@ pub struct Config<'a> {
     /// If an entry does not start with a period, it's an exact match.
     ///
     /// Matches are case-insensitive.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::dns_vec_null_to_default"
+    )]
     pub exit_node_filtered_set: Vec<&'a str>,
 }
 

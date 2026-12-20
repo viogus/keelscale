@@ -99,7 +99,11 @@ pub struct NetInfo<'a> {
     /// also gets uploaded to the control plane.
     ///
     /// Wire key `DERPLatency` (Go's `DERP` acronym), not the `PascalCase` default `DerpLatency`.
-    #[serde(rename = "DERPLatency")]
+    #[serde(
+        borrow,
+        rename = "DERPLatency",
+        deserialize_with = "crate::util::net_info_opt_derp_latency"
+    )]
     pub derp_latency: Option<DerpLatencyMap<'a>>,
     /// Encodes both which firewall mode was selected and why, to help debug iptables-vs-nftables
     /// issues. The string is of the form "{nft,ift}-REASON", like "nft-forced" or "ipt-default".

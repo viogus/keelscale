@@ -453,6 +453,7 @@ fn node(hostname: &str, tailnet: Option<&str>) -> Node {
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
     }
 }
 
@@ -1315,4 +1316,26 @@ fn exit_node_selector_parses_ip_vs_name() {
         "my-exit.ts.net".parse::<ExitNodeSelector>().unwrap(),
         ExitNodeSelector::Name("my-exit.ts.net".into())
     );
+}
+
+#[test]
+fn c03_h03_unsigned_peer_clamps_ips_dns_and_preserves_wire_caps() {
+    let mut wire = wire_peer_advertising("unsigned-42", "192.168.10.0/24", true);
+    wire.cap_map.insert(
+        "tailscale.com/cap/relay",
+        ts_capability::node::Values(vec![]),
+    );
+    wire.host_info.services = Some(vec![ts_control_serde::Service {
+        proto: ts_control_serde::ServiceProto::PeerApiDnsProxy,
+        port: 1,
+        description: "dns".into(),
+    }]);
+    let node = Node::from(&wire);
+    assert!(node.unsigned_peer_api_only);
+    assert!(node.cap_map.is_empty());
+    assert!(!node.peerapi_dns_proxy);
+    assert!(node.exit_node_dns_resolvers.is_empty());
+    assert!(node.tailnet_address.ipv4.addr().is_unspecified());
+    assert!(node.tailnet_address.ipv6.addr().is_unspecified());
+    assert_eq!(node.unsigned_wire_caps, vec!["tailscale.com/cap/relay"]);
 }

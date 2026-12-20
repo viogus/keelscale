@@ -615,6 +615,10 @@ pub(crate) fn dns_source_allowed(
         tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
         return false;
     };
+    if peer_node.expired || peer_node.unsigned_peer_api_only {
+        tracing::debug!(%src, "peerapi doh: source peer is expired or unsigned");
+        return false;
+    }
 
     // Go: `f := b.filterAtomic.Load(); if f == nil { return false }`.
     let Some(filter) = filter else {
@@ -688,48 +692,82 @@ async fn resolve(
                             // `[H-01]` & `[H-10]`: Allow `UnderlayHost` and `DohBootstrap::Lookup`
                             // on normal TUN exit nodes (`exit_proxy.is_none()`), and strip them
                             // strictly when `exit_proxy.is_some()` so host-IP egress never leaks!
-                            let filtered_hops: Vec<crate::magic_dns::TunUpstreamHop> =
-                                if exit_proxy.is_none() {
-                                    hops
-                                } else {
-                                    hops.into_iter()
-                                    .filter_map(|hop| match hop {
-                                        crate::magic_dns::TunUpstreamHop::UnderlayHost(_) => None,
-                                        crate::magic_dns::TunUpstreamHop::Overlay(a) => {
-                                            Some(crate::magic_dns::TunUpstreamHop::Overlay(a))
+                            let filtered_hops: Vec<crate::magic_dns::TunUpstreamHop> = hops
+                                .into_iter()
+                                .filter_map(|hop| match hop {
+                                    crate::magic_dns::TunUpstreamHop::UnderlayHost(sa) => {
+                                        if exit_proxy.is_some()
+                                            || ts_forwarder::refuse_direct_host_exit_dst(
+                                                ts_forwarder::FlowClass::ExitNode,
+                                                sa,
+                                            )
+                                            .is_err()
+                                        {
+                                            None
+                                        } else {
+                                            Some(crate::magic_dns::TunUpstreamHop::UnderlayHost(sa))
                                         }
-                                        crate::magic_dns::TunUpstreamHop::Doh(mut doh_hop) => {
-                                            match doh_hop.bootstrap {
-                                                crate::magic_dns::DohBootstrap::Lookup(_) => None,
-                                                crate::magic_dns::DohBootstrap::Ready(ip_hops) => {
-                                                    let overlay_only: Vec<_> = ip_hops
-                                                        .into_iter()
-                                                        .filter(|ih| {
-                                                            matches!(
-                                                                ih,
-                                                                crate::magic_dns::TunIpHop::Overlay(
-                                                                    _
+                                    }
+                                    crate::magic_dns::TunUpstreamHop::Overlay(a) => {
+                                        Some(crate::magic_dns::TunUpstreamHop::Overlay(a))
+                                    }
+                                    crate::magic_dns::TunUpstreamHop::Doh(mut doh_hop) => {
+                                        match doh_hop.bootstrap {
+                                            crate::magic_dns::DohBootstrap::Lookup(mut rt) => {
+                                                if exit_proxy.is_some() {
+                                                    None
+                                                } else {
+                                                    rt.fallback_ns_v4.retain(|ip| {
+                                                        ts_forwarder::refuse_direct_host_exit_dst(
+                                                            ts_forwarder::FlowClass::ExitNode,
+                                                            SocketAddr::from((
+                                                                *ip,
+                                                                doh_hop.doh.port,
+                                                            )),
+                                                        )
+                                                        .is_ok()
+                                                    });
+                                                    rt.refuse_private_underlay = true;
+                                                    doh_hop.bootstrap =
+                                                        crate::magic_dns::DohBootstrap::Lookup(rt);
+                                                    Some(crate::magic_dns::TunUpstreamHop::Doh(
+                                                        doh_hop,
+                                                    ))
+                                                }
+                                            }
+                                            crate::magic_dns::DohBootstrap::Ready(ip_hops) => {
+                                                let kept: Vec<_> = ip_hops
+                                                    .into_iter()
+                                                    .filter(|ih| match ih {
+                                                        crate::magic_dns::TunIpHop::Overlay(_) => {
+                                                            true
+                                                        }
+                                                        crate::magic_dns::TunIpHop::UnderlayHost(
+                                                            sa,
+                                                        ) => {
+                                                            exit_proxy.is_none()
+                                                                && ts_forwarder::refuse_direct_host_exit_dst(
+                                                                    ts_forwarder::FlowClass::ExitNode,
+                                                                    *sa,
                                                                 )
-                                                            )
-                                                        })
-                                                        .collect();
-                                                    if overlay_only.is_empty() {
-                                                        None
-                                                    } else {
-                                                        doh_hop.bootstrap =
-                                                            crate::magic_dns::DohBootstrap::Ready(
-                                                                overlay_only,
-                                                            );
-                                                        Some(crate::magic_dns::TunUpstreamHop::Doh(
-                                                            doh_hop,
-                                                        ))
-                                                    }
+                                                                .is_ok()
+                                                        }
+                                                    })
+                                                    .collect();
+                                                if kept.is_empty() {
+                                                    None
+                                                } else {
+                                                    doh_hop.bootstrap =
+                                                        crate::magic_dns::DohBootstrap::Ready(kept);
+                                                    Some(crate::magic_dns::TunUpstreamHop::Doh(
+                                                        doh_hop,
+                                                    ))
                                                 }
                                             }
                                         }
-                                    })
-                                    .collect()
-                                };
+                                    }
+                                })
+                                .collect();
                             if filtered_hops.is_empty() {
                                 return servfail;
                             }
@@ -746,11 +784,43 @@ async fn resolve(
                         crate::magic_dns::TunForwardPlan::Doh(_) => servfail,
                     }
                 }
-                _ => {
+                crate::forwarder_actor::OverlayChannel::Ready(ch) => {
+                    let eff_upstreams: Vec<UpstreamTarget> = if exit_proxy.is_some() {
+                        upstreams
+                            .into_iter()
+                            .filter(|u| match u {
+                                UpstreamTarget::Udp(sa) => {
+                                    ts_forwarder::refuse_direct_host_exit_dst(
+                                        ts_forwarder::FlowClass::ExitNode,
+                                        *sa,
+                                    )
+                                    .is_err()
+                                }
+                                UpstreamTarget::Doh(_) => false,
+                            })
+                            .collect()
+                    } else {
+                        upstreams
+                    };
+                    if eff_upstreams.is_empty() {
+                        return servfail;
+                    }
+                    forward_query(
+                        ch,
+                        &eff_upstreams,
+                        &query,
+                        servfail,
+                        PEER_CLIENT_TRANSPORT,
+                        view.upstream_tcp_retry(),
+                    )
+                    .await
+                }
+                #[cfg(feature = "tun")]
+                crate::forwarder_actor::OverlayChannel::Lazy(lazy) => {
                     if exit_proxy.is_some() {
                         return servfail;
                     }
-                    let channel = match channel.get().await {
+                    let channel = match lazy.get().await {
                         Ok(ch) => ch,
                         Err(e) => {
                             tracing::warn!(error = %e, "forwarder channel unavailable for peerapi DoH forward");
@@ -785,6 +855,7 @@ async fn proxy_forward_upstreams(
 
     const PROXY_DNS_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(4);
     let dialer = ProxyExitDialer::new(proxy_cfg.clone());
+    let mut last_soft: Option<Vec<u8>> = None;
     for target in upstreams {
         match target {
             UpstreamTarget::Udp(addr) => {
@@ -802,10 +873,15 @@ async fn proxy_forward_upstreams(
                     }
                     let mut ans = vec![0u8; rlen];
                     tcp.read_exact(&mut ans).await.ok()?;
-                    (ans.get(0..2) == query.get(0..2)).then_some(ans)
+                    response_matches_query(query, &ans).then_some(ans)
                 })
                 .await;
                 if let Ok(Some(ans)) = res {
+                    let rcode = ans.get(3).map(|b| b & 0x0F).unwrap_or(0);
+                    if matches!(rcode, 2 | 5) {
+                        last_soft = Some(ans);
+                        continue;
+                    }
                     return Some(ans);
                 }
             }
@@ -835,16 +911,20 @@ async fn proxy_forward_upstreams(
                     })
                     .await;
                     if let Ok(Some(ans)) = res
-                        && ans.len() >= 12
-                        && ans.get(0..2) == query.get(0..2)
+                        && response_matches_query(query, &ans)
                     {
+                        let rcode = ans.get(3).map(|b| b & 0x0F).unwrap_or(0);
+                        if matches!(rcode, 2 | 5) {
+                            last_soft = Some(ans);
+                            continue;
+                        }
                         return Some(ans);
                     }
                 }
             }
         }
     }
-    None
+    last_soft
 }
 
 /// Ask `resolver` (this host's resolver) for `query` over UDP, retrying over TCP if the answer is

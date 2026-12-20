@@ -1,5 +1,6 @@
 pub use client::{
     AsyncControlClient, KeyRotationSinks, PersistAckGuard, PersistSync, PersistSyncedReceiver,
+    control_url_is_loopback,
 };
 use connect::connect;
 pub use connect::{

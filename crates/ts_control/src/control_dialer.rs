@@ -18,6 +18,7 @@ pub struct ControlDialer {
     epoch: usize,
     timestamp: Instant,
     attempted_candidates: DynBitset,
+    cycle_started_at: Option<Instant>,
     last_peer_ip: Option<core::net::IpAddr>,
 }
 
@@ -28,6 +29,7 @@ impl Default for ControlDialer {
             epoch: 0,
             timestamp: Instant::now(),
             attempted_candidates: Default::default(),
+            cycle_started_at: None,
             last_peer_ip: None,
         }
     }
@@ -80,6 +82,8 @@ impl Debug for ControlTcpDialer<'_> {
 
 const CONTROL_TCP_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
 const CONTROL_TLS_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+const CONTROL_POST_TCP_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(20);
+const MAX_DIAL_PLAN_CYCLE_BUDGET: core::time::Duration = core::time::Duration::from_secs(45);
 
 fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bool {
     let trimmed_host = control_host
@@ -92,7 +96,7 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
         .map(|ip| ip.to_canonical());
     let host_is_loopback = trimmed_host.eq_ignore_ascii_case("localhost")
         || parsed_host_ip.is_some_and(|h| h.is_loopback());
-    let host_is_private_or_ula = parsed_host_ip.is_some_and(|h| match h {
+    let host_private_ip = parsed_host_ip.filter(|h| match h {
         core::net::IpAddr::V4(v4) => v4.is_private(),
         core::net::IpAddr::V6(v6) => v6.is_unique_local(),
     });
@@ -121,7 +125,7 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
                 return host_is_loopback;
             }
             if v4.is_private() {
-                return host_is_private_or_ula;
+                return host_private_ip == Some(core::net::IpAddr::V4(v4));
             }
             true
         }
@@ -157,7 +161,7 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
                 return host_is_loopback;
             }
             if v6.is_unique_local() {
-                return host_is_private_or_ula;
+                return host_private_ip == Some(core::net::IpAddr::V6(v6));
             }
             (seg[0] & 0xe000) == 0x2000
         }
@@ -231,6 +235,7 @@ impl ControlDialer {
         self.epoch += 1;
         self.timestamp = Instant::now();
         self.attempted_candidates.clear_all();
+        self.cycle_started_at = None;
 
         true
     }
@@ -241,6 +246,7 @@ impl ControlDialer {
     /// priority order.
     pub fn clear_attempted(&mut self) {
         self.attempted_candidates.clear_all();
+        self.cycle_started_at = None;
     }
 
     /// Remote IP address of the most recently dialed control TCP connection, if known.
@@ -261,41 +267,50 @@ impl ControlDialer {
             DialPlan::Plan(candidates) => {
                 let mut selected_candidate: Option<(usize, usize, &DialCandidate)> = None;
                 let now = Instant::now();
+                let cycle_expired = self.cycle_started_at.is_some_and(|start| {
+                    now.saturating_duration_since(start) >= MAX_DIAL_PLAN_CYCLE_BUDGET
+                });
 
-                // TODO(npry): ensure candidate sorting, optimistically stop early
-                for (i, candidate) in candidates.iter().enumerate() {
-                    if self.attempted_candidates.test(i) {
-                        continue;
-                    }
+                if !cycle_expired {
+                    for (i, candidate) in candidates.iter().enumerate() {
+                        if self.attempted_candidates.test(i) {
+                            continue;
+                        }
 
-                    if now.saturating_duration_since(self.timestamp) < candidate.start_delay_sec {
-                        continue;
-                    }
+                        if now.saturating_duration_since(self.timestamp) < candidate.start_delay_sec
+                        {
+                            continue;
+                        }
 
-                    if matches!(candidate.mode, DialMode::Ace { .. }) {
-                        // TODO(npry): ACE unsupported
-                        continue;
-                    }
+                        if matches!(candidate.mode, DialMode::Ace { .. }) {
+                            // TODO(npry): ACE unsupported
+                            continue;
+                        }
 
-                    if selected_candidate
-                        .is_none_or(|(prio, _idx, _elem)| prio < candidate.priority)
-                    {
-                        selected_candidate = Some((candidate.priority, i, candidate));
+                        if selected_candidate
+                            .is_none_or(|(prio, _idx, _elem)| prio < candidate.priority)
+                        {
+                            selected_candidate = Some((candidate.priority, i, candidate));
+                        }
                     }
                 }
 
                 let (i, candidate) = match selected_candidate {
-                    Some((_prio, i, elem)) => (i, elem),
+                    Some((_prio, i, elem)) => {
+                        self.cycle_started_at.get_or_insert(now);
+                        (i, elem)
+                    }
                     None => {
                         let any_attempted = candidates.iter().enumerate().any(|(idx, c)| {
                             !matches!(c.mode, DialMode::Ace { .. })
                                 && self.attempted_candidates.test(idx)
                         });
-                        if any_attempted {
+                        if any_attempted || cycle_expired {
                             // Reset `attempted_candidates` after yielding one DNS fallback so the
                             // subsequent reconnect cycle starts from the top-priority `DialPlan`
                             // candidate again rather than pinning forever to system DNS (`[H-16]`).
                             self.attempted_candidates.clear_all();
+                            self.cycle_started_at = None;
                         }
                         tracing::warn!(
                             "no dialer candidates available: falling back to system dns"
@@ -387,6 +402,33 @@ where
 }
 
 async fn complete_connection_with_peer<Io>(
+    url: &Url,
+    machine_keys: &ts_keys::MachineKeyPair,
+    stream: Io,
+    peer_addr: Option<core::net::SocketAddr>,
+    allow_http_key_fetch: bool,
+) -> Result<Http2<BytesBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    tokio::time::timeout(
+        CONTROL_POST_TCP_TIMEOUT,
+        complete_connection_with_peer_inner(
+            url,
+            machine_keys,
+            stream,
+            peer_addr,
+            allow_http_key_fetch,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        tracing::error!(%url, "control post-TCP handshake timed out");
+        Error::NetworkError(Operation::ConnectToControlServer)
+    })?
+}
+
+async fn complete_connection_with_peer_inner<Io>(
     url: &Url,
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,

@@ -129,7 +129,8 @@ impl Drop for PeerConnGuard {
 fn accept_peer_allowed(view: &DnsView, peer_ip: std::net::IpAddr) -> bool {
     view.peers
         .as_ref()
-        .is_some_and(|peers| peers.get(&peer_ip).is_some())
+        .and_then(|peers| peers.get(&peer_ip))
+        .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
 }
 
 pub(crate) async fn serve(
@@ -219,6 +220,7 @@ pub(crate) async fn serve(
 #[cfg(feature = "tun")]
 pub(crate) async fn serve_host(
     bind_addr: SocketAddr,
+    tun_name: Option<String>,
     channel: crate::forwarder_actor::LazyForwarderChannel,
     view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
@@ -226,7 +228,28 @@ pub(crate) async fn serve_host(
     host_resolver: Option<SocketAddr>,
     exit_proxy: Option<ts_forwarder::ProxyConfig>,
 ) {
-    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+    #[cfg(target_os = "linux")]
+    let bind_res = (|| -> std::io::Result<tokio::net::TcpListener> {
+        let domain = match bind_addr {
+            SocketAddr::V4(_) => socket2::Domain::IPV4,
+            SocketAddr::V6(_) => socket2::Domain::IPV6,
+        };
+        let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+        sock.set_reuse_address(true)?;
+        sock.set_nonblocking(true)?;
+        if let Some(ref tun) = tun_name {
+            sock.bind_device(Some(tun.as_bytes()))?;
+        }
+        sock.bind(&bind_addr.into())?;
+        sock.listen(128)?;
+        tokio::net::TcpListener::from_std(sock.into())
+    })();
+    #[cfg(not(target_os = "linux"))]
+    let bind_res = {
+        let _ = &tun_name;
+        tokio::net::TcpListener::bind(bind_addr).await
+    };
+    let listener = match bind_res {
         Ok(l) => l,
         Err(e) => {
             tracing::error!(error = %e, %bind_addr, "peerapi host listener bind failed; server inert");
@@ -490,6 +513,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         }
     }
 

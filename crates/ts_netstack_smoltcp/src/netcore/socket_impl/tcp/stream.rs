@@ -481,7 +481,7 @@ mod connect_tests {
     struct Connecting {
         stack: Netstack,
         handle: SocketId,
-        reply: flume::Receiver<Response>,
+        reply: crate::netcore::ReplyReceiver,
         phy: Pipe,
         dev: PipeDev,
         /// Acknowledgement of the connecting socket's SYN.
@@ -493,7 +493,7 @@ mod connect_tests {
             let mut stack = Netstack::new(Config::default(), Instant::ZERO);
             stack.targeted_replay = None;
             assert!(stack.direct_set_ips([LOCAL.into()]));
-            let (resp, reply) = flume::bounded(1);
+            let (resp, reply) = crate::netcore::reply_pair();
             stack.process_one_cmd(Request {
                 handle: None,
                 command: connect_cmd().into(),
@@ -602,7 +602,7 @@ mod connect_tests {
         let mut stack = Netstack::new(Config::default(), Instant::ZERO);
         stack.targeted_replay = None;
         assert!(stack.direct_set_ips([LOCAL.into()]));
-        let (resp, reply) = flume::bounded(1);
+        let (resp, reply) = crate::netcore::reply_pair();
         drop(reply);
         stack.process_one_cmd(Request {
             handle: None,
@@ -645,7 +645,7 @@ mod connect_tests {
         stack.targeted_replay = None;
         assert!(stack.direct_set_ips([LOCAL.into()]));
 
-        let (resp1, _reply1) = flume::bounded(1);
+        let (resp1, _reply1) = crate::netcore::reply_pair();
         stack.process_one_cmd(Request {
             handle: None,
             command: TcpStreamCommand::Connect {
@@ -655,7 +655,7 @@ mod connect_tests {
             .into(),
             resp: resp1,
         });
-        let (resp2, _reply2) = flume::bounded(1);
+        let (resp2, _reply2) = crate::netcore::reply_pair();
         stack.process_one_cmd(Request {
             handle: None,
             command: TcpStreamCommand::Connect {

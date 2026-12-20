@@ -163,22 +163,6 @@ impl From<Channel> for OverlayChannel {
     }
 }
 
-impl OverlayChannel {
-    pub(crate) async fn get(&self) -> Result<Channel, Error> {
-        match self {
-            Self::Ready(ch) => Ok(ch.clone()),
-            #[cfg(feature = "tun")]
-            Self::Lazy(lazy) => lazy.get().await,
-            #[cfg(feature = "tun")]
-            Self::TunHost(_) => Err(Error {
-                kind: crate::ErrorKind::ActorGone,
-                message_ty: None,
-                target_actor: None,
-            }),
-        }
-    }
-}
-
 /// Whether the forwarder netstack must be started for the given config and advertised routes.
 ///
 /// Matches [`crate::route_updater::split_inbound_routes`]: inbound packets are routed to the

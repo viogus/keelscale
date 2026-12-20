@@ -1,11 +1,185 @@
 //! Helpers to simplify sending requests.
 
-use core::borrow::Borrow;
+use alloc::sync::Arc;
+use core::{
+    borrow::Borrow,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use crate::netcore::{
     Error, SocketId,
     command::{Command, Request, Response},
 };
+
+const REPLY_WAITING: u8 = 0;
+const REPLY_SENDING: u8 = 1;
+const REPLY_SENT: u8 = 2;
+const REPLY_CANCELLED: u8 = 3;
+const REPLY_TAKEN: u8 = 4;
+
+/// Shared state synchronizing [`ReplySlot::send`] with caller cancellation so a response
+/// carrying a newly allocated socket can never be silently dropped in the channel (`[H-11]`).
+#[derive(Debug)]
+pub struct ReplyState {
+    status: AtomicU8,
+}
+
+impl ReplyState {
+    fn new() -> Self {
+        Self {
+            status: AtomicU8::new(REPLY_WAITING),
+        }
+    }
+
+    /// Returns `true` if the caller dropped its receiver/future before consuming the reply.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.status.load(Ordering::Acquire) == REPLY_CANCELLED
+    }
+
+    /// Returns `true` if the caller already took ownership of the delivered reply.
+    pub(crate) fn is_taken(&self) -> bool {
+        self.status.load(Ordering::Acquire) == REPLY_TAKEN
+    }
+}
+
+fn cancel_reply(rx: &flume::Receiver<Response>, state: &ReplyState) {
+    if state.is_taken() {
+        return;
+    }
+    loop {
+        match state.status.load(Ordering::Acquire) {
+            REPLY_TAKEN | REPLY_CANCELLED => return,
+            REPLY_WAITING => {
+                if state
+                    .status
+                    .compare_exchange(
+                        REPLY_WAITING,
+                        REPLY_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            REPLY_SENDING => {
+                // `ReplySlot::send` is executing a single non-blocking `try_send`; wait for
+                // it to finish publishing `SENT` (or `CANCELLED`) before draining `rx`.
+                core::hint::spin_loop();
+            }
+            REPLY_SENT => {
+                state.status.store(REPLY_CANCELLED, Ordering::Release);
+                drop(rx.try_recv());
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Sender half of a race-free oneshot reply slot stored inside [`Request`].
+#[derive(Debug)]
+pub struct ReplySlot {
+    tx: flume::Sender<Response>,
+    state: Arc<ReplyState>,
+}
+
+/// Receiver half of a race-free oneshot reply slot held by the caller.
+pub struct ReplyReceiver {
+    rx: flume::Receiver<Response>,
+    state: Arc<ReplyState>,
+}
+
+/// Construct a paired [`ReplySlot`] and [`ReplyReceiver`].
+pub fn reply_pair() -> (ReplySlot, ReplyReceiver) {
+    let (tx, rx) = flume::bounded(1);
+    let state = Arc::new(ReplyState::new());
+    (
+        ReplySlot {
+            tx,
+            state: Arc::clone(&state),
+        },
+        ReplyReceiver { rx, state },
+    )
+}
+
+impl ReplySlot {
+    /// Returns `true` if the caller is no longer waiting for a response.
+    pub fn is_disconnected(&self) -> bool {
+        self.state.is_cancelled() || self.tx.is_disconnected()
+    }
+
+    /// Deliver `resp` to the waiting caller, or return `Err(resp)` if the caller already dropped.
+    ///
+    /// On `Ok(Some(state))`, the response was placed into the slot while the caller was still
+    /// live; callers delivering resource-bearing responses retain `state` and reclaim the resource
+    /// if `state` transitions to `CANCELLED` (dropped unread) instead of `TAKEN`.
+    pub fn send(self, resp: Response) -> Result<Option<Arc<ReplyState>>, Response> {
+        if self
+            .state
+            .status
+            .compare_exchange(
+                REPLY_WAITING,
+                REPLY_SENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(resp);
+        }
+        match self.tx.try_send(resp) {
+            Ok(()) => {
+                // `try_send` succeeded; transition `SENDING -> SENT`. If `recv_async` already
+                // raced ahead and marked `TAKEN`, we can skip tracking the entry completely.
+                match self.state.status.compare_exchange(
+                    REPLY_SENDING,
+                    REPLY_SENT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => Ok(Some(self.state)),
+                    Err(_) => Ok(None),
+                }
+            }
+            Err(flume::TrySendError::Disconnected(resp)) | Err(flume::TrySendError::Full(resp)) => {
+                self.state.status.store(REPLY_CANCELLED, Ordering::Release);
+                Err(resp)
+            }
+        }
+    }
+}
+
+impl ReplyReceiver {
+    fn recv_blocking(self) -> Result<Response, ChannelClosedError> {
+        let res = self.rx.recv().map_err(|_| ChannelClosedError);
+        if res.is_ok() {
+            self.state.status.store(REPLY_TAKEN, Ordering::Release);
+        }
+        res
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&self) -> Result<Response, flume::TryRecvError> {
+        let res = self.rx.try_recv();
+        if res.is_ok() {
+            self.state.status.store(REPLY_TAKEN, Ordering::Release);
+        }
+        res
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
+}
+
+impl Drop for ReplyReceiver {
+    fn drop(&mut self) {
+        cancel_reply(&self.rx, &self.state);
+    }
+}
 
 /// Helper trait to abstract over [`flume::Sender`] and [`flume::WeakSender`].
 pub trait UpgradableChannel {
@@ -66,7 +240,7 @@ pub fn request_blocking(
         handle: Option<SocketId>,
         command: Command,
     ) -> Result<Response, ChannelClosedError> {
-        let (resp_tx, resp_rx) = flume::bounded(1);
+        let (resp_tx, resp_rx) = reply_pair();
 
         command_tx
             .send(Request {
@@ -76,7 +250,7 @@ pub fn request_blocking(
             })
             .map_err(|_| ChannelClosedError)?;
 
-        resp_rx.recv().map_err(|_| ChannelClosedError)
+        resp_rx.recv_blocking()
     }
 
     let ch = command_tx.upgrade()?;
@@ -99,7 +273,7 @@ pub fn request(
         handle: Option<SocketId>,
         command: Command,
     ) -> Result<Response, Error> {
-        let (resp_tx, resp_rx) = flume::bounded(1);
+        let (resp_tx, resp_rx) = reply_pair();
 
         command_tx
             .send_async(Request {
@@ -109,7 +283,13 @@ pub fn request(
             })
             .await?;
 
-        resp_rx.recv_async().await.map_err(Error::from)
+        let res = resp_rx.rx.recv_async().await.map_err(Error::from);
+        if res.is_ok() {
+            resp_rx.state.status.store(REPLY_TAKEN, Ordering::Release);
+        }
+        // If this future is cancelled before `Ok(resp)` is returned, `resp_rx` drops next and
+        // `ReplyReceiver::drop` runs `cancel_reply`, setting `CANCELLED` and draining `rx`.
+        res
     }
 
     // impl Future and the returned async block below are required to do this bit of work upgrading
@@ -140,7 +320,7 @@ pub fn request_nonblocking(
         handle: Option<SocketId>,
         command: Command,
     ) -> Result<(), ChannelClosedError> {
-        let (resp_tx, _resp_rx) = flume::bounded(1);
+        let (resp_tx, _resp_rx) = reply_pair();
 
         match command_tx.try_send(Request {
             handle,

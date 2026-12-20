@@ -924,7 +924,10 @@ fn decide_inner(
             .then(|| view.resolve_addr(&canon, true))
             .flatten()
         {
-            Some(IpAddr::V4(v4)) => reply(Rcode::NoError, &[RData::A(v4.octets())]),
+            Some(IpAddr::V4(v4)) if !v4.is_unspecified() => {
+                reply(Rcode::NoError, &[RData::A(v4.octets())])
+            }
+            Some(IpAddr::V4(_)) => reply_negative(Rcode::NoError, &canon),
             // No overlay/extra-record answer: try split-DNS / recursive upstreams.
             _ => forward_or_nxdomain(
                 view,
@@ -947,7 +950,7 @@ fn decide_inner(
             // NoError with an empty answer (NODATA) instead. With the gate ON, answer from overlay
             // data as historically. We never forward this name to a recursive upstream either way:
             // a positive overlay match is authoritative.
-            Some(IpAddr::V6(v6)) if view.enable_ipv6 => {
+            Some(IpAddr::V6(v6)) if view.enable_ipv6 && !v6.is_unspecified() => {
                 reply(Rcode::NoError, &[RData::Aaaa(v6.octets())])
             }
             // NODATA: the name exists but we hold no address of the queried family for it, so it
@@ -1276,6 +1279,11 @@ pub(crate) fn recursive_plan(
     view: &DnsView,
     default_upstreams: Vec<UpstreamTarget>,
 ) -> RecursivePlan {
+    // `[H-12]` Fail closed whenever an exit node is configured but currently unsatisfied: never
+    // fall through to host/tailnet recursive resolvers.
+    if view.exit_node_configured && view.exit_node_unsatisfied {
+        return RecursivePlan::Upstreams(Vec::new());
+    }
     let Some(doh) = view.exit_doh else {
         return RecursivePlan::Upstreams(default_upstreams);
     };
@@ -1384,6 +1392,7 @@ pub(crate) struct DohRuntimeBootstrap {
     pub(crate) fallback_ns_v4: Vec<Ipv4Addr>,
     pub(crate) self_v4: Option<Ipv4Addr>,
     pub(crate) routes: OverlayRouteSnapshot,
+    pub(crate) refuse_private_underlay: bool,
 }
 
 #[cfg(feature = "tun")]
@@ -1504,6 +1513,7 @@ pub(crate) fn tun_forward_plan(
                                     fallback_ns_v4: fb,
                                     self_v4,
                                     routes,
+                                    refuse_private_underlay: false,
                                 }),
                             }))
                         } else {
@@ -1971,6 +1981,9 @@ fn refresh_routing_fields(env: &Env, next: &mut DnsView, active_node_known: Opti
             })
         })
     };
+    if !next.exit_node_configured || next.exit_node_unsatisfied {
+        next.exit_doh = None;
+    }
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {

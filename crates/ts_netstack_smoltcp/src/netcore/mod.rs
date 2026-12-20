@@ -6,6 +6,7 @@ pub use crate::try_response_as;
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     vec,
 };
 use core::{
@@ -33,8 +34,9 @@ mod wake_device;
 
 #[doc(inline)]
 pub use command::{
-    Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, Request, Response,
-    raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
+    Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, ReplyReceiver,
+    ReplySlot, ReplyState, Request, Response, raw, reply_pair, request, request_blocking,
+    request_nonblocking, stack_control, tcp, udp,
 };
 pub use config::Config;
 pub use pipe::{Pipe, PipeDev};
@@ -124,6 +126,35 @@ pub struct Netstack {
     next_tcp_listener_id: usize,
     /// Rotating cursor for collision-checked ephemeral port allocation (`49152..=65535`).
     next_ephemeral_port: u16,
+    /// Socket/listener resources delivered to still-live callers awaiting confirmation (`TAKEN`)
+    /// or cancellation (`CANCELLED` / dropped unread) (`[H-11]`).
+    pending_ack: VecDeque<(Arc<ReplyState>, ReclaimResource)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ReclaimResource {
+    Tcp(SocketId),
+    Listener(socket_impl::tcp::ListenerHandle),
+    Socket(SocketId),
+}
+
+impl ReclaimResource {
+    fn from_response(resp: &Response) -> Option<Self> {
+        match resp {
+            Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
+            | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => {
+                Some(Self::Tcp(*handle))
+            }
+            Response::TcpListen(tcp::listen::Response::Listening { handle }) => {
+                Some(Self::Listener(*handle))
+            }
+            Response::Udp(command::udp::Response::Bound { handle, .. })
+            | Response::Raw(command::raw::Response::Opened { handle }) => {
+                Some(Self::Socket(*handle))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Netstack {
@@ -178,6 +209,7 @@ impl Netstack {
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
             next_ephemeral_port: EPHEMERAL_PORT_START,
+            pending_ack: VecDeque::new(),
         }
     }
 
@@ -464,8 +496,34 @@ impl Netstack {
     /// Process all commands available in the command queue.
     #[tracing::instrument(level = "trace", skip_all)]
     pub fn process_cmds(&mut self) {
+        self.reclaim_dropped_replies();
         while let Ok(cmd) = self.command_rx.try_recv() {
             self.process_one_cmd(cmd);
+        }
+    }
+
+    fn reclaim_dropped_replies(&mut self) {
+        let count = self.pending_ack.len();
+        for _ in 0..count {
+            let Some((state, resource)) = self.pending_ack.pop_front() else {
+                break;
+            };
+            if state.is_taken() {
+                continue;
+            }
+            if state.is_cancelled() {
+                match resource {
+                    ReclaimResource::Tcp(handle) => self.abort_and_reclaim_tcp(handle),
+                    ReclaimResource::Listener(handle) => {
+                        drop(self.process_tcp_listen(tcp::listen::Command::Close { handle }, None));
+                    }
+                    ReclaimResource::Socket(handle) => {
+                        self.remove_socket(handle);
+                    }
+                }
+                continue;
+            }
+            self.pending_ack.push_back((state, resource));
         }
     }
 
@@ -574,9 +632,18 @@ impl Netstack {
                     tracing::debug!(error = %e, "command error");
                 }
 
-                if let Err(resp) = resp.send(otherwise) {
-                    tracing::debug!(resp = ?resp.0, "response channel closed");
-                    self.reclaim_undelivered(&resp.0);
+                let resource = ReclaimResource::from_response(&otherwise);
+                match resp.send(otherwise) {
+                    Ok(Some(state)) => {
+                        if let Some(res) = resource {
+                            self.pending_ack.push_back((state, res));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(undelivered) => {
+                        tracing::debug!(resp = ?undelivered, "response channel closed");
+                        self.reclaim_undelivered(&undelivered);
+                    }
                 }
                 true
             }
@@ -955,7 +1022,7 @@ impl Netstack {
                     .resp
                     .send(crate::netcore::command::Error::missing_socket().into())
                 {
-                    tracing::debug!(resp = ?resp.0, "response channel closed");
+                    tracing::debug!(?resp, "response channel closed");
                 }
 
                 continue;
@@ -1164,8 +1231,8 @@ fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N
 
 #[cfg(test)]
 mod handle_aba_tests {
+    use crate::netcore::{ReplyReceiver, reply_pair};
     use bytes::Bytes;
-    use flume::Receiver;
     use smoltcp::time::Instant;
 
     use crate::netcore::{
@@ -1182,8 +1249,8 @@ mod handle_aba_tests {
     /// Build a `Request` plus the receiver that captures its single response, so a test driving
     /// `process_one_cmd` directly can both queue a command and later inspect what it was answered
     /// with (the production `request*` helpers own the receiver, so they aren't usable here).
-    fn req(handle: Option<SocketId>, command: impl Into<Command>) -> (Request, Receiver<Response>) {
-        let (resp, rx) = flume::bounded(1);
+    fn req(handle: Option<SocketId>, command: impl Into<Command>) -> (Request, ReplyReceiver) {
+        let (resp, rx) = reply_pair();
         (
             Request {
                 handle,
@@ -1682,5 +1749,26 @@ mod teardown_delivery_tests {
             .expect("netstack alive");
         }
         assert_eq!(stack.command_rx.len(), 1000);
+    }
+
+    #[test]
+    fn h11_dropped_unpolled_reply_reclaims_bound_socket() {
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let (resp, rx) = crate::netcore::reply_pair();
+        stack.process_one_cmd(crate::netcore::Request {
+            handle: None,
+            command: crate::netcore::udp::Command::Bind {
+                endpoint: "0.0.0.0:0".parse().unwrap(),
+            }
+            .into(),
+            resp,
+        });
+        assert_eq!(stack.socket_registry.len(), 1);
+        assert_eq!(stack.pending_ack.len(), 1);
+        // Drop the unread receiver after `send()` already queued `Bound { handle }`.
+        drop(rx);
+        stack.process_cmds();
+        assert!(stack.pending_ack.is_empty());
+        assert!(stack.socket_registry.is_empty());
     }
 }

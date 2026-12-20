@@ -66,7 +66,7 @@ mod udp;
 pub use class::{FlowClass, RouteTable};
 pub use dialer::{
     DialError, DialedUdp, DirectDialer, ExitDnsDialer, HostExitDialer, ProxyConfig,
-    ProxyExitDialer, ProxyScheme, RealDialer,
+    ProxyExitDialer, ProxyScheme, RealDialer, refuse_direct_host_exit_dst,
 };
 pub use forwarder::{Forwarder, PortSpec, RouteUpdater};
 pub use ipv6_reject::reject_ipv6;

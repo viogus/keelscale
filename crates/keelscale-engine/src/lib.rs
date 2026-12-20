@@ -455,13 +455,15 @@ impl Device {
     /// this fork operates IPv4-only on the tailnet.
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
         if let Some(peer) = self.peer_by_name(name).await? {
-            return Ok(Some(peer.tailnet_address.ipv4.addr()));
+            let ip = peer.tailnet_address.ipv4.addr();
+            return Ok((!ip.is_unspecified()).then_some(ip));
         }
 
         // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
         let me = self.self_node().await?;
         if me.matches_name(name) {
-            return Ok(Some(me.tailnet_address.ipv4.addr()));
+            let ip = me.tailnet_address.ipv4.addr();
+            return Ok((!ip.is_unspecified()).then_some(ip));
         }
 
         Ok(None)
@@ -751,7 +753,8 @@ impl Device {
                     .await
                     .map_err(ts_runtime::Error::from)?;
                 if let Some(peer) = peer {
-                    return Ok(Some(peer.tailnet_address.ipv4.addr()));
+                    let ip = peer.tailnet_address.ipv4.addr();
+                    return Ok((!ip.is_unspecified()).then_some(ip));
                 }
                 // tsnet's dnsMap also resolves our own name; fall back to self.
                 let me = control
@@ -760,7 +763,8 @@ impl Device {
                     .map_err(ts_runtime::Error::from)?
                     .ok_or(Error::Internal(InternalErrorKind::Actor))?;
                 if me.matches_name(&name) {
-                    Ok(Some(me.tailnet_address.ipv4.addr()))
+                    let ip = me.tailnet_address.ipv4.addr();
+                    Ok((!ip.is_unspecified()).then_some(ip))
                 } else {
                     Ok(None)
                 }
@@ -1667,6 +1671,7 @@ mod tests {
             ssh_host_keys: Vec::new(),
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         };
         assert!(is_node_key_admitted(
             node.expired,

@@ -89,6 +89,12 @@ pub struct CapGrant {
     pub caps: BTreeMap<String, Vec<String>>,
 }
 
+/// Maximum retained [`CapGrant`] entries produced by [`retain_cap_grants`] (`[C-01]`).
+pub const MAX_RETAINED_CAP_GRANTS: usize = 16_384;
+/// Maximum cumulative cloned source prefix / node-capability entries across retained grants
+/// (`[C-01]`), preventing `SrcIPs × CapGrant` quadratic heap amplification.
+pub const MAX_CAP_GRANT_SRC_ITEMS_TOTAL: usize = 131_072;
+
 /// Retain the peer-capability grants from a set of `MapResponse` filter rules — the application-rule
 /// counterpart to [`rules_to_pf`], which keeps exactly what that drops. Network rules are skipped.
 /// Both `SrcIp::IpRange` (→ [`CapGrant::src_pfxs`]) and `SrcIp::NodeCap` (→
@@ -100,6 +106,7 @@ where
     'r: 'f,
 {
     let mut out = Vec::new();
+    let mut total_src_items = 0usize;
     for rule in rules {
         let Some(app) = rule.as_app() else {
             continue;
@@ -108,11 +115,31 @@ where
         let mut src_node_caps = Vec::new();
         for src in &app.src_ips {
             match src {
-                pf_serde::SrcIp::IpRange(r) => src_pfxs.extend(r.iter_prefixes()),
-                pf_serde::SrcIp::NodeCap(cap) => src_node_caps.push(cap.to_string()),
+                pf_serde::SrcIp::IpRange(r) => {
+                    for pfx in r.iter_prefixes() {
+                        src_pfxs.push(pfx);
+                        if src_pfxs.len() >= 8_192 {
+                            break;
+                        }
+                    }
+                }
+                pf_serde::SrcIp::NodeCap(cap) => {
+                    if src_node_caps.len() < 256 {
+                        src_node_caps.push(cap.to_string());
+                    }
+                }
             }
         }
+        let per_grant_src = src_pfxs.len().saturating_add(src_node_caps.len());
         for grant in &app.cap_grant {
+            if out.len() >= MAX_RETAINED_CAP_GRANTS {
+                return out;
+            }
+            let next_src_items = total_src_items.saturating_add(per_grant_src);
+            if next_src_items > MAX_CAP_GRANT_SRC_ITEMS_TOTAL {
+                return out;
+            }
+            total_src_items = next_src_items;
             let caps = grant
                 .peer_caps
                 .iter()
@@ -415,5 +442,22 @@ mod test {
             &pf_serde::Map::from_iter([(pf::CLEAR_MAP_KEY, None)]),
         );
         assert_eq!(filters.len(), 0);
+    }
+
+    #[test]
+    fn c01_retain_cap_grants_enforces_grant_and_src_item_caps() {
+        let mut grants = Vec::new();
+        for _ in 0..=MAX_RETAINED_CAP_GRANTS {
+            grants.push(pf_serde::CapGrant {
+                dsts: vec!["100.64.0.1/32".parse().unwrap()],
+                peer_caps: BTreeMap::new(),
+            });
+        }
+        let rule = pf_serde::FilterRule::Application(pf_serde::AppRule {
+            src_ips: vec![SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap())],
+            cap_grant: grants,
+        });
+        let retained = retain_cap_grants(&[rule]);
+        assert_eq!(retained.len(), MAX_RETAINED_CAP_GRANTS);
     }
 }

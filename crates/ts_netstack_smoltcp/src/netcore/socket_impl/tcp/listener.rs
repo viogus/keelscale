@@ -878,7 +878,7 @@ mod tests {
         use smoltcp::wire::TcpControl;
         for blocked in [true, false] {
             let mut c = PendingConnection::new();
-            let (resp, reply) = flume::bounded(1);
+            let (resp, reply) = crate::netcore::reply_pair();
             let abandoned = crate::netcore::Request {
                 handle: None,
                 command: TcpListenCommand::Accept { handle: c.listener }.into(),

@@ -2410,6 +2410,7 @@ mod tests {
             ssh_host_keys: Vec::new(),
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         };
         let prof = ts_control::UserProfile {
             id: 7,

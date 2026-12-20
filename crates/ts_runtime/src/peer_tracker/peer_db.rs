@@ -684,6 +684,7 @@ mod test {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         }
     }
 
@@ -1390,6 +1391,7 @@ mod test {
                     ssh_host_keys: vec![],
                     service_vips: Default::default(),
                     unsigned_peer_api_only: false,
+                    unsigned_wire_caps: vec![],
                 }
             })
             .collect()

@@ -1714,11 +1714,7 @@ async fn poll_connection(
                 .await;
                 watchdog.set_phase(PollPhase::ProcessingResponse);
 
-                if !control_url_is_loopback(control_url)
-                    && let Some(ref mut derp_map) = state_update.derp
-                {
-                    sanitize_non_loopback_derp_map(derp_map);
-                }
+                sanitize_state_update_for_control_url(&mut state_update, control_url);
 
                 if let Some(dial_plan) = &state_update.dial_plan
                     && control_dialer.update_dial_plan(dial_plan)
@@ -1833,7 +1829,24 @@ async fn begin_side_command(
     }
 }
 
-fn control_url_is_loopback(url: &Url) -> bool {
+pub(crate) fn sanitize_state_update_for_control_url(
+    state_update: &mut StateUpdate,
+    control_url: &Url,
+) {
+    let allow_loopback = control_url_is_loopback(control_url);
+    if let Some(ref mut derp_map) = state_update.derp {
+        for region in derp_map.values_mut() {
+            for srv in &mut region.servers {
+                srv.allow_loopback_host = allow_loopback;
+            }
+        }
+        if !allow_loopback {
+            sanitize_non_loopback_derp_map(derp_map);
+        }
+    }
+}
+
+pub fn control_url_is_loopback(url: &Url) -> bool {
     let Some(host_raw) = url.host_str() else {
         return false;
     };

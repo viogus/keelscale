@@ -302,23 +302,27 @@ async fn accept_loop(listener: TcpListener, dialer: OverlayDialer, cred: String)
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_CONNS));
     let splice_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
-        let total_permit = match total_sem.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
-        let preauth_permit = match preauth_sem.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
+        // `[L-04]` Always `accept()` BEFORE checking admission semaphores so excess/slow sockets
+        // are dropped immediately rather than wedging the accept loop or backlog.
         let (sock, _peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
-                drop(preauth_permit);
-                drop(total_permit);
                 tracing::warn!(error = %e, "loopback SOCKS5 accept failed; backing off");
                 tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
                 continue;
             }
+        };
+        let Ok(total_permit) = total_sem.clone().try_acquire_owned() else {
+            tracing::debug!(
+                "loopback SOCKS5 dropped: at max total connections ({MAX_TOTAL_CONNS})"
+            );
+            continue;
+        };
+        let Ok(preauth_permit) = preauth_sem.clone().try_acquire_owned() else {
+            tracing::debug!(
+                "loopback SOCKS5 dropped: at max pre-auth connections ({MAX_PREAUTH_CONNS})"
+            );
+            continue;
         };
         let dialer = dialer.clone();
         let cred = cred.clone();

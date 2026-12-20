@@ -284,6 +284,7 @@ impl InnerState {
         &mut self,
         client_mk: MachinePublicKey,
         bk_digest: Option<[u8; 32]>,
+        known_machine_key: bool,
         now: Instant,
     ) -> bool {
         // Check `register_bk_buckets` BEFORE inserting or evicting `register_machine_buckets`
@@ -304,6 +305,11 @@ impl InnerState {
             if !bk_ok {
                 return false;
             }
+        } else if !known_machine_key {
+            // Do NOT insert unknown unauthenticated `MachinePublicKey`s into
+            // `register_machine_buckets` (`[H-05]`): prevents WAN floods from evicting legitimate
+            // machines' rate-limit buckets or thrashing `retain()`/`min_by_key()` under the lock.
+            return true;
         }
         if !self.register_machine_buckets.contains_key(&client_mk)
             && self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS
@@ -527,9 +533,103 @@ pub(crate) fn check_dyn_active_quotas(
     Ok(())
 }
 
+pub(crate) fn is_reapable_stale_ephemeral(n: &NodeRecord, now: DateTime<Utc>) -> bool {
+    !n.is_static
+        && n.ephemeral
+        && n.active_stream_ids.is_empty()
+        && !n.persist_in_flight
+        && now
+            .signed_duration_since(n.last_seen.unwrap_or(n.created))
+            .num_seconds()
+            >= UNSTREAMED_EPHEMERAL_TTL_SECS
+}
+
+/// Read-only quota check mirroring [`check_dyn_active_quotas`] while ignoring stale unstreamed
+/// ephemerals eligible for reaping (`[M-04]`).
+pub(crate) fn check_dyn_active_quotas_excluding_stale(
+    inner: &InnerState,
+    max_dyn_nodes: usize,
+    bk_digest: [u8; 32],
+    client_mk: MachinePublicKey,
+    exclude_id: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<(), &'static str> {
+    let active_dyn_count = inner
+        .nodes
+        .values()
+        .filter(|n| {
+            !n.is_static
+                && !n.expired
+                && Some(n.id) != exclude_id
+                && !is_reapable_stale_ephemeral(n, now)
+        })
+        .count();
+    if active_dyn_count >= max_dyn_nodes {
+        return Err("dynamic bootstrap node limit reached");
+    }
+    let active_bk_count = inner
+        .nodes
+        .values()
+        .filter(|n| {
+            !n.is_static
+                && !n.expired
+                && Some(n.id) != exclude_id
+                && n.bootstrap_key_digest == Some(bk_digest)
+                && !is_reapable_stale_ephemeral(n, now)
+        })
+        .count();
+    if active_bk_count >= MAX_ACTIVE_DYN_NODES_PER_BOOTSTRAP_KEY {
+        return Err("per-bootstrap-key dynamic node limit reached");
+    }
+    let active_mk_count = inner
+        .nodes
+        .values()
+        .filter(|n| {
+            !n.is_static
+                && !n.expired
+                && Some(n.id) != exclude_id
+                && n.effective_machine_key() == Some(client_mk)
+                && !is_reapable_stale_ephemeral(n, now)
+        })
+        .count();
+    if active_mk_count >= MAX_ACTIVE_DYN_NODES_PER_MACHINE_KEY {
+        return Err("per-machine dynamic node limit reached");
+    }
+    Ok(())
+}
+
+/// Ensure assigning `existing_id` onto `bk_digest` (cross-key unexpiry or `OldNodeKey` rotation)
+/// never pushes `bk_digest` past `MAX_TOTAL_DYN_NODES_PER_BOOTSTRAP_KEY` (`[H-05]`).
+pub(crate) fn check_or_select_bk_retained_eviction(
+    inner: &InnerState,
+    bk_digest: [u8; 32],
+    exclude_id: i64,
+) -> Result<Option<(i64, NodePublicKey, bool)>, &'static str> {
+    let total_bk = inner
+        .nodes
+        .values()
+        .filter(|n| !n.is_static && n.id != exclude_id && n.bootstrap_key_digest == Some(bk_digest))
+        .count();
+    if total_bk < MAX_TOTAL_DYN_NODES_PER_BOOTSTRAP_KEY {
+        return Ok(None);
+    }
+    inner
+        .nodes
+        .values()
+        .filter(|n| {
+            !n.is_static
+                && n.id != exclude_id
+                && n.expired
+                && n.bootstrap_key_digest == Some(bk_digest)
+        })
+        .min_by_key(|n| (n.last_seen, n.created, n.id))
+        .map(|n| Some((n.id, n.node_key, !n.ephemeral)))
+        .ok_or("per-bootstrap-key dynamic node limit reached")
+}
+
 /// Select an expired dynamic node to evict (when total per-machine, per-key, or global dynamic
 /// retained capacity is reached) plus a fallback expired dynamic node for IPv4 pool pressure,
-/// preferring same-key/same-machine expired records so one key cannot flush other keys (`[H-08]`).
+/// preferring same-key/same-machine expired records so one key cannot flush other keys (`[H-08]`, `[H-05]`).
 #[allow(clippy::type_complexity)]
 pub(crate) fn select_expired_dyn_eviction(
     inner: &InnerState,
@@ -583,7 +683,22 @@ pub(crate) fn select_expired_dyn_eviction(
     let preferred_expired = oldest_mk_expired
         .or(oldest_bk_expired)
         .or(oldest_global_expired);
-    let mandatory_evict = if total_mk >= MAX_TOTAL_DYN_NODES_PER_MACHINE_KEY {
+    let mandatory_evict = if total_mk >= MAX_TOTAL_DYN_NODES_PER_MACHINE_KEY
+        && total_bk >= MAX_TOTAL_DYN_NODES_PER_BOOTSTRAP_KEY
+    {
+        let both = inner
+            .nodes
+            .values()
+            .filter(|n| {
+                !n.is_static
+                    && n.expired
+                    && n.effective_machine_key() == Some(client_mk)
+                    && n.bootstrap_key_digest == Some(bk_digest)
+            })
+            .min_by_key(|n| (n.last_seen, n.created, n.id))
+            .map(|n| (n.id, n.node_key, !n.ephemeral));
+        Some(both.ok_or("per-bootstrap-key dynamic node limit reached")?)
+    } else if total_mk >= MAX_TOTAL_DYN_NODES_PER_MACHINE_KEY {
         oldest_mk_expired
     } else if total_bk >= MAX_TOTAL_DYN_NODES_PER_BOOTSTRAP_KEY {
         oldest_bk_expired
@@ -639,7 +754,7 @@ pub(crate) fn remaining_dyn_route_budget(
     let used_by_others: usize = inner
         .nodes
         .values()
-        .filter(|n| !n.is_static && !n.ephemeral && Some(n.id) != exclude_node_id)
+        .filter(|n| !n.is_static && Some(n.id) != exclude_node_id)
         .map(|n| n.candidate_approved_routes(&inner.manifest).len())
         .sum();
     MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES
@@ -665,7 +780,7 @@ pub(crate) fn filter_advertised_routes_for_record(
             valid_deduped.push(tr);
         }
     }
-    if rec.is_static || rec.ephemeral {
+    if rec.is_static {
         return valid_deduped;
     }
 
@@ -1131,6 +1246,7 @@ pub(crate) fn try_apply_map_update_fast(
         let prev_disco = cand.disco_key;
         let prev_derp = cand.home_derp;
         let prev_cap = cand.cap;
+        let prev_adv_routes = cand.advertised_routes.clone();
         changed |= update_record_from_map_req(
             &mut cand,
             req,
@@ -1142,6 +1258,7 @@ pub(crate) fn try_apply_map_update_fast(
         if !cand.is_static
             && !cand.ephemeral
             && (routes_changed
+                || cand.advertised_routes != prev_adv_routes
                 || cand.disco_key != prev_disco
                 || cand.home_derp != prev_derp
                 || cand.cap != prev_cap)
@@ -1218,6 +1335,7 @@ pub(crate) fn try_open_map_session_fast(
         let prev_disco = cand.disco_key;
         let prev_derp = cand.home_derp;
         let prev_cap = cand.cap;
+        let prev_adv_routes = cand.advertised_routes.clone();
         map_changed |= update_record_from_map_req(
             &mut cand,
             req,
@@ -1229,6 +1347,7 @@ pub(crate) fn try_open_map_session_fast(
         if !cand.is_static
             && !cand.ephemeral
             && (routes_changed
+                || cand.advertised_routes != prev_adv_routes
                 || cand.disco_key != prev_disco
                 || cand.home_derp != prev_derp
                 || cand.cap != prev_cap)

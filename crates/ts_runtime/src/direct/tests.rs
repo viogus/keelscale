@@ -101,6 +101,7 @@ fn node_with_keys(disco: DiscoPublicKey, node_key: NodePublicKey, stable: &str) 
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
     }
 }
 

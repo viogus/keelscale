@@ -1349,11 +1349,9 @@ impl PeerTracker {
             ts_control::PeerUpdate::Delta { remove, upsert } => {
                 tracing::trace!("delta peer update");
 
-                for peer in upsert {
-                    let id = self.upsert_from_control(peer, now);
-                    upserts.insert(id);
-                }
-
+                // Match Go `controlclient` (`PeersRemoved` before `PeersChanged`) so a delta that
+                // removes an old node by `NodeId` and upserts a successor reusing that `NodeId`
+                // deletes the departing peer before inserting the successor (`[C-03]`).
                 for peer in remove {
                     let Some((id, _node)) = self.peer_db.remove(peer) else {
                         // A benign, expected race: the peer may already be gone (dropped in a prior
@@ -1369,6 +1367,11 @@ impl PeerTracker {
                     };
 
                     deletions.insert(id);
+                }
+
+                for peer in upsert {
+                    let id = self.upsert_from_control(peer, now);
+                    upserts.insert(id);
                 }
             }
         }

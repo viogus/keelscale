@@ -37,6 +37,8 @@ pub const HARD_MAX_SESSIONS_PER_MACHINE: usize = 8;
 pub const MAX_UNAUTH_RPC_BODY_BYTES: usize = 32 * 1024;
 /// Global concurrent unauthenticated RPC body budget (`512 * 32 KiB = 16 MiB` total RAM ceiling).
 pub const MAX_CONCURRENT_UNAUTH_BODY_READS: usize = 512;
+/// Global concurrent authenticated RPC body budget (`256 * 256 KiB = 64 MiB` total RAM ceiling).
+pub const MAX_CONCURRENT_AUTHED_BODY_READS: usize = 256;
 /// Minimum grace window (`1.5s`) during which a newly admitted single-connection `/64` bucket
 /// cannot be evicted by other single-connection `/64` buckets, defeating `/48` handshake churn DoS
 /// while still evicting multi-connection buckets immediately and stalled connections after `1.5s`.
@@ -96,6 +98,7 @@ struct BucketEntry {
 #[derive(Default)]
 struct HandshakeLimiterInner {
     per_bucket: HashMap<IpBucket, BucketEntry>,
+    per_v6_slash48: HashMap<[u8; 6], (u64, Instant)>,
     dropped_total: u64,
     last_warn: Option<Instant>,
 }
@@ -143,6 +146,17 @@ impl Drop for BucketGuard {
         };
         if remove_now {
             g.per_bucket.remove(&self.bucket);
+        }
+        if self.refund_on_drop
+            && self.limiter.refill_per_sec > 0
+            && let Some(s48) = self.bucket.v6_slash48()
+            && let Some((mt, _)) = g.per_v6_slash48.get_mut(&s48)
+        {
+            let max_s48_mt = self.limiter.max_millitokens.saturating_mul(4);
+            *mt = mt.saturating_add(1000).min(max_s48_mt);
+            if *mt >= max_s48_mt {
+                g.per_v6_slash48.remove(&s48);
+            }
         }
     }
 }
@@ -229,18 +243,64 @@ impl HandshakeRateLimiter {
 
         let over_concurrent = entry.active >= limit;
         let over_rate = refill_rate > 0 && entry.millitokens < 1000;
+        let drop_idle_if_rejected =
+            entry.active == 0 && (refill_rate == 0 || entry.millitokens >= max_mt);
         if over_concurrent || over_rate {
-            let drop_idle = entry.active == 0 && (refill_rate == 0 || entry.millitokens >= max_mt);
-            if drop_idle {
+            if drop_idle_if_rejected {
                 g.per_bucket.remove(&bucket);
             }
             Self::note_drop(&mut g, peer_ip, limit, self.label, now);
             return None;
         }
 
+        if refill_rate > 0
+            && let Some(s48) = bucket.v6_slash48()
+        {
+            let max_s48_mt = max_mt.saturating_mul(4);
+            let s48_refill = refill_rate.saturating_mul(4);
+            if !g.per_v6_slash48.contains_key(&s48)
+                && g.per_v6_slash48.len() >= MAX_TRACKED_IP_BUCKETS
+            {
+                g.per_v6_slash48
+                    .retain(|_, (_, last)| now.saturating_duration_since(*last) < BUCKET_IDLE_TTL);
+                if g.per_v6_slash48.len() >= MAX_TRACKED_IP_BUCKETS
+                    && let Some(oldest) = g
+                        .per_v6_slash48
+                        .iter()
+                        .min_by_key(|(_, (_, last))| *last)
+                        .map(|(&k, _)| k)
+                {
+                    g.per_v6_slash48.remove(&oldest);
+                }
+            }
+            let (s48_mt, s48_last) = g.per_v6_slash48.entry(s48).or_insert((max_s48_mt, now));
+            let raw_elapsed = now.saturating_duration_since(*s48_last);
+            let raw_ms = raw_elapsed.as_millis();
+            let elapsed_ms = raw_ms.min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = elapsed_ms.saturating_mul(u64::from(s48_refill));
+                *s48_mt = s48_mt.saturating_add(added).min(max_s48_mt);
+                if *s48_mt >= max_s48_mt || raw_ms >= 60_000 {
+                    *s48_last = now;
+                } else {
+                    *s48_last += Duration::from_millis(elapsed_ms);
+                }
+            }
+            if *s48_mt < 1000 {
+                if drop_idle_if_rejected {
+                    g.per_bucket.remove(&bucket);
+                }
+                Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+                return None;
+            }
+            *s48_mt -= 1000;
+        }
+
         if refill_rate > 0 {
+            let entry = g.per_bucket.get_mut(&bucket).expect("bucket present");
             entry.millitokens -= 1000;
         }
+        let entry = g.per_bucket.get_mut(&bucket).expect("bucket present");
         entry.active += 1;
         Some(BucketGuard {
             limiter: Arc::clone(self),
@@ -701,6 +761,7 @@ pub(crate) struct ConnectionPools {
     pub(crate) unauth_h2_pool: Arc<EvictingStagePool>,
     pub(crate) unauth_h2_ip_limiter: Arc<HandshakeRateLimiter>,
     pub(crate) unauth_body_sem: Arc<Semaphore>,
+    pub(crate) authed_body_sem: Arc<Semaphore>,
     pub(crate) session_sem: Arc<Semaphore>,
     pub(crate) dynamic_session_sem: Arc<Semaphore>,
     pub(crate) session_ip_limiter: Arc<HandshakeRateLimiter>,
@@ -733,6 +794,7 @@ impl ConnectionPools {
                 "unauth-h2",
             )),
             unauth_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UNAUTH_BODY_READS)),
+            authed_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTHED_BODY_READS)),
             session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
             dynamic_session_sem: Arc::new(Semaphore::new(MAX_DYNAMIC_NOISE_SESSIONS)),
             session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
@@ -792,6 +854,7 @@ pub(crate) struct ConnAuthTracker {
     authed_cancel_tx: watch::Sender<bool>,
     gate: Mutex<GateInner>,
     unauth_body_sem: Arc<Semaphore>,
+    authed_body_sem: Arc<Semaphore>,
     session_sem: Arc<Semaphore>,
     dynamic_session_sem: Arc<Semaphore>,
     session_ip_limiter: Arc<HandshakeRateLimiter>,
@@ -799,7 +862,9 @@ pub(crate) struct ConnAuthTracker {
 }
 
 pub(crate) enum RpcFlightTicket {
-    AlreadyAuthed,
+    AlreadyAuthed {
+        _body_permit: Option<OwnedSemaphorePermit>,
+    },
     Unauthed {
         tracker: Arc<ConnAuthTracker>,
         _body_permit: Option<OwnedSemaphorePermit>,
@@ -854,6 +919,7 @@ impl ConnAuthTracker {
                 failed_attempts: 0,
             }),
             unauth_body_sem: Arc::clone(&pools.unauth_body_sem),
+            authed_body_sem: Arc::clone(&pools.authed_body_sem),
             session_sem: Arc::clone(&pools.session_sem),
             dynamic_session_sem: Arc::clone(&pools.dynamic_session_sem),
             session_ip_limiter: Arc::clone(&pools.session_ip_limiter),
@@ -883,7 +949,17 @@ impl ConnAuthTracker {
             if matches!(g.stage, ConnPermitStage::Closed) {
                 return Err(UnauthFlightReject::BusyOrClosed);
             }
-            return Ok(RpcFlightTicket::AlreadyAuthed);
+            let body_permit = if needs_body_budget {
+                let Ok(p) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
+                    return Err(UnauthFlightReject::BodyBudgetExhausted);
+                };
+                Some(p)
+            } else {
+                None
+            };
+            return Ok(RpcFlightTicket::AlreadyAuthed {
+                _body_permit: body_permit,
+            });
         }
 
         let body_permit = if needs_body_budget {
@@ -900,7 +976,20 @@ impl ConnAuthTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match g.stage {
-            ConnPermitStage::Authed { .. } => Ok(RpcFlightTicket::AlreadyAuthed),
+            ConnPermitStage::Authed { .. } => {
+                drop(body_permit);
+                let authed_permit = if needs_body_budget {
+                    let Ok(p) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
+                        return Err(UnauthFlightReject::BodyBudgetExhausted);
+                    };
+                    Some(p)
+                } else {
+                    None
+                };
+                Ok(RpcFlightTicket::AlreadyAuthed {
+                    _body_permit: authed_permit,
+                })
+            }
             ConnPermitStage::Closed => Err(UnauthFlightReject::BusyOrClosed),
             ConnPermitStage::Unauthed { .. } => {
                 if g.unauth_rpc_inflight || g.failed_attempts >= MAX_UNAUTH_FAILURES_PER_CONN {

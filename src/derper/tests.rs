@@ -158,6 +158,7 @@ fn server_info_for(addr: SocketAddr, cert_sha256: [u8; 32]) -> ServerConnInfo {
         stun_port: None,
         stun_only: false,
         supports_port_80: false,
+        allow_loopback_host: true,
     }
 }
 

@@ -40,6 +40,12 @@ pub fn apply_dns_with_tun_split_dns(
     )
 }
 
+/// Keep `/etc/resolv.conf` pinned strictly to blackholed `100.100.100.100` (with zero fallback
+/// nameservers) while the Linux standby exit-node kill-switch remains armed (`[H-15]`).
+pub fn apply_standby_exit_dns(state_dir: &Path) -> io::Result<()> {
+    apply_dns_with_tun_split_dns(state_dir, true, None, false, true)
+}
+
 /// Restore the original `/etc/resolv.conf` if `keelscaled` currently owns it.
 pub fn restore_dns(state_dir: &Path) -> io::Result<()> {
     restore_dns_at(
@@ -492,6 +498,71 @@ pub(crate) fn read_trusted_resolv_file(
     let resolved_dir_match = |m: &std::fs::Metadata| {
         systemd_resolve.is_some_and(|(d, i, u)| (m.dev(), m.ino()) == (d, i) && m.uid() == u)
     };
+    let is_sip_var_run = |p: &Path, m: &std::fs::Metadata| {
+        cfg!(target_os = "macos")
+            && (p == Path::new("/private/var/run") || p == Path::new("/var/run"))
+            && m.uid() == 0
+            && m.gid() == 1
+            && (m.permissions().mode() & 0o002) == 0
+    };
+    let verify_trusted_dir_chain = |dir: &Path| -> Option<PathBuf> {
+        let mut hops = 0usize;
+        let mut pending: Vec<std::ffi::OsString> = Vec::new();
+        let mut stack: PathBuf;
+        if dir.is_absolute() {
+            stack = PathBuf::from("/");
+            for c in dir.components() {
+                if !matches!(c, std::path::Component::RootDir) {
+                    pending.push(c.as_os_str().to_owned());
+                }
+            }
+        } else {
+            return std::fs::canonicalize(dir).ok();
+        }
+        pending.reverse();
+        while let Some(part) = pending.pop() {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                stack.pop();
+                continue;
+            }
+            let next = stack.join(&part);
+            let meta = std::fs::symlink_metadata(&next).ok()?;
+            if meta.file_type().is_symlink() {
+                // `[M-13]` Permit root-owned OS directory symlinks (e.g. macOS `/etc -> private/etc`,
+                // `/var -> private/var`, Linux `/var/run -> /run`), bounded to 8 hops.
+                if meta.uid() != 0 || hops >= 8 {
+                    return None;
+                }
+                hops += 1;
+                let target = std::fs::read_link(&next).ok()?;
+                let mut tcomps: Vec<std::ffi::OsString> = target
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::RootDir => None,
+                        other => Some(other.as_os_str().to_owned()),
+                    })
+                    .collect();
+                if target.is_absolute() {
+                    stack = PathBuf::from("/");
+                }
+                tcomps.reverse();
+                pending.extend(tcomps);
+                continue;
+            }
+            let mode = meta.permissions().mode();
+            if !meta.is_dir()
+                || !(owner_ok(meta.uid()) || resolved_dir_match(&meta))
+                || ((mode & 0o022) != 0 && (mode & 0o1000) == 0 && !is_sip_var_run(&next, &meta))
+            {
+                return None;
+            }
+            stack = next;
+        }
+        Some(stack)
+    };
 
     let mut cur = path.to_path_buf();
     let mut final_lmeta = None;
@@ -504,11 +575,16 @@ pub(crate) fn read_trusted_resolv_file(
         let pmode = pmeta.permissions().mode();
         let allow_sticky_now = hop > 0 && allow_sticky_after_symlink;
         let parent_is_resolved = resolved_dir_match(&pmeta);
-        if !pmeta.is_dir()
-            || pmeta.file_type().is_symlink()
-            || !(owner_ok(pmeta.uid()) || parent_is_resolved)
-            || ((pmode & 0o022) != 0 && !(allow_sticky_now && (pmode & 0o1000) != 0))
-        {
+        let parent_ok = if pmeta.file_type().is_symlink() {
+            verify_trusted_dir_chain(parent).is_some()
+        } else {
+            pmeta.is_dir()
+                && (owner_ok(pmeta.uid()) || parent_is_resolved)
+                && ((pmode & 0o022) == 0
+                    || (allow_sticky_now && (pmode & 0o1000) != 0)
+                    || is_sip_var_run(parent, &pmeta))
+        };
+        if !parent_ok {
             return None;
         }
         let lmeta = std::fs::symlink_metadata(&cur).ok()?;
@@ -538,13 +614,13 @@ pub(crate) fn read_trusted_resolv_file(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let canon_parent = std::fs::canonicalize(final_parent).ok()?;
+    let canon_parent = verify_trusted_dir_chain(final_parent)?;
     for anc in canon_parent.ancestors() {
         let ameta = std::fs::symlink_metadata(anc).ok()?;
         let amode = ameta.permissions().mode();
         if !ameta.is_dir()
             || !(owner_ok(ameta.uid()) || resolved_dir_match(&ameta))
-            || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
+            || ((amode & 0o022) != 0 && (amode & 0o1000) == 0 && !is_sip_var_run(anc, &ameta))
         {
             return None;
         }
@@ -951,6 +1027,35 @@ mod tests {
         );
         assert!(!backup.exists());
 
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn h15_apply_standby_exit_dns_pins_only_quad_100_and_preserves_backup() {
+        let dir = tempfile_dir("resolv_h15_standby");
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join(BACKUP_FILENAME);
+        let no_openwrt = dir.join("no_openwrt");
+        fs::write(&resolv, "nameserver 192.168.1.1\n").unwrap();
+
+        apply_dns_at_inner(
+            &resolv,
+            &backup,
+            &no_openwrt,
+            true,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        let written = fs::read_to_string(&resolv).unwrap();
+        assert!(written.contains("nameserver 100.100.100.100\n"));
+        assert!(!written.contains("192.168.1.1"));
+        assert_eq!(
+            fs::read_to_string(&backup).unwrap(),
+            "nameserver 192.168.1.1\n"
+        );
         drop(fs::remove_dir_all(&dir));
     }
 

@@ -339,8 +339,17 @@ pub struct MagicSock {
     allow_private_relay_addrs: AtomicBool,
     /// True only while `!reuse_port` `rebind()` is actively swapping the underlay socket (`[D-H02]`).
     rebind_gap: tokio::sync::watch::Sender<bool>,
-    /// Bounded precomputed X25519 `SalsaBox` cache keyed by verified/known peer `DiscoPublicKey` (`[M-10]`).
-    disco_boxes: Mutex<HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>>,
+    /// Bounded LRU-cached X25519 `SalsaBox` map keyed by verified/known peer `DiscoPublicKey` (`[M-10]`, `[M-07]`).
+    disco_boxes: Mutex<HashMap<DiscoPublicKey, (Arc<ts_disco_protocol::SalsaBox>, u64)>>,
+    disco_box_clock: std::sync::atomic::AtomicU64,
+    /// Global uncached UDP DH miss bucket throttling unknown-sender X25519 work (`[H-06]`).
+    udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
+    /// Striped per-source (`/32` / IPv6 `/48`) pre-AEAD UDP/Geneve disco token buckets (`[H-06]`).
+    udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    /// Striped per-source pre-verifier UDP disco lookup buckets (`[H-06]`).
+    udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    /// Per-claimed-sender pre-AEAD UDP/Geneve disco token buckets (`[H-06]`).
+    udp_pre_aead_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
     /// High-water global pre-AEAD UDP/Geneve disco token bucket bounding total Poly1305 work (`[H-13]`).
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
@@ -429,7 +438,7 @@ impl MagicSock {
         let rebound = sock_tx.subscribe();
         let initial_gen = (rand::rng().next_u32() & 0x00FF_FFFF).max(1);
         let now_init = Instant::now();
-        Ok(Self {
+        let ms = Self {
             sock: sock_tx,
             bound_addr: Mutex::new(bound_addr),
             rebinding: tokio::sync::Mutex::new(()),
@@ -487,7 +496,12 @@ impl MagicSock {
             allow_private_relay_addrs: AtomicBool::new(false),
             rebind_gap: tokio::sync::watch::Sender::new(false),
             disco_boxes: Mutex::default(),
-            udp_pre_aead_disco_bucket: Mutex::new((8_192_000, now_init)),
+            disco_box_clock: std::sync::atomic::AtomicU64::new(1),
+            udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
+            udp_pre_aead_src_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
+            udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
+            udp_pre_aead_sender_buckets: Mutex::default(),
+            udp_pre_aead_disco_bucket: Mutex::new((32_768_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),
             derp_uncached_dh_buckets: Mutex::default(),
@@ -499,7 +513,9 @@ impl MagicSock {
             relay_send_tap: Mutex::new(None),
             #[cfg(test)]
             unreachable: Mutex::default(),
-        })
+        };
+        ms.refresh_cached_self_ips_from_ifaces(None, &[]);
+        Ok(ms)
     }
 
     /// Return this socket's current claimed-sender [`NodePublicKey`] embedded in outbound disco pings.
@@ -900,6 +916,7 @@ impl MagicSock {
         lock(&self.stun_in_flight).clear();
         lock(&self.relay_paths).clear_on_rebind();
         lock(&self.active_udp_legs).clear();
+        self.refresh_cached_self_ips_from_ifaces(None, &[]);
     }
 
     /// Wait until `old`, just taken out of the channel by [`rebind`](Self::rebind), is the last
@@ -1347,13 +1364,10 @@ impl MagicSock {
         // is evidence for the STUN facts, not an advertised endpoint.)
         let bound_to_loopback = local.is_some_and(|l| l.ip().is_loopback());
         eps.retain(|e| crate::local_addrs::is_advertisable(e.addr.ip(), bound_to_loopback));
-        {
-            let mut self_ips = lock(&self.cached_self_ips);
-            self_ips.clear();
-            for e in &eps {
-                self_ips.insert(e.addr.ip().to_canonical());
-            }
-        }
+        self.refresh_cached_self_ips_from_ifaces(
+            (wildcard || self.enable_ipv6).then_some(ifaces.as_slice()),
+            &eps,
+        );
 
         (eps, all_reflexive)
     }
@@ -1570,7 +1584,7 @@ impl MagicSock {
             for &ep in &learned.accepted {
                 if paths
                     .iter()
-                    .any(|(&other, pp)| other != peer && pp.has_candidate(ep))
+                    .any(|(&other, pp)| other != peer && pp.has_verified_or_netmap_candidate(ep))
                 {
                     other_claims.insert(ep);
                 }
@@ -1685,7 +1699,7 @@ impl MagicSock {
                 }
                 if netmap_owner.is_none() && pp.has_netmap_candidate(addr) {
                     netmap_owner = Some(other_peer);
-                } else if learned_owner.is_none() && pp.has_candidate(addr) {
+                } else if learned_owner.is_none() && pp.has_verified_or_netmap_candidate(addr) {
                     learned_owner = Some(other_peer);
                 }
             }
@@ -1965,6 +1979,10 @@ impl MagicSock {
         {
             let mut sb = lock(&self.udp_disco_sender_buckets);
             sb.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
+        }
+        {
+            let mut psb = lock(&self.udp_pre_aead_sender_buckets);
+            psb.retain(|k, _| live.contains(k) || live_relay_servers.contains(k));
         }
 
         if let Some(srv) = self.relay_server() {

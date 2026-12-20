@@ -208,14 +208,14 @@ enum CandidateSource {
     /// Advertised by the control netmap. Authoritative and reconciled on every netmap update:
     /// a netmap candidate that control stops advertising is pruned.
     Netmap,
-    /// Learned from authenticated disco traffic (an inbound ping's source, or a CallMeMaybe).
-    /// Preserved across netmap updates. Dropped when the whole peer leaves the netmap, or evicted
-    /// when the peer's learned set is full and the peer names a new address (the one it named
-    /// least recently goes; see [`MAX_LEARNED_CANDIDATES_PER_PEER`]). Go expires these by time
-    /// instead (`shouldDeleteLocked`, 45 s since `lastGotPing`; `CallMeMaybe` endpoints are
-    /// replaced per message).
+    /// Learned from authenticated direct UDP disco traffic (an inbound ping's source or solicited
+    /// pong). Preserved across netmap updates; eligible for `addr_to_disco` attribution.
     #[default]
     Learned,
+    /// Peer-claimed endpoint from a DERP `CallMeMaybe` (`[H-07]`). Probed actively over UDP, but
+    /// NEVER populates `addr_to_disco` or blocks other peers' authoritative/verified claims until
+    /// confirmed by direct UDP traffic.
+    CallMeMaybe,
 }
 
 /// State of a single candidate endpoint for a peer.
@@ -355,8 +355,10 @@ impl PeerPaths {
         // list: evicting one named later would only drop its state and re-add it.
         let endpoints: Vec<SocketAddr> = endpoints.into_iter().collect();
         for &ep in &endpoints {
-            if source == CandidateSource::Learned
-                && !self.candidates.contains_key(&ep)
+            if matches!(
+                source,
+                CandidateSource::Learned | CandidateSource::CallMeMaybe
+            ) && !self.candidates.contains_key(&ep)
                 && self.learned_candidate_count() >= MAX_LEARNED_CANDIDATES_PER_PEER
             {
                 let Some(stalest) = self.stalest_evictable_learned(&endpoints) else {
@@ -375,10 +377,22 @@ impl PeerPaths {
                 self.in_flight.retain(|_, inflight| inflight.to != stalest);
                 out.evicted.push(stalest);
             }
+            let existed = self.candidates.contains_key(&ep);
             let cand = self.candidates.entry(ep).or_default();
             match source {
                 CandidateSource::Netmap => cand.source = CandidateSource::Netmap,
-                CandidateSource::Learned => cand.last_learned = Some(now),
+                CandidateSource::Learned => {
+                    if !existed || cand.source == CandidateSource::CallMeMaybe {
+                        cand.source = CandidateSource::Learned;
+                    }
+                    cand.last_learned = Some(now);
+                }
+                CandidateSource::CallMeMaybe => {
+                    if !existed {
+                        cand.source = CandidateSource::CallMeMaybe;
+                    }
+                    cand.last_learned = Some(now);
+                }
             }
             out.accepted.push(ep);
         }
@@ -393,19 +407,26 @@ impl PeerPaths {
         self.candidates
             .iter()
             .filter(|(addr, c)| {
-                c.source == CandidateSource::Learned
-                    && self.best != Some(**addr)
+                matches!(
+                    c.source,
+                    CandidateSource::Learned | CandidateSource::CallMeMaybe
+                ) && self.best != Some(**addr)
                     && !named_now.contains(addr)
             })
             .min_by_key(|(addr, c)| (c.last_learned, **addr))
             .map(|(addr, _)| *addr)
     }
 
-    /// The number of candidates currently tracked with [`CandidateSource::Learned`].
+    /// The number of candidates currently tracked with non-netmap sources (`Learned` + `CallMeMaybe`).
     fn learned_candidate_count(&self) -> usize {
         self.candidates
             .values()
-            .filter(|c| c.source == CandidateSource::Learned)
+            .filter(|c| {
+                matches!(
+                    c.source,
+                    CandidateSource::Learned | CandidateSource::CallMeMaybe
+                )
+            })
             .count()
     }
 
@@ -437,6 +458,15 @@ impl PeerPaths {
         now: Instant,
     ) -> LearnedCandidates {
         self.add_candidates(endpoints, CandidateSource::Learned, now)
+    }
+
+    /// Add unverified peer-claimed candidates from a DERP `CallMeMaybe` (`[H-07]`).
+    pub fn add_call_me_maybe_candidates_at(
+        &mut self,
+        endpoints: impl IntoIterator<Item = SocketAddr>,
+        now: Instant,
+    ) -> LearnedCandidates {
+        self.add_candidates(endpoints, CandidateSource::CallMeMaybe, now)
     }
 
     /// Set whether control has switched this node's disco heartbeat off for this peer — Go
@@ -527,6 +557,23 @@ impl PeerPaths {
         self.candidates
             .get(&addr)
             .is_some_and(|c| c.source == CandidateSource::Netmap)
+    }
+
+    /// Whether `addr` is backed by control-plane netmap authority OR verified direct UDP traffic
+    /// (excluding unverified DERP `CallMeMaybe` claims, `[H-07]`).
+    pub fn has_verified_or_netmap_candidate(&self, addr: SocketAddr) -> bool {
+        self.candidates
+            .get(&addr)
+            .is_some_and(|c| c.source != CandidateSource::CallMeMaybe)
+    }
+
+    /// Whether `ip` (canonicalized) matches any control-plane netmap or verified direct UDP
+    /// candidate for this peer (excluding unverified DERP `CallMeMaybe` claims, `[H-07]`).
+    pub fn has_verified_or_netmap_ip(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.candidates.iter().any(|(addr, c)| {
+            c.source != CandidateSource::CallMeMaybe && addr.ip().to_canonical() == ip
+        })
     }
 
     /// Resolve the destination `SocketAddr` of an in-flight probe matching `tx_id`, if any.
@@ -711,6 +758,7 @@ impl PeerPaths {
                 let source = match c.source {
                     CandidateSource::Netmap => "netmap",
                     CandidateSource::Learned => "learned",
+                    CandidateSource::CallMeMaybe => "callmemaybe",
                 };
                 let score = c
                     .quality

@@ -50,6 +50,7 @@ fn test_node() -> Node {
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
     }
 }
 
@@ -4246,4 +4247,35 @@ fn m18_ptr_exact_6_labels_cgnat_partial_reverse_nxdomain_and_response_opcode_qdc
     assert!(!crate::magic_dns::forward::response_matches_query(
         &q, &bad_qd
     ));
+}
+
+#[test]
+fn h12_m08_unsatisfied_exit_fails_closed_and_unspecified_ip_returns_nodata() {
+    let mut v = DnsView::default();
+    v.cfg.magic_dns = true;
+    v.exit_node_configured = true;
+    v.exit_node_unsatisfied = true;
+    v.exit_doh = Some("100.64.0.5:8080".parse().unwrap());
+    let plan = recursive_plan(&v, vec![UpstreamTarget::Udp("1.1.1.1:53".parse().unwrap())]);
+    assert!(matches!(plan, RecursivePlan::Upstreams(ref u) if u.is_empty()));
+
+    let mut v2 = DnsView::default();
+    v2.accept_dns = true;
+    v2.cfg.magic_dns = true;
+    v2.cfg.search_domains = vec!["ts.net".to_owned()];
+    v2.self_node = Some(ts_control::Node {
+        hostname: "self".to_owned(),
+        tailnet: Some("ts.net".to_owned()),
+        tailnet_address: ts_control::TailnetAddress {
+            ipv4: "0.0.0.0/32".parse().unwrap(),
+            ipv6: "::/128".parse().unwrap(),
+        },
+        ..test_node()
+    });
+    let q = build_query(0x1830, &["self", "ts", "net"], 1, 1);
+    let Some(Decision::Reply(resp)) = decide(&v2, &q) else {
+        panic!("expected NODATA reply for unspecified self IP");
+    };
+    assert_eq!(resp[3] & 0x0F, 0); // NoError
+    assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0); // ANCOUNT == 0
 }

@@ -142,7 +142,9 @@ impl DaemonExitGuard {
             format!("TUN configuration failed: Linux exit-node kill-switch unavailable: {e}")
         })?;
         if let Err(e) = fresh.install_pre_tun_exit_killswitch(&routes) {
-            fresh.teardown();
+            // `[H-14]` Retain `fresh` without calling `teardown()` so any partially installed or
+            // pre-crash fail-closed `table 5280` blackholes and RPDB rules remain armed.
+            *guard = Some(fresh);
             return Err(format!(
                 "TUN configuration failed: Linux exit-node kill-switch failed: {e}"
             ));

@@ -1202,15 +1202,26 @@ impl ControlClock {
         control_time: chrono::DateTime<chrono::Utc>,
         mono_now: Instant,
     ) -> bool {
+        if control_time < ts_control::flag_expired_peers_epoch() {
+            tracing::warn!(%control_time, "ignoring pre-epoch MapResponse.ControlTime");
+            return false;
+        }
+        const MAX_BACKWARD_SKEW_MS: i64 = 10 * 60 * 1_000;
         let shifted = match self.anchor {
             None => true,
             Some((prev_ct, prev_at)) => {
                 let elapsed = mono_now.saturating_duration_since(prev_at);
                 let estimated = saturating_add_elapsed(prev_ct, elapsed);
-                control_time
-                    .timestamp_millis()
-                    .abs_diff(estimated.timestamp_millis())
-                    > 1_000
+                let diff_ms = control_time.timestamp_millis() - estimated.timestamp_millis();
+                if diff_ms < -MAX_BACKWARD_SKEW_MS {
+                    tracing::warn!(
+                        %control_time,
+                        %estimated,
+                        "ignoring backward-regressed MapResponse.ControlTime"
+                    );
+                    return false;
+                }
+                diff_ms.unsigned_abs() > 1_000
             }
         };
         if shifted {
@@ -1465,7 +1476,10 @@ async fn replay_cached_netmap(params: &Params) {
         return;
     };
     let cache = ts_control::NetmapCache::new(dir);
-    let Some(update) = cache.load_state_update().await else {
+    let Some(update) = cache
+        .load_state_update_for_url(&params.config.server_url)
+        .await
+    else {
         return;
     };
     let peers = match update.peer_update.as_ref() {

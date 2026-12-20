@@ -203,16 +203,26 @@ pub async fn connect<'c>(
         Url::parse(&format!("https://{host}:{port}/derp"))?
     };
 
+    const DERP_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
     let client = ts_http_util::http1::connect(conn).await?;
 
-    let resp = client
-        .send(ts_http_util::make_upgrade_req(&url, "DERP", None)?)
-        .await?;
+    let upgraded = tokio::time::timeout(DERP_HANDSHAKE_TIMEOUT, async {
+        let resp = client
+            .send(ts_http_util::make_upgrade_req(&url, "DERP", None)?)
+            .await?;
 
-    let upgraded = ts_http_util::do_upgrade(resp)
-        .await
-        .map_err(tokio::io::Error::other)
-        .map_err(Error::from)?;
+        ts_http_util::do_upgrade(resp)
+            .await
+            .map_err(tokio::io::Error::other)
+            .map_err(Error::from)
+    })
+    .await
+    .map_err(|_| {
+        Error::IoFailure(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "DERP HTTP upgrade timed out",
+        ))
+    })??;
 
     Ok(Some(DerpStream::from_upgraded(upgraded)))
 }
@@ -224,6 +234,21 @@ where
     /// Perform a derp handshake over the given transport and return a [`Client`].
     #[tracing::instrument(skip_all)]
     pub async fn handshake(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
+        const DERP_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+        tokio::time::timeout(
+            DERP_HANDSHAKE_TIMEOUT,
+            Self::handshake_inner(conn, node_keypair),
+        )
+        .await
+        .map_err(|_| {
+            Error::IoFailure(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "DERP protocol handshake timed out",
+            ))
+        })?
+    }
+
+    async fn handshake_inner(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
         let (read_conn, write_conn) = tokio::io::split(conn);
 
         let mut fw = FramedWrite::new(write_conn, frame::Codec);
@@ -1017,6 +1042,7 @@ mod tests {
             stun_port: None,
             stun_only: false,
             supports_port_80: false,
+            allow_loopback_host: true,
         }]
     }
 

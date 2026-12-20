@@ -247,12 +247,13 @@ impl Drop for HostGuard {
                     if_name: standby_routes.if_name.clone(),
                     ..Default::default()
                 }));
-                if host
-                    .install_pre_tun_exit_killswitch(&standby_routes)
-                    .is_ok()
-                {
-                    return;
+                if let Err(err) = host.install_pre_tun_exit_killswitch(&standby_routes) {
+                    tracing::error!(
+                        error = %err,
+                        "HostGuard drop failed to downgrade to standby exit kill-switch; preserving existing rules/blackholes instead of tearing down"
+                    );
                 }
+                return;
             }
             host.teardown();
         }
@@ -1525,11 +1526,18 @@ impl TunActor {
         let host_resolver = self.env.exit_host_resolver();
         let exit_proxy = self.env.exit_proxy.clone();
         let bind_lock = self.peerapi_bind_lock.clone();
+        let tun_name = Some(
+            self.tun_config
+                .name
+                .clone()
+                .unwrap_or_else(|| "keel0".to_owned()),
+        );
         let abort_handle = self._joinset.spawn(async move {
             let guard = bind_lock.lock().await;
             {
                 crate::peerapi::serve_host(
                     bind_addr,
+                    tun_name,
                     channel,
                     view_rx,
                     filter_rx,

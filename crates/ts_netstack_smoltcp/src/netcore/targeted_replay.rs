@@ -85,6 +85,7 @@ impl TargetedReplay {
     }
 }
 impl Netstack {
+    #[allow(clippy::result_large_err)]
     pub(super) fn enqueue_targeted(&mut self, req: Request) -> Result<(), Request> {
         let (Some(id), Some(replay)) = (req.handle, self.targeted_replay.as_mut()) else {
             return Err(req);
@@ -340,8 +341,8 @@ mod tests {
         stack: &mut Netstack,
         handle: Option<SocketId>,
         command: impl Into<Command>,
-    ) -> flume::Receiver<Response> {
-        let (resp, rx) = flume::bounded(1);
+    ) -> crate::netcore::ReplyReceiver {
+        let (resp, rx) = crate::netcore::reply_pair();
         stack.process_one_cmd(Request {
             handle,
             command: command.into(),
@@ -430,7 +431,7 @@ mod tests {
         assert_eq!(stack.metrics.counts().safety_net_sweeps, 0);
         (stack, dev, client, server)
     }
-    pub(super) fn assert_recv(rx: &flume::Receiver<Response>, bytes: &[u8]) {
+    pub(super) fn assert_recv(rx: &crate::netcore::ReplyReceiver, bytes: &[u8]) {
         match rx.try_recv().unwrap() {
             Response::TcpStream(stream::Response::Recv { buf }) => assert_eq!(&buf[..], bytes),
             r => panic!("{r:?}"),

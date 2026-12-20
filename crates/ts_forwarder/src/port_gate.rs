@@ -67,6 +67,8 @@ struct Slot {
     generation: u32,
     /// Last packet seen for this port (or when it started opening), in seconds since the epoch.
     last: u32,
+    /// Client source IPv4 that opened this port slot (for per-source active-port quota accounting).
+    owner_src: Option<core::net::Ipv4Addr>,
 }
 
 /// One port's listener generation: what the manager is asked to open and reports back about.
@@ -84,6 +86,8 @@ struct Inner {
     /// Ports that are opening, open or closing, across both protocols.
     active: usize,
     max_active: usize,
+    active_by_src: HashMap<core::net::Ipv4Addr, usize>,
+    refuses_exit_dsts: bool,
     open_requests: tokio::sync::mpsc::UnboundedSender<PortRef>,
     routes: Option<tokio::sync::watch::Receiver<crate::class::RouteTable>>,
 }
@@ -121,6 +125,7 @@ impl PortGate {
             state: State::Closed,
             generation: 0,
             last: 0,
+            owner_src: None,
         };
         let inner = Inner {
             ingress,
@@ -135,6 +140,8 @@ impl PortGate {
             next_generation: 1,
             active: 0,
             max_active,
+            active_by_src: HashMap::new(),
+            refuses_exit_dsts: false,
             open_requests: tx,
             routes: None,
         };
@@ -157,6 +164,10 @@ impl PortGate {
         self.lock().routes = Some(routes);
     }
 
+    pub(crate) fn set_refuses_exit_dsts(&self, refuses: bool) {
+        self.lock().refuses_exit_dsts = refuses;
+    }
+
     /// Offer one inbound packet to the forwarder netstack.
     pub fn ingress(&self, packet: &[u8]) -> Admit {
         self.ingress_impl(packet, None)
@@ -171,21 +182,39 @@ impl PortGate {
     fn ingress_impl(&self, packet: &[u8], admit: Option<AdmissionCallback<'_>>) -> Admit {
         let mut inner = self.lock();
 
-        let Some((proto, port, initiating, dst_ip)) = classify(packet) else {
+        let Some((proto, port, initiating, src_ip, dst_ip)) = classify(packet) else {
             return inner.pass(packet, admit);
         };
-        if inner.routes.as_ref().is_some_and(|rx| {
-            rx.borrow()
-                .classify(core::net::IpAddr::V4(dst_ip))
-                .is_none()
-        }) {
+        let dst_sa = core::net::SocketAddr::new(core::net::IpAddr::V4(dst_ip), port);
+        if crate::dialer::is_forbidden_subnet_or_metadata_dst(dst_sa) {
             return Admit::Dropped;
+        }
+        if let Some(rx) = inner.routes.as_ref() {
+            let class = rx.borrow().classify(core::net::IpAddr::V4(dst_ip));
+            match class {
+                None => return Admit::Dropped,
+                Some(crate::FlowClass::ExitNode)
+                    if inner.refuses_exit_dsts
+                        || crate::dialer::refuse_direct_host_exit_dst(
+                            crate::FlowClass::ExitNode,
+                            dst_sa,
+                        )
+                        .is_err() =>
+                {
+                    return Admit::Dropped;
+                }
+                Some(_) => {}
+            }
         }
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
             State::Open => {
-                slot.last = now;
+                // `[M-09]` Refresh idle timestamp only on initiating packets so non-initiating
+                // spoofed traffic cannot pin open slots indefinitely.
+                if initiating {
+                    slot.last = now;
+                }
                 inner.pass(packet, admit)
             }
             State::Opening | State::Closing if initiating => inner.hold(proto, port, packet),
@@ -196,13 +225,20 @@ impl PortGate {
                     tracing::debug!(?proto, %port, "port gate: at max active ports; dropping");
                     return Admit::Dropped;
                 }
+                const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
+                let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
+                if inner.active_by_src.get(&src_ip).copied().unwrap_or(0) >= per_src_cap {
+                    tracing::debug!(?proto, %port, %src_ip, "port gate: at per-src port cap; dropping");
+                    return Admit::Dropped;
+                }
                 if inner.held_bytes + packet.len() > MAX_HELD_BYTES {
                     return Admit::Dropped;
                 }
-                let Some(generation) = inner.request_open(proto, port, now) else {
+                let Some(generation) = inner.request_open(proto, port, now, src_ip) else {
                     return Admit::Dropped;
                 };
                 inner.active += 1;
+                *inner.active_by_src.entry(src_ip).or_insert(0) += 1;
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
                 inner.hold(proto, port, packet)
             }
@@ -273,8 +309,20 @@ impl PortGate {
             return Some((proto, port, new_generation));
         }
         inner.take_held(proto, port);
-        inner.slots(proto)[port as usize].state = State::Closed;
-        inner.active -= 1;
+        let owner_src = {
+            let slot = &mut inner.slots(proto)[port as usize];
+            slot.state = State::Closed;
+            slot.owner_src.take()
+        };
+        inner.active = inner.active.saturating_sub(1);
+        if let Some(src) = owner_src
+            && let Some(cnt) = inner.active_by_src.get_mut(&src)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                inner.active_by_src.remove(&src);
+            }
+        }
         None
     }
 
@@ -334,7 +382,13 @@ impl Inner {
     }
 
     /// Move a closed port to `Opening` under a new generation and ask the manager to open it.
-    fn request_open(&mut self, proto: Proto, port: u16, now: u32) -> Option<u32> {
+    fn request_open(
+        &mut self,
+        proto: Proto,
+        port: u16,
+        now: u32,
+        src_ip: core::net::Ipv4Addr,
+    ) -> Option<u32> {
         let generation = self.bump_generation();
         // Manager gone: nothing will ever open the port.
         self.open_requests.send((proto, port, generation)).ok()?;
@@ -342,6 +396,7 @@ impl Inner {
         slot.state = State::Opening;
         slot.generation = generation;
         slot.last = now;
+        slot.owner_src = Some(src_ip);
         Some(generation)
     }
 
@@ -376,13 +431,14 @@ impl Inner {
     }
 }
 
-/// `(protocol, destination port, opens a flow, dst_v4)` for an unfragmented IPv4 TCP/UDP packet;
+/// `(protocol, destination port, opens a flow, src_v4, dst_v4)` for an unfragmented IPv4 TCP/UDP packet;
 /// `None` for anything the gate passes through untouched.
-fn classify(packet: &[u8]) -> Option<(Proto, u16, bool, core::net::Ipv4Addr)> {
+fn classify(packet: &[u8]) -> Option<(Proto, u16, bool, core::net::Ipv4Addr, core::net::Ipv4Addr)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.more_frags() || ip.frag_offset() != 0 {
         return None;
     }
+    let src_ip = ip.src_addr();
     let dst_ip = ip.dst_addr();
     match ip.next_header() {
         IpProtocol::Tcp => {
@@ -390,14 +446,20 @@ fn classify(packet: &[u8]) -> Option<(Proto, u16, bool, core::net::Ipv4Addr)> {
             if tcp.dst_port() == 0 {
                 return None;
             }
-            Some((Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack(), dst_ip))
+            Some((
+                Proto::Tcp,
+                tcp.dst_port(),
+                tcp.syn() && !tcp.ack(),
+                src_ip,
+                dst_ip,
+            ))
         }
         IpProtocol::Udp => {
             let udp = UdpPacket::new_checked(ip.payload()).ok()?;
             if udp.dst_port() == 0 {
                 return None;
             }
-            Some((Proto::Udp, udp.dst_port(), true, dst_ip))
+            Some((Proto::Udp, udp.dst_port(), true, src_ip, dst_ip))
         }
         _ => None,
     }
@@ -679,5 +741,25 @@ mod tests {
         let fresh_req = reqs.0.try_recv().unwrap();
         assert_ne!(fresh_req.2, stale_req.2);
         assert!(g.is_opening(fresh_req));
+    }
+
+    #[test]
+    fn m09_port_gate_prefilters_forbidden_dst_and_enforces_per_src_cap() {
+        let (g, mut reqs, _ns) = gate(512);
+        let mut imds = tcp(80, true, false);
+        Ipv4Packet::new_unchecked(&mut imds)
+            .set_dst_addr(core::net::Ipv4Addr::new(169, 254, 169, 254));
+        assert_eq!(g.ingress(&imds), Admit::Dropped);
+        assert!(reqs.0.try_recv().is_err());
+
+        for p in 1u16..=256 {
+            assert_eq!(g.ingress(&tcp(p, true, false)), Admit::Held);
+        }
+        assert_eq!(g.ingress(&tcp(257, true, false)), Admit::Dropped);
+
+        let mut other_src = tcp(257, true, false);
+        Ipv4Packet::new_unchecked(&mut other_src)
+            .set_src_addr(core::net::Ipv4Addr::new(100, 64, 0, 99));
+        assert_eq!(g.ingress(&other_src), Admit::Held);
     }
 }

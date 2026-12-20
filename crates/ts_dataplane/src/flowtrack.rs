@@ -34,6 +34,8 @@ use ts_packetfilter::IpProto;
 /// memory a stream of outbound datagrams to distinct destinations can pin, and it is the reason a
 /// peer cannot grow this table without limit.
 pub(crate) const LRU_MAX: usize = 512;
+pub(crate) const SELF_LRU_MAX: usize = 2048;
+const SELF_MAX_PER_REMOTE_IP: usize = LRU_MAX;
 
 /// Idle expiry for tracked UDP/SCTP reverse-flow entries (`[M-19]`).
 const FLOW_IDLE_TTL: Duration = Duration::from_secs(180);
@@ -108,9 +110,10 @@ impl FlowCache {
             dst: src,
         };
         if is_self_origin {
-            self.self_pool.add(tuple);
+            self.self_pool
+                .add_bounded(tuple, SELF_LRU_MAX, Some(SELF_MAX_PER_REMOTE_IP));
         } else {
-            self.transit_pool.add(tuple);
+            self.transit_pool.add_bounded(tuple, LRU_MAX, None);
         }
     }
 
@@ -155,8 +158,8 @@ impl LruPool {
     }
 
     /// Go `lru.Cache.Add`: insert (or refresh) `tuple`, then evict from the back until the cache is
-    /// within `MaxEntries`.
-    fn add(&mut self, tuple: Tuple) {
+    /// within `max_entries` (and optional per-remote-IP ceiling).
+    fn add_bounded(&mut self, tuple: Tuple, max_entries: usize, max_per_remote_ip: Option<usize>) {
         let now = Instant::now();
         let stamp = self.bump();
         if let Some((previous, _)) = self.by_tuple.insert(tuple, (stamp, now)) {
@@ -164,7 +167,33 @@ impl LruPool {
         }
         self.by_recency.insert(stamp, tuple);
 
-        while self.by_tuple.len() > LRU_MAX {
+        if let Some(ip_cap) = max_per_remote_ip {
+            let remote_ip = tuple.src.ip();
+            let mut count = self
+                .by_tuple
+                .keys()
+                .filter(|t| t.src.ip() == remote_ip)
+                .count();
+            if count > ip_cap {
+                let victims: Vec<(u64, Tuple)> = self
+                    .by_recency
+                    .iter()
+                    .filter(|(_, t)| t.src.ip() == remote_ip)
+                    .take(count - ip_cap)
+                    .map(|(&s, &t)| (s, t))
+                    .collect();
+                for (s, t) in victims {
+                    self.by_recency.remove(&s);
+                    self.by_tuple.remove(&t);
+                    count -= 1;
+                    if count <= ip_cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        while self.by_tuple.len() > max_entries {
             let Some((_, evicted)) = self.by_recency.pop_first() else {
                 break;
             };

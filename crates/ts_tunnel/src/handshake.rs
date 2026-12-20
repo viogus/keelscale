@@ -223,10 +223,22 @@ pub struct ReceivedHandshake {
 
 impl ReceivedHandshake {
     /// Process a peer's handshake initiation message.
+    #[cfg(test)]
     pub fn new(
         pkt: &HandshakeInitiation,
         my_static: &NodeKeyPair,
         macs: &MACReceiver,
+    ) -> Option<ReceivedHandshake> {
+        Self::new_checked(pkt, my_static, macs, |_| true)
+    }
+
+    /// Process a peer's handshake initiation message, running `allow_peer_pre_ss_dh` on the
+    /// decrypted static peer public key strictly before performing the second (`ss`) X25519 DH.
+    pub(crate) fn new_checked(
+        pkt: &HandshakeInitiation,
+        my_static: &NodeKeyPair,
+        macs: &MACReceiver,
+        mut allow_peer_pre_ss_dh: impl FnMut(&NodePublicKey) -> bool,
     ) -> Option<ReceivedHandshake> {
         if !macs.verify_macs(pkt.as_bytes()) {
             return None;
@@ -250,6 +262,10 @@ impl ReceivedHandshake {
             .mix_key(&pkt.ephemeral_pub) // e (extra mixing required by psk variant)
             .mix_key(es.as_bytes()) // es (reversed because this is the responder)
             .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)?; // s
+        let peer_static = NodePublicKey::from(peer_static_bytes);
+        if !allow_peer_pre_ss_dh(&peer_static) {
+            return None;
+        }
         let ss = my_static_dalek.diffie_hellman(&x25519_dalek::PublicKey::from(peer_static_bytes));
         if !ss.was_contributory() {
             return None;
@@ -261,7 +277,7 @@ impl ReceivedHandshake {
         Some(ReceivedHandshake {
             handshake,
             timestamp,
-            peer_static: NodePublicKey::from(peer_static_bytes),
+            peer_static,
             peer_ephemeral: x25519_dalek::PublicKey::from(pkt.ephemeral_pub),
             send_id: pkt.sender_id,
         })
@@ -465,6 +481,13 @@ impl Handshake {
     /// session that completing as initiator will produce).
     pub(crate) fn initiated_session_id(&self) -> Option<SessionId> {
         self.initiated.as_ref().map(|(handshake, ..)| handshake.id)
+    }
+
+    /// Returns `true` iff an initiation is currently in flight with `receiver_id`.
+    pub(crate) fn matches_initiated_id(&self, receiver_id: SessionId) -> bool {
+        self.initiated
+            .as_ref()
+            .is_some_and(|(sent, ..)| sent.id == receiver_id)
     }
 
     /// The receive session id of the tentative responder session, if any.

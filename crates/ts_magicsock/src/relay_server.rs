@@ -41,13 +41,19 @@ pub const MAX_RELAY_SESSIONS_PER_CLIENT: usize = 32;
 /// peer cannot exhaust another peer's [`MAX_RELAY_SESSIONS_PER_CLIENT`] quota.
 pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 
-/// Control-plane (`GeneveKind::Disco { control: true }`) token-bucket limits (`[H-04]`, `[D-M01]`):
-/// - `GLOBAL_PRE_AEAD_*` & `SESSION_PRE_AEAD_*` bound cached-`SalsaBox` Poly1305 MAC checks per VNI
-///   without touching `client_ctrl_buckets` on unauthenticated/spoofed cleartext `sender_pub`.
-/// - `CLIENT_CTRL_*`, `SESSION_CTRL_*`, and `GLOBAL_CTRL_*` apply strictly AFTER AEAD verification
-///   proves the sender holds `sender_pub`'s private key, preventing cross-peer bucket starvation.
+/// Control-plane (`GeneveKind::Disco { control: true }`) token-bucket limits (`[H-04]`, `[H-06]`):
+/// - `GLOBAL_PRE_AEAD_*`, `SLOT_PRE_AEAD_*`, and striped per-source-IP (`/32` / `/48`) buckets
+///   bound cached-`SalsaBox` Poly1305 MAC checks without letting one VNI or source IP starve all
+///   sessions.
+/// - `CLIENT_CTRL_*`, `SLOT_CTRL_*`, and `GLOBAL_CTRL_*` apply strictly AFTER AEAD verification
+///   AND replay/generation/challenge validation (`[M-05]`).
 const GLOBAL_PRE_AEAD_BURST: u32 = 8192;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 4096;
+const SLOT_PRE_AEAD_BURST: u32 = 256;
+const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
+const SRC_PRE_AEAD_SLOTS: usize = 1024;
+const SRC_PRE_AEAD_BURST: u32 = 128;
+const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 64;
 const GLOBAL_CTRL_BURST: u32 = 1024;
 const GLOBAL_CTRL_REFILL_PER_SEC: u32 = 512;
 const CLIENT_CTRL_BURST: u32 = 48;
@@ -96,6 +102,7 @@ struct ClientSlot {
     bound: Option<BoundPeer>,
     pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
     pending_cursor: usize,
+    pre_aead_bucket: TokenBucket,
     ctrl_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
@@ -108,6 +115,11 @@ impl ClientSlot {
             bound: None,
             pending: [None; MAX_PENDING_CHALLENGES_PER_SLOT],
             pending_cursor: 0,
+            pre_aead_bucket: TokenBucket::new(
+                SLOT_PRE_AEAD_BURST,
+                SLOT_PRE_AEAD_REFILL_PER_SEC,
+                now,
+            ),
             ctrl_bucket: TokenBucket::new(SLOT_CTRL_BURST, SLOT_CTRL_REFILL_PER_SEC, now),
             recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
         }
@@ -205,12 +217,33 @@ impl RelaySession {
     }
 }
 
+fn src_pre_aead_slot(ip: IpAddr) -> usize {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => (0u8, v4.octets()).hash(&mut h),
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]]).hash(&mut h);
+        }
+    }
+    (h.finish() as usize) % SRC_PRE_AEAD_SLOTS
+}
+
+fn is_private_or_ula(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 struct RelayServerState {
     next_lamport_id: u64,
     static_endpoints: Vec<SocketAddr>,
     sessions_by_vni: HashMap<u32, RelaySession>,
     client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
+    src_pre_aead_buckets: Vec<TokenBucket>,
     global_pre_aead_bucket: TokenBucket,
     global_ctrl_bucket: TokenBucket,
 }
@@ -224,6 +257,14 @@ impl RelayServerState {
             sessions_by_vni: HashMap::new(),
             client_ctrl_buckets: HashMap::new(),
             disco_boxes: HashMap::new(),
+            src_pre_aead_buckets: vec![
+                TokenBucket::new(
+                    SRC_PRE_AEAD_BURST,
+                    SRC_PRE_AEAD_REFILL_PER_SEC,
+                    now
+                );
+                SRC_PRE_AEAD_SLOTS
+            ],
             global_pre_aead_bucket: TokenBucket::new(
                 GLOBAL_PRE_AEAD_BURST,
                 GLOBAL_PRE_AEAD_REFILL_PER_SEC,
@@ -301,6 +342,7 @@ struct UdpRelayServerInner {
     dynamic_ips: DynamicRelayIps,
     allow_loopback: AtomicBool,
     allow_private_addrs: AtomicBool,
+    has_private_static_endpoints: AtomicBool,
     state: Arc<Mutex<RelayServerState>>,
 }
 
@@ -346,6 +388,7 @@ impl UdpRelayServer {
         let bound_addr = sock.local_addr()?;
         crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
         let is_loopback = bound_addr.ip().to_canonical().is_loopback();
+        let has_private_static = static_endpoints.iter().any(|ep| is_private_or_ula(ep.ip()));
         let inner = Arc::new(UdpRelayServerInner {
             sock: Arc::new(sock),
             bound_addr,
@@ -353,6 +396,7 @@ impl UdpRelayServer {
             dynamic_ips,
             allow_loopback: AtomicBool::new(is_loopback),
             allow_private_addrs: AtomicBool::new(false),
+            has_private_static_endpoints: AtomicBool::new(has_private_static),
             state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
         });
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -391,6 +435,10 @@ impl UdpRelayServer {
 
     /// Replace static advertised relay `addr:port`s at runtime without rebinding the socket.
     pub fn set_static_endpoints(&self, endpoints: Vec<SocketAddr>) {
+        let has_private = endpoints.iter().any(|ep| is_private_or_ula(ep.ip()));
+        self.inner
+            .has_private_static_endpoints
+            .store(has_private, Ordering::Relaxed);
         lock_state(&self.inner.state).static_endpoints = endpoints;
     }
 
@@ -587,10 +635,21 @@ impl UdpRelayServerInner {
             return false;
         }
         let bound = canonical_socket_addr(self.bound_addr);
-        if !bound.ip().is_unspecified() && addr == bound {
-            return false;
+        if addr.port() == bound.port() {
+            if !bound.ip().is_unspecified() && addr.ip() == bound.ip() {
+                return false;
+            }
+            if bound.ip().is_unspecified()
+                && (self.dynamic_ips)()
+                    .iter()
+                    .any(|ip| ip.to_canonical() == addr.ip())
+            {
+                return false;
+            }
         }
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
+        let allow_private = self.allow_private_addrs.load(Ordering::Relaxed)
+            || self.has_private_static_endpoints.load(Ordering::Relaxed);
         match addr.ip() {
             IpAddr::V4(v4) => {
                 let oct = v4.octets();
@@ -603,6 +662,7 @@ impl UdpRelayServerInner {
                     || oct == [168, 63, 129, 16]
                     || oct == [100, 100, 100, 100]
                     || crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
+                    || (!allow_private && v4.is_private())
                 {
                     return false;
                 }
@@ -616,6 +676,7 @@ impl UdpRelayServerInner {
                     || v6.is_multicast()
                     || v6.is_unicast_link_local()
                     || crate::local_addrs::is_forbidden_v6_special(v6)
+                    || (!allow_private && (v6.segments()[0] & 0xfe00) == 0xfc00)
                 {
                     return false;
                 }
@@ -743,7 +804,14 @@ impl UdpRelayServerInner {
                 st.prune_aux_tables();
                 return;
             }
-            if !sess.involves(&claimed_sender) {
+            let Some(slot_idx) = sess.slot_index(&claimed_sender) else {
+                return;
+            };
+            if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
+                return;
+            }
+            let src_idx = src_pre_aead_slot(from.ip());
+            if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                 return;
             }
             if !st.global_pre_aead_bucket.try_take(now) {
@@ -767,33 +835,12 @@ impl UdpRelayServerInner {
             }
         };
 
-        // Verify AEAD BEFORE charging per-slot / per-client buckets (`[D-M01]`, `[M-15]`).
+        // Verify AEAD AND replay/generation/challenge validity strictly BEFORE charging per-slot /
+        // per-client / global post-AEAD control buckets (`[D-M01]`, `[M-15]`, `[M-05]`).
         let msg = match disco::open_with_box(&cached_box, inner) {
             Ok(msg) => msg,
             Err(_) => return,
         };
-        {
-            let mut st = lock_state(&self.state);
-            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                return;
-            };
-            let Some(slot_idx) = sess.slot_index(&claimed_sender) else {
-                return;
-            };
-            if !sess.slots[slot_idx].ctrl_bucket.try_take(now) {
-                return;
-            }
-            let client_ok = st
-                .client_ctrl_buckets
-                .entry(claimed_sender)
-                .or_insert_with(|| {
-                    TokenBucket::new(CLIENT_CTRL_BURST, CLIENT_CTRL_REFILL_PER_SEC, now)
-                })
-                .try_take(now);
-            if !client_ok || !st.global_ctrl_bucket.try_take(now) {
-                return;
-            }
-        }
         match msg {
             Inbound::BindUdpRelayEndpoint { sender, common } => {
                 if common.vni != vni || common.generation == 0 {
@@ -812,27 +859,43 @@ impl UdpRelayServerInner {
                     let Some(idx) = sess.slot_index(&sender) else {
                         return;
                     };
-                    let slot = &mut sess.slots[idx];
-                    if common.remote_key != slot.remote_disco {
-                        return;
-                    }
-                    if let Some(bound) = slot.bound {
-                        // Reject older- or equal-generation replays (`M-3b`) from ANY source address
-                        // so a replayed `0x04` from a spoofed IP cannot reflect `0x05` challenges.
-                        if common.generation <= bound.generation {
+                    {
+                        let slot = &mut sess.slots[idx];
+                        if common.remote_key != slot.remote_disco {
+                            return;
+                        }
+                        if let Some(bound) = slot.bound
+                            && common.generation <= bound.generation
+                        {
+                            return;
+                        }
+                        // Reject cross-source replays of the exact same `0x04` XSalsa20 nonce before
+                        // debiting `ctrl_bucket` (`[M-15]`, `[M-05]`).
+                        if slot
+                            .recent_bind_nonces
+                            .iter()
+                            .any(|(n, prev_addr)| *n == rx_nonce && *prev_addr != from)
+                        {
+                            return;
+                        }
+                        if !slot.ctrl_bucket.try_take(now) {
                             return;
                         }
                     }
-                    // Reject cross-source replays of the exact same `0x04` XSalsa20 nonce so an
-                    // attacker replaying a captured bind ciphertext from forged source IPs cannot
-                    // evict the genuine sender's `PendingChallenge` slot (`[M-15]`).
-                    if slot
-                        .recent_bind_nonces
-                        .iter()
-                        .any(|(n, prev_addr)| *n == rx_nonce && *prev_addr != from)
-                    {
+                    let client_ok = st
+                        .client_ctrl_buckets
+                        .entry(claimed_sender)
+                        .or_insert_with(|| {
+                            TokenBucket::new(CLIENT_CTRL_BURST, CLIENT_CTRL_REFILL_PER_SEC, now)
+                        })
+                        .try_take(now);
+                    if !client_ok || !st.global_ctrl_bucket.try_take(now) {
                         return;
                     }
+                    let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                        return;
+                    };
+                    let slot = &mut sess.slots[idx];
                     if !slot.recent_bind_nonces.iter().any(|(n, _)| *n == rx_nonce) {
                         if slot.recent_bind_nonces.len() >= MAX_RECENT_BIND_NONCES_PER_SLOT {
                             slot.recent_bind_nonces.pop_front();
@@ -904,26 +967,46 @@ impl UdpRelayServerInner {
                 let Some(idx) = sess.slot_index(&sender) else {
                     return;
                 };
-                let slot = &mut sess.slots[idx];
-                if common.remote_key != slot.remote_disco {
-                    return;
-                }
-                if let Some(bound) = slot.bound
-                    && (common.generation < bound.generation
-                        || (common.generation == bound.generation && bound.addr != from))
-                {
-                    return;
-                }
-                let matched_idx = slot.pending.iter().position(|entry| {
-                    entry.is_some_and(|p| {
-                        p.addr == from
-                            && p.generation == common.generation
-                            && ct_eq_32(&p.challenge, &common.challenge)
+                let matched_idx = {
+                    let slot = &sess.slots[idx];
+                    if common.remote_key != slot.remote_disco {
+                        return;
+                    }
+                    if let Some(bound) = slot.bound
+                        && (common.generation < bound.generation
+                            || (common.generation == bound.generation && bound.addr != from))
+                    {
+                        return;
+                    }
+                    slot.pending.iter().position(|entry| {
+                        entry.is_some_and(|p| {
+                            p.addr == from
+                                && p.generation == common.generation
+                                && ct_eq_32(&p.challenge, &common.challenge)
+                        })
                     })
-                });
-                if let Some(pidx) = matched_idx
-                    && let Some(p) = slot.pending[pidx].take()
-                {
+                };
+                let Some(pidx) = matched_idx else {
+                    return;
+                };
+                if !sess.slots[idx].ctrl_bucket.try_take(now) {
+                    return;
+                }
+                let client_ok = st
+                    .client_ctrl_buckets
+                    .entry(claimed_sender)
+                    .or_insert_with(|| {
+                        TokenBucket::new(CLIENT_CTRL_BURST, CLIENT_CTRL_REFILL_PER_SEC, now)
+                    })
+                    .try_take(now);
+                if !client_ok || !st.global_ctrl_bucket.try_take(now) {
+                    return;
+                }
+                let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                    return;
+                };
+                let slot = &mut sess.slots[idx];
+                if let Some(p) = slot.pending[pidx].take() {
                     slot.bound = Some(BoundPeer {
                         addr: p.addr,
                         local_ip: rx_local_ip.or(p.local_ip),
@@ -1033,10 +1116,15 @@ fn compute_advertised_addrs(
         }
         let usable = match addr.ip() {
             IpAddr::V4(v4) => {
+                let oct = v4.octets();
                 !v4.is_unspecified()
                     && !v4.is_multicast()
                     && !v4.is_broadcast()
                     && !v4.is_link_local()
+                    && oct[0] != 0
+                    && oct[0] < 240
+                    && oct != [168, 63, 129, 16]
+                    && oct != [100, 100, 100, 100]
                     && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
                     && (!v4.is_loopback() || allow_loopback)
                     && (!using_dynamic || allow_private_dynamic || !v4.is_private())
@@ -1047,7 +1135,7 @@ fn compute_advertised_addrs(
                     && !v6.is_unspecified()
                     && !v6.is_multicast()
                     && !v6.is_unicast_link_local()
-                    && !crate::local_addrs::is_tailscale_ula(v6)
+                    && !crate::local_addrs::is_forbidden_v6_special(v6)
                     && (!v6.is_loopback() || allow_loopback)
                     && (!using_dynamic || allow_private_dynamic || !is_ula)
             }

@@ -253,7 +253,14 @@ pub struct C2NVIPServicesResponse {
 /// { "svc:samba": ["100.65.32.1", "fd7a:115c:a1e0::1234"] }
 /// ```
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ServiceIpMappings<'a>(#[serde(borrow)] pub BTreeMap<&'a str, Vec<IpAddr>>);
+pub struct ServiceIpMappings<'a>(
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::service_ip_mappings_null_to_default"
+    )]
+    pub BTreeMap<&'a str, Vec<IpAddr>>,
+);
 
 impl<'a> ServiceIpMappings<'a> {
     /// All VIP IPs assigned to `service` (matched verbatim incl. the `svc:` prefix), or an empty
@@ -400,7 +407,11 @@ pub struct ServiceAction<'a> {
     /// Values stay as raw JSON (Go's `tailcfg.RawMessage`) because each attribute has its own
     /// schema — a string for a URL, a boolean for skip-username — and an unrecognized attribute
     /// must be ignorable rather than fatal.
-    #[serde(borrow, default)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::vip_detail_map_null_to_default"
+    )]
     pub attributes: BTreeMap<&'a str, &'a serde_json::value::RawValue>,
 }
 
@@ -424,15 +435,25 @@ pub struct ServiceDetails<'a> {
     #[serde(borrow, default)]
     pub display_name: alloc::borrow::Cow<'a, str>,
     /// The IPv4 and IPv6 addresses assigned to this service — the addresses a client dials.
-    #[serde(default, deserialize_with = "crate::util::null_to_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::util::vip_detail_vec_null_to_default"
+    )]
     pub addrs: Vec<IpAddr>,
     /// The protocol/port combinations the service accepts.
-    #[serde(default, deserialize_with = "crate::util::null_to_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::util::vip_detail_vec_null_to_default"
+    )]
     pub ports: Vec<ProtoPortRange>,
     /// How a client may interact with the service. Several actions may name the same port, and not
     /// every port needs one; when this is empty a client may infer default interactions from
     /// [`ServiceDetails::ports`].
-    #[serde(borrow, default, deserialize_with = "crate::util::null_to_default")]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::vip_detail_vec_null_to_default"
+    )]
     pub actions: Vec<ServiceAction<'a>>,
 }
 

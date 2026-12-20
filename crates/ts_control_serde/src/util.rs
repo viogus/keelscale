@@ -39,6 +39,18 @@ pub const MAX_DIAL_PLAN_WIRE_CANDIDATES: usize = 256;
 pub const MAX_DNS_ITEMS: usize = 4096;
 /// Maximum `DNSConfig.ExtraRecords` entries.
 pub const MAX_DNS_EXTRA_RECORDS: usize = 16_384;
+/// Maximum resolvers inside a single `DNSConfig.Routes` entry.
+pub const MAX_DNS_ROUTE_RESOLVERS: usize = 64;
+/// Maximum DERP regions or `HomeParams.RegionScore` entries in a `DerpMap`.
+pub const MAX_DERP_REGIONS: usize = 256;
+/// Maximum DERP servers inside a single `DerpMap` region.
+pub const MAX_DERP_NODES_PER_REGION: usize = 64;
+/// Maximum entries in `NetInfo.DERPLatency`.
+pub const MAX_DERP_LATENCY_ENTRIES: usize = 512;
+/// Maximum entries in `ServiceIpMappings` / `ServiceDetails` collections.
+pub const MAX_VIP_SERVICES: usize = 1024;
+/// Maximum addresses, ports, actions, or attributes on a single `ServiceDetails`.
+pub const MAX_VIP_DETAIL_ITEMS: usize = 256;
 
 /// Deserialize from a string field containing base64 by first decoding the base64, then
 /// invoking a [`BytesDeserializer`] to produce a `T`.
@@ -433,16 +445,15 @@ where
             A: serde::de::MapAccess<'de>,
         {
             let mut out = alloc::collections::BTreeMap::new();
-            let mut count = 0usize;
+            let mut visited = 0usize;
             while let Some((k, v)) = map.next_entry::<K, V>()? {
-                if !out.contains_key(&k) && count >= MAX {
+                visited += 1;
+                if visited > MAX {
                     return Err(serde::de::Error::custom(
                         "map exceeds maximum permitted entry count",
                     ));
                 }
-                if out.insert(k, v).is_none() {
-                    count += 1;
-                }
+                out.insert(k, v);
             }
             Ok(Some(out))
         }
@@ -560,21 +571,18 @@ where
             A: serde::de::MapAccess<'de>,
         {
             let mut out: ts_packetfilter::wire::Map<'a> = alloc::collections::BTreeMap::new();
-            let mut total_rules = 0usize;
+            let mut visited_sets = 0usize;
+            let mut visited_rules = 0usize;
             while let Some((k, RulesetOpt(v))) = map.next_entry::<&'a str, RulesetOpt<'a>>()? {
-                if !out.contains_key(k) && out.len() >= MAX_PACKET_FILTER_SETS {
+                visited_sets += 1;
+                if visited_sets > MAX_PACKET_FILTER_SETS {
                     return Err(serde::de::Error::custom(
                         "PacketFilters map exceeds maximum named ruleset count",
                     ));
                 }
-                if let Some(prev) = out.remove(k)
-                    && let Some(prev_rules) = prev
-                {
-                    total_rules = total_rules.saturating_sub(prev_rules.len());
-                }
                 if let Some(ref rules) = v {
-                    total_rules = total_rules.saturating_add(rules.len());
-                    if total_rules > MAX_PACKET_FILTER_RULES {
+                    visited_rules = visited_rules.saturating_add(rules.len());
+                    if visited_rules > MAX_PACKET_FILTER_RULES {
                         return Err(serde::de::Error::custom(
                             "PacketFilters total rules exceed maximum permitted count",
                         ));
@@ -676,7 +684,114 @@ where
     bounded_vec_null_to_default::<D, T, MAX_DNS_EXTRA_RECORDS>(d)
 }
 
-/// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig.Routes`.
+/// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig.Routes`, capping both outer keys
+/// ([`MAX_DNS_ITEMS`]) and each route's inner resolver list ([`MAX_DNS_ROUTE_RESOLVERS`]).
+pub fn dns_routes_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, Option<Vec<V>>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct BoundedResolvers<V>(Option<Vec<V>>);
+
+    impl<'de, V: Deserialize<'de>> Deserialize<'de> for BoundedResolvers<V> {
+        fn deserialize<D2>(d2: D2) -> Result<Self, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            bounded_opt_vec::<D2, V, MAX_DNS_ROUTE_RESOLVERS>(d2).map(BoundedResolvers)
+        }
+    }
+
+    let raw = bounded_btreemap_null_to_default::<D, K, BoundedResolvers<V>, MAX_DNS_ITEMS>(d)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, BoundedResolvers(v))| (k, v))
+        .collect())
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `DerpMap.Regions` and `HomeParams.RegionScore`.
+pub fn derp_map_regions_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_btreemap_null_to_default::<D, K, V, MAX_DERP_REGIONS>(d)
+}
+
+/// Bounded `Vec` (`null` -> empty) for `Region.Nodes`.
+pub fn derp_region_nodes_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_DERP_NODES_PER_REGION>(d)
+}
+
+/// Bounded `Option<BTreeMap>` for `NetInfo.DERPLatency`.
+pub fn net_info_opt_derp_latency<'de, D, K, V>(
+    d: D,
+) -> Result<Option<alloc::collections::BTreeMap<K, V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_opt_btreemap::<D, K, V, MAX_DERP_LATENCY_ENTRIES>(d)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `ServiceIpMappings` (capping both service count and
+/// per-service IP address count).
+pub fn service_ip_mappings_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, Vec<V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct BoundedIpVec<V>(Vec<V>);
+
+    impl<'de, V: Deserialize<'de>> Deserialize<'de> for BoundedIpVec<V> {
+        fn deserialize<D2>(d2: D2) -> Result<Self, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            bounded_vec_null_to_default::<D2, V, MAX_VIP_DETAIL_ITEMS>(d2).map(BoundedIpVec)
+        }
+    }
+
+    let raw = bounded_btreemap_null_to_default::<D, K, BoundedIpVec<V>, MAX_VIP_SERVICES>(d)?;
+    Ok(raw.into_iter().map(|(k, BoundedIpVec(v))| (k, v)).collect())
+}
+
+/// Bounded `Vec` (`null` -> empty) for `ServiceDetails.{addrs, ports, actions}`.
+pub fn vip_detail_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_VIP_DETAIL_ITEMS>(d)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `ServiceAction.attributes`.
+pub fn vip_detail_map_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    bounded_btreemap_null_to_default::<D, K, V, MAX_VIP_DETAIL_ITEMS>(d)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig` maps.
 pub fn dns_btreemap_null_to_default<'de, D, K, V>(
     d: D,
 ) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>

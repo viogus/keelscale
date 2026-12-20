@@ -273,12 +273,25 @@ impl NetmapCache {
     /// one. If the grant has since been withdrawn, the first netmap of this session says so and
     /// [`observe`](Self::observe) discards the cache then.
     pub async fn load_state_update(&self) -> Option<StateUpdate> {
+        self.load_state_update_inner(None).await
+    }
+
+    /// Like [`load_state_update`](Self::load_state_update), additionally sanitizing non-loopback
+    /// `DERPMap` entries against `control_url` (`[H-03]`).
+    pub async fn load_state_update_for_url(&self, control_url: &url::Url) -> Option<StateUpdate> {
+        self.load_state_update_inner(Some(control_url)).await
+    }
+
+    async fn load_state_update_inner(&self, control_url: Option<&url::Url>) -> Option<StateUpdate> {
         let frame = self.load().await?;
         let mut update = state_update_from_frame(&frame)?;
 
         update.session_handle = None;
         update.seq = 0;
         update.ping = None;
+        if let Some(url) = control_url {
+            super::client::sanitize_state_update_for_control_url(&mut update, url);
+        }
 
         Some(update)
     }

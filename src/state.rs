@@ -208,7 +208,28 @@ fn normalized_lexical_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Strip trailing `/` bytes from `path` (preserving root `"/"`) so `O_NOFOLLOW` symlink checks and
+/// shared-dir comparisons treat `/var/lib/keelscale/` identically to `/var/lib/keelscale` (`[L-06]`).
+pub(crate) fn strip_trailing_slashes(path: &Path) -> &Path {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+        let bytes = path.as_os_str().as_bytes();
+        let trimmed = match bytes.iter().rposition(|&b| b != b'/') {
+            Some(pos) => &bytes[..=pos],
+            None if !bytes.is_empty() => b"/",
+            None => bytes,
+        };
+        Path::new(OsStr::from_bytes(trimmed))
+    }
+    #[cfg(not(unix))]
+    {
+        path
+    }
+}
+
 pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
+    let dir = strip_trailing_slashes(dir);
     const FORBIDDEN_SHARED_DIRS: &[&str] = &[
         "/",
         "/etc",
@@ -254,6 +275,7 @@ pub(crate) fn is_keel_owned_dir_name(dir: &Path) -> bool {
 }
 
 pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
+    let dir = strip_trailing_slashes(dir);
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -270,6 +292,7 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
 /// directories and existing directories named `keelscale`/`tailscale` are tightened to `0700`
 /// via `fchmod`; pre-existing operator-chosen directories keep their permissions.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let dir = strip_trailing_slashes(dir);
     if dir.as_os_str().is_empty() {
         return Err("refusing empty state directory path".to_string());
     }
@@ -1052,5 +1075,15 @@ mod tests {
         );
 
         drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn l06_strip_trailing_slashes_normalizes_paths_preserving_root() {
+        assert_eq!(strip_trailing_slashes(Path::new("/")), Path::new("/"));
+        assert_eq!(strip_trailing_slashes(Path::new("///")), Path::new("/"));
+        assert_eq!(
+            strip_trailing_slashes(Path::new("/var/lib/keelscale///")),
+            Path::new("/var/lib/keelscale")
+        );
     }
 }

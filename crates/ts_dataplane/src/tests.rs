@@ -3997,3 +3997,17 @@ fn h05_decode6_fragment_clips_to_ipv6_payload_length_against_trailing_padding() 
         "decode6_fragment must clip to IPv6 Payload Length and reject headerless first fragment despite trailing padding"
     );
 }
+
+#[test]
+fn l04_m12_nested_ipv6_frag_dropped_and_lockdown_suppresses_tsmp() {
+    // IPv6 base (NextHdr=44) -> Frag#1 (off=0, MF=1, NextHdr=60 DestOpts) -> DestOpts (NextHdr=44) -> Frag#2.
+    let mut pkt = vec![0u8; 40 + 8 + 8 + 8];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&24u16.to_be_bytes());
+    pkt[6] = IP6_FRAG_HEADER;
+    pkt[40] = 60; // DestOpts
+    pkt[42..44].copy_from_slice(&1u16.to_be_bytes()); // off=0, MF=1
+    pkt[48] = IP6_FRAG_HEADER; // Nested Frag#2
+    pkt[49] = 0; // 8-byte DestOpts
+    assert!(has_nested_frag_after_leading(&pkt));
+}

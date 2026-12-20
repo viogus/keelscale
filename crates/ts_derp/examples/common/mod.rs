@@ -52,6 +52,7 @@ pub async fn load_derp_map() -> BTreeMap<RegionId, Vec<ServerConnInfo>> {
                     },
                     stun_only: server.stun_only,
                     stun_port: server.stun_port.into(),
+                    allow_loopback_host: true,
                 })
                 .collect();
 

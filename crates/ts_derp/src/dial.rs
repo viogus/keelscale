@@ -118,7 +118,8 @@ pub async fn dial_region_tls<'c>(
 pub async fn dial_region_tcp<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Option<(TcpStream, &'c ServerConnInfo)> {
-    for server in servers {
+    const MAX_REGION_SERVERS_TRIED: usize = 16;
+    for server in servers.into_iter().take(MAX_REGION_SERVERS_TRIED) {
         if server.stun_only {
             tracing::trace!(%server.hostname, "server is stun only, skip");
             continue;
@@ -166,12 +167,14 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
         server.hostname.clone(),
         server.https_port,
         false,
+        server.allow_loopback_host,
     ));
     js.spawn(dial_by_ipusage(
         server.ipv6,
         server.hostname.clone(),
         server.https_port,
         true,
+        server.allow_loopback_host,
     ));
 
     let mut last_error = None;
@@ -293,13 +296,16 @@ async fn dial_by_ipusage(
     hostname: String,
     port: u16,
     want_v6: bool,
+    allow_loopback_host: bool,
 ) -> io::Result<Option<TcpStream>> {
     const DERP_TCP_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+    const DERP_DNS_LOOKUP_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+    const MAX_DNS_ADDRS_PER_FAMILY: usize = 8;
     match ip {
         IpUsage::Disable => Ok(None),
         IpUsage::FixedAddr(ip) => {
             let ip = ip.into();
-            if !is_permitted_derp_dial_ip(ip, &hostname) {
+            if !is_permitted_derp_dial_ip_with_loopback(ip, &hostname, allow_loopback_host) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("refusing forbidden DERP target IP {ip} for host '{hostname}'"),
@@ -314,13 +320,24 @@ async fn dial_by_ipusage(
         }
         IpUsage::UseDns => {
             let clean_host = strip_ipv6_brackets(&hostname);
-            let resolved = ts_http_util::lookup_host_marked(clean_host, port).await?;
+            let resolved = tokio::time::timeout(
+                DERP_DNS_LOOKUP_TIMEOUT,
+                ts_http_util::lookup_host_marked(clean_host, port),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DERP DNS lookup timed out"))??;
             let mut last_err = None;
+            let mut tried = 0usize;
             for sa in resolved {
                 if sa.is_ipv6() != want_v6 {
                     continue;
                 }
-                if !is_permitted_derp_dial_ip(sa.ip(), &hostname) {
+                if tried >= MAX_DNS_ADDRS_PER_FAMILY {
+                    break;
+                }
+                tried += 1;
+                if !is_permitted_derp_dial_ip_with_loopback(sa.ip(), &hostname, allow_loopback_host)
+                {
                     last_err = Some(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(

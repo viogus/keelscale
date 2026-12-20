@@ -1,6 +1,6 @@
 use alloc::{collections::VecDeque, string::String};
 use core::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
 use std::sync::Arc;
@@ -478,6 +478,11 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
             let is_doc = (seg[0] == 0x2001 && seg[1] == 0x0db8)
                 || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0);
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
+            let is_orchid = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010;
+            let is_orchid2 = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020;
+            let is_bench = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let is_non_global_non_ula = (seg[0] & 0xe000) != 0x2000 && !v6.is_unique_local();
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             v6.is_unspecified()
@@ -491,6 +496,11 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
                 || is_teredo
                 || is_doc
                 || is_discard
+                || is_orchid
+                || is_orchid2
+                || is_bench
+                || is_site_local
+                || is_non_global_non_ula
                 || is_ts_ula
                 || is_aws_imds_v6
         }
@@ -599,51 +609,80 @@ async fn connect_validated_same_origin(
     let is_explicit_localhost =
         host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
 
-    let addrs = tokio::time::timeout(
-        HEAD_PING_CONNECT_TIMEOUT,
-        ts_http_util::lookup_host_marked(host, port),
-    )
-    .await
-    .map_err(|_| PingError::NetworkError)?
-    .map_err(|e| {
-        tracing::warn!(error = %e, host, "resolving same-origin HEAD ping host failed");
-        PingError::NetworkError
-    })?;
+    // Under an active exit node, pin directly to the already-connected `control_peer_ip` without
+    // emitting an underlay DNS lookup (`[M-01]`), preventing both DNS leaks and false rejections
+    // on multi-A/dual-stack control hostnames.
+    let addrs = if exit_node_configured && !is_ip_literal && !is_explicit_localhost {
+        let Some(peer_ip) = control_peer_ip.map(|ip| ip.to_canonical()) else {
+            tracing::warn!(
+                host,
+                "refusing same-origin HEAD ping without pinned control peer IP under exit node"
+            );
+            return Err(PingError::Url);
+        };
+        if is_forbidden_same_origin_rebind_ip(peer_ip) {
+            tracing::warn!(host, %peer_ip, "refusing same-origin HEAD ping to forbidden pinned peer IP");
+            return Err(PingError::Url);
+        }
+        vec![SocketAddr::new(peer_ip, port)]
+    } else {
+        let resolved = tokio::time::timeout(
+            HEAD_PING_CONNECT_TIMEOUT,
+            ts_http_util::lookup_host_marked(host, port),
+        )
+        .await
+        .map_err(|_| PingError::NetworkError)?
+        .map_err(|e| {
+            tracing::warn!(error = %e, host, "resolving same-origin HEAD ping host failed");
+            PingError::NetworkError
+        })?;
 
-    let valid_localhost = is_explicit_localhost
-        && addrs
-            .iter()
-            .all(|addr| addr.ip().to_canonical().is_loopback());
-    let has_rebound_private = !is_ip_literal
-        && !valid_localhost
-        && addrs.iter().any(|addr| {
-            let resolved_ip = addr.ip().to_canonical();
-            if is_private_or_ula(resolved_ip) {
-                match control_peer_ip.map(|ip| ip.to_canonical()) {
-                    Some(peer_ip) => peer_ip != resolved_ip,
-                    None => exit_node_configured || host.contains('.'),
-                }
-            } else {
-                exit_node_configured
-                    && control_peer_ip
-                        .map(|ip| ip.to_canonical())
-                        .is_some_and(|peer_ip| peer_ip != resolved_ip)
-            }
-        });
-    if addrs.is_empty()
-        || has_rebound_private
-        || (!is_ip_literal
-            && !valid_localhost
-            && addrs
+        let valid_localhost = is_explicit_localhost
+            && resolved
                 .iter()
-                .any(|addr| is_forbidden_same_origin_rebind_ip(addr.ip())))
-    {
-        tracing::warn!(
-            host,
-            "refusing same-origin HEAD ping resolving to forbidden or DNS-rebound IP"
-        );
-        return Err(PingError::Url);
-    }
+                .all(|addr| addr.ip().to_canonical().is_loopback());
+        let any_forbidden = !is_ip_literal
+            && !valid_localhost
+            && resolved
+                .iter()
+                .any(|addr| is_forbidden_same_origin_rebind_ip(addr.ip()));
+        if resolved.is_empty() || any_forbidden {
+            tracing::warn!(
+                host,
+                "refusing same-origin HEAD ping resolving to forbidden IP"
+            );
+            return Err(PingError::Url);
+        }
+        let any_private = !is_ip_literal
+            && !valid_localhost
+            && resolved.iter().any(|addr| is_private_or_ula(addr.ip()));
+        if any_private {
+            let Some(peer_ip) = control_peer_ip
+                .map(|ip| ip.to_canonical())
+                .filter(|ip| is_private_or_ula(*ip))
+            else {
+                tracing::warn!(
+                    host,
+                    "refusing same-origin HEAD ping resolving to private/ULA IP without matching private control peer"
+                );
+                return Err(PingError::Url);
+            };
+            let pinned: Vec<SocketAddr> = resolved
+                .into_iter()
+                .filter(|addr| addr.ip().to_canonical() == peer_ip)
+                .collect();
+            if pinned.is_empty() {
+                tracing::warn!(
+                    host,
+                    "refusing same-origin HEAD ping: pinned control peer IP absent from DNS response"
+                );
+                return Err(PingError::Url);
+            }
+            pinned
+        } else {
+            resolved
+        }
+    };
 
     let mut tcp = None;
     for addr in interleave_address_families(addrs) {

@@ -125,6 +125,7 @@ fn peer_node(hostname: &str, v4: &str, v6: &str) -> ts_control::Node {
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
     }
 }
 
@@ -1418,4 +1419,40 @@ async fn h01_h10_tun_host_refuses_underlay_when_exit_proxy_configured_and_proxie
         started.elapsed() < core::time::Duration::from_millis(500),
         "TunHost with exit_proxy configured must fail closed on dead proxy without raw underlay UDP"
     );
+}
+
+#[test]
+fn h10_dns_source_allowed_rejects_expired_and_unsigned_peers() {
+    let mut v = view(&[]);
+    let mut allow_all = crate::packetfilter::PacketFilterState(Arc::new(
+        ts_packetfilter::HashbrownFilter::from_iter([(
+            "default".to_owned(),
+            vec![ts_packetfilter::Rule {
+                src: ts_packetfilter::SrcMatch {
+                    pfxs: vec!["0.0.0.0/0".parse().unwrap()],
+                    caps: vec![],
+                },
+                protos: vec![ts_packetfilter::IpProto::TCP],
+                dst: vec![ts_packetfilter::DstMatch {
+                    ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    ports: 0..=65535,
+                }],
+            }],
+        )]),
+    ));
+    let src_ip: std::net::IpAddr = "100.64.0.9".parse().unwrap();
+    let mut db = crate::peer_tracker::PeerDb::default();
+    let mut p = peer_node("p-exp", "100.64.0.9/32", "::/128");
+    p.expired = true;
+    db.upsert(&p);
+    v.peers = Some(Arc::new(db));
+    assert!(!dns_source_allowed(&v, Some(allow_all.0.as_ref()), src_ip));
+
+    let mut db2 = crate::peer_tracker::PeerDb::default();
+    let mut p2 = peer_node("p-unsigned", "100.64.0.9/32", "::/128");
+    p2.unsigned_peer_api_only = true;
+    db2.upsert(&p2);
+    v.peers = Some(Arc::new(db2));
+    assert!(!dns_source_allowed(&v, Some(allow_all.0.as_ref()), src_ip));
+    let _ = &mut allow_all;
 }

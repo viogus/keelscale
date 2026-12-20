@@ -82,6 +82,23 @@ impl RulesetEntry {
 }
 
 impl BartFilter {
+    /// Number of named rulesets currently stored in this filter.
+    pub fn ruleset_len(&self) -> usize {
+        self.rulesets.len()
+    }
+
+    /// Returns `true` if a ruleset with `name` is currently stored.
+    pub fn contains_ruleset(&self, name: &str) -> bool {
+        self.rulesets.contains_key(name)
+    }
+
+    /// Iterate over all stored `(ruleset_name, rules)` pairs.
+    pub fn iter_rulesets(&self) -> impl Iterator<Item = (&str, &[Rule])> {
+        self.rulesets
+            .iter()
+            .map(|(name, ent)| (name.as_str(), ent.ruleset.as_slice()))
+    }
+
     /// Insert a ruleset under the given name. If it already exists, its state
     /// is cleared before updating.
     fn insert(&mut self, name: &str, ruleset: Ruleset) {

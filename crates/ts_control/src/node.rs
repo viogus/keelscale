@@ -94,21 +94,29 @@ pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
             if v6.prefix_len() <= 1 {
                 return false;
             }
-            const RANGES: [(Ipv6Addr, u8); 9] = [
+            const RANGES: [(Ipv6Addr, u8); 13] = [
                 // Covers `::/128` AND IPv4-compatible `::/96`.
                 (Ipv6Addr::UNSPECIFIED, 96),
                 (Ipv6Addr::LOCALHOST, 128),
                 // RFC 6052 well-known NAT64 (`64:ff9b::/96`) and RFC 8215 local-use NAT64 (`64:ff9b:1::/48`).
                 (Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
                 (Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+                // RFC 6666 Discard-Only (`100::/64`).
+                (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
+                // RFC 4380 Teredo (`2001::/32`; distinct from documentation `2001:db8::/32`).
+                (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
                 // Deprecated 6to4 (`2002::/16`, RFC 7526).
                 (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
                 // AWS IMDSv6 (`fd00:ec2::254/128`).
                 (Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128),
                 (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+                // Deprecated site-local unicast (`fec0::/10`, RFC 3879).
+                (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
                 (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
                 // IPv4-mapped IPv6 (`::ffff:0:0/96`), so peers cannot tunnel `::ffff:169.254.169.254` etc.
                 (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+                // RFC 2765 SIIT (`::ffff:0:0:0/96`).
+                (Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96),
             ];
             RANGES
                 .iter()
@@ -321,6 +329,12 @@ pub struct Node {
     /// [`addresses`](Self::addresses), and [`ts_packetfilter::permits_unlocked_nodes`] refuses a
     /// filter that grants it broader network access.
     pub unsigned_peer_api_only: bool,
+
+    /// Audit-only list of capability keys control placed in `Node.CapMap` on an
+    /// `UnsignedPeerAPIOnly` peer (`[C-03]`): `Node::cap_map` itself stays empty so the peer never
+    /// gains capabilities, while `PacketfilterUpdater` still sees the attempted claim and raises
+    /// `LockdownFilter`.
+    pub unsigned_wire_caps: Vec<String>,
 
     /// The routes this node accepts traffic for.
     ///
@@ -1158,16 +1172,22 @@ impl From<&ts_control_serde::Node<'_>> for Node {
         let (peerapi_port, peerapi_dns_proxy) =
             peerapi_from_services(value.host_info.services.as_deref());
 
-        let (cap_map, service_vips) = if value.unsigned_peer_api_only {
+        let (cap_map, service_vips, unsigned_wire_caps) = if value.unsigned_peer_api_only {
             // Defense-in-depth (`[H-03]`): an unsigned Tailnet Lock node is outside TKA coverage
             // and restricted strictly to PeerAPI key-signing exchange; strip all control-supplied
             // node capabilities and `service-host` VIP claims so a compromised control plane
             // cannot smuggle ACL/PeerAPI capability grants or hijack MagicDNS service domains.
-            (NodeCapMap::new(), BTreeMap::new())
+            let raw_caps: Vec<String> = value
+                .cap_map
+                .keys()
+                .take(256)
+                .map(|k| k.to_string())
+                .collect();
+            (NodeCapMap::new(), BTreeMap::new(), raw_caps)
         } else {
             let cm = cap_map_from_serde(&value.cap_map);
             let sv = service_vips_from_cap_map(&cm);
-            (cm, sv)
+            (cm, sv, Vec::new())
         };
 
         // `addresses` is a variable-length `Vec<IpNet>` on the wire (Go `[]netip.Prefix`), not a
@@ -1201,17 +1221,27 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             })
             .unwrap_or(UNSPEC_V6);
 
-        let unsigned_clamped_addrs = if value.unsigned_peer_api_only {
+        let (ipv4, ipv6, unsigned_clamped_addrs) = if value.unsigned_peer_api_only {
+            let safe_v4 = if is_valid_self_v4_prefix(ipv4) {
+                ipv4
+            } else {
+                UNSPEC_V4
+            };
+            let safe_v6 = if is_valid_self_v6_prefix(ipv6) {
+                ipv6
+            } else {
+                UNSPEC_V6
+            };
             let mut clamped = Vec::with_capacity(2);
-            if is_valid_self_v4_prefix(ipv4) {
-                clamped.push(ipnet::IpNet::V4(ipv4));
+            if safe_v4 != UNSPEC_V4 {
+                clamped.push(ipnet::IpNet::V4(safe_v4));
             }
-            if is_valid_self_v6_prefix(ipv6) {
-                clamped.push(ipnet::IpNet::V6(ipv6));
+            if safe_v6 != UNSPEC_V6 {
+                clamped.push(ipnet::IpNet::V6(safe_v6));
             }
-            Some(clamped)
+            (safe_v4, safe_v6, Some(clamped))
         } else {
-            None
+            (ipv4, ipv6, None)
         };
 
         let (addresses, accepted_routes) = if let Some(clamped) = unsigned_clamped_addrs {
@@ -1272,6 +1302,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             disco_key: value.disco_key,
 
             unsigned_peer_api_only: value.unsigned_peer_api_only,
+            unsigned_wire_caps,
 
             accepted_routes,
             underlay_addresses: value.endpoints.clone(),
@@ -1287,13 +1318,21 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             cap: value.cap,
             cap_map,
             peerapi_port,
-            peerapi_dns_proxy,
+            peerapi_dns_proxy: if value.unsigned_peer_api_only {
+                false
+            } else {
+                peerapi_dns_proxy
+            },
             is_wireguard_only: value.is_wireguard_only,
-            exit_node_dns_resolvers: value
-                .exit_node_dns_resolvers
-                .iter()
-                .filter_map(Resolver::from_serde)
-                .collect(),
+            exit_node_dns_resolvers: if value.unsigned_peer_api_only {
+                Vec::new()
+            } else {
+                value
+                    .exit_node_dns_resolvers
+                    .iter()
+                    .filter_map(Resolver::from_serde)
+                    .collect()
+            },
             peer_relay: value.host_info.peer_relay,
             // Project the advertised SSH host keys (Go `Hostinfo.SSHHostKeys`), mapping the
             // borrowed `Option<Vec<&str>>` to owned `Vec<String>`; absent ⇒ empty (never

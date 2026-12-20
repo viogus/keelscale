@@ -1897,14 +1897,18 @@ async fn private_cmm_and_asymmetric_pong() {
     let mut want = vec![lan, ten, cgnat];
     want.sort();
     assert_eq!(learned, want);
-    let data = fx
-        .receive(b"wireguard", lan)
-        .await
-        .expect("data from a CallMeMaybe endpoint is accepted");
-    assert_eq!(data.from_disco, peer);
+    assert!(
+        !lock(&fx.node.addr_to_disco).contains_key(&lan),
+        "unverified CallMeMaybe endpoint must not populate addr_to_disco before UDP confirmation"
+    );
 
     fx.pong(lan, hairpin).await;
     assert_eq!(fx.node.best_addr(&peer), Some(lan));
+    let data = fx
+        .receive(b"wireguard", lan)
+        .await
+        .expect("data from a confirmed CallMeMaybe endpoint is accepted");
+    assert_eq!(data.from_disco, peer);
     assert!(!fx.node.candidate_addrs(&peer).contains(&hairpin));
     assert!(!lock(&fx.node.addr_to_disco).contains_key(&hairpin));
 
@@ -8207,12 +8211,15 @@ async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejec
         rnd_key[31] = 0xEE;
         fake.extend_from_slice(&rnd_key);
         fake.extend_from_slice(&[0x42; 42]);
-        assert!(sock.open_udp_disco_prechecked(&mut fake).is_none());
+        assert!(
+            sock.open_udp_disco_prechecked(&mut fake, "198.51.100.1".parse().unwrap())
+                .is_none()
+        );
     }
     for i in 0..200u8 {
         let mut spam =
             disco::seal_ping(&noisy_disco, noisy_node, &our_disco.public_key(), [i; 12]).unwrap();
-        drop(sock.open_udp_disco_prechecked(&mut spam));
+        drop(sock.open_udp_disco_prechecked(&mut spam, "198.51.100.2".parse().unwrap()));
     }
 
     let mut honest_ping = disco::seal_ping(
@@ -8224,7 +8231,7 @@ async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejec
     .unwrap();
     assert!(
         matches!(
-            sock.open_udp_disco_prechecked(&mut honest_ping),
+            sock.open_udp_disco_prechecked(&mut honest_ping, "198.51.100.3".parse().unwrap()),
             Some(Inbound::Ping { sender, .. }) if sender == honest_pub
         ),
         "unauthenticated + single-peer floods must never starve another honest peer's Disco"
@@ -8293,13 +8300,16 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
         .unwrap();
         let last = forged.len() - 1;
         forged[last] ^= 0x5A;
-        assert!(sock.open_udp_disco_prechecked(&mut forged).is_none());
+        assert!(
+            sock.open_udp_disco_prechecked(&mut forged, "198.51.100.4".parse().unwrap())
+                .is_none()
+        );
     }
     let mut genuine_direct =
         disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [0x99; 12]).unwrap();
     assert!(
         matches!(
-            sock.open_udp_disco_prechecked(&mut genuine_direct),
+            sock.open_udp_disco_prechecked(&mut genuine_direct, "198.51.100.5".parse().unwrap()),
             Some(Inbound::Ping { sender, .. }) if sender == peer_pub
         ),
         "spoofed direct UDP sender_pub flood must not drain peer or global Disco buckets"
@@ -8370,4 +8380,30 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
     );
     assert!(!sock.handle_stun_response("203.0.113.1:3478".parse().unwrap(), &stale_pkt));
     assert!(sock.reflexive_addrs().is_empty());
+}
+
+#[tokio::test]
+async fn h07_call_me_maybe_defers_addr_to_disco_binding_until_pong() {
+    let our_disco = DiscoPrivateKey::random();
+    let peer_disco = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([1u8; 32]),
+    )
+    .await
+    .unwrap();
+    let cand: SocketAddr = "198.51.100.77:41641".parse().unwrap();
+    sock.add_call_me_maybe_endpoints(peer_disco, [cand]);
+    assert!(
+        !sock.addr_to_disco.lock().unwrap().contains_key(&cand),
+        "CallMeMaybe candidate must not bind addr_to_disco before Pong"
+    );
+    assert!(
+        sock.paths
+            .lock()
+            .unwrap()
+            .get(&peer_disco)
+            .is_some_and(|pp| pp.has_candidate(cand))
+    );
 }

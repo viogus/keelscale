@@ -1467,6 +1467,16 @@ where
             ci.key
         )));
     }
+    let source_bucket = handshake_rate_bucket(peer_ip);
+    let Some(precheck_charged) = state
+        .verifier
+        .precheck_before_crypto(&ci.key, source_bucket)
+    else {
+        return Err(DerperError::Policy(format!(
+            "peer {} rejected or throttled prior to handshake crypto",
+            ci.key
+        )));
+    };
 
     let cbox = SalsaBox::new(&(&ci.key).into(), &(&state.keypair.private).into());
     let plaintext = cbox
@@ -1487,11 +1497,12 @@ where
         ));
     }
 
-    let source_bucket = handshake_rate_bucket(peer_ip);
-    if !state
+    let post_bucket = (!precheck_charged).then_some(source_bucket);
+    if state
         .verifier
-        .is_admitted_from_ip(ci.key, source_bucket)
+        .verify_peer_with_ip(ci.key, post_bucket, false, false)
         .await
+        != crate::derper::verify::VerifyOutcome::Admitted
     {
         return Err(DerperError::Policy(format!(
             "peer {} rejected by --verify-socket",

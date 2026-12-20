@@ -54,6 +54,8 @@ fn bare_endpoint_state() -> EndpointState {
         my_cookie: MACReceiver::new(&my_key.public),
         cookies: CookieGenerator::new(&my_key.public),
         load: Default::default(),
+        unattributed_under_load_mt: 16_000,
+        unattributed_under_load_refill: None,
         my_key,
         ids: IdMap::default(),
         timestamps: Default::default(),
@@ -3018,4 +3020,35 @@ fn h02_responder_consumes_cookie_reply_for_challenged_handshake_response() {
     );
     let established = a_ep.recv_from(Some(a_peer), resp2);
     assert_eq!(established.sessions_established, vec![a_peer]);
+}
+
+#[test]
+fn h08_new_checked_aborts_before_ss_dh_and_matches_initiated_id_filters() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+    let init = first_initiation(&mut a_ep, a_peer);
+    let Ok(Message::HandshakeInitiation(init_ref)) = Message::try_from(init[0].as_ref()) else {
+        panic!("expected HandshakeInitiation");
+    };
+    let mut saw_peer = None;
+    let res = crate::handshake::ReceivedHandshake::new_checked(
+        init_ref,
+        &b_ep.state.my_key,
+        &b_ep.state.my_cookie,
+        |peer_pub| {
+            saw_peer = Some(*peer_pub);
+            false
+        },
+    );
+    assert!(res.is_none());
+    assert_eq!(saw_peer, Some(a_static.public));
+
+    let hs = a_ep.peers.get(&a_peer).unwrap();
+    let active_id = hs.handshake.initiated_session_id().unwrap();
+    assert!(hs.handshake.matches_initiated_id(active_id));
+    assert!(
+        !hs.handshake
+            .matches_initiated_id(SessionId::from(u32::from(active_id).wrapping_add(1)))
+    );
 }

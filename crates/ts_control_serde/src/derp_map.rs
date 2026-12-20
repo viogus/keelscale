@@ -228,7 +228,7 @@ where
 /// Contains parameters from the control server related to selecting a DERP home region (sometimes
 /// referred to as the "preferred DERP").
 #[serde_with::apply(
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    BTreeMap => #[serde(default, deserialize_with = "crate::util::derp_map_regions_null_to_default")],
 )]
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -252,7 +252,7 @@ pub struct HomeParams {
 /// Tailscale nodes will further connect to other regions as necessary to communicate with peer
 /// nodes advertising other regions as their homes.
 #[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec => #[serde(default, deserialize_with = "crate::util::derp_region_nodes_null_to_default")],
 )]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -327,7 +327,7 @@ pub struct Region<'a> {
 /// Describes the set of DERP packet relay servers that are available, sent from the control server
 /// to a Tailscale node.
 #[serde_with::apply(
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    BTreeMap => #[serde(default, deserialize_with = "crate::util::derp_map_regions_null_to_default")],
 )]
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]

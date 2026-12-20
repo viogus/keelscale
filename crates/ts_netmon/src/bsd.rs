@@ -184,7 +184,7 @@ pub(crate) fn should_trigger_on_pf_route_msg(
 impl LinkMonitor for BsdLinkMonitor {
     fn watch(
         &self,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> io::Result<(mpsc::Receiver<LinkChangeEvent>, LinkMonitorHandle)> {
         let fd = open_pf_route_socket()?;
         // SAFETY: `fd` is a valid open non-blocking `OwnedFd` uniquely owned by `AsyncFd` until dropped.
@@ -204,16 +204,17 @@ impl LinkMonitor for BsdLinkMonitor {
                 DEBOUNCE_MAX_WAIT,
                 debounce_shutdown,
             );
+            let mut reader_shutdown = shutdown.clone();
             let reader = async move {
                 let mut buf = [0u8; RX_BUF_LEN];
                 loop {
-                    if *shutdown.borrow() {
+                    if *reader_shutdown.borrow() {
                         break;
                     }
                     let mut guard = tokio::select! {
                         biased;
-                        res = shutdown.changed() => {
-                            if res.is_err() || *shutdown.borrow() {
+                        res = reader_shutdown.changed() => {
+                            if res.is_err() || *reader_shutdown.borrow() {
                                 break;
                             }
                             continue;
@@ -227,9 +228,14 @@ impl LinkMonitor for BsdLinkMonitor {
                         }
                     };
 
-                    let mut read_count = 0usize;
+                    let mut attempts = 0usize;
                     let mut closed = false;
-                    while read_count < MAX_PACKETS_PER_TURN {
+                    while attempts < MAX_PACKETS_PER_TURN {
+                        if *reader_shutdown.borrow() {
+                            closed = true;
+                            break;
+                        }
+                        attempts += 1;
                         // SAFETY: `buf` is a live mutable stack array and `async_fd` owns a valid non-blocking socket.
                         let n = unsafe {
                             libc::recv(
@@ -240,7 +246,6 @@ impl LinkMonitor for BsdLinkMonitor {
                             )
                         };
                         if n > 0 {
-                            read_count += 1;
                             let slice = &buf[..n as usize];
                             if should_trigger_on_pf_route_msg(
                                 slice,
@@ -283,14 +288,20 @@ impl LinkMonitor for BsdLinkMonitor {
                     if closed {
                         break;
                     }
-                    if read_count >= MAX_PACKETS_PER_TURN {
+                    if attempts >= MAX_PACKETS_PER_TURN {
                         tokio::task::yield_now().await;
                     }
                 }
             };
+            tokio::pin!(reader);
+            tokio::pin!(debouncer);
             tokio::select! {
-                () = reader => {}
-                () = debouncer => {}
+                () = &mut reader => {
+                    if !*shutdown.borrow() {
+                        debouncer.await;
+                    }
+                }
+                () = &mut debouncer => {}
             }
         });
 

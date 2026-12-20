@@ -317,7 +317,7 @@ impl RouteUpdater {
                 if ts_control::is_forbidden_non_exit_prefix(route) {
                     continue;
                 }
-                if route.prefix_len() <= 1 {
+                if matches!(route, ipnet::IpNet::V4(_)) && route.prefix_len() <= 1 {
                     exit_node_satisfied = true;
                 }
                 overlay_out.insert(*route, OutboundRouteAction::Wireguard(*id));
@@ -724,6 +724,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         }
     }
 

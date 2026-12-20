@@ -1386,6 +1386,7 @@ pub(crate) fn peer_node(stable_id: &str, node_key: [u8; 32]) -> Node {
         ssh_host_keys: Vec::new(),
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
     }
 }
 

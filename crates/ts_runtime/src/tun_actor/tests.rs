@@ -91,6 +91,7 @@ fn exit_peer(stable_id: &str, ipv4: &str, peerapi_port: u16) -> ts_control::Node
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
         online: None,
         last_seen: None,
     }
@@ -190,6 +191,7 @@ fn tailnet_peer(stable_id: &str, id: u32, ipv4: &str, subnets: &[&str]) -> ts_co
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
         online: None,
         last_seen: None,
     }
@@ -251,6 +253,7 @@ fn fixture_node() -> ts_control::Node {
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
         online: None,
         last_seen: None,
     }

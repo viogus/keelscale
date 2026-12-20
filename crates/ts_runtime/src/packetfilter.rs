@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use tokio::sync::watch;
 
@@ -10,6 +13,7 @@ use crate::{
 
 const MAX_NAMED_RULESETS: usize = 256;
 const MAX_TOTAL_FILTER_RULES: usize = 65_536;
+const MAX_TOTAL_DST_MATCHES: usize = 131_072;
 
 /// The latest peer-capability grants retained from control's packet-filter application rules, shared
 /// from the [`PacketfilterUpdater`] to [`Runtime::whois`](crate::Runtime::whois) for flow-scoped cap
@@ -18,15 +22,13 @@ pub type CapGrants = Arc<Vec<ts_packetfilter::serde_state::CapGrant>>;
 
 pub struct PacketfilterUpdater {
     env: Env,
-    pf_state: ts_packetfilter::CheckingFilter<
-        ts_packetfilter::HashbrownFilter,
-        ts_packetfilter::bart::BartFilter,
-    >,
+    pf_state: ts_packetfilter::bart::BartFilter,
     /// Retained peer-capability grants keyed by named packet-filter ruleset (including `"base"`),
     /// matching Go/ts_packetfilter `PacketFilter`/`PacketFilters` delta rules.
     cap_grants_state: BTreeMap<String, Vec<ts_packetfilter::serde_state::CapGrant>>,
-    /// Set when control exceeds [`MAX_NAMED_RULESETS`] or [`MAX_TOTAL_FILTER_RULES`] so the
-    /// filter fails closed under [`ts_packetfilter::LockdownFilter`].
+    /// Set when control exceeds [`MAX_NAMED_RULESETS`], [`MAX_TOTAL_FILTER_RULES`],
+    /// [`MAX_TOTAL_DST_MATCHES`], or `retain_cap_grants` budgets so the filter fails closed under
+    /// [`ts_packetfilter::LockdownFilter`].
     filter_limit_exceeded: bool,
     /// This node's own host addresses (tailnet IPv4/IPv6 + MagicDNS + VIP-service addresses), from
     /// the latest netmap self node — the destinations shields-up ([`Env::block_incoming`]) denies.
@@ -41,15 +43,18 @@ pub struct PacketfilterUpdater {
     /// subscriber downstream: the bus has no replay (see [`LiveFilterRx`]), so this cell is what the
     /// gate reads instead of a `PacketFilterState` subscription of its own.
     live_filter_tx: LiveFilterTx,
-    /// The allowed-IP prefixes of every peer control marked `UnsignedPeerAPIOnly`, keyed by node
-    /// id so a delta netmap can drop one. Such a peer carries no tailnet-lock signature, so nothing
-    /// control says about it is covered by the lock — including any ACL that names it. Kept here,
-    /// rather than read from the peer db, because this actor is where the filter is compiled and
-    /// the two have to be judged against each other at the same instant. Mirrors the `nb.peers`
-    /// walk in Go's `nodeBackend.unlockedNodesPermitted`.
-    unlocked_allowed_ips: std::collections::BTreeMap<ts_control::NodeId, Vec<ipnet::IpNet>>,
-    /// Any `Node::cap_map` capability names carried on `UnsignedPeerAPIOnly` peers (`[H-03]`).
-    unlocked_caps: std::collections::BTreeMap<ts_control::NodeId, Vec<String>>,
+    /// StableNodeIds currently marked `UnsignedPeerAPIOnly` by control (`[C-03]`).
+    unlocked_peers: BTreeSet<ts_control::StableNodeId>,
+    /// Mapping from numeric control `NodeId` to tracked unlocked `StableNodeId`(s) so field-level
+    /// `PeerChange` patches introducing `cap_map` are attributed reliably even across ID reuse.
+    node_id_to_stable: BTreeMap<ts_control::NodeId, Vec<ts_control::StableNodeId>>,
+    /// The allowed-IP prefixes of every peer control marked `UnsignedPeerAPIOnly`, keyed by
+    /// `StableNodeId` so a delta or key rotation can drop one cleanly without colliding on
+    /// reused numeric `NodeId`s (`[C-03]`).
+    unlocked_allowed_ips: BTreeMap<ts_control::StableNodeId, Vec<ipnet::IpNet>>,
+    /// Any `Node::cap_map` or wire-attempted capability names on `UnsignedPeerAPIOnly` peers
+    /// (`[H-03]`, `[C-03]`).
+    unlocked_caps: BTreeMap<ts_control::StableNodeId, Vec<String>>,
     /// Whether the compiled filter currently in [`pf_state`](Self::pf_state) grants one of those
     /// peers network access. While set, the published filter is a deny-all instead of the compiled
     /// one — Go's `packetFilter = nil`. Re-derived on every netmap that moves either side.
@@ -134,6 +139,8 @@ impl Actor for PacketfilterUpdater {
             self_addrs: Vec::new(),
             cap_grants_tx,
             live_filter_tx,
+            unlocked_peers: BTreeSet::new(),
+            node_id_to_stable: BTreeMap::new(),
             unlocked_allowed_ips: Default::default(),
             unlocked_caps: Default::default(),
             unlocked_nodes_permitted: false,
@@ -207,52 +214,127 @@ impl PacketfilterUpdater {
                 nets.push(p6);
             }
         }
-        let caps: Vec<String> = peer.cap_map.keys().cloned().collect();
+        let mut caps: Vec<String> = peer.cap_map.keys().cloned().collect();
+        for c in &peer.unsigned_wire_caps {
+            if !caps.contains(c) {
+                caps.push(c.clone());
+            }
+        }
         (nets, caps)
     }
 
-    fn track_unlocked_peers(&mut self, state_update: &ts_control::StateUpdate) -> bool {
-        let Some(peer_update) = state_update.peer_update.as_ref() else {
-            return false;
-        };
+    fn index_unlocked_node_id(
+        node_id_to_stable: &mut BTreeMap<ts_control::NodeId, Vec<ts_control::StableNodeId>>,
+        node_id: ts_control::NodeId,
+        stable_id: &ts_control::StableNodeId,
+    ) {
+        let entry = node_id_to_stable.entry(node_id).or_default();
+        if !entry.contains(stable_id) {
+            entry.push(stable_id.clone());
+        }
+    }
 
+    fn unindex_unlocked_stable(
+        node_id_to_stable: &mut BTreeMap<ts_control::NodeId, Vec<ts_control::StableNodeId>>,
+        stable_id: &ts_control::StableNodeId,
+    ) {
+        node_id_to_stable.retain(|_, list| {
+            list.retain(|s| s != stable_id);
+            !list.is_empty()
+        });
+    }
+
+    fn track_unlocked_peers(&mut self, state_update: &ts_control::StateUpdate) -> bool {
+        if state_update.peer_update.is_none() && state_update.peer_patches.is_empty() {
+            return false;
+        }
+
+        let before_peers = self.unlocked_peers.clone();
         let before = self.unlocked_allowed_ips.clone();
         let before_caps = self.unlocked_caps.clone();
-        match peer_update {
-            ts_control::PeerUpdate::Full(peers) => {
-                self.unlocked_allowed_ips.clear();
-                self.unlocked_caps.clear();
-                for peer in peers.iter().filter(|peer| peer.unsigned_peer_api_only) {
-                    let (nets, caps) = Self::collect_unlocked_peer_claims(peer);
-                    self.unlocked_allowed_ips.insert(peer.id, nets);
-                    if !caps.is_empty() {
-                        self.unlocked_caps.insert(peer.id, caps);
-                    }
-                }
-            }
-            ts_control::PeerUpdate::Delta { upsert, remove } => {
-                for peer in upsert {
-                    if peer.unsigned_peer_api_only {
+        if let Some(peer_update) = state_update.peer_update.as_ref() {
+            match peer_update {
+                ts_control::PeerUpdate::Full(peers) => {
+                    self.unlocked_peers.clear();
+                    self.node_id_to_stable.clear();
+                    self.unlocked_allowed_ips.clear();
+                    self.unlocked_caps.clear();
+                    for peer in peers.iter().filter(|peer| peer.unsigned_peer_api_only) {
                         let (nets, caps) = Self::collect_unlocked_peer_claims(peer);
-                        self.unlocked_allowed_ips.insert(peer.id, nets);
-                        if caps.is_empty() {
-                            self.unlocked_caps.remove(&peer.id);
-                        } else {
-                            self.unlocked_caps.insert(peer.id, caps);
+                        self.unlocked_peers.insert(peer.stable_id.clone());
+                        Self::index_unlocked_node_id(
+                            &mut self.node_id_to_stable,
+                            peer.id,
+                            &peer.stable_id,
+                        );
+                        self.unlocked_allowed_ips
+                            .insert(peer.stable_id.clone(), nets);
+                        if !caps.is_empty() {
+                            self.unlocked_caps.insert(peer.stable_id.clone(), caps);
                         }
-                    } else {
-                        // A peer that control has since signed is no longer unlocked.
-                        self.unlocked_allowed_ips.remove(&peer.id);
-                        self.unlocked_caps.remove(&peer.id);
                     }
                 }
-                for id in remove {
-                    self.unlocked_allowed_ips.remove(id);
-                    self.unlocked_caps.remove(id);
+                ts_control::PeerUpdate::Delta { upsert, remove } => {
+                    // Process `remove` before `upsert` (Go `controlclient` ordering) so a delta
+                    // that removes an old node by `NodeId` and upserts a successor reusing that
+                    // `NodeId` does not drop the successor's unlocked tracking (`[C-03]`).
+                    for id in remove {
+                        if let Some(stables) = self.node_id_to_stable.remove(id) {
+                            for st in stables {
+                                self.unlocked_peers.remove(&st);
+                                self.unlocked_allowed_ips.remove(&st);
+                                self.unlocked_caps.remove(&st);
+                            }
+                        }
+                    }
+                    for peer in upsert {
+                        Self::unindex_unlocked_stable(&mut self.node_id_to_stable, &peer.stable_id);
+                        if peer.unsigned_peer_api_only {
+                            let (nets, caps) = Self::collect_unlocked_peer_claims(peer);
+                            self.unlocked_peers.insert(peer.stable_id.clone());
+                            Self::index_unlocked_node_id(
+                                &mut self.node_id_to_stable,
+                                peer.id,
+                                &peer.stable_id,
+                            );
+                            self.unlocked_allowed_ips
+                                .insert(peer.stable_id.clone(), nets);
+                            if caps.is_empty() {
+                                self.unlocked_caps.remove(&peer.stable_id);
+                            } else {
+                                self.unlocked_caps.insert(peer.stable_id.clone(), caps);
+                            }
+                        } else {
+                            // A peer that control has since signed is no longer unlocked.
+                            self.unlocked_peers.remove(&peer.stable_id);
+                            self.unlocked_allowed_ips.remove(&peer.stable_id);
+                            self.unlocked_caps.remove(&peer.stable_id);
+                        }
+                    }
                 }
             }
         }
-        self.unlocked_allowed_ips != before || self.unlocked_caps != before_caps
+        // Inspect field-level `PeerChange` patches targeting unlocked nodes (`[C-03]`): a patch
+        // cannot toggle `UnsignedPeerAPIOnly`, but it can smuggle `cap_map` grants onto an unlocked
+        // peer and must keep `LockdownFilter` armed until a signed peer replacement arrives.
+        for patch in &state_update.peer_patches {
+            if let Some(cap_map) = patch.cap_map.as_ref()
+                && !cap_map.is_empty()
+                && let Some(stables) = self.node_id_to_stable.get(&patch.id)
+            {
+                for st in stables {
+                    let entry = self.unlocked_caps.entry(st.clone()).or_default();
+                    for cap in cap_map.keys() {
+                        if !entry.contains(cap) {
+                            entry.push(cap.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.unlocked_peers != before_peers
+            || self.unlocked_allowed_ips != before
+            || self.unlocked_caps != before_caps
     }
 
     /// Re-run Go's `unlockedNodesPermitted` and ruleset size bounds over the compiled filter,
@@ -260,7 +342,7 @@ impl PacketfilterUpdater {
     /// Logged on every transition, in both directions, because "the ACL this node is enforcing is
     /// not the one control sent" is not something an operator should have to infer from dropped
     /// traffic.
-    fn reassess_unlocked_nodes(&mut self) -> bool {
+    fn reassess_unlocked_nodes(&mut self, incoming_overflow: bool) -> bool {
         let allowed: Vec<ipnet::IpNet> = self
             .unlocked_allowed_ips
             .values()
@@ -268,7 +350,7 @@ impl PacketfilterUpdater {
             .copied()
             .collect();
         let caps: Vec<String> = self.unlocked_caps.values().flatten().cloned().collect();
-        let permitted = self.pf_state.0.values().any(|ruleset| {
+        let permitted = self.pf_state.iter_rulesets().any(|(_, ruleset)| {
             ts_packetfilter::permits_unlocked_nodes_with_caps(ruleset, &allowed, &caps)
         }) || self.cap_grants_state.values().any(|grants| {
             ts_packetfilter::serde_state::cap_grants_permit_unlocked_nodes_with_caps(
@@ -276,19 +358,29 @@ impl PacketfilterUpdater {
             )
         });
 
-        let total_rules: usize = self.pf_state.0.values().map(Vec::len).sum();
+        let total_rules: usize = self.pf_state.iter_rulesets().map(|(_, r)| r.len()).sum();
         let total_grants: usize = self.cap_grants_state.values().map(Vec::len).sum();
-        let exceeded = self.pf_state.0.len() > MAX_NAMED_RULESETS
+        let total_dsts: usize = self
+            .pf_state
+            .iter_rulesets()
+            .flat_map(|(_, r)| r.iter())
+            .map(|rule| rule.dst.len())
+            .sum();
+        let exceeded = incoming_overflow
+            || self.pf_state.ruleset_len() > MAX_NAMED_RULESETS
             || self.cap_grants_state.len() > MAX_NAMED_RULESETS
-            || total_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES;
+            || total_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES
+            || total_dsts > MAX_TOTAL_DST_MATCHES;
 
         let prev_blocked = self.unlocked_nodes_permitted || self.filter_limit_exceeded;
         if exceeded != self.filter_limit_exceeded && exceeded {
             tracing::error!(
-                pf_rulesets = self.pf_state.0.len(),
+                pf_rulesets = self.pf_state.ruleset_len(),
                 cap_grant_rulesets = self.cap_grants_state.len(),
                 total_rules,
                 total_grants,
+                total_dsts,
+                incoming_overflow,
                 "control packet filter exceeded size limits; locking down"
             );
         }
@@ -328,57 +420,95 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         let mut self_addrs_changed = false;
         if self.env.block_incoming
             && let Some(self_node) = state_update.node.as_ref()
-            && (ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4)
-                || (self.env.enable_ipv6
-                    && ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6)))
         {
-            let next_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
-            if next_addrs != self.self_addrs {
-                self.self_addrs = next_addrs;
-                self_addrs_changed = true;
+            let v4_ok = ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4);
+            let v6_ok = self.env.enable_ipv6
+                && ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6);
+            if v4_ok || v6_ok {
+                let mut next_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
+                // `[H-09]` Preserve existing valid same-family addresses if one family becomes
+                // invalid in a partial update, and include all valid host addresses in `addresses`.
+                for addr in &self.self_addrs {
+                    let keep = match addr {
+                        std::net::IpAddr::V4(_) => !v4_ok,
+                        std::net::IpAddr::V6(_) => self.env.enable_ipv6 && !v6_ok,
+                    };
+                    if keep && !next_addrs.contains(addr) {
+                        next_addrs.push(*addr);
+                    }
+                }
+                for pfx in &self_node.addresses {
+                    let ip = pfx.addr();
+                    let expected_len = if ip.is_ipv4() { 32 } else { 128 };
+                    if pfx.prefix_len() == expected_len
+                        && !ip.is_unspecified()
+                        && (!ip.is_ipv6() || self.env.enable_ipv6)
+                        && !next_addrs.contains(&ip)
+                    {
+                        next_addrs.push(ip);
+                    }
+                }
+                if next_addrs != self.self_addrs {
+                    self.self_addrs = next_addrs;
+                    self_addrs_changed = true;
+                }
             }
         }
 
         // Apply incremental CapGrant updates per ruleset before judging Tailnet-Lock state.
         let mut grants_changed = false;
+        let mut incoming_overflow = false;
         if let Some((base_grants, named_grants)) = &state_update.cap_grants {
-            let should_clear = ts_packetfilter::serde_state::should_clear_storage(named_grants);
-            if should_clear {
-                self.cap_grants_state.clear();
-            // Parity with `ts_packetfilter::apply_update` / Go `tailcfg.go:MapResponse`: deprecated
-            // `PacketFilter` precedes `PacketFilters["*"] = nil`, so do not re-insert on clear.
-            } else if let Some(grants) = base_grants {
-                if grants.is_empty() {
-                    self.cap_grants_state
-                        .remove(ts_packetfilter::DEFAULT_RULESET_NAME);
+            let mut next_grants =
+                if ts_packetfilter::serde_state::should_clear_storage(named_grants) {
+                    BTreeMap::new()
                 } else {
-                    self.cap_grants_state.insert(
-                        ts_packetfilter::DEFAULT_RULESET_NAME.to_owned(),
-                        grants.clone(),
-                    );
-                }
-            }
+                    let mut map = self.cap_grants_state.clone();
+                    if let Some(grants) = base_grants {
+                        if grants.is_empty() {
+                            map.remove(ts_packetfilter::DEFAULT_RULESET_NAME);
+                        } else {
+                            map.insert(
+                                ts_packetfilter::DEFAULT_RULESET_NAME.to_owned(),
+                                grants.clone(),
+                            );
+                        }
+                    }
+                    map
+                };
             for (name, opt_grants) in named_grants {
                 if name == ts_packetfilter::CLEAR_MAP_KEY && opt_grants.is_none() {
                     continue;
                 }
                 match opt_grants {
                     None => {
-                        self.cap_grants_state.remove(name);
+                        next_grants.remove(name);
                     }
                     Some(grants) if grants.is_empty() => {
-                        self.cap_grants_state.remove(name);
+                        next_grants.remove(name);
                     }
                     Some(grants) => {
-                        // Allow up to MAX_NAMED_RULESETS + 1 keys so an overflowing delta trips
-                        // `filter_limit_exceeded` (LockdownFilter) while bounding memory.
-                        if self.cap_grants_state.contains_key(name)
-                            || self.cap_grants_state.len() <= MAX_NAMED_RULESETS
-                        {
-                            self.cap_grants_state.insert(name.clone(), grants.clone());
-                        }
+                        next_grants.insert(name.clone(), grants.clone());
                     }
                 }
+            }
+            let grant_count: usize = next_grants.values().map(Vec::len).sum();
+            let src_items: usize = next_grants
+                .values()
+                .flatten()
+                .map(|g| g.src_pfxs.len().saturating_add(g.src_node_caps.len()))
+                .sum();
+            if next_grants.len() > MAX_NAMED_RULESETS + 1
+                || grant_count > ts_packetfilter::serde_state::MAX_RETAINED_CAP_GRANTS
+                || src_items > ts_packetfilter::serde_state::MAX_CAP_GRANT_SRC_ITEMS_TOTAL
+            {
+                incoming_overflow = true;
+                self.cap_grants_state.clear();
+            } else {
+                // Retain up to MAX_NAMED_RULESETS + 1 keys when item counts are within budget so a
+                // 257-ruleset delta trips `filter_limit_exceeded` (LockdownFilter) and removing one
+                // ruleset recovers cleanly without wiping the whole map.
+                self.cap_grants_state = next_grants;
             }
             grants_changed = true;
         }
@@ -389,64 +519,68 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
 
         let filter_changed = match &state_update.packetfilter {
             Some((pf_ruleset, pf_map)) => {
-                // Enforce bounds on named rulesets while preserving full clear/removal entries and
-                // letting the (MAX_NAMED_RULESETS + 1)-th key land so `reassess_unlocked_nodes`
-                // trips `LockdownFilter`.
+                // Pre-validate projected rulesets, total rules + grants, and total `DstMatch` count
+                // strictly BEFORE mutating `self.pf_state` (`[C-01]`, `[H-09]`).
                 let should_clear_pf = ts_packetfilter::serde_state::should_clear_storage(pf_map);
-                let mut projected_keys = if should_clear_pf {
-                    0
+                let mut projected: BTreeMap<String, (usize, usize)> = if should_clear_pf {
+                    BTreeMap::new()
                 } else {
-                    self.pf_state.0.len()
+                    self.pf_state
+                        .iter_rulesets()
+                        .map(|(k, rules)| {
+                            (
+                                k.to_owned(),
+                                (rules.len(), rules.iter().map(|r| r.dst.len()).sum()),
+                            )
+                        })
+                        .collect()
                 };
-                let mut bounded_map = BTreeMap::new();
-                if should_clear_pf {
-                    bounded_map.insert(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None);
+                if !should_clear_pf && let Some(rules) = pf_ruleset {
+                    if rules.is_empty() {
+                        projected.remove(ts_packetfilter::DEFAULT_RULESET_NAME);
+                    } else {
+                        projected.insert(
+                            ts_packetfilter::DEFAULT_RULESET_NAME.to_owned(),
+                            (rules.len(), rules.iter().map(|r| r.dst.len()).sum()),
+                        );
+                    }
                 }
                 for (k, v) in pf_map {
-                    if v.is_none() {
-                        if k != ts_packetfilter::CLEAR_MAP_KEY {
-                            bounded_map.insert(k.clone(), None);
-                            if !should_clear_pf && self.pf_state.0.contains_key(k.as_str()) {
-                                projected_keys = projected_keys.saturating_sub(1);
-                            }
+                    if k == ts_packetfilter::CLEAR_MAP_KEY && v.is_none() {
+                        continue;
+                    }
+                    match v {
+                        None => {
+                            projected.remove(k.as_str());
                         }
-                    } else if v.as_ref().is_some_and(Vec::is_empty) {
-                        bounded_map.insert(k.clone(), v.clone());
-                        if !should_clear_pf && self.pf_state.0.contains_key(k.as_str()) {
-                            projected_keys = projected_keys.saturating_sub(1);
+                        Some(rules) if rules.is_empty() => {
+                            projected.remove(k.as_str());
+                        }
+                        Some(rules) => {
+                            projected.insert(
+                                k.clone(),
+                                (rules.len(), rules.iter().map(|r| r.dst.len()).sum()),
+                            );
                         }
                     }
                 }
-                let base_counts = !should_clear_pf
-                    && pf_ruleset.is_some()
-                    && !self
-                        .pf_state
-                        .0
-                        .contains_key(ts_packetfilter::DEFAULT_RULESET_NAME);
-                if base_counts {
-                    projected_keys = projected_keys.saturating_add(1);
+                let proj_rules: usize = projected.values().map(|(r, _)| *r).sum();
+                let proj_dsts: usize = projected.values().map(|(_, d)| *d).sum();
+                let total_grants: usize = self.cap_grants_state.values().map(Vec::len).sum();
+                if projected.len() > MAX_NAMED_RULESETS + 1
+                    || proj_rules.saturating_add(total_grants) > MAX_TOTAL_FILTER_RULES
+                    || proj_dsts > MAX_TOTAL_DST_MATCHES
+                {
+                    incoming_overflow = true;
+                    ts_packetfilter::FilterStorage::clear(&mut self.pf_state);
+                    self.cap_grants_state.clear();
+                } else {
+                    ts_packetfilter::serde_state::apply_update(
+                        &mut self.pf_state,
+                        pf_ruleset.clone(),
+                        pf_map,
+                    );
                 }
-                for (k, v) in pf_map {
-                    if let Some(rules) = v
-                        && !rules.is_empty()
-                    {
-                        let already_present = !should_clear_pf
-                            && (self.pf_state.0.contains_key(k.as_str())
-                                || (base_counts && k == ts_packetfilter::DEFAULT_RULESET_NAME));
-                        if already_present || projected_keys <= MAX_NAMED_RULESETS {
-                            if !already_present {
-                                projected_keys = projected_keys.saturating_add(1);
-                            }
-                            bounded_map.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                ts_packetfilter::serde_state::apply_update(
-                    &mut self.pf_state,
-                    pf_ruleset.clone(),
-                    &bounded_map,
-                );
-                tracing::trace!(updated_packet_filter = ?self.pf_state.0);
                 true
             }
             None => false,
@@ -458,7 +592,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
 
         // Go re-runs this whenever either side moves, so a netmap that only *adds* an unlocked peer
         // invalidates a filter that was fine when it was compiled.
-        let verdict_changed = self.reassess_unlocked_nodes();
+        let verdict_changed = self.reassess_unlocked_nodes(incoming_overflow);
 
         if grants_changed || verdict_changed {
             self.cap_grants_tx.send_replace(self.published_cap_grants());
@@ -711,6 +845,7 @@ mod unlocked_node_tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: unsigned,
+            unsigned_wire_caps: vec![],
         }
     }
 

@@ -81,7 +81,7 @@ pub use crate::tokio::{
     AsyncControlClient, AuthProbe, CapGrantsUpdate, FilterUpdate, KeyRotationSinks, LogoutError,
     LogoutInternalErrorKind, NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS,
     NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS, NetmapCache, PeerUpdate, PersistAckGuard, PersistSync,
-    PersistSyncedReceiver, StateUpdate, logout, netmap_caching_enabled,
+    PersistSyncedReceiver, StateUpdate, control_url_is_loopback, logout, netmap_caching_enabled,
 };
 
 /// An error which occurred while connecting to the control server or control plane.

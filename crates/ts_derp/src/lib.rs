@@ -89,6 +89,11 @@ pub struct ServerConnInfo {
     /// Whether the server is reachable over port 80 (typically used for captive portal
     /// detection).
     pub supports_port_80: bool,
+
+    /// Whether loopback `hostname` / IP literals (`127.0.0.1`, `::1`, `localhost`) are permitted
+    /// when dialing this server (`[H-03]`). Set to `false` when `DERPMap` came from a non-loopback
+    /// control plane.
+    pub allow_loopback_host: bool,
 }
 
 impl ServerConnInfo {
@@ -130,6 +135,7 @@ impl ServerConnInfo {
             stun_port: Some(3478),
             supports_port_80: false,
             stun_only: false,
+            allow_loopback_host: true,
         })
     }
 

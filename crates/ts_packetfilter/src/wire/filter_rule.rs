@@ -41,18 +41,29 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
                 rename = "SrcIPs",
                 borrow,
                 default,
-                deserialize_with = "crate::wire::null_to_default"
+                deserialize_with = "crate::wire::bounded_filter_src_ips"
             )]
             src_ips: Vec<SrcIp<'a>>,
 
             // network fields:
-            #[serde(rename = "IPProto", default)]
+            #[serde(
+                rename = "IPProto",
+                default,
+                deserialize_with = "crate::wire::bounded_filter_opt_protos"
+            )]
             ip_proto: Option<Vec<IpProto>>,
-            #[serde(default)]
+            #[serde(
+                default,
+                deserialize_with = "crate::wire::bounded_filter_opt_dst_ports"
+            )]
             dst_ports: Option<Vec<DstPort>>,
 
             // app field:
-            #[serde(borrow, default)]
+            #[serde(
+                borrow,
+                default,
+                deserialize_with = "crate::wire::bounded_filter_opt_cap_grants"
+            )]
             cap_grant: Option<Vec<CapGrant<'a>>>,
         }
 

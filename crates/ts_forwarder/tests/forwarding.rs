@@ -940,12 +940,11 @@ async fn gated_all_ports_answers_first_datagram_to_cold_port() {
     assert_eq!(remote, echo_addr);
 }
 
-/// Gating does not open an anti-leak hole: an exit-node flow under `DirectDialer` is still dropped
-/// at dial time, and many parallel cold SYNs to one port open exactly one listener's worth of flows.
+/// Gating does not open an anti-leak hole: an exit-node flow under `DirectDialer` is dropped
+/// pre-listener by [`PortGate`] (`[M-09]`) before allocating a cold port slot, and parallel cold
+/// SYNs never connect or reach the real sink.
 #[tokio::test]
 async fn gated_all_ports_still_drops_exit_node_flow_under_direct_dialer() {
-    use tokio::io::AsyncWriteExt;
-
     let (sink_addr, dial_count) = spawn_counting_sink().await;
     let peer_ch = spawn_gated_forwarder(
         RouteTable::new(["0.0.0.0/0".parse().unwrap()]),
@@ -953,9 +952,25 @@ async fn gated_all_ports_still_drops_exit_node_flow_under_direct_dialer() {
     )
     .await;
 
-    let peer_local = SocketAddr::new(PEER_IP.into(), PEER_PORT);
-    let mut client = connect_with_retry(&peer_ch, peer_local, sink_addr).await;
-    client.write_all(b"leak attempt").await.ok();
+    let mut handles = Vec::new();
+    for offset in 0..4u16 {
+        let ch = peer_ch.clone();
+        let peer_local = SocketAddr::new(PEER_IP.into(), PEER_PORT + offset);
+        handles.push(tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                ch.tcp_connect(peer_local, sink_addr),
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        let res = h.await.unwrap();
+        assert!(
+            !matches!(res, Ok(Ok(_))),
+            "PortGate must refuse ExitNode SYNs pre-listener under DirectDialer"
+        );
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(dial_count.load(Ordering::SeqCst), 0);
 }

@@ -27,13 +27,21 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct DeserCapGrant<'a> {
-            #[serde(default, deserialize_with = "crate::wire::null_to_default")]
+            #[serde(default, deserialize_with = "crate::wire::bounded_cap_grant_dsts")]
             dsts: Vec<IpNet>,
 
-            #[serde(borrow, default, deserialize_with = "crate::wire::null_to_default")]
+            #[serde(
+                borrow,
+                default,
+                deserialize_with = "crate::wire::bounded_cap_grant_caps"
+            )]
             caps: Vec<Name<'a>>,
 
-            #[serde(borrow, default, deserialize_with = "crate::wire::null_to_default")]
+            #[serde(
+                borrow,
+                default,
+                deserialize_with = "crate::wire::bounded_cap_map_null_to_default"
+            )]
             cap_map: BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>,
         }
 

@@ -74,6 +74,7 @@ fn server(server: &ts_control_serde::DerpServer) -> ts_derp::ServerConnInfo {
         stun_only: server.stun_only,
 
         tls_validation_config: tls_config,
+        allow_loopback_host: true,
     }
 }
 

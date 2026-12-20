@@ -578,25 +578,55 @@ impl RelayPaths {
     }
 
     /// Whether an active relay slot exists on `vni` expecting a disco frame sealed by `sender`
-    /// (`server_disco` when `control` is true, or `peer` when `control` is false). Checked BEFORE
-    /// running X25519/XSalsa20-Poly1305 decryption (`[M-10]`).
-    pub(crate) fn expects_disco_sender(
+    /// (`server_disco` when `control` is true, or `peer` when `control` is false), and whether
+    /// `from_ip` (canonicalized) matches any advertised, answered, or confirmed endpoint of a
+    /// matching slot on `vni`, so spoofed off-path floods cannot drain that sender's pre-AEAD
+    /// isolation bucket against its real relay path. Checked BEFORE running
+    /// X25519/XSalsa20-Poly1305 decryption (`[M-10]`).
+    pub(crate) fn expects_disco_sender_from(
         &self,
         vni: u32,
         control: bool,
         sender: &DiscoPublicKey,
-    ) -> bool {
+        from_ip: std::net::IpAddr,
+    ) -> (bool, bool) {
+        let from_ip = from_ip.to_canonical();
+        let slot_has_ip = |p: &RelayPath| {
+            p.endpoint
+                .addr_ports
+                .iter()
+                .any(|a| a.ip().to_canonical() == from_ip)
+                || p.answered_addr
+                    .is_some_and(|a| a.ip().to_canonical() == from_ip)
+                || p.confirmed
+                    .is_some_and(|c| c.addr.ip().to_canonical() == from_ip)
+        };
+        let mut expects = false;
+        let mut known_ip = false;
         if control {
-            self.by_peer.values().any(|slots| {
-                slots
-                    .iter()
-                    .any(|p| p.endpoint.vni == vni && p.endpoint.server_disco == *sender)
-            })
-        } else {
-            self.by_peer
-                .get(sender)
-                .is_some_and(|slots| slots.iter().any(|p| p.endpoint.vni == vni))
+            for slots in self.by_peer.values() {
+                for p in slots {
+                    if p.endpoint.vni == vni && p.endpoint.server_disco == *sender {
+                        expects = true;
+                        if slot_has_ip(p) {
+                            known_ip = true;
+                            return (expects, known_ip);
+                        }
+                    }
+                }
+            }
+        } else if let Some(slots) = self.by_peer.get(sender) {
+            for p in slots {
+                if p.endpoint.vni == vni {
+                    expects = true;
+                    if slot_has_ip(p) {
+                        known_ip = true;
+                        return (expects, known_ip);
+                    }
+                }
+            }
         }
+        (expects, known_ip)
     }
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.
@@ -978,6 +1008,20 @@ impl RelayPaths {
     /// Every peer key currently tracked in `by_peer`.
     pub(crate) fn peers(&self) -> Vec<DiscoPublicKey> {
         self.by_peer.keys().copied().collect()
+    }
+
+    /// Deduplicated set of relay server disco keys referenced by active slots in `by_peer`.
+    pub(crate) fn active_server_disco_keys(&self) -> Vec<DiscoPublicKey> {
+        let mut keys = Vec::new();
+        for slots in self.by_peer.values() {
+            for slot in slots {
+                let k = slot.endpoint.server_disco;
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
     }
 
     /// Every peer slot that currently wants a relayed ping, with

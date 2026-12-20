@@ -83,6 +83,7 @@ fn relay_peer(node_key: NodePublicKey) -> ts_control::Node {
         ssh_host_keys: vec![],
         service_vips: Default::default(),
         unsigned_peer_api_only: false,
+        unsigned_wire_caps: vec![],
     }
 }
 
@@ -439,6 +440,7 @@ fn server(
         stun_port,
         stun_only: false,
         supports_port_80: false,
+        allow_loopback_host: true,
     }
 }
 

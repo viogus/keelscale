@@ -5565,11 +5565,17 @@ fn is_systemd_resolved_active_at_detects_symlink_or_run_files() {
         &resolv, &stub, &full
     ));
 
-    // Stub resolv file exists => active.
+    // Plain file with non-stub nameserver + existing /run/systemd/resolve/* => inactive (`[H-15]`).
     std::fs::write(&stub, "nameserver 127.0.0.53\n").unwrap();
+    assert!(!super::dns::is_systemd_resolved_active_at(
+        &resolv, &stub, &full
+    ));
+    // Plain file pointing at 127.0.0.53 stub + existing /run file => active.
+    std::fs::write(&resolv, "nameserver 127.0.0.53\n").unwrap();
     assert!(super::dns::is_systemd_resolved_active_at(
         &resolv, &stub, &full
     ));
+    std::fs::write(&resolv, "nameserver 1.1.1.1\n").unwrap();
     std::fs::remove_file(&stub).unwrap();
 
     // Symlink into systemd/resolve => active even without /run files.

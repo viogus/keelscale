@@ -211,6 +211,7 @@ mod self_node_key_expired_tests {
             ssh_host_keys: Vec::new(),
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         }
     }
 

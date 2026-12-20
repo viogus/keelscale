@@ -204,6 +204,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
 }
 
 async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
+    let socket_path = crate::state::strip_trailing_slashes(socket_path);
     if let Some(parent) = socket_path.parent() {
         match std::fs::symlink_metadata(parent) {
             Ok(meta) => {
@@ -928,32 +929,13 @@ async fn apply_live_update_with_commit(
         let dns_handled = running.device.tun_dns_handled();
         (suffix, dns_handled)
     };
-    if let Err(err) = commit_prefs_to_state(ctx, next_prefs).await {
-        let prev_exit_selector = prev_prefs
-            .exit_node
-            .as_deref()
-            .and_then(|raw| validate_exit_node_target(raw, None).ok());
-        let mut guard = ctx.device.write().await;
-        if let Some(running) = guard.as_mut() {
-            drop(apply_live_identity_update(running, next_prefs, prev_prefs).await);
-            drop(
-                apply_live_prefs_update(
-                    &ctx.args.state_dir,
-                    running,
-                    next_prefs,
-                    prev_prefs,
-                    prev_exit_selector,
-                )
-                .await,
-            );
-        }
-        return Err(err);
-    }
     if next_prefs.exit_node.is_some() && !next_prefs.accept_dns {
         tracing::warn!(
             "exit node is enabled while --accept-dns=false: host DNS queries will use local OS resolvers instead of the exit node (pass --accept-dns=true for full exit-node DNS capture)"
         );
     }
+    // `[H-15]` Apply and verify resolv.conf policy BEFORE committing `next_prefs` to disk, failing
+    // closed and rolling back live prefs/identity if DNS setup fails under exit mode + accept-dns.
     if let Err(err) = resolv::apply_dns_with_tun_split_dns(
         &ctx.args.state_dir,
         next_prefs.accept_dns,
@@ -961,7 +943,72 @@ async fn apply_live_update_with_commit(
         tun_dns_handled,
         next_prefs.exit_node.is_some(),
     ) {
+        if !next_prefs.advertise_exit_node
+            && next_prefs.exit_node.is_some()
+            && next_prefs.accept_dns
+        {
+            let prev_exit_selector = prev_prefs
+                .exit_node
+                .as_deref()
+                .and_then(|raw| validate_exit_node_target(raw, None).ok());
+            let mut guard = ctx.device.write().await;
+            if let Some(running) = guard.as_mut() {
+                drop(apply_live_identity_update(running, next_prefs, prev_prefs).await);
+                drop(
+                    apply_live_prefs_update(
+                        &ctx.args.state_dir,
+                        running,
+                        next_prefs,
+                        prev_prefs,
+                        prev_exit_selector,
+                    )
+                    .await,
+                );
+            }
+            return Err(format!(
+                "configuring exit-node resolv.conf failed (fail-closed): {err}"
+            ));
+        }
         tracing::warn!(error = %err, "applying resolv.conf policy failed");
+    }
+    if let Err(err) = commit_prefs_to_state(ctx, next_prefs).await {
+        let prev_exit_selector = prev_prefs
+            .exit_node
+            .as_deref()
+            .and_then(|raw| validate_exit_node_target(raw, None).ok());
+        let (prev_suffix, prev_dns_handled) = {
+            let mut guard = ctx.device.write().await;
+            if let Some(running) = guard.as_mut() {
+                drop(apply_live_identity_update(running, next_prefs, prev_prefs).await);
+                drop(
+                    apply_live_prefs_update(
+                        &ctx.args.state_dir,
+                        running,
+                        next_prefs,
+                        prev_prefs,
+                        prev_exit_selector,
+                    )
+                    .await,
+                );
+                let s = running
+                    .device
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|st| st.magic_dns_suffix);
+                (s, running.device.tun_dns_handled())
+            } else {
+                (magic_suffix, tun_dns_handled)
+            }
+        };
+        drop(resolv::apply_dns_with_tun_split_dns(
+            &ctx.args.state_dir,
+            prev_prefs.accept_dns,
+            prev_suffix.as_deref(),
+            prev_dns_handled,
+            prev_prefs.exit_node.is_some(),
+        ));
+        return Err(err);
     }
     Ok(())
 }
@@ -1462,11 +1509,19 @@ async fn start_or_replace_device_with_prefs(
         });
         crate::daemon_exit_guard::transition_standby_prefs(prev_exit, &prefs)
     };
-    if let Some(ref sb) = transition_standby {
+    // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby
+    // blackhole prior to shutdown; let `shutdown_device_preserving` downgrade them in place.
+    if ctx.device.read().await.is_none()
+        && let Some(ref sb) = transition_standby
+    {
         ctx.exit_guard.ensure_standby(&ctx.args, sb)?;
     }
     shutdown_device_preserving(ctx, transition_standby.as_ref()).await;
-    if let Some(ref sb) = transition_standby {
+    // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby
+    // blackhole prior to shutdown; let `shutdown_device_preserving` downgrade them in place.
+    if ctx.device.read().await.is_none()
+        && let Some(ref sb) = transition_standby
+    {
         ctx.exit_guard.ensure_standby(&ctx.args, sb)?;
     } else {
         ctx.exit_guard.teardown();
@@ -1540,11 +1595,20 @@ async fn start_or_replace_device_with_prefs(
             }
         }
         if shutting_down {
+            drop(resolv::restore_dns(&ctx.args.state_dir));
             ctx.exit_guard.teardown();
-        } else if let Some(persisted) = standby_after_abort
-            && let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted)
-        {
-            tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
+        } else if let Some(persisted) = standby_after_abort {
+            if !persisted.advertise_exit_node
+                && persisted.exit_node.is_some()
+                && persisted.accept_dns
+            {
+                drop(resolv::apply_standby_exit_dns(&ctx.args.state_dir));
+            } else {
+                drop(resolv::restore_dns(&ctx.args.state_dir));
+            }
+            if let Err(e) = ctx.exit_guard.ensure_standby(&ctx.args, &persisted) {
+                tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
+            }
         }
     }
 
@@ -1578,7 +1642,6 @@ async fn start_or_replace_device_with_prefs(
                 Some(device),
             )
             .await;
-            drop(resolv::restore_dns(&ctx.args.state_dir));
             return Err("daemon shutting down during startup".to_string());
         }
     };
@@ -1592,7 +1655,6 @@ async fn start_or_replace_device_with_prefs(
             Some(device),
         )
         .await;
-        drop(resolv::restore_dns(&ctx.args.state_dir));
         return match err {
             RegistrationError::NeedsLogin(url) => Err(format!(
                 "interactive login required: open {url} (or pass KEEL_AUTHKEY=tskey-auth-...)"
@@ -1614,7 +1676,6 @@ async fn start_or_replace_device_with_prefs(
                 Some(device),
             )
             .await;
-            drop(resolv::restore_dns(&ctx.args.state_dir));
             return Err(format!("TUN configuration failed: {tun_err}"));
         }
     }
@@ -1634,11 +1695,7 @@ async fn start_or_replace_device_with_prefs(
         tun_dns_handled,
         prefs.exit_node.is_some(),
     ) {
-        if prefs.exit_node.is_some()
-            && !prefs.advertise_exit_node
-            && prefs.accept_dns
-            && !tun_dns_handled
-        {
+        if prefs.exit_node.is_some() && !prefs.advertise_exit_node && prefs.accept_dns {
             abort_startup(
                 ctx,
                 switching_existing_server,
@@ -1647,7 +1704,6 @@ async fn start_or_replace_device_with_prefs(
                 Some(device),
             )
             .await;
-            drop(resolv::restore_dns(&ctx.args.state_dir));
             return Err(format!(
                 "configuring exit-node resolv.conf failed (fail-closed): {err}"
             ));
@@ -1713,7 +1769,6 @@ async fn start_or_replace_device_with_prefs(
         }
     };
     if let Err(err) = commit_res {
-        drop(resolv::restore_dns(&ctx.args.state_dir));
         abort_startup(
             ctx,
             switching_existing_server,
@@ -1757,13 +1812,12 @@ async fn start_or_replace_device_with_prefs(
         exit_node_allow_lan_access: prefs.exit_node_allow_lan_access,
     });
     ctx.env_auto_boot_active.store(false, Ordering::Release);
-    if !guard
-        .as_ref()
-        .is_some_and(|r| !r.advertise_exit_node && r.exit_node.is_some())
-    {
-        ctx.exit_guard.teardown();
-    } else {
+    // `[H-14]` Once a TUN-mode `RunningDevice` is installed, `TunActor` owns `table 5280` and RPDB
+    // rules unconditionally; always hand off instead of invoking `exit_guard.teardown()`.
+    if ctx.args.tun_name.is_some() {
         ctx.exit_guard.disarm_handoff_to_running_device();
+    } else {
+        ctx.exit_guard.teardown();
     }
     Ok(())
 }
@@ -2288,7 +2342,13 @@ async fn shutdown_device_preserving(
             running.key_persist_task,
         )
         .await;
-        if let Err(err) = resolv::restore_dns(&ctx.args.state_dir) {
+        if preserve_standby
+            .is_some_and(|p| p.accept_dns && !p.advertise_exit_node && p.exit_node.is_some())
+        {
+            if let Err(err) = resolv::apply_standby_exit_dns(&ctx.args.state_dir) {
+                tracing::warn!(error = %err, "pinning standby exit resolv.conf failed");
+            }
+        } else if let Err(err) = resolv::restore_dns(&ctx.args.state_dir) {
             tracing::warn!(error = %err, "restoring resolv.conf on shutdown failed");
         }
         crate::daemon_exit_guard::configure_device_standby_on_shutdown(

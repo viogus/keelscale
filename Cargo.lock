@@ -1601,6 +1601,7 @@ dependencies = [
  "rand",
  "serde_json",
  "smallvec",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",

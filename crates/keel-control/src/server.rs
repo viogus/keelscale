@@ -902,7 +902,15 @@ async fn handle_noise_h2_request(
             } else {
                 MAX_UNAUTH_RPC_BODY_BYTES
             };
-            let Ok(collected) = Limited::new(req.into_body(), body_cap).collect().await else {
+            let Ok(collected_res) = tokio::time::timeout(
+                Duration::from_secs(10),
+                Limited::new(req.into_body(), body_cap).collect(),
+            )
+            .await
+            else {
+                return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+            };
+            let Ok(collected) = collected_res else {
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
@@ -968,7 +976,15 @@ async fn handle_noise_h2_request(
             } else {
                 MAX_UNAUTH_RPC_BODY_BYTES
             };
-            let Ok(collected) = Limited::new(req.into_body(), body_cap).collect().await else {
+            let Ok(collected_res) = tokio::time::timeout(
+                Duration::from_secs(10),
+                Limited::new(req.into_body(), body_cap).collect(),
+            )
+            .await
+            else {
+                return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+            };
+            let Ok(collected) = collected_res else {
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
@@ -1010,7 +1026,11 @@ async fn handle_noise_h2_request(
                     return text_response(StatusCode::UNAUTHORIZED, "node expired");
                 };
                 return match encode_map_frame_async(resp, compress_zstd).await {
-                    Ok(frame) => octet_response(StatusCode::OK, frame),
+                    Ok(frame) => octet_response_with_drain_watchdog(
+                        StatusCode::OK,
+                        frame,
+                        Arc::clone(&auth_tracker),
+                    ),
                     Err(_) => text_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "failed to encode MapResponse",
@@ -1080,6 +1100,7 @@ async fn handle_noise_h2_request(
                 shutdown_rx,
                 compress_zstd,
                 keep_alive,
+                Arc::clone(&auth_tracker),
             );
             let mut resp = Response::new(stream_body);
             *resp.status_mut() = StatusCode::OK;
@@ -1125,8 +1146,61 @@ struct MapStreamCtx {
     sent_initial: bool,
     last_observed_rev: u64,
     prev_peers: BTreeSet<i64>,
+    pending_frame: Bytes,
+    drain_progress: Arc<std::sync::atomic::AtomicU64>,
+    drain_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
+const H2_FRAME_CHUNK_BYTES: usize = 16 * 1024;
+const H2_DRAIN_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn spawn_drain_watchdog(
+    tracker: Arc<ConnAuthTracker>,
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let mut last_seen = progress.load(std::sync::atomic::Ordering::Acquire);
+        let mut stall_since = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let cur = progress.load(std::sync::atomic::Ordering::Acquire);
+            if !active.load(std::sync::atomic::Ordering::Acquire) || cur != last_seen {
+                last_seen = cur;
+                stall_since = tokio::time::Instant::now();
+            } else if stall_since.elapsed() >= H2_DRAIN_STALL_TIMEOUT {
+                tracker.force_close_conn();
+                return;
+            }
+        }
+    });
+}
+
+struct DoneFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DoneFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn chunk_frame(
+    pending: &mut Bytes,
+    active: &std::sync::atomic::AtomicBool,
+    progress: &std::sync::atomic::AtomicU64,
+) -> Bytes {
+    let take = pending.len().min(H2_FRAME_CHUNK_BYTES);
+    let chunk = pending.split_to(take);
+    progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+    active.store(!pending.is_empty(), std::sync::atomic::Ordering::Release);
+    chunk
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_map_stream_body(
     state: Arc<ControlState>,
     guard: MapSessionGuard,
@@ -1135,6 +1209,7 @@ fn build_map_stream_body(
     shutdown_rx: watch::Receiver<bool>,
     compress_zstd: bool,
     want_keepalive: bool,
+    tracker: Arc<ConnAuthTracker>,
 ) -> RpcBody {
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + MAP_KEEPALIVE_INTERVAL,
@@ -1142,31 +1217,61 @@ fn build_map_stream_body(
     );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let cancel_rx = guard.cancelled_rx();
+    let drain_progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let drain_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_drain_watchdog(
+        tracker,
+        Arc::clone(&drain_progress),
+        Arc::clone(&drain_active),
+        Arc::clone(&done),
+    );
+    let done_guard = DoneFlagGuard(done);
 
-    let ctx = MapStreamCtx {
-        state,
-        guard,
-        ping_rx,
-        rev_rx,
-        cancel_rx,
-        shutdown_rx,
-        keepalive,
-        want_keepalive,
-        compress_zstd,
-        sent_initial: false,
-        last_observed_rev: 0,
-        prev_peers: BTreeSet::new(),
-    };
+    let ctx = (
+        MapStreamCtx {
+            state,
+            guard,
+            ping_rx,
+            rev_rx,
+            cancel_rx,
+            shutdown_rx,
+            keepalive,
+            want_keepalive,
+            compress_zstd,
+            sent_initial: false,
+            last_observed_rev: 0,
+            prev_peers: BTreeSet::new(),
+            pending_frame: Bytes::new(),
+            drain_progress,
+            drain_active,
+        },
+        done_guard,
+    );
 
-    let frame_stream = stream::unfold(ctx, async |mut ctx| {
+    let frame_stream = stream::unfold(ctx, async |(mut ctx, done_guard)| {
+        if !ctx.pending_frame.is_empty() {
+            let chunk = chunk_frame(
+                &mut ctx.pending_frame,
+                &ctx.drain_active,
+                &ctx.drain_progress,
+            );
+            return Some((Ok::<_, Infallible>(Frame::data(chunk)), (ctx, done_guard)));
+        }
+
         if !ctx.sent_initial {
             ctx.sent_initial = true;
             ctx.last_observed_rev = *ctx.rev_rx.borrow_and_update();
             let resp = ctx
                 .state
                 .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
-            let encoded = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
-            return Some((Ok::<_, Infallible>(Frame::data(encoded)), ctx));
+            ctx.pending_frame = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
+            let chunk = chunk_frame(
+                &mut ctx.pending_frame,
+                &ctx.drain_active,
+                &ctx.drain_progress,
+            );
+            return Some((Ok::<_, Infallible>(Frame::data(chunk)), (ctx, done_guard)));
         }
 
         loop {
@@ -1202,8 +1307,9 @@ fn build_map_stream_body(
                     let resp = ctx
                         .state
                         .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
-                    let encoded = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
-                    return Some((Ok(Frame::data(encoded)), ctx));
+                    ctx.pending_frame = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
+                    let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
+                    return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
                 maybe_probe = ctx.ping_rx.recv() => {
                     let probe_id = maybe_probe?;
@@ -1211,13 +1317,15 @@ fn build_map_stream_body(
                         &probe_id,
                         ctx.state.external_base_url(),
                     );
-                    let encoded = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
-                    return Some((Ok(Frame::data(encoded)), ctx));
+                    ctx.pending_frame = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
+                    let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
+                    return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
                 _ = ctx.keepalive.tick(), if ctx.want_keepalive => {
                     let resp = WireMapResponse::keep_alive_frame();
-                    let encoded = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
-                    return Some((Ok(Frame::data(encoded)), ctx));
+                    ctx.pending_frame = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
+                    let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
+                    return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
             }
         }
@@ -1252,8 +1360,44 @@ fn json_response(status: StatusCode, payload: Bytes) -> Response<RpcBody> {
     resp
 }
 
-fn octet_response(status: StatusCode, payload: Bytes) -> Response<RpcBody> {
-    let mut resp = Response::new(Full::new(payload).boxed());
+fn octet_response_with_drain_watchdog(
+    status: StatusCode,
+    payload: Bytes,
+    tracker: Arc<ConnAuthTracker>,
+) -> Response<RpcBody> {
+    if payload.len() <= H2_FRAME_CHUNK_BYTES {
+        let mut resp = Response::new(Full::new(payload).boxed());
+        *resp.status_mut() = status;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/octet-stream"),
+        );
+        return resp;
+    }
+    let drain_progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let drain_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_drain_watchdog(
+        tracker,
+        Arc::clone(&drain_progress),
+        Arc::clone(&drain_active),
+        Arc::clone(&done),
+    );
+    let done_guard = DoneFlagGuard(done);
+    let body_stream = stream::unfold(
+        (payload, drain_progress, drain_active, done_guard),
+        async |(mut pending, progress, active, done_guard)| {
+            if pending.is_empty() {
+                return None;
+            }
+            let chunk = chunk_frame(&mut pending, &active, &progress);
+            Some((
+                Ok::<_, Infallible>(Frame::data(chunk)),
+                (pending, progress, active, done_guard),
+            ))
+        },
+    );
+    let mut resp = Response::new(StreamBody::new(body_stream).boxed());
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

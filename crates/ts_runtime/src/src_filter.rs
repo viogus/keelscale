@@ -34,14 +34,13 @@ impl Actor for SourceFilterUpdater {
 #[derive(Clone)]
 pub struct SourceFilterState {
     pub table: Arc<Table<PeerId>>,
-    pub peer_caps: Arc<std::collections::HashMap<std::net::IpAddr, Arc<[String]>>>,
+    pub peer_caps: Arc<ts_dataplane::PeerCapsMap>,
 }
 
 impl SourceFilterUpdater {
     async fn rebuild_and_publish(&self, state_update: &PeerState) {
         let mut src_filter = Table::default();
-        let mut peer_caps: std::collections::HashMap<std::net::IpAddr, Arc<[String]>> =
-            std::collections::HashMap::new();
+        let mut peer_caps = ts_dataplane::PeerCapsMap::new();
 
         // Resolve the exit-node selector against the live peer set once via `Env::resolve_exit_node`
         // so `ExitNodeSelector::Auto` reads `RouteUpdater`'s exact `auto_exit_rx` choice.
@@ -50,21 +49,28 @@ impl SourceFilterUpdater {
             .resolve_exit_node(state_update.peers.peers().values());
 
         for (id, node) in state_update.peers.peers() {
-            if !node.cap_map.is_empty() {
+            if !node.expired && !node.unsigned_peer_api_only && !node.cap_map.is_empty() {
                 let caps: Arc<[String]> = node.cap_map.keys().cloned().collect::<Vec<_>>().into();
                 for addr_net in &node.addresses {
                     let ip = addr_net.addr();
-                    if !ip.is_unspecified() {
-                        peer_caps.insert(ip, Arc::clone(&caps));
+                    let host_len = if ip.is_ipv4() { 32 } else { 128 };
+                    if addr_net.prefix_len() == host_len && !ip.is_unspecified() {
+                        peer_caps.insert((*id, ip), Arc::clone(&caps));
                     }
                 }
-                let v4 = node.tailnet_address.ipv4.addr();
-                if !v4.is_unspecified() {
-                    peer_caps.insert(std::net::IpAddr::V4(v4), Arc::clone(&caps));
+                let v4_net = node.tailnet_address.ipv4;
+                if v4_net.prefix_len() == 32 && !v4_net.addr().is_unspecified() {
+                    peer_caps.insert(
+                        (*id, std::net::IpAddr::V4(v4_net.addr())),
+                        Arc::clone(&caps),
+                    );
                 }
-                let v6 = node.tailnet_address.ipv6.addr();
-                if !v6.is_unspecified() {
-                    peer_caps.insert(std::net::IpAddr::V6(v6), Arc::clone(&caps));
+                let v6_net = node.tailnet_address.ipv6;
+                if v6_net.prefix_len() == 128 && !v6_net.addr().is_unspecified() {
+                    peer_caps.insert(
+                        (*id, std::net::IpAddr::V6(v6_net.addr())),
+                        Arc::clone(&caps),
+                    );
                 }
             }
             // Inbound source validation. This MUST use the same filtered set as the outbound
@@ -169,6 +175,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            unsigned_wire_caps: vec![],
         }
     }
 

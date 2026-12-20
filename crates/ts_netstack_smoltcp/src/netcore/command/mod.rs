@@ -2,8 +2,6 @@
 
 use core::fmt::Debug;
 
-use flume::Sender;
-
 use crate::netcore::SocketId;
 
 mod channel;
@@ -16,7 +14,10 @@ pub mod udp;
 
 pub use channel::{Channel, HasChannel};
 pub use error::{Error, InternalErrorKind};
-pub use request::{ChannelClosedError, request, request_blocking, request_nonblocking};
+pub use request::{
+    ChannelClosedError, ReplyReceiver, ReplySlot, ReplyState, reply_pair, request,
+    request_blocking, request_nonblocking,
+};
 
 /// Request to a netstack bearing a command to execute.
 ///
@@ -28,8 +29,8 @@ pub struct Request {
     pub handle: Option<SocketId>,
     /// The command to run.
     pub command: Command,
-    /// Oneshot response channel.
-    pub resp: Sender<Response>,
+    /// Race-free oneshot response slot (`[H-11]`).
+    pub resp: ReplySlot,
 }
 
 /// Command that a netstack should execute.

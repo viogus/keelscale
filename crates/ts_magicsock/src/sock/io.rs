@@ -740,7 +740,7 @@ impl MagicSock {
         // Disco control traffic: verify cleartext `sender_pub` membership + pre-DH token bucket
         // and reuse cached `SalsaBox` (`[M-10]`) BEFORE running X25519 scalar multiplication.
         *last_peer = None;
-        if let Some(msg) = self.open_udp_disco_prechecked(datagram) {
+        if let Some(msg) = self.open_udp_disco_prechecked(datagram, from.ip()) {
             self.handle_disco(msg, from, local_ip).await?;
         }
         Ok(None)
@@ -810,7 +810,7 @@ impl MagicSock {
                 let m = crate::metrics::metrics();
                 if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
                     m.disco_call_me_maybe_recv.inc();
-                    self.add_peer_endpoints(sender, endpoints);
+                    self.add_call_me_maybe_endpoints(sender, endpoints);
                     // Force an immediate ping of every candidate, bypassing the 5s discovery floor,
                     // subject to a per-peer token bucket (`burst = 6`, `1/sec` sustained) so a
                     // DERP CallMeMaybe flood cannot amplify into unbounded UDP probe storms.

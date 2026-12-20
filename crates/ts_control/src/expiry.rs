@@ -120,6 +120,10 @@ pub struct ExpiryManager {
     /// `now() + clock_delta == MapResponse.ControlTime`. Zero until control sends a `ControlTime`
     /// that differs by more than [`MIN_CLOCK_DELTA_SECS`].
     clock_delta: TimeDelta,
+
+    /// Highest accepted `(control_time, local_now)` anchor used to reject large backward jumps
+    /// (`[H-02]`) so a compromised control plane cannot disable expiry or resurrect expired peers.
+    control_time_anchor: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 impl ExpiryManager {
@@ -144,13 +148,33 @@ impl ExpiryManager {
         // `+262142-12-31`, `DateTime::MAX_UTC`) so a subsequent `local_now + clock_delta` can
         // never overflow `DateTime<Utc>`.
         let year = chrono::Datelike::year(&control_time);
-        if !(1970..=9999).contains(&year) {
+        if !(1970..=9999).contains(&year) || control_time < flag_expired_peers_epoch() {
             tracing::warn!(
                 %control_time,
-                "ignoring out-of-bounds MapResponse.ControlTime outside 1970..=9999"
+                "ignoring out-of-bounds or pre-epoch MapResponse.ControlTime"
             );
             return self.clock_delta;
         }
+        const MAX_BACKWARD_SKEW_SECS: i64 = 600;
+        let is_correction_to_local = local_now >= flag_expired_peers_epoch()
+            && (control_time - local_now).abs() <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS);
+        if !is_correction_to_local && let Some((prev_ct, prev_local)) = self.control_time_anchor {
+            let elapsed = (local_now - prev_local).max(TimeDelta::zero());
+            let expected_min = prev_ct
+                .checked_add_signed(elapsed)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC)
+                .checked_sub_signed(TimeDelta::seconds(MAX_BACKWARD_SKEW_SECS))
+                .unwrap_or(flag_expired_peers_epoch());
+            if control_time < expected_min {
+                tracing::warn!(
+                    %control_time,
+                    %expected_min,
+                    "ignoring backward-regressed MapResponse.ControlTime"
+                );
+                return self.clock_delta;
+            }
+        }
+        self.control_time_anchor = Some((control_time, local_now));
         let delta = control_time - local_now;
         self.clock_delta = if delta.abs() > TimeDelta::seconds(MIN_CLOCK_DELTA_SECS) {
             delta
@@ -261,10 +285,25 @@ impl ExpiryManager {
             });
         }
 
-        // Already expired (control said so, or we flagged it on an earlier pass). Re-running the
-        // mutation would re-log and re-invalidate on every netmap, so stop here.
+        // Already expired (control said so, or we flagged it on an earlier pass). Still sanitize
+        // wire-flagged expired peers that arrived with live endpoints, DERP region, or unbroken key
+        // (`[H-02]`), otherwise stop here so we do not re-log on every netmap.
         if peer.expired {
-            return None;
+            let broken_key = ts_keys::node_public_with_bad_old_prefix(peer.node_key);
+            if peer.underlay_addresses.is_empty()
+                && peer.derp_region.is_none()
+                && peer.node_key == broken_key
+            {
+                return None;
+            }
+            let mut sanitized = peer.clone();
+            sanitized.underlay_addresses.clear();
+            sanitized.derp_region = None;
+            sanitized.node_key = broken_key;
+            return Some(FlaggedPeer {
+                peer: sanitized,
+                first_transition: false,
+            });
         }
 
         // Go's `previouslyExpired` bookkeeping: remember the peer so the transition is reported
@@ -366,9 +405,7 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
     use ts_keys::NodePublicKey;
 
-    use super::{
-        CLOCK_SKEW_EXPIRY_FLOOR_SECS, ExpiryManager, MIN_CLOCK_DELTA_SECS, flag_expired_peers_epoch,
-    };
+    use super::{CLOCK_SKEW_EXPIRY_FLOOR_SECS, ExpiryManager, MIN_CLOCK_DELTA_SECS};
     use crate::{
         Node,
         node::{StableId, tests::test_node},
@@ -440,15 +477,27 @@ mod tests {
         );
     }
 
-    /// A control-sent `Expired` is honoured as-is: we must not stamp a bad prefix over the key
-    /// control gave us, and we must not log the transition a second time.
+    /// `[H-02]`: A control-sent `Expired` peer carrying unbroken key or live reachability fields
+    /// is sanitized once (`first_transition = false`, endpoints/DERP cleared, key broken); a second
+    /// pass on the already-sanitized peer is a no-op (`None`).
     #[test]
     fn control_sent_expired_is_left_alone() {
         let mut em = ExpiryManager::new();
         let mut p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
         p.expired = true;
 
-        assert_eq!(em.flag_expired_peer(&p, now()), None);
+        let sanitized = em
+            .flag_expired_peer(&p, now())
+            .expect("unsanitized wire-expired peer must be sanitized");
+        assert!(!sanitized.first_transition);
+        assert!(sanitized.peer.expired);
+        assert!(sanitized.peer.underlay_addresses.is_empty());
+        assert_eq!(sanitized.peer.derp_region, None);
+        assert_eq!(
+            sanitized.peer.node_key,
+            ts_keys::node_public_with_bad_old_prefix(p.node_key)
+        );
+        assert_eq!(em.flag_expired_peer(&sanitized.peer, now()), None);
     }
 
     /// The negative case the bead calls out: a tagged node has no expiry at all and is never
@@ -591,21 +640,23 @@ mod tests {
         );
     }
 
-    /// A delta-adjusted clock before the hardcoded epoch disables the whole subsystem: a control
-    /// server sending a wildly past `ControlTime` must not be able to expire the tailnet.
+    /// `[H-02]`: A pre-epoch `ControlTime` (2001) is rejected outright so a compromised control
+    /// server cannot disable expiry on a post-epoch host; when `local_now` itself is pre-epoch
+    /// (e.g. an RTC-less device before NTP sync), expiry stays paused.
     #[test]
     fn a_vast_backwards_clock_jump_flags_nothing() {
         let mut em = ExpiryManager::new();
-        // Control claims it is 2001; the delta drags the adjusted "now" before the epoch.
-        let control_time = DateTime::from_timestamp(1_000_000_000, 0).unwrap();
-        em.on_control_time(control_time, now());
-        assert!(em.control_now(now()) < flag_expired_peers_epoch());
+        let pre_epoch = DateTime::from_timestamp(1_000_000_000, 0).unwrap();
+        em.on_control_time(pre_epoch, now());
+        assert_eq!(em.clock_delta(), TimeDelta::zero());
 
         let p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
-        assert_eq!(em.flag_expired_peer(&p, now()), None);
+        assert!(em.flag_expired_peer(&p, now()).is_some());
 
+        // Pre-epoch local clock (before NTP sync) still skips expiry checks cleanly.
+        assert_eq!(em.flag_expired_peer(&p, pre_epoch), None);
         let future = peer("nOdE2", 8, Some(now() + TimeDelta::hours(1)));
-        assert_eq!(em.next_peer_expiry([&future], None, now()), None);
+        assert_eq!(em.next_peer_expiry([&future], None, pre_epoch), None);
     }
 
     #[test]

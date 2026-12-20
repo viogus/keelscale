@@ -108,7 +108,7 @@ impl Default for Config {
             udp_buffer_size: 1024 * 4,
             udp_message_count: 32,
 
-            tcp_buffer_size: 1024 * 256,
+            tcp_buffer_size: 1024 * 64,
 
             tcp_keep_alive_interval: Some(Duration::from_secs(60)),
             tcp_timeout: Some(Duration::from_secs(120)),

@@ -127,6 +127,12 @@ pub struct DialedUdp {
 /// only here, so the policy about which flows are allowed to egress (and via what source IP)
 /// lives in exactly one place.
 pub trait RealDialer: Send + Sync + 'static {
+    /// Returns `true` when this dialer structurally refuses all `FlowClass::ExitNode` destinations
+    /// (allowing [`crate::PortGate`] to drop disallowed exit flows before reserving a port slot).
+    fn refuses_direct_exit_dsts(&self) -> bool {
+        false
+    }
+
     /// Dial a real TCP socket to `dst` (the original overlay destination).
     fn dial_tcp(
         &self,
@@ -153,6 +159,10 @@ pub trait RealDialer: Send + Sync + 'static {
 pub struct DirectDialer;
 
 impl RealDialer for DirectDialer {
+    fn refuses_direct_exit_dsts(&self) -> bool {
+        true
+    }
+
     async fn dial_tcp(
         &self,
         class: FlowClass,
@@ -316,7 +326,7 @@ fn is_unicast(ip: IpAddr) -> bool {
 
 /// Refuse a direct-host exit-node flow aimed at a non-internet destination, an attached subnet,
 /// or one of this host's own non-Tailscale interface addresses (including `/32` VIPs).
-fn refuse_direct_host_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), DialError> {
+pub fn refuse_direct_host_exit_dst(class: FlowClass, dst: SocketAddr) -> Result<(), DialError> {
     refuse_direct_host_exit_dst_with(class, dst, AttachedSubnets::current)
 }
 
@@ -380,11 +390,21 @@ fn is_forbidden_cloud_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_forbidden_subnet_or_metadata_dst(dst: SocketAddr) -> bool {
-    if dst.port() == 0 || is_forbidden_cloud_metadata_ip(dst.ip()) {
+pub(crate) fn is_forbidden_subnet_or_metadata_dst(dst: SocketAddr) -> bool {
+    if dst.port() == 0 {
         return true;
     }
-    match dst.ip().to_canonical() {
+    // `[H-13]` Carve out AWS/VPC DNS resolver (`169.254.169.253:53`) strictly for subnet routing
+    // while keeping `exit_dst_is_forbidden` strict for `FlowClass::ExitNode` and blocking all other
+    // link-local/metadata addresses and ports.
+    let canon = dst.ip().to_canonical();
+    if canon == IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 253)) && dst.port() == 53 {
+        return false;
+    }
+    if is_forbidden_cloud_metadata_ip(dst.ip()) {
+        return true;
+    }
+    match canon {
         IpAddr::V4(v4) => {
             v4.is_unspecified()
                 || v4.is_link_local()
@@ -685,6 +705,11 @@ impl RealDialer for ProxyExitDialer {
         // exit-node flow gets the same internet-only confinement as `HostExitDialer`, checked
         // before the proxy is contacted.
         refuse_direct_host_exit_dst_with(class, dst, self.attached)?;
+        if class == FlowClass::ExitNode
+            && dst.ip().to_canonical() == self.config.addr.ip().to_canonical()
+        {
+            return Err(DialError::ForbiddenDestination(dst));
+        }
 
         match self.connect_through_proxy(dst).await {
             Ok(stream) => {
@@ -705,6 +730,11 @@ impl RealDialer for ProxyExitDialer {
         // with `ProxyUdpUnsupported` before inspecting subnet/address-family guards.
         if class == FlowClass::ExitNode {
             refuse_direct_host_exit_dst_with(class, dst, self.attached)?;
+            if class == FlowClass::ExitNode
+                && dst.ip().to_canonical() == self.config.addr.ip().to_canonical()
+            {
+                return Err(DialError::ForbiddenDestination(dst));
+            }
         }
         // Fail closed: no UDP tunnelling is implemented, and a direct UDP dial would leak the
         // real origin IP. See [`DialError::ProxyUdpUnsupported`].
@@ -1911,5 +1941,16 @@ mod tests {
                 Err(DialError::ForbiddenDestination(_))
             ));
         }
+    }
+
+    #[test]
+    fn h13_subnet_carves_out_aws_vpc_dns_only() {
+        let vpc_dns_53: SocketAddr = "169.254.169.253:53".parse().unwrap();
+        let vpc_dns_80: SocketAddr = "169.254.169.253:80".parse().unwrap();
+        let imds_53: SocketAddr = "169.254.169.254:53".parse().unwrap();
+        assert!(!is_forbidden_subnet_or_metadata_dst(vpc_dns_53));
+        assert!(is_forbidden_subnet_or_metadata_dst(vpc_dns_80));
+        assert!(is_forbidden_subnet_or_metadata_dst(imds_53));
+        assert!(exit_dst_is_forbidden(vpc_dns_53));
     }
 }

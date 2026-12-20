@@ -411,33 +411,44 @@ fn sctp_ports(sub: &[u8]) -> Option<(u16, u16)> {
     ))
 }
 
-/// Whether `ipv6` carries a Fragment extension header somewhere in its extension-header chain
-/// *other than* as the base header's immediate Next Header — the case [`decode6_fragment`] is
-/// deliberately not scoped to, and which must therefore fail closed here.
-///
-/// Callers must only ask this when the base header's Next Header is **not** [`IP6_FRAG_HEADER`];
-/// otherwise the leading Fragment header itself answers `true` and would shadow its own
-/// classification.
-///
-/// Why a drop and not a pass. Go's `decode6` steps over *only* a leading Fragment header, so a
-/// chained one is never classified at all: the packet is filtered as whatever extension header the
-/// base Next Header names, and its fragment offset is never read. Anything this tree said about
-/// such a packet would therefore be its own invention, so it says the one thing that cannot be an
-/// invention in the permissive direction — [`Ipv6Fragment::Unknown`], a drop.
-///
-/// This never admits what upstream refuses. Where the chain leads with Hop-by-Hop Options, Go's
-/// `q.IPProto` is 0 == `ipproto.Unknown` and `pre()` drops it too. Where it leads with Routing (43)
-/// or Destination Options (60), Go carries that number to `runIn6`'s `default` arm, so it can be
-/// admitted only by an all-ports rule that names protocol 43 or 60 IPs-only
-/// (`matchProtoAndIPsOnlyIfAllPorts`) — an ACL nobody writes by accident, and the sole case where
-/// this drop is stricter than upstream. Refusing it cannot break a real Tailscale, `wireguard-go`
-/// or kernel-WireGuard peer: none of them source-fragments behind a chained extension header, and
-/// no peer can be relying on delivery of a packet whose fragment offset upstream never looked at.
+/// Returns `true` when `ipv6` carries a chained Fragment extension header behind another extension
+/// header (Go `decode6` steps over only a leading Fragment header, so chained ones fail closed).
 fn fragment_header_is_chained(ipv6: &etherparse::Ipv6Slice<'_>) -> bool {
     ipv6.extensions()
         .clone()
         .into_iter()
         .any(|ext| matches!(ext, etherparse::Ipv6ExtensionSlice::Fragment(_)))
+}
+
+/// Returns `true` when a leading offset-0 IPv6 Fragment header chains into a second Fragment header
+/// (e.g. `Frag -> DestOpts -> Frag`), which must fail closed (`[L-04]`).
+fn has_nested_frag_after_leading(b: &[u8]) -> bool {
+    let Some(frag) = b.get(40..48) else {
+        return false;
+    };
+    if u16::from_be_bytes([frag[2], frag[3]]) >> 3 != 0 {
+        return false;
+    }
+    let (mut next, mut off) = (frag[0], 48usize);
+    for _ in 0..8 {
+        if next == IP6_FRAG_HEADER {
+            return true;
+        }
+        let Some(ext) = b.get(off..) else {
+            return false;
+        };
+        let step = match next {
+            0 | 43 | 60 => ext.get(1).copied().map(|l| (l as usize + 1) * 8),
+            51 => ext.get(1).copied().map(|l| (l as usize + 2) * 4),
+            _ => return false,
+        };
+        let (Some(&n), Some(step)) = (ext.first(), step) else {
+            return false;
+        };
+        next = n;
+        off = off.saturating_add(step);
+    }
+    false
 }
 
 /// Which address family's fragment rules apply to a packet, so [`inbound_filter_verdict`] can run
@@ -516,14 +527,18 @@ fn inbound_filter_verdict(
     l4: ts_packetfilter::L4Header,
     frag: Option<Fragment>,
 ) -> bool {
-    inbound_filter_verdict_with_caps(filter, flows, None, proto, src, dst, l4, frag)
+    inbound_filter_verdict_with_caps(filter, flows, None, PeerId(0), proto, src, dst, l4, frag)
 }
+
+/// Map of `(PeerId, src_ip)` to the peer's advertised `Node::cap_map` capability names (`[M-11]`).
+pub type PeerCapsMap = HashMap<(PeerId, std::net::IpAddr), Arc<[String]>>;
 
 #[allow(clippy::too_many_arguments)]
 fn inbound_filter_verdict_with_caps(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
     flows: &mut flowtrack::FlowCache,
-    peer_caps: Option<&HashMap<std::net::IpAddr, Arc<[String]>>>,
+    peer_caps: Option<&PeerCapsMap>,
+    peer_id: PeerId,
     proto: IpProto,
     src: std::net::SocketAddr,
     dst: std::net::SocketAddr,
@@ -702,7 +717,7 @@ fn inbound_filter_verdict_with_caps(
     }
 
     let cap_slice: &[String] = peer_caps
-        .and_then(|m| m.get(&info.src))
+        .and_then(|m| m.get(&(peer_id, info.src)))
         .map_or(&[], |c| c.as_ref());
     let verdict = filter.can_access(&info, cap_slice.iter().map(String::as_str));
     tracing::trace!(?info, caps = ?cap_slice, verdict);
@@ -968,7 +983,7 @@ fn filter_inbound_from_peer_with_counters(
 fn filter_inbound_from_peer_with_caps(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
     flows: &mut flowtrack::FlowCache,
-    peer_caps: Option<&HashMap<std::net::IpAddr, Arc<[String]>>>,
+    peer_caps: Option<&PeerCapsMap>,
     peer_id: PeerId,
     packets: &mut Vec<PacketMut>,
     reject_cfg: RejectConfig,
@@ -1042,7 +1057,11 @@ fn filter_inbound_from_peer_with_caps(
                 // rather than falling through to the ACL as a fragment Go never classified.
                 // See `fragment_header_is_chained`.
                 let frag = if hdr.next_header().0 == IP6_FRAG_HEADER {
-                    Some(decode6_fragment(bytes))
+                    if has_nested_frag_after_leading(bytes) {
+                        Some(Ipv6Fragment::Unknown)
+                    } else {
+                        Some(decode6_fragment(bytes))
+                    }
                 } else if fragment_header_is_chained(&ipv6) {
                     Some(Ipv6Fragment::Unknown)
                 } else {
@@ -1347,8 +1366,9 @@ fn filter_inbound_from_peer_with_caps(
         let src = std::net::SocketAddr::new(src, src_port);
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
-        let verdict =
-            inbound_filter_verdict_with_caps(filter, flows, peer_caps, proto, src, dst, l4, frag);
+        let verdict = inbound_filter_verdict_with_caps(
+            filter, flows, peer_caps, peer_id, proto, src, dst, l4, frag,
+        );
 
         // Go, on any non-`Accept` outcome: "Tell them, via TSMP, we're dropping them due to the
         // ACL. Their host networking stack can translate this into ICMP or whatnot as required. But
@@ -1386,8 +1406,9 @@ fn filter_inbound_from_peer_with_caps(
                     );
                 }
             }
-            if let Some(reject) =
-                tsmp_reject_for_drop(proto, src, dst, l4, filter.shields_up(), reject_cfg)
+            if !filter.is_lockdown()
+                && let Some(reject) =
+                    tsmp_reject_for_drop(proto, src, dst, l4, filter.shields_up(), reject_cfg)
             {
                 tracing::debug!(
                     ?peer_id,
@@ -1818,8 +1839,11 @@ pub struct DataPlane {
     last_acl_drop_log_ms: AtomicU64,
     /// Bounded recent inbound ACL drop ring buffer.
     pub acl_drop_log: Arc<AclDropLog>,
-    /// Per-source-IP `Node::cap_map` capability names for `SrcIp::NodeCap` ACL rules (`[M-19]`).
-    pub peer_caps: Arc<HashMap<std::net::IpAddr, Arc<[String]>>>,
+    /// Per-`(PeerId, src_ip)` `Node::cap_map` capability names for `SrcIp::NodeCap` ACL rules (`[M-11]`).
+    pub peer_caps: Arc<PeerCapsMap>,
+    /// Local host addresses (self IPs + `100.100.100.100` + `service_vips`) for `FlowCache`
+    /// self-origin classification without altering wire TSMP advertisements (`[M-12]`).
+    pub local_flow_self_addrs: Vec<std::net::IpAddr>,
 }
 
 /// Whether `packet` is a WireGuard handshake response: message type 2, a little-endian `u32`
@@ -1852,6 +1876,7 @@ impl DataPlane {
             last_acl_drop_log_ms: AtomicU64::new(0),
             acl_drop_log: Arc::new(AclDropLog::new()),
             peer_caps: Arc::new(HashMap::new()),
+            local_flow_self_addrs: Vec::new(),
         }
     }
 
@@ -1924,10 +1949,13 @@ impl DataPlane {
         // before `or_out.route` consumes the batch.
         for p in &packets {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
-                let is_self_origin = self
-                    .disco_advertisement
-                    .as_ref()
-                    .is_none_or(|adv| adv.self_addrs.contains(&src.ip()));
+                let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
+                    self.local_flow_self_addrs.contains(&src.ip())
+                } else {
+                    self.disco_advertisement
+                        .as_ref()
+                        .is_none_or(|adv| adv.self_addrs.contains(&src.ip()))
+                };
                 self.flows
                     .record_outbound_classified(proto, src, dst, is_self_origin);
             }

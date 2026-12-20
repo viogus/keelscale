@@ -146,19 +146,27 @@ impl MagicSock {
         };
         // Pre-DH check (`[M-10]`): reject Geneve disco frames targeting a VNI/sender with no
         // matching active relay slot before running X25519 scalar multiplication.
-        if !lock(&self.relay_paths).expects_disco_sender(vni, control, &claimed_sender) {
+        let (expects, known_ip) = lock(&self.relay_paths).expects_disco_sender_from(
+            vni,
+            control,
+            &claimed_sender,
+            from.ip(),
+        );
+        if !expects {
             if !control {
                 crate::metrics::metrics().disco_ping_recv_rejected.inc();
             }
             return;
         }
-        if !self.try_take_udp_pre_aead_disco_token() {
+        if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, known_ip) {
             return;
         }
         // Verify XSalsa20-Poly1305 AEAD authenticity using the cached `SalsaBox` strictly BEFORE
         // debiting per-sender / global token buckets so forged `Header::sender_pub` packets cannot
         // starve a genuine peer's or the node's Disco quota (`[H-02]`, `[H-13]`).
-        let bx = self.get_or_cache_disco_box(claimed_sender);
+        let Some(bx) = self.get_or_cache_disco_box(claimed_sender, true) else {
+            return;
+        };
         let msg = match disco::open_with_box(&bx, frame) {
             Ok(msg) => msg,
             Err(e) => {
@@ -730,8 +738,8 @@ impl MagicSock {
         if bound.port() == 0 || addr.port() != bound.port() {
             return false;
         }
-        if !bound.ip().is_unspecified() && addr.ip() == bound.ip() {
-            return true;
+        if !bound.ip().is_unspecified() {
+            return addr.ip() == bound.ip();
         }
         lock(&self.cached_self_ips).contains(&addr.ip())
     }
@@ -750,45 +758,230 @@ impl MagicSock {
     const MAX_DISCO_AUX_ENTRIES: usize = 4096;
     const MAX_DISCO_FRAME_LEN: usize = 4096;
 
-    /// Look up or populate a cached X25519 [`ts_disco_protocol::SalsaBox`] for `peer` (capped at
-    /// `4096` entries, preferring to evict keys absent from `self.paths` so active tailnet peers
-    /// never thrash X25519 DH) (`[M-10]`, `[H-13]`).
+    /// Populate `cached_self_ips` from ALL up host interface IPs (unfiltered) plus any advertised
+    /// endpoints so wildcard-bound `is_own_bound_endpoint` blocks self-hairpinning immediately at
+    /// `bind`/`rebind` and across bridge/ULA addresses (`[L-02]`).
+    pub(super) fn refresh_cached_self_ips_from_ifaces(
+        &self,
+        ifaces: Option<&[crate::local_addrs::InterfaceAddr]>,
+        extra: &[SelfEndpoint],
+    ) {
+        let mut next = std::collections::HashSet::new();
+        let bound = canonical_socket_addr(*lock(&self.bound_addr));
+        if !bound.ip().is_unspecified() {
+            next.insert(bound.ip());
+        } else if let Some(list) = ifaces {
+            for iface in list {
+                if iface.up {
+                    next.insert(iface.ip.to_canonical());
+                }
+            }
+        } else if let Ok(list) = (self.interface_addrs)() {
+            for iface in list {
+                if iface.up {
+                    next.insert(iface.ip.to_canonical());
+                }
+            }
+        }
+        for e in extra {
+            next.insert(e.addr.ip().to_canonical());
+        }
+        for r in lock(&self.reflexive).addrs() {
+            next.insert(r.ip().to_canonical());
+        }
+        if let Some((pm, _)) = *lock(&self.portmapped) {
+            next.insert(pm.ip().to_canonical());
+        }
+        *lock(&self.cached_self_ips) = next;
+    }
+
+    /// Record unverified peer-claimed DERP `CallMeMaybe` endpoints for active UDP probing WITHOUT
+    /// inserting them into `addr_to_disco` (`[H-07]`).
+    pub(super) fn add_call_me_maybe_endpoints(
+        &self,
+        peer: DiscoPublicKey,
+        endpoints: impl IntoIterator<Item = SocketAddr>,
+    ) {
+        let eps: Vec<SocketAddr> = endpoints
+            .into_iter()
+            .map(canonical_socket_addr)
+            .filter(|ep| self.is_learnable_candidate(ep))
+            .collect();
+        if eps.is_empty() {
+            return;
+        }
+        let _owners = lock(&self.endpoint_owners);
+        let evicted = {
+            let now = Instant::now();
+            let mut paths = lock(&self.paths);
+            self.peer_paths_entry(&mut paths, peer)
+                .add_call_me_maybe_candidates_at(eps, now)
+                .evicted
+        };
+        if evicted.is_empty() {
+            return;
+        }
+        let fallback_owners = self.find_fallback_owners(&evicted, Some(&peer));
+        let mut a2d = lock(&self.addr_to_disco);
+        let mut released = Vec::with_capacity(evicted.len());
+        for ep in &evicted {
+            match a2d.get(ep) {
+                Some(owner) if *owner != peer => {}
+                _ => {
+                    if let Some(&fallback) = fallback_owners.get(ep) {
+                        a2d.insert(*ep, fallback);
+                    } else {
+                        a2d.remove(ep);
+                        released.push(*ep);
+                    }
+                }
+            }
+        }
+        drop(a2d);
+        if !released.is_empty() {
+            let mut connected = lock(&self.connected);
+            for ep in released {
+                connected.remove(ep);
+            }
+        }
+    }
+
+    fn disco_src_slot(ip: IpAddr) -> usize {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => (0u8, v4.octets()).hash(&mut h),
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                (1u8, [o[0], o[1], o[2], o[3], o[4], o[5]]).hash(&mut h);
+            }
+        }
+        (h.finish() as usize) % 1024
+    }
+
+    /// Look up or populate an LRU-cached X25519 [`ts_disco_protocol::SalsaBox`] for `peer`
+    /// (capped at `4096` entries, protecting active `paths`, `inactive_disco`, and `relay_paths`
+    /// `server_disco` keys, and throttling uncached UDP DH misses) (`[M-10]`, `[H-13]`, `[M-07]`).
     pub(super) fn get_or_cache_disco_box(
         &self,
         peer: DiscoPublicKey,
-    ) -> Arc<ts_disco_protocol::SalsaBox> {
+        rate_limit_uncached_udp: bool,
+    ) -> Option<Arc<ts_disco_protocol::SalsaBox>> {
+        let stamp = self.disco_box_clock.fetch_add(1, Ordering::Relaxed);
         {
-            let boxes = lock(&self.disco_boxes);
-            if let Some(bx) = boxes.get(&peer) {
-                return Arc::clone(bx);
+            let mut boxes = lock(&self.disco_boxes);
+            if let Some((bx, ts)) = boxes.get_mut(&peer) {
+                *ts = stamp;
+                return Some(Arc::clone(bx));
+            }
+        }
+        if rate_limit_uncached_udp {
+            let now = Instant::now();
+            let mut dh = lock(&self.udp_uncached_dh_bucket);
+            if !Self::refill_and_take_mt(&mut dh, now, 128_000, 64) {
+                return None;
             }
         }
         let computed = Arc::new(disco::precompute_box(&self.our_disco, &peer));
-        let non_path_victim = if lock(&self.disco_boxes).len() >= Self::MAX_DISCO_AUX_ENTRIES {
-            let paths = lock(&self.paths);
-            let boxes = lock(&self.disco_boxes);
-            boxes
-                .keys()
-                .find(|k| **k != peer && !paths.contains_key(*k))
-                .copied()
-        } else {
-            None
-        };
+        let protected: Option<std::collections::HashSet<DiscoPublicKey>> =
+            if lock(&self.disco_boxes).len() >= Self::MAX_DISCO_AUX_ENTRIES {
+                let mut p = std::collections::HashSet::new();
+                {
+                    let paths = lock(&self.paths);
+                    for (&k, pp) in paths.iter() {
+                        p.insert(k);
+                        if let Some(inact) = pp.inactive_disco() {
+                            p.insert(inact);
+                        }
+                    }
+                }
+                {
+                    let rp = lock(&self.relay_paths);
+                    for k in rp.active_server_disco_keys() {
+                        p.insert(k);
+                    }
+                }
+                Some(p)
+            } else {
+                None
+            };
         let mut boxes = lock(&self.disco_boxes);
         if boxes.len() >= Self::MAX_DISCO_AUX_ENTRIES && !boxes.contains_key(&peer) {
-            if let Some(evict) = non_path_victim.filter(|k| boxes.contains_key(k)) {
-                boxes.remove(&evict);
-            } else if let Some(evict) = boxes.keys().find(|k| **k != peer).copied() {
-                boxes.remove(&evict);
+            let evict = protected
+                .as_ref()
+                .and_then(|prot| {
+                    boxes
+                        .iter()
+                        .filter(|(k, _)| **k != peer && !prot.contains(*k))
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(&k, _)| k)
+                })
+                .or_else(|| {
+                    boxes
+                        .iter()
+                        .filter(|(k, _)| **k != peer)
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(&k, _)| k)
+                });
+            if let Some(ev) = evict {
+                boxes.remove(&ev);
             }
         }
-        Arc::clone(boxes.entry(peer).or_insert(computed))
+        Some(Arc::clone(
+            &boxes.entry(peer).or_insert((computed, stamp)).0,
+        ))
     }
 
-    pub(super) fn try_take_udp_pre_aead_disco_token(&self) -> bool {
-        const PRE_AEAD_BURST_MT: u64 = 8_192_000;
-        const PRE_AEAD_REFILL_PER_SEC: u64 = 4096;
+    pub(super) fn try_take_udp_pre_verifier_token(&self, from_ip: IpAddr) -> bool {
         let now = Instant::now();
+        let slot = Self::disco_src_slot(from_ip);
+        let mut buckets = lock(&self.udp_pre_verifier_src_buckets);
+        Self::refill_and_take_mt(&mut buckets[slot], now, 128_000, 64)
+    }
+
+    pub(super) fn try_take_udp_pre_aead_disco_token(
+        &self,
+        from_ip: IpAddr,
+        claimed_sender: DiscoPublicKey,
+        known_ip_for_sender: bool,
+    ) -> bool {
+        const SRC_BURST_MT: u64 = 1_024_000;
+        const SRC_REFILL_PER_SEC: u64 = 512;
+        const SENDER_BURST_MT: u64 = 2_048_000;
+        const SENDER_REFILL_PER_SEC: u64 = 1024;
+        const PRE_AEAD_BURST_MT: u64 = 32_768_000;
+        const PRE_AEAD_REFILL_PER_SEC: u64 = 16_384;
+        let now = Instant::now();
+        {
+            let slot = Self::disco_src_slot(from_ip);
+            let mut src_buckets = lock(&self.udp_pre_aead_src_buckets);
+            if !Self::refill_and_take_mt(
+                &mut src_buckets[slot],
+                now,
+                SRC_BURST_MT,
+                SRC_REFILL_PER_SEC,
+            ) {
+                return false;
+            }
+        }
+        if !known_ip_for_sender {
+            let mut senders = lock(&self.udp_pre_aead_sender_buckets);
+            if senders.len() >= Self::MAX_DISCO_AUX_ENTRIES
+                && !senders.contains_key(&claimed_sender)
+                && let Some(evict) = senders
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&k, _)| k)
+            {
+                senders.remove(&evict);
+            }
+            let entry = senders
+                .entry(claimed_sender)
+                .or_insert((SENDER_BURST_MT, now));
+            if !Self::refill_and_take_mt(entry, now, SENDER_BURST_MT, SENDER_REFILL_PER_SEC) {
+                return false;
+            }
+        }
         let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
         Self::refill_and_take_mt(&mut bucket, now, PRE_AEAD_BURST_MT, PRE_AEAD_REFILL_PER_SEC)
     }
@@ -847,39 +1040,52 @@ impl MagicSock {
         Self::refill_and_take_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC)
     }
 
-    /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`, `[D-H01]`, `[H-13]`).
-    pub(super) fn open_udp_disco_prechecked(&self, datagram: &mut [u8]) -> Option<Inbound> {
+    /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`, `[D-H01]`, `[H-13]`, `[H-06]`).
+    pub(super) fn open_udp_disco_prechecked(
+        &self,
+        datagram: &mut [u8],
+        from_ip: IpAddr,
+    ) -> Option<Inbound> {
         if datagram.len() > Self::MAX_DISCO_FRAME_LEN {
             return None;
         }
         let claimed_sender = disco::peek_sender_pub(datagram)?;
-        let known_in_paths = {
+        let (known_in_paths, known_ip) = {
             let paths = lock(&self.paths);
-            paths.contains_key(&claimed_sender)
+            let known_in_paths = paths.contains_key(&claimed_sender)
                 || paths
                     .values()
-                    .any(|pp| pp.inactive_disco() == Some(claimed_sender))
+                    .any(|pp| pp.inactive_disco() == Some(claimed_sender));
+            let known_ip = paths
+                .get(&claimed_sender)
+                .is_some_and(|pp| pp.has_verified_or_netmap_ip(from_ip));
+            (known_in_paths, known_ip)
         };
-        let allowed_pre_dh = match self.binding_verifier.as_ref() {
-            Some(verify) => known_in_paths || verify(&claimed_sender, None),
-            None => {
-                if !known_in_paths {
+        let allowed_pre_dh = if known_in_paths {
+            true
+        } else {
+            if !self.try_take_udp_pre_verifier_token(from_ip) {
+                return None;
+            }
+            match self.binding_verifier.as_ref() {
+                Some(verify) => verify(&claimed_sender, None),
+                None => {
                     self.warn_no_verifier_once();
                     crate::metrics::metrics().disco_ping_recv_rejected.inc();
+                    false
                 }
-                known_in_paths
             }
         };
         if !allowed_pre_dh {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
             return None;
         }
-        if !self.try_take_udp_pre_aead_disco_token() {
+        if !self.try_take_udp_pre_aead_disco_token(from_ip, claimed_sender, known_ip) {
             return None;
         }
         // Verify XSalsa20-Poly1305 AEAD authenticity via the cached `SalsaBox` strictly BEFORE
         // debiting per-sender or global token buckets (`[H-02]`, `[H-13]`).
-        let bx = self.get_or_cache_disco_box(claimed_sender);
+        let bx = self.get_or_cache_disco_box(claimed_sender, true)?;
         let msg = match disco::open_with_box(&bx, datagram) {
             Ok(msg) => msg,
             Err(e) => {
@@ -909,12 +1115,20 @@ impl MagicSock {
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
             return Err(crate::error::DiscoError::Malformed);
         };
-        let existing = lock(&self.disco_boxes).get(&claimed_sender).cloned();
+        let existing = {
+            let mut boxes = lock(&self.disco_boxes);
+            boxes.get_mut(&claimed_sender).map(|(bx, ts)| {
+                *ts = self.disco_box_clock.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(bx)
+            })
+        };
         if let Some(bx) = existing {
             return disco::open_with_box(&bx, frame);
         }
         if lock(&self.paths).contains_key(&claimed_sender) {
-            let bx = self.get_or_cache_disco_box(claimed_sender);
+            let Some(bx) = self.get_or_cache_disco_box(claimed_sender, false) else {
+                return Err(crate::error::DiscoError::Malformed);
+            };
             disco::open_with_box(&bx, frame)
         } else {
             let now = Instant::now();
@@ -1617,8 +1831,13 @@ impl MagicSock {
                                     })
                                 });
                             owner_and_best.filter(|&(owner, best)| {
+                                let owner_is_netmap = paths
+                                    .get(&owner)
+                                    .is_some_and(|pp| pp.has_netmap_candidate(best));
                                 !paths.iter().any(|(&other, pp)| {
-                                    other != owner && pp.best_addr(now) == Some(best)
+                                    other != owner
+                                        && (pp.best_addr(now) == Some(best)
+                                            || (!owner_is_netmap && pp.has_netmap_candidate(best)))
                                 })
                             })
                         };
@@ -1629,10 +1848,17 @@ impl MagicSock {
                         if let Some((owner, confirmed_ep)) = confirmed_target
                             && !to_reclaim.iter().any(|(a, _)| *a == confirmed_ep)
                         {
-                            let other_confirmed = lock(&self.paths).iter().any(|(&other, pp)| {
-                                other != owner && pp.best_addr(now) == Some(confirmed_ep)
+                            let paths = lock(&self.paths);
+                            let owner_is_netmap = paths
+                                .get(&owner)
+                                .is_some_and(|pp| pp.has_netmap_candidate(confirmed_ep));
+                            let other_holds = paths.iter().any(|(&other, pp)| {
+                                other != owner
+                                    && (pp.best_addr(now) == Some(confirmed_ep)
+                                        || (!owner_is_netmap
+                                            && pp.has_netmap_candidate(confirmed_ep)))
                             });
-                            if !other_confirmed {
+                            if !other_holds {
                                 to_reclaim.push((confirmed_ep, owner));
                             }
                         }
