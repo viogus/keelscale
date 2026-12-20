@@ -294,6 +294,7 @@ pub(super) async fn run_relay_allocator(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     self_node: Arc<RwLock<Option<ts_control::Node>>>,
+    live_self_node_seen: Arc<std::sync::atomic::AtomicBool>,
     mut cap_grants_rx: watch::Receiver<CapGrants>,
     exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
     relay: impl DiscoRelay,
@@ -314,9 +315,14 @@ pub(super) async fn run_relay_allocator(
                 }
             }
             _ = via_notify.notified() => {
-                flush_via_announcements(&sock, &relay).await;
+                if live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    flush_via_announcements(&sock, &relay).await;
+                }
             }
             _ = interval.tick() => {
+                if !live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
                 tick_count = tick_count.wrapping_add(1);
                 if tick_count.is_multiple_of(5)
                     && matches!(

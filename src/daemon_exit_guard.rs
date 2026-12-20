@@ -72,16 +72,15 @@ pub(crate) fn configure_device_standby_on_shutdown(
     args: &DaemonArgs,
     prefs: Option<&PersistedPrefs>,
 ) {
-    let plan = prefs
-        .and_then(|p| standby_exit_host_routes(args, p))
-        .map(|r| {
-            (
-                r.if_name,
-                r.exit_node_allow_lan_access,
-                r.local_subnets,
-                r.local_subnets_v6,
-            )
-        });
+    let plan = prefs.and_then(|p| {
+        standby_exit_host_routes(args, p).map(|r| keelscale_engine::StandbyExitPlan {
+            if_name: r.if_name,
+            allow_lan: r.exit_node_allow_lan_access,
+            preserve_dns: p.accept_dns,
+            local_subnets: r.local_subnets,
+            local_subnets_v6: r.local_subnets_v6,
+        })
+    });
     device.set_preserve_exit_killswitch_on_shutdown(plan);
 }
 
@@ -121,6 +120,10 @@ pub(crate) fn try_reconcile_standby_dns(
 ) -> std::io::Result<()> {
     let keep_standby_dns = cfg!(any(target_os = "linux", target_os = "freebsd"))
         && prefs.is_some_and(|p| p.accept_dns && standby_exit_host_routes(args, p).is_some());
+    if cfg!(target_os = "freebsd") && ts_host_net::freebsd_resolvconf_available() {
+        return ts_host_net::set_freebsd_standby_resolvconf(keep_standby_dns)
+            .map_err(|e| std::io::Error::other(e.to_string()));
+    }
     if keep_standby_dns {
         crate::resolv::apply_standby_exit_dns(&args.state_dir)
     } else {
@@ -134,15 +137,25 @@ pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedP
     }
 }
 
-/// Pre-pin `/etc/resolv.conf` and OpenWrt `keelscale-standby.conf` before `HostGuard::drop`
-/// tears down transient per-interface DNS, closing the multi-second cleartext leak window (`[H-12]`).
+/// Pre-pin `/etc/resolv.conf` (Linux / non-openresolv FreeBSD), OpenWrt `keelscale-standby.conf`,
+/// or FreeBSD `openresolv` `keelstandby0` before `HostGuard::drop` tears down transient
+/// per-interface DNS, closing the multi-second cleartext leak window (`[H-12]`, `[H-15]`).
 pub(crate) fn pre_pin_standby_dns_before_teardown(
     args: &DaemonArgs,
     prefs: Option<&PersistedPrefs>,
 ) {
     let keep_standby_dns = cfg!(any(target_os = "linux", target_os = "freebsd"))
         && prefs.is_some_and(|p| p.accept_dns && standby_exit_host_routes(args, p).is_some());
-    if keep_standby_dns && let Err(err) = crate::resolv::apply_standby_exit_dns(&args.state_dir) {
+    if !keep_standby_dns {
+        return;
+    }
+    if cfg!(target_os = "freebsd") && ts_host_net::freebsd_resolvconf_available() {
+        if let Err(err) = ts_host_net::set_freebsd_standby_resolvconf(true) {
+            tracing::warn!(error = %err, "pre-pinning FreeBSD openresolv keelstandby0 before teardown failed");
+        }
+        return;
+    }
+    if let Err(err) = crate::resolv::apply_standby_exit_dns(&args.state_dir) {
         tracing::warn!(error = %err, "pre-pinning standby exit resolv.conf before teardown failed");
     }
 }
@@ -175,10 +188,15 @@ pub(crate) fn rollback_offline_standby(
     prev_prefs: &PersistedPrefs,
     next_prefs: &PersistedPrefs,
 ) {
-    drop(arm_standby_and_reconcile_dns(exit_guard, args, prev_prefs));
-    if exit_guard.has_active_killswitch() && standby_exit_host_routes(args, prev_prefs).is_none() {
-        reconcile_standby_dns(args, Some(next_prefs));
-    }
+    drop(exit_guard.ensure_standby(args, prev_prefs));
+    let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
+        Some(prev_prefs)
+    } else if exit_guard.has_active_killswitch() {
+        Some(next_prefs)
+    } else {
+        None
+    };
+    reconcile_standby_dns(args, dns_prefs);
 }
 
 /// Compute the standby exit-guard preferences to keep armed after a startup abort (`[H-12]`).
@@ -248,6 +266,9 @@ impl DaemonExitGuard {
     ) -> Result<(), String> {
         let Some(routes) = standby_exit_host_routes(args, prefs) else {
             self.teardown();
+            if self.has_active_killswitch() {
+                return Err("failed to tear down active exit-node kill-switch rules".to_string());
+            }
             return Ok(());
         };
         let mut guard = self
@@ -293,11 +314,19 @@ impl DaemonExitGuard {
         }
     }
 
-    /// Tear down any daemon-held standby kill-switch rules and `table 5280` routes.
+    /// Tear down any daemon-held standby kill-switch rules and `table 5280` routes, retaining the
+    /// handle under lock if fail-closed kernel rules remain active (`[H-14]`).
     pub(crate) fn teardown(&self) {
-        let taken = self.host.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut host) = taken {
+        if let Ok(mut guard) = self.host.lock()
+            && let Some(mut host) = guard.take()
+        {
             host.teardown();
+            if host.has_active_exit_killswitch() {
+                tracing::error!(
+                    "exit-node kill-switch rules remained active after teardown; retaining guard fail-closed"
+                );
+                *guard = Some(host);
+            }
         }
     }
 }

@@ -6,10 +6,11 @@ use std::{
     sync::Arc,
 };
 
-use ts_keys::DiscoPublicKey;
+use ts_keys::{DiscoPublicKey, NodePublicKey};
+use ts_magicsock::MagicSock;
 use ts_transport::PeerId;
 
-use crate::Env;
+use crate::{Env, peer_tracker::PeerDb};
 
 /// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
 /// the key we are currently sending to.
@@ -161,4 +162,56 @@ pub(super) async fn run_disco_key_observer(
             tracing::error!(error = %e, "publishing an observed peer disco key");
         }
     }
+}
+
+/// A peer whose *active* disco key changed between two consecutive peer-db snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DiscoKeyRotation {
+    pub(super) node_key: NodePublicKey,
+    pub(super) previous: DiscoPublicKey,
+    pub(super) current: DiscoPublicKey,
+}
+
+/// The peers whose active disco key changed from `previous` to `current`.
+pub(super) fn disco_key_rotations(
+    previous: Option<&PeerDb>,
+    current: &PeerDb,
+) -> Vec<DiscoKeyRotation> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+
+    current
+        .peers()
+        .values()
+        .filter_map(|node| {
+            let current_key = node.disco_key?;
+            let (_, was) = previous.get(&node.node_key)?;
+            let previous_key = was.disco_key?;
+            (previous_key != current_key).then_some(DiscoKeyRotation {
+                node_key: node.node_key,
+                previous: previous_key,
+                current: current_key,
+            })
+        })
+        .collect()
+}
+
+/// Disco-ping every candidate of each peer left without a confirmed path by a disco-key
+/// rotation, now rather than on the next pinger tick.
+pub(super) async fn reprobe_rotated_peers(sock: &MagicSock, rotated: &[DiscoPublicKey]) -> usize {
+    let mut sent = 0;
+    for peer in rotated {
+        match sock.send_pings_to_peer_now(peer).await {
+            Ok(n) => sent += n,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "re-probing a peer whose disco key changed; it stays on DERP until the \
+                     periodic pinger re-confirms a path",
+                );
+            }
+        }
+    }
+    sent
 }

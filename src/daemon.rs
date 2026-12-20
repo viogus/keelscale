@@ -2,7 +2,6 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -15,7 +14,7 @@ use keelscale_engine::{Config, Device, RegistrationError};
 use secrecy::SecretString;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
-    net::{UnixListener, UnixStream},
+    net::UnixStream,
     sync::{Mutex as AsyncMutex, RwLock, Semaphore, watch},
 };
 use zeroize::Zeroize as _;
@@ -24,7 +23,6 @@ use crate::{
     ipc::{
         DerpPinUpdate, ExitNodeUpdate, IpcRequest, IpcResponse, RelayCostUpdate, RelayPortUpdate,
         ResponsePayload, SetParams, StatusPayload, UpParams, current_euid, is_authorized_ipc_uid,
-        send_request_with_timeout,
     },
     resolv,
     state::{
@@ -32,6 +30,15 @@ use crate::{
         state_file_path,
     },
 };
+
+#[cfg(test)]
+use crate::daemon_socket::{
+    bind_unix_socket, ensure_socket_available, is_trusted_existing_ipc_socket,
+};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt as _;
+#[cfg(test)]
+use tokio::net::UnixListener;
 
 mod queries;
 use queries::*;
@@ -112,8 +119,8 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         initial_state.prefs.preferred_derp = Some(derp);
     }
 
-    ensure_socket_available(&args.socket_path).await?;
-    let listener = bind_unix_socket(&args.socket_path)?;
+    let _socket_lock = crate::daemon_socket::acquire_socket_lock(&args.socket_path)?;
+    crate::daemon_socket::ensure_socket_available(&args.socket_path).await?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -152,7 +159,11 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         )
     };
 
-    if (has_logged_in && want_running) || (!has_logged_in && env_auth.is_some()) {
+    // Arm standby exit-node kill-switch + DNS BEFORE publishing the IPC socket so no early
+    // client request or crash window observes an unguarded host (`[M-08]`).
+    let should_auto_boot =
+        (has_logged_in && want_running) || (!has_logged_in && env_auth.is_some());
+    if should_auto_boot {
         if !has_logged_in && env_auth.is_some() {
             ctx.env_auto_boot_active.store(true, Ordering::Release);
         }
@@ -164,10 +175,15 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         ) {
             tracing::error!(error = %err, "arming boot exit-node standby kill-switch failed");
         }
-        let auth = if has_logged_in { None } else { env_auth };
-        spawn_boot_retry_loop(Arc::clone(&ctx), auth);
     } else {
         crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+    }
+
+    let (listener, sock_inode) =
+        crate::daemon_socket::bind_unix_socket_with_inode(&ctx.args.socket_path)?;
+    if should_auto_boot {
+        let auth = if has_logged_in { None } else { env_auth };
+        spawn_boot_retry_loop(Arc::clone(&ctx), auth);
     }
 
     tracing::info!(
@@ -203,6 +219,9 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         }
     }
 
+    crate::daemon_socket::unlink_socket_if_inode_matches(&ctx.args.socket_path, sock_inode);
+    drop(listener);
+
     let _lifecycle = ctx.lifecycle_lock.lock().await;
     let preserve_standby = if !ctx.auto_boot_cancelled.load(Ordering::Acquire) {
         ctx.state.lock().ok().and_then(|st| {
@@ -227,194 +246,7 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         shutdown_device(&ctx).await;
         ctx.exit_guard.teardown();
     }
-    drop(std::fs::remove_file(&ctx.args.socket_path));
     Ok(())
-}
-
-async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
-    crate::state::validate_no_dot_components(socket_path, "socket path")?;
-    let socket_path = crate::state::strip_trailing_slashes(socket_path);
-    let parent_for_check = match socket_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => std::borrow::Cow::Borrowed(p),
-        _ => std::borrow::Cow::Owned(
-            std::env::current_dir()
-                .map_err(|e| format!("resolve cwd for {}: {e}", socket_path.display()))?,
-        ),
-    };
-    crate::state::check_no_symlink_ancestors(&parent_for_check)?;
-    if let Some(parent) = socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if crate::state::is_forbidden_shared_state_dir(parent) {
-            return Err(format!(
-                "refusing shared system directory {} as socket parent",
-                parent.display()
-            ));
-        }
-        match std::fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing symlinked socket parent {}",
-                        parent.display()
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(format!(
-                        "socket parent {} is not a directory",
-                        parent.display()
-                    ));
-                }
-                let mode = meta.permissions().mode();
-                if mode & 0o002 != 0 {
-                    return Err(format!(
-                        "refusing world-writable socket parent {} (mode {:o})",
-                        parent.display(),
-                        mode & 0o7777
-                    ));
-                }
-                let euid = current_euid();
-                if !is_authorized_ipc_uid(meta.uid(), euid) {
-                    return Err(format!(
-                        "refusing untrusted socket parent {} owned by uid {} (expected root or uid {})",
-                        parent.display(),
-                        meta.uid(),
-                        euid
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::state::create_dirs_private_stepwise(parent)?;
-                crate::state::fchmod_private_dir(parent)?;
-            }
-            Err(e) => return Err(format!("stat socket parent {}: {e}", parent.display())),
-        }
-        if crate::state::is_keel_owned_dir_name(parent) {
-            crate::state::fchmod_private_dir(parent)?;
-        }
-    }
-
-    match std::fs::symlink_metadata(socket_path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(format!(
-                    "refusing to replace non-socket path {}",
-                    socket_path.display()
-                ));
-            }
-            let euid = current_euid();
-            if !is_authorized_ipc_uid(meta.uid(), euid) {
-                return Err(format!(
-                    "refusing existing socket {} owned by untrusted uid {} (expected root or uid {})",
-                    socket_path.display(),
-                    meta.uid(),
-                    euid
-                ));
-            }
-            match send_request_with_timeout(
-                socket_path,
-                &IpcRequest::Version,
-                Duration::from_secs(2),
-            )
-            .await
-            {
-                Ok(_) => {
-                    return Err(format!(
-                        "another keelscaled instance is already active on {}",
-                        socket_path.display()
-                    ));
-                }
-                Err(_) => {
-                    std::fs::remove_file(socket_path).map_err(|e| {
-                        format!("remove stale socket {}: {e}", socket_path.display())
-                    })?;
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("stat socket {}: {e}", socket_path.display())),
-    }
-    Ok(())
-}
-
-fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, String> {
-    crate::state::validate_no_dot_components(socket_path, "socket path")?;
-    let socket_path = crate::state::strip_trailing_slashes(socket_path);
-    let parent = socket_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            format!(
-                "socket path has no parent directory: {}",
-                socket_path.display()
-            )
-        })?;
-    let rng = ring::rand::SystemRandom::new();
-    let (stage_dir, stage_sock) = {
-        use ring::rand::SecureRandom as _;
-        let mut chosen = None;
-        for _ in 0..8 {
-            let mut rnd = [0u8; 8];
-            rng.fill(&mut rnd)
-                .map_err(|_| "generate random Unix socket stage suffix".to_string())?;
-            let sd = parent.join(format!(
-                ".kb.{}.{:016x}",
-                std::process::id(),
-                u64::from_ne_bytes(rnd)
-            ));
-            let ss = sd.join("s");
-            // Keep well below `sockaddr_un::sun_path` (~104 bytes on macOS / 108 on Linux).
-            if ss.as_os_str().len() >= 98 {
-                return Err(format!(
-                    "socket path too long for atomic 0700 staging: {}",
-                    socket_path.display()
-                ));
-            }
-            match std::fs::DirBuilder::new().mode(0o700).create(&sd) {
-                Ok(()) => {
-                    chosen = Some((sd, ss));
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "create atomic 0700 stage dir {}: {e}",
-                        sd.display()
-                    ));
-                }
-            }
-        }
-        chosen.ok_or_else(|| "exhausted random Unix socket stage dir attempts".to_string())?
-    };
-    let bind_res = (|| -> Result<UnixListener, String> {
-        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod 0700 stage dir {}: {e}", stage_dir.display()))?;
-        let listener = UnixListener::bind(&stage_sock)
-            .map_err(|e| format!("bind Unix socket {}: {e}", stage_sock.display()))?;
-        std::fs::set_permissions(&stage_sock, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod 0600 socket {}: {e}", stage_sock.display()))?;
-        std::fs::rename(&stage_sock, socket_path).map_err(|e| {
-            format!(
-                "publish socket {} -> {}: {e}",
-                stage_sock.display(),
-                socket_path.display()
-            )
-        })?;
-        Ok(listener)
-    })();
-    drop(std::fs::remove_file(&stage_sock));
-    drop(std::fs::remove_dir(&stage_dir));
-    bind_res
-}
-
-#[cfg(test)]
-fn is_trusted_existing_ipc_socket(socket_path: &Path) -> Result<bool, String> {
-    let meta = std::fs::symlink_metadata(socket_path)
-        .map_err(|e| format!("stat socket {}: {e}", socket_path.display()))?;
-    if !meta.file_type().is_socket() {
-        return Ok(false);
-    }
-    Ok(is_authorized_ipc_uid(meta.uid(), current_euid()))
 }
 
 async fn handle_client(ctx: Arc<DaemonCtx>, stream: UnixStream) -> Result<(), String> {
@@ -1586,19 +1418,46 @@ async fn start_or_replace_device_with_prefs(
 
     let transition_standby = {
         let running_guard = ctx.device.read().await;
-        let prev_exit = running_guard.as_ref().and_then(|r| {
-            (!r.advertise_exit_node)
-                .then_some(r.exit_node.as_deref())
-                .flatten()
-                .map(|ex| {
-                    (
-                        ex,
-                        r.exit_node_allow_lan_access,
-                        r.accept_dns,
-                        r.advertise_routes.as_slice(),
-                    )
-                })
-        });
+        let offline_prev_prefs = (running_guard.is_none()
+            && ctx.exit_guard.has_active_killswitch())
+        .then(|| {
+            ctx.state.lock().ok().and_then(|st| {
+                (!st.prefs.advertise_exit_node)
+                    .then_some(st.prefs.exit_node.as_deref())
+                    .flatten()
+                    .map(|ex| {
+                        (
+                            ex.to_owned(),
+                            st.prefs.exit_node_allow_lan_access,
+                            st.prefs.accept_dns,
+                            st.prefs.advertise_routes.clone(),
+                        )
+                    })
+            })
+        })
+        .flatten();
+        let prev_exit = running_guard
+            .as_ref()
+            .and_then(|r| {
+                (!r.advertise_exit_node)
+                    .then_some(r.exit_node.as_deref())
+                    .flatten()
+                    .map(|ex| {
+                        (
+                            ex,
+                            r.exit_node_allow_lan_access,
+                            r.accept_dns,
+                            r.advertise_routes.as_slice(),
+                        )
+                    })
+            })
+            .or_else(|| {
+                offline_prev_prefs
+                    .as_ref()
+                    .map(|(ex, allow_lan, dns, routes)| {
+                        (ex.as_str(), *allow_lan, *dns, routes.as_slice())
+                    })
+            });
         crate::daemon_exit_guard::transition_standby_prefs(prev_exit, &prefs)
     };
     // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby

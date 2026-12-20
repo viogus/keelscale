@@ -8148,6 +8148,7 @@ async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poiso
         },
         "198.51.100.88:40000".parse().unwrap(),
         88,
+        [0x11; 24],
     )
     .await
     .unwrap();
@@ -8618,4 +8619,58 @@ async fn m05_cross_source_pong_for_call_me_maybe_does_not_bind_unverified_target
         Some(&victim_pub),
         "cross-source Pong must not hijack victim's netmap-owned addr_to_disco entry"
     );
+}
+
+#[tokio::test]
+async fn h06_h07_h08_m03_timed_replay_only_tcp_443_and_inbound_ping_guard() {
+    // `[M-03]`: default Candidate source must be untrusted CallMeMaybe.
+    assert_eq!(
+        crate::path::CandidateSource::default(),
+        crate::path::CandidateSource::CallMeMaybe
+    );
+
+    // `[H-06]`: TimedReplaySet expires prior generations without wiping active entries.
+    let t0 = Instant::now();
+    let mut trs = relay_disco::TimedReplaySet::<[u8; 24]>::new(t0);
+    let n1 = [1u8; 24];
+    let n2 = [2u8; 24];
+    assert!(!trs.contains(&n1, t0));
+    trs.insert(n1, t0);
+    assert!(trs.contains(&n1, t0 + Duration::from_secs(10)));
+    trs.insert(n2, t0 + Duration::from_secs(125));
+    assert!(!trs.contains(&n1, t0 + Duration::from_secs(125)));
+    assert!(trs.contains(&n2, t0 + Duration::from_secs(125)));
+
+    // `[H-07]`: add_peer_endpoints must not overwrite another peer's InboundPing entry.
+    let our_disco = DiscoPrivateKey::random();
+    let p1 = DiscoPrivateKey::random().public_key();
+    let p2 = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([5u8; 32]),
+    )
+    .await
+    .unwrap();
+    let shared_ep: SocketAddr = "198.51.100.77:41641".parse().unwrap();
+    sock.paths
+        .lock()
+        .unwrap()
+        .entry(p1)
+        .or_default()
+        .add_inbound_ping_candidates_at([shared_ep], Instant::now());
+    sock.addr_to_disco.lock().unwrap().insert(shared_ep, p1);
+    sock.add_peer_endpoints(p2, [shared_ep]);
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&shared_ep),
+        Some(&p1),
+        "add_peer_endpoints must not steal another peer's InboundPing owner"
+    );
+
+    // `[H-08]`: only_tcp_443 suppresses dynamic_relay_ips, has_udp_path, and best_addr.
+    sock.set_only_tcp_443(true);
+    assert!(sock.dynamic_relay_ips().is_empty());
+    assert!(!sock.has_udp_path(&p1));
+    assert!(sock.best_addr(&p1).is_none());
+    assert!(sock.best_addr_and_latency(&p1).is_none());
 }

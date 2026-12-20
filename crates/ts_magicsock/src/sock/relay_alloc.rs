@@ -236,6 +236,9 @@ impl MagicSock {
     /// Excludes RFC 1918 private IPv4 and IPv6 ULA addresses unless
     /// [`allow_private_relay_addrs`](Self::allow_private_relay_addrs) is explicitly enabled.
     pub fn dynamic_relay_ips(&self) -> Vec<IpAddr> {
+        if self.only_tcp_443() {
+            return Vec::new();
+        }
         const DYNAMIC_RELAY_IPS_CACHE_TTL: Duration = Duration::from_secs(5);
         let allow_private = self.allow_private_relay_addrs();
         let now = Instant::now();
@@ -437,6 +440,9 @@ impl MagicSock {
     /// [`PathPolicy`]. Used by `RouteUpdater` / `DirectManager` to route WireGuard via `MagicSock`
     /// instead of DERP.
     pub fn has_udp_path(&self, peer: &DiscoPublicKey) -> bool {
+        if self.only_tcp_443() {
+            return false;
+        }
         self.select_udp_leg(peer, Instant::now()).is_some()
     }
 
@@ -605,6 +611,9 @@ impl MagicSock {
         target_peer_node: NodePublicKey,
         target_peer_region: Option<u32>,
     ) -> Result<Option<Vec<u8>>, Error> {
+        if self.only_tcp_443() {
+            return Ok(None);
+        }
         let our_pub = self.our_disco.public_key();
         if target_peer_disco == our_pub || relay_server_disco == our_pub {
             return Ok(None);
@@ -674,14 +683,17 @@ impl MagicSock {
         client_disco: [DiscoPublicKey; 2],
         generation: u32,
         src: DerpSource,
+        rx_nonce: [u8; 24],
     ) -> RelayedDisco {
         if self.only_tcp_443() {
             return RelayedDisco::Consumed;
         }
         if !self.derp_sender_is_relay_capable(&src.node_key)
             || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
-            || !self.allow_derp_peer_signal(sender, 3)
         {
+            return RelayedDisco::Consumed;
+        }
+        if self.record_disco_nonce(sender, rx_nonce) || !self.allow_derp_peer_signal(sender, 3) {
             return RelayedDisco::Consumed;
         }
         let [a, b] = client_disco;
@@ -729,14 +741,17 @@ impl MagicSock {
         generation: u32,
         endpoint: RelayServerEndpoint,
         src: DerpSource,
+        rx_nonce: [u8; 24],
     ) {
         if self.only_tcp_443() {
             return;
         }
         if !self.derp_sender_is_relay_capable(&src.node_key)
             || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
-            || !self.allow_derp_peer_signal(sender, 2)
         {
+            return;
+        }
+        if self.record_disco_nonce(sender, rx_nonce) || !self.allow_derp_peer_signal(sender, 2) {
             return;
         }
         let our_pub = self.our_disco.public_key();

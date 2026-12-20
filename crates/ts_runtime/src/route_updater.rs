@@ -65,6 +65,9 @@ pub struct RouteUpdater {
     /// The underlay map we last published, so a periodic recompute that produces no change can
     /// skip republishing.
     last_underlay: HashMap<PeerId, UnderlayTransportId>,
+    /// Sorted outbound overlay route entries last published (`[M-07]`), so periodic recomputes
+    /// republish if overlay routes changed even when `underlay_out` stayed identical.
+    last_overlay_routes: Vec<(ipnet::IpNet, PeerId)>,
     /// The stable id of the exit node we last published via [`ActiveExitNode`], so an unchanged
     /// recompute doesn't republish it. `None` means we last published "no exit node".
     last_exit_node_id: Option<ts_control::StableNodeId>,
@@ -171,6 +174,7 @@ impl Actor for RouteUpdater {
             last_peer_state: None,
             last_self_node: None,
             last_underlay: HashMap::default(),
+            last_overlay_routes: Vec::new(),
             last_exit_node_id: None,
             last_exit_doh: None,
             active_exit_tx,
@@ -241,6 +245,7 @@ impl RouteUpdater {
         };
 
         let mut overlay_out = ts_bart::Table::default();
+        let mut overlay_entries: Vec<(ipnet::IpNet, PeerId)> = Vec::new();
         let mut derp_underlay = HashMap::default();
         let peer_ids: Vec<PeerId> = state.peers.peers().keys().copied().collect();
 
@@ -339,6 +344,7 @@ impl RouteUpdater {
                     exit_node_satisfied = true;
                 }
                 overlay_out.insert(*route, OutboundRouteAction::Wireguard(*id));
+                overlay_entries.push((*route, *id));
             }
 
             // The relay region for this peer. Prefer the netmap's home region; when control carried
@@ -462,12 +468,28 @@ impl RouteUpdater {
             _ => derp_underlay,
         };
 
-        if !force && underlay_out == self.last_underlay {
+        overlay_entries.sort_unstable_by_key(|(pfx, id)| {
+            let v6 = u8::from(matches!(pfx, ipnet::IpNet::V6(_)));
+            let octs = match pfx {
+                ipnet::IpNet::V4(v4) => {
+                    let mut b = [0u8; 16];
+                    b[..4].copy_from_slice(&v4.network().octets());
+                    b
+                }
+                ipnet::IpNet::V6(v6) => v6.network().octets(),
+            };
+            (v6, pfx.prefix_len(), octs, id.0)
+        });
+        if !force
+            && underlay_out == self.last_underlay
+            && overlay_entries == self.last_overlay_routes
+        {
             tracing::trace!("routes unchanged, skipping republish");
             return;
         }
 
         self.last_underlay = underlay_out.clone();
+        self.last_overlay_routes = overlay_entries;
 
         if let Err(e) = self
             .env
@@ -656,6 +678,9 @@ impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
         tracing::debug!(accepted_routes = ?node.accepted_routes, "populating accepted routes");
         self.last_self_node = Some(Arc::new(node.clone()));
         self.publish_self_routes(node).await;
+        if self.last_peer_state.is_some() {
+            self.rebuild_and_publish(true).await;
+        }
     }
 }
 
@@ -669,6 +694,9 @@ impl Message<RefreshAdvertisedRoutes> for RouteUpdater {
     ) {
         if let Some(node) = self.last_self_node.clone() {
             self.publish_self_routes(&node).await;
+        }
+        if self.last_peer_state.is_some() {
+            self.rebuild_and_publish(true).await;
         }
     }
 }

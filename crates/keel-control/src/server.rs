@@ -885,14 +885,17 @@ async fn handle_noise_h2_request(
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
+                auth_tracker.record_authed_preflight_reject(Duration::ZERO);
                 return text_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "ping-response body must be empty",
                 );
             };
             if !collected.to_bytes().is_empty() {
+                auth_tracker.record_authed_preflight_reject(Duration::ZERO);
                 return text_response(StatusCode::BAD_REQUEST, "ping-response body must be empty");
             }
+            let mut matched = false;
             if let Some(ref q) = query
                 && let Some(id) = extract_query_param(q, "id")
                 && let Some(tier) = state.can_accept_ha_pong(id, Some(client_machine_key))
@@ -901,6 +904,10 @@ async fn handle_noise_h2_request(
                 && auth_tracker.commit(reservation)
             {
                 ticket.mark_succeeded();
+                matched = true;
+            }
+            if !matched {
+                auth_tracker.record_authed_preflight_reject(Duration::ZERO);
             }
             empty_response(StatusCode::OK)
         }
@@ -932,11 +939,14 @@ async fn handle_noise_h2_request(
             )
             .await
             else {
+                auth_tracker.record_authed_body_dwell(body_started.elapsed());
                 auth_tracker.record_body_timeout();
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
-                auth_tracker.record_body_read_failure(body_started.elapsed());
+                let body_elapsed = body_started.elapsed();
+                auth_tracker.record_authed_body_dwell(body_elapsed);
+                auth_tracker.record_body_read_failure(body_elapsed);
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
@@ -1028,11 +1038,14 @@ async fn handle_noise_h2_request(
             )
             .await
             else {
+                auth_tracker.record_authed_body_dwell(body_started.elapsed());
                 auth_tracker.record_body_timeout();
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
-                auth_tracker.record_body_read_failure(body_started.elapsed());
+                let body_elapsed = body_started.elapsed();
+                auth_tracker.record_authed_body_dwell(body_elapsed);
+                auth_tracker.record_body_read_failure(body_elapsed);
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
@@ -1185,6 +1198,7 @@ async fn handle_noise_h2_request(
             let Ok(_ticket) = auth_tracker.begin_rpc(false) else {
                 return empty_response(StatusCode::TOO_MANY_REQUESTS);
             };
+            auth_tracker.record_authed_preflight_reject(Duration::ZERO);
             text_response(StatusCode::NOT_FOUND, "not found")
         }
     }

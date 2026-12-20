@@ -514,7 +514,7 @@ async fn ask_doh_tun(
                         is_valid_upstream_v4(SocketAddr::from((ip, hop.doh.port)), rt.self_v4)
                     })
                     .filter_map(|ip| {
-                        let hop = rt.routes.classify_v4(ip, hop.doh.port);
+                        let hop = rt.routes.classify_v4(ip, hop.doh.port)?;
                         if rt.refuse_private_underlay
                             && let TunIpHop::UnderlayHost(sa) = hop
                             && ts_forwarder::refuse_direct_host_exit_dst(

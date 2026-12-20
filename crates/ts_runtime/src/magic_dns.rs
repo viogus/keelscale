@@ -425,7 +425,18 @@ impl DnsView {
         let Some(peers) = self.peers.as_ref() else {
             return false;
         };
-        overlay_routed_by_peers_v4(peers, self.accept_routes, ip)
+        live_overlay_routed_by_peers_v4(peers, self.accept_routes, ip)
+    }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn is_blocked_unrouted_overlay_v4(&self, ip: Ipv4Addr, recursive: bool) -> bool {
+        is_blocked_unrouted_overlay_v4(
+            self.peers.as_deref(),
+            self.accept_routes,
+            &self.local_subnets_v4,
+            recursive,
+            ip,
+        )
     }
 
     /// Whether the forwarder may use TCP to an upstream resolver — to re-ask a truncated answer, or
@@ -450,22 +461,24 @@ impl DnsView {
     }
 }
 
-fn overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
+fn is_valid_peer_host_v4(net: &ipnet::IpNet, ip: Ipv4Addr) -> bool {
+    matches!(net, ipnet::IpNet::V4(v4) if v4.addr() == ip && ts_control::is_valid_self_v4_prefix(*v4))
+}
+
+fn live_overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
     peers
         .peers()
         .values()
-        .filter(|peer| !peer.unsigned_peer_api_only)
+        .filter(|peer| !peer.expired && !peer.unsigned_peer_api_only)
         .any(|peer| {
-            let is_peer_v4_host = |net: &ipnet::IpNet| {
-                matches!(net, ipnet::IpNet::V4(v4) if v4.prefix_len() == 32 && v4.addr() == ip)
-                    && !ts_control::is_forbidden_non_exit_prefix(net)
-            };
             let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
-            if is_peer_v4_host(&primary) || peer.addresses.iter().any(is_peer_v4_host) {
+            if is_valid_peer_host_v4(&primary, ip)
+                || peer
+                    .addresses
+                    .iter()
+                    .any(|net| is_valid_peer_host_v4(net, ip))
+            {
                 return true;
-            }
-            if peer.expired {
-                return false;
             }
             peer.routes_to_install(accept_routes, None)
                 .filter(|route| !ts_control::is_forbidden_non_exit_prefix(route))
@@ -478,41 +491,98 @@ fn overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr)
         })
 }
 
+/// Fail-closed gate preventing DNS upstreams aimed at expired/`unsigned_peer_api_only` peers (or
+/// unverified CGNAT/non-local split-DNS targets before the first peer list arrives) from falling
+/// through to host underlay (`[H-10]`).
+fn is_blocked_unrouted_overlay_v4(
+    peers: Option<&PeerDb>,
+    accept_routes: bool,
+    local_subnets_v4: &[ipnet::Ipv4Net],
+    recursive: bool,
+    ip: Ipv4Addr,
+) -> bool {
+    if !recursive && local_subnets_v4.iter().any(|net| net.contains(&ip)) {
+        return false;
+    }
+    let Some(peers) = peers else {
+        if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
+            return true;
+        }
+        return !recursive && !local_subnets_v4.iter().any(|net| net.contains(&ip));
+    };
+    if live_overlay_routed_by_peers_v4(peers, accept_routes, ip) {
+        return false;
+    }
+    let in_local_lan = local_subnets_v4.iter().any(|net| net.contains(&ip));
+    peers
+        .peers()
+        .values()
+        .filter(|peer| peer.expired || peer.unsigned_peer_api_only)
+        .any(|peer| {
+            let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
+            if is_valid_peer_host_v4(&primary, ip)
+                || peer
+                    .addresses
+                    .iter()
+                    .any(|net| is_valid_peer_host_v4(net, ip))
+            {
+                return true;
+            }
+            if accept_routes && peer.expired && !in_local_lan {
+                return peer
+                    .accepted_routes
+                    .iter()
+                    .filter(|route| !ts_control::is_forbidden_non_exit_prefix(route))
+                    .any(|route| {
+                        matches!(
+                            route,
+                            ipnet::IpNet::V4(v4) if v4.prefix_len() >= 2 && v4.contains(&ip)
+                        )
+                    });
+            }
+            false
+        })
+}
+
 /// Owned snapshot of overlay IPv4 routing policy for deferred TUN-mode DoH runtime bootstrap.
 #[cfg(feature = "tun")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OverlayRouteSnapshot {
     pub(crate) recursive: bool,
     pub(crate) exit_node_configured: bool,
+    pub(crate) peers_loaded: bool,
     pub(crate) local_subnets_v4: Vec<ipnet::Ipv4Net>,
     pub(crate) overlay_prefixes_v4: Vec<ipnet::Ipv4Net>,
+    pub(crate) blocked_prefixes_v4: Vec<ipnet::Ipv4Net>,
 }
 
 #[cfg(feature = "tun")]
 impl OverlayRouteSnapshot {
     fn from_view(view: &DnsView, recursive: bool) -> Self {
         let mut overlay_prefixes_v4 = Vec::new();
+        let mut blocked_prefixes_v4 = Vec::new();
+        let peers_loaded = view.peers.is_some();
         if let Some(peers) = view.peers.as_ref() {
-            for peer in peers
-                .peers()
-                .values()
-                .filter(|peer| !peer.unsigned_peer_api_only)
-            {
+            for peer in peers.peers().values() {
+                let target_list = if peer.expired || peer.unsigned_peer_api_only {
+                    &mut blocked_prefixes_v4
+                } else {
+                    &mut overlay_prefixes_v4
+                };
                 let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
                 let mut push_host = |net: &ipnet::IpNet| {
                     if let ipnet::IpNet::V4(v4) = net
-                        && v4.prefix_len() == 32
-                        && !ts_control::is_forbidden_non_exit_prefix(net)
-                        && !overlay_prefixes_v4.contains(v4)
+                        && ts_control::is_valid_self_v4_prefix(*v4)
+                        && !target_list.contains(v4)
                     {
-                        overlay_prefixes_v4.push(*v4);
+                        target_list.push(*v4);
                     }
                 };
                 push_host(&primary);
                 for addr in &peer.addresses {
                     push_host(addr);
                 }
-                if !peer.expired {
+                if !peer.expired && !peer.unsigned_peer_api_only {
                     for route in peer
                         .routes_to_install(view.accept_routes, None)
                         .filter(|r| !ts_control::is_forbidden_non_exit_prefix(r))
@@ -524,14 +594,29 @@ impl OverlayRouteSnapshot {
                             overlay_prefixes_v4.push(*v4);
                         }
                     }
+                } else if view.accept_routes && peer.expired {
+                    for route in peer
+                        .accepted_routes
+                        .iter()
+                        .filter(|r| !ts_control::is_forbidden_non_exit_prefix(r))
+                    {
+                        if let ipnet::IpNet::V4(v4) = route
+                            && v4.prefix_len() >= 2
+                            && !blocked_prefixes_v4.contains(v4)
+                        {
+                            blocked_prefixes_v4.push(*v4);
+                        }
+                    }
                 }
             }
         }
         Self {
             recursive,
             exit_node_configured: view.exit_node_configured,
+            peers_loaded,
             local_subnets_v4: view.local_subnets_v4.clone(),
             overlay_prefixes_v4,
+            blocked_prefixes_v4,
         }
     }
 
@@ -548,12 +633,38 @@ impl OverlayRouteSnapshot {
         self.overlay_prefixes_v4.iter().any(|net| net.contains(&ip))
     }
 
-    pub(crate) fn classify_v4(&self, ip: Ipv4Addr, port: u16) -> TunIpHop {
+    pub(crate) fn is_blocked_v4(&self, ip: Ipv4Addr) -> bool {
+        if !self.recursive && self.local_subnets_v4.iter().any(|net| net.contains(&ip)) {
+            return false;
+        }
+        if !self.peers_loaded {
+            if ts_control::is_tailscale_ip(ip.into())
+                && !ts_control::is_reserved_infra_ip(ip.into())
+            {
+                return true;
+            }
+            return !self.recursive && !self.local_subnets_v4.iter().any(|net| net.contains(&ip));
+        }
+        if self.overlay_prefixes_v4.iter().any(|net| net.contains(&ip)) {
+            return false;
+        }
+        let in_local_lan = self.local_subnets_v4.iter().any(|net| net.contains(&ip));
+        self.blocked_prefixes_v4.iter().any(|net| {
+            net.contains(&ip)
+                && (net.prefix_len() == 32 && ts_control::is_valid_self_v4_prefix(*net)
+                    || !in_local_lan)
+        })
+    }
+
+    pub(crate) fn classify_v4(&self, ip: Ipv4Addr, port: u16) -> Option<TunIpHop> {
+        if self.is_blocked_v4(ip) {
+            return None;
+        }
         let addr = SocketAddr::from((ip, port));
         if self.is_overlay_routed_v4(ip) {
-            TunIpHop::Overlay(addr)
+            Some(TunIpHop::Overlay(addr))
         } else {
-            TunIpHop::UnderlayHost(addr)
+            Some(TunIpHop::UnderlayHost(addr))
         }
     }
 }
@@ -1355,8 +1466,44 @@ pub(crate) fn forward_plan(
     upstreams: Vec<UpstreamTarget>,
     recursive: bool,
 ) -> RecursivePlan {
+    let filter_blocked = |targets: Vec<UpstreamTarget>| -> Vec<UpstreamTarget> {
+        targets
+            .into_iter()
+            .filter_map(|target| match target {
+                UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
+                    if is_blocked_unrouted_overlay_v4(
+                        view.peers.as_deref(),
+                        view.accept_routes,
+                        &view.local_subnets_v4,
+                        recursive,
+                        *v4.ip(),
+                    ) {
+                        None
+                    } else {
+                        Some(UpstreamTarget::Udp(SocketAddr::V4(v4)))
+                    }
+                }
+                UpstreamTarget::Doh(mut doh) if !doh.bootstrap_v4.is_empty() => {
+                    doh.bootstrap_v4.retain(|&ip| {
+                        !is_blocked_unrouted_overlay_v4(
+                            view.peers.as_deref(),
+                            view.accept_routes,
+                            &view.local_subnets_v4,
+                            recursive,
+                            ip,
+                        )
+                    });
+                    (!doh.bootstrap_v4.is_empty()).then_some(UpstreamTarget::Doh(doh))
+                }
+                other => Some(other),
+            })
+            .collect()
+    };
     if recursive {
-        recursive_plan(view, upstreams)
+        match recursive_plan(view, upstreams) {
+            RecursivePlan::Doh(doh) => RecursivePlan::Doh(doh),
+            RecursivePlan::Upstreams(list) => RecursivePlan::Upstreams(filter_blocked(list)),
+        }
     } else if view.exit_node_configured && view.exit_node_unsatisfied {
         // `[M-17]`: When an exit node is configured on ANY platform (Linux, macOS, FreeBSD, or
         // userspace) and is currently unsatisfied, block non-recursive split-DNS queries aimed at
@@ -1370,7 +1517,7 @@ pub(crate) fn forward_plan(
                     let ip = *v4.ip();
                     view.local_subnets_v4.iter().any(|net| net.contains(&ip))
                         || view.peers.as_ref().is_some_and(|peers| {
-                            overlay_routed_by_peers_v4(peers, view.accept_routes, ip)
+                            live_overlay_routed_by_peers_v4(peers, view.accept_routes, ip)
                         })
                 }
                 _ => false,
@@ -1378,7 +1525,7 @@ pub(crate) fn forward_plan(
             .collect();
         RecursivePlan::Upstreams(allowed)
     } else {
-        RecursivePlan::Upstreams(upstreams)
+        RecursivePlan::Upstreams(filter_blocked(upstreams))
     }
 }
 
@@ -1506,6 +1653,9 @@ pub(crate) fn tun_forward_plan(
                         let SocketAddr::V4(v4) = addr else {
                             return None;
                         };
+                        if view.is_blocked_unrouted_overlay_v4(*v4.ip(), recursive) {
+                            return None;
+                        }
                         if view.is_overlay_routed_v4(*v4.ip(), recursive) {
                             Some(TunUpstreamHop::Overlay(addr))
                         } else {
@@ -1537,7 +1687,9 @@ pub(crate) fn tun_forward_plan(
                                 .iter()
                                 .filter_map(|&ip| {
                                     let addr = SocketAddr::from((ip, doh.port));
-                                    if !is_valid_upstream_v4(addr, self_v4) {
+                                    if !is_valid_upstream_v4(addr, self_v4)
+                                        || view.is_blocked_unrouted_overlay_v4(ip, recursive)
+                                    {
                                         return None;
                                     }
                                     if view.is_overlay_routed_v4(ip, recursive) {

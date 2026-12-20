@@ -1013,7 +1013,10 @@ mod home_region_hysteresis_tests {
         // Interleaved sweep seq=2 advances past seq=1; late seq=1 RPC cannot double-apply or clobber seq=2.
         assert!(should_apply_measurement_seq(&mut last, 2));
         assert_eq!(last, 2);
-        assert!(!should_apply_measurement_seq(&mut last, 1));
+        assert!(
+            !should_apply_measurement_seq(&mut last, 1),
+            "late sweep seq=1 must not regress seq=2"
+        );
         assert_eq!(last, 2);
     }
 }
@@ -1857,5 +1860,56 @@ mod force_reauth_startup_tests {
             Some(wb_uf_k1)
         );
         assert!(wbuf_auth.is_some());
+    }
+}
+
+#[cfg(test)]
+mod h01_m04_control_clock_tests {
+    use core::time::Duration;
+    use std::time::Instant;
+
+    use super::super::ControlClock;
+
+    #[test]
+    fn control_clock_floors_min_floor_and_reports_accepted_vs_advanced() {
+        let floor = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pre_epoch = chrono::DateTime::from_timestamp(1_000_000_000, 0).unwrap();
+        let mono0 = Instant::now();
+
+        let mut clock = ControlClock::default();
+        clock.set_min_floor(floor);
+        // Unanchored `now_utc` must still floor at `min_floor`.
+        assert!(clock.now_utc(mono0, pre_epoch) >= floor);
+
+        // Below `min_floor`: rejected (`(false, false)`).
+        assert_eq!(
+            clock.observe_with_local(floor - chrono::TimeDelta::seconds(1), floor, mono0),
+            (false, false)
+        );
+        // Initial valid sample: accepted and advances anchor (`(true, true)`).
+        let t1 = floor + chrono::TimeDelta::seconds(10);
+        assert_eq!(clock.observe_with_local(t1, floor, mono0), (true, true));
+        // Keepalive within 1s: accepted without advancing anchor (`(true, false)`).
+        assert_eq!(
+            clock.observe_with_local(
+                t1 + chrono::TimeDelta::milliseconds(500),
+                floor,
+                mono0 + Duration::from_millis(100),
+            ),
+            (true, false)
+        );
+        // Backward regression > 600s: rejected (`(false, false)`).
+        assert_eq!(
+            clock.observe_with_local(
+                t1 - chrono::TimeDelta::seconds(601),
+                floor,
+                mono0 + Duration::from_secs(1),
+            ),
+            (false, false)
+        );
+        // Anchored `now_utc` remains >= `min_floor`.
+        assert!(clock.now_utc(mono0 + Duration::from_secs(1), pre_epoch) >= floor);
     }
 }

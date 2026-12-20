@@ -378,7 +378,6 @@ async fn run_port(
 
     loop {
         let overlay = listener.accept().await?;
-        accepted_flows.fetch_add(1, Ordering::Release);
         let Ok(permit) = inflight.clone().try_acquire_owned() else {
             tracing::warn!(
                 %port,
@@ -408,6 +407,7 @@ async fn run_port(
 
         match dispatch(&handlers, src, dst) {
             Some(conn_handler) => {
+                accepted_flows.fetch_add(1, Ordering::Release);
                 struct LiveGuard(Arc<AtomicUsize>);
                 impl Drop for LiveGuard {
                     fn drop(&mut self) {

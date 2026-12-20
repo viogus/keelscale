@@ -649,12 +649,39 @@ pub(crate) fn is_keel_freebsd_blackhole_route_get_output(
     has_blackhole_flag && gw_matches && is_slash1_mask
 }
 
+/// Dedicated `openresolv` interface key used to keep FreeBSD DNS pinned fail-closed across
+/// exit-node shutdown/rebuild windows without tearing down `keel0` first (`[H-15]`).
+pub(crate) const STANDBY_RESOLVCONF_IF: &str = "keelstandby0";
+
+/// Whether FreeBSD `openresolv` (`/sbin/resolvconf`) is installed and enabled.
+pub fn freebsd_resolvconf_available() -> bool {
+    resolvconf_available()
+}
+
+/// Register or remove the FreeBSD `openresolv` fail-closed standby DNS fragment (`keelstandby0`).
+pub fn set_freebsd_standby_resolvconf(enable: bool) -> Result<(), HostNetError> {
+    if !enable {
+        if Path::new(RESOLVCONF_BIN).is_file() {
+            run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
+        }
+        return Ok(());
+    }
+    if !resolvconf_available() {
+        return Err(HostNetError::Dns(
+            "FreeBSD openresolv unavailable or disabled".to_owned(),
+        ));
+    }
+    let payload = resolvconf_stdin(&[Ipv4Addr::new(100, 100, 100, 100)], &[])?;
+    run_resolvconf_add(STANDBY_RESOLVCONF_IF, true, &payload)
+}
+
 /// Best-effort crash recovery for `keel cleanup-net` on FreeBSD: remove any stale `openresolv`
 /// fragment, prune orphaned `/1` loopback `-blackhole` exit kill-switch routes (`[H-06]`), and
 /// destroy the orphaned `if_tun` clone (caller already validated `valid_tun_cleanup_name`).
 pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
     if Path::new(RESOLVCONF_BIN).is_file() {
         run_resolvconf_del_ignore(if_name);
+        run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
     }
     if Path::new(ROUTE_BIN).is_file() {
         for half in [IPV4_LOW_HALF, IPV4_HIGH_HALF] {
@@ -1128,6 +1155,9 @@ impl HostNet for FreeBsdHostNet {
             if let Some(prev_if) = self.resolvconf_if.take() {
                 run_resolvconf_del_ignore(&prev_if);
             }
+            if Path::new(RESOLVCONF_BIN).is_file() {
+                run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
+            }
             self.resolvconf_handled = !dns.nameservers.is_empty()
                 && !dns.match_domains.is_empty()
                 && resolvconf_available();
@@ -1153,15 +1183,17 @@ impl HostNet for FreeBsdHostNet {
             return Ok(());
         }
 
-        if let Some(prev_if) = self.resolvconf_if.as_deref()
+        // Add the replacement fragment BEFORE deleting `prev_if` or `keelstandby0` so exit-node
+        // transitions never expose a cleartext DNS leak window (`[H-15]`).
+        run_resolvconf_add(&dns.if_name, dns.exit_global_dns, &payload)?;
+        if let Some(prev_if) = self.resolvconf_if.replace(dns.if_name.clone())
             && prev_if != dns.if_name
         {
-            run_resolvconf_del_ignore(prev_if);
-            self.resolvconf_if = None;
+            run_resolvconf_del_ignore(&prev_if);
         }
-
-        run_resolvconf_add(&dns.if_name, dns.exit_global_dns, &payload)?;
-        self.resolvconf_if = Some(dns.if_name.clone());
+        if dns.if_name != STANDBY_RESOLVCONF_IF {
+            run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
+        }
         self.resolvconf_handled = true;
         Ok(())
     }
@@ -1190,6 +1222,9 @@ impl HostNet for FreeBsdHostNet {
         self.resolvconf_handled = false;
         if let Some(prev_if) = self.resolvconf_if.take() {
             run_resolvconf_del_ignore(&prev_if);
+        }
+        if Path::new(RESOLVCONF_BIN).is_file() {
+            run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
         }
         for &entry in &self.installed_routes_v6 {
             run_route_del_v6_ignore(&self.if_name, entry);
@@ -1607,5 +1642,10 @@ mod tests {
                 .iter()
                 .all(|r| r.target == RouteTarget::Blackhole)
         );
+    }
+
+    #[test]
+    fn h15_standby_resolvconf_if_is_valid() {
+        assert!(valid_if_name(STANDBY_RESOLVCONF_IF));
     }
 }

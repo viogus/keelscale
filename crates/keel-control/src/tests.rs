@@ -1866,7 +1866,7 @@ async fn evicting_stage_pool_and_per_machine_quota_resist_distributed_unauth_and
             .expect("within hard_max_inflight");
         let (tx, rx) = watch::channel(false);
         m_rxs.push(rx);
-        m_guards.push(res.activate(tx));
+        m_guards.push(res.activate(super::state::PreflightAuth::Dynamic, tx));
     }
     assert!(
         *m_rxs[0].borrow(),

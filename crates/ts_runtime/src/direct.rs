@@ -281,6 +281,12 @@ pub struct DirectManager {
     /// [`should_do_periodic_restun`]). An `AtomicBool` rather than a bus message or an actor `ask`
     /// because the reader is a plain task and the value is one independent bit.
     force_background_stun: Arc<AtomicBool>,
+    /// Becomes `true` only after a **live** (non-cached) `StateUpdate` containing `SelfNode`
+    /// arrives from control (`[H-09]`), suppressing unsolicited UDP/STUN/portmap/advertisement
+    /// activity until live control knobs (especially `only-tcp-443`) are known.
+    live_self_node_seen: Arc<AtomicBool>,
+    /// Wakes [`run_advertiser`] immediately when the first live `SelfNode` unlocks advertising.
+    adv_wake: Arc<tokio::sync::Notify>,
     /// Which peers have had traffic lately (`Env::peer_activity`). Read by the
     /// [`run_discovery_on_traffic`] task; held here so departed peers can be pruned from it on each
     /// netmap.
@@ -534,7 +540,7 @@ impl DirectManager {
     /// re-ping) and [`re_stun`](Self::re_stun) (on its own, no rebind), so the gate + server fetch +
     /// per-server fan-out live in one place.
     async fn stun_sweep_once(&self, sock: &MagicSock) {
-        if sock.only_tcp_443() {
+        if !self.live_self_node_seen.load(Ordering::Acquire) || sock.only_tcp_443() {
             return;
         }
         if stun_probe_should_run(&self.peer_db) {
@@ -1324,6 +1330,7 @@ async fn run_stun_prober(
     stun_cursor: Arc<Mutex<usize>>,
     activity: DatapathActivity,
     force_background_stun: Arc<AtomicBool>,
+    live_self_node_seen: Arc<AtomicBool>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // Re-randomize the delay every cycle (Go re-arms `periodicReSTUNTimer` with a fresh
@@ -1341,7 +1348,8 @@ async fn run_stun_prober(
                 // [`should_do_periodic_restun`]). On-wire-equivalent to Go stopping its periodic
                 // timer, and auto-resumes with no netmap change the moment a peer appears or
                 // traffic returns.
-                if sock.only_tcp_443()
+                if !live_self_node_seen.load(Ordering::Acquire)
+                    || sock.only_tcp_443()
                     || !should_do_periodic_restun(&peer_db, &activity, &force_background_stun)
                 {
                     continue;
@@ -1564,6 +1572,8 @@ fn stun_probe_window(
 async fn run_advertiser<F, Fut>(
     sock: Arc<MagicSock>,
     mut port_map_rx: tokio::sync::watch::Receiver<Option<ts_control::PortMapFacets>>,
+    live_self_node_seen: Arc<AtomicBool>,
+    adv_wake: Arc<tokio::sync::Notify>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     publish: F,
 ) where
@@ -1578,11 +1588,15 @@ async fn run_advertiser<F, Fut>(
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
+            _ = adv_wake.notified() => {}
             _ = interval.tick() => {}
             r = port_map_rx.changed(), if port_map_open => {
                 // The driver is gone (port mapper off or stopped): keep the tick only.
                 port_map_open = r.is_ok();
             }
+        }
+        if !live_self_node_seen.load(Ordering::Acquire) {
+            continue;
         }
         let adv = EndpointAdvertisement::current(&sock, *port_map_rx.borrow_and_update());
         if last.as_ref() == Some(&adv) {
@@ -1711,6 +1725,7 @@ async fn send_call_me_maybe(
 async fn run_call_me_maybe(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
+    live_self_node_seen: Arc<AtomicBool>,
     relay: impl DiscoRelay,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1723,7 +1738,8 @@ async fn run_call_me_maybe(
             _ = interval.tick() => {
                 // Skip direct DERP `CallMeMaybe` endpoint advertisements when `relay-only`
                 // forbids direct UDP paths or before we have a reflexive/port-mapped candidate.
-                if sock.only_tcp_443()
+                if !live_self_node_seen.load(Ordering::Acquire)
+                    || sock.only_tcp_443()
                     || !sock.path_policy().allows_direct()
                     || !have_reflexive(&sock)
                 {
@@ -1796,6 +1812,7 @@ async fn run_discovery_on_traffic(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     activity: PeerActivity,
+    live_self_node_seen: Arc<AtomicBool>,
     relay: impl DiscoRelay,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1804,6 +1821,9 @@ async fn run_discovery_on_traffic(
             _ = shutdown.changed() => break,
             batch = activity.next_batch() => batch,
         };
+        if !live_self_node_seen.load(Ordering::Acquire) || sock.only_tcp_443() {
+            continue;
+        }
         for peer in batch.active {
             discover_on_traffic(&sock, &peer_db, &relay, peer).await;
         }
@@ -1937,6 +1957,8 @@ impl Actor for DirectManager {
         // Off until control says otherwise: the attribute is a debugging escape hatch, and its
         // absence is the quiet (idle-stops-the-sweep) default.
         let force_background_stun = Arc::new(AtomicBool::new(false));
+        let live_self_node_seen = Arc::new(AtomicBool::new(false));
+        let adv_wake = Arc::new(tokio::sync::Notify::new());
         // One rotation shared by the periodic prober task and the actor's on-demand sweeps, so the
         // two advance through the derp map's STUN servers together instead of each restarting at
         // the head (see `probe_stun_servers_once`).
@@ -1958,7 +1980,11 @@ impl Actor for DirectManager {
         ));
 
         let verifier_db = peer_db.clone();
+        let verifier_live = live_self_node_seen.clone();
         let binding_verifier: BindingVerifier = Arc::new(move |disco, claimed_node_key| {
+            if !verifier_live.load(Ordering::Acquire) {
+                return false;
+            }
             verify_binding(&verifier_db, &observed_tx, disco, claimed_node_key)
         });
 
@@ -2019,6 +2045,8 @@ impl Actor for DirectManager {
                     multiderp,
                     stun_cursor,
                     force_background_stun,
+                    live_self_node_seen,
+                    adv_wake,
                     peer_activity: env.peer_activity.clone(),
                     self_node,
                     cap_grants_rx: env.cap_grants_rx.clone(),
@@ -2080,13 +2108,12 @@ impl Actor for DirectManager {
         // The port mapper's facets for the advertiser. Without a port mapper the sender is
         // dropped here and the advertiser keeps its tick only (facets stay `None`).
         let (port_map_tx, port_map_rx) = tokio::sync::watch::channel(None);
-        if let Ok(mut slot) = env.latest_endpoints.lock() {
-            *slot = Some(EndpointAdvertisement::current(&sock, None));
-        }
         let advertiser_env = env.clone();
         tasks.spawn(run_advertiser(
             sock.clone(),
             port_map_rx,
+            live_self_node_seen.clone(),
+            adv_wake.clone(),
             env.shutdown.clone(),
             move |adv| {
                 let env = advertiser_env.clone();
@@ -2111,6 +2138,7 @@ impl Actor for DirectManager {
             stun_cursor.clone(),
             env.datapath_activity.clone(),
             force_background_stun.clone(),
+            live_self_node_seen.clone(),
             env.shutdown.clone(),
         ));
 
@@ -2132,6 +2160,7 @@ impl Actor for DirectManager {
             sock.clone(),
             peer_db.clone(),
             env.peer_activity.clone(),
+            live_self_node_seen.clone(),
             multiderp.clone(),
             env.shutdown.clone(),
         ));
@@ -2143,6 +2172,7 @@ impl Actor for DirectManager {
             sock.clone(),
             peer_db.clone(),
             self_node.clone(),
+            live_self_node_seen.clone(),
             env.cap_grants_rx.clone(),
             env.exit_node_rx.clone(),
             multiderp.clone(),
@@ -2151,6 +2181,7 @@ impl Actor for DirectManager {
         tasks.spawn(run_call_me_maybe(
             sock.clone(),
             peer_db.clone(),
+            live_self_node_seen.clone(),
             multiderp,
             env.shutdown.clone(),
         ));
@@ -2193,6 +2224,8 @@ impl Actor for DirectManager {
             multiderp: multiderp_for_field,
             stun_cursor,
             force_background_stun,
+            live_self_node_seen,
+            adv_wake,
             peer_activity: env.peer_activity.clone(),
             self_node,
             cap_grants_rx: env.cap_grants_rx.clone(),
@@ -2205,79 +2238,76 @@ impl Actor for DirectManager {
     }
 }
 
-/// A peer whose *active* disco key changed between two consecutive peer-db snapshots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DiscoKeyRotation {
-    node_key: NodePublicKey,
-    previous: DiscoPublicKey,
-    current: DiscoPublicKey,
-}
+async fn reconcile_peer_db_to_sock(
+    sock: &MagicSock,
+    silent_disco: bool,
+    previous: Option<&PeerDb>,
+    current: &PeerDb,
+) {
+    sock.set_silent_disco(silent_disco);
 
-/// The peers whose active disco key changed from `previous` to `current`.
-///
-/// The active key is decided in `peer_tracker` — control's netmap key, a TSMP-advertised one, or
-/// whichever of the two `EndpointDisco` holds active — and reaches this actor only as the resolved
-/// `Node::disco_key` on the published snapshot. Diffing two consecutive snapshots therefore catches
-/// every transition, whatever decided it, without a second channel that each new decision site would
-/// have to remember to use. Snapshots arrive in order through this actor's mailbox, so the previous
-/// one is exactly the state the magicsock was last reconciled against.
-///
-/// Only a genuine rotation is reported — a peer that had a key and now has a *different* one:
-///
-/// - Nodes are matched by **node key**, mirroring Go's peer map. A peer that rotated its node key is
-///   a new endpoint upstream, and gets no path state carried over here either.
-/// - Acquiring a first disco key (`None` -> `Some`) is not a rotation: there is no path state
-///   established under an earlier key, and any state that does exist under the new key was
-///   confirmed under that key by an inbound ping, so invalidating it would drop a good path.
-/// - Losing a key (`Some` -> `None`) is not one either: with no active key the peer has no path
-///   state to carry, and `MagicSock::retain_peers` drops the old entry on this same update.
-fn disco_key_rotations(previous: Option<&PeerDb>, current: &PeerDb) -> Vec<DiscoKeyRotation> {
-    let Some(previous) = previous else {
-        // First snapshot: nothing was reconciled before it, so nothing can have rotated.
-        return Vec::new();
-    };
+    let rotations = disco_observer::disco_key_rotations(previous, current);
+    let mut needs_probe = Vec::new();
+    for rotation in rotations {
+        tracing::info!(
+            node_key = %rotation.node_key,
+            previous = %rotation.previous,
+            current = %rotation.current,
+            "peer disco key changed; dropping the direct path built under the old key",
+        );
+        if sock.changed_active_disco(&rotation.previous, &rotation.current) {
+            needs_probe.push(rotation.current);
+        }
+    }
 
-    current
-        .peers()
-        .values()
-        .filter_map(|node| {
-            let current_key = node.disco_key?;
-            let (_, was) = previous.get(&node.node_key)?;
-            let previous_key = was.disco_key?;
-            (previous_key != current_key).then_some(DiscoKeyRotation {
-                node_key: node.node_key,
-                previous: previous_key,
-                current: current_key,
-            })
-        })
-        .collect()
+    let mut live = HashSet::new();
+    for (peer_id, node) in current.peers() {
+        if node.expired || node.unsigned_peer_api_only {
+            continue;
+        }
+        let Some(disco) = node.disco_key else {
+            continue;
+        };
+        live.insert(disco);
+        sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied());
+        sock.set_peer_inactive_disco(disco, current.inactive_disco_key(*peer_id));
+    }
+    sock.retain_peers(&live);
+
+    let pings = disco_observer::reprobe_rotated_peers(sock, &needs_probe).await;
+    if pings > 0 {
+        tracing::debug!(
+            pings,
+            peers = needs_probe.len(),
+            "re-probing rotated peers now rather than on the next pinger tick",
+        );
+    }
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
     type Reply = ();
 
-    /// Track the two node attributes control aims at this node's UDP underlay, both refreshed from
-    /// `nm.SelfNode`'s cap map on every netmap exactly as Go refreshes its `controlknobs.Knobs`:
-    ///
-    /// * `debug-always-stun` (Go `Knobs.ForceBackgroundSTUN`) — the only override on the periodic
-    ///   STUN sweep's idle stop condition.
-    /// * `only-tcp-443` (Go `Knobs.OnlyTCP443`, pushed to magicsock by `ipn/ipnlocal`'s
-    ///   `b.MagicConn().SetOnlyTCP443`) — this network alarms on anything that is not TCP/443, so
-    ///   the socket must stop emitting UDP altogether and every peer rides DERP. Pushed onto the
-    ///   [`MagicSock`] here because that is the chokepoint the refusal lives at; when the underlay
-    ///   bind failed (`sock == None`) the node is already DERP-only and there is nothing to silence.
-    ///
-    /// A response that carries no self node leaves both flags alone rather than clearing them:
-    /// control sends field-level and peer-only updates on the same stream, and reading "this
-    /// response had no self node" as "control withdrew the attribute" would silently flip a knob off
-    /// mid-session — for `only-tcp-443` that would put UDP back on a network that alarms on it. A
-    /// response that *does* restate the self node without the attribute is control withdrawing it,
-    /// and UDP resumes with no restart (Go's `SetOnlyTCP443` is live too).
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if msg.from_cache {
+            // Fail-closed only on cached cold-start snapshots: latch `only-tcp-443` if present,
+            // never lift it and never unlock active UDP/STUN/portmap/advertiser traffic (`[H-09]`).
+            if msg.node.as_ref().is_some_and(|n| n.only_tcp_443()) {
+                if let Some(sock) = self.sock.as_deref() {
+                    sock.set_only_tcp_443(true);
+                }
+                #[cfg(feature = "portmapper")]
+                if let Some(pm) = &self.portmap {
+                    pm.set_only_tcp_443(true);
+                    pm.mark_ready_and_kick(false);
+                }
+            }
+            return;
+        }
+
         if let Some(node) = msg.node.as_ref() {
             *poisoned_write(&self.self_node) = Some(node.clone());
         }
@@ -2286,14 +2316,29 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
             &self.force_background_stun,
             self.sock.as_deref(),
         );
-        // `only-tcp-443` stops the port mapper's LAN sends too, synchronously and deletes
-        // included. Go passes `onlyTCP443` as the portmapper's disable-all knob, which blocks
-        // only new creates and probes: Go keeps advertising the cached mapping and still releases
-        // it on Close.
         #[cfg(feature = "portmapper")]
         if let (Some(node), Some(pm)) = (msg.node.as_ref(), &self.portmap) {
             pm.set_only_tcp_443(node.only_tcp_443());
             pm.mark_ready_and_kick(!node.only_tcp_443());
+        }
+
+        if let Some(node) = msg.node.as_ref()
+            && !self.live_self_node_seen.swap(true, Ordering::AcqRel)
+        {
+            if !node.only_tcp_443() {
+                self.adv_wake.notify_one();
+            }
+            let cached_db = poisoned_read(&self.peer_db).clone();
+            if let (Some(sock), Some(db)) = (self.sock.as_ref(), cached_db.as_deref()) {
+                reconcile_peer_db_to_sock(sock, node.silent_disco(), None, db).await;
+            }
+            #[cfg(feature = "portmapper")]
+            if !node.only_tcp_443()
+                && stun_probe_should_run(&self.peer_db)
+                && let Some(pm) = &self.portmap
+            {
+                pm.kick();
+            }
         }
     }
 }
@@ -2331,119 +2376,15 @@ fn apply_self_node_knobs(
     }
 }
 
-/// Disco-ping every candidate of each peer left without a confirmed path by a disco-key
-/// rotation, now rather than on the next pinger tick. Returns the number of pings that left the
-/// socket (the caller logs it; the count is what the test asserts on).
-///
-/// This is what keeps a rotation cheap. `PeerPaths::invalidate_disco_path` drops the trust window,
-/// so `MagicSock::best_addr` reports no direct path and the route updater relays the peer over DERP
-/// until a fresh pong lands. Upstream covers that gap differently — `addrForSendLocked`
-/// (`wgengine/magicsock/endpoint.go`) returns the retained-but-untrusted `bestAddr` *and* the DERP
-/// address, so a packet goes over both while the path is re-confirmed — which this tree cannot do:
-/// the dataplane routes each peer through exactly one underlay transport
-/// (`route_updater::overlay_direct`). What it can do is make the re-confirmation prompt. Without
-/// this, nothing re-probes a rotated peer until the next `PING_INTERVAL` tick, so the detour is
-/// up to a ping interval *plus* the round trip; with it, the pong is in flight before the netmap
-/// handler returns.
-///
-/// It is the same event-driven trigger a `CallMeMaybe` gets, for the same reason: an event has just
-/// told us this peer's path must be re-established now. For a peer whose state was carried over,
-/// what it borrows from that trigger is the *immediacy*, not the floor bypass —
-/// `invalidate_disco_path` has already cleared every `last_ping`, so nothing is floored. For a peer
-/// that reached us under its new key first, nothing cleared those stamps and the bypass does the
-/// work, exactly as it does for a `CallMeMaybe`. Rotations are rare and the fan-out is bounded by
-/// the peer's candidate set, so the pings stay well inside a stock client's disco volume.
-///
-/// A send failure is logged and skipped, never retried here: the periodic pinger is still running
-/// and will re-probe the peer on its own cadence, so a transient socket error costs the prompt
-/// re-confirmation, not the path.
-async fn reprobe_rotated_peers(sock: &MagicSock, rotated: &[DiscoPublicKey]) -> usize {
-    let mut sent = 0;
-    for peer in rotated {
-        match sock.send_pings_to_peer_now(peer).await {
-            Ok(n) => sent += n,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "re-probing a peer whose disco key changed; it stays on DERP until the \
-                     periodic pinger re-confirms a path",
-                );
-            }
-        }
-    }
-    sent
-}
-
 impl Message<Arc<PeerState>> for DirectManager {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
-        // Reconcile, don't just add: control is authoritative for each peer's underlay endpoints,
-        // so an address it stops advertising must be pruned (otherwise a revoked/reassigned addr
-        // stays a ping candidate forever and could be re-confirmed as a direct path). Peers that
-        // leave the netmap entirely are dropped so both path and attribution maps stay bounded.
-        //
-        // When the underlay bind failed at startup (`sock == None`) we're inert/DERP-only: there is
-        // no socket to reconcile endpoints against, so skip it. We still keep `peer_db` current for
-        // any other consumers and so the manager recovers no worse than the route-updater's
-        // DERP-only path.
-        if let Some(sock) = self.sock.as_ref() {
-            // Control's `silent-disco` attribute, off the self node this snapshot was built from.
-            // Pushed BEFORE the reconcile below so a peer whose path state is created by that
-            // reconcile is created already silent, rather than heartbeating until the next netmap.
-            // This is Go's ordering too: `updateNetmapLocked` carries `debugFlagsLocked()` into the
-            // `updateFromNode` that creates or refreshes each endpoint.
-            sock.set_silent_disco(msg.silent_disco);
-
-            // A peer whose active disco key changed keeps its path state, minus the trust window —
-            // Go `endpoint.changedActiveDiscoLocked`. This must run BEFORE the reconcile and prune
-            // below: those are keyed by the peer's *current* disco key, so the old key's entry would
-            // otherwise be deleted whole by `retain_peers` and the peer would have to rediscover
-            // every endpoint from scratch. See `disco_key_rotations` for why the previous snapshot
-            // is the signal.
-            let rotations = {
-                let previous = poisoned_read(&self.peer_db);
-                disco_key_rotations(previous.as_deref(), &msg.peers)
-            };
-            let mut needs_probe = Vec::new();
-            for rotation in rotations {
-                tracing::info!(
-                    node_key = %rotation.node_key,
-                    previous = %rotation.previous,
-                    current = %rotation.current,
-                    "peer disco key changed; dropping the direct path built under the old key",
-                );
-                if sock.changed_active_disco(&rotation.previous, &rotation.current) {
-                    needs_probe.push(rotation.current);
-                }
-            }
-
-            let mut live = HashSet::new();
-            for (peer_id, node) in msg.peers.peers() {
-                if node.expired || node.unsigned_peer_api_only {
-                    continue;
-                }
-                let Some(disco) = node.disco_key else {
-                    continue;
-                };
-                live.insert(disco);
-                sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied());
-                sock.set_peer_inactive_disco(disco, msg.peers.inactive_disco_key(*peer_id));
-            }
-            sock.retain_peers(&live);
-
-            // Re-probe every peer left without a confirmed path, now rather than on the next
-            // periodic tick. Deliberately AFTER the reconcile above so the probe targets the
-            // candidate set control just authorized: an endpoint this snapshot revoked is already
-            // pruned and is not pinged, and one it just added is.
-            let pings = reprobe_rotated_peers(sock, &needs_probe).await;
-            if pings > 0 {
-                tracing::debug!(
-                    pings,
-                    peers = needs_probe.len(),
-                    "re-probing rotated peers now rather than on the next pinger tick",
-                );
-            }
+        let live_self = self.live_self_node_seen.load(Ordering::Acquire);
+        if live_self && let Some(sock) = self.sock.as_ref() {
+            let previous = poisoned_read(&self.peer_db).clone();
+            reconcile_peer_db_to_sock(sock, msg.silent_disco, previous.as_deref(), &msg.peers)
+                .await;
         }
 
         // Forget the traffic record of peers that left the netmap.
@@ -2469,16 +2410,20 @@ impl Message<Arc<PeerState>> for DirectManager {
         }
         // The first peer is a reason to (re)establish the port mapping now.
         #[cfg(feature = "portmapper")]
-        if !had_peers
+        if live_self
+            && !had_peers
             && stun_probe_should_run(&self.peer_db)
             && let Some(pm) = &self.portmap
         {
             pm.kick();
         }
         #[cfg(not(feature = "portmapper"))]
-        let _ = had_peers;
+        let _ = (had_peers, live_self);
     }
 }
+
+#[cfg(test)]
+use disco_observer::{DiscoKeyRotation, disco_key_rotations, reprobe_rotated_peers};
 
 #[cfg(test)]
 mod tests;

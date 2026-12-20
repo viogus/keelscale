@@ -3346,3 +3346,25 @@ fn h06_m06_replay_with_mutated_sender_id_and_throttled_replay_budget() {
         "mutated sender_id replay must be dropped before charging replay_init"
     );
 }
+
+#[test]
+fn h05_cookie_replies_capped_per_batch_under_load() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+    // Put responder under load by priming 48 distinct initiations into a single recv_from batch.
+    let mut batch = Vec::with_capacity(48);
+    for _ in 0..48 {
+        a_ep.peers.get_mut(&a_peer).unwrap().handshake = Handshake::none();
+        let init = first_initiation(&mut a_ep, a_peer);
+        batch.push(init[0].clone());
+    }
+    let out = b_ep.recv_from(Some(b_peer), batch);
+    let replies = out.to_peers.get(&b_peer).map_or(0, Vec::len);
+    assert!(
+        replies <= super::MAX_COOKIE_REPLIES_PER_RECV_BATCH,
+        "CookieReply burst ({replies}) exceeded MAX_COOKIE_REPLIES_PER_RECV_BATCH ({})",
+        super::MAX_COOKIE_REPLIES_PER_RECV_BATCH
+    );
+}

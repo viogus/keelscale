@@ -1857,8 +1857,6 @@ fn m01_l02_m02_wire_bounds_fec0_rejected_and_reap_sync_bumps_revision() {
 
 #[test]
 fn h04_l01_m01_m03_machine_limiter_tier_pin_sentinel_and_stage_pool_s48() {
-    use super::server::MachineSessionLimiter;
-
     // [M-01] `sync_authorized_keys_file` writes explicit empty-allowlist sentinel.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1881,14 +1879,20 @@ fn h04_l01_m01_m03_machine_limiter_tier_pin_sentinel_and_stage_pool_s48() {
     drop(fs::remove_dir_all(&dir));
 
     // [H-04] `evict_unauthorized`, dynamic body inflight retention across guard drops, and dwell cancellation.
-    let limiter = Arc::new(MachineSessionLimiter::new(2, 4));
+    let limiter = Arc::new(super::admission::MachineSessionLimiter::new(2, 4));
     let mk_a = ts_keys::MachinePrivateKey::random().public_key();
     let mk_b = ts_keys::MachinePrivateKey::random().public_key();
     let (tx_a, rx_a) = watch::channel(false);
     let (tx_b, rx_b) = watch::channel(false);
-    let guard_a = limiter.try_reserve(mk_a).unwrap().activate(tx_a);
-    let guard_b = limiter.try_reserve(mk_b).unwrap().activate(tx_b);
-    let evicted = limiter.evict_unauthorized(|mk| *mk == mk_b);
+    let guard_a = limiter
+        .try_reserve(mk_a)
+        .unwrap()
+        .activate(super::state::PreflightAuth::Dynamic, tx_a);
+    let guard_b = limiter
+        .try_reserve(mk_b)
+        .unwrap()
+        .activate(super::state::PreflightAuth::Dynamic, tx_b);
+    let evicted = limiter.evict_unauthorized(|mk, _tier| *mk == mk_b);
     assert_eq!(evicted, 1);
     assert!(*rx_a.borrow());
     assert!(!*rx_b.borrow());
@@ -1906,7 +1910,10 @@ fn h04_l01_m01_m03_machine_limiter_tier_pin_sentinel_and_stage_pool_s48() {
     limiter.release_dynamic_body_slot(&mk_b);
 
     let (tx_d, rx_d) = watch::channel(false);
-    let guard_d = limiter.try_reserve(mk_b).unwrap().activate(tx_d);
+    let guard_d = limiter
+        .try_reserve(mk_b)
+        .unwrap()
+        .activate(super::state::PreflightAuth::Dynamic, tx_d);
     for _ in 0..9 {
         limiter.record_dynamic_body_dwell(&mk_b, Duration::from_millis(500));
     }
@@ -1954,4 +1961,40 @@ fn h04_l01_m01_m03_machine_limiter_tier_pin_sentinel_and_stage_pool_s48() {
         .is_none(),
         "distinct /64 inside the same /48 must be capped by MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48"
     );
+}
+
+#[test]
+fn h04_short_dynamic_dwell_charges_and_idle_buckets_stay_bounded() {
+    let limiter = Arc::new(super::admission::MachineSessionLimiter::new(2, 4));
+    let mk = ts_keys::MachinePrivateKey::random().public_key();
+    let (tx, rx) = watch::channel(false);
+    let guard = limiter
+        .try_reserve(mk)
+        .unwrap()
+        .activate(super::state::PreflightAuth::Dynamic, tx);
+
+    // `[H-04]`: sub-250ms dwell requests must still consume >= 1ms each (no zero-cost bypass).
+    for _ in 0..4_500 {
+        limiter.record_dynamic_body_dwell(&mk, Duration::from_millis(1));
+    }
+    assert!(
+        *rx.borrow(),
+        "repeated short dynamic dwells must exhaust 4000ms dwell budget"
+    );
+    drop(guard);
+
+    // Idle dwell table stays bounded by `MAX_IDLE_DWELL_ENTRIES`.
+    for i in 0..(super::admission::MAX_IDLE_DWELL_ENTRIES + 64) {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let m = ts_keys::MachinePublicKey::from(bytes);
+        let (t, _r) = watch::channel(false);
+        let g = limiter
+            .try_reserve(m)
+            .unwrap()
+            .activate(super::state::PreflightAuth::Dynamic, t);
+        limiter.record_dynamic_body_dwell(&m, Duration::from_millis(10));
+        drop(g);
+    }
+    assert!(limiter.tracked_machine_count() <= super::admission::MAX_IDLE_DWELL_ENTRIES + 1);
 }

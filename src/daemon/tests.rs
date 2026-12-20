@@ -1264,3 +1264,62 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn m08_l02_h13_socket_lock_inode_unlink_liveness_empty_parent_and_sip_var_run() {
+    use crate::daemon_socket::{
+        SocketLiveness, acquire_socket_lock, bind_unix_socket_with_inode,
+        probe_unix_socket_liveness, unlink_socket_if_inode_matches,
+    };
+
+    // `[L-02]`: bare relative socket name without parent directory must be rejected.
+    let err = ensure_socket_available(Path::new("keelscaled.sock"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("parent directory"), "got: {err}");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ks_m08_{}_{}", std::process::id(), nanos % 10_000));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = dir.join("keel.sock");
+
+    // `[M-08]`: exclusive flock rejects concurrent second acquisition.
+    let lock1 = acquire_socket_lock(&sock).unwrap();
+    assert!(acquire_socket_lock(&sock).is_err());
+
+    let (listener, inode) = bind_unix_socket_with_inode(&sock).unwrap();
+    assert!(matches!(
+        probe_unix_socket_liveness(&sock),
+        SocketLiveness::Active
+    ));
+
+    // Replacing the socket with a different inode must prevent unlink from deleting the newcomer.
+    std::fs::remove_file(&sock).unwrap();
+    let (listener2, inode2) = bind_unix_socket_with_inode(&sock).unwrap();
+    assert_ne!(inode, inode2);
+    unlink_socket_if_inode_matches(&sock, inode);
+    assert!(sock.exists(), "mismatched inode must not be unlinked");
+    unlink_socket_if_inode_matches(&sock, inode2);
+    assert!(!sock.exists(), "matching inode must be unlinked");
+
+    drop(listener2);
+    drop(listener);
+    assert!(matches!(
+        probe_unix_socket_liveness(&sock),
+        SocketLiveness::StaleOrAbsent
+    ));
+    drop(lock1);
+    drop(std::fs::remove_dir_all(&dir));
+
+    // `[H-13]`: macOS SIP `/var/run` and `/private/var/run` (root:daemon 0775) allowed on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        crate::state::check_no_symlink_ancestors(Path::new("/var/run")).unwrap();
+        crate::state::check_no_symlink_ancestors(Path::new("/private/var/run")).unwrap();
+    }
+}

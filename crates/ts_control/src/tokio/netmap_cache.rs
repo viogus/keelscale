@@ -294,6 +294,7 @@ impl NetmapCache {
         update.seq = 0;
         update.ping = None;
         update.control_time = None;
+        update.from_cache = true;
         if let Some(url) = control_url {
             super::client::sanitize_state_update_for_control_url(&mut update, url);
         }
@@ -321,12 +322,17 @@ impl NetmapCache {
             return;
         }
         let body = format!("{}\n", ct.timestamp());
+        let unique_id = {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        };
+        let unique_tmp = format!(
+            "{MAX_CONTROL_TIME_TMP_FILE}.{}.{unique_id}",
+            std::process::id()
+        );
         if let Err(e) = self
-            .store_entry(
-                MAX_CONTROL_TIME_FILE,
-                MAX_CONTROL_TIME_TMP_FILE,
-                body.as_bytes(),
-            )
+            .store_entry(MAX_CONTROL_TIME_FILE, &unique_tmp, body.as_bytes())
             .await
         {
             tracing::warn!(error = %e, "persisting monotonic ControlTime watermark");

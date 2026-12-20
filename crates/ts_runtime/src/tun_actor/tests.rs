@@ -1838,6 +1838,7 @@ fn dns_update(resolvers: Vec<ts_control::DnsResolver>) -> ts_control::StateUpdat
         display_messages: Default::default(),
         packetfilter_overflow: false,
         cap_grants_overflow: false,
+        ..Default::default()
     }
 }
 
@@ -2847,7 +2848,6 @@ fn tun_forward_plan_classifies_vpc_cgnat_underlay_and_peer_or_exit_overlay() {
             TunUpstreamHop::UnderlayHost("192.168.99.1:53".parse().unwrap()),
             TunUpstreamHop::UnderlayHost("192.168.10.1:53".parse().unwrap()),
             TunUpstreamHop::Overlay("100.64.0.9:53".parse().unwrap()),
-            TunUpstreamHop::Overlay("100.64.0.11:53".parse().unwrap()),
             TunUpstreamHop::Overlay("192.168.20.53:53".parse().unwrap()),
         ])
     );
@@ -2872,7 +2872,6 @@ fn tun_forward_plan_classifies_vpc_cgnat_underlay_and_peer_or_exit_overlay() {
             TunUpstreamHop::Overlay("192.168.99.1:53".parse().unwrap()),
             TunUpstreamHop::Overlay("192.168.10.1:53".parse().unwrap()),
             TunUpstreamHop::Overlay("100.64.0.9:53".parse().unwrap()),
-            TunUpstreamHop::Overlay("100.64.0.11:53".parse().unwrap()),
             TunUpstreamHop::Overlay("192.168.20.53:53".parse().unwrap()),
         ])
     );

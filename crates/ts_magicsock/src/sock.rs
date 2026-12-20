@@ -312,11 +312,10 @@ pub struct MagicSock {
     relay_paths: Arc<Mutex<RelayPaths>>,
     /// Bounded recent `(sender, tx_id)` ring for inbound DISCO Pings to drop spoofed/captured
     /// Ping replays before emitting a Pong.
-    /// Bounded per-peer ring of recently accepted ping txids (anti-replay without cross-peer eviction, `[H-07]`).
-    recent_ping_txids: Mutex<HashMap<DiscoPublicKey, (VecDeque<disco::TxId>, Instant)>>,
-    /// Per-sender recent 24-byte Disco box-nonce ring dropping replays before debiting `32/s` (`[H-08]`).
-    #[allow(clippy::type_complexity)]
-    recent_disco_nonces: Mutex<HashMap<DiscoPublicKey, (VecDeque<[u8; 24]>, Instant)>>,
+    /// Two-generation time-windowed per-peer ping txid deduplication (`[H-06]`).
+    recent_ping_txids: Mutex<HashMap<DiscoPublicKey, relay_disco::TimedReplaySet<disco::TxId>>>,
+    /// Two-generation time-windowed per-sender 24-byte Disco box-nonce deduplication (`[H-06]`).
+    recent_disco_nonces: Mutex<HashMap<DiscoPublicKey, relay_disco::TimedReplaySet<[u8; 24]>>>,
     /// Per-peer `(peer, signal_kind)` millitoken rate-limit buckets throttling inbound DERP
     /// `CallMeMaybe` forced ping sweeps and `CallMeMaybeVia` bind fan-out bursts.
     derp_signal_buckets: Mutex<HashMap<(DiscoPublicKey, u8), (u32, Instant)>>,
@@ -776,7 +775,7 @@ impl MagicSock {
     /// Whether control has put this node in TCP-443-only mode — see
     /// [`set_only_tcp_443`](Self::set_only_tcp_443).
     pub fn only_tcp_443(&self) -> bool {
-        self.only_tcp_443.load(Ordering::Relaxed)
+        self.only_tcp_443.load(Ordering::Acquire)
     }
 
     /// Tell this socket whether control has put the node in TCP-443-only mode (the `only-tcp-443`
@@ -787,12 +786,13 @@ impl MagicSock {
     /// Idempotent; a real change is logged once at `info` because it takes the whole node off the
     /// direct datapath and onto DERP, which an operator reading latency numbers needs to see.
     pub fn set_only_tcp_443(&self, on: bool) {
-        if self.only_tcp_443.swap(on, Ordering::Relaxed) != on {
+        if self.only_tcp_443.swap(on, Ordering::Release) != on {
             tracing::info!(
                 only_tcp_443 = on,
                 "control changed TCP-443-only mode; UDP sends from the underlay socket are \
                  refused while it is on and every peer rides DERP",
             );
+            self.path_confirmed_notify.notify_one();
         }
         if on {
             self.clear_udp_state_for_only_tcp_443();
@@ -1372,6 +1372,9 @@ impl MagicSock {
     /// Install (or with `None`, clear) the port-mapped endpoint and the instant its local trust
     /// ends. The runtime's port-mapper driver calls this on every mapping change.
     pub fn set_portmapped(&self, mapping: Option<(SocketAddr, Instant)>) {
+        if self.only_tcp_443() && mapping.is_some() {
+            return;
+        }
         *lock(&self.portmapped) = mapping;
     }
 
@@ -1454,46 +1457,6 @@ impl MagicSock {
         }
     }
 
-    /// Note that an authenticated WireGuard datagram for `peer` arrived from `from` — Go magicsock
-    /// `endpoint.noteRecvActivity`, called from `Conn.receiveIP` at the same point: where an inbound
-    /// data packet has just been attributed to a peer and a source address.
-    ///
-    /// The whole of its effect is silent disco's compensating arm (see
-    /// [`PeerPaths::note_recv_activity`]): under the `silent-disco` attribute a datagram from the
-    /// peer's best address extends that path's trust, because the heartbeat that would otherwise
-    /// re-confirm it is suppressed. Without the flag it does nothing at all.
-    ///
-    /// The `silent_disco` load short-circuits before the `paths` lock so the default receive path —
-    /// no attribute, which is nearly every node — is exactly what it was: one atomic read per
-    /// datagram, no lock. `note_recv_activity` re-checks the flag under the lock anyway (it is the
-    /// per-peer copy that decides, as in Go), so this is an optimisation, not the gate.
-    fn note_data_recv_activity_with_local_ip(
-        &self,
-        peer: &DiscoPublicKey,
-        from: SocketAddr,
-        local_ip: Option<IpAddr>,
-    ) {
-        if !self.silent_disco.load(Ordering::Relaxed) {
-            return;
-        }
-        let canonical_from = canonical_socket_addr(from);
-        let mut paths = lock(&self.paths);
-        if let Some(pp) = paths.get_mut(peer) {
-            let ip_matches = match (pp.candidate_local_ip(canonical_from), local_ip) {
-                (Some(pinned), Some(rx_ip)) => rx_ip.to_canonical() == pinned,
-                _ => true,
-            };
-            if ip_matches {
-                pp.note_recv_activity(canonical_from, Instant::now());
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn note_data_recv_activity(&self, peer: &DiscoPublicKey, from: SocketAddr) {
-        self.note_data_recv_activity_with_local_ip(peer, from, None);
-    }
-
     /// The [`PeerPaths`] entry for `peer` in an already-locked `paths` map, creating it if absent
     /// with the socket-wide silent-disco setting stamped on.
     ///
@@ -1509,22 +1472,6 @@ impl MagicSock {
         let pp = paths.entry(peer).or_default();
         pp.set_heartbeat_disabled(self.silent_disco.load(Ordering::Relaxed));
         pp
-    }
-
-    /// Seal a disco `CallMeMaybe` addressed to `receiver`, carrying our candidate endpoints so the
-    /// peer will disco-ping us and open a direct path. Sent over DERP by the caller.
-    ///
-    /// The endpoint set is exactly [`MagicSock::self_endpoints`] — the same addresses already
-    /// advertised to control (Go builds its CallMeMaybe from the same `lastEndpoints`,
-    /// magicsock.go:2683-2687). No address beyond what control already receives is disclosed.
-    pub fn seal_call_me_maybe(&self, receiver: &DiscoPublicKey) -> Result<Vec<u8>, Error> {
-        let endpoints: Vec<SocketAddr> =
-            self.self_endpoints().into_iter().map(|e| e.addr).collect();
-        let frame = disco::seal_call_me_maybe(&self.our_disco, receiver, &endpoints)?;
-        // We only seal here; the DERP send happens in ts_runtime (multiderp). Count the seal as the
-        // closest magicsock-owned signal (see the field doc).
-        crate::metrics::metrics().disco_call_me_maybe_sealed.inc();
-        Ok(frame)
     }
 
     /// Register (or extend) the candidate endpoints for a peer learned from authenticated disco
@@ -1571,23 +1518,33 @@ impl MagicSock {
         // Inserting every filtered `ep` into the reverse map unconditionally (the old behavior) let an authenticated peer flood fresh
         // over-cap addresses that the path set dropped yet the reverse map retained forever — an
         // unbounded per-peer attribution-map leak. Keeping the two in lockstep bounds both.
-        let (crate::path::LearnedCandidates { accepted, evicted }, live_other_claims) = {
+        let (
+            crate::path::LearnedCandidates { accepted, evicted },
+            live_other_claims,
+            other_holders,
+        ) = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
                 .add_inbound_ping_candidates_at(eps, now);
             let mut other_claims = std::collections::HashSet::new();
+            let mut holders = std::collections::HashSet::new();
             for &ep in &learned.accepted {
-                if paths.iter().any(|(&other, pp)| {
-                    other != peer
-                        && (pp.has_verified_best_addr(ep, now)
-                            || pp.has_verified_or_netmap_candidate(ep))
-                }) {
-                    other_claims.insert(ep);
+                for (&other, pp) in paths.iter() {
+                    if other == peer {
+                        continue;
+                    }
+                    if pp.has_verified_best_addr(ep, now) || pp.has_verified_or_netmap_candidate(ep)
+                    {
+                        other_claims.insert(ep);
+                    }
+                    if pp.has_candidate(ep) {
+                        holders.insert((ep, other));
+                    }
                 }
             }
-            (learned, other_claims)
+            (learned, other_claims, holders)
         };
 
         tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
@@ -1614,6 +1571,13 @@ impl MagicSock {
                     tracing::debug!(
                         %ep,
                         "ignoring learned candidate claimed by another peer"
+                    );
+                }
+                Some(existing) if other_holders.contains(&(*ep, *existing)) => {
+                    tracing::debug!(
+                        %ep,
+                        existing = %existing,
+                        "refusing unconfirmed InboundPing overwrite of live peer attribution"
                     );
                 }
                 _ => {
@@ -1985,6 +1949,10 @@ impl MagicSock {
         {
             let mut rp = lock(&self.recent_ping_txids);
             rp.retain(|k, _| live.contains(k));
+        }
+        {
+            let mut rn = lock(&self.recent_disco_nonces);
+            rn.retain(|k, _| live.contains(k));
         }
 
         if let Some(srv) = self.relay_server() {
@@ -2395,7 +2363,13 @@ impl MagicSock {
                     let Some(pp) = paths.get_mut(peer) else {
                         return Ok(None);
                     };
-                    cands
+                    // Re-read live candidates after `primary_wait` so evicted `CallMeMaybe` or
+                    // revoked `Netmap` candidates cannot be resurrected (`[M-03]`).
+                    let live_cands = pp.candidate_addrs();
+                    if live_cands.is_empty() {
+                        return Ok(None);
+                    }
+                    live_cands
                         .into_iter()
                         .map(|addr| {
                             // Primary path already timed out: let the kernel pick the active WAN route.
@@ -2442,24 +2416,6 @@ impl MagicSock {
     #[doc(hidden)]
     pub fn ping_waiters_is_empty(&self) -> bool {
         lock(&self.ping_waiters).is_empty()
-    }
-
-    /// The current best confirmed direct address for a peer, or `None` if there is no
-    /// trusted direct path (caller must use DERP — never the host network).
-    pub fn best_addr(&self, peer: &DiscoPublicKey) -> Option<SocketAddr> {
-        let paths = lock(&self.paths);
-        paths.get(peer)?.best_addr(Instant::now())
-    }
-
-    /// The current best confirmed direct address for a peer **and its last-measured RTT**, or `None`
-    /// if there is no trusted direct path. The latency is from the most recent confirming pong (up
-    /// to one probe interval stale). Used to report per-peer direct-path latency.
-    pub fn best_addr_and_latency(
-        &self,
-        peer: &DiscoPublicKey,
-    ) -> Option<(SocketAddr, core::time::Duration)> {
-        let paths = lock(&self.paths);
-        paths.get(peer)?.best_addr_and_latency(Instant::now())
     }
 }
 

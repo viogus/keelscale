@@ -27,7 +27,20 @@ mod freebsd;
 mod linux;
 mod netlink;
 #[cfg(target_os = "freebsd")]
-pub use freebsd::{configured_freebsd_underlay_fib, set_freebsd_user_cookie};
+pub use freebsd::{
+    configured_freebsd_underlay_fib, freebsd_resolvconf_available, set_freebsd_standby_resolvconf,
+    set_freebsd_user_cookie,
+};
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn freebsd_resolvconf_available() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn set_freebsd_standby_resolvconf(_enable: bool) -> Result<(), HostNetError> {
+    Ok(())
+}
 #[doc(hidden)]
 pub use netlink::fuzz;
 // Windows route/DNS programming is a future bead: `host_net()` returns

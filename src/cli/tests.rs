@@ -202,8 +202,6 @@ fn parses_global_socket_before_and_after_subcommand_and_edge_cases() {
 
 #[tokio::test]
 async fn run_cli_cleanup_net_refuses_when_daemon_active() {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -213,20 +211,7 @@ async fn run_cli_cleanup_net_refuses_when_daemon_active() {
     drop(std::fs::remove_file(&sock_path));
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = stream.into_split();
-        let mut lines = tokio::io::BufReader::new(reader);
-        let mut req = String::new();
-        lines.read_line(&mut req).await.unwrap();
-        let resp = serde_json::to_string(&IpcResponse::Ok(Box::new(ResponsePayload::Version {
-            version: "0.4.0".into(),
-            pid: 123,
-            uptime_secs: 5,
-        })))
-        .unwrap();
-        writer.write_all(resp.as_bytes()).await.unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
+        let (_stream, _) = listener.accept().await.unwrap();
     });
 
     let err = run_cli(vec![

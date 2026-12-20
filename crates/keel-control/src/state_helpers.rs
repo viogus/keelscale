@@ -2263,6 +2263,26 @@ pub(crate) fn has_active_authorized_machine_inner(
         })
 }
 
+pub(crate) fn has_active_authorized_machine_for_tier_inner(
+    guard: &InnerState,
+    mk: &MachinePublicKey,
+    tier: crate::state::PreflightAuth,
+) -> bool {
+    match tier {
+        crate::state::PreflightAuth::Static => {
+            guard
+                .manifest
+                .nodes
+                .iter()
+                .any(|sn| sn.machine_key == Some(*mk))
+                || guard.nodes.values().any(|rec| {
+                    !rec.expired && rec.is_static && rec.effective_machine_key() == Some(*mk)
+                })
+        }
+        crate::state::PreflightAuth::Dynamic => has_active_authorized_machine_inner(guard, mk),
+    }
+}
+
 /// Restore persisted dynamic nodes into `nodes`/`key_to_id`, keeping `state.rs` below 2,500 lines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_persisted_dynamic_nodes(

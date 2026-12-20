@@ -397,7 +397,12 @@ fn validate_ancestor_stat(
             gid
         ));
     }
-    if mode & 0o020 != 0 && !is_root_sticky && gid != 0 && gid != egid {
+    let is_macos_sip_var_run = cfg!(target_os = "macos")
+        && (cur == Path::new("/var/run") || cur == Path::new("/private/var/run"))
+        && uid == 0
+        && gid == 1
+        && (mode & 0o002) == 0;
+    if mode & 0o020 != 0 && !is_root_sticky && gid != 0 && gid != egid && !is_macos_sip_var_run {
         return Err(format!(
             "refusing unsafe group-writable state directory ancestor {} (mode {:o}, uid {}, gid {})",
             cur.display(),

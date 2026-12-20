@@ -23,6 +23,7 @@ use crate::{
 };
 
 const MAX_QUEUED_PER_PEER: usize = 32;
+const MAX_COOKIE_REPLIES_PER_RECV_BATCH: usize = 16;
 
 /// If an endpoint hasn't sent any packets to a peer for `KEEPALIVE_TIMEOUT` after receiving a
 /// packet from that peer, it must send an empty keepalive message so that the peer can distinguish
@@ -422,6 +423,9 @@ struct Peer {
     last_unverified_bad_resp_refill: Option<Instant>,
     mac2_bad_resp_mt: u32,
     last_mac2_bad_resp_refill: Option<Instant>,
+    /// Per-origin `CookieReply` emission cap so pre-DH floods cannot amplify `CookieReply` work (`[H-05]`).
+    cookie_reply_mt: u32,
+    last_cookie_reply_refill: Option<Instant>,
 }
 
 fn compute_static_shared(
@@ -465,6 +469,8 @@ impl Peer {
             last_unverified_bad_resp_refill: None,
             mac2_bad_resp_mt: 8_000,
             last_mac2_bad_resp_refill: None,
+            cookie_reply_mt: 256_000,
+            last_cookie_reply_refill: None,
         }
     }
 
@@ -579,6 +585,22 @@ impl Peer {
             self.mac2_bad_resp_mt = self.mac2_bad_resp_mt.saturating_sub(1_000);
         } else {
             self.unverified_bad_resp_mt = self.unverified_bad_resp_mt.saturating_sub(1_000);
+        }
+    }
+
+    fn try_take_cookie_reply_token(&mut self, now: Instant) -> bool {
+        Self::refill_mt(
+            &mut self.cookie_reply_mt,
+            &mut self.last_cookie_reply_refill,
+            now,
+            256_000,
+            32,
+        );
+        if self.cookie_reply_mt >= 1_000 {
+            self.cookie_reply_mt -= 1_000;
+            true
+        } else {
+            false
         }
     }
 
@@ -1618,6 +1640,7 @@ impl Endpoint {
 
         const MAX_HANDSHAKES_PER_RECV_BATCH: usize = 16;
         let mut handshakes_processed = 0usize;
+        let mut cookie_replies_sent = 0usize;
         for packet in handshakes {
             let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
                 tracing::debug!("message parsing failed");
@@ -1641,8 +1664,11 @@ impl Endpoint {
             self.process_one_handshake(
                 from,
                 packet,
+                digest,
                 &mut handshakes_processed,
                 MAX_HANDSHAKES_PER_RECV_BATCH,
+                &mut cookie_replies_sent,
+                MAX_COOKIE_REPLIES_PER_RECV_BATCH,
                 &mut ret,
             );
         }
@@ -1656,6 +1682,8 @@ impl Endpoint {
                     from,
                     &mut handshakes_processed,
                     MAX_HANDSHAKES_PER_RECV_BATCH,
+                    &mut cookie_replies_sent,
+                    MAX_COOKIE_REPLIES_PER_RECV_BATCH,
                     packets,
                     &mut ret,
                 );
@@ -1668,6 +1696,8 @@ impl Endpoint {
                         from,
                         &mut handshakes_processed,
                         MAX_HANDSHAKES_PER_RECV_BATCH,
+                        &mut cookie_replies_sent,
+                        MAX_COOKIE_REPLIES_PER_RECV_BATCH,
                         packets,
                         &mut ret,
                     );
@@ -1678,12 +1708,15 @@ impl Endpoint {
         ret
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_session_packets(
         &mut self,
         session_id: SessionId,
         from: Option<PeerId>,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
+        cookie_replies_sent: &mut usize,
+        max_cookie_replies: usize,
         mut packets: Vec<PacketMut>,
         out: &mut RecvResult,
     ) {
@@ -1743,6 +1776,8 @@ impl Endpoint {
                 from,
                 handshakes_processed,
                 max_handshakes,
+                cookie_replies_sent,
+                max_cookie_replies,
                 resp,
                 out,
             );
@@ -1756,12 +1791,15 @@ impl Endpoint {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_handshake_response(
         &mut self,
         target_peer_id: PeerId,
         from: Option<PeerId>,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
+        cookie_replies_sent: &mut usize,
+        max_cookie_replies: usize,
         packet: &HandshakeResponse,
         out: &mut RecvResult,
     ) {
@@ -1786,7 +1824,9 @@ impl Endpoint {
             return;
         }
         let now = Instant::now();
-        let under_load = self.state.load.record_initiation(now);
+        // Query read-only `under_load` first and only record arrivals admitted past pre-DH
+        // cookie/token gates (`[H-05]`).
+        let under_load = self.state.load.under_load(now);
         let mut verified_mac2 = false;
         if under_load {
             match from {
@@ -1797,18 +1837,29 @@ impl Endpoint {
                         .cookies
                         .check_mac2(packet.as_bytes(), &binding, now)
                     {
-                        if let Some(reply) = self.state.cookies.create_reply(
-                            packet.as_bytes(),
-                            packet.sender_id,
-                            &binding,
-                            now,
-                        ) {
-                            tracing::debug!(
-                                peer_id = ?origin_id,
-                                "under load: answering a handshake response with a cookie"
-                            );
-                            out.queue_to_peer(origin_id)
-                                .push(PacketMut::from(reply.as_bytes()));
+                        if *cookie_replies_sent < max_cookie_replies
+                            && self
+                                .peers
+                                .get_mut(&origin_id)
+                                .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                        {
+                            *cookie_replies_sent += 1;
+                            if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
+                                self.state.load.record_initiation(now);
+                            }
+                            if let Some(reply) = self.state.cookies.create_reply(
+                                packet.as_bytes(),
+                                packet.sender_id,
+                                &binding,
+                                now,
+                            ) {
+                                tracing::debug!(
+                                    peer_id = ?origin_id,
+                                    "under load: answering a handshake response with a cookie"
+                                );
+                                out.queue_to_peer(origin_id)
+                                    .push(PacketMut::from(reply.as_bytes()));
+                            }
                         }
                         return;
                     }
@@ -1840,14 +1891,25 @@ impl Endpoint {
                         .cookies
                         .check_mac2(packet.as_bytes(), &binding, now)
                     {
-                        if let Some(reply) = self.state.cookies.create_reply(
-                            packet.as_bytes(),
-                            packet.sender_id,
-                            &binding,
-                            now,
-                        ) {
-                            out.queue_to_peer(origin_id)
-                                .push(PacketMut::from(reply.as_bytes()));
+                        if *cookie_replies_sent < max_cookie_replies
+                            && self
+                                .peers
+                                .get_mut(&origin_id)
+                                .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                        {
+                            *cookie_replies_sent += 1;
+                            if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
+                                self.state.load.record_initiation(now);
+                            }
+                            if let Some(reply) = self.state.cookies.create_reply(
+                                packet.as_bytes(),
+                                packet.sender_id,
+                                &binding,
+                                now,
+                            ) {
+                                out.queue_to_peer(origin_id)
+                                    .push(PacketMut::from(reply.as_bytes()));
+                            }
                         }
                         return;
                     }
@@ -1869,6 +1931,7 @@ impl Endpoint {
             }
         }
 
+        self.state.load.record_initiation(now);
         *handshakes_processed += 1;
         let completed = self
             .peers
@@ -1888,12 +1951,16 @@ impl Endpoint {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_one_handshake(
         &mut self,
         from: Option<PeerId>,
         packet: PacketMut,
+        init_digest: [u8; 16],
         handshakes_processed: &mut usize,
         max_handshakes: usize,
+        cookie_replies_sent: &mut usize,
+        max_cookie_replies: usize,
         out: &mut RecvResult,
     ) -> bool {
         if let Some(origin_id) = from
@@ -1905,23 +1972,13 @@ impl Endpoint {
             tracing::debug!("message parsing failed");
             return false;
         };
-
-        // `mac1` is checked first so unauthenticated frames without knowledge of our node public
-        // key cannot trip `under_load` cookie mode (`[M-12]`).
-        if !self.state.my_cookie.verify_macs(init.as_bytes()) {
-            tracing::trace!("dropping handshake initiation with an invalid mac1");
-            return false;
-        }
-        let init_digest = self.state.init_replay_digest(init);
-        if self.state.seen_init_digest(&init_digest) {
-            tracing::trace!("dropping replayed handshake initiation matching recent digest");
-            return false;
-        }
         if *handshakes_processed >= max_handshakes {
             return false;
         }
         let now = Instant::now();
-        let under_load = self.state.load.record_initiation(now);
+        // Query read-only `under_load` first and only record arrivals admitted past pre-DH
+        // cookie/token gates (`[H-05]`).
+        let under_load = self.state.load.under_load(now);
 
         // Under load an initiation must prove return routability: it has to carry a `mac2`
         // derived from a cookie we issued to this same underlay peer. Anything else is answered
@@ -1940,7 +1997,18 @@ impl Endpoint {
                         .cookies
                         .check_mac2(init.as_bytes(), &binding, now)
                     {
-                        self.send_cookie_reply(from, init, &binding, now, out);
+                        if *cookie_replies_sent < max_cookie_replies
+                            && self
+                                .peers
+                                .get_mut(&from)
+                                .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                        {
+                            *cookie_replies_sent += 1;
+                            if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
+                                self.state.load.record_initiation(now);
+                            }
+                            self.send_cookie_reply(from, init, &binding, now, out);
+                        }
                         return false;
                     }
                 }
@@ -1975,7 +2043,18 @@ impl Endpoint {
                             .cookies
                             .check_mac2(init.as_bytes(), &binding, now)
                         {
-                            self.send_cookie_reply(origin_id, init, &binding, now, out);
+                            if *cookie_replies_sent < max_cookie_replies
+                                && self
+                                    .peers
+                                    .get_mut(&origin_id)
+                                    .is_some_and(|p| p.try_take_cookie_reply_token(now))
+                            {
+                                *cookie_replies_sent += 1;
+                                if *handshakes_processed + *cookie_replies_sent <= max_handshakes {
+                                    self.state.load.record_initiation(now);
+                                }
+                                self.send_cookie_reply(origin_id, init, &binding, now, out);
+                            }
                             return false;
                         }
                         verified_mac2 = true;
@@ -2002,8 +2081,9 @@ impl Endpoint {
             }
         }
 
-        // Count against `MAX_HANDSHAKES_PER_RECV_BATCH` only once pre-DH cookie/token gates pass
-        // and we actually execute X25519 DH (`[M-06]`).
+        // Count against `MAX_HANDSHAKES_PER_RECV_BATCH` and `HandshakeLoad` only once pre-DH
+        // cookie/token gates pass and we actually execute X25519 DH (`[M-06]`, `[H-05]`).
+        self.state.load.record_initiation(now);
         *handshakes_processed += 1;
         let ids = &self.state.ids;
         let peers = &mut self.peers;

@@ -204,13 +204,12 @@ pub(crate) const MAX_LEARNED_CANDIDATES_PER_PEER: usize = 32;
 
 /// Where a candidate endpoint came from, which decides how it is reconciled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum CandidateSource {
+pub(crate) enum CandidateSource {
     /// Advertised by the control netmap. Authoritative and reconciled on every netmap update:
     /// a netmap candidate that control stops advertising is pruned.
     Netmap,
     /// Confirmed by a solicited UDP `Pong` answering our outbound `Ping` (`[H-06]`, `[M-04]`).
     /// Preserved across netmap updates; eligible for verified `addr_to_disco` and pre-AEAD exemptions.
-    #[default]
     Learned,
     /// Observed as the source of an inbound UDP `Ping` before return routability is confirmed by a
     /// solicited `Pong` (`[M-04]`). Preserves passive cold-start attribution without blocking real
@@ -219,6 +218,7 @@ enum CandidateSource {
     /// Peer-claimed endpoint from a DERP `CallMeMaybe` (`[H-07]`). Probed actively over UDP, but
     /// NEVER populates `addr_to_disco` or blocks other peers' authoritative/verified claims until
     /// confirmed by direct UDP traffic.
+    #[default]
     CallMeMaybe,
 }
 

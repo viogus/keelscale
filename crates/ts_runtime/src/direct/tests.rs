@@ -911,12 +911,19 @@ async fn advertiser_follows_port_map_changes_promptly() {
     let (pm_tx, pm_rx) = tokio::sync::watch::channel(None);
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(run_advertiser(sock.clone(), pm_rx, shutdown_rx, move |a| {
-        let out = out_tx.clone();
-        async move {
-            out.send(a).ok();
-        }
-    }));
+    let task = tokio::spawn(run_advertiser(
+        sock.clone(),
+        pm_rx,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(tokio::sync::Notify::new()),
+        shutdown_rx,
+        move |a| {
+            let out = out_tx.clone();
+            async move {
+                out.send(a).ok();
+            }
+        },
+    ));
     let first = out_rx.recv().await.unwrap();
     assert_eq!(first.endpoints.len(), 1);
     assert_eq!(first.port_map, None);
@@ -1574,6 +1581,7 @@ async fn an_idle_peer_gets_no_pings_and_no_call_me_maybe() {
     let cmm = tokio::spawn(run_call_me_maybe(
         sock.clone(),
         peer_db,
+        Arc::new(AtomicBool::new(true)),
         relay.clone(),
         stopped,
     ));
@@ -1635,6 +1643,7 @@ async fn traffic_to_an_idle_peer_starts_discovery_at_once() {
         sock.clone(),
         peer_db,
         activity.clone(),
+        Arc::new(AtomicBool::new(true)),
         relay.clone(),
         stopped,
     ));
@@ -1696,6 +1705,7 @@ async fn handshake_response_without_a_trusted_path_probes_the_initiator_once() {
         sock.clone(),
         peer_db,
         activity.clone(),
+        Arc::new(AtomicBool::new(true)),
         relay.clone(),
         stopped,
     ));

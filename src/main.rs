@@ -5,6 +5,7 @@
 mod cli;
 mod daemon;
 mod daemon_exit_guard;
+mod daemon_socket;
 mod derper;
 mod ipc;
 mod resolv;

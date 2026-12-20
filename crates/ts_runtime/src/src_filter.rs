@@ -169,6 +169,20 @@ impl Message<crate::route_updater::ActiveExitNode> for SourceFilterUpdater {
     }
 }
 
+impl Message<crate::route_updater::RefreshAdvertisedRoutes> for SourceFilterUpdater {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _msg: crate::route_updater::RefreshAdvertisedRoutes,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if let Some(ref state) = self.last_peer_state {
+            self.rebuild_and_publish(state).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ts_control::{Node, StableNodeId, TailnetAddress};

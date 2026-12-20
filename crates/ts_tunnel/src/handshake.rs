@@ -302,6 +302,9 @@ impl ReceivedHandshake {
             .decrypt(&pkt.static_pub_sealed, &mut peer_static_bytes)
             .ok_or(HandshakeParseError::BadCrypto)?; // s
         let peer_static = NodePublicKey::from(peer_static_bytes);
+        if !ts_keys::is_contributory_x25519_public(&peer_static_bytes) {
+            return Err(HandshakeParseError::BadCrypto);
+        }
         let PreSsLookup::Known {
             mut static_shared,
             has_tokens,

@@ -1703,3 +1703,49 @@ fn m02_pending_handoff_prevents_unregister_until_released() {
         "dropping last pending handoff must remove empty entry"
     );
 }
+
+#[test]
+fn m01_pending_handoff_guard_disarm_prevents_double_release_and_drop_releases_armed() {
+    use super::server::PendingHandoffGuard;
+    use ts_keys::DerpServerKeyPair;
+
+    let verifier = Arc::new(PeerVerifier::new(None, None));
+    let state = Arc::new(DerpServerState::new(DerpServerKeyPair::new(), verifier));
+    let k = NodeKeyPair::new().public;
+
+    // Armed guard dropped without disarm removes the pending handoff entry.
+    {
+        let mut set = state.clients.lock().unwrap();
+        set.begin_pending_handoff(k);
+    }
+    let guard = PendingHandoffGuard {
+        state: Arc::clone(&state),
+        key: k,
+        armed: true,
+    };
+    drop(guard);
+    assert!(!state.clients.lock().unwrap().has_key(&k));
+
+    // Disarmed guard decrements exactly once under lock and drop is a no-op for a sibling handoff.
+    {
+        let mut set = state.clients.lock().unwrap();
+        set.begin_pending_handoff(k);
+        set.begin_pending_handoff(k);
+    }
+    let mut g1 = PendingHandoffGuard {
+        state: Arc::clone(&state),
+        key: k,
+        armed: true,
+    };
+    {
+        let mut set = state.clients.lock().unwrap();
+        g1.disarm_locked(&mut set);
+    }
+    drop(g1);
+    assert!(
+        state.clients.lock().unwrap().has_key(&k),
+        "disarmed guard drop must not release sibling pending handoff"
+    );
+    state.clients.lock().unwrap().release_pending_handoff(&k);
+    assert!(!state.clients.lock().unwrap().has_key(&k));
+}

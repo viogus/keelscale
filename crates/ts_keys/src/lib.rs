@@ -105,6 +105,29 @@ pub fn is_canonical_x25519_public(bytes: &[u8; 32]) -> bool {
     true
 }
 
+/// Canonicalize a little-endian Curve25519 public key (`bit 255` cleared and reduced modulo
+/// `2^255 - 19`), matching RFC 7748 X25519 DH normalization so non-canonical encodings of the same
+/// point cannot bypass `[u8; 32]` key-rotation comparisons (`[H-02]`).
+#[must_use]
+pub fn canonicalize_x25519_public(mut bytes: [u8; 32]) -> [u8; 32] {
+    const P: [u8; 32] = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    bytes[31] &= 0x7f;
+    let mut reduced = [0u8; 32];
+    let mut borrow: u16 = 0;
+    for i in 0..32 {
+        let diff = u16::from(bytes[i])
+            .wrapping_sub(u16::from(P[i]))
+            .wrapping_sub(borrow);
+        reduced[i] = diff as u8;
+        borrow = (diff >> 15) & 1;
+    }
+    if borrow == 0 { reduced } else { bytes }
+}
+
 /// Return `true` iff `bytes` is a canonical, contributory X25519 public key (rejecting
 /// non-canonical encodings with bit 255 set or `u >= 2^255 - 19`, `[0u8; 32]`, and all 8 Curve25519
 /// low-order torsion points, `[H-05]`).
@@ -332,5 +355,33 @@ mod debug_redaction_tests {
         prime[31] = 0x7f;
         assert!(!crate::is_contributory_x25519_public(&prime));
         assert!(!crate::is_contributory_x25519_public(&[0xffu8; 32]));
+    }
+
+    #[test]
+    fn h02_canonicalize_x25519_public_masks_high_bit_and_reduces_mod_p() {
+        let valid = crate::NodePrivateKey::random().public_key().to_bytes();
+        assert_eq!(crate::canonicalize_x25519_public(valid), valid);
+
+        let mut high_bit = valid;
+        high_bit[31] |= 0x80;
+        assert_eq!(crate::canonicalize_x25519_public(high_bit), valid);
+
+        let mut p = [0xffu8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        assert_eq!(crate::canonicalize_x25519_public(p), [0u8; 32]);
+
+        let mut p_plus_1 = p;
+        p_plus_1[0] = 0xee;
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert_eq!(crate::canonicalize_x25519_public(p_plus_1), one);
+        assert_eq!(
+            crate::canonicalize_x25519_public([0xffu8; 32]),
+            [
+                18u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0
+            ]
+        );
     }
 }

@@ -89,12 +89,28 @@ pub use ts_magicsock::{ActiveUdpLeg, PathPolicy};
 
 use crate::peer_tracker::PeerTracker;
 
+/// Standby exit-node kill-switch parameters preserved across `TunActor` shutdown (`[H-15]`).
+#[derive(Debug, Clone)]
+pub struct StandbyExitPlan {
+    /// TUN interface name (`keel0`).
+    pub if_name: String,
+    /// Whether connected private LAN subnets remain excluded via throw routes.
+    pub allow_lan: bool,
+    /// Whether FreeBSD `openresolv` should pin `keelstandby0` before dropping `keel0`.
+    pub preserve_dns: bool,
+    /// Allowed private IPv4 LAN prefixes.
+    pub local_subnets: Vec<ipnet::Ipv4Net>,
+    /// Allowed private IPv6 ULA LAN prefixes.
+    pub local_subnets_v6: Vec<ipnet::Ipv6Net>,
+}
+
 /// The runtime for a tailscale device.
 pub struct Runtime {
     /// Reference to the control actor.
     pub control: ActorRef<ControlRunner>,
     dataplane: ActorRef<DataplaneActor>,
     route_updater: ActorRef<route_updater::RouteUpdater>,
+    src_filter: ActorRef<src_filter::SourceFilterUpdater>,
     /// Reference to the direct (disco/UDP underlay) manager, retained so [`Runtime::rebind`] can
     /// ask it to re-bind the underlay socket on a network/link change.
     direct: ActorRef<DirectManager>,
@@ -651,6 +667,7 @@ impl Runtime {
             control,
             dataplane,
             route_updater,
+            src_filter: source_filter,
             direct,
             peer_tracker: peer_tracker.downgrade(),
             fallback_tcp,
@@ -1218,21 +1235,22 @@ impl Runtime {
         self.tun_error_rx.borrow().clone()
     }
 
-    pub fn set_preserve_exit_killswitch_on_shutdown(
-        &self,
-        standby: Option<(String, bool, Vec<ipnet::Ipv4Net>, Vec<ipnet::Ipv6Net>)>,
-    ) {
+    /// Preserve-on-shutdown standby exit-node kill-switch plan for `TunActor::HostGuard`.
+    pub fn set_preserve_exit_killswitch_on_shutdown(&self, standby: Option<StandbyExitPlan>) {
         #[cfg(feature = "tun")]
         if let Ok(mut guard) = self.tun_preserve_standby.lock() {
-            *guard = standby.map(|(if_name, allow_lan, local_subnets, local_subnets_v6)| {
-                ts_host_net::HostRoutes {
-                    if_name,
-                    exit_node_configured: true,
-                    exit_node_allow_lan_access: allow_lan,
-                    local_subnets,
-                    local_subnets_v6,
-                    ..Default::default()
-                }
+            *guard = standby.map(|p| {
+                (
+                    ts_host_net::HostRoutes {
+                        if_name: p.if_name,
+                        exit_node_configured: true,
+                        exit_node_allow_lan_access: p.allow_lan,
+                        local_subnets: p.local_subnets,
+                        local_subnets_v6: p.local_subnets_v6,
+                        ..Default::default()
+                    },
+                    p.preserve_dns,
+                )
             });
         }
         #[cfg(not(feature = "tun"))]
@@ -1745,6 +1763,9 @@ impl Runtime {
         self.route_updater
             .ask(route_updater::RefreshAdvertisedRoutes)
             .await?;
+        self.src_filter
+            .ask(route_updater::RefreshAdvertisedRoutes)
+            .await?;
         self.control
             .ask(control_runner::SetAdvertiseRoutes { routes: composed })
             .await?;
@@ -1781,6 +1802,13 @@ impl Runtime {
             .await
         {
             tracing::warn!(error = %re, "rolling back route_updater advertised routes failed");
+        }
+        if let Err(re) = self
+            .src_filter
+            .ask(route_updater::RefreshAdvertisedRoutes)
+            .await
+        {
+            tracing::warn!(error = %re, "rolling back src_filter advertised routes failed");
         }
         if let Err(re) = self
             .control

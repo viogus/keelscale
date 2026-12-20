@@ -93,12 +93,18 @@ impl MagicSock {
                     let max_payload = crate::pktinfo::max_udp_payload_for(addr);
                     let mut sent = 0;
                     if needs_prime && let Some(first) = pkts.first() {
+                        if self.only_tcp_443() {
+                            return Ok(());
+                        }
                         let first_bytes = first.as_ref();
                         if first_bytes.len() <= max_payload && c.send(first_bytes).await.is_ok() {
                             sent = 1;
                         }
                     }
                     if (!needs_prime || sent == 1) && sent < pkts.len() {
+                        if self.only_tcp_443() {
+                            return Ok(());
+                        }
                         sent += crate::batch::send(&c, &pkts[sent..], max_payload).await;
                     }
                     if sent > 0 {
@@ -112,6 +118,9 @@ impl MagicSock {
                     rest = &pkts[sent..];
                 } else if crate::batch::unconnected_usable() {
                     let sock = self.try_sock().await?;
+                    if self.only_tcp_443() {
+                        return Ok(());
+                    }
                     let bound_addr = *lock(&self.bound_addr);
                     let (sent, invalidated, gso_disabled) = crate::batch::send_to_from_batch(
                         &sock, pkts, addr, local_ip, bound_addr, allow_gso,
@@ -354,7 +363,7 @@ impl MagicSock {
         from: SocketAddr,
         local_ip: Option<IpAddr>,
     ) {
-        if !self.silent_disco.load(Ordering::Relaxed) {
+        if !self.silent_disco.load(Ordering::Relaxed) || self.only_tcp_443() {
             return;
         }
         let now = Instant::now();
@@ -740,8 +749,11 @@ impl MagicSock {
         // Disco control traffic: verify cleartext `sender_pub` membership + pre-DH token bucket
         // and reuse cached `SalsaBox` (`[M-10]`) BEFORE running X25519 scalar multiplication.
         *last_peer = None;
-        if let Some(msg) = self.open_udp_disco_prechecked(datagram, from.ip()) {
-            self.handle_disco(msg, from, local_ip).await?;
+        if let Some((msg, rx_nonce)) =
+            self.open_udp_disco_prechecked_with_nonce(datagram, from.ip())
+        {
+            self.handle_disco_with_nonce(msg, from, local_ip, Some(rx_nonce))
+                .await?;
         }
         Ok(None)
     }
@@ -805,10 +817,15 @@ impl MagicSock {
         // Go's `derpNodeSrc`, the one identity a CallMeMaybe{Via} can be bound to.
         let derp_node_src = &src.node_key;
         match self.open_derp_disco_cached(frame, derp_node_src) {
-            Ok(Inbound::Ping { sender, tx_id, .. }) => self.answer_derp_ping(sender, tx_id, src),
-            Ok(Inbound::CallMeMaybe { sender, endpoints }) => {
+            Ok((Inbound::Ping { sender, tx_id, .. }, rx_nonce)) => {
+                self.answer_derp_ping(sender, tx_id, src, Some(rx_nonce))
+            }
+            Ok((Inbound::CallMeMaybe { sender, endpoints }, rx_nonce)) => {
                 let m = crate::metrics::metrics();
                 if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+                    if self.record_disco_nonce(sender, rx_nonce) {
+                        return RelayedDisco::Consumed;
+                    }
                     m.disco_call_me_maybe_recv.inc();
                     self.add_call_me_maybe_endpoints(sender, endpoints);
                     // Force an immediate ping of every candidate, bypassing the 5s discovery floor,
@@ -824,36 +841,57 @@ impl MagicSock {
                 }
                 RelayedDisco::Consumed
             }
-            Ok(Inbound::CallMeMaybeVia { sender, endpoint }) => {
+            Ok((Inbound::CallMeMaybeVia { sender, endpoint }, rx_nonce)) => {
+                if self.only_tcp_443() {
+                    return RelayedDisco::Consumed;
+                }
                 // Both gates, in Go's order within the Via arm: the sending node must be relay
                 // capable before its disco binding is even looked at.
-                if self.derp_sender_is_relay_capable(derp_node_src)
-                    && self.call_me_maybe_sender_allowed(&sender, derp_node_src)
-                    && self.allow_derp_peer_signal(sender, 1)
+                if !self.derp_sender_is_relay_capable(derp_node_src)
+                    || !self.call_me_maybe_sender_allowed(&sender, derp_node_src)
                 {
-                    self.start_relay_handshake(sender, endpoint).await;
-                } else {
                     crate::metrics::metrics()
                         .disco_call_me_maybe_via_recv_rejected
                         .inc();
+                    return RelayedDisco::Consumed;
+                }
+                if self.record_disco_nonce(sender, rx_nonce) {
+                    return RelayedDisco::Consumed;
+                }
+                if self.allow_derp_peer_signal(sender, 1) {
+                    self.start_relay_handshake(sender, endpoint).await;
                 }
                 RelayedDisco::Consumed
             }
-            Ok(Inbound::AllocateUdpRelayEndpointsRequest {
-                sender,
-                client_disco,
-                generation,
-            }) => self.handle_allocate_relay_request(sender, client_disco, generation, src),
-            Ok(Inbound::AllocateUdpRelayEndpointsResponse {
-                sender,
-                generation,
-                endpoint,
-            }) => {
-                self.handle_allocate_relay_response(sender, generation, endpoint, src)
+            Ok((
+                Inbound::AllocateUdpRelayEndpointsRequest {
+                    sender,
+                    client_disco,
+                    generation,
+                },
+                rx_nonce,
+            )) => {
+                if self.only_tcp_443() {
+                    return RelayedDisco::Consumed;
+                }
+                self.handle_allocate_relay_request(sender, client_disco, generation, src, rx_nonce)
+            }
+            Ok((
+                Inbound::AllocateUdpRelayEndpointsResponse {
+                    sender,
+                    generation,
+                    endpoint,
+                },
+                rx_nonce,
+            )) => {
+                if self.only_tcp_443() {
+                    return RelayedDisco::Consumed;
+                }
+                self.handle_allocate_relay_response(sender, generation, endpoint, src, rx_nonce)
                     .await;
                 RelayedDisco::Consumed
             }
-            Ok(other) => {
+            Ok((other, _)) => {
                 // A relayed Pong or a bind-handshake message: deliberately dropped (see the method
                 // docs). It was still a valid disco frame, so report it consumed and keep it off
                 // the dataplane.
@@ -899,6 +937,7 @@ impl MagicSock {
         sender: DiscoPublicKey,
         tx_id: disco::TxId,
         src: DerpSource,
+        rx_nonce: Option<[u8; 24]>,
     ) -> RelayedDisco {
         let m = crate::metrics::metrics();
         let bound = match self.binding_verifier.as_ref() {
@@ -918,10 +957,18 @@ impl MagicSock {
             return RelayedDisco::Consumed;
         }
 
-        if self.is_replayed_ping(sender, tx_id) {
+        if self.has_seen_ping(sender, tx_id) {
             return RelayedDisco::Consumed;
         }
         if !self.allow_derp_peer_signal(sender, 4) {
+            return RelayedDisco::Consumed;
+        }
+        if self.is_replayed_ping(sender, tx_id) {
+            return RelayedDisco::Consumed;
+        }
+        if let Some(n) = rx_nonce
+            && self.record_disco_nonce(sender, n)
+        {
             return RelayedDisco::Consumed;
         }
         let Some(bx) = self.get_or_cache_disco_box(sender, false) else {

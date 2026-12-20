@@ -1416,6 +1416,7 @@ pub(crate) fn netmap_with_peers(peers: Vec<Node>) -> ts_control::StateUpdate {
         display_messages: Default::default(),
         packetfilter_overflow: false,
         cap_grants_overflow: false,
+        ..Default::default()
     }
 }
 
@@ -2332,4 +2333,50 @@ async fn h09_unsigned_peer_api_only_never_shadows_signed_peer_or_dns() {
     let ghost_v4 = IpAddr::V4(only_unsigned.tailnet_address.ipv4.addr());
     assert!(tracker2.peer_db.get(&ghost_v4).is_none());
     assert!(tracker2.peer_db.get(&"ghost").is_none());
+}
+
+#[tokio::test]
+async fn m05_live_to_expired_rehomes_unique_indices_and_clears_routes() {
+    let mut db = PeerDb::default();
+    let mut live_a = peer_node("shared-host", [31u8; 32]);
+    live_a.id = 100;
+    live_a.stable_id = StableNodeId("a-live".to_string());
+    live_a.disco_key = Some(DiscoPublicKey::from([41u8; 32]));
+    live_a.accepted_routes = vec!["10.55.0.0/24".parse().unwrap()];
+
+    let mut live_b = live_a.clone();
+    live_b.stable_id = StableNodeId("b-live".to_string());
+
+    let id_a = db.upsert(&live_a);
+    let id_b = db.upsert(&live_b);
+    db.set_inactive_disco_key(id_a, Some(DiscoPublicKey::from([42u8; 32])));
+    assert_eq!(db.get(&live_a.node_key).map(|(id, _)| id), Some(id_b));
+
+    // Re-point ownership to A via an update on A, then expire A: all unique indices must re-home
+    // to live sibling B, and A must leave `route_idx` and `inactive_disco`.
+    live_a.hostname = "shared-host".to_string();
+    live_a.accepted_routes.push("10.56.0.0/24".parse().unwrap());
+    let id_a2 = db.upsert(&live_a);
+    assert_eq!(id_a2, id_a);
+    live_a.expired = true;
+    db.upsert(&live_a);
+
+    assert_eq!(db.get(&live_a.node_key).map(|(id, _)| id), Some(id_b));
+    assert_eq!(db.get(&live_a.id).map(|(id, _)| id), Some(id_b));
+    assert_eq!(
+        db.get(&live_a.disco_key.unwrap()).map(|(id, _)| id),
+        Some(id_b)
+    );
+    assert_eq!(db.get(&"shared-host").map(|(id, _)| id), Some(id_b));
+    let ip_v4 = IpAddr::V4(live_a.tailnet_address.ipv4.addr());
+    assert_eq!(db.get(&ip_v4).map(|(id, _)| id), Some(id_b));
+    assert!(db.inactive_disco_key(id_a).is_none());
+    let route_peers: Vec<_> = db
+        .get_route("10.56.0.1/32".parse().unwrap())
+        .map(|(id, _)| id)
+        .collect();
+    assert!(
+        !route_peers.contains(&id_a),
+        "expired peer must be removed from route_idx"
+    );
 }

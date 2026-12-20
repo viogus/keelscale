@@ -236,6 +236,7 @@ impl ExitNodeSelector {
                 .cloned();
         }
         peers
+            .filter(|node| !node.expired && !node.unsigned_peer_api_only)
             .filter(|node| match self {
                 ExitNodeSelector::Auto => false,
                 ExitNodeSelector::StableId(id) => &node.stable_id == id,

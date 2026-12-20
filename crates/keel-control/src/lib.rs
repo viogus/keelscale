@@ -450,8 +450,9 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
                 }
                 _ = ticker.tick() => {
                     ha_state.tick_ha_probes();
-                    ha_machine_limiter
-                        .evict_unauthorized(|mk| ha_state.has_active_authorized_machine(mk));
+                    ha_machine_limiter.evict_unauthorized(|mk, tier| {
+                        ha_state.has_active_authorized_machine_for_tier(mk, tier)
+                    });
                 }
             }
         }
@@ -620,8 +621,9 @@ async fn watch_control_reloads(
                 let grants_len = validated.raw.grants.len();
                 match state.reload_manifest_async(validated).await {
                     Ok(()) => {
-                        reload_machine_limiter
-                            .evict_unauthorized(|mk| state.has_active_authorized_machine(mk));
+                        reload_machine_limiter.evict_unauthorized(|mk, tier| {
+                            state.has_active_authorized_machine_for_tier(mk, tier)
+                        });
                         last_manifest_stamp = stamp;
                         tracing::info!(
                             path = %manifest_path.display(),

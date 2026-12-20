@@ -307,7 +307,8 @@ impl Netstack {
                 self.orphan_sweep_armed = true;
             }
         }
-        (self.tcp_socket_count != before) || !self.aborted_tcp_reap.is_empty()
+        (self.tcp_socket_count != before)
+            || (!self.aborted_tcp_reap.is_empty() && !self.tx_backpressured)
     }
 
     /// Reclaim consumer-owned TCP sockets that reached `Closed` without ever being queued for close.
@@ -1499,6 +1500,30 @@ mod reap_tests {
         assert!(
             stack.handle_gen(handle.slot).is_none(),
             "drain_aborted_tcp_reap must reclaim socket after egress"
+        );
+    }
+
+    #[test]
+    fn c01_drain_tcp_closes_suppresses_spin_while_tx_backpressured() {
+        let mut stack = Netstack::new(
+            Config {
+                loopback: true,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let socket = stack.new_tcp_socket();
+        let handle = stack.add_socket(socket);
+        stack.defer_aborted_tcp_reap(handle);
+        stack.tx_backpressured = true;
+        assert!(
+            !stack.drain_tcp_closes(Instant::ZERO),
+            "must not busy-spin drain_tcp_closes while TX is backpressured"
+        );
+        stack.tx_backpressured = false;
+        assert!(
+            stack.drain_tcp_closes(Instant::ZERO),
+            "must wake drain_tcp_closes once TX backpressure clears"
         );
     }
 }

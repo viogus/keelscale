@@ -175,8 +175,9 @@ pub struct TunActor {
 }
 
 /// Shared cell allowing the daemon to downgrade `HostGuard` in-place to standby exit kill-switch
-/// rules on shutdown instead of tearing down `table 5280` and opening a transient leak window.
-pub type StandbyExitPreserveCell = Arc<std::sync::Mutex<Option<ts_host_net::HostRoutes>>>;
+/// rules (and optional FreeBSD `keelstandby0` `openresolv` pin) on shutdown instead of opening a
+/// transient leak window (`[H-15]`).
+pub type StandbyExitPreserveCell = Arc<std::sync::Mutex<Option<(ts_host_net::HostRoutes, bool)>>>;
 
 #[cfg(target_os = "linux")]
 struct TamperWatcherGuard(tokio::task::AbortHandle);
@@ -193,7 +194,8 @@ impl Drop for TamperWatcherGuard {
 /// dropped the interface is torn down and its host-FIB/resolver state is reversed together.
 struct HostGuard(
     Option<Box<dyn ts_host_net::HostNet>>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] StandbyExitPreserveCell,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    StandbyExitPreserveCell,
 );
 
 impl HostGuard {
@@ -242,11 +244,30 @@ impl Drop for HostGuard {
     fn drop(&mut self) {
         if let Some(mut host) = self.0.take() {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            if let Some(standby_routes) = self.1.lock().ok().and_then(|g| g.clone()) {
-                drop(host.apply_dns(&ts_host_net::HostDns {
-                    if_name: standby_routes.if_name.clone(),
-                    ..Default::default()
-                }));
+            if let Some((standby_routes, preserve_dns)) = self.1.lock().ok().and_then(|g| g.clone())
+            {
+                #[cfg(target_os = "freebsd")]
+                if preserve_dns && ts_host_net::freebsd_resolvconf_available() {
+                    drop(host.apply_dns(&ts_host_net::HostDns {
+                        if_name: "keelstandby0".to_owned(),
+                        nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+                        exit_global_dns: true,
+                        ..Default::default()
+                    }));
+                } else {
+                    drop(host.apply_dns(&ts_host_net::HostDns {
+                        if_name: standby_routes.if_name.clone(),
+                        ..Default::default()
+                    }));
+                }
+                #[cfg(not(target_os = "freebsd"))]
+                {
+                    let _ = preserve_dns;
+                    drop(host.apply_dns(&ts_host_net::HostDns {
+                        if_name: standby_routes.if_name.clone(),
+                        ..Default::default()
+                    }));
+                }
                 if let Err(err) = host.install_pre_tun_exit_killswitch(&standby_routes) {
                     tracing::error!(
                         error = %err,

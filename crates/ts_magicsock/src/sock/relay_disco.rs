@@ -40,6 +40,9 @@ impl MagicSock {
         peer: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
     ) -> bool {
+        if self.only_tcp_443() {
+            return false;
+        }
         let m = crate::metrics::metrics();
         if !endpoint.is_for_pair(&self.our_disco.public_key(), &peer) {
             tracing::debug!(
@@ -176,21 +179,18 @@ impl MagicSock {
                 return;
             }
         };
-        if self.is_replayed_disco_nonce(claimed_sender, rx_nonce) {
+        if self.has_seen_disco_nonce(claimed_sender, rx_nonce) {
             return;
         }
-        // Charge `try_take_udp_disco_token_for` strictly AFTER message-type, replay, solicited,
-        // and challenge state checks inside each arm (`[H-08]`).
-        // The restriction is on the branches that put a datagram back on the wire at `from`, and
-        // only those. Message class decides: a challenge is answered and then pinged at `from`, a
-        // relayed ping is ponged at `from`, so for those two `from` is a host-sourced send target
-        // chosen by whoever wrote the source field. A pong sends nothing and is taken as given.
+        // Charge `try_take_udp_disco_token_for` and commit `record_disco_nonce` strictly AFTER
+        // outer source/VNI/state checks pass inside each arm (`[H-06]`, `[H-08]`).
         let handled = match msg {
             Inbound::BindUdpRelayEndpointChallenge { sender, common } if control => {
                 if !self.relay_reply_target_allowed(&from) {
                     return;
                 }
-                self.handle_relay_challenge(sender, common, from, vni).await
+                self.handle_relay_challenge(sender, common, from, vni, rx_nonce)
+                    .await
             }
             Inbound::Ping {
                 sender,
@@ -200,11 +200,11 @@ impl MagicSock {
                 if !self.relay_reply_target_allowed(&from) {
                     return;
                 }
-                self.handle_relay_ping(sender, claimed_node_key, tx_id, from, vni)
+                self.handle_relay_ping(sender, claimed_node_key, tx_id, from, vni, rx_nonce)
                     .await
             }
             Inbound::Pong { sender, tx_id, .. } if !control => {
-                self.handle_relay_pong(sender, tx_id, from, vni);
+                self.handle_relay_pong(sender, tx_id, from, vni, rx_nonce);
                 Ok(())
             }
             other => {
@@ -240,6 +240,7 @@ impl MagicSock {
         challenge: RelayHandshakeCommon,
         from: SocketAddr,
         vni: u32,
+        rx_nonce: [u8; 24],
     ) -> Result<(), Error> {
         if challenge.vni != vni {
             tracing::debug!(
@@ -294,6 +295,9 @@ impl MagicSock {
         if !self.try_take_udp_disco_token_for(server) {
             return Ok(());
         }
+        if self.record_disco_nonce(server, rx_nonce) {
+            return Ok(());
+        }
 
         let frame = disco::seal_relay_bind_answer(&self.our_disco, &server, common)?;
         let wire = disco::geneve_encap_disco(vni, true, &frame);
@@ -342,6 +346,7 @@ impl MagicSock {
         tx_id: disco::TxId,
         from: SocketAddr,
         vni: u32,
+        rx_nonce: [u8; 24],
     ) -> Result<(), Error> {
         let m = crate::metrics::metrics();
         let binding = {
@@ -382,6 +387,9 @@ impl MagicSock {
         if self.is_replayed_ping(sender, tx_id) {
             tracing::trace!(%sender, %from, ?tx_id, vni, "dropping replayed relayed disco ping");
             m.disco_ping_recv_rejected.inc();
+            return Ok(());
+        }
+        if self.record_disco_nonce(sender, rx_nonce) {
             return Ok(());
         }
 
@@ -453,7 +461,11 @@ impl MagicSock {
         tx_id: disco::TxId,
         from: SocketAddr,
         vni: u32,
+        rx_nonce: [u8; 24],
     ) {
+        if self.only_tcp_443() {
+            return;
+        }
         let m = crate::metrics::metrics();
         m.disco_pong_recv.inc();
         if !lock(&self.relay_paths).has_solicited_pong(&sender, &tx_id, from, vni) {
@@ -477,6 +489,9 @@ impl MagicSock {
                 vni,
                 "dropping relayed pong: no outstanding handshake bound to this source"
             );
+            return;
+        }
+        if self.record_disco_nonce(sender, rx_nonce) {
             return;
         }
         // Take the match and the usability separately. Whether the pong was *solicited* is
@@ -998,17 +1013,20 @@ impl MagicSock {
         lock(&self.reflexive).clear();
         *lock(&self.portmapped) = None;
         lock(&self.relay_alloc).clear();
+        *lock(&self.cached_dynamic_relay_ips) = None;
+        lock(&self.stun_in_flight).clear();
     }
 
     pub(super) fn has_seen_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
+        let now = Instant::now();
         lock(&self.recent_ping_txids)
-            .get(&sender)
-            .is_some_and(|(ring, _)| ring.contains(&tx_id))
+            .get_mut(&sender)
+            .is_some_and(|set| set.contains(&tx_id, now))
     }
 
-    /// Record `(sender, tx_id)` in a per-peer bounded ring; returns `true` if already seen (replay).
+    /// Record `(sender, tx_id)` in a two-generation 60s window; returns `true` if already seen
+    /// or saturated within the active window (`[H-06]`).
     pub(super) fn is_replayed_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
-        const MAX_RECENT_PINGS_PER_PEER: usize = 64;
         const MAX_RECENT_PING_PEERS: usize = 1024;
         let now = Instant::now();
         let mut recent = lock(&self.recent_ping_txids);
@@ -1016,52 +1034,43 @@ impl MagicSock {
             && recent.len() >= MAX_RECENT_PING_PEERS
             && let Some(oldest) = recent
                 .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
+                .min_by_key(|(_, set)| set.last_seen)
                 .map(|(&k, _)| k)
         {
             recent.remove(&oldest);
         }
-        let (ring, last_seen) = recent
+        recent
             .entry(sender)
-            .or_insert_with(|| (VecDeque::new(), now));
-        *last_seen = now;
-        if ring.contains(&tx_id) {
-            return true;
-        }
-        if ring.len() >= MAX_RECENT_PINGS_PER_PEER {
-            ring.pop_front();
-        }
-        ring.push_back(tx_id);
-        false
+            .or_insert_with(|| TimedReplaySet::new(now))
+            .insert(tx_id, now)
     }
 
-    /// Bounded per-sender 64-entry 24-byte Disco box-nonce ring dropping replays before debiting
-    /// `32/s` (`[H-08]`).
-    pub(super) fn is_replayed_disco_nonce(&self, sender: DiscoPublicKey, nonce: [u8; 24]) -> bool {
-        const MAX_RECENT_NONCES_PER_PEER: usize = 64;
+    /// Read-only check against the sender's two-generation 60s Disco box-nonce filter (`[H-06]`).
+    pub(super) fn has_seen_disco_nonce(&self, sender: DiscoPublicKey, nonce: [u8; 24]) -> bool {
+        let now = Instant::now();
+        lock(&self.recent_disco_nonces)
+            .get_mut(&sender)
+            .is_some_and(|set| set.contains(&nonce, now))
+    }
+
+    /// Commit `nonce` into the sender's two-generation 60s Disco box-nonce filter strictly after
+    /// per-arm source/VNI/state validation passes; returns `true` on replay/saturation (`[H-06]`).
+    pub(super) fn record_disco_nonce(&self, sender: DiscoPublicKey, nonce: [u8; 24]) -> bool {
         let now = Instant::now();
         let mut recent = lock(&self.recent_disco_nonces);
         if !recent.contains_key(&sender)
             && recent.len() >= Self::MAX_DISCO_AUX_ENTRIES
             && let Some(oldest) = recent
                 .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
+                .min_by_key(|(_, set)| set.last_seen)
                 .map(|(&k, _)| k)
         {
             recent.remove(&oldest);
         }
-        let (ring, last_seen) = recent
+        recent
             .entry(sender)
-            .or_insert_with(|| (VecDeque::new(), now));
-        *last_seen = now;
-        if ring.contains(&nonce) {
-            return true;
-        }
-        if ring.len() >= MAX_RECENT_NONCES_PER_PEER {
-            ring.pop_front();
-        }
-        ring.push_back(nonce);
-        false
+            .or_insert_with(|| TimedReplaySet::new(now))
+            .insert(nonce, now)
     }
 
     pub(super) fn try_take_udp_pre_aead_disco_token(
@@ -1163,11 +1172,21 @@ impl MagicSock {
     }
 
     /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`, `[D-H01]`, `[H-13]`, `[H-06]`).
+    #[cfg(test)]
     pub(super) fn open_udp_disco_prechecked(
         &self,
         datagram: &mut [u8],
         from_ip: IpAddr,
     ) -> Option<Inbound> {
+        self.open_udp_disco_prechecked_with_nonce(datagram, from_ip)
+            .map(|(msg, _)| msg)
+    }
+
+    pub(super) fn open_udp_disco_prechecked_with_nonce(
+        &self,
+        datagram: &mut [u8],
+        from_ip: IpAddr,
+    ) -> Option<(Inbound, [u8; 24])> {
         if datagram.len() > Self::MAX_DISCO_FRAME_LEN || datagram.len() < 62 {
             return None;
         }
@@ -1221,28 +1240,31 @@ impl MagicSock {
                 return None;
             }
         };
-        if self.is_replayed_disco_nonce(claimed_sender, rx_nonce) {
+        if self.has_seen_disco_nonce(claimed_sender, rx_nonce) {
             return None;
         }
-        Some(msg)
+        Some((msg, rx_nonce))
     }
 
     /// Open a DERP-relayed disco frame, reusing a cached `SalsaBox` if one already exists for
     /// `claimed_sender` without invoking `binding_verifier` ahead of capability checks (`[M-10]`),
-    /// and rate-limiting uncached X25519 DH misses per DERP source node (`[D-L02]`).
+    /// rate-limiting uncached X25519 DH misses per DERP source node (`[D-L02]`), and checking the
+    /// two-generation nonce filter read-only (`[H-06]`).
     pub(super) fn open_derp_disco_cached(
         &self,
         frame: &mut [u8],
         derp_src: &NodePublicKey,
-    ) -> Result<Inbound, crate::error::DiscoError> {
+    ) -> Result<(Inbound, [u8; 24]), crate::error::DiscoError> {
         const DERP_UNCACHED_DH_BURST_MT: u64 = 32_000;
         const DERP_UNCACHED_DH_REFILL_PER_SEC: u64 = 8;
-        if frame.len() > Self::MAX_DISCO_FRAME_LEN {
+        if frame.len() > Self::MAX_DISCO_FRAME_LEN || frame.len() < 62 {
             return Err(crate::error::DiscoError::Malformed);
         }
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
             return Err(crate::error::DiscoError::Malformed);
         };
+        let mut rx_nonce = [0u8; 24];
+        rx_nonce.copy_from_slice(&frame[38..62]);
         let existing = {
             let mut boxes = lock(&self.disco_boxes);
             boxes.get_mut(&claimed_sender).map(|(bx, ts)| {
@@ -1250,14 +1272,13 @@ impl MagicSock {
                 Arc::clone(bx)
             })
         };
-        if let Some(bx) = existing {
-            return disco::open_with_box(&bx, frame);
-        }
-        if lock(&self.paths).contains_key(&claimed_sender) {
+        let msg = if let Some(bx) = existing {
+            disco::open_with_box(&bx, frame)?
+        } else if lock(&self.paths).contains_key(&claimed_sender) {
             let Some(bx) = self.get_or_cache_disco_box(claimed_sender, false) else {
                 return Err(crate::error::DiscoError::Malformed);
             };
-            disco::open_with_box(&bx, frame)
+            disco::open_with_box(&bx, frame)?
         } else {
             let now = Instant::now();
             let allowed = {
@@ -1284,8 +1305,9 @@ impl MagicSock {
             if !allowed {
                 return Err(crate::error::DiscoError::Malformed);
             }
-            disco::open(&self.our_disco, frame)
-        }
+            disco::open(&self.our_disco, frame)?
+        };
+        Ok((msg, rx_nonce))
     }
 
     /// Whether an inbound peer-relay message sourced from `from` may be **replied to**.
@@ -1579,6 +1601,9 @@ impl MagicSock {
         source: ReflexiveSource,
         now: Instant,
     ) {
+        if self.only_tcp_443() {
+            return;
+        }
         let addr = canonical_socket_addr(addr);
         if addr.port() == 0 {
             return;
@@ -1766,6 +1791,7 @@ impl MagicSock {
                 // overlay/underlay IPv6 is disabled.
                 true
             }
+            Some(_) if self.only_tcp_443() => true,
             Some(addr) => {
                 self.note_reflexive(addr, ReflexiveSource::Stun);
                 true
@@ -1774,11 +1800,23 @@ impl MagicSock {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_disco(
         &self,
         msg: Inbound,
         from: SocketAddr,
         local_ip: Option<IpAddr>,
+    ) -> Result<(), Error> {
+        self.handle_disco_with_nonce(msg, from, local_ip, None)
+            .await
+    }
+
+    pub(super) async fn handle_disco_with_nonce(
+        &self,
+        msg: Inbound,
+        from: SocketAddr,
+        local_ip: Option<IpAddr>,
+        rx_nonce: Option<[u8; 24]>,
     ) -> Result<(), Error> {
         match msg {
             Inbound::Ping {
@@ -1847,6 +1885,11 @@ impl MagicSock {
                     m.disco_ping_recv_rejected.inc();
                     return Ok(());
                 }
+                if let Some(n) = rx_nonce
+                    && self.record_disco_nonce(sender, n)
+                {
+                    return Ok(());
+                }
 
                 let local_ip = self.sanitize_local_ip(local_ip);
                 // The ping passed the binding, target, and replay checks; learn its source and pong it.
@@ -1894,6 +1937,9 @@ impl MagicSock {
             Inbound::Pong { sender, tx_id, src } => {
                 // Count every inbound pong, solicited or not, before classifying it.
                 crate::metrics::metrics().disco_pong_recv.inc();
+                if self.only_tcp_443() {
+                    return Ok(());
+                }
                 let is_solicited = {
                     let paths = lock(&self.paths);
                     paths
@@ -1970,6 +2016,11 @@ impl MagicSock {
                 // `note_reflexive` keeps only a global address, recorded as a peer observation
                 // that ages out. Locked disjointly from `paths` above (never nested).
                 if solicited {
+                    if let Some(n) = rx_nonce
+                        && self.record_disco_nonce(sender, n)
+                    {
+                        return Ok(());
+                    }
                     // A solicited pong matched an outstanding ping we sent — this confirms a direct
                     // path and feeds the direct-vs-DERP ratio.
                     crate::metrics::metrics().disco_pong_recv_solicited.inc();
@@ -2085,5 +2136,128 @@ impl MagicSock {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn note_data_recv_activity_with_local_ip(
+        &self,
+        peer: &DiscoPublicKey,
+        from: SocketAddr,
+        local_ip: Option<IpAddr>,
+    ) {
+        if !self.silent_disco.load(Ordering::Relaxed) || self.only_tcp_443() {
+            return;
+        }
+        let canonical_from = canonical_socket_addr(from);
+        let mut paths = lock(&self.paths);
+        if let Some(pp) = paths.get_mut(peer) {
+            let ip_matches = match (pp.candidate_local_ip(canonical_from), local_ip) {
+                (Some(pinned), Some(rx_ip)) => rx_ip.to_canonical() == pinned,
+                _ => true,
+            };
+            if ip_matches {
+                pp.note_recv_activity(canonical_from, Instant::now());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_data_recv_activity(&self, peer: &DiscoPublicKey, from: SocketAddr) {
+        self.note_data_recv_activity_with_local_ip(peer, from, None);
+    }
+
+    /// Seal a disco `CallMeMaybe` addressed to `receiver`, carrying our candidate endpoints so the
+    /// peer will disco-ping us and open a direct path. Sent over DERP by the caller.
+    ///
+    /// The endpoint set is exactly [`MagicSock::self_endpoints`] — the same addresses already
+    /// advertised to control (Go builds its CallMeMaybe from the same `lastEndpoints`,
+    /// magicsock.go:2683-2687). No address beyond what control already receives is disclosed.
+    pub fn seal_call_me_maybe(&self, receiver: &DiscoPublicKey) -> Result<Vec<u8>, Error> {
+        if self.only_tcp_443() {
+            return Err(Error::NoPath);
+        }
+        let endpoints: Vec<SocketAddr> =
+            self.self_endpoints().into_iter().map(|e| e.addr).collect();
+        let frame = disco::seal_call_me_maybe(&self.our_disco, receiver, &endpoints)?;
+        // We only seal here; the DERP send happens in ts_runtime (multiderp). Count the seal as the
+        // closest magicsock-owned signal (see the field doc).
+        crate::metrics::metrics().disco_call_me_maybe_sealed.inc();
+        Ok(frame)
+    }
+
+    /// The current best confirmed direct address for a peer, or `None` if there is no
+    /// trusted direct path (caller must use DERP — never the host network).
+    pub fn best_addr(&self, peer: &DiscoPublicKey) -> Option<SocketAddr> {
+        if self.only_tcp_443() {
+            return None;
+        }
+        let paths = lock(&self.paths);
+        paths.get(peer)?.best_addr(Instant::now())
+    }
+
+    /// The current best confirmed direct address for a peer **and its last-measured RTT**, or `None`
+    /// if there is no trusted direct path. The latency is from the most recent confirming pong (up
+    /// to one probe interval stale). Used to report per-peer direct-path latency.
+    pub fn best_addr_and_latency(
+        &self,
+        peer: &DiscoPublicKey,
+    ) -> Option<(SocketAddr, core::time::Duration)> {
+        if self.only_tcp_443() {
+            return None;
+        }
+        let paths = lock(&self.paths);
+        paths.get(peer)?.best_addr_and_latency(Instant::now())
+    }
+}
+
+/// Two-generation time-windowed deduplication set sized strictly above `32/s * 60s = 1920` so
+/// 65-packet cyclic replays cannot evict live entries within the window (`[H-06]`).
+pub(super) struct TimedReplaySet<T> {
+    prev: std::collections::HashSet<T>,
+    curr: std::collections::HashSet<T>,
+    curr_started: Instant,
+    pub(super) last_seen: Instant,
+}
+
+impl<T: Eq + core::hash::Hash + Copy> TimedReplaySet<T> {
+    const GEN_WINDOW: Duration = Duration::from_secs(60);
+    const MAX_PER_GEN: usize = 2_048;
+
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            prev: std::collections::HashSet::new(),
+            curr: std::collections::HashSet::new(),
+            curr_started: now,
+            last_seen: now,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.curr_started);
+        if elapsed >= Self::GEN_WINDOW * 2 {
+            self.prev.clear();
+            self.curr.clear();
+            self.curr_started = now;
+        } else if elapsed >= Self::GEN_WINDOW {
+            self.prev = core::mem::take(&mut self.curr);
+            self.curr_started = now;
+        }
+    }
+
+    pub(super) fn contains(&mut self, item: &T, now: Instant) -> bool {
+        self.advance(now);
+        self.curr.contains(item) || self.prev.contains(item) || self.curr.len() >= Self::MAX_PER_GEN
+    }
+
+    pub(super) fn insert(&mut self, item: T, now: Instant) -> bool {
+        self.advance(now);
+        self.last_seen = now;
+        if self.curr.contains(&item)
+            || self.prev.contains(&item)
+            || self.curr.len() >= Self::MAX_PER_GEN
+        {
+            return true;
+        }
+        self.curr.insert(item);
+        false
     }
 }

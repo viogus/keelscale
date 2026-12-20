@@ -515,7 +515,7 @@ impl UdpRelayServer {
     /// Enable or disable `only-tcp-443` silencing on the relay server, clearing active VNI
     /// sessions immediately when enabled (`[H-10]`).
     pub fn set_only_tcp_443(&self, on: bool) {
-        self.inner.only_tcp_443.store(on, Ordering::Relaxed);
+        self.inner.only_tcp_443.store(on, Ordering::Release);
         if on {
             let mut st = lock_state(&self.inner.state);
             st.sessions_by_vni.clear();
@@ -569,7 +569,7 @@ impl UdpRelayServerInner {
         now: Instant,
     ) -> Option<RelayServerEndpoint> {
         let [a, b] = client_disco;
-        if self.only_tcp_443.load(Ordering::Relaxed) || a == b {
+        if self.only_tcp_443.load(Ordering::Acquire) || a == b {
             return None;
         }
         let port = self.bound_addr.port();
@@ -595,11 +595,17 @@ impl UdpRelayServerInner {
         };
 
         let mut st = lock_state(&self.state);
+        if self.only_tcp_443.load(Ordering::Acquire) {
+            return None;
+        }
         st.gc_expired(now);
         let dyn_ips = if st.static_endpoints.is_empty() && !need_dynamic {
             drop(st);
             let ips = (self.dynamic_ips)();
             st = lock_state(&self.state);
+            if self.only_tcp_443.load(Ordering::Acquire) {
+                return None;
+            }
             st.gc_expired(now);
             ips
         } else {
@@ -832,7 +838,7 @@ impl UdpRelayServerInner {
         from: SocketAddr,
         local_ip: Option<IpAddr>,
     ) {
-        if self.only_tcp_443.load(Ordering::Relaxed) {
+        if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
         let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
@@ -1138,7 +1144,7 @@ impl UdpRelayServerInner {
         vni: u32,
         now: Instant,
     ) {
-        if self.only_tcp_443.load(Ordering::Relaxed) {
+        if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
         let (peer_idx, dst, dst_local_ip) = {

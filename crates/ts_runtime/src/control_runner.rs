@@ -111,6 +111,8 @@ pub struct ControlRunner {
     /// clock skew and post-boot NTP `CLOCK_REALTIME` jumps (`sysntpd` on RTC-less OpenWrt routers).
     control_clock: ControlClock,
     last_persisted_control_time: Option<chrono::DateTime<chrono::Utc>>,
+    /// Coalescing channel feeding the single background `max_control_time` writer task (`[M-04]`).
+    control_time_tx: watch::Sender<Option<chrono::DateTime<chrono::Utc>>>,
     /// Public key reported expired by `RegisterResponse.NodeKeyExpired` during `on_start`, kept
     /// latched so an opening `MapResponse` with a pre-NTP clock or omitted `KeyExpiry` cannot
     /// clobber startup `DeviceState::Expired` back to `Running`.
@@ -913,6 +915,20 @@ impl Actor for ControlRunner {
             })
         };
 
+        let (control_time_tx, mut control_time_rx) =
+            watch::channel::<Option<chrono::DateTime<chrono::Utc>>>(None);
+        if let Some(dir) = params.config.netmap_cache_dir.clone() {
+            tokio::spawn(async move {
+                let cache = ts_control::NetmapCache::new(dir);
+                while control_time_rx.changed().await.is_ok() {
+                    let watermark = *control_time_rx.borrow_and_update();
+                    if let Some(wm) = watermark {
+                        cache.store_max_control_time(wm).await;
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             client,
             params,
@@ -937,6 +953,7 @@ impl Actor for ControlRunner {
                 cc
             },
             last_persisted_control_time: initial_ct_floor,
+            control_time_tx,
             boot_expired_key,
             self_expiry_timer: AbortOnDrop(None),
             reauth_cooldown_timer: AbortOnDrop(None),
@@ -1257,24 +1274,28 @@ impl ControlClock {
         mono_now: Instant,
     ) -> bool {
         self.observe_with_local(control_time, local_now_utc(), mono_now)
+            .1
     }
 
+    /// Validate and ingest a `ControlTime` sample, returning `(accepted, anchor_advanced)` so
+    /// callers can persist accepted keepalive watermarks (`[M-04]`) while re-evaluating self-node
+    /// expiry only when the monotonic anchor actually advances.
     pub(crate) fn observe_with_local(
         &mut self,
         control_time: chrono::DateTime<chrono::Utc>,
         local_now: chrono::DateTime<chrono::Utc>,
         mono_now: Instant,
-    ) -> bool {
+    ) -> (bool, bool) {
         let year = chrono::Datelike::year(&control_time);
         if !(1970..=9999).contains(&year) || control_time < ts_control::flag_expired_peers_epoch() {
             tracing::warn!(%control_time, "ignoring out-of-bounds or pre-epoch MapResponse.ControlTime");
-            return false;
+            return (false, false);
         }
         if let Some(floor) = self.min_floor
             && control_time < floor
         {
             tracing::warn!(%control_time, %floor, "ignoring MapResponse.ControlTime below monotonic watermark floor");
-            return false;
+            return (false, false);
         }
         let eff_local = self.effective_local_now(local_now, mono_now);
         if self.anchor.is_none()
@@ -1282,7 +1303,7 @@ impl ControlClock {
             && control_time < eff_local - chrono::TimeDelta::days(30)
         {
             tracing::warn!(%control_time, %eff_local, "ignoring extreme backward initial MapResponse.ControlTime");
-            return false;
+            return (false, false);
         }
         const MAX_BACKWARD_SKEW_MS: i64 = 10 * 60 * 1_000;
         let advance_anchor = match self.anchor {
@@ -1299,7 +1320,7 @@ impl ControlClock {
                         %estimated,
                         "ignoring backward-regressed MapResponse.ControlTime"
                     );
-                    return false;
+                    return (false, false);
                 }
                 diff_ms > 1_000
             }
@@ -1310,7 +1331,7 @@ impl ControlClock {
         if advance_anchor {
             self.anchor = Some((control_time, mono_now));
         }
-        advance_anchor
+        (true, advance_anchor)
     }
 
     pub(crate) fn now_utc(
@@ -1318,9 +1339,14 @@ impl ControlClock {
         mono_now: Instant,
         fallback_local: chrono::DateTime<chrono::Utc>,
     ) -> chrono::DateTime<chrono::Utc> {
-        match self.anchor {
+        let eff_local = self.effective_local_now(fallback_local, mono_now);
+        let base = match self.anchor {
             Some((ct, at)) => saturating_add_elapsed(ct, mono_now.saturating_duration_since(at)),
-            None => fallback_local,
+            None => eff_local,
+        };
+        match self.min_floor {
+            Some(floor) => base.max(floor),
+            None => base,
         }
     }
 }
@@ -1599,34 +1625,35 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             StreamMessage::Next(msg) => {
                 let mono_now = Instant::now();
                 let local_now = local_now_utc();
-                let control_time_changed = msg.control_time.is_some_and(|ct| {
-                    self.control_clock
-                        .observe_with_local(ct, local_now, mono_now)
-                });
-                if control_time_changed
+                let (control_time_accepted, control_time_changed) =
+                    msg.control_time.map_or((false, false), |ct| {
+                        self.control_clock
+                            .observe_with_local(ct, local_now, mono_now)
+                    });
+                if control_time_accepted
                     && let Some(ct) = msg.control_time
-                    && let Some(dir) = self.params.config.netmap_cache_dir.as_ref()
+                    && self.params.config.netmap_cache_dir.is_some()
                 {
-                    let capped_ct = if local_now
-                        >= ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365)
-                    {
-                        ct.min(local_now + chrono::TimeDelta::minutes(10))
+                    let epoch_plus_year =
+                        ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
+                    let capped_ct = if local_now >= epoch_plus_year {
+                        Some(ct.min(local_now + chrono::TimeDelta::minutes(10)))
                     } else {
-                        ct
+                        self.last_persisted_control_time
+                            .map(|prior| ct.min(prior + chrono::TimeDelta::hours(24)))
                     };
-                    let watermark = capped_ct
-                        .checked_sub_signed(chrono::TimeDelta::seconds(600))
-                        .unwrap_or(capped_ct)
-                        .max(ts_control::flag_expired_peers_epoch());
-                    if self
-                        .last_persisted_control_time
-                        .is_none_or(|prev| watermark >= prev + chrono::TimeDelta::seconds(60))
-                    {
-                        self.last_persisted_control_time = Some(watermark);
-                        let cache = ts_control::NetmapCache::new(dir.clone());
-                        tokio::spawn(async move {
-                            cache.store_max_control_time(watermark).await;
-                        });
+                    if let Some(capped_ct) = capped_ct {
+                        let watermark = capped_ct
+                            .checked_sub_signed(chrono::TimeDelta::seconds(600))
+                            .unwrap_or(capped_ct)
+                            .max(ts_control::flag_expired_peers_epoch());
+                        if self
+                            .last_persisted_control_time
+                            .is_none_or(|prev| watermark >= prev + chrono::TimeDelta::seconds(60))
+                        {
+                            self.last_persisted_control_time = Some(watermark);
+                            self.control_time_tx.send_replace(Some(watermark));
+                        }
                     }
                 }
 

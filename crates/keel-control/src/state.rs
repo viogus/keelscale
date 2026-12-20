@@ -32,13 +32,14 @@ use super::{
         check_dyn_active_quotas, check_dyn_active_quotas_excluding_stale,
         check_or_select_bk_retained_eviction, clear_ha_probe_state, commit_cand_onto_live,
         commit_map_fields_onto_live, elect_primary_routes, evict_stream_signal,
-        filter_advertised_routes_for_record, has_active_authorized_machine_inner,
-        match_bootstrap_key_digest, reap_and_sync_unstreamed_ephemerals, recompute_derived,
-        record_ha_pong_inner, remaining_dyn_route_budget, resolve_wire_user,
-        restore_persisted_dynamic_nodes, select_expired_dyn_eviction, sha256_auth_secret,
-        tick_ha_probes_inner, try_apply_map_update_fast, try_open_map_session_fast,
-        try_register_existing_fast, unique_node_name, update_record_from_map_req,
-        validate_static_tofu_bootstrap, verify_machine_key,
+        filter_advertised_routes_for_record, has_active_authorized_machine_for_tier_inner,
+        has_active_authorized_machine_inner, match_bootstrap_key_digest,
+        reap_and_sync_unstreamed_ephemerals, recompute_derived, record_ha_pong_inner,
+        remaining_dyn_route_budget, resolve_wire_user, restore_persisted_dynamic_nodes,
+        select_expired_dyn_eviction, sha256_auth_secret, tick_ha_probes_inner,
+        try_apply_map_update_fast, try_open_map_session_fast, try_register_existing_fast,
+        unique_node_name, update_record_from_map_req, validate_static_tofu_bootstrap,
+        verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -2353,6 +2354,17 @@ impl ControlState {
     /// (`[H-04]`).
     pub fn has_active_authorized_machine(&self, mk: &MachinePublicKey) -> bool {
         has_active_authorized_machine_inner(&self.lock_inner(), mk)
+    }
+
+    /// Whether `mk` remains authorized for the specific preflight connection tier (`[M-02]`):
+    /// a `Static`-tier session requires an active static node/manifest entry so revoking a static
+    /// node immediately evicts its static-reserved connection even if `mk` also owns a dynamic node.
+    pub fn has_active_authorized_machine_for_tier(
+        &self,
+        mk: &MachinePublicKey,
+        tier: PreflightAuth,
+    ) -> bool {
+        has_active_authorized_machine_for_tier_inner(&self.lock_inner(), mk, tier)
     }
 
     /// Verify internal `nodes <-> key_to_id` bijection and IPv4 uniqueness invariants (used by

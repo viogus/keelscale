@@ -471,6 +471,7 @@ mod msg_impl {
             sender.send(
                 self.peer_db
                     .get_route(ip.into())
+                    .filter(|(_id, node)| !node.expired && !node.unsigned_peer_api_only)
                     .map(|(_id, node)| node.clone())
                     .collect(),
             );
@@ -1317,7 +1318,6 @@ impl PeerTracker {
 
         let node_key = node.node_key;
         if node.unsigned_peer_api_only {
-            self.endpoint_disco.remove(&node_key);
             return self.store_disco(node, EndpointDisco::default());
         }
         let from_control = disco_key_from_control(node.disco_key);

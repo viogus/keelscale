@@ -661,7 +661,56 @@ struct MachineSlotState {
     dynamic_body_inflight: usize,
     dwell_budget_ms: u64,
     dwell_last: Instant,
-    active_slots: BTreeMap<u64, watch::Sender<bool>>,
+    active_slots: BTreeMap<u64, (PreflightAuth, watch::Sender<bool>)>,
+}
+
+pub(crate) const MAX_IDLE_DWELL_ENTRIES: usize = 4_096;
+
+impl MachineSlotState {
+    fn is_idle(&self) -> bool {
+        self.inflight_total == 0 && self.active_slots.is_empty() && self.dynamic_body_inflight == 0
+    }
+
+    fn refill_dwell(&mut self, now: Instant) {
+        let since_ms = u64::try_from(now.saturating_duration_since(self.dwell_last).as_millis())
+            .unwrap_or(60_000)
+            .min(60_000);
+        self.dwell_last = now;
+        let refill = since_ms.saturating_mul(AUTHED_BODY_DWELL_REFILL_MS_PER_SEC) / 1_000;
+        self.dwell_budget_ms = self
+            .dwell_budget_ms
+            .saturating_add(refill)
+            .min(MAX_AUTHED_BODY_DWELL_BUDGET_MS);
+    }
+
+    fn should_prune_when_idle(&mut self, now: Instant) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        self.refill_dwell(now);
+        self.dwell_budget_ms >= MAX_AUTHED_BODY_DWELL_BUDGET_MS
+    }
+}
+
+fn prune_idle_dwell_entries(
+    by_machine: &mut HashMap<MachinePublicKey, MachineSlotState>,
+    now: Instant,
+) {
+    by_machine.retain(|_, st| !st.should_prune_when_idle(now));
+    let idle_count = by_machine.values().filter(|st| st.is_idle()).count();
+    if idle_count <= MAX_IDLE_DWELL_ENTRIES {
+        return;
+    }
+    let to_drop = idle_count - MAX_IDLE_DWELL_ENTRIES;
+    let mut victims: Vec<(Instant, MachinePublicKey)> = by_machine
+        .iter()
+        .filter(|(_, st)| st.is_idle())
+        .map(|(mk, st)| (st.dwell_last, *mk))
+        .collect();
+    victims.sort_by_key(|(ts, _)| *ts);
+    for (_, mk) in victims.into_iter().take(to_drop) {
+        by_machine.remove(&mk);
+    }
 }
 
 struct MachineLimiterInner {
@@ -688,6 +737,7 @@ impl Drop for MachineReservation {
         if self.activated {
             return;
         }
+        let now = Instant::now();
         let mut g = self
             .limiter
             .inner
@@ -695,12 +745,14 @@ impl Drop for MachineReservation {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            st.inflight_total == 0 && st.active_slots.is_empty() && st.dynamic_body_inflight == 0
+            st.should_prune_when_idle(now)
         } else {
             false
         };
         if remove {
             g.by_machine.remove(&self.machine_key);
+        } else {
+            prune_idle_dwell_entries(&mut g.by_machine, now);
         }
     }
 }
@@ -713,6 +765,7 @@ pub(crate) struct MachineSessionGuard {
 
 impl Drop for MachineSessionGuard {
     fn drop(&mut self) {
+        let now = Instant::now();
         let mut g = self
             .limiter
             .inner
@@ -721,12 +774,14 @@ impl Drop for MachineSessionGuard {
         let remove = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
             st.active_slots.remove(&self.slot_id);
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            st.inflight_total == 0 && st.active_slots.is_empty() && st.dynamic_body_inflight == 0
+            st.should_prune_when_idle(now)
         } else {
             false
         };
         if remove {
             g.by_machine.remove(&self.machine_key);
+        } else {
+            prune_idle_dwell_entries(&mut g.by_machine, now);
         }
     }
 }
@@ -741,6 +796,15 @@ impl MachineSessionLimiter {
                 by_machine: HashMap::new(),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_machine_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_machine
+            .len()
     }
 
     pub(crate) fn try_take_dynamic_body_slot(&self, machine_key: &MachinePublicKey) -> bool {
@@ -759,18 +823,21 @@ impl MachineSessionLimiter {
     }
 
     pub(crate) fn release_dynamic_body_slot(&self, machine_key: &MachinePublicKey) {
+        let now = Instant::now();
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remove = if let Some(st) = g.by_machine.get_mut(machine_key) {
             st.dynamic_body_inflight = st.dynamic_body_inflight.saturating_sub(1);
-            st.inflight_total == 0 && st.active_slots.is_empty() && st.dynamic_body_inflight == 0
+            st.should_prune_when_idle(now)
         } else {
             false
         };
         if remove {
             g.by_machine.remove(machine_key);
+        } else {
+            prune_idle_dwell_entries(&mut g.by_machine, now);
         }
     }
 
@@ -782,10 +849,9 @@ impl MachineSessionLimiter {
         machine_key: &MachinePublicKey,
         elapsed: Duration,
     ) -> bool {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if elapsed_ms < 250 {
-            return false;
-        }
+        let charge_ms = u64::try_from(elapsed.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let now = Instant::now();
         let cancels: Vec<watch::Sender<bool>> = {
             let mut g = self
@@ -795,21 +861,13 @@ impl MachineSessionLimiter {
             let Some(st) = g.by_machine.get_mut(machine_key) else {
                 return false;
             };
-            let since_ms = u64::try_from(now.saturating_duration_since(st.dwell_last).as_millis())
-                .unwrap_or(60_000)
-                .min(60_000);
-            st.dwell_last = now;
-            let refill = since_ms.saturating_mul(AUTHED_BODY_DWELL_REFILL_MS_PER_SEC) / 1_000;
-            st.dwell_budget_ms = st
-                .dwell_budget_ms
-                .saturating_add(refill)
-                .min(MAX_AUTHED_BODY_DWELL_BUDGET_MS);
-            if st.dwell_budget_ms >= elapsed_ms {
-                st.dwell_budget_ms -= elapsed_ms;
+            st.refill_dwell(now);
+            if st.dwell_budget_ms >= charge_ms {
+                st.dwell_budget_ms -= charge_ms;
                 return false;
             }
             st.dwell_budget_ms = 0;
-            st.active_slots.values().cloned().collect()
+            st.active_slots.values().map(|(_, tx)| tx.clone()).collect()
         };
         for tx in cancels {
             tx.send_replace(true);
@@ -817,11 +875,11 @@ impl MachineSessionLimiter {
         true
     }
 
-    /// Cancel all active authenticated Noise H2 connections whose `MachinePublicKey` fails
-    /// `is_authorized` (e.g. after `SIGHUP` revocation or dynamic expiry, `[H-04]`).
+    /// Cancel all active authenticated Noise H2 connections whose `(MachinePublicKey, tier)` fails
+    /// `is_authorized` (e.g. after `SIGHUP` revocation or dynamic expiry, `[H-04]`, `[M-02]`).
     pub(crate) fn evict_unauthorized<F>(&self, mut is_authorized: F) -> usize
     where
-        F: FnMut(&MachinePublicKey) -> bool,
+        F: FnMut(&MachinePublicKey, PreflightAuth) -> bool,
     {
         let cancels: Vec<watch::Sender<bool>> = {
             let g = self
@@ -830,8 +888,10 @@ impl MachineSessionLimiter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut out = Vec::new();
             for (mk, st) in &g.by_machine {
-                if !st.active_slots.is_empty() && !is_authorized(mk) {
-                    out.extend(st.active_slots.values().cloned());
+                for &(tier, ref tx) in st.active_slots.values() {
+                    if !is_authorized(mk, tier) {
+                        out.push(tx.clone());
+                    }
                 }
             }
             out
@@ -879,7 +939,11 @@ impl MachineSessionLimiter {
 }
 
 impl MachineReservation {
-    pub(crate) fn activate(mut self, cancel_tx: watch::Sender<bool>) -> MachineSessionGuard {
+    pub(crate) fn activate(
+        mut self,
+        tier: PreflightAuth,
+        cancel_tx: watch::Sender<bool>,
+    ) -> MachineSessionGuard {
         self.activated = true;
         let (slot_id, evicted_tx) = {
             let mut g = self
@@ -895,12 +959,12 @@ impl MachineReservation {
                     let Some(oldest_id) = st.active_slots.keys().next().copied() else {
                         break;
                     };
-                    if let Some(tx) = st.active_slots.remove(&oldest_id) {
+                    if let Some((_, tx)) = st.active_slots.remove(&oldest_id) {
                         evicted = Some(tx);
                         break;
                     }
                 }
-                st.active_slots.insert(id, cancel_tx);
+                st.active_slots.insert(id, (tier, cancel_tx));
             }
             (id, evicted)
         };
@@ -1087,8 +1151,14 @@ impl RpcFlightTicket {
     }
 
     pub(crate) fn mark_succeeded(&mut self) {
-        if let Self::Unauthed { succeeded, .. } = self {
-            *succeeded = true;
+        match self {
+            Self::AlreadyAuthed { tracker, .. } => tracker.touch_activity(),
+            Self::Unauthed {
+                tracker, succeeded, ..
+            } => {
+                *succeeded = true;
+                tracker.touch_activity();
+            }
         }
     }
 }
@@ -1248,8 +1318,8 @@ impl ConnAuthTracker {
         }
     }
 
-    pub(crate) fn record_body_read_failure(&self, elapsed: Duration) {
-        if self.is_authed() && elapsed >= SLOW_BODY_FAILURE_THRESHOLD {
+    pub(crate) fn record_body_read_failure(&self, _elapsed: Duration) {
+        if self.is_authed() {
             let prev = self.authed_body_strikes.fetch_add(1, Ordering::AcqRel);
             if prev.saturating_add(1) >= MAX_AUTHED_BODY_STRIKES_PER_CONN {
                 self.force_close_conn();
@@ -1354,7 +1424,6 @@ impl ConnAuthTracker {
         self: &Arc<Self>,
         needs_body_budget: bool,
     ) -> Result<RpcFlightTicket, UnauthFlightReject> {
-        self.touch_activity();
         if self.is_authed() {
             let g = self
                 .gate
@@ -1504,7 +1573,7 @@ impl ConnAuthTracker {
                     machine_res,
                 } = reservation
                 {
-                    let machine_guard = machine_res.activate(self.authed_cancel_tx.clone());
+                    let machine_guard = machine_res.activate(tier, self.authed_cancel_tx.clone());
                     g.stage = ConnPermitStage::Authed {
                         tier,
                         _session_permit: session_permit,

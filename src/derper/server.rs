@@ -462,13 +462,27 @@ struct NodeClients {
     pending_handoffs: usize,
 }
 
-struct PendingHandoffGuard {
-    state: Arc<DerpServerState>,
-    key: NodePublicKey,
+pub(super) struct PendingHandoffGuard {
+    pub(super) state: Arc<DerpServerState>,
+    pub(super) key: NodePublicKey,
+    pub(super) armed: bool,
+}
+
+impl PendingHandoffGuard {
+    pub(super) fn disarm_locked(&mut self, set: &mut ClientSet) {
+        if std::mem::replace(&mut self.armed, false)
+            && let Some(entry) = set.by_key.get_mut(&self.key)
+        {
+            entry.pending_handoffs = entry.pending_handoffs.saturating_sub(1);
+        }
+    }
 }
 
 impl Drop for PendingHandoffGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut set = self
             .state
             .clients
@@ -618,13 +632,36 @@ impl ClientSet {
         (active, prior_pending)
     }
 
+    fn notify_peer_gone_disconnected(&self, key: NodePublicKey, peers: HashSet<NodePublicKey>) {
+        for peer_key in peers {
+            if peer_key == key {
+                continue;
+            }
+            if let Some(peer_entry) = self.by_key.get(&peer_key) {
+                for conn in &peer_entry.conns {
+                    drop(conn.ctrl_tx.try_send(ControlFrame::PeerGone {
+                        key,
+                        reason: PeerGoneReason::Disconnected,
+                    }));
+                }
+            }
+        }
+    }
+
     pub(super) fn release_pending_handoff(&mut self, key: &NodePublicKey) {
-        let Some(entry) = self.by_key.get_mut(key) else {
-            return;
+        let sent_to_notify = {
+            let Some(entry) = self.by_key.get_mut(key) else {
+                return;
+            };
+            entry.pending_handoffs = entry.pending_handoffs.saturating_sub(1);
+            if entry.conns.is_empty() && entry.pending_handoffs == 0 {
+                self.by_key.remove(key).map(|e| e.sent_to)
+            } else {
+                None
+            }
         };
-        entry.pending_handoffs = entry.pending_handoffs.saturating_sub(1);
-        if entry.conns.is_empty() && entry.pending_handoffs == 0 {
-            self.by_key.remove(key);
+        if let Some(peers) = sent_to_notify {
+            self.notify_peer_gone_disconnected(*key, peers);
         }
     }
 
@@ -644,19 +681,7 @@ impl ClientSet {
         };
 
         if let Some(peers) = sent_to_notify {
-            for peer_key in peers {
-                if peer_key == key {
-                    continue;
-                }
-                if let Some(peer_entry) = self.by_key.get(&peer_key) {
-                    for conn in &peer_entry.conns {
-                        drop(conn.ctrl_tx.try_send(ControlFrame::PeerGone {
-                            key,
-                            reason: PeerGoneReason::Disconnected,
-                        }));
-                    }
-                }
-            }
+            self.notify_peer_gone_disconnected(key, peers);
         }
     }
 
@@ -807,7 +832,7 @@ pub(crate) struct DerpServerState {
     pub(crate) client_sem: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     pub(crate) recheck_cursor: std::sync::atomic::AtomicUsize,
-    clients: Mutex<ClientSet>,
+    pub(super) clients: Mutex<ClientSet>,
 }
 
 impl DerpServerState {
@@ -1304,12 +1329,24 @@ async fn handle_tcp_conn(
     fr.decoder_mut().enter_established();
     drop((hs_permit, ip_permit));
 
-    let client_permit = match Arc::clone(&state.client_sem).try_acquire_owned() {
-        Ok(p) => p,
+    let (client_permit, pending_guard) = match Arc::clone(&state.client_sem).try_acquire_owned() {
+        Ok(p) => {
+            let mut set = state
+                .clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.begin_pending_handoff(client_key);
+            let guard = PendingHandoffGuard {
+                state: Arc::clone(&state),
+                key: client_key,
+                armed: true,
+            };
+            (p, guard)
+        }
         Err(_) => {
             // Track in-flight handoffs per key so concurrent handshakes from one key cannot fall
-            // through into `evict_excess_duplicate_conn()` and kick other clients (`[M-02]`).
-            let (handoff_rx, _pending_guard) = {
+            // through into `evict_excess_duplicate_conn()` and kick other clients (`[M-02]`, `[M-01]`).
+            let (handoff_rx, pending_guard) = {
                 let mut set = state
                     .clients
                     .lock()
@@ -1318,6 +1355,7 @@ async fn handle_tcp_conn(
                 let guard = PendingHandoffGuard {
                     state: Arc::clone(&state),
                     key: client_key,
+                    armed: true,
                 };
                 let rx = set.evict_oldest_for_key(&client_key).or_else(|| {
                     if active == 0 && prior_pending == 0 {
@@ -1328,7 +1366,7 @@ async fn handle_tcp_conn(
                 });
                 (rx, guard)
             };
-            if let Some(rx) = handoff_rx {
+            let permit = if let Some(rx) = handoff_rx {
                 match tokio::time::timeout(Duration::from_millis(250), rx).await {
                     Ok(Ok(p)) => p,
                     _ => match Arc::clone(&state.client_sem).try_acquire_owned() {
@@ -1342,7 +1380,8 @@ async fn handle_tcp_conn(
             } else {
                 tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
                 return;
-            }
+            };
+            (permit, pending_guard)
         }
     };
 
@@ -1355,6 +1394,7 @@ async fn handle_tcp_conn(
         state,
         verify_gen,
         client_permit,
+        pending_guard,
         shutdown_rx,
     )
     .await;
@@ -1388,6 +1428,7 @@ async fn run_derp_session(
     state: Arc<DerpServerState>,
     mut verified_gen: u64,
     client_permit: OwnedSemaphorePermit,
+    mut pending_guard: PendingHandoffGuard,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let conn_id = state.alloc_conn_id();
@@ -1441,6 +1482,7 @@ async fn run_derp_session(
                 permit_handoff: Arc::clone(&permit_handoff),
             },
         );
+        pending_guard.disarm_locked(&mut set);
     }
 
     tracing::debug!(%peer_addr, %client_key, conn_id, "DERP client connected");

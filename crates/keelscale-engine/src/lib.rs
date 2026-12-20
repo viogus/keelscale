@@ -74,7 +74,7 @@ use std::{
 pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
-pub use ts_runtime::{PeerPathReport, RelayCandidateRankReport, SelectedUdpLeg};
+pub use ts_runtime::{PeerPathReport, RelayCandidateRankReport, SelectedUdpLeg, StandbyExitPlan};
 // Re-exported so a downstream crate depending only on `tailscale` can name the auth-key secret type
 // for [`Device::new_with_secret`] without taking a separate, version-pinned dependency on `secrecy`
 // (which would risk a `SecretString`-type mismatch if the two `secrecy` majors diverged). Callers
@@ -1376,11 +1376,8 @@ impl Device {
     }
 
     /// Configure `TunActor` to downgrade `table 5280` in-place to pre-TUN exit kill-switch rules on
-    /// shutdown rather than tearing down RPDB rules (`[H-04]`).
-    pub fn set_preserve_exit_killswitch_on_shutdown(
-        &self,
-        standby: Option<(String, bool, Vec<ipnet::Ipv4Net>, Vec<ipnet::Ipv6Net>)>,
-    ) {
+    /// shutdown rather than tearing down RPDB rules (`[H-04]`, `[H-15]`).
+    pub fn set_preserve_exit_killswitch_on_shutdown(&self, standby: Option<StandbyExitPlan>) {
         self.runtime
             .set_preserve_exit_killswitch_on_shutdown(standby);
     }

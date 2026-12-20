@@ -185,6 +185,13 @@ pub struct StateUpdate {
     /// Set when `PacketFilter` + `PacketFilters` exceeded `MapResponse`-wide `CapGrant` budgets
     /// (`[H-02]`), signaling `PacketfilterUpdater` to latch lockdown.
     pub cap_grants_overflow: bool,
+    /// `true` iff a wire-level filter/grant overflow occurred on a `MapResponse` that carried at
+    /// least one named ruleset in `PacketFilters`, so base-only control planes can recover on a
+    /// clean full base update (`[H-12]`).
+    pub overflow_had_named_filters: bool,
+    /// `true` when replayed from `NetmapCache` on cold start rather than received live from
+    /// control (`[H-09]`).
+    pub from_cache: bool,
 }
 
 /// Upper bound on a single netmap frame as read off the wire, checked before allocating the read
@@ -527,6 +534,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
 
     let (packetfilter, packetfilter_overflow) = packet_filter(&map_response);
     let (cap_grants, cap_grants_overflow) = cap_grants(&map_response);
+    let overflow_had_named_filters =
+        (packetfilter_overflow || cap_grants_overflow) && !map_response.packet_filters.is_empty();
 
     fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
         x.as_ref().is_some_and(|x| !x.is_empty())
@@ -674,6 +683,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         display_messages,
         packetfilter_overflow,
         cap_grants_overflow,
+        overflow_had_named_filters,
+        from_cache: false,
     })
 }
 
