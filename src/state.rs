@@ -761,6 +761,137 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Validate `state_dir` hygiene, ownership, and permissions when it exists, allowing absent paths
+/// (`cleanup-net` and `restore_dns_checked` share this helper).
+pub(crate) fn validate_existing_or_absent_state_dir(state_dir: &Path) -> Result<(), String> {
+    validate_no_dot_components(state_dir, "state_dir")?;
+    let dir = strip_trailing_slashes(state_dir);
+    if is_forbidden_shared_state_dir(dir) {
+        return Err(format!("refusing shared state_dir {}", state_dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        check_no_symlink_ancestors(dir)?;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing cleanup-net: state directory {} is symlinked or not a directory",
+                        state_dir.display()
+                    ));
+                }
+                if (meta.mode() & 0o022) != 0 {
+                    return Err(format!(
+                        "state_dir {} is group- or world-writable (mode {:o})",
+                        state_dir.display(),
+                        meta.mode() & 0o7777
+                    ));
+                }
+                let euid = crate::ipc::current_euid();
+                if meta.uid() != euid {
+                    return Err(format!(
+                        "state_dir {} owned by uid {}, expected uid {euid}",
+                        state_dir.display(),
+                        meta.uid()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot stat state_dir {}: {e}",
+                    state_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Non-creating exclusive `flock(2)` probe on `<state_dir>/.keelscaled.lock` for `cleanup-net`.
+/// Returns `Ok(None)` if the directory or lock file does not exist, and refuses cleanly if
+/// `keelscaled` currently holds the lock.
+pub(crate) fn try_lock_existing_state_dir(
+    state_dir: &Path,
+) -> Result<Option<StateDirLock>, String> {
+    let dir = strip_trailing_slashes(state_dir);
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "refusing cleanup-net: cannot stat state directory {}: {e}",
+                state_dir.display()
+            ));
+        }
+    }
+    let lock_path = dir.join(".keelscaled.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "refusing cleanup-net: cannot open state dir lock {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat state dir lock {}: {e}", lock_path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular state dir lock {}",
+                lock_path.display()
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if !crate::ipc::is_authorized_ipc_uid(meta.uid(), euid) {
+            return Err(format!(
+                "refusing state dir lock {} owned by untrusted uid {} (expected root or uid {})",
+                lock_path.display(),
+                meta.uid(),
+                euid
+            ));
+        }
+        // SAFETY: `file` owns an open regular file descriptor; `LOCK_EX | LOCK_NB` never blocks.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(format!(
+                    "refusing cleanup-net while state directory {} is locked by keelscaled",
+                    state_dir.display()
+                ));
+            }
+            return Err(format!(
+                "lock state dir guard {}: {err}",
+                lock_path.display()
+            ));
+        }
+        Ok(Some(StateDirLock(file)))
+    }
+    #[cfg(not(unix))]
+    {
+        match opts.open(&lock_path) {
+            Ok(f) => Ok(Some(StateDirLock(f))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "refusing cleanup-net: cannot open state dir lock {}: {e}",
+                lock_path.display()
+            )),
+        }
+    }
+}
+
 /// RAII handle owning an exclusive `flock(2)` on `<state_dir>/.keelscaled.lock`.
 pub struct StateDirLock(#[allow(dead_code)] fs::File);
 

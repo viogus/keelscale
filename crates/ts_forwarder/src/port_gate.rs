@@ -633,7 +633,7 @@ impl PortGate {
                             slot.last = now;
                             continue;
                         }
-                        let limit = if proto == Proto::Udp && !has_activity {
+                        let limit = if !has_activity {
                             udp_unvalidated_idle
                         } else {
                             idle
@@ -1277,26 +1277,30 @@ mod tests {
         }
         assert_eq!(gate_a.ingress(&overflow), Admit::Dropped);
 
-        // Unvalidated UDP port reaps at `udp_unvalidated_idle` while TCP port waits for `idle`.
+        // Unvalidated UDP and TCP ports reap at `udp_unvalidated_idle` while validated TCP waits for `idle`.
         let (g3, mut reqs3, _ns3) = gate(64);
         assert_eq!(g3.ingress(&udp(5353)), Admit::Held);
         assert_eq!(g3.ingress(&tcp(443, true, false)), Admit::Held);
+        assert_eq!(g3.ingress(&tcp(8443, true, false)), Admit::Held);
         let r1 = reqs3.0.try_recv().unwrap();
         let r2 = reqs3.0.try_recv().unwrap();
+        let r3 = reqs3.0.try_recv().unwrap();
         g3.mark_open(r1);
         g3.mark_open(r2);
+        g3.mark_open(r3);
         {
             let mut inner = g3.lock();
             inner.slots(Proto::Udp)[5353].last = 0;
             inner.slots(Proto::Tcp)[443].last = 0;
-            // Fake elapsed >= 20s by shifting epoch backwards isn't possible; simulate via age 0 vs idle 0/60.
+            inner.slots(Proto::Tcp)[8443].last = 0;
+            // Fake elapsed >= 20s by shifting epoch backwards isn't possible; simulate via age 0 vs idle 0/120.
         }
         let claimed = g3.claim_for_teardown_by_activity(
             Duration::from_secs(120),
             Duration::from_secs(0),
             Duration::from_secs(10),
-            |_, _| (false, false),
+            |proto, port| (false, proto == Proto::Tcp && port == 8443),
         );
-        assert_eq!(claimed, vec![r1]);
+        assert_eq!(claimed, vec![r2, r1]);
     }
 }

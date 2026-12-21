@@ -51,12 +51,12 @@ const GLOBAL_PRE_AEAD_BURST: u32 = 65_536;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 32_768;
 const GLOBAL_BOUND_PRE_AEAD_RESERVE: u32 = 4_096;
 const GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE: u32 = 12_288;
+const AGGREGATE_SOFT_UNBOUND_PRE_AEAD_BURST: u32 = 8_192;
+const AGGREGATE_SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC: u32 = 8_192;
 const SOFT_UNBOUND_PRE_AEAD_BURST: u32 = 256;
 const SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
 const BOUND_SRC_PRE_AEAD_BURST: u32 = 1_024;
 const BOUND_SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 512;
-const SLOT_PRE_AEAD_BURST: u32 = 512;
-const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
 const SRC_PRE_AEAD_BURST: u32 = 256;
 const SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
@@ -112,7 +112,6 @@ struct ClientSlot {
     pending_cursor: usize,
     ctrl_bucket: TokenBucket,
     answer_ctrl_bucket: TokenBucket,
-    pre_aead_bucket: TokenBucket,
     soft_unbound_pre_aead_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
@@ -129,11 +128,6 @@ impl ClientSlot {
             answer_ctrl_bucket: TokenBucket::new(
                 SLOT_ANSWER_CTRL_BURST,
                 SLOT_ANSWER_CTRL_REFILL_PER_SEC,
-                now,
-            ),
-            pre_aead_bucket: TokenBucket::new(
-                SLOT_PRE_AEAD_BURST,
-                SLOT_PRE_AEAD_REFILL_PER_SEC,
                 now,
             ),
             soft_unbound_pre_aead_bucket: TokenBucket::new(
@@ -181,11 +175,7 @@ impl TokenBucket {
         }
     }
 
-    fn try_take(&mut self, now: Instant) -> bool {
-        self.try_take_with_reserve(now, 0)
-    }
-
-    fn try_take_with_reserve(&mut self, now: Instant, reserve_tokens: u32) -> bool {
+    fn refill(&mut self, now: Instant) {
         let raw_elapsed = now.saturating_duration_since(self.last_refill);
         let raw_ms = raw_elapsed.as_millis();
         let elapsed_ms = raw_ms.min(60_000) as u64;
@@ -201,6 +191,19 @@ impl TokenBucket {
                 self.last_refill += Duration::from_millis(elapsed_ms);
             }
         }
+    }
+
+    fn can_take(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.millitokens >= 1000
+    }
+
+    fn try_take(&mut self, now: Instant) -> bool {
+        self.try_take_with_reserve(now, 0)
+    }
+
+    fn try_take_with_reserve(&mut self, now: Instant, reserve_tokens: u32) -> bool {
+        self.refill(now);
         let min_mt = u64::from(reserve_tokens)
             .saturating_mul(1000)
             .saturating_add(1000);
@@ -287,6 +290,7 @@ struct RelayServerState {
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
     src_pre_aead_buckets: Vec<TokenBucket>,
     bound_src_pre_aead_buckets: Vec<TokenBucket>,
+    aggregate_soft_unbound_bucket: TokenBucket,
     global_pre_aead_bucket: TokenBucket,
     global_ctrl_bucket: TokenBucket,
 }
@@ -321,6 +325,11 @@ impl RelayServerState {
                 );
                 SRC_PRE_AEAD_SLOTS
             ],
+            aggregate_soft_unbound_bucket: TokenBucket::new(
+                AGGREGATE_SOFT_UNBOUND_PRE_AEAD_BURST,
+                AGGREGATE_SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC,
+                now,
+            ),
             global_pre_aead_bucket: TokenBucket::new(
                 GLOBAL_PRE_AEAD_BURST,
                 GLOBAL_PRE_AEAD_REFILL_PER_SEC,
@@ -978,7 +987,7 @@ impl UdpRelayServerInner {
         }
         let mut rx_nonce = [0u8; 24];
         rx_nonce.copy_from_slice(&inner[38..62]);
-        let (cached_box, charge_bound_slot_pre_aead) = {
+        let cached_box = {
             let mut st = lock_state(&self.state);
             let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
                 return;
@@ -991,40 +1000,46 @@ impl UdpRelayServerInner {
             let Some(slot_idx) = sess.slot_index(&claimed_sender) else {
                 return;
             };
-            let from_ip = from.ip().to_canonical();
-            // Pre-AEAD only exempts IPs already proven via an AEAD + challenge-verified `bound`
-            // address (never unverified `pending` entries), and never debits per-slot
-            // `pre_aead_bucket` before AEAD proves key possession (`Red-Team 2 #2`).
-            let bound_slot_ip = sess.slots[slot_idx]
-                .bound
-                .is_some_and(|b| b.addr.ip().to_canonical() == from_ip);
-            let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
-            let charge_bound = if bound_slot_ip {
+            let from_canon = SocketAddr::new(from.ip().to_canonical(), from.port());
+            // Pre-AEAD reserves zero only for the exact AEAD + challenge-verified bound
+            // `SocketAddr` (never same-IP different port or unverified `pending` entries).
+            let exact_bound = sess.slots[slot_idx].bound.is_some_and(|b| {
+                SocketAddr::new(b.addr.ip().to_canonical(), b.addr.port()) == from_canon
+            });
+            let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_canon.ip());
+            if exact_bound {
                 if !st.bound_src_pre_aead_buckets[src_idx].try_take(now)
                     || !st.global_pre_aead_bucket.try_take(now)
                 {
                     return;
                 }
-                true
             } else {
-                let soft_ok = sess.slots[slot_idx]
-                    .soft_unbound_pre_aead_bucket
-                    .try_take(now);
-                let reserve = if soft_ok {
+                if !st.src_pre_aead_buckets[src_idx].try_take(now) {
+                    return;
+                }
+                let soft_ready = st.aggregate_soft_unbound_bucket.can_take(now)
+                    && st.sessions_by_vni.get_mut(&vni).is_some_and(|s| {
+                        s.slots[slot_idx].soft_unbound_pre_aead_bucket.can_take(now)
+                    });
+                let reserve = if soft_ready {
                     GLOBAL_BOUND_PRE_AEAD_RESERVE
                 } else {
                     GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE
                 };
-                if !st.src_pre_aead_buckets[src_idx].try_take(now)
-                    || !st
-                        .global_pre_aead_bucket
-                        .try_take_with_reserve(now, reserve)
+                if !st
+                    .global_pre_aead_bucket
+                    .try_take_with_reserve(now, reserve)
                 {
                     return;
                 }
-                false
-            };
-            (st.disco_boxes.get(&claimed_sender).cloned(), charge_bound)
+                if soft_ready {
+                    let _ = st.aggregate_soft_unbound_bucket.try_take(now);
+                    if let Some(s) = st.sessions_by_vni.get_mut(&vni) {
+                        let _ = s.slots[slot_idx].soft_unbound_pre_aead_bucket.try_take(now);
+                    }
+                }
+            }
+            st.disco_boxes.get(&claimed_sender).cloned()
         };
         let cached_box = match cached_box {
             Some(bx) => bx,
@@ -1051,18 +1066,6 @@ impl UdpRelayServerInner {
             Ok(msg) => msg,
             Err(_) => return,
         };
-        if charge_bound_slot_pre_aead {
-            let mut st = lock_state(&self.state);
-            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                return;
-            };
-            let Some(idx) = sess.slot_index(&claimed_sender) else {
-                return;
-            };
-            if !sess.slots[idx].pre_aead_bucket.try_take(now) {
-                return;
-            }
-        }
         match msg {
             Inbound::BindUdpRelayEndpoint { sender, common } => {
                 if common.vni != vni || common.generation == 0 {

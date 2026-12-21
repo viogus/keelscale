@@ -1436,6 +1436,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 let mono_now = Instant::now();
                 let boot_now = ts_control::monotonic_boottime();
                 let local_now = local_now_utc();
+                let prev_anchor_trusted = self.control_clock.is_anchor_local_trusted();
                 let (control_time_accepted, control_time_changed) =
                     msg.control_time.map_or((false, false), |ct| {
                         self.control_clock
@@ -1520,7 +1521,15 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             && self
                                 .reauth_cooldown_until
                                 .is_some_and(|until| mono_now >= until);
-                    if (!in_reauth_or_expired || retry_ready)
+                    let untrusted_latch_recoverable = !prev_anchor_trusted
+                        && self.control_clock.is_anchor_local_trusted()
+                        && cached.as_ref().is_some_and(|n| {
+                            !n.expired
+                                && n.node_key_expiry.is_some_and(|exp| {
+                                    exp > self.control_clock.now_utc(mono_now, local_now)
+                                })
+                        });
+                    if (!in_reauth_or_expired || retry_ready || untrusted_latch_recoverable)
                         && let Some(node) = cached
                         && (control_time_changed
                             || node.node_key_expiry.is_some()

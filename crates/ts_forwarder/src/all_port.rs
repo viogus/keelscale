@@ -73,10 +73,6 @@ pub(crate) const UDP_PORT_REAP_INTERVAL: Duration = Duration::from_secs(10);
 /// dormant per-port listeners after a scan.
 const PORT_IDLE: Duration = Duration::from_secs(120);
 
-/// How often the idle-port reaper runs (half [`PORT_IDLE`] to keep worst-case dormant lifetime
-/// near `PORT_IDLE` rather than double it).
-const PORT_REAP_INTERVAL: Duration = Duration::from_secs(60);
-
 /// Process-wide cap on concurrent in-flight TCP splices summed across *all* on-demand ports.
 ///
 /// The per-port [`MAX_INFLIGHT_SPLICES`](crate::tcp) (512) bounds one listener, but all-port mode
@@ -150,7 +146,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
-    let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
+    let mut reap = tokio::time::interval(UDP_PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -734,7 +730,7 @@ mod tests {
         assert_eq!(MAX_PORTS, 1024);
         // Reaper must run at least twice per idle window so worst-case dormant lifetime stays
         // near PORT_IDLE rather than ~2x it.
-        assert!(PORT_REAP_INTERVAL <= PORT_IDLE / 2);
+        assert!(UDP_PORT_REAP_INTERVAL <= PORT_IDLE / 2);
     }
 
     /// Sizing rationale for the global (cross-port) caps. They must be:

@@ -439,6 +439,17 @@ pub(crate) struct RelayPaths {
     incumbent_slot: HashMap<DiscoPublicKey, RelaySlotKey>,
 }
 
+/// Address trust tier for pre-AEAD UDP/Geneve Disco rate-limiting (`post-35f8b10` Slice 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreAeadAddrTier {
+    /// Exact `SocketAddr` matches an already AEAD-confirmed path (`reserve = 0`).
+    ConfirmedAddr,
+    /// Source IP matches an advertised/netmap/answered/confirmed candidate (`reserve = 2_048`).
+    CandidateKnown,
+    /// Unseen source IP (`reserve = 4_096` with soft budget, else `12_288`).
+    Unknown,
+}
+
 impl RelayPaths {
     /// Install (or replace) a peer's relay path slot.
     ///
@@ -591,9 +602,10 @@ impl RelayPaths {
         vni: u32,
         control: bool,
         sender: &DiscoPublicKey,
-        from_ip: std::net::IpAddr,
-    ) -> (bool, bool) {
-        let from_ip = from_ip.to_canonical();
+        from: SocketAddr,
+    ) -> (bool, PreAeadAddrTier) {
+        let from_ip = from.ip().to_canonical();
+        let from_canon = SocketAddr::new(from_ip, from.port());
         let slot_has_ip = |p: &RelayPath| {
             p.endpoint
                 .addr_ports
@@ -604,16 +616,23 @@ impl RelayPaths {
                 || p.confirmed
                     .is_some_and(|c| c.addr.ip().to_canonical() == from_ip)
         };
+        let slot_confirmed_exact = |p: &RelayPath| {
+            p.confirmed.is_some_and(|c| {
+                SocketAddr::new(c.addr.ip().to_canonical(), c.addr.port()) == from_canon
+            })
+        };
         let mut expects = false;
-        let mut known_ip = false;
+        let mut tier = PreAeadAddrTier::Unknown;
         if control {
             for slots in self.by_peer.values() {
                 for p in slots {
                     if p.endpoint.vni == vni && p.endpoint.server_disco == *sender {
                         expects = true;
+                        if slot_confirmed_exact(p) {
+                            return (true, PreAeadAddrTier::ConfirmedAddr);
+                        }
                         if slot_has_ip(p) {
-                            known_ip = true;
-                            return (expects, known_ip);
+                            tier = PreAeadAddrTier::CandidateKnown;
                         }
                     }
                 }
@@ -622,14 +641,16 @@ impl RelayPaths {
             for p in slots {
                 if p.endpoint.vni == vni {
                     expects = true;
+                    if slot_confirmed_exact(p) {
+                        return (true, PreAeadAddrTier::ConfirmedAddr);
+                    }
                     if slot_has_ip(p) {
-                        known_ip = true;
-                        return (expects, known_ip);
+                        tier = PreAeadAddrTier::CandidateKnown;
                     }
                 }
             }
         }
-        (expects, known_ip)
+        (expects, tier)
     }
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.

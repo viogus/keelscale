@@ -344,7 +344,7 @@ impl Netstack {
         let mut owned: alloc::collections::BTreeSet<SocketId> = Default::default();
         for l in self.tcp_listeners.values() {
             owned.insert(l.current_socket_handle);
-            owned.extend(l.half_open_queue.iter().copied());
+            owned.extend(l.half_open_queue.iter().map(|&(h, _)| h));
             owned.extend(l.accept_queue.iter().copied());
         }
 
@@ -1002,7 +1002,7 @@ mod reap_tests {
             .get_mut(&lh)
             .unwrap()
             .half_open_queue
-            .push_back(half_open);
+            .push_back((half_open, 0));
         assert_eq!(
             stack.socket_set.get::<tcp::Socket>(half_open.slot).state(),
             tcp::State::Closed

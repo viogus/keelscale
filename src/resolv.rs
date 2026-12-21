@@ -72,47 +72,8 @@ pub fn restore_dns(state_dir: &Path) -> io::Result<()> {
 /// Validate `state_dir` path hygiene and ownership before restoring `/etc/resolv.conf` from
 /// `keel cleanup-net`.
 pub fn restore_dns_checked(state_dir: &Path) -> io::Result<()> {
-    crate::state::validate_no_dot_components(state_dir, "state_dir")
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if crate::state::is_forbidden_shared_state_dir(state_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing shared state_dir {}", state_dir.display()),
-        ));
-    }
-    crate::state::check_no_symlink_ancestors(state_dir)
+    crate::state::validate_existing_or_absent_state_dir(state_dir)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
-    #[cfg(unix)]
-    if let Ok(meta) = fs::symlink_metadata(state_dir) {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("state_dir {} is not a real directory", state_dir.display()),
-            ));
-        }
-        if (meta.mode() & 0o022) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "state_dir {} is group- or world-writable (mode {:o})",
-                    state_dir.display(),
-                    meta.mode() & 0o7777
-                ),
-            ));
-        }
-        let euid = crate::ipc::current_euid();
-        if meta.uid() != euid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "state_dir {} owned by uid {}, expected uid {euid}",
-                    state_dir.display(),
-                    meta.uid()
-                ),
-            ));
-        }
-    }
     restore_dns(state_dir)
 }
 

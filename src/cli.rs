@@ -935,25 +935,9 @@ fn parse_migrate_state(
 }
 
 pub(crate) fn check_cleanup_standby_allowed(state_dir: &Path, force: bool) -> Result<(), String> {
+    crate::state::validate_existing_or_absent_state_dir(state_dir)?;
     if force {
         return Ok(());
-    }
-    match std::fs::symlink_metadata(state_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "refusing cleanup-net: state directory {} is symlinked or not a directory",
-                    state_dir.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(format!(
-                "refusing cleanup-net: cannot stat state directory {}: {e}",
-                state_dir.display()
-            ));
-        }
     }
     let state_path = crate::state::state_file_path(state_dir);
     match std::fs::symlink_metadata(&state_path) {
@@ -1534,6 +1518,8 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             state_dir,
             force,
         } => {
+            crate::state::validate_existing_or_absent_state_dir(&state_dir)?;
+            let _state_lock = crate::state::try_lock_existing_state_dir(&state_dir)?;
             crate::daemon_socket::validate_socket_path(&socket)?;
             let _lock = crate::daemon_socket::acquire_cleanup_socket_lock(&socket)?;
             match crate::daemon_socket::probe_unix_socket_liveness(&socket) {

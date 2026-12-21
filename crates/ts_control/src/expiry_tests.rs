@@ -1089,6 +1089,7 @@ fn post_33064f1_local_trusted_30d_pin_cap_and_unusable_clock_rotation() {
             expired_at_expiry: Some(real_t - TimeDelta::hours(1)),
             wire_expired: false,
             key_cofactor_id: ts_keys::x25519_cofactor_id(&k1.to_bytes()),
+            pristine_gen: 0,
         },
     );
     let mut p_rot = peer("rot-unusable", 90, None);
@@ -1117,6 +1118,7 @@ fn post_33064f1_local_trusted_30d_pin_cap_and_unusable_clock_rotation() {
             expired_at_expiry: None,
             wire_expired: true,
             key_cofactor_id: Some(victim_cid),
+            pristine_gen: 0,
         },
     );
     for i in 0..500u32 {
@@ -1134,6 +1136,7 @@ fn post_33064f1_local_trusted_30d_pin_cap_and_unusable_clock_rotation() {
                 expired_at_expiry: None,
                 wire_expired: true,
                 key_cofactor_id: cid,
+                pristine_gen: 0,
             },
         );
     }
@@ -1174,6 +1177,7 @@ fn post_7f7a06a_expiry_cap_eviction_unusable_pin_and_trusted_floor_upper_bound()
                 expired_at_expiry: None,
                 wire_expired: false,
                 key_cofactor_id: cid,
+                pristine_gen: 0,
             },
         );
     }
@@ -1210,4 +1214,97 @@ fn post_7f7a06a_expiry_cap_eviction_unusable_pin_and_trusted_floor_upper_bound()
             .previously_expired
             .contains_key(&p_rot.stable_id)
     );
+}
+
+#[test]
+fn post_35f8b10_expiry_never_evicts_wire_expired_and_is_effectively_expired_read_only() {
+    let mut em = ExpiryManager::new();
+    let local_2026 = DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    em.on_control_time(local_2026, local_2026);
+
+    // Fill with 1 wire-expired peer (oldest) and MAX_PREVIOUSLY_EXPIRED_PEERS - 1 local-expired.
+    let mut wire_k_bytes = [0x11u8; 32];
+    wire_k_bytes[31] &= 0x7f;
+    let wire_k = NodePublicKey::from(ts_keys::canonicalize_x25519_public(wire_k_bytes));
+    let mut wire_peer = test_node();
+    wire_peer.stable_id = StableId("0000-wire".to_string());
+    wire_peer.node_key = wire_k;
+    wire_peer.expired = true;
+    drop(em.flag_expired_peer(&wire_peer, local_2026));
+
+    for i in 0..(super::MAX_PREVIOUSLY_EXPIRED_PEERS - 1) {
+        let mut p = test_node();
+        p.stable_id = StableId(format!("local-{i:06}"));
+        let mut kb = (i as u32 + 100).to_le_bytes();
+        let mut full = [0x33u8; 32];
+        full[0..4].copy_from_slice(&kb);
+        kb[0] = kb[0].wrapping_add(1);
+        full[31] &= 0x7f;
+        p.node_key = NodePublicKey::from(ts_keys::canonicalize_x25519_public(full));
+        p.node_key_expiry = Some(local_2026 - TimeDelta::hours(1));
+        drop(em.flag_expired_peer(&p, local_2026));
+    }
+    assert_eq!(
+        em.previously_expired.len(),
+        super::MAX_PREVIOUSLY_EXPIRED_PEERS
+    );
+
+    let mut newcomer = test_node();
+    newcomer.stable_id = StableId("zzz-new-local".to_string());
+    let mut nkb = [0x55u8; 32];
+    nkb[31] &= 0x7f;
+    newcomer.node_key = NodePublicKey::from(ts_keys::canonicalize_x25519_public(nkb));
+    newcomer.node_key_expiry = Some(local_2026 - TimeDelta::hours(1));
+    drop(em.flag_expired_peer(&newcomer, local_2026));
+    assert!(em.previously_expired.contains_key(&wire_peer.stable_id));
+    assert!(
+        !em.previously_expired
+            .contains_key(&StableId("local-000000".to_string()))
+    );
+
+    // `is_effectively_expired` matches without mutating `previously_expired`.
+    let len_before = em.previously_expired.len();
+    let mut probe = test_node();
+    probe.stable_id = StableId("probe-read-only".to_string());
+    probe.node_key = wire_k;
+    probe.expired = false;
+    assert!(em.is_effectively_expired(&probe, local_2026));
+    assert_eq!(em.previously_expired.len(), len_before);
+
+    // Unusable clock + torsion variant of latched key produces canonical `bad01` key.
+    let mut em_unusable = ExpiryManager::new();
+    let pre_epoch = crate::flag_expired_peers_epoch() - TimeDelta::days(10);
+    let base_k = [
+        9u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
+    let torsion_k = [
+        0x12, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0x47,
+    ];
+    let cid = ts_keys::x25519_cofactor_id(&base_k).unwrap();
+    em_unusable.latch_local_expired_key(cid, base_k, Some(local_2026));
+    let mut p_tor = test_node();
+    p_tor.stable_id = StableId("tor-unusable".to_string());
+    p_tor.node_key = NodePublicKey::from(torsion_k);
+    p_tor.expired = false;
+    // Verify canonical broken key matches `base_k` when cofactor matches.
+    let p_same_tor = {
+        let mut t = p_tor.clone();
+        let mut alias = base_k;
+        alias[31] |= 0x80;
+        t.node_key = NodePublicKey::from(alias);
+        t
+    };
+    let flagged_tor = em_unusable
+        .flag_expired_peer(&p_same_tor, pre_epoch)
+        .unwrap();
+    assert_eq!(
+        flagged_tor.peer.node_key,
+        ts_keys::node_public_with_bad_old_prefix(NodePublicKey::from(base_k))
+    );
+    drop(em_unusable.flag_expired_peer(&p_tor, pre_epoch));
 }

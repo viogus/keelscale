@@ -86,14 +86,37 @@ pub struct WakingPipeSender {
 struct ByteBudget {
     queued: AtomicUsize,
     max: usize,
+    packets: AtomicUsize,
+    max_packets: Option<usize>,
 }
 
 impl ByteBudget {
-    /// Charge `len` bytes if that keeps the queue within `max`; report whether it did.
+    /// Charge `len` bytes (and 1 packet when `max_packets` is set) if that keeps the queue within
+    /// bounds; report whether it did.
     fn try_charge(&self, len: usize) -> bool {
+        if let Some(max_pkts) = self.max_packets {
+            let mut pkts = self.packets.load(Ordering::Acquire);
+            loop {
+                let Some(next_pkts) = pkts.checked_add(1).filter(|&n| n <= max_pkts) else {
+                    return false;
+                };
+                match self.packets.compare_exchange_weak(
+                    pkts,
+                    next_pkts,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => pkts = cur,
+                }
+            }
+        }
         let mut queued = self.queued.load(Ordering::Acquire);
         loop {
             let Some(next) = queued.checked_add(len).filter(|&n| n <= self.max) else {
+                if self.max_packets.is_some() {
+                    self.packets.fetch_sub(1, Ordering::AcqRel);
+                }
                 return false;
             };
             match self.queued.compare_exchange_weak(
@@ -111,11 +134,17 @@ impl ByteBudget {
     /// Charge `len` bytes whether or not that exceeds `max`, for the blocking senders, which are
     /// already bounded by the channel's packet count.
     fn charge(&self, len: usize) {
+        if self.max_packets.is_some() {
+            self.packets.fetch_add(1, Ordering::AcqRel);
+        }
         self.queued.fetch_add(len, Ordering::AcqRel);
     }
 
-    /// Give back `len` bytes previously charged.
+    /// Give back `len` bytes (and 1 packet when tracked) previously charged.
     fn release(&self, len: usize) {
+        if self.max_packets.is_some() {
+            self.packets.fetch_sub(1, Ordering::AcqRel);
+        }
         self.queued.fetch_sub(len, Ordering::AcqRel);
     }
 }
@@ -156,22 +185,25 @@ impl WakingPipe {
         Self::_new(pipe1, pipe2)
     }
 
-    /// Construct a pipe for a netstack device whose *ingress* is bounded and whose *egress* is not.
-    ///
-    /// The first end is the device's, the second the caller's. The caller-to-device direction holds
-    /// at most `max_packets` packets and `max_bytes` bytes, and
-    /// [`try_send`](WakingPipeSender::try_send) refuses a packet that would exceed either — the
-    /// shape of a NIC rx ring, which drops when full. The device-to-caller direction stays
-    /// unbounded: smoltcp emits through [`TxToken::consume`](smoltcp::phy::TxToken::consume),
-    /// which is synchronous and cannot wait, so a full egress queue would stall the stack's poll
-    /// loop rather than shed load.
+    /// Construct a pipe for a netstack device whose *ingress* is bounded and whose *egress* uses
+    /// a non-blocking tail-drop byte+packet budget (`post-35f8b10` Slice 3) so synchronous
+    /// [`TxToken::consume`](smoltcp::phy::TxToken::consume) never blocks the poll loop or grows
+    /// memory without bound under stalled consumers.
     pub fn ingress_bounded(max_packets: usize, max_bytes: usize) -> (Self, Self) {
         let (to_device, device_rx) = flume::bounded(max_packets);
         let (device_tx, from_device) = flume::unbounded();
 
-        let budget = Arc::new(ByteBudget {
+        let ingress_budget = Arc::new(ByteBudget {
             queued: AtomicUsize::new(0),
             max: max_bytes,
+            packets: AtomicUsize::new(0),
+            max_packets: None,
+        });
+        let egress_budget = Arc::new(ByteBudget {
+            queued: AtomicUsize::new(0),
+            max: max_bytes.saturating_mul(2).max(1 << 20),
+            packets: AtomicUsize::new(0),
+            max_packets: Some(max_packets.saturating_mul(2).max(1024)),
         });
 
         let (mut device, mut caller) = Self::_new(
@@ -184,8 +216,11 @@ impl WakingPipe {
                 rx: from_device,
             },
         );
-        device.rx.budget = Some(budget.clone());
-        caller.tx.budget = Some(budget);
+        device.rx.budget = Some(ingress_budget.clone());
+        caller.tx.budget = Some(ingress_budget);
+        device.tx.budget = Some(egress_budget.clone());
+        device.tx.bounded = false;
+        caller.rx.budget = Some(egress_budget);
 
         (device, caller)
     }
@@ -427,7 +462,12 @@ impl smoltcp::phy::TxToken for &mut WakingPipeSender {
         let mut b = BytesMut::zeroed(len);
 
         let ret = f(&mut b);
-        charge(&self.budget, len);
+        if let Some(budget) = &self.budget
+            && !budget.try_charge(len)
+        {
+            tracing::trace!(len, "egress pipe full; tail-dropping frame");
+            return ret;
+        }
         if self.tx.send(b.freeze()).is_err() {
             release(&self.budget, len);
             tracing::warn!("remote end of dropped on send");
@@ -652,27 +692,29 @@ mod tests {
         caller.tx.notify_receive();
     }
 
-    /// The egress direction stays unbounded: smoltcp's `TxToken::consume` cannot wait, so a bounded
-    /// egress would block the stack's poll loop. Emitting far past the ingress limits must neither
-    /// block nor drop.
+    /// Egress stays non-blocking so smoltcp's synchronous `TxToken::consume` never stalls the poll
+    /// loop, while enforcing a tail-drop byte+packet budget (`max_bytes * 2` min 1 MiB,
+    /// `max_packets * 2` min 1024) so stalled consumers cannot grow memory without bound.
     #[test]
-    fn egress_is_not_bounded() {
+    fn post_35f8b10_egress_tail_drops_above_budget_without_blocking() {
         let (dev, mut caller) = WakingPipe::ingress_bounded(2, 100);
         let mut dev = device(dev);
 
         for i in 0..1000u32 {
             let tx = dev
                 .transmit(Instant::from_millis(0))
-                .expect("egress is always ready");
+                .expect("egress is always non-blocking");
             tx.consume(1280, |buf| buf[..4].copy_from_slice(&i.to_be_bytes()));
         }
 
-        assert!(dev.pipe.tx.tx_ready(), "unbounded egress is always ready");
-        for i in 0..1000u32 {
-            let buf = caller.rx.recv().expect("every emitted packet is delivered");
+        assert!(dev.pipe.tx.tx_ready(), "egress never reports backpressure");
+        let mut received = 0usize;
+        while let Some(buf) = caller.rx.try_recv() {
             assert_eq!(buf.len(), 1280);
-            assert_eq!(buf[..4], i.to_be_bytes());
+            assert_eq!(buf[..4], (received as u32).to_be_bytes());
+            received += 1;
         }
+        assert_eq!(received, (1 << 20) / 1280);
     }
 
     #[test]

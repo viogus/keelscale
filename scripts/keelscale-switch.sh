@@ -86,6 +86,39 @@ detect_platform() {
   fi
 }
 
+clean_abs_dir() {
+  local d="$1"
+  case "$d" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  while [ "$d" != "/" ] && [ "${d%/}" != "$d" ]; do
+    d="${d%/}"
+  done
+  case "/$d/" in
+    */./*|*/../*) return 1 ;;
+  esac
+  printf '%s' "$d"
+}
+
+check_no_symlink_path() {
+  local p="$1"
+  local cur=""
+  local old_ifs="$IFS"
+  IFS='/'
+  # shellcheck disable=SC2086
+  set -- $p
+  IFS="$old_ifs"
+  for comp in "$@"; do
+    [ -n "$comp" ] || continue
+    cur="${cur}/${comp}"
+    if [ -L "$cur" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 cleanup_keel_net() {
   local iface="$1"
   local strict="${2:-0}"
@@ -93,21 +126,34 @@ cleanup_keel_net() {
   if [ -f /etc/rc.common ] && [ -x /sbin/procd ]; then
     default_state="/etc/keelscale"
   fi
-  local state_dir="${KEEL_STATE_DIR:-$default_state}"
+  local state_dir
+  state_dir=$(clean_abs_dir "${KEEL_STATE_DIR:-$default_state}") || {
+    echo "Refusing cleanup with invalid KEEL_STATE_DIR" >&2
+    [ "$strict" = "1" ] && return 1 || return 0
+  }
   local sock_path="${KEEL_SOCKET:-/var/run/keelscale/keelscaled.sock}"
   if pidof keelscaled >/dev/null 2>&1 || pgrep -x keelscaled >/dev/null 2>&1; then
     echo "Refusing cleanup while keelscaled is still running" >&2
     [ "$strict" = "1" ] && return 1 || return 0
   fi
-  if [ -L "$state_dir" ] || [ -L "$state_dir/state.json" ]; then
+  if ! check_no_symlink_path "$state_dir" || [ -L "$state_dir/state.json" ]; then
     echo "Refusing cleanup with symlinked state path in $state_dir" >&2
     [ "$strict" = "1" ] && return 1 || return 0
   fi
-  if [ -f "$state_dir/state.json" ] \
-    && grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
-    && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
-    echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
+  if [ -e "$state_dir/state.json" ] && [ ! -f "$state_dir/state.json" ]; then
+    echo "Refusing cleanup with non-regular state.json in $state_dir" >&2
     [ "$strict" = "1" ] && return 1 || return 0
+  fi
+  if [ -f "$state_dir/state.json" ]; then
+    if [ ! -r "$state_dir/state.json" ]; then
+      echo "Refusing cleanup with unreadable state.json in $state_dir" >&2
+      [ "$strict" = "1" ] && return 1 || return 0
+    fi
+    if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+      && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
+      echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
+      [ "$strict" = "1" ] && return 1 || return 0
+    fi
   fi
   local kbin="${KEELSCALED_BIN:-/usr/local/bin/keelscaled}"
   if [ ! -x "$kbin" ] && [ -x "${KEEL_BIN:-}" ]; then
@@ -122,7 +168,24 @@ cleanup_keel_net() {
       return 0
     fi
   elif command -v ip >/dev/null 2>&1; then
-    for p in 5267 5266 5265 5260 5245 5240; do
+    # Fail closed in raw fallback: verify daemon dead, delete 5267/5265 first, abort if stuck.
+    if pidof keelscaled >/dev/null 2>&1 || pgrep -x keelscaled >/dev/null 2>&1; then
+      [ "$strict" = "1" ] && return 1 || return 0
+    fi
+    if [ "$strict" = "1" ] && [ -f "$state_dir/resolv.conf.keelscale-backup" ]; then
+      echo "Refusing raw cleanup while resolv.conf backup still requires restore" >&2
+      return 1
+    fi
+    for p in 5267 5265; do
+      while ip -4 rule del pref "$p" 2>/dev/null; do :; done
+      while ip -6 rule del pref "$p" 2>/dev/null; do :; done
+    done
+    if ip -4 rule show 2>/dev/null | grep -Eq '^(5267|5265):' \
+      || ip -6 rule show 2>/dev/null | grep -Eq '^(5267|5265):'; then
+      echo "Refusing raw cleanup: pref 5267/5265 still active" >&2
+      [ "$strict" = "1" ] && return 1 || return 0
+    fi
+    for p in 5266 5260 5245 5240; do
       while ip -4 rule del pref "$p" 2>/dev/null; do :; done
       while ip -6 rule del pref "$p" 2>/dev/null; do :; done
     done
@@ -230,6 +293,9 @@ IFACE="${TUN_IF:-$DEFAULT_TUN}"
 case "$ACTION" in
   to-keel)
     [ -x "$KEEL_BIN" ] || { echo "Missing $KEEL_BIN" >&2; exit 1; }
+    KEEL_STATE_DIR=$(clean_abs_dir "$KEEL_STATE_DIR") || { echo "Invalid KEEL_STATE_DIR" >&2; exit 1; }
+    check_no_symlink_path "$KEEL_STATE_DIR" || { echo "Refusing symlinked KEEL_STATE_DIR: $KEEL_STATE_DIR" >&2; exit 1; }
+    [ ! -L "$KEEL_STATE_DIR/state.json" ] || { echo "Refusing symlinked state.json" >&2; exit 1; }
     mkdir -p "$KEEL_STATE_DIR"
     chmod 0700 "$KEEL_STATE_DIR"
     if [ -f "$GO_STATE" ] && [ ! -f "$KEEL_STATE_DIR/state.json" ]; then
@@ -244,6 +310,7 @@ case "$ACTION" in
     case "$PLATFORM" in
       systemd)
         systemctl disable --now tailscaled.service 2>/dev/null || true
+        wait_proc_gone tailscaled "$IFACE"
         if ! systemctl enable --now keelscaled.service || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           stop_keel_service
@@ -258,6 +325,7 @@ case "$ACTION" in
       openrc)
         rc-service tailscaled stop 2>/dev/null || true
         rc-update del tailscaled default 2>/dev/null || true
+        wait_proc_gone tailscaled "$IFACE"
         if ! rc-update add keelscaled default || ! rc-service keelscaled start || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           stop_keel_service

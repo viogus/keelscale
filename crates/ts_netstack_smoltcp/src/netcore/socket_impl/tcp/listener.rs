@@ -47,9 +47,10 @@ pub struct TcpListenerState {
     /// Socket currently in listening state and waiting for a new connection.
     pub(crate) current_socket_handle: SocketId,
 
-    /// Sockets which have transitioned from `LISTEN` to `SYN-RECEIVED` (half-open) and are waiting
-    /// to become `ESTABLISHED`.
-    pub(crate) half_open_queue: VecDeque<SocketId>,
+    /// Sockets which have transitioned from `LISTEN` to `SYN-RECEIVED` (half-open) paired with a
+    /// global monotonic arrival sequence so multi-listener backlog shedding drops the globally
+    /// oldest half-open connection first.
+    pub(crate) half_open_queue: VecDeque<(SocketId, u64)>,
 
     /// Sockets which have transitioned from `SYN-RECEIVED` (half-open) to `ESTABLISHED`
     /// (full-open) and are waiting for an [`TcpListenCommand::Accept`] command.
@@ -104,12 +105,12 @@ impl Netstack {
                 }
                 self.prune_reset_half_open(handle);
 
-                let half_open_snapshot: alloc::vec::Vec<SocketId> = self
+                let half_open_snapshot: alloc::vec::Vec<(SocketId, u64)> = self
                     .tcp_listeners
                     .get_mut(&handle)
                     .map(|l| l.half_open_queue.drain(..).collect())
                     .unwrap_or_default();
-                for half_open in half_open_snapshot {
+                for (half_open, seq) in half_open_snapshot {
                     if !self.socket_matches::<tcp::Socket>(half_open) {
                         tracing::warn!(?half_open, "dropping stale half-open socket id");
                         continue;
@@ -118,7 +119,7 @@ impl Netstack {
                     match state {
                         tcp::State::SynReceived => {
                             if let Some(l) = self.tcp_listeners.get_mut(&handle) {
-                                l.half_open_queue.push_back(half_open);
+                                l.half_open_queue.push_back((half_open, seq));
                             }
                         }
                         tcp::State::Established | tcp::State::CloseWait => {
@@ -239,6 +240,7 @@ impl Netstack {
                 let accept_handles = listener
                     .half_open_queue
                     .iter()
+                    .map(|(h, _)| h)
                     .chain(listener.accept_queue.iter())
                     .copied();
                 for pending_accept in accept_handles {
@@ -325,11 +327,13 @@ impl Netstack {
                 // backlog. Established-but-unaccepted sockets count toward the same bound.
                 self.enforce_listen_backlog(handle);
                 self.enforce_global_unaccepted_backlog();
+                let seq = self.next_half_open_seq;
+                self.next_half_open_seq = self.next_half_open_seq.wrapping_add(1);
                 let listener = self
                     .tcp_listeners
                     .get_mut(&handle)
                     .expect("listener present");
-                listener.half_open_queue.push_back(current);
+                listener.half_open_queue.push_back((current, seq));
             }
 
             // ESTABLISHED and CLOSE-WAIT cannot reach the current socket here. One segment moves a
@@ -388,14 +392,14 @@ impl Netstack {
             return;
         };
         let mut reset = alloc::vec::Vec::new();
-        for h in queued {
+        for (h, seq) in queued {
             if !self.socket_matches::<tcp::Socket>(h) {
                 continue;
             }
             if self.socket_set.get::<tcp::Socket>(h.slot).state() == tcp::State::Listen {
                 reset.push(h);
             } else if let Some(l) = self.tcp_listeners.get_mut(&handle) {
-                l.half_open_queue.push_back(h);
+                l.half_open_queue.push_back((h, seq));
             }
         }
         for h in reset {
@@ -425,6 +429,7 @@ impl Netstack {
             let victim = listener
                 .half_open_queue
                 .pop_front()
+                .map(|(h, _)| h)
                 .or_else(|| listener.accept_queue.pop_front());
             let Some(victim) = victim else {
                 // Both queues empty but the sum still >= backlog is impossible; guard anyway.
@@ -464,21 +469,21 @@ impl Netstack {
             if total < global_cap {
                 return;
             }
-            // Prefer shedding from the listener holding the most half-open (`SYN-RECEIVED`) sockets;
-            // only if no half-open sockets exist anywhere fall back to the listener holding the most
-            // established-but-unaccepted sockets.
+            // Prefer shedding the globally oldest half-open (`SYN-RECEIVED`) socket by sequence
+            // number; only if no half-open sockets exist anywhere fall back to the listener
+            // holding the most established-but-unaccepted sockets.
             let target_lh = self
                 .tcp_listeners
                 .iter()
-                .filter(|(_, l)| !l.half_open_queue.is_empty())
-                .max_by_key(|(_, l)| l.half_open_queue.len())
-                .map(|(lh, _)| *lh)
+                .filter_map(|(&lh, l)| l.half_open_queue.front().map(|&(_, seq)| (lh, seq)))
+                .min_by_key(|&(_, seq)| seq)
+                .map(|(lh, _)| lh)
                 .or_else(|| {
                     self.tcp_listeners
                         .iter()
                         .filter(|(_, l)| !l.accept_queue.is_empty())
                         .max_by_key(|(_, l)| l.accept_queue.len())
-                        .map(|(lh, _)| *lh)
+                        .map(|(&lh, _)| lh)
                 });
             let Some(lh) = target_lh else {
                 return;
@@ -486,6 +491,7 @@ impl Netstack {
             let victim = self.tcp_listeners.get_mut(&lh).and_then(|l| {
                 l.half_open_queue
                     .pop_front()
+                    .map(|(h, _)| h)
                     .or_else(|| l.accept_queue.pop_front())
             });
             let Some(victim) = victim else {
@@ -537,12 +543,14 @@ mod tests {
         for _ in 0..n {
             let sock = stack.new_tcp_socket();
             let h = stack.add_socket(sock);
+            let seq = stack.next_half_open_seq;
+            stack.next_half_open_seq = stack.next_half_open_seq.wrapping_add(1);
             stack
                 .tcp_listeners
                 .get_mut(&lh)
                 .unwrap()
                 .half_open_queue
-                .push_back(h);
+                .push_back((h, seq));
             handles.push(h);
         }
         handles
@@ -582,7 +590,7 @@ mod tests {
         let remaining: Vec<_> = stack.tcp_listeners[&lh]
             .half_open_queue
             .iter()
-            .copied()
+            .map(|&(h, _)| h)
             .collect();
         assert_eq!(remaining, handles[1..].to_vec(), "newer sockets are kept");
     }
@@ -802,7 +810,7 @@ mod tests {
             let ip = Ipv4Packet::new_checked(&syn_ack[..]).unwrap();
             let ack = (TcpPacket::new_checked(ip.payload()).unwrap().seq_number().0 as u32)
                 .wrapping_add(1);
-            let handle = stack.tcp_listeners[&listener].half_open_queue[0];
+            let handle = stack.tcp_listeners[&listener].half_open_queue[0].0;
             Self {
                 stack,
                 listener,
@@ -823,7 +831,10 @@ mod tests {
 
         fn move_to_accept_queue(&mut self) {
             let listener = self.stack.tcp_listeners.get_mut(&self.listener).unwrap();
-            assert_eq!(listener.half_open_queue.pop_front(), Some(self.handle));
+            assert_eq!(
+                listener.half_open_queue.pop_front().map(|(h, _)| h),
+                Some(self.handle)
+            );
             listener.accept_queue.push_back(self.handle);
         }
 
@@ -990,12 +1001,14 @@ mod tests {
             .unwrap();
         assert_eq!(sock.state(), tcp::State::SynSent);
         let handle = stack.add_socket(sock);
+        let seq = stack.next_half_open_seq;
+        stack.next_half_open_seq = stack.next_half_open_seq.wrapping_add(1);
         stack
             .tcp_listeners
             .get_mut(&listener)
             .unwrap()
             .half_open_queue
-            .push_back(handle);
+            .push_back((handle, seq));
         assert!(matches!(
             stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None),
             Response::WouldBlock { .. }
@@ -1164,5 +1177,28 @@ mod tests {
         assert!(stack.aborted_tcp_reap.is_empty());
         // Only the 8 active LISTEN sockets + `total_queued` half-open sockets remain in `socket_set`.
         assert_eq!(stack.socket_set.iter().count(), 8 + total_queued);
+    }
+
+    #[test]
+    fn post_35f8b10_global_backlog_sheds_globally_oldest_seq_not_deepest_queue() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 16,
+                max_unaccepted_tcp_sockets: 4,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let l_old = register_listener(&mut stack, 9100);
+        let l_deep = register_listener(&mut stack, 9101);
+        let oldest = fill_half_open(&mut stack, l_old, 1);
+        let _newer = fill_half_open(&mut stack, l_deep, 3);
+        stack.enforce_global_unaccepted_backlog();
+        assert!(
+            stack.tcp_listeners[&l_old].half_open_queue.is_empty(),
+            "globally oldest half-open socket must be shed before newer deeper listener"
+        );
+        assert_eq!(stack.tcp_listeners[&l_deep].half_open_queue.len(), 3);
+        assert!(stack.aborted_tcp_reap.contains(&oldest[0]));
     }
 }

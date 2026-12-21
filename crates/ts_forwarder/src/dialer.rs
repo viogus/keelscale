@@ -551,8 +551,8 @@ impl AttachedSubnets {
         let fresh = Arc::new(Self::from_interfaces(&if_addrs::get_if_addrs()?));
         if let Ok(mut guard) = cache.lock()
             && guard.0 == gen_before
+            && guard.1.as_ref().is_none_or(|(ts, _)| started_at >= *ts)
         {
-            guard.0 = guard.0.wrapping_add(1);
             guard.1 = Some((started_at, Arc::clone(&fresh)));
         }
         Ok(fresh)

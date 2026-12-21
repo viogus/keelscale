@@ -1840,6 +1840,7 @@ impl TunActor {
     /// Re-verify and self-heal host TUN address, link state, policy rules, `table 5280` routes,
     /// and any previously unapplied `HostDns` transition.
     fn reconcile_host_routes_only(&mut self) -> bool {
+        ts_forwarder::invalidate_attached_subnets_cache();
         let exit_id = self.peers.as_ref().and_then(|peers| {
             self.env
                 .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())

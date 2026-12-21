@@ -69,7 +69,7 @@ impl<'a> RawFrame<'a> {
     /// NB: this constructs a [`RawFrame`] that does _not_ contain the full payload
     /// in the `raw_body`. This is to accommodate outgoing messages which can't put the
     /// additional payload in the same buffer as the primary payload. See the
-    /// [`Codec`][crate::frame::Codec] source for a usage example.
+    /// [`Codec`][struct@crate::frame::Codec] source for a usage example.
     pub fn from_body<T>(t: &'a T, payload_len: usize) -> Result<Self, Error>
     where
         T: Body + IntoBytes + Immutable,

@@ -415,15 +415,30 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
         },
         IpcRequest::Down => {
             let _lifecycle = ctx.lifecycle_lock.lock().await;
-            let pre_down_prefs = ctx.state.lock().ok().map(|st| st.prefs.clone());
+            let pre_down_prefs = match ctx.state.lock() {
+                Ok(st) => Some(st.prefs.clone()),
+                Err(_) => {
+                    return IpcResponse::Error {
+                        message: "state lock poisoned; refusing teardown".to_string(),
+                    };
+                }
+            };
             {
                 let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
-                let snapshot = ctx.state.lock().ok().map(|st| {
-                    let mut next = st.clone();
-                    next.prefs.want_running = false;
-                    next
-                });
-                if let Some(st) = snapshot {
+                let snapshot = match ctx.state.lock() {
+                    Ok(st) => {
+                        let mut next = st.clone();
+                        next.prefs.want_running = false;
+                        next
+                    }
+                    Err(_) => {
+                        return IpcResponse::Error {
+                            message: "state lock poisoned; refusing teardown".to_string(),
+                        };
+                    }
+                };
+                {
+                    let st = snapshot;
                     let state_path = state_file_path(&ctx.args.state_dir);
                     let ctx_for_write = Arc::clone(ctx);
                     let write_res = tokio::task::spawn_blocking(move || {
@@ -1137,12 +1152,14 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         // kill-switch AND standby DNS pin BEFORE committing `next_prefs` to disk, failing closed
         // and rolling back if either fails.
         if let Err(err) = ctx.exit_guard.ensure_standby(&ctx.args, &next_prefs) {
-            crate::daemon_exit_guard::reconcile_dns_after_ensure_error(
+            if let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
                 &prev_prefs,
                 &next_prefs,
-            );
+            ) {
+                tracing::error!(error = %re, "rolling back offline standby after ensure_standby failure failed");
+            }
             return Err(err);
         }
         if let Err(err) =
@@ -1532,7 +1549,7 @@ async fn start_or_replace_device_with_prefs_inner(
         && let Some(ref sb) = transition_standby
     {
         crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)
-            .map_err(|e| (e, true))?;
+            .map_err(|e| (e, false))?;
     }
     shutdown_device_preserving(ctx, transition_standby.as_ref()).await;
     // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby
@@ -1541,7 +1558,7 @@ async fn start_or_replace_device_with_prefs_inner(
         && let Some(ref sb) = transition_standby
     {
         crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)
-            .map_err(|e| (e, true))?;
+            .map_err(|e| (e, false))?;
     } else if transition_standby.is_none() {
         let active = ctx
             .exit_guard
@@ -1777,14 +1794,14 @@ async fn start_or_replace_device_with_prefs_inner(
         tracing::warn!(error = %err, "updating resolv.conf failed");
     }
 
-    let commit_res: Result<(), String> = {
+    let commit_res: Result<(), String> = async {
         let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
         let latest_keys = device.persist_state();
         let save_snapshot = {
             let st = ctx
                 .state
                 .lock()
-                .map_err(|_| ("state lock poisoned".to_string(), false))?;
+                .map_err(|_| "state lock poisoned".to_string())?;
             let keys_changed = !persist_keys_equal(&st.keys, &latest_keys);
             let prefs_staged = target_prefs.is_some();
             if prefs_staged || keys_changed || !st.prefs.has_logged_in || !st.prefs.want_running {
@@ -1828,17 +1845,13 @@ async fn start_or_replace_device_with_prefs_inner(
                 res
             })
             .await
-            .map_err(|e| {
-                (
-                    format!("state persistence blocking task panicked: {e}"),
-                    false,
-                )
-            })?
+            .map_err(|e| format!("state persistence blocking task panicked: {e}"))?
         } else {
             cross_server_committed.store(true, Ordering::Release);
             Ok(())
         }
-    };
+    }
+    .await;
     if let Err(err) = commit_res {
         abort_startup(
             ctx,

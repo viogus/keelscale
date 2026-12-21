@@ -767,9 +767,7 @@ impl MagicSock {
         // Disco control traffic: verify cleartext `sender_pub` membership + pre-DH token bucket
         // and reuse cached `SalsaBox` (`[M-10]`) BEFORE running X25519 scalar multiplication.
         *last_peer = None;
-        if let Some((msg, rx_nonce)) =
-            self.open_udp_disco_prechecked_with_nonce(datagram, from.ip())
-        {
+        if let Some((msg, rx_nonce)) = self.open_udp_disco_prechecked_with_nonce(datagram, from) {
             self.handle_disco_with_nonce(msg, from, local_ip, Some(rx_nonce))
                 .await?;
         }
@@ -996,7 +994,7 @@ impl MagicSock {
         {
             return RelayedDisco::Consumed;
         }
-        let Some(bx) = self.get_or_cache_disco_box(sender, false) else {
+        let Some(bx) = self.get_or_cache_disco_box(sender, false, None) else {
             return RelayedDisco::Consumed;
         };
         m.disco_ping_recv.inc();

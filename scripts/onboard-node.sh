@@ -697,10 +697,29 @@ verify_apk_pkg() {
   _va_sz=$(wc -c < "$_va_p" | tr -d ' ')
   [ "$_va_sz" -gt 0 ] && [ "$_va_sz" -le "$MAX_BYTES" ] || die "APK size ${_va_sz}B exceeds ${MAX_BYTES}B: $_va_p"
   command -v python3 >/dev/null 2>&1 || die "python3 is required to verify OpenWrt .apk packages"
-  python3 - "$_va_p" "$_va_arch" "$MAX_BYTES" <<'PY' || die "APK verification failed for $_va_p"
+  _va_repo_ver=""
+  [ -r "$REPO_ROOT/Cargo.toml" ] && _va_repo_ver=$(awk -F'"' '/^version =/{print $2; exit}' "$REPO_ROOT/Cargo.toml")
+  _va_ow_repo_ver=$(printf '%s' "$_va_repo_ver" | sed -E 's/-([A-Za-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+  _va_check_repo=0
+  if [ -n "$APK_OVERRIDE" ] || { [ -n "$_va_repo_ver" ] && [ "$REL_TAG" = "v$_va_repo_ver" ]; }; then
+    _va_check_repo=1
+  fi
+  _va_init_sha=""
+  _va_sw_sha=""
+  if [ "$_va_check_repo" = "1" ]; then
+    [ -r "$REPO_ROOT/scripts/init/keelscaled.procd" ] || die "Missing scripts/init/keelscaled.procd for APK verification"
+    [ -r "$REPO_ROOT/scripts/keelscale-switch.sh" ] || die "Missing scripts/keelscale-switch.sh for APK verification"
+    _va_init_sha=$(sha256_local "$REPO_ROOT/scripts/init/keelscaled.procd")
+    _va_sw_sha=$(sha256_local "$REPO_ROOT/scripts/keelscale-switch.sh")
+  fi
+  python3 - "$_va_p" "$_va_arch" "$MAX_BYTES" "$_va_check_repo" "$_va_ow_repo_ver" "$_va_init_sha" "$_va_sw_sha" <<'PY' || die "APK verification failed for $_va_p"
 import hashlib, io, os, re, struct, sys, tarfile, zlib
 
 max_bytes = int(sys.argv[3])
+check_repo = sys.argv[4] == "1"
+ow_repo_ver = sys.argv[5]
+want_init_sha = sys.argv[6]
+want_sw_sha = sys.argv[7]
 max_apk_file = max_bytes + 4 * 1024 * 1024
 if os.path.getsize(sys.argv[1]) > max_apk_file:
     raise SystemExit(f"APK file exceeds {max_apk_file} byte limit")
@@ -731,10 +750,14 @@ if not rem:
     raise SystemExit("APK missing data.tar.gz stream")
 if len(ctrl) == 0 or len(ctrl) % 512 != 0 or ctrl[-512:] == b"\x00" * 512:
     raise SystemExit("APK control tar must be non-empty 512B-aligned without trailing zero EOF blocks")
+if any(ctrl[i:i + 512] == b"\x00" * 512 for i in range(0, len(ctrl), 512)):
+    raise SystemExit("APK control tar contains embedded zero EOF block")
 
 data, trailing = gunzip_limited(rem, max_bytes + 4 * 1024 * 1024, "data")
 if trailing:
     raise SystemExit("APK has trailing garbage after data.tar.gz")
+if len(data) == 0 or len(data) % 512 != 0:
+    raise SystemExit("APK data tar must be non-empty 512B-aligned")
 
 pkgname = pkgver = arch = datahash = ""
 allowed_ctrl = {".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"}
@@ -805,11 +828,15 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
         csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
         if csha not in ok_shas:
             raise SystemExit(f"APK control script {cname} SHA-256 {csha} not in pinned allowlist")
+    if ctf.offset != len(ctrl):
+        raise SystemExit(f"APK control tar offset {ctf.offset} != {len(ctrl)}")
 
 if pkgname != "keelscale":
     raise SystemExit(f"unexpected pkgname '{pkgname}'")
 if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:_[a-z]+[0-9]*)?-r[0-9]+", pkgver):
     raise SystemExit(f"invalid APK pkgver '{pkgver}'")
+if check_repo and ow_repo_ver and not re.fullmatch(re.escape(ow_repo_ver) + r"-r[0-9]+", pkgver):
+    raise SystemExit(f"APK pkgver '{pkgver}' does not match repo version {ow_repo_ver}-r<N>")
 if arch != want_arch:
     raise SystemExit(f"APK arch '{arch}' != '{want_arch}'")
 if hashlib.sha256(rem).hexdigest() != datahash:
@@ -893,6 +920,16 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
                 uci_sha = hashlib.sha256(body).hexdigest()
                 if uci_sha != "e8f5b07a766a9ae997e514f4bb9da4996e7c06fb15b10fc2af7b04ed736739e9":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
+            if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
+                raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")
+            if check_repo and norm == "etc/init.d/keelscaled":
+                got_init_sha = hashlib.sha256(body).hexdigest()
+                if got_init_sha != want_init_sha:
+                    raise SystemExit(f"APK etc/init.d/keelscaled SHA-256 {got_init_sha} != repo {want_init_sha}")
+            if check_repo and norm == "usr/local/sbin/keelscale-switch.sh":
+                got_sw_sha = hashlib.sha256(body).hexdigest()
+                if got_sw_sha != want_sw_sha:
+                    raise SystemExit(f"APK usr/local/sbin/keelscale-switch.sh SHA-256 {got_sw_sha} != repo {want_sw_sha}")
             if norm == "usr/local/bin/keelscaled":
                 bin_body = body
         elif m.issym():
@@ -908,6 +945,10 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
                 found_keel_symlink = True
         else:
             raise SystemExit(f"APK disallowed non-regular member type for {norm}")
+    if len(data) - dtf.offset < 1024:
+        raise SystemExit("APK data tar missing >=1024B EOF trailer")
+    if any(data[dtf.offset:]):
+        raise SystemExit("APK data tar has non-zero trailing data after EOF")
 
 missing_files = sorted(required_files - seen_files)
 if missing_files:

@@ -2252,3 +2252,113 @@ async fn m02_durable_register_fast_to_slow_consumes_single_token() {
         "durable fast->slow registration must debit exactly 1 durable token (not 2)"
     );
 }
+
+#[tokio::test]
+async fn post_35f8b10_commit_clears_disco_and_identity_checked_map_response() {
+    let dir = TempControlDir::new("post35f8b10-disco-map");
+    let state_path = dir.path().join("control-state.json");
+    let node_a = NodeState::generate();
+    let node_b = NodeState::generate();
+    let bk_secret = "ks-bk-post35f8b10";
+    let bk_sha = sha256_hex(bk_secret);
+    let hujson = format!(
+        r#"{{
+            "domain": "post35f8b10.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "ops@example.net" }}],
+            "tagOwners": {{ "tag:edge": ["ops@example.net"] }},
+            "nodes": [
+                {{ "id": 1, "name": "alpha", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1" }}
+            ],
+            "bootstrap_keys": [
+                {{ "key_sha256": "{bk_sha}", "tags": ["tag:edge"], "ephemeral": false }}
+            ],
+            "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        node_a.node_keys.public, node_a.machine_keys.public,
+    );
+    let val = TailnetManifest::parse_and_validate(&hujson).expect("valid manifest");
+    let state =
+        super::state::ControlState::new_with_state_file(val.clone(), None, Some(state_path))
+            .expect("state");
+
+    let mut seen = std::collections::BTreeSet::new();
+    // Mismatched node key returns None.
+    assert!(
+        state
+            .build_map_response_for_identity(
+                1,
+                node_b.node_keys.public,
+                node_a.machine_keys.public,
+                &mut seen,
+            )
+            .is_none()
+    );
+    assert!(
+        state
+            .build_map_response_for_identity(
+                1,
+                node_a.node_keys.public,
+                node_a.machine_keys.public,
+                &mut seen,
+            )
+            .is_some()
+    );
+
+    // Register dynamic node, assign disco key, expire it, and verify unexpiry clears disco_key.
+    let (reg, _) = state.handle_register(
+        node_b.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_b.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: bk_secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(reg.machine_authorized);
+    let dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let bid = state
+        .apply_map_update(
+            node_b.machine_keys.public,
+            &super::wire::WireMapRequest {
+                node_key: Some(node_b.node_keys.public),
+                disco_key: Some(dk),
+                ..Default::default()
+            },
+        )
+        .expect("map update");
+    assert_eq!(state.lock_inner().nodes[&bid].disco_key, Some(dk));
+    // Expire then unexpire via register with bootstrap key.
+    drop(state.handle_register(
+        node_b.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_b.node_keys.public),
+            expiry: Some(chrono::Utc::now() - chrono::Duration::seconds(60)),
+            ..Default::default()
+        },
+    ));
+    assert!(state.lock_inner().nodes[&bid].expired);
+    assert_eq!(state.lock_inner().nodes[&bid].disco_key, None);
+    let (unexp, _) = state.handle_register(
+        node_b.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_b.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: bk_secret.to_string(),
+            }),
+            expiry: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            ..Default::default()
+        },
+    );
+    assert!(unexp.machine_authorized);
+    assert_eq!(state.lock_inner().nodes[&bid].disco_key, None);
+
+    // `commit_cand_onto_live` directly copies `cand.disco_key = None`.
+    let mut live = state.lock_inner().nodes[&bid].clone();
+    live.disco_key = Some(dk);
+    let mut cand = live.clone();
+    cand.disco_key = None;
+    super::state_helpers::commit_cand_onto_live(&mut live, cand);
+    assert_eq!(live.disco_key, None);
+}

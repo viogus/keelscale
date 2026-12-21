@@ -165,7 +165,16 @@ impl PeerDb {
             } else {
                 0
             };
-            (ta, a.1.stable_id.0.as_str()).cmp(&(tb, b.1.stable_id.0.as_str()))
+            (
+                ta,
+                !a.1.in_local_tailnet(self.local_tailnet.as_deref()),
+                a.1.stable_id.0.as_str(),
+            )
+                .cmp(&(
+                    tb,
+                    !b.1.in_local_tailnet(self.local_tailnet.as_deref()),
+                    b.1.stable_id.0.as_str(),
+                ))
         });
         for (id, node) in ordered {
             if node.unsigned_peer_api_only {
@@ -215,6 +224,7 @@ impl PeerDb {
                 2
             }
         };
+        let local_tn = self.local_tailnet.as_deref();
         let can_claim_control =
             |existing: Option<PeerId>, peers: &HashMap<PeerId, Node>, incoming: &Node| -> bool {
                 let Some(owner) = existing else {
@@ -226,17 +236,37 @@ impl PeerDb {
                 let Some(owner_node) = peers.get(&owner) else {
                     return true;
                 };
-                peer_tier(incoming) >= peer_tier(owner_node)
+                let t_in = peer_tier(incoming);
+                let t_own = peer_tier(owner_node);
+                if t_in < t_own {
+                    return false;
+                }
+                if t_in == t_own
+                    && is_live(incoming)
+                    && owner_node.in_local_tailnet(local_tn)
+                    && !incoming.in_local_tailnet(local_tn)
+                {
+                    return false;
+                }
+                true
             };
         let can_claim_unique =
             |existing: Option<PeerId>, peers: &HashMap<PeerId, Node>, incoming: &Node| -> bool {
                 let Some(owner) = existing else {
                     return true;
                 };
-                if owner == id || is_live(incoming) {
+                if owner == id {
                     return true;
                 }
-                !peers.get(&owner).is_some_and(is_live)
+                let Some(owner_node) = peers.get(&owner) else {
+                    return true;
+                };
+                if is_live(incoming) {
+                    return !(is_live(owner_node)
+                        && owner_node.in_local_tailnet(local_tn)
+                        && !incoming.in_local_tailnet(local_tn));
+                }
+                !is_live(owner_node)
             };
 
         maybe_update_idx(
@@ -627,6 +657,7 @@ impl PeerDb {
                 2
             }
         };
+        let local_tn = self.local_tailnet.as_deref();
         let pick_candidate = |peers: &HashMap<PeerId, Node>,
                               require_live: bool,
                               matches: &dyn Fn(&Node) -> bool|
@@ -635,7 +666,13 @@ impl PeerDb {
                 .iter()
                 .filter(|(_, n)| !n.unsigned_peer_api_only && (!require_live || is_live(n)))
                 .filter(|(_, n)| matches(n))
-                .min_by_key(|(_, n)| (u8::from(n.expired), n.stable_id.0.as_str()))
+                .min_by_key(|(_, n)| {
+                    (
+                        u8::from(n.expired),
+                        !n.in_local_tailnet(local_tn),
+                        n.stable_id.0.as_str(),
+                    )
+                })
                 .map(|(&id, _)| id)
         };
         let needs_rehome = |peers: &HashMap<PeerId, Node>, owner: Option<PeerId>| -> (bool, bool) {
@@ -705,12 +742,9 @@ impl PeerDb {
                 needs_rehome(&self.peers, self.index_state.name_idx.get(&key).copied());
             if need_name
                 && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    (canon_name(&n.hostname) == key
-                        && if is_bare_host {
-                            Self::bare_hostname_allowed(local_tn, n)
-                        } else {
-                            local_tn.is_none() || n.in_local_tailnet(local_tn)
-                        })
+                    (is_bare_host
+                        && canon_name(&n.hostname) == key
+                        && Self::bare_hostname_allowed(local_tn, n))
                         || n.fqdn_opt(false).is_some_and(|f| canon_name(&f) == key)
                 })
             {

@@ -2254,4 +2254,23 @@ mod h01_m04_control_clock_tests {
             false,
         ));
     }
+
+    #[test]
+    fn post_35f8b10_clock_does_not_double_count_when_local_behind_control() {
+        let mut cc = ControlClock::default();
+        let al = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let ct = al + chrono::TimeDelta::hours(2);
+        let mono0 = Instant::now();
+        assert!(cc.observe_with_local_and_boottime(ct, al, mono0, None).0);
+        // When `eff_local` advances by 10 minutes (still `< ct`), `baseline = al.max(ct)` keeps
+        // `now_utc_with_boottime` at `ct + 0` (not `ct + 10m`).
+        let got = cc.now_utc_with_boottime(
+            mono0 + Duration::from_secs(5),
+            None,
+            al + chrono::TimeDelta::minutes(10),
+        );
+        assert_eq!(got, ct + chrono::TimeDelta::seconds(5));
+    }
 }

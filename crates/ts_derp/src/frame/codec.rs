@@ -14,13 +14,13 @@ fn decode_with_policy(
     max_body_len: usize,
     allow_unknown: bool,
     required_type: Option<FrameType>,
+    consecutive_unknown: &mut usize,
 ) -> Result<Option<OwnedFrame>, std::io::Error> {
     // Loop so an UNKNOWN frame type is skipped (Go `derp_client.go` `recvTimeout` `default:
     // continue`) and the next frame is then attempted in the same call, rather than tearing down
     // the connection. DERP is forward-extensible — a newer peer may emit frame types this enum
     // does not list — so established sessions tolerate (skip) them within `max_body_len`.
     const MAX_CONSECUTIVE_UNKNOWN_FRAMES: usize = 16;
-    let mut skipped_unknown = 0usize;
     loop {
         if src.len() < Header::LEN_BYTES {
             return Ok(None);
@@ -75,8 +75,8 @@ fn decode_with_policy(
         let header = match resolution {
             HeaderResolution::Known(header) => header,
             HeaderResolution::Unknown(t) => {
-                skipped_unknown += 1;
-                if skipped_unknown > MAX_CONSECUTIVE_UNKNOWN_FRAMES {
+                *consecutive_unknown = consecutive_unknown.saturating_add(1);
+                if *consecutive_unknown > MAX_CONSECUTIVE_UNKNOWN_FRAMES {
                     return Err(std::io::Error::other(
                         "too many consecutive unknown DERP frames",
                     ));
@@ -91,6 +91,7 @@ fn decode_with_policy(
 
         src.advance(header_len);
         let raw_body = src.split_to(body_len).freeze();
+        *consecutive_unknown = 0;
 
         return Ok(Some(OwnedFrame { header, raw_body }));
     }
@@ -98,7 +99,16 @@ fn decode_with_policy(
 
 /// Implements [`tokio_util::codec::Encoder`] and [`tokio_util::codec::Decoder`] for
 /// the derp protocol (client side, allowing 1 MiB unknown forward-compat frames to be skipped).
-pub struct Codec;
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Codec {
+    consecutive_unknown: usize,
+}
+
+/// Unit-style constructor constant preserving existing `let mut codec = Codec;` call sites.
+#[allow(non_upper_case_globals)]
+pub const Codec: Codec = Codec {
+    consecutive_unknown: 0,
+};
 
 /// Server-side DERP frame codec with strict pre-auth and established-session bounds.
 ///
@@ -109,6 +119,7 @@ pub struct Codec;
 pub struct ServerCodec {
     max_body_len: usize,
     pre_auth: bool,
+    consecutive_unknown: usize,
 }
 
 impl ServerCodec {
@@ -122,6 +133,7 @@ impl ServerCodec {
         Self {
             max_body_len: bounded,
             pre_auth: true,
+            consecutive_unknown: 0,
         }
     }
 
@@ -129,6 +141,7 @@ impl ServerCodec {
     pub fn enter_established(&mut self) {
         self.pre_auth = false;
         self.max_body_len = crate::frame::MAX_PACKET_SIZE;
+        self.consecutive_unknown = 0;
     }
 }
 
@@ -183,7 +196,13 @@ impl tokio_util::codec::Decoder for Codec {
         // The client read ceiling is Go `recvTimeout`'s `1<<20` (`MAX_RECV_FRAME_SIZE`) for
         // skipping unknown forward-extension frames; known frames are still held to `MAX_PACKET_SIZE`
         // immediately on the 5-byte header by `Header::new` inside `decode_with_policy`.
-        decode_with_policy(src, crate::frame::MAX_RECV_FRAME_SIZE, true, None)
+        decode_with_policy(
+            src,
+            crate::frame::MAX_RECV_FRAME_SIZE,
+            true,
+            None,
+            &mut self.consecutive_unknown,
+        )
     }
 }
 
@@ -195,7 +214,7 @@ impl<'a, 'b> tokio_util::codec::Encoder<(RawFrame<'a>, &'b [u8])> for ServerCode
         item: (RawFrame<'a>, &'b [u8]),
         dst: &mut BytesMut,
     ) -> Result<(), Self::Error> {
-        Codec.encode(item, dst)
+        Codec::default().encode(item, dst)
     }
 }
 
@@ -203,7 +222,7 @@ impl<'a> tokio_util::codec::Encoder<RawFrame<'a>> for ServerCodec {
     type Error = std::io::Error;
 
     fn encode(&mut self, frame: RawFrame<'a>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        Codec.encode(frame, dst)
+        Codec::default().encode(frame, dst)
     }
 }
 
@@ -213,9 +232,21 @@ impl tokio_util::codec::Decoder for ServerCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         if self.pre_auth {
-            decode_with_policy(src, self.max_body_len, false, Some(FrameType::ClientInfo))
+            decode_with_policy(
+                src,
+                self.max_body_len,
+                false,
+                Some(FrameType::ClientInfo),
+                &mut self.consecutive_unknown,
+            )
         } else {
-            decode_with_policy(src, self.max_body_len, true, None)
+            decode_with_policy(
+                src,
+                self.max_body_len,
+                true,
+                None,
+                &mut self.consecutive_unknown,
+            )
         }
     }
 }
@@ -434,5 +465,43 @@ mod tests {
         let mut sc = super::ServerCodec::pre_auth(4152);
         sc.enter_established();
         assert!(sc.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn post_35f8b10_codec_tracks_consecutive_unknown_across_decode_calls() {
+        use tokio_util::codec::Decoder as _;
+
+        // Client Codec rejects on the 17th unknown frame even when each frame arrives separately.
+        let mut c = Codec;
+        for i in 0..17 {
+            let mut one = BytesMut::new();
+            put_frame(&mut one, 0x7f, &[0x11; 4]);
+            let res = c.decode(&mut one);
+            if i < 16 {
+                assert!(res.expect("<= 16 unknown allowed").is_none());
+            } else {
+                assert!(res.is_err(), "17th consecutive unknown must fail");
+            }
+        }
+
+        // An intervening known frame resets the counter for ServerCodec.
+        let mut sc = super::ServerCodec::pre_auth(4152);
+        sc.enter_established();
+        for _ in 0..16 {
+            let mut one = BytesMut::new();
+            put_frame(&mut one, 0x7f, &[0x11; 4]);
+            assert!(sc.decode(&mut one).unwrap().is_none());
+        }
+        let mut known = BytesMut::new();
+        put_frame(&mut known, FrameType::Ping as u8, &[0x22; 8]);
+        assert!(sc.decode(&mut known).unwrap().is_some());
+        for _ in 0..16 {
+            let mut one = BytesMut::new();
+            put_frame(&mut one, 0x7f, &[0x11; 4]);
+            assert!(sc.decode(&mut one).unwrap().is_none());
+        }
+        let mut seventeenth = BytesMut::new();
+        put_frame(&mut seventeenth, 0x7f, &[0x11; 4]);
+        assert!(sc.decode(&mut seventeenth).is_err());
     }
 }

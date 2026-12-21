@@ -42,14 +42,35 @@ start_pre() {
 }
 
 stop_post() {
-    if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' /var/lib/keelscale/state.json 2>/dev/null \
-        && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' /var/lib/keelscale/state.json 2>/dev/null; then
+    _sd="/var/lib/keelscale"
+    if [ -L "$_sd" ] || [ -L "$_sd/state.json" ]; then
         return 0
     fi
+    if [ -e "$_sd/state.json" ] && [ ! -f "$_sd/state.json" ]; then
+        return 0
+    fi
+    if [ -f "$_sd/state.json" ]; then
+        [ -r "$_sd/state.json" ] || return 0
+        if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
+            && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
+            return 0
+        fi
+    fi
     if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
-        /usr/local/bin/keelscaled cleanup-net --tun keel0 || true
+        /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun keel0 --state-dir "$_sd" || true
     elif command -v ip >/dev/null 2>&1; then
-        for p in 5267 5266 5265 5260 5245 5240; do
+        if pidof keelscaled >/dev/null 2>&1 || pgrep -x keelscaled >/dev/null 2>&1; then
+            return 0
+        fi
+        for p in 5267 5265; do
+            while ip -4 rule del pref "$p" 2>/dev/null; do :; done
+            while ip -6 rule del pref "$p" 2>/dev/null; do :; done
+        done
+        if ip -4 rule show 2>/dev/null | grep -Eq '^(5267|5265):' \
+            || ip -6 rule show 2>/dev/null | grep -Eq '^(5267|5265):'; then
+            return 0
+        fi
+        for p in 5266 5260 5245 5240; do
             while ip -4 rule del pref "$p" 2>/dev/null; do :; done
             while ip -6 rule del pref "$p" 2>/dev/null; do :; done
         done

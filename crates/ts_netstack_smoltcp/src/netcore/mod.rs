@@ -136,6 +136,7 @@ pub struct Netstack {
     /// ready one.
     tcp_listeners: BTreeMap<socket_impl::tcp::ListenerHandle, socket_impl::tcp::TcpListenerState>,
     next_tcp_listener_id: usize,
+    next_half_open_seq: u64,
     /// Rotating cursor for collision-checked ephemeral port allocation (`49152..=65535`).
     next_ephemeral_port: u16,
     /// Socket/listener resources delivered to still-live callers awaiting confirmation (`TAKEN`)
@@ -223,6 +224,7 @@ impl Netstack {
             connecting_tcp_sockets: Default::default(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
+            next_half_open_seq: 1,
             next_ephemeral_port: EPHEMERAL_PORT_START,
             pending_ack: VecDeque::new(),
         }
@@ -303,7 +305,7 @@ impl Netstack {
     pub(crate) fn is_tcp_listener_socket(&self, id: SocketId) -> bool {
         self.tcp_listeners.values().any(|l| {
             l.current_socket_handle == id
-                || l.half_open_queue.contains(&id)
+                || l.half_open_queue.iter().any(|(h, _)| *h == id)
                 || l.accept_queue.contains(&id)
         })
     }

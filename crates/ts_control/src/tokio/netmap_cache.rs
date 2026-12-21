@@ -109,7 +109,7 @@ type PreNtpOriginStamp = (
     Option<std::time::Duration>,
 );
 
-const MAX_PRE_NTP_ORIGINS: usize = 64;
+const MAX_PRE_NTP_ORIGINS: usize = 256;
 
 fn pre_ntp_origins()
 -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, PreNtpOriginStamp>> {
@@ -123,28 +123,32 @@ fn origin_dir_key(dir: &Path) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
-fn get_or_insert_pre_ntp_origin(
+fn get_or_insert_pre_ntp_origin_in(
+    map: &mut std::collections::HashMap<PathBuf, PreNtpOriginStamp>,
     dir: &Path,
     seed: Option<PreNtpOriginStamp>,
 ) -> Option<PreNtpOriginStamp> {
     let key = origin_dir_key(dir);
-    let mut map = pre_ntp_origins()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&existing) = map.get(&key) {
         return Some(existing);
     }
     let val = seed?;
-    if map.len() >= MAX_PRE_NTP_ORIGINS
-        && let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, (_, inst, _))| *inst)
-            .map(|(k, _)| k.clone())
-    {
-        map.remove(&oldest);
+    if map.len() >= MAX_PRE_NTP_ORIGINS {
+        // Never evict an earlier pre-NTP origin; fail closed once the cache is saturated.
+        return None;
     }
     map.insert(key, val);
     Some(val)
+}
+
+fn get_or_insert_pre_ntp_origin(
+    dir: &Path,
+    seed: Option<PreNtpOriginStamp>,
+) -> Option<PreNtpOriginStamp> {
+    let mut map = pre_ntp_origins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    get_or_insert_pre_ntp_origin_in(&mut map, dir, seed)
 }
 
 #[derive(Debug, Clone)]
@@ -687,7 +691,8 @@ fn is_sane_stored_watermark_with_anchor(
             .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
         return prev_on_disk.is_some() && dt <= expected + chrono::TimeDelta::days(30);
     }
-    prev_on_disk.is_some_and(|p| dt <= p + chrono::TimeDelta::days(30))
+    // Fail closed when unanchored in pre-NTP mode (`post-35f8b10` Slice 1).
+    false
 }
 
 #[cfg(test)]
@@ -1564,5 +1569,42 @@ mod tests {
         assert_eq!(first.map(|v| v.0), Some(seed_ct));
         assert_eq!(second.map(|v| v.0), Some(seed_ct));
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_35f8b10_unanchored_pre_ntp_fails_closed_and_origin_cache_does_not_evict() {
+        let pre_epoch = crate::flag_expired_peers_epoch() - chrono::TimeDelta::days(10);
+        let local_2026 = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mono0 = std::time::Instant::now();
+        assert!(!is_sane_stored_watermark_with_anchor(
+            local_2026 + chrono::TimeDelta::days(1),
+            Some(local_2026),
+            pre_epoch,
+            None,
+            mono0,
+            None,
+        ));
+        // Fill an isolated map beyond MAX_PRE_NTP_ORIGINS and ensure earliest stays pinned and
+        // new keys fail closed (`None`) instead of evicting (without polluting process global map).
+        let mut map = std::collections::HashMap::new();
+        let mut first_dir = None;
+        for i in 0..(MAX_PRE_NTP_ORIGINS + 5) {
+            let p = PathBuf::from(format!("/nonexistent-ks-origin-cap-test-{i}"));
+            if i == 0 {
+                first_dir = Some(p.clone());
+            }
+            let _ = get_or_insert_pre_ntp_origin_in(&mut map, &p, Some((local_2026, mono0, None)));
+        }
+        let first_dir = first_dir.unwrap();
+        let kept = get_or_insert_pre_ntp_origin_in(&mut map, &first_dir, None);
+        assert_eq!(kept.map(|v| v.0), Some(local_2026));
+        let overflow = get_or_insert_pre_ntp_origin_in(
+            &mut map,
+            Path::new("/nonexistent-ks-origin-cap-overflow"),
+            Some((local_2026, mono0, None)),
+        );
+        assert!(overflow.is_none());
     }
 }

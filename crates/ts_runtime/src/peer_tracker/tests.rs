@@ -2526,15 +2526,29 @@ fn post_b654850_peer_db_cross_field_name_rehome_and_control_idx_tiers() {
 
     let id_a = db.upsert(&a);
     let _id_b = db.upsert(&b);
-    // Changing A's hostname while keeping A live must cross-field rehome `host-a.ts.net` to B.
+    // Changing A's hostname while keeping A live must NOT let dotted bare hostname B spoof `host-a.ts.net`.
     let mut a_renamed = a.clone();
     a_renamed.hostname = "host-a-new".to_owned();
     assert_eq!(db.upsert(&a_renamed), id_a);
-    assert_eq!(
-        db.get(&"host-a.ts.net").unwrap().1.stable_id,
-        b.stable_id,
-        "vacated fqdn must rehome across fields to sibling hostname"
+    assert!(
+        db.get(&"host-a.ts.net").is_none(),
+        "dotted bare hostname without tailnet must not spoof vacated fqdn"
     );
+
+    // Legitimate sibling sharing both hostname and tailnet rehomes both bare and fqdn entries.
+    let mut s1 = peer_node("svc", [5u8; 32]);
+    s1.stable_id = ts_control::StableNodeId("node-s1".to_owned());
+    s1.tailnet = Some("ts.net".to_owned());
+    let mut s2 = peer_node("svc", [6u8; 32]);
+    s2.stable_id = ts_control::StableNodeId("node-s2".to_owned());
+    s2.tailnet = Some("ts.net".to_owned());
+    let id_s1 = db.upsert(&s1);
+    let _id_s2 = db.upsert(&s2);
+    assert_eq!(db.get(&"svc.ts.net").unwrap().0, id_s1);
+    s1.hostname = "svc-new".to_owned();
+    assert_eq!(db.upsert(&s1), id_s1);
+    assert_eq!(db.get(&"svc").unwrap().1.stable_id, s2.stable_id);
+    assert_eq!(db.get(&"svc.ts.net").unwrap().1.stable_id, s2.stable_id);
 
     // `control_idx` tier priority: unsigned (0) cannot shadow expired (1), which cannot shadow live (2).
     let id_exp = db.upsert(&c_exp);
@@ -2759,17 +2773,77 @@ async fn post_7f7a06a_control_disco_cannot_steal_live_tsmp_disco_key() {
     let id_a = tracker.upsert_from_control(&a, now);
     let tsmp_dk = ts_keys::DiscoPrivateKey::random().public_key();
     assert!(tracker.learn_disco_key(id_a, tsmp_dk));
-    // Another live peer claiming `tsmp_dk` via control must NOT steal or clear peer-a's key.
+    // Unverified TSMP pre-claim by peer-a MUST be cleared when control assigns `tsmp_dk` to peer-b.
     let mut b = peer_node("peer-b", [0x62u8; 32]);
     b.id = 2;
     b.disco_key = Some(tsmp_dk);
     let id_b = tracker.upsert_from_control(&b, now);
     assert_eq!(
         tracker.peer_db.get(&id_a).and_then(|(_, n)| n.disco_key),
-        Some(tsmp_dk)
+        None
     );
     assert_eq!(
         tracker.peer_db.get(&id_b).and_then(|(_, n)| n.disco_key),
+        Some(tsmp_dk)
+    );
+    // A control-assigned key held by peer-b cannot be stolen by peer-c.
+    let mut c = peer_node("peer-c", [0x63u8; 32]);
+    c.id = 3;
+    c.disco_key = Some(tsmp_dk);
+    let id_c = tracker.upsert_from_control(&c, now);
+    assert_eq!(
+        tracker.peer_db.get(&id_b).and_then(|(_, n)| n.disco_key),
+        Some(tsmp_dk)
+    );
+    assert_eq!(
+        tracker.peer_db.get(&id_c).and_then(|(_, n)| n.disco_key),
         None
+    );
+    // A TSMP key verified via `observe_disco_key` on peer-a cannot be stolen by peer-d.
+    let verified_dk = ts_keys::DiscoPrivateKey::random().public_key();
+    assert!(tracker.learn_disco_key(id_a, verified_dk));
+    let _ = tracker.observe_disco_key(id_a, verified_dk);
+    let mut d = peer_node("peer-d", [0x64u8; 32]);
+    d.id = 4;
+    d.disco_key = Some(verified_dk);
+    let id_d = tracker.upsert_from_control(&d, now);
+    assert_eq!(
+        tracker.peer_db.get(&id_a).and_then(|(_, n)| n.disco_key),
+        Some(verified_dk)
+    );
+    assert_eq!(
+        tracker.peer_db.get(&id_d).and_then(|(_, n)| n.disco_key),
+        None
+    );
+}
+
+#[test]
+fn post_35f8b10_foreign_peer_cannot_overwrite_live_local_in_peer_db() {
+    let mut db = PeerDb::default();
+    db.set_local_tailnet(Some("home.ts.net".to_owned()));
+    let mut local = peer_node("gw", [0x71u8; 32]);
+    local.id = 10;
+    local.tailnet = Some("home.ts.net".to_owned());
+    let dk = ts_keys::DiscoPrivateKey::random().public_key();
+    local.disco_key = Some(dk);
+    local.tailnet_address.ipv4 = "100.64.0.10/32".parse().unwrap();
+    let id_local = db.upsert(&local);
+
+    let mut foreign = peer_node("gw", [0x71u8; 32]);
+    foreign.id = 10;
+    foreign.stable_id = ts_control::StableNodeId("foreign-gw".to_owned());
+    foreign.tailnet = Some("other.ts.net".to_owned());
+    foreign.disco_key = Some(dk);
+    foreign.tailnet_address.ipv4 = "100.64.0.10/32".parse().unwrap();
+    let _ = db.upsert(&foreign);
+
+    assert_eq!(db.get(&local.node_key).map(|(id, _)| id), Some(id_local));
+    assert_eq!(db.get(&dk).map(|(id, _)| id), Some(id_local));
+    assert_eq!(db.get(&10i64).map(|(id, _)| id), Some(id_local));
+    assert_eq!(db.get(&"gw").map(|(id, _)| id), Some(id_local));
+    assert_eq!(
+        db.get(&"100.64.0.10".parse::<core::net::IpAddr>().unwrap())
+            .map(|(id, _)| id),
+        Some(id_local)
     );
 }

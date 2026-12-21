@@ -235,7 +235,11 @@ impl DnsView {
     /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
     /// Check `self_node` first so an external or colliding peer can never shadow self.
     fn node_by_name(&self, name: &str) -> Option<Node> {
-        if let Some(me) = self.self_node.as_ref().filter(|n| n.matches_name(name)) {
+        if let Some(me) = self
+            .self_node
+            .as_ref()
+            .filter(|n| !n.expired && !n.unsigned_peer_api_only && n.matches_name(name))
+        {
             return Some(me.clone());
         }
 

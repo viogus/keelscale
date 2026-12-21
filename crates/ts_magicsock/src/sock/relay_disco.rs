@@ -110,7 +110,7 @@ impl MagicSock {
             remote_key: peer,
             challenge: [0u8; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
         };
-        let server_box = self.get_or_cache_disco_box(server, false);
+        let server_box = self.get_or_cache_disco_box(server, false, None);
         for addr in addrs {
             let Some(bx) = server_box.as_deref() else {
                 tracing::debug!("skipping relay bind with unsealable server key");
@@ -170,22 +170,18 @@ impl MagicSock {
         rx_nonce.copy_from_slice(&frame[38..62]);
         // Pre-DH check (`[M-10]`): reject Geneve disco frames targeting a VNI/sender with no
         // matching active relay slot before running X25519 scalar multiplication.
-        let (expects, known_ip) = lock(&self.relay_paths).expects_disco_sender_from(
-            vni,
-            control,
-            &claimed_sender,
-            from.ip(),
-        );
+        let (expects, tier) =
+            lock(&self.relay_paths).expects_disco_sender_from(vni, control, &claimed_sender, from);
         if !expects {
             if !control {
                 crate::metrics::metrics().disco_ping_recv_rejected.inc();
             }
             return;
         }
-        if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, known_ip) {
+        if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, tier) {
             return;
         }
-        let Some(bx) = self.get_or_cache_disco_box(claimed_sender, true) else {
+        let Some(bx) = self.get_or_cache_disco_box(claimed_sender, true, Some(from.ip())) else {
             return;
         };
         let msg = match disco::open_with_box(&bx, frame) {
@@ -315,7 +311,7 @@ impl MagicSock {
             return Ok(());
         }
 
-        let frame = match self.get_or_cache_disco_box(server, false) {
+        let frame = match self.get_or_cache_disco_box(server, false, None) {
             Some(bx) => disco::seal_relay_bind_answer_with_box(self.our_disco_pub, &bx, common)?,
             None => disco::seal_relay_bind_answer(&self.our_disco, &server, common)?,
         };
@@ -416,7 +412,7 @@ impl MagicSock {
         }
 
         m.disco_ping_recv.inc();
-        let pong = match self.get_or_cache_disco_box(sender, false) {
+        let pong = match self.get_or_cache_disco_box(sender, false, None) {
             Some(bx) => disco::seal_pong_with_box(self.our_disco_pub, &bx, tx_id, from)?,
             None => disco::seal_pong(&self.our_disco, &sender, tx_id, from)?,
         };
@@ -607,7 +603,7 @@ impl MagicSock {
         if !recorded {
             return Ok(false);
         }
-        let ping = match self.get_or_cache_disco_box(peer, false) {
+        let ping = match self.get_or_cache_disco_box(peer, false, None) {
             Some(bx) => disco::seal_ping_with_box(self.our_disco_pub, self.node_key(), &bx, tx_id)?,
             None => disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?,
         };
@@ -1598,7 +1594,7 @@ impl MagicSock {
                         }
                     };
                     if armed
-                        && let Some(bx) = self.get_or_cache_disco_box(sender, false)
+                        && let Some(bx) = self.get_or_cache_disco_box(sender, false, None)
                         && let Ok(probe_wire) = disco::seal_ping_with_box(
                             self.our_disco_pub,
                             self.node_key(),
@@ -1612,7 +1608,7 @@ impl MagicSock {
                         );
                     }
                 }
-                let pong = match self.get_or_cache_disco_box(sender, false) {
+                let pong = match self.get_or_cache_disco_box(sender, false, None) {
                     Some(bx) => disco::seal_pong_with_box(self.our_disco_pub, &bx, tx_id, from)?,
                     None => disco::seal_pong(&self.our_disco, &sender, tx_id, from)?,
                 };
@@ -1876,7 +1872,7 @@ impl MagicSock {
         }
         let endpoints: Vec<SocketAddr> =
             self.self_endpoints().into_iter().map(|e| e.addr).collect();
-        let frame = match self.get_or_cache_disco_box(*receiver, false) {
+        let frame = match self.get_or_cache_disco_box(*receiver, false, None) {
             Some(bx) => disco::seal_call_me_maybe_with_box(self.our_disco_pub, &bx, &endpoints)?,
             None => return Err(Error::NoPath),
         };
@@ -1976,9 +1972,23 @@ impl MagicSock {
         let keep_aux = |k: &DiscoPublicKey| {
             live.contains(k) || live_inactive.contains(k) || live_relay_servers.contains(k)
         };
+        let mut keep_cids: std::collections::HashSet<[u8; 32]> = {
+            let mut pc = lock(&self.path_cofactors);
+            pc.retain(|_, k| live.contains(k) || live_inactive.contains(k));
+            let mut cids: std::collections::HashSet<[u8; 32]> = pc.keys().copied().collect();
+            for k in &live_relay_servers {
+                if let Some(cid) = ts_keys::x25519_cofactor_id(&k.to_bytes()) {
+                    cids.insert(cid);
+                }
+            }
+            cids
+        };
         {
             let mut boxes = lock(&self.disco_boxes);
             boxes.retain(|k, _| keep_aux(k));
+            for &(_, _, cid) in boxes.values() {
+                keep_cids.insert(cid);
+            }
         }
         {
             let mut sb = lock(&self.udp_disco_sender_buckets);
@@ -1990,11 +2000,11 @@ impl MagicSock {
         }
         {
             let mut rn = lock(&self.recent_disco_nonces);
-            rn.retain(|k, _| keep_aux(k));
+            rn.retain(|cid, _| keep_cids.contains(cid));
         }
         {
             let mut drn = lock(&self.recent_derp_disco_nonces);
-            drn.retain(|k, _| keep_aux(k));
+            drn.retain(|cid, _| keep_cids.contains(cid));
         }
 
         if let Some(srv) = self.relay_server() {

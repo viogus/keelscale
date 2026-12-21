@@ -532,10 +532,14 @@ if not rem:
     raise SystemExit("APK missing data.tar.gz stream")
 if len(ctrl_bytes) == 0 or len(ctrl_bytes) % 512 != 0 or ctrl_bytes[-512:] == b"\x00" * 512:
     raise SystemExit("APK control tar must be non-empty 512B-aligned without trailing zero EOF blocks")
+if any(ctrl_bytes[i:i + 512] == b"\x00" * 512 for i in range(0, len(ctrl_bytes), 512)):
+    raise SystemExit("APK control tar contains embedded zero EOF block")
 
 data_bytes, trailing = gunzip_limited(rem, max_bytes + 4 * 1024 * 1024, "data")
 if trailing:
     raise SystemExit("APK has trailing garbage after data.tar.gz")
+if len(data_bytes) == 0 or len(data_bytes) % 512 != 0:
+    raise SystemExit("APK data tar must be non-empty 512B-aligned")
 
 pkgname = pkgver = arch = datahash = ""
 allowed_ctrl = {".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"}
@@ -606,6 +610,8 @@ with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as
         csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
         if csha not in ok_shas:
             raise SystemExit(f"APK control script {cname} SHA-256 {csha} not in pinned allowlist")
+    if ctf.offset != len(ctrl_bytes):
+        raise SystemExit(f"APK control tar offset {ctf.offset} != {len(ctrl_bytes)}")
 
 if pkgname != "keelscale":
     raise SystemExit(f"Unexpected APK pkgname '{pkgname}' (expected keelscale)")
@@ -692,6 +698,8 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
                 uci_sha = hashlib.sha256(body).hexdigest()
                 if uci_sha != "e8f5b07a766a9ae997e514f4bb9da4996e7c06fb15b10fc2af7b04ed736739e9":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
+            if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
+                raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")
             if norm in wanted:
                 wanted[norm] = hashlib.sha256(body).hexdigest()
             if norm == "usr/local/bin/keelscaled":
@@ -709,6 +717,10 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
                 found_symlink = True
         else:
             raise SystemExit(f"APK disallowed non-regular member type for {norm}")
+    if len(data_bytes) - dtf.offset < 1024:
+        raise SystemExit("APK data tar missing >=1024B EOF trailer")
+    if any(data_bytes[dtf.offset:]):
+        raise SystemExit("APK data tar has non-zero trailing data after EOF")
 
 for k, v in wanted.items():
     if not v:
@@ -789,6 +801,14 @@ parse_apk_meta() {
   set -- $meta
   set +f
   [ "$#" -eq 6 ] || die "Unexpected inspect_apk field count: $#"
+  case "$1" in
+    "${OW_PKG_VER}"-r[0-9]*)
+      case "${1#"${OW_PKG_VER}"-r}" in
+        ''|*[!0-9]*) die "Invalid APK pkgver '$1' (expected ${OW_PKG_VER}-r<N>)" ;;
+      esac
+      ;;
+    *) die "APK pkgver '$1' does not match repo version ${OW_PKG_VER}-r<N>" ;;
+  esac
   ROUTER_APK_PKG="keelscale-${1}"
   ROUTER_APK_SHA="$3"
   [ "$5" = "$SHA_PROCD" ] || die "APK etc/init.d/keelscaled SHA-256 ($5) != repo ($SHA_PROCD)"

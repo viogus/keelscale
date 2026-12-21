@@ -422,6 +422,7 @@ impl DirectManager {
     pub async fn rebind(&self) -> Result<(), ts_magicsock::Error> {
         match self.sock.as_ref() {
             Some(sock) => {
+                ts_forwarder::invalidate_attached_subnets_cache();
                 let r = sock.rebind().await;
                 self.portmap_note_rebind(sock);
                 r
@@ -470,6 +471,7 @@ impl DirectManager {
         // 1. Swap the socket + reset stale local mapping (clears best paths, keeps candidates).
         //    The port mapping is invalidated (or, same network and port, re-installed) before
         //    anything else runs.
+        ts_forwarder::invalidate_attached_subnets_cache();
         let rebound = sock.rebind().await;
         self.portmap_note_rebind(sock);
         rebound?;

@@ -77,7 +77,9 @@ struct FlowState {
 impl Drop for FlowState {
     fn drop(&mut self) {
         self.pump.abort();
-        if let Some(live) = &self.live {
+        if self.replied.load(Ordering::Acquire)
+            && let Some(live) = &self.live
+        {
             live.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -167,8 +169,8 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     let (dial_tx, mut dial_rx) = tokio::sync::mpsc::channel::<DialOutcome>(MAX_PENDING_DIALS);
     let (evict_tx, mut evict_rx) =
         tokio::sync::mpsc::channel::<((SocketAddr, SocketAddr), u64)>(MAX_UDP_FLOWS);
-    // Reap at half the shorter unvalidated idle window so unvalidated flows time out promptly.
-    let unvalidated_idle = idle.min(crate::all_port::UDP_UNVALIDATED_PORT_IDLE);
+    // Tighten unvalidated UDP flow idle to 5s (capped by `idle`) so one-way floods shed fast.
+    let unvalidated_idle = Duration::from_secs(5).min(idle);
     let mut reap = tokio::time::interval(unvalidated_idle / 2);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -314,6 +316,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             dialed.spoof_src,
                             last.clone(),
                             replied.clone(),
+                            live.clone(),
                             forwarded_packets.clone(),
                             evict_tx.clone(),
                             now_ms,
@@ -328,9 +331,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 replied,
                                 _global_permit: pending.global_permit.take(),
                                 _src_guard: pending.src_guard.take(),
-                                live: live.clone().inspect(|l| {
-                                    l.fetch_add(1, Ordering::Relaxed);
-                                }),
+                                live: live.clone(),
                             },
                         );
                         for pkt in pending.pkts.drain(..) {
@@ -390,6 +391,7 @@ fn spawn_reply_pump(
     spoof_src: IpAddr,
     last: Arc<AtomicU64>,
     replied: Arc<core::sync::atomic::AtomicBool>,
+    live: Option<Arc<AtomicUsize>>,
     forwarded_packets: Option<Arc<AtomicU64>>,
     evict_tx: tokio::sync::mpsc::Sender<((SocketAddr, SocketAddr), u64)>,
     now_ms: impl Fn() -> u64 + Send + 'static,
@@ -428,7 +430,11 @@ fn spawn_reply_pump(
                     return;
                 }
             };
-            replied.store(true, Ordering::Relaxed);
+            if !replied.swap(true, Ordering::AcqRel)
+                && let Some(ref l) = live
+            {
+                l.fetch_add(1, Ordering::Relaxed);
+            }
             last.store(now_ms(), Ordering::Relaxed);
             if let Some(ref pkts) = forwarded_packets {
                 pkts.fetch_add(1, Ordering::Relaxed);

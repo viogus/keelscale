@@ -812,10 +812,18 @@ pub(crate) fn remaining_dyn_route_budget(
     inner: &InnerState,
     exclude_node_id: Option<i64>,
 ) -> usize {
+    remaining_dyn_route_budget_excl2(inner, exclude_node_id, None)
+}
+
+pub(crate) fn remaining_dyn_route_budget_excl2(
+    inner: &InnerState,
+    exclude_a: Option<i64>,
+    exclude_b: Option<i64>,
+) -> usize {
     let used_by_others: usize = inner
         .nodes
         .values()
-        .filter(|n| !n.is_static && Some(n.id) != exclude_node_id)
+        .filter(|n| !n.is_static && Some(n.id) != exclude_a && Some(n.id) != exclude_b)
         .map(|n| n.candidate_approved_routes(&inner.manifest).len())
         .sum();
     MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES
@@ -919,6 +927,7 @@ pub(crate) fn commit_cand_onto_live(live: &mut NodeRecord, cand: NodeRecord) {
     live.node_key = cand.node_key;
     live.bound_machine_key = cand.bound_machine_key;
     live.bootstrap_key_digest = cand.bootstrap_key_digest;
+    live.disco_key = cand.disco_key;
     live.expired = cand.expired;
     live.tags = cand.tags;
     live.static_approved_routes = cand.static_approved_routes;
@@ -1328,6 +1337,7 @@ pub(crate) fn try_apply_map_update_fast(
     rev_tx: &watch::Sender<u64>,
     has_state_path: bool,
     reload_in_flight: bool,
+    durable_persists_in_flight: bool,
     client_machine_key: MachinePublicKey,
     req: &WireMapRequest,
 ) -> FastMapOutcome<i64> {
@@ -1346,7 +1356,10 @@ pub(crate) fn try_apply_map_update_fast(
         return FastMapOutcome::Done(Err(super::state::MapReject::Unauthorized));
     }
     let now = Instant::now();
-    if reload_in_flight || orig_rec.persist_in_flight {
+    if reload_in_flight
+        || orig_rec.persist_in_flight
+        || (durable_persists_in_flight && (req.disco_key.is_some() || req.hostinfo.is_some()))
+    {
         let orig_is_durable = !orig_rec.is_static && !orig_rec.ephemeral;
         if !guard.allow_map_mutation(node_id, now) {
             return FastMapOutcome::Done(Err(super::state::MapReject::RateLimited));
@@ -1428,6 +1441,7 @@ pub(crate) fn try_open_map_session_fast(
     rev_tx: &watch::Sender<u64>,
     has_state_path: bool,
     reload_in_flight: bool,
+    durable_persists_in_flight: bool,
     client_machine_key: MachinePublicKey,
     req: &WireMapRequest,
     max_map_streams: usize,
@@ -1457,7 +1471,10 @@ pub(crate) fn try_open_map_session_fast(
     if orig_rec.active_stream_ids.len() >= hard_max_streams {
         return FastMapOutcome::Done(Err(super::state::MapReject::TooManyStreams));
     }
-    if reload_in_flight || orig_rec.persist_in_flight {
+    if reload_in_flight
+        || orig_rec.persist_in_flight
+        || (durable_persists_in_flight && (req.disco_key.is_some() || req.hostinfo.is_some()))
+    {
         let now = Instant::now();
         let orig_is_durable = !orig_rec.is_static && !orig_rec.ephemeral;
         if !guard.allow_map_stream_open(node_id, now) {
@@ -1569,10 +1586,11 @@ pub(crate) fn try_register_existing_fast(
     rev_tx: &watch::Sender<u64>,
     has_state_path: bool,
     reload_in_flight: bool,
+    durable_persists_in_flight: bool,
     client_machine_key: MachinePublicKey,
     req: &super::wire::WireRegisterRequest,
 ) -> FastRegisterOutcome {
-    if reload_in_flight {
+    if reload_in_flight || (durable_persists_in_flight && req.hostinfo.is_some()) {
         return FastRegisterOutcome::NeedsSlowPath {
             durable_prechecked: false,
         };

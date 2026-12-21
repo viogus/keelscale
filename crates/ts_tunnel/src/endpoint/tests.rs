@@ -3798,11 +3798,17 @@ fn post_7f7a06a_cofactor_collision_removes_prior_peer_entry() {
         0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
         0x1c, 0x47,
     ]);
+    let k_base = NodePublicKey::from([
+        9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ]);
     let k_other = NodeKeyPair::new().public;
-    // Flip high bit (non-canonical alias of k1 sharing cofactor with k1).
+    // Both a non-canonical high-bit alias AND the canonical 2-torsion equivalent `k1` of `k_base`
+    // must be rejected as cofactor collisions (`post-35f8b10` Slice 2).
     let mut k1_alias_bytes = k1.to_bytes();
     k1_alias_bytes[31] |= 0x80;
     let k1_alias = NodePublicKey::from(k1_alias_bytes);
+    let p3 = PeerId(3);
     assert!(
         ep.upsert_peer(
             p1,
@@ -3838,6 +3844,20 @@ fn post_7f7a06a_cofactor_collision_removes_prior_peer_entry() {
         )
         .is_none()
     );
+    assert_eq!(ep.peer_key(p2), None);
+    // Distinct canonical 2-torsion key `k_base` sharing cofactor with `k1` is also rejected.
+    assert!(
+        ep.upsert_peer(
+            p3,
+            PeerConfig {
+                key: k_base,
+                psk: crate::Psk::from([0u8; 32]),
+                persistent_keepalive_interval: None,
+            },
+        )
+        .is_none()
+    );
+    assert_eq!(ep.peer_key(p3), None);
     assert_eq!(ep.peer_key(p2), None);
     assert_eq!(ep.peer_key(p1), Some(k1));
 }

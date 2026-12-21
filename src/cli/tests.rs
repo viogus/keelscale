@@ -677,3 +677,45 @@ fn parse_path_subcommand_flags_and_help() {
     let missing_err = CliArgs::try_parse_from(["keel", "path", "--json"]).unwrap_err();
     assert_eq!(missing_err.kind(), CliErrorKind::InvalidArgs);
 }
+
+#[cfg(unix)]
+#[test]
+fn post_35f8b10_cleanup_state_dir_lock_refuses_while_daemon_holds_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "keel-post35f8b10-lock-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Absent lock file returns Ok(None) without creating `.keelscaled.lock`.
+    crate::state::validate_existing_or_absent_state_dir(&dir).unwrap();
+    assert!(
+        crate::state::try_lock_existing_state_dir(&dir)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!dir.join(".keelscaled.lock").exists());
+
+    // While daemon holds exclusive flock, `try_lock_existing_state_dir` refuses fail-closed.
+    let guard = crate::state::acquire_state_dir_lock(&dir).unwrap();
+    let err = crate::state::try_lock_existing_state_dir(&dir)
+        .err()
+        .expect("locked state dir must refuse cleanup-net");
+    assert!(err.contains("locked by keelscaled"), "got: {err}");
+    drop(guard);
+
+    // After release, acquiring the probe lock succeeds.
+    assert!(
+        crate::state::try_lock_existing_state_dir(&dir)
+            .unwrap()
+            .is_some()
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}

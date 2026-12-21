@@ -1128,7 +1128,34 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
             let wg = &mut dp.wireguard;
 
-            for &upsert in &msg.upserts {
+            for delete in &msg.deletions {
+                wg.remove_peer(ts_tunnel::PeerId(delete.0));
+            }
+
+            let mut sorted_upserts: Vec<PeerId> = msg.upserts.iter().copied().collect();
+            sorted_upserts.sort_by_key(|p| p.0);
+
+            // Pass 1: remove expired, unsigned, invalid, non-owner, or key-changed peers before
+            // installing any live peers so swapped node keys never collide transiently.
+            for &upsert in &sorted_upserts {
+                let ts_id = ts_tunnel::PeerId(upsert.0);
+                let Some((_, node)) = msg.peers.get(&upsert) else {
+                    wg.remove_peer(ts_id);
+                    continue;
+                };
+                let key_bytes = node.node_key.to_bytes();
+                let invalid = node.expired
+                    || node.unsigned_peer_api_only
+                    || !ts_keys::is_canonical_x25519_public(&key_bytes)
+                    || !ts_keys::is_contributory_x25519_public(&key_bytes);
+                if invalid || wg.peer_key(ts_id).is_some_and(|k| k != node.node_key) {
+                    wg.remove_peer(ts_id);
+                }
+            }
+
+            // Pass 2: clear any stale owner holding `node.node_key` under a different `PeerId`,
+            // then install the live peer deterministically by ascending `PeerId`.
+            for &upsert in &sorted_upserts {
                 let Some((_, node)) = msg.peers.get(&upsert) else {
                     tracing::error!(
                         ?upsert,
@@ -1138,10 +1165,6 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                 };
 
                 apply_tunnel_peer(wg, upsert, node, self.persistent_keepalive_interval);
-            }
-
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
         }
 
@@ -1166,13 +1189,10 @@ fn apply_tunnel_peer(
         wg.remove_peer(id);
         return;
     }
-    if wg.peer_id(node.node_key).is_some_and(|owner| owner != id) {
-        tracing::warn!(
-            ?id,
-            "ignoring peer upsert in dataplane whose node_key is already owned by another peer"
-        );
-        wg.remove_peer(id);
-        return;
+    if let Some(owner) = wg.peer_id(node.node_key)
+        && owner != id
+    {
+        wg.remove_peer(owner);
     }
     wg.upsert_peer(
         id,

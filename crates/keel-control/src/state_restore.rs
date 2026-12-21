@@ -113,14 +113,14 @@ pub(crate) fn restore_persisted_dynamic_nodes(
             assigned
         };
         let name = unique_node_name(&pd.name, used_names, id);
-        let disco_key = pd.disco_key.filter(|dk| {
-            ts_keys::is_contributory_x25519_public(&dk.to_bytes())
-                && !nodes.values().any(|n| {
-                    n.disco_key.is_some_and(|other| {
-                        ts_keys::x25519_keys_share_cofactor(&other.to_bytes(), &dk.to_bytes())
-                    })
-                })
-        });
+        let disco_key = if pd.expired {
+            None
+        } else {
+            pd.disco_key.filter(|dk| {
+                ts_keys::is_contributory_x25519_public(&dk.to_bytes())
+                    && !super::state_helpers::disco_key_cofactor_conflicts(nodes, *dk, id)
+            })
+        };
         let home_derp = pd.home_derp.filter(|&r| r > 0);
         let mut rec = NodeRecord {
             id,

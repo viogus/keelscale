@@ -13,13 +13,14 @@ use tokio::sync::Notify;
 use ts_keys::NodePublicKey;
 
 use super::{
-    manifest::{MAX_SAFE_ENTITY_ID, ValidatedManifest, validate_non_exit_route},
+    manifest::{MAX_SAFE_ENTITY_ID, ValidatedManifest},
     policy::{PolicyNode, compile_policy},
     state::{ControlState, DEFAULT_NODE_CAP, MAX_DYNAMIC_NODES},
     state_helpers::{
-        NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS, bootstrap_key_allows_node_key,
-        build_persisted_state, build_persisted_state_from_nodes, bump_revision,
-        elect_primary_routes, recompute_derived, unique_node_name,
+        MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS,
+        bootstrap_key_allows_node_key, build_persisted_state, build_persisted_state_from_nodes,
+        bump_revision, elect_primary_routes, filter_advertised_routes_for_record,
+        recompute_derived, unique_node_name,
     },
 };
 
@@ -174,6 +175,7 @@ impl ControlState {
             .unwrap_or(0)
             .saturating_add(1);
         let mut kept_dynamic = 0usize;
+        let mut total_dyn_routes = 0usize;
         for mut dyn_rec in dynamic_prev {
             if kept_dynamic >= MAX_DYNAMIC_NODES {
                 break;
@@ -210,15 +212,6 @@ impl ControlState {
             {
                 continue;
             }
-            used_node_cofactors.insert(dyn_cid);
-            if dyn_rec.expired {
-                dyn_rec.disco_key = None;
-            } else if let Some(dk) = dyn_rec.disco_key {
-                match ts_keys::x25519_cofactor_id(&dk.to_bytes()) {
-                    Some(dcid) if used_disco_cofactors.insert(dcid) => {}
-                    _ => dyn_rec.disco_key = None,
-                }
-            }
             let prev_id = dyn_rec.id;
             if !(1..=MAX_SAFE_ENTITY_ID).contains(&dyn_rec.id)
                 || new_nodes.contains_key(&dyn_rec.id)
@@ -246,20 +239,32 @@ impl ControlState {
                 next_id = next_id.max(dyn_rec.id.saturating_add(1));
                 id_remap.insert(prev_id, dyn_rec.id);
             }
+            // Reserve node/disco cofactors only after confirming this dynamic node is retained
+            // (so a displaced ephemeral node that hits `continue` above never blocks a successor).
+            used_node_cofactors.insert(dyn_cid);
+            if dyn_rec.expired {
+                dyn_rec.disco_key = None;
+            } else if let Some(dk) = dyn_rec.disco_key {
+                match ts_keys::x25519_cofactor_id(&dk.to_bytes()) {
+                    Some(dcid) if used_disco_cofactors.insert(dcid) => {}
+                    _ => dyn_rec.disco_key = None,
+                }
+            }
             dyn_rec.tags = bk.tags.clone();
             dyn_rec.static_approved_routes = bk.auto_approve_routes.clone();
             dyn_rec.user_id = bk.user_id;
             dyn_rec.ephemeral |= bk.ephemeral;
             dyn_rec.persist_in_flight = false;
-            dyn_rec.advertised_routes.retain(|r| {
-                r.prefix_len() == 0
-                    || validate_non_exit_route(*r, next_arc.raw.ipv4_pool, next_arc.raw.ipv6_pool)
-                        .is_ok()
-            });
-            dyn_rec
-                .hostinfo
-                .routable_ips
-                .retain(|r| dyn_rec.advertised_routes.contains(&r.trunc()));
+            let rem_approved = MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
+            let clean_routes = filter_advertised_routes_for_record(
+                &dyn_rec,
+                dyn_rec.advertised_routes.iter().copied(),
+                &next_arc,
+                rem_approved,
+            );
+            dyn_rec.advertised_routes = clean_routes.clone();
+            dyn_rec.hostinfo.routable_ips = clean_routes;
+            total_dyn_routes += dyn_rec.candidate_approved_routes(&next_arc).len();
             if used_names.contains(&dyn_rec.name) {
                 dyn_rec.name = unique_node_name(&dyn_rec.name, &used_names, dyn_rec.id);
             }

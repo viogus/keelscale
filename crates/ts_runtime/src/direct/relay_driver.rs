@@ -453,8 +453,20 @@ pub(crate) fn collect_relay_server_candidates(
     grants: &[ts_packetfilter::serde_state::CapGrant],
 ) -> (Vec<RelayServerCandidate>, Vec<DiscoPublicKey>) {
     let my_region = me.and_then(|n| n.derp_region);
+    let local_tn = db.local_tailnet();
+    let has_relay_cap = |node: &ts_control::Node| -> bool {
+        me.is_some_and(|me_node| {
+            node_grants_cap(grants, node, me_node, PeerCapName::RELAY_TARGET.as_ref())
+                || node_grants_cap(grants, me_node, node, PeerCapName::RELAY.as_ref())
+        })
+    };
     let any_explicit_peer_relay = db.peers().values().any(|n| {
-        !n.expired && !n.unsigned_peer_api_only && n.online != Some(false) && n.is_peer_relay()
+        !n.expired
+            && !n.unsigned_peer_api_only
+            && n.online != Some(false)
+            && n.in_local_tailnet(local_tn)
+            && n.is_peer_relay()
+            && has_relay_cap(n)
     });
 
     let mut unscored = Vec::new();
@@ -465,6 +477,7 @@ pub(crate) fn collect_relay_server_candidates(
             if node.expired
                 || node.unsigned_peer_api_only
                 || node.online == Some(false)
+                || !node.in_local_tailnet(local_tn)
                 || !node.cap.is_relay_capable()
             {
                 return None;
@@ -473,11 +486,7 @@ pub(crate) fn collect_relay_server_candidates(
             if any_explicit_peer_relay && !node.is_peer_relay() {
                 return None;
             }
-            let has_relay_target_cap = me.is_some_and(|me_node| {
-                node_grants_cap(grants, node, me_node, PeerCapName::RELAY_TARGET.as_ref())
-                    || node_grants_cap(grants, me_node, node, PeerCapName::RELAY.as_ref())
-            });
-            if !node.is_peer_relay() && !has_relay_target_cap {
+            if !has_relay_cap(node) {
                 return None;
             }
             let (score_ms, has_direct_score, score_source) =
@@ -859,7 +868,20 @@ mod tests {
 
         let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
         let self_node = Arc::new(RwLock::new(Some(me_node)));
-        let (_grants_tx, grants_rx) = watch::channel(CapGrants::default());
+        let mut caps = BTreeMap::new();
+        caps.insert(
+            PeerCapName::RELAY.as_ref().to_owned(),
+            vec!["{}".to_owned()],
+        );
+        let (_grants_tx, grants_rx) = watch::channel(Arc::new(vec![CapGrant {
+            src_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+            src_node_caps: vec![],
+            dst_pfxs: vec![
+                "100.64.0.13/32".parse().unwrap(),
+                "100.64.0.14/32".parse().unwrap(),
+            ],
+            caps,
+        }]));
         let relay = CapturingDiscoRelay::default();
         let mut attempts = HashMap::new();
 
@@ -884,5 +906,48 @@ mod tests {
             assert_eq!(sent[1], (srv_sg.node_key, reg_sg));
         }
         assert_eq!(attempts.get(&target_disco).copied(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn post_35f8b10_ungranted_peer_relay_cannot_shadow_granted_relays() {
+        let our_disco = DiscoPrivateKey::random();
+        let me_key = NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco.clone(), me_key)
+            .await
+            .unwrap();
+        let mut me_node = mk_peer(1, "100.64.0.1", our_disco.public_key(), false);
+        me_node.node_key = me_key;
+        let mut rogue = mk_peer(
+            2,
+            "100.64.0.2",
+            DiscoPrivateKey::random().public_key(),
+            false,
+        );
+        rogue.peer_relay = true;
+        let granted = mk_peer(
+            3,
+            "100.64.0.3",
+            DiscoPrivateKey::random().public_key(),
+            false,
+        );
+        let mut db = PeerDb::default();
+        db.set_local_tailnet(Some("ts.net".to_owned()));
+        let _ = db.upsert(&rogue);
+        let _ = db.upsert(&granted);
+
+        let mut caps = BTreeMap::new();
+        caps.insert(
+            PeerCapName::RELAY.as_ref().to_owned(),
+            vec!["{}".to_owned()],
+        );
+        let grants = vec![CapGrant {
+            src_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+            src_node_caps: vec![],
+            dst_pfxs: vec!["100.64.0.3/32".parse().unwrap()],
+            caps,
+        }];
+        let (servers, _) = collect_relay_server_candidates(&sock, &db, Some(&me_node), &grants);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].node_key, granted.node_key);
     }
 }

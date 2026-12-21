@@ -8,6 +8,9 @@ START=80
 STOP=20
 
 start_service() {
+  for d in /etc/keelscale /var/run/keelscale; do
+    [ ! -L "$d" ] || { echo "Refusing symlinked directory $d" >&2; return 1; }
+  done
   mkdir -p /etc/keelscale /var/run/keelscale
   chmod 0700 /etc/keelscale /var/run/keelscale
   procd_open_instance
@@ -53,14 +56,35 @@ service_stopped() {
     echo "keelscaled still running after stop timeout; skipping post-stop cleanup" >&2
     return 0
   fi
-  if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' /etc/keelscale/state.json 2>/dev/null \
-      && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' /etc/keelscale/state.json 2>/dev/null; then
+  _sd="/etc/keelscale"
+  if [ -L "$_sd" ] || [ -L "$_sd/state.json" ]; then
     return 0
   fi
+  if [ -e "$_sd/state.json" ] && [ ! -f "$_sd/state.json" ]; then
+    return 0
+  fi
+  if [ -f "$_sd/state.json" ]; then
+    [ -r "$_sd/state.json" ] || return 0
+    if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
+        && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
+      return 0
+    fi
+  fi
   if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
-    /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale || true
+    /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir "$_sd" || true
   elif command -v ip >/dev/null 2>&1; then
-    for p in 5267 5266 5265 5260 5245 5240; do
+    if keelscaled_daemon_running; then
+      return 0
+    fi
+    for p in 5267 5265; do
+      while ip -4 rule del pref "$p" 2>/dev/null; do :; done
+      while ip -6 rule del pref "$p" 2>/dev/null; do :; done
+    done
+    if ip -4 rule show 2>/dev/null | grep -Eq '^(5267|5265):' \
+        || ip -6 rule show 2>/dev/null | grep -Eq '^(5267|5265):'; then
+      return 0
+    fi
+    for p in 5266 5260 5245 5240; do
       while ip -4 rule del pref "$p" 2>/dev/null; do :; done
       while ip -6 rule del pref "$p" 2>/dev/null; do :; done
     done

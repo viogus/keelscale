@@ -372,6 +372,10 @@ impl ControlClock {
         (true, advance_anchor)
     }
 
+    pub(crate) fn is_anchor_local_trusted(&self) -> bool {
+        self.anchor_local_trusted
+    }
+
     pub(crate) fn now_utc(
         &self,
         mono_now: Instant,
@@ -394,7 +398,7 @@ impl ControlClock {
                     _ => {
                         let mono_el = mono_now.saturating_duration_since(at);
                         if let Some(al) = al_opt {
-                            let baseline = if eff_local <= ct { al } else { al.max(ct) };
+                            let baseline = al.max(ct);
                             if eff_local >= baseline {
                                 let wall_el =
                                     (eff_local - baseline).to_std().unwrap_or(Duration::ZERO);

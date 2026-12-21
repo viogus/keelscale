@@ -34,11 +34,11 @@ use super::{
         filter_advertised_routes_for_record, has_active_authorized_machine_for_tier_inner,
         has_active_authorized_machine_inner, match_bootstrap_key_digest,
         node_key_cofactor_conflicts, reap_and_sync_unstreamed_ephemerals, recompute_derived,
-        record_ha_pong_inner, remaining_dyn_route_budget, resolve_wire_user,
-        restore_persisted_dynamic_nodes, select_expired_dyn_eviction, sha256_auth_secret,
-        tick_ha_probes_inner, try_apply_map_update_fast, try_open_map_session_fast,
-        try_register_existing_fast, unique_node_name, update_record_from_map_req,
-        validate_static_tofu_bootstrap, verify_machine_key,
+        record_ha_pong_inner, remaining_dyn_route_budget, remaining_dyn_route_budget_excl2,
+        resolve_wire_user, restore_persisted_dynamic_nodes, select_expired_dyn_eviction,
+        sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
+        try_open_map_session_fast, try_register_existing_fast, unique_node_name,
+        update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -82,6 +82,7 @@ pub struct ControlState {
     persist_healthy: AtomicBool,
     auth_keys_healthy: AtomicBool,
     pub(super) reload_in_flight: AtomicBool,
+    pub(super) durable_persists_in_flight: std::sync::atomic::AtomicUsize,
     pub(super) pending_reloads: std::sync::atomic::AtomicUsize,
     pub(super) reload_done: Notify,
     rng: SystemRandom,
@@ -284,6 +285,7 @@ impl ControlState {
             persist_healthy: AtomicBool::new(true),
             auth_keys_healthy: AtomicBool::new(true),
             reload_in_flight: AtomicBool::new(false),
+            durable_persists_in_flight: std::sync::atomic::AtomicUsize::new(0),
             pending_reloads: std::sync::atomic::AtomicUsize::new(0),
             reload_done: Notify::new(),
             rng: SystemRandom::new(),
@@ -353,6 +355,15 @@ impl ControlState {
         {
             r.persist_in_flight = true;
         }
+        struct DurablePersistGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for DurablePersistGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.durable_persists_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        let _persist_inflight = DurablePersistGuard(&self.durable_persists_in_flight);
         drop(guard);
         if let Err(err) = self.persist_candidate_state(&snap) {
             let mut notify_auth_keys = false;
@@ -698,6 +709,7 @@ impl ControlState {
                 &self.rev_tx,
                 self.state_path.is_some(),
                 self.reload_in_flight.load(Ordering::Acquire),
+                self.durable_persists_in_flight.load(Ordering::Acquire) > 0,
                 client_machine_key,
                 &req,
             ) {
@@ -961,6 +973,7 @@ impl ControlState {
                         }
                     }
                     cand.expired = false;
+                    cand.disco_key = None;
                     cand.last_seen = Some(now);
                     unexpired = true;
                     if !cand.is_static {
@@ -1039,7 +1052,9 @@ impl ControlState {
                     }
                 }
             }
-            if self.state_path.is_some() && (durable_changed || cross_key_evict.is_some()) {
+            let did_persist =
+                self.state_path.is_some() && (durable_changed || cross_key_evict.is_some());
+            if did_persist {
                 if !durable_prechecked
                     && !unexpired
                     && cross_key_evict.is_none()
@@ -1065,6 +1080,58 @@ impl ControlState {
                     );
                 };
                 guard = reacquired;
+                let mut post_mutated = false;
+                let post_manifest = Arc::clone(&guard.manifest);
+                if cand
+                    .disco_key
+                    .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, existing_id))
+                {
+                    cand.disco_key = guard
+                        .nodes
+                        .get(&existing_id)
+                        .and_then(|live| live.disco_key);
+                    post_mutated = true;
+                }
+                if !cand.is_static {
+                    let post_budget = remaining_dyn_route_budget_excl2(
+                        &guard,
+                        Some(existing_id),
+                        cross_key_evict.map(|(id, _, _)| id),
+                    );
+                    let post_filtered = filter_advertised_routes_for_record(
+                        &cand,
+                        cand.advertised_routes.iter().copied(),
+                        &post_manifest,
+                        post_budget,
+                    );
+                    if cand.advertised_routes != post_filtered {
+                        let prev_eff = guard
+                            .nodes
+                            .get(&existing_id)
+                            .map(|live| live.candidate_approved_routes(&post_manifest));
+                        cand.advertised_routes = post_filtered.clone();
+                        cand.hostinfo.routable_ips = post_filtered;
+                        effective_routes_changed |= prev_eff
+                            .is_some_and(|p| cand.candidate_approved_routes(&post_manifest) != p);
+                        post_mutated = true;
+                    }
+                }
+                if post_mutated && !cand.is_static && !cand.ephemeral {
+                    let Ok(reacquired2) = self.persist_override_with_rollback(
+                        guard,
+                        Some(existing_id),
+                        Some(&cand),
+                        cross_key_evict.map(|(id, _, _)| id),
+                    ) else {
+                        return (
+                            WireRegisterResponse::rejected(
+                                "control plane state persistence failed",
+                            ),
+                            false,
+                        );
+                    };
+                    guard = reacquired2;
+                }
             }
             if let Some((eid, enk, _)) = cross_key_evict {
                 guard.key_to_id.remove(&enk);
@@ -1188,6 +1255,13 @@ impl ControlState {
             cand.bound_machine_key = Some(client_machine_key);
             cand.bootstrap_key_digest = Some(bk.digest);
             cand.expired = false;
+            if orig_was_expired
+                || cand
+                    .disco_key
+                    .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, existing_id))
+            {
+                cand.disco_key = None;
+            }
             cand.static_approved_routes = bk.auto_approve_routes;
             cand.ephemeral = bk.ephemeral || req.ephemeral;
             // Detach all pre-rotation stream IDs so dropping an old-key `/machine/map` stream
@@ -1213,9 +1287,9 @@ impl ControlState {
             }
             let now_durable_dyn = !cand.ephemeral;
             let (uid, login, display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
-            if self.state_path.is_some()
-                && (was_durable_dyn || now_durable_dyn || cross_key_evict.is_some())
-            {
+            let did_persist = self.state_path.is_some()
+                && (was_durable_dyn || now_durable_dyn || cross_key_evict.is_some());
+            if did_persist {
                 let Ok(reacquired) = self.persist_override_with_rollback(
                     guard,
                     Some(existing_id),
@@ -1229,13 +1303,6 @@ impl ControlState {
                 };
                 guard = reacquired;
             }
-            if let Some((eid, enk, _)) = cross_key_evict {
-                guard.key_to_id.remove(&enk);
-                guard.nodes.remove(&eid);
-                clear_ha_probe_state(&mut guard, eid, true);
-                guard.map_update_buckets.remove(&eid);
-            }
-
             let collision_after_persist = guard.key_to_id.get(&old_key) != Some(&existing_id)
                 || guard.key_to_id.contains_key(&node_key)
                 || node_key_cofactor_conflicts(&guard.nodes, node_key, None, None)
@@ -1250,6 +1317,55 @@ impl ControlState {
                     ),
                     false,
                 );
+            }
+            if did_persist {
+                let mut post_mutated = false;
+                let post_manifest = Arc::clone(&guard.manifest);
+                if cand
+                    .disco_key
+                    .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, existing_id))
+                {
+                    cand.disco_key = None;
+                    post_mutated = true;
+                }
+                let post_budget = remaining_dyn_route_budget_excl2(
+                    &guard,
+                    Some(existing_id),
+                    cross_key_evict.map(|(id, _, _)| id),
+                );
+                let post_filtered = filter_advertised_routes_for_record(
+                    &cand,
+                    cand.advertised_routes.iter().copied(),
+                    &post_manifest,
+                    post_budget,
+                );
+                if cand.advertised_routes != post_filtered {
+                    cand.advertised_routes = post_filtered.clone();
+                    cand.hostinfo.routable_ips = post_filtered;
+                    post_mutated = true;
+                }
+                if post_mutated && now_durable_dyn {
+                    let Ok(reacquired2) = self.persist_override_with_rollback(
+                        guard,
+                        Some(existing_id),
+                        Some(&cand),
+                        cross_key_evict.map(|(id, _, _)| id),
+                    ) else {
+                        return (
+                            WireRegisterResponse::rejected(
+                                "control plane state persistence failed",
+                            ),
+                            false,
+                        );
+                    };
+                    guard = reacquired2;
+                }
+            }
+            if let Some((eid, enk, _)) = cross_key_evict {
+                guard.key_to_id.remove(&enk);
+                guard.nodes.remove(&eid);
+                clear_ha_probe_state(&mut guard, eid, true);
+                guard.map_update_buckets.remove(&eid);
             }
 
             guard.key_to_id.remove(&old_key);
@@ -1419,6 +1535,31 @@ impl ControlState {
                     false,
                 );
             }
+            let post_manifest = Arc::clone(&guard.manifest);
+            let post_budget = remaining_dyn_route_budget(&guard, evict_id);
+            let post_filtered = filter_advertised_routes_for_record(
+                &rec,
+                rec.advertised_routes.iter().copied(),
+                &post_manifest,
+                post_budget,
+            );
+            if rec.advertised_routes != post_filtered {
+                rec.advertised_routes = post_filtered.clone();
+                rec.hostinfo.routable_ips = post_filtered;
+                if is_durable_dyn {
+                    let Ok(reacquired2) =
+                        self.persist_override_with_rollback(guard, None, Some(&rec), evict_id)
+                    else {
+                        return (
+                            WireRegisterResponse::rejected(
+                                "control plane state persistence failed",
+                            ),
+                            false,
+                        );
+                    };
+                    guard = reacquired2;
+                }
+            }
         }
         if let Some((eid, enk, _)) = evict_expired {
             guard.key_to_id.remove(&enk);
@@ -1486,6 +1627,7 @@ impl ControlState {
                 &self.rev_tx,
                 self.state_path.is_some(),
                 self.reload_in_flight.load(Ordering::Acquire),
+                self.durable_persists_in_flight.load(Ordering::Acquire) > 0,
                 client_machine_key,
                 &req,
             ) {
@@ -1597,7 +1739,8 @@ impl ControlState {
                 durable_changed = true;
             }
         }
-        if self.state_path.is_some() && durable_changed {
+        let did_persist = self.state_path.is_some() && durable_changed;
+        if did_persist {
             if !rate_prechecked
                 && !cand.is_static
                 && !guard.allow_durable_persist(client_machine_key, Instant::now())
@@ -1611,34 +1754,47 @@ impl ControlState {
             };
             guard = reacquired;
         }
-        let post_route_budget = remaining_dyn_route_budget(&guard, Some(node_id));
-        let disco_conflict_after_persist = cand
-            .disco_key
-            .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
+        if did_persist {
+            let mut post_mutated = false;
+            let post_manifest = Arc::clone(&guard.manifest);
+            let post_route_budget = remaining_dyn_route_budget(&guard, Some(node_id));
+            let disco_conflict_after_persist = cand
+                .disco_key
+                .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
+            if disco_conflict_after_persist {
+                cand.disco_key = guard.nodes.get(&node_id).and_then(|live| live.disco_key);
+                post_mutated = true;
+            }
+            if !cand.is_static {
+                let post_filtered = filter_advertised_routes_for_record(
+                    &cand,
+                    cand.advertised_routes.iter().copied(),
+                    &post_manifest,
+                    post_route_budget,
+                );
+                if cand.advertised_routes != post_filtered {
+                    cand.advertised_routes = post_filtered.clone();
+                    cand.hostinfo.routable_ips = post_filtered;
+                    post_mutated = true;
+                }
+            }
+            if post_mutated && !cand.is_static && !cand.ephemeral {
+                let Ok(reacquired2) =
+                    self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
+                else {
+                    return Err(MapReject::PersistFailed);
+                };
+                guard = reacquired2;
+            }
+        }
+        let post_manifest = Arc::clone(&guard.manifest);
         if let Some(live) = guard.nodes.get_mut(&node_id)
             && live.node_key == node_key
         {
-            if disco_conflict_after_persist {
-                cand.disco_key = live.disco_key;
-            }
-            if !cand.is_static && cand.advertised_routes.len() > live.advertised_routes.len() {
-                let allowed_extra = post_route_budget;
-                let prev_set: HashSet<_> = live.advertised_routes.iter().copied().collect();
-                let mut added = 0usize;
-                cand.advertised_routes.retain(|r| {
-                    if prev_set.contains(r) {
-                        true
-                    } else if added < allowed_extra {
-                        added += 1;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                let kept_set: HashSet<_> = cand.advertised_routes.iter().copied().collect();
-                cand.hostinfo
-                    .routable_ips
-                    .retain(|r| kept_set.contains(&r.trunc()));
+            if cand.candidate_approved_routes(&post_manifest)
+                != live.candidate_approved_routes(&post_manifest)
+            {
+                routes_changed = true;
             }
             commit_map_fields_onto_live(live, cand);
         }
@@ -1672,6 +1828,7 @@ impl ControlState {
                 &self.rev_tx,
                 self.state_path.is_some(),
                 self.reload_in_flight.load(Ordering::Acquire),
+                self.durable_persists_in_flight.load(Ordering::Acquire) > 0,
                 client_machine_key,
                 &req,
                 MAX_MAP_STREAMS_PER_NODE,
@@ -1798,7 +1955,8 @@ impl ControlState {
             }
         }
 
-        if self.state_path.is_some() && durable_changed {
+        let did_persist = self.state_path.is_some() && durable_changed;
+        if did_persist {
             if !rate_prechecked
                 && !cand.is_static
                 && !guard.allow_durable_persist(client_machine_key, Instant::now())
@@ -1812,11 +1970,40 @@ impl ControlState {
             };
             guard = reacquired;
         }
-
-        let post_route_budget = remaining_dyn_route_budget(&guard, Some(node_id));
-        let disco_conflict_after_persist = cand
-            .disco_key
-            .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
+        if did_persist {
+            let mut post_mutated = false;
+            let post_manifest = Arc::clone(&guard.manifest);
+            let post_route_budget = remaining_dyn_route_budget(&guard, Some(node_id));
+            let disco_conflict_after_persist = cand
+                .disco_key
+                .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
+            if disco_conflict_after_persist {
+                cand.disco_key = guard.nodes.get(&node_id).and_then(|live| live.disco_key);
+                post_mutated = true;
+            }
+            if !cand.is_static {
+                let post_filtered = filter_advertised_routes_for_record(
+                    &cand,
+                    cand.advertised_routes.iter().copied(),
+                    &post_manifest,
+                    post_route_budget,
+                );
+                if cand.advertised_routes != post_filtered {
+                    cand.advertised_routes = post_filtered.clone();
+                    cand.hostinfo.routable_ips = post_filtered;
+                    post_mutated = true;
+                }
+            }
+            if post_mutated && !cand.is_static && !cand.ephemeral {
+                let Ok(reacquired2) =
+                    self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
+                else {
+                    return Err(MapReject::PersistFailed);
+                };
+                guard = reacquired2;
+            }
+        }
+        let post_manifest = Arc::clone(&guard.manifest);
         let stream_id = guard.next_stream_id;
         guard.next_stream_id = guard.next_stream_id.wrapping_add(1);
         let was_online = {
@@ -1833,26 +2020,10 @@ impl ControlState {
             if live.active_stream_ids.len() >= HARD_MAX_INFLIGHT_STREAMS_PER_NODE {
                 return Err(MapReject::TooManyStreams);
             }
-            if disco_conflict_after_persist {
-                cand.disco_key = live.disco_key;
-            }
-            if !cand.is_static && cand.advertised_routes.len() > live.advertised_routes.len() {
-                let prev_set: HashSet<_> = live.advertised_routes.iter().copied().collect();
-                let mut added = 0usize;
-                cand.advertised_routes.retain(|r| {
-                    if prev_set.contains(r) {
-                        true
-                    } else if added < post_route_budget {
-                        added += 1;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                let kept_set: HashSet<_> = cand.advertised_routes.iter().copied().collect();
-                cand.hostinfo
-                    .routable_ips
-                    .retain(|r| kept_set.contains(&r.trunc()));
+            if cand.candidate_approved_routes(&post_manifest)
+                != live.candidate_approved_routes(&post_manifest)
+            {
+                routes_changed = true;
             }
             let prev_online = live.is_online();
             commit_map_fields_onto_live(live, cand);
@@ -1970,6 +2141,23 @@ impl ControlState {
         self.build_map_response_checked(
             session.node_id,
             Some((session.node_key, session.client_machine_key)),
+            prev_visible_peers,
+        )
+    }
+
+    /// Build a complete `WireMapResponse` for `recipient_id`, verifying the node still matches
+    /// `(expected_node_key, expected_machine_key)` so a non-streaming response cannot return a
+    /// map for a node whose key or machine binding changed concurrently.
+    pub fn build_map_response_for_identity(
+        &self,
+        recipient_id: i64,
+        expected_node_key: NodePublicKey,
+        expected_machine_key: MachinePublicKey,
+        prev_visible_peers: &mut BTreeSet<i64>,
+    ) -> Option<WireMapResponse> {
+        self.build_map_response_checked(
+            recipient_id,
+            Some((expected_node_key, expected_machine_key)),
             prev_visible_peers,
         )
     }

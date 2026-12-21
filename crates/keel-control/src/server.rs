@@ -1123,6 +1123,7 @@ async fn handle_noise_h2_request(
             let keep_alive = map_req.keep_alive;
 
             if !map_req.stream {
+                let req_node_key = map_req.node_key;
                 let node_id = match state
                     .apply_map_update_async(client_machine_key, map_req)
                     .await
@@ -1140,8 +1141,16 @@ async fn handle_noise_h2_request(
                 if omit_peers && read_only != Some(true) {
                     return empty_response(StatusCode::OK);
                 }
+                let Some(expected_node_key) = req_node_key else {
+                    return text_response(StatusCode::BAD_REQUEST, "missing node_key");
+                };
                 let mut seen = BTreeSet::new();
-                let Some(resp) = state.build_map_response_for(node_id, &mut seen) else {
+                let Some(resp) = state.build_map_response_for_identity(
+                    node_id,
+                    expected_node_key,
+                    client_machine_key,
+                    &mut seen,
+                ) else {
                     return text_response(StatusCode::UNAUTHORIZED, "node expired");
                 };
                 return match encode_map_frame_async(resp, compress_zstd).await {

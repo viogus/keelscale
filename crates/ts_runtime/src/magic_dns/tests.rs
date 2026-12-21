@@ -4351,3 +4351,20 @@ fn post_7f7a06a_magic_dns_bare_query_prefers_local_over_foreign_search_domain() 
         Some("100.64.0.10".parse().unwrap())
     );
 }
+
+#[test]
+fn post_35f8b10_expired_self_node_does_not_resolve_in_dns_view() {
+    let mut me = test_node();
+    me.hostname = "selfhost".to_owned();
+    me.tailnet = Some("home.ts.net".to_owned());
+    me.tailnet_address.ipv4 = "100.64.0.5/32".parse().unwrap();
+    me.expired = true;
+    let mut v = DnsView {
+        accept_dns: true,
+        self_node: Some(me),
+        ..Default::default()
+    };
+    v.cfg.magic_dns = true;
+    v.cfg.search_domains = vec!["home.ts.net".to_owned()];
+    assert_eq!(v.resolve_addr("selfhost", true), None);
+}

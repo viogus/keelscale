@@ -340,26 +340,46 @@ fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
         };
         if let Ok(ip) = token.parse::<core::net::IpAddr>() {
             let ip = ip.to_canonical();
-            let forbidden_v4 = matches!(ip, core::net::IpAddr::V4(v4) if {
-                let oct = v4.octets();
-                oct[0] == 0
-                    || oct[0] >= 240
-                    || v4 == core::net::Ipv4Addr::new(100, 100, 100, 100)
-                    || v4 == core::net::Ipv4Addr::new(100, 100, 100, 200)
-                    || v4 == core::net::Ipv4Addr::new(169, 254, 169, 254)
-                    || v4 == core::net::Ipv4Addr::new(192, 0, 0, 192)
-            });
-            let forbidden_v6 = matches!(ip, core::net::IpAddr::V6(v6) if {
-                v6.is_unicast_link_local()
-                    || v6 == core::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-            });
-            if !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_multicast()
-                && !forbidden_v4
-                && !forbidden_v6
-                && !out.contains(&ip)
-            {
+            let allowed = match ip {
+                core::net::IpAddr::V4(v4) => {
+                    is_usable_bootstrap_target_v4(v4) || is_cloud_dns_v4(v4)
+                }
+                core::net::IpAddr::V6(v6) => {
+                    let segs = v6.segments();
+                    let is_nat64 = (segs[0] == 0x0064
+                        && segs[1] == 0xff9b
+                        && segs[2] == 0
+                        && segs[3] == 0
+                        && segs[4] == 0
+                        && segs[5] == 0)
+                        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
+                    let is_v4_compat = segs[..6].iter().all(|&s| s == 0);
+                    let is_siit =
+                        segs[..4].iter().all(|&s| s == 0) && segs[4] == 0xffff && segs[5] == 0;
+                    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+                    let is_discard =
+                        segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+                    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+                    let is_6to4 = segs[0] == 0x2002;
+                    let is_ts_ula = segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+                    let is_ec2_dns =
+                        v6 == core::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+                    !v6.is_unspecified()
+                        && !v6.is_loopback()
+                        && !v6.is_multicast()
+                        && !v6.is_unicast_link_local()
+                        && !is_nat64
+                        && !is_v4_compat
+                        && !is_siit
+                        && !is_site_local
+                        && !is_discard
+                        && !is_teredo
+                        && !is_6to4
+                        && !is_ts_ula
+                        && !is_ec2_dns
+                }
+            };
+            if allowed && !out.contains(&ip) {
                 out.push(ip);
             }
         }
@@ -966,7 +986,7 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     servers
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn is_cloud_dns_v4(ip: core::net::Ipv4Addr) -> bool {
     matches!(
         ip.octets(),
@@ -1644,6 +1664,28 @@ mod tests {
             parsed,
             vec![
                 "168.63.129.16".parse::<core::net::IpAddr>().unwrap(),
+                "198.51.100.42".parse::<core::net::IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn post_35f8b10_parse_resolv_blocks_special_v4_and_v6_ranges() {
+        let parsed = parse_resolv_nameservers(
+            "nameserver 198.18.0.1\n\
+             nameserver 192.0.0.1\n\
+             nameserver 169.254.1.1\n\
+             nameserver 64:ff9b::8.8.8.8\n\
+             nameserver 2001::1\n\
+             nameserver 2002::1\n\
+             nameserver fd7a:115c:a1e0::1\n\
+             nameserver 169.254.169.253\n\
+             nameserver 198.51.100.42\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "169.254.169.253".parse::<core::net::IpAddr>().unwrap(),
                 "198.51.100.42".parse::<core::net::IpAddr>().unwrap(),
             ]
         );

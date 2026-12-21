@@ -884,9 +884,8 @@ impl ClientSet {
 
         let target = {
             if is_disco {
-                // Two-phase check-all-before-debit so a throttled sender or IP never drains the
-                // shared `/48` or IP bucket (`Dual 1A #5`, `Red-Team 1 #4`).
-                prune_rate_map(&mut self.disco_sender_rates, &src);
+                // Two-phase ordered check-before-debit (s48 -> IP -> sender) so a throttled
+                // upstream bucket never creates or mutates downstream maps (`post-35f8b10` Slice 1).
                 if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
                     if let Some(s48) = opt_s48 {
                         prune_rate_map(&mut self.disco_s48_rates, &s48);
@@ -900,6 +899,9 @@ impl ClientSet {
                             DERP_DISCO_S48_REFILL_PER_SEC,
                             now,
                         );
+                        if s48_st.0 < 1_000 {
+                            return;
+                        }
                     }
                     prune_rate_map(&mut self.disco_ip_rates, &ip_bucket);
                     let ip_st = self
@@ -912,7 +914,11 @@ impl ClientSet {
                         DERP_DISCO_TX_REFILL_PER_SEC,
                         now,
                     );
+                    if ip_st.0 < 1_000 {
+                        return;
+                    }
                 }
+                prune_rate_map(&mut self.disco_sender_rates, &src);
                 let src_st = self
                     .disco_sender_rates
                     .entry(src)
@@ -923,20 +929,10 @@ impl ClientSet {
                     DERP_DISCO_TX_REFILL_PER_SEC,
                     now,
                 );
-                let src_ok = src_st.0 >= 1_000;
-                let ip_ok = src_open_ip_bucket
-                    .and_then(|(ip_b, _)| self.disco_ip_rates.get(&ip_b))
-                    .is_none_or(|st| st.0 >= 1_000);
-                let s48_ok = src_open_ip_bucket
-                    .and_then(|(_, opt_s48)| opt_s48)
-                    .and_then(|s48| self.disco_s48_rates.get(&s48))
-                    .is_none_or(|st| st.0 >= 1_000);
-                if !(src_ok && ip_ok && s48_ok) {
+                if src_st.0 < 1_000 {
                     return;
                 }
-                if let Some(st) = self.disco_sender_rates.get_mut(&src) {
-                    st.0 -= 1_000;
-                }
+                src_st.0 -= 1_000;
                 if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
                     if let Some(st) = self.disco_ip_rates.get_mut(&ip_b) {
                         st.0 -= 1_000;
@@ -951,7 +947,6 @@ impl ClientSet {
                 let billed = (data.len() as u64)
                     .saturating_add(DERP_DATA_MIN_FRAME_BYTES)
                     .max(DERP_DATA_MIN_FRAME_BYTES);
-                prune_rate_map(&mut self.data_sender_rates, &src);
                 if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
                     if let Some(s48) = opt_s48 {
                         prune_rate_map(&mut self.data_s48_rates, &s48);
@@ -965,6 +960,9 @@ impl ClientSet {
                             DERP_DATA_TX_BYTES_PER_SEC.saturating_mul(2),
                             now,
                         );
+                        if s48_st.0 < billed {
+                            return;
+                        }
                     }
                     prune_rate_map(&mut self.data_ip_rates, &ip_bucket);
                     let ip_st = self
@@ -977,7 +975,11 @@ impl ClientSet {
                         DERP_DATA_TX_BYTES_PER_SEC,
                         now,
                     );
+                    if ip_st.0 < billed {
+                        return;
+                    }
                 }
+                prune_rate_map(&mut self.data_sender_rates, &src);
                 let src_st = self
                     .data_sender_rates
                     .entry(src)
@@ -988,20 +990,10 @@ impl ClientSet {
                     DERP_DATA_TX_BYTES_PER_SEC,
                     now,
                 );
-                let src_ok = src_st.0 >= billed;
-                let ip_ok = src_open_ip_bucket
-                    .and_then(|(ip_b, _)| self.data_ip_rates.get(&ip_b))
-                    .is_none_or(|st| st.0 >= billed);
-                let s48_ok = src_open_ip_bucket
-                    .and_then(|(_, opt_s48)| opt_s48)
-                    .and_then(|s48| self.data_s48_rates.get(&s48))
-                    .is_none_or(|st| st.0 >= billed);
-                if !(src_ok && ip_ok && s48_ok) {
+                if src_st.0 < billed {
                     return;
                 }
-                if let Some(st) = self.data_sender_rates.get_mut(&src) {
-                    st.0 -= billed;
-                }
+                src_st.0 -= billed;
                 if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
                     if let Some(st) = self.data_ip_rates.get_mut(&ip_b) {
                         st.0 -= billed;
@@ -2324,14 +2316,18 @@ async fn run_derp_session(
                 }
             }
             FrameType::NotePreferred => {
+                if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
+                    tracing::debug!(%client_key, conn_id, "closing DERP session: NotePreferred flood");
+                    break;
+                }
+                if owned.raw_body.len() != 1 {
+                    tracing::debug!(%client_key, conn_id, len = owned.raw_body.len(), "closing DERP session: invalid NotePreferred length");
+                    break;
+                }
                 if let Some((np, _)) = f.as_type::<NotePreferred>() {
                     let is_home = np.is_home != 0;
                     if last_preferred == Some(is_home) {
                         continue;
-                    }
-                    if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
-                        tracing::debug!(%client_key, conn_id, "closing DERP session: NotePreferred flood");
-                        break;
                     }
                     last_preferred = Some(is_home);
                     let mut set = state
@@ -2346,11 +2342,29 @@ async fn run_derp_session(
                     tracing::debug!(%client_key, conn_id, "closing DERP session: Ping flood");
                     break;
                 }
+                if owned.raw_body.len() != 8 {
+                    tracing::debug!(%client_key, conn_id, len = owned.raw_body.len(), "closing DERP session: invalid Ping length");
+                    break;
+                }
                 if let Some((ping, _)) = f.as_type::<Ping>() {
                     drop(ctrl_tx.try_send(ControlFrame::Pong(ping.payload)));
                 }
             }
-            FrameType::Pong | FrameType::KeepAlive => {}
+            FrameType::Pong | FrameType::KeepAlive => {
+                if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
+                    tracing::debug!(%client_key, conn_id, "closing DERP session: Pong/KeepAlive flood");
+                    break;
+                }
+                let expected = if f.header.typ == FrameType::Pong {
+                    8
+                } else {
+                    0
+                };
+                if owned.raw_body.len() != expected {
+                    tracing::debug!(%client_key, conn_id, typ = ?f.header.typ, len = owned.raw_body.len(), "closing DERP session: invalid control frame length");
+                    break;
+                }
+            }
             _ => {
                 if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
                     tracing::debug!(%client_key, conn_id, "closing DERP session: unknown-frame flood");

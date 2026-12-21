@@ -980,7 +980,7 @@ impl FreeBsdHostNet {
     }
 
     fn adopt_existing_blackhole_routes(&mut self, if_name: &str) -> Result<(), HostNetError> {
-        if !Path::new(ROUTE_BIN).is_file() {
+        if !cfg!(target_os = "freebsd") || !Path::new(ROUTE_BIN).is_file() {
             return Ok(());
         }
         self.adopt_existing_blackhole_routes_with(
@@ -1449,6 +1449,11 @@ impl HostNet for FreeBsdHostNet {
             !dns.nameservers.is_empty() && (dns.exit_global_dns || !search_domains.is_empty());
 
         if !wants_dns {
+            if self.has_active_exit_killswitch() {
+                return Err(HostNetError::Dns(
+                    "refusing to clear openresolv DNS while exit-node kill-switch is active".into(),
+                ));
+            }
             if let Some(prev_if) = self.resolvconf_if.take() {
                 run_resolvconf_del_ignore(&prev_if);
             }
@@ -2229,6 +2234,28 @@ mod tests {
         assert_eq!(
             ops,
             vec![("change".to_owned(), "keel_new0".to_owned(), entry)]
+        );
+    }
+
+    #[test]
+    fn post_35f8b10_apply_dns_empty_refuses_while_exit_killswitch_active() {
+        let mut host = FreeBsdHostNet::new();
+        host.installed_routes_v4.push(TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        });
+        let err = host
+            .apply_dns(&HostDns {
+                if_name: "keel0".to_owned(),
+                nameservers: vec![],
+                match_domains: vec![],
+                route_only_domains: vec![],
+                exit_global_dns: false,
+            })
+            .expect_err("must refuse clearing DNS while exit killswitch is active");
+        assert!(
+            err.to_string().contains("exit-node kill-switch"),
+            "got: {err}"
         );
     }
 }

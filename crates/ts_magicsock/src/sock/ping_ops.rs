@@ -126,7 +126,7 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         let our_node_key = self.node_key();
         for (peer, addr, local_ip, tx_id) in to_ping {
-            let Some(bx) = self.get_or_cache_disco_box(peer, false) else {
+            let Some(bx) = self.get_or_cache_disco_box(peer, false, None) else {
                 tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
                 continue;
             };
@@ -222,7 +222,7 @@ impl MagicSock {
         let mut last_error = None;
         let our_node_key = self.node_key();
         for &(target, addr, local_ip, tx_id) in &planned {
-            let Some(bx) = self.get_or_cache_disco_box(target, false) else {
+            let Some(bx) = self.get_or_cache_disco_box(target, false, None) else {
                 tracing::debug!(%target, %addr, "skipping on-demand disco ping with unsealable peer key");
                 continue;
             };

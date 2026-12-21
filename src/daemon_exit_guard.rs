@@ -201,31 +201,6 @@ pub(crate) fn pre_pin_standby_dns_before_teardown(
     }
 }
 
-/// Reconcile standby DNS after `ensure_standby(next_prefs)` fails, preserving DNS pin if a
-/// fail-closed kernel kill-switch remains active for either `prev_prefs` or `next_prefs` (`[H-12]`).
-pub(crate) fn reconcile_dns_after_ensure_error(
-    exit_guard: &DaemonExitGuard,
-    args: &DaemonArgs,
-    prev_prefs: &PersistedPrefs,
-    next_prefs: &PersistedPrefs,
-) {
-    if exit_guard.has_active_killswitch_for(args.tun_name.as_deref()) {
-        let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
-            prev_prefs
-        } else {
-            next_prefs
-        };
-        reconcile_standby_dns_fail_closed(
-            args,
-            Some(dns_prefs),
-            true,
-            prev_prefs.accept_dns || next_prefs.accept_dns,
-        );
-    } else {
-        reconcile_standby_dns(args, None);
-    }
-}
-
 /// Compute the standby exit-guard preferences to keep armed after a startup abort (`[H-12]`).
 pub(crate) fn standby_prefs_after_abort(
     args: &DaemonArgs,

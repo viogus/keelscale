@@ -1038,9 +1038,9 @@ fn post_93fc38e_relay_server_per_slot_bucket_and_rx_local_ip_sanitization() {
     let b = DiscoPrivateKey::random().public_key();
     let mut s1 = ClientSlot::new(a, b, now);
     let mut s2 = ClientSlot::new(b, a, now);
-    while s1.pre_aead_bucket.try_take(now) {}
-    assert!(!s1.pre_aead_bucket.try_take(now));
-    assert!(s2.pre_aead_bucket.try_take(now));
+    while s1.soft_unbound_pre_aead_bucket.try_take(now) {}
+    assert!(!s1.soft_unbound_pre_aead_bucket.try_take(now));
+    assert!(s2.soft_unbound_pre_aead_bucket.try_take(now));
 
     let public_bind: IpAddr = "198.51.100.1".parse().unwrap();
     let loop_bind: IpAddr = "127.0.0.1".parse().unwrap();
@@ -1238,10 +1238,10 @@ async fn post_7f7a06a_relay_bound_bad_aead_preserves_slot_and_uncontested_reserv
             generation: 1,
         });
     }
-    let before_slot = {
+    let before_soft = {
         let st = lock_state(&srv.inner.state);
         st.sessions_by_vni[&ep.vni].slots[0]
-            .pre_aead_bucket
+            .soft_unbound_pre_aead_bucket
             .millitokens
     };
     let mut forged = disco::seal_relay_bind(
@@ -1260,18 +1260,25 @@ async fn post_7f7a06a_relay_bound_bad_aead_preserves_slot_and_uncontested_reserv
     srv.inner
         .handle_control_disco(&mut forged, bound_addr, None, ep.vni, now)
         .await;
-    let after_slot = {
+    let after_soft = {
         let st = lock_state(&srv.inner.state);
         st.sessions_by_vni[&ep.vni].slots[0]
-            .pre_aead_bucket
+            .soft_unbound_pre_aead_bucket
             .millitokens
     };
     assert_eq!(
-        after_slot, before_slot,
-        "forged packet from bound IP must not debit slot.pre_aead_bucket pre-AEAD"
+        after_soft, before_soft,
+        "forged packet from exact bound SocketAddr must not debit soft_unbound_pre_aead_bucket"
     );
 
-    // Multi-IP unbound flood against one VNI must stop at GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE.
+    // Seed global bucket near the uncontested reserve so the 400-packet multi-IP unbound flood
+    // genuinely hits GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE (`post-35f8b10` Slice 2).
+    {
+        let mut st = lock_state(&srv.inner.state);
+        st.global_pre_aead_bucket.millitokens =
+            u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE + 350) * 1000;
+        st.global_pre_aead_bucket.last_refill = now;
+    }
     for i in 0..400u32 {
         let ip = format!("198.51.100.{}:40001", (i % 250) + 1);
         let mut pkt = forged.clone();
@@ -1285,6 +1292,85 @@ async fn post_7f7a06a_relay_bound_bad_aead_preserves_slot_and_uncontested_reserv
     assert!(
         rem >= u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE) * 1000,
         "single-VNI multi-IP flood drained global bucket below uncontested reserve: {rem}"
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve() {
+    let srv_key = DiscoPrivateKey::random();
+    let a_key = DiscoPrivateKey::random();
+    let b_key = DiscoPrivateKey::random();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_key.clone(),
+        vec!["127.0.0.1:3478".parse().unwrap()],
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    let ep = srv
+        .allocate_endpoint([a_key.public_key(), b_key.public_key()])
+        .unwrap();
+    let now = Instant::now();
+    let bound_addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let diff_port: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+    {
+        let mut st = lock_state(&srv.inner.state);
+        st.sessions_by_vni.get_mut(&ep.vni).unwrap().slots[0].bound = Some(BoundPeer {
+            addr: bound_addr,
+            local_ip: None,
+            generation: 1,
+        });
+        st.aggregate_soft_unbound_bucket.millitokens = 0;
+        st.aggregate_soft_unbound_bucket.last_refill = now;
+        st.global_pre_aead_bucket.millitokens =
+            u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE) * 1000;
+        st.global_pre_aead_bucket.last_refill = now;
+    }
+    let mut forged = disco::seal_relay_bind(
+        &a_key,
+        &srv_key.public_key(),
+        RelayHandshakeCommon {
+            vni: ep.vni,
+            generation: 2,
+            remote_key: b_key.public_key(),
+            challenge: [0u8; 32],
+        },
+    )
+    .unwrap();
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff;
+    let src_before = {
+        let st = lock_state(&srv.inner.state);
+        st.src_pre_aead_buckets[src_pre_aead_slot(&srv.inner.src_bucket_hasher, diff_port.ip())]
+            .millitokens
+    };
+    srv.inner
+        .handle_control_disco(&mut forged.clone(), diff_port, None, ep.vni, now)
+        .await;
+    // Same-IP different port must hit unbound `src_pre_aead_buckets` and stop at uncontested reserve.
+    let src_after = {
+        let st = lock_state(&srv.inner.state);
+        assert_eq!(
+            st.global_pre_aead_bucket.millitokens,
+            u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE) * 1000
+        );
+        st.src_pre_aead_buckets[src_pre_aead_slot(&srv.inner.src_bucket_hasher, diff_port.ip())]
+            .millitokens
+    };
+    assert!(src_after < src_before);
+
+    // Exact bound `SocketAddr` may still consume below GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE.
+    srv.inner
+        .handle_control_disco(&mut forged, bound_addr, None, ep.vni, now)
+        .await;
+    let rem_after_bound = lock_state(&srv.inner.state)
+        .global_pre_aead_bucket
+        .millitokens;
+    assert_eq!(
+        rem_after_bound,
+        u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE - 1) * 1000
     );
     srv.shutdown().await;
 }

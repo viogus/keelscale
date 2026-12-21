@@ -8480,16 +8480,28 @@ async fn h07_known_ip_pre_aead_bucket_caps_single_source_without_starving_global
     let other_ip: IpAddr = "203.0.113.20".parse().unwrap();
     for i in 0..1_024 {
         assert!(
-            sock.try_take_udp_pre_aead_disco_token(attacker_ip, peer_a, true),
+            sock.try_take_udp_pre_aead_disco_token(
+                attacker_ip,
+                peer_a,
+                crate::relay::PreAeadAddrTier::ConfirmedAddr
+            ),
             "known IP token {i} within 1024 burst must pass"
         );
     }
     assert!(
-        !sock.try_take_udp_pre_aead_disco_token(attacker_ip, peer_a, true),
+        !sock.try_take_udp_pre_aead_disco_token(
+            attacker_ip,
+            peer_a,
+            crate::relay::PreAeadAddrTier::ConfirmedAddr
+        ),
         "known IP 1025th token must be rate-limited"
     );
     assert!(
-        sock.try_take_udp_pre_aead_disco_token(other_ip, peer_b, true),
+        sock.try_take_udp_pre_aead_disco_token(
+            other_ip,
+            peer_b,
+            crate::relay::PreAeadAddrTier::ConfirmedAddr
+        ),
         "single known IP must not drain the global 32,768/s pre-AEAD bucket"
     );
 }
@@ -8707,7 +8719,7 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
         .entry(active_k)
         .or_default()
         .set_inactive_disco(Some(p_old));
-    drop(sock.get_or_cache_disco_box(p_old, false).unwrap());
+    drop(sock.get_or_cache_disco_box(p_old, false, None).unwrap());
     sock.retain_peers(&std::collections::HashSet::from([active_k]));
     assert!(sock.disco_boxes.lock().unwrap().contains_key(&p_old));
 
@@ -8773,14 +8785,22 @@ async fn post_b654850_only_tcp_443_blocks_ping_now_sender_buckets_and_self_key()
     let src_ip: IpAddr = "198.51.100.10".parse().unwrap();
     let mut denied = false;
     for _ in 0..2_100 {
-        if !sock.try_take_udp_pre_aead_disco_token(src_ip, peer_a, true) {
+        if !sock.try_take_udp_pre_aead_disco_token(
+            src_ip,
+            peer_a,
+            crate::relay::PreAeadAddrTier::ConfirmedAddr,
+        ) {
             denied = true;
             break;
         }
     }
     assert!(denied, "flooded claimed_sender must hit per-sender cap");
     assert!(
-        sock.try_take_udp_pre_aead_disco_token("198.51.100.11".parse().unwrap(), peer_b, true),
+        sock.try_take_udp_pre_aead_disco_token(
+            "198.51.100.11".parse().unwrap(),
+            peer_b,
+            crate::relay::PreAeadAddrTier::ConfirmedAddr,
+        ),
         "distinct sender/source must retain independent pre-AEAD budget"
     );
 
@@ -8899,8 +8919,8 @@ async fn post_33064f1_pre_aead_no_sender_starvation_invalid_cache_and_post_aead_
     low_order[0] = 1;
     let low_dk = DiscoPublicKey::from(low_order);
     let dh_before = sock.udp_uncached_dh_bucket.lock().unwrap().0;
-    assert!(sock.get_or_cache_disco_box(low_dk, true).is_none());
-    assert!(sock.get_or_cache_disco_box(low_dk, true).is_none());
+    assert!(sock.get_or_cache_disco_box(low_dk, true, None).is_none());
+    assert!(sock.get_or_cache_disco_box(low_dk, true, None).is_none());
     assert!(sock.invalid_disco_keys.lock().unwrap().contains(&low_dk));
     assert_eq!(sock.udp_uncached_dh_bucket.lock().unwrap().0, dh_before);
 
@@ -8909,14 +8929,18 @@ async fn post_33064f1_pre_aead_no_sender_starvation_invalid_cache_and_post_aead_
     for i in 0..20u8 {
         let src: IpAddr = format!("198.51.100.{}", i + 10).parse().unwrap();
         for _ in 0..100 {
-            spoof_ok = sock.try_take_udp_pre_aead_disco_token(src, peer_pub, false);
+            spoof_ok = sock.try_take_udp_pre_aead_disco_token(
+                src,
+                peer_pub,
+                crate::relay::PreAeadAddrTier::Unknown,
+            );
         }
     }
     assert!(spoof_ok);
     assert!(sock.try_take_udp_pre_aead_disco_token(
         "198.51.100.250".parse().unwrap(),
         peer_pub,
-        false
+        crate::relay::PreAeadAddrTier::Unknown,
     ));
 
     // `open_derp_disco_cached` refuses to insert `SalsaBox` on bad AEAD tag.
@@ -8978,4 +9002,77 @@ async fn post_7f7a06a_in_paths_uncached_derp_miss_is_rate_limited() {
             .contains_key(&peer_node),
         "in_paths uncached DERP miss must charge derp_uncached_dh_buckets"
     );
+}
+
+#[tokio::test]
+async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor_nonces() {
+    let our_sk = DiscoPrivateKey::random();
+    let our_pub = our_sk.public_key();
+    let our_node = NodePublicKey::from([0x41u8; 32]);
+    let peer_sk = DiscoPrivateKey::random();
+    let peer_pub = peer_sk.public_key();
+    let peer_node = NodePublicKey::from([0x42u8; 32]);
+    let sock = MagicSock::bind(localhost(), our_sk, our_node)
+        .await
+        .unwrap()
+        .with_member_verifier(Arc::new(move |dk| *dk == peer_pub));
+
+    // Forged UDP frame naming a known member must NOT populate `disco_boxes` pre-AEAD.
+    let mut forged = disco::seal_ping(&peer_sk, peer_node, &our_pub, [0x11; 12]).unwrap();
+    let end = forged.len() - 1;
+    forged[end] ^= 0xff;
+    let src_a: IpAddr = "198.51.100.20".parse().unwrap();
+    assert!(sock.open_udp_disco_prechecked(&mut forged, src_a).is_none());
+    assert!(!sock.disco_boxes.lock().unwrap().contains_key(&peer_pub));
+
+    // Inactive disco key in `paths` is still accepted by `open_derp_disco_cached` even when
+    // `member_verifier` rejects unknown keys.
+    let sock_mv = MagicSock::bind(localhost(), DiscoPrivateKey::random(), our_node)
+        .await
+        .unwrap()
+        .with_member_verifier(Arc::new(|_| false));
+    let active_pub = DiscoPrivateKey::random().public_key();
+    sock_mv.set_peer_inactive_disco(active_pub, Some(peer_pub));
+    let mut valid_inact =
+        disco::seal_ping(&peer_sk, peer_node, &sock_mv.our_disco_pub, [0x71; 12]).unwrap();
+    assert!(
+        sock_mv
+            .open_derp_disco_cached(&mut valid_inact, &peer_node)
+            .is_ok()
+    );
+
+    // Exhausting one source IP's `udp_uncached_dh_src_buckets` leaves global DH budget intact.
+    let other_sk = DiscoPrivateKey::random();
+    let other_pub = other_sk.public_key();
+    let other_sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), our_node)
+        .await
+        .unwrap()
+        .with_member_verifier(Arc::new(|_| true));
+    let mut forged_other =
+        disco::seal_ping(&other_sk, peer_node, &other_sock.our_disco_pub, [0x12; 12]).unwrap();
+    let e2 = forged_other.len() - 1;
+    forged_other[e2] ^= 0xff;
+    for _ in 0..20 {
+        drop(other_sock.open_udp_disco_prechecked(&mut forged_other.clone(), src_a));
+    }
+    let global_rem = other_sock.udp_uncached_dh_bucket.lock().unwrap().0;
+    assert!(
+        global_rem >= 240_000,
+        "single source IP drained global uncached DH bucket: {global_rem}"
+    );
+    assert!(
+        other_sock
+            .get_or_cache_disco_box(other_pub, true, Some("198.51.100.21".parse().unwrap()))
+            .is_some()
+    );
+
+    // Non-canonical alias shares cofactor-keyed replay sets for both UDP and DERP.
+    let mut alias_bytes = peer_pub.to_bytes();
+    alias_bytes[31] |= 0x80;
+    let peer_alias = DiscoPublicKey::from(alias_bytes);
+    let nonce = [0x99u8; 24];
+    assert!(!sock.record_disco_nonce(peer_pub, nonce));
+    assert!(sock.has_seen_disco_nonce(peer_alias, nonce));
+    assert!(!sock.record_derp_disco_nonce(peer_pub, nonce));
+    assert!(sock.has_seen_derp_disco_nonce(peer_alias, nonce));
 }
