@@ -68,6 +68,11 @@ use self::{bind::*, io::*};
 pub type BindingVerifier =
     Arc<dyn Fn(&DiscoPublicKey, Option<&NodePublicKey>) -> bool + Send + Sync>;
 
+/// Read-only membership verifier for pre-AEAD UDP checks and third-party `0x08` relay
+/// allocations — returns `true` iff `disco` belongs to a live, signed netmap peer **without**
+/// emitting `DiscoKeyObserved` side effects.
+pub type MemberVerifier = Arc<dyn Fn(&DiscoPublicKey) -> bool + Send + Sync>;
+
 /// Resolves a peer's advertised capability version (Go `tailcfg.Node.Cap`) from its node key.
 ///
 /// `MagicSock` holds no netmap, so this closure is the only route by which a peer's `Node.Cap`
@@ -215,6 +220,10 @@ pub struct MagicSock {
     /// netmap-less construction degrades safely (DERP-only) rather than insecurely. Tests that need
     /// the pre-binding ping/pong behavior install an explicit allow-all verifier.
     binding_verifier: Option<BindingVerifier>,
+    /// Read-only disco membership check without `DiscoKeyObserved` side effects (used pre-AEAD and
+    /// for third-party `0x08` relay `other` validation). Falls back to `binding_verifier(k, None)`
+    /// when unset so standalone unit tests keep working.
+    member_verifier: Option<MemberVerifier>,
     /// Optional netmap capability-version lookup (see [`PeerCapVersionLookup`]), wired by the
     /// netmap-owning route layer.
     ///
@@ -475,6 +484,7 @@ impl MagicSock {
             portmapped: Arc::new(Mutex::new(None)),
             stun_in_flight: Default::default(),
             binding_verifier: None,
+            member_verifier: None,
             peer_cap_version: None,
             warned_no_verifier: AtomicBool::new(false),
             warned_no_cap_lookup: AtomicBool::new(false),
@@ -760,10 +770,13 @@ impl MagicSock {
     /// `connected` lock, which a rebind takes to clear the table after publishing, so a socket
     /// opened here is never left behind by one.
     fn note_shared_sent(&self, addr: SocketAddr, len: usize, sock: &Arc<UdpSocket>) {
-        if !self.connected_sockets {
+        if !self.connected_sockets || self.only_tcp_443() {
             return;
         }
         let mut c = lock(&self.connected);
+        if self.only_tcp_443() {
+            return;
+        }
         let current = self
             .sock
             .borrow()
@@ -1160,6 +1173,12 @@ impl MagicSock {
     /// frames). Builder-style so the `bind` call site stays a single expression.
     pub fn with_binding_verifier(mut self, verifier: BindingVerifier) -> Self {
         self.binding_verifier = Some(verifier);
+        self
+    }
+
+    /// Install a read-only disco-key membership verifier with no `DiscoKeyObserved` side effects.
+    pub fn with_member_verifier(mut self, verifier: MemberVerifier) -> Self {
+        self.member_verifier = Some(verifier);
         self
     }
 

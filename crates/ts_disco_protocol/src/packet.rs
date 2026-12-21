@@ -214,6 +214,10 @@ impl Packet<Plaintext> {
     ) -> Result<&mut Packet<Encrypted>, Error> {
         if *receiver == secret.public_key()
             || !ts_keys::is_contributory_x25519_public(&receiver.to_bytes())
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &secret.to_bytes(),
+                &receiver.to_bytes(),
+            )
         {
             return Err(Error::CryptoFailed);
         }
@@ -540,6 +544,10 @@ impl Packet<Encrypted> {
     ) -> Result<&mut Packet<Plaintext>, Error> {
         if self.header.sender_pub == secret.public_key()
             || !ts_keys::is_contributory_x25519_public(&self.header.sender_pub.to_bytes())
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &secret.to_bytes(),
+                &self.header.sender_pub.to_bytes(),
+            )
         {
             return Err(Error::CryptoFailed);
         }
@@ -574,6 +582,34 @@ mod h04_tests {
         enc.header.sender_pub = zero_pub;
         assert!(matches!(
             enc.decrypt_in_place(&peer),
+            Err(Error::CryptoFailed)
+        ));
+    }
+
+    #[test]
+    fn post_93fc38e_disco_rejects_torsion_self_key() {
+        let secret = DiscoPrivateKey::random();
+        let mut self_high = secret.public_key().to_bytes();
+        self_high[31] |= 0x80;
+        let self_high = DiscoPublicKey::from(self_high);
+        let mut buf = [0u8; 256];
+        let pkt =
+            Packet::<Plaintext>::init_raw_message(&mut buf, MessageType::Ping, |_| {}).unwrap();
+        assert!(matches!(
+            pkt.encrypt_in_place(&secret, &self_high, [4u8; 24]),
+            Err(Error::CryptoFailed)
+        ));
+
+        let peer = DiscoPrivateKey::random();
+        let mut enc_buf = [0u8; 256];
+        let enc_pkt =
+            Packet::<Plaintext>::init_raw_message(&mut enc_buf, MessageType::Ping, |_| {}).unwrap();
+        let enc = enc_pkt
+            .encrypt_in_place(&peer, &secret.public_key(), [5u8; 24])
+            .unwrap();
+        enc.header.sender_pub = self_high;
+        assert!(matches!(
+            enc.decrypt_in_place(&secret),
             Err(Error::CryptoFailed)
         ));
     }

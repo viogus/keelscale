@@ -235,6 +235,13 @@ impl PeerDb {
                 &self.peers,
                 new,
             )
+            && (is_live(new)
+                || !self
+                    .index_state
+                    .inactive_disco_idx
+                    .get(dk)
+                    .and_then(|oid| self.peers.get(oid))
+                    .is_some_and(is_live))
         {
             self.index_state.disco_idx.insert(*dk, id);
         }
@@ -427,15 +434,29 @@ impl PeerDb {
         &self,
         key: &DiscoPublicKey,
     ) -> Option<(PeerId, &Node, DiscoKeyMatch)> {
-        let (id, matched) = match self.index_state.disco_idx.get(key) {
-            Some(&id) => (id, DiscoKeyMatch::Active),
-            None => (
-                self.index_state.inactive_disco_idx.get(key).copied()?,
-                DiscoKeyMatch::Inactive,
-            ),
-        };
-
-        Some((id, self.peers.get(&id)?, matched))
+        let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
+        let active = self
+            .index_state
+            .disco_idx
+            .get(key)
+            .copied()
+            .and_then(|id| self.peers.get(&id).map(|n| (id, n, DiscoKeyMatch::Active)));
+        let inactive = self
+            .index_state
+            .inactive_disco_idx
+            .get(key)
+            .copied()
+            .and_then(|id| {
+                self.peers
+                    .get(&id)
+                    .map(|n| (id, n, DiscoKeyMatch::Inactive))
+            });
+        match (active, inactive) {
+            (Some((_, an, _)), Some(inact)) if !is_live(an) && is_live(inact.1) => Some(inact),
+            (Some(act), _) => Some(act),
+            (None, Some(inact)) => Some(inact),
+            (None, None) => None,
+        }
     }
 
     /// Register (or clear) the peer's known-but-inactive disco key, so ingress under it still
@@ -458,12 +479,17 @@ impl PeerDb {
             idx.inactive_disco_idx.remove(&previous);
         }
 
+        let is_live = |n: &Node| !n.unsigned_peer_api_only && !n.expired;
         if let Some(key) = key
-            && self
-                .peers
-                .get(&id)
-                .is_some_and(|n| !n.unsigned_peer_api_only && !n.expired)
+            && self.peers.get(&id).is_some_and(is_live)
         {
+            let active_conflict =
+                idx.disco_idx.get(&key).copied().is_some_and(|other| {
+                    other != id && self.peers.get(&other).is_some_and(is_live)
+                });
+            if active_conflict {
+                return;
+            }
             idx.inactive_disco.insert(id, key);
             idx.inactive_disco_idx.insert(key, id);
         }

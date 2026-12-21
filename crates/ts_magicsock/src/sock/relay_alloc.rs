@@ -736,9 +736,6 @@ impl MagicSock {
             return RelayedDisco::Consumed;
         }
         let other = if a == sender { b } else { a };
-        if !self.disco_sender_is_member(&other) {
-            return RelayedDisco::Consumed;
-        }
         let Some(srv) = self.relay_server() else {
             return RelayedDisco::Consumed;
         };
@@ -751,6 +748,9 @@ impl MagicSock {
                 requester = %src.node_key,
                 "refusing udp relay endpoint allocation: requester lacks tailscale.com/cap/relay grant"
             );
+            return RelayedDisco::Consumed;
+        }
+        if !self.disco_key_is_known_member(&other) {
             return RelayedDisco::Consumed;
         }
         let Some(endpoint) = srv.allocate_endpoint(client_disco) else {

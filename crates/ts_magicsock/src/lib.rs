@@ -63,7 +63,7 @@ pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_ba
 pub use relay::RelayServerEndpoint;
 pub use relay_server::{DynamicRelayIps, UdpRelayServer};
 pub use sock::{
-    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, PeerPathDiag,
-    PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelaySlotDiag, RelayedDisco,
-    SelectedUdpLeg, ViaAnnouncement,
+    BindingVerifier, DerpSource, DirectTransport, MagicSock, MemberVerifier, PeerCapVersionLookup,
+    PeerPathDiag, PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelaySlotDiag,
+    RelayedDisco, SelectedUdpLeg, ViaAnnouncement,
 };

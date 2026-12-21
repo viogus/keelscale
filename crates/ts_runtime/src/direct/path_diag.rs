@@ -68,8 +68,10 @@ fn match_peer_target<'a>(
             if node.expired || node.unsigned_peer_api_only {
                 continue;
             }
-            let v4 = IpAddr::V4(node.tailnet_address.ipv4.addr());
-            let v6 = IpAddr::V6(node.tailnet_address.ipv6.addr());
+            let v4 = ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4)
+                .then_some(IpAddr::V4(node.tailnet_address.ipv4.addr()));
+            let v6 = ts_control::is_valid_self_v6_prefix(node.tailnet_address.ipv6)
+                .then_some(IpAddr::V6(node.tailnet_address.ipv6.addr()));
             let has_host_addr = node.addresses.iter().any(|n| match n {
                 ipnet::IpNet::V4(n4) => {
                     ts_control::is_valid_self_v4_prefix(*n4) && IpAddr::V4(n4.addr()) == ip
@@ -78,7 +80,7 @@ fn match_peer_target<'a>(
                     ts_control::is_valid_self_v6_prefix(*n6) && IpAddr::V6(n6.addr()) == ip
                 }
             });
-            if ip == v4 || ip == v6 || has_host_addr {
+            if v4 == Some(ip) || v6 == Some(ip) || has_host_addr {
                 return Some((id, node));
             }
         }
@@ -129,8 +131,10 @@ impl Message<InspectPeerPath> for DirectManager {
         if let Some(ref me_node) = me {
             let q = msg.target.trim().trim_end_matches('.');
             let self_ip_match = q.parse::<IpAddr>().ok().is_some_and(|ip| {
-                ip == IpAddr::V4(me_node.tailnet_address.ipv4.addr())
-                    || ip == IpAddr::V6(me_node.tailnet_address.ipv6.addr())
+                (ts_control::is_valid_self_v4_prefix(me_node.tailnet_address.ipv4)
+                    && ip == IpAddr::V4(me_node.tailnet_address.ipv4.addr()))
+                    || (ts_control::is_valid_self_v6_prefix(me_node.tailnet_address.ipv6)
+                        && ip == IpAddr::V6(me_node.tailnet_address.ipv6.addr()))
             });
             if self_ip_match || me_node.matches_name(q) || me_node.hostname.eq_ignore_ascii_case(q)
             {

@@ -335,12 +335,12 @@ impl NetmapCache {
         let text = core::str::from_utf8(&bytes).ok()?.trim();
         let unix = text.parse::<i64>().ok()?;
         let dt = chrono::DateTime::from_timestamp(unix, 0)?;
-        is_sane_watermark(dt).then_some(dt)
+        is_sane_loaded_watermark(dt).then_some(dt)
     }
 
     /// Persist a monotonically advancing `ControlTime` watermark (`[H-02]`, `[M-01]`).
     pub async fn store_max_control_time(&self, ct: chrono::DateTime<chrono::Utc>) {
-        if !is_sane_watermark(ct) {
+        if !is_sane_loaded_watermark(ct) {
             return;
         }
         static WATERMARK_STORE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
@@ -368,9 +368,13 @@ impl NetmapCache {
                 }
             }
         };
-        if let Some(prev) = self.load_max_control_time().await
-            && ct <= prev
+        let prev = self.load_max_control_time().await;
+        if let Some(p) = prev
+            && ct <= p
         {
+            return;
+        }
+        if !is_sane_stored_watermark(ct, prev) {
             return;
         }
         let body = format!("{}\n", ct.timestamp());
@@ -523,12 +527,20 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const MAX_CACHE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WATERMARK_FILE_BYTES: usize = 128;
 
-fn is_sane_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
+fn is_sane_loaded_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
     let year = chrono::Datelike::year(&dt);
     let epoch = crate::flag_expired_peers_epoch();
-    if !(1970..=9999).contains(&year) || dt < epoch {
+    (1970..=2100).contains(&year) && dt >= epoch
+}
+
+fn is_sane_stored_watermark(
+    dt: chrono::DateTime<chrono::Utc>,
+    prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    if !is_sane_loaded_watermark(dt) {
         return false;
     }
+    let epoch = crate::flag_expired_peers_epoch();
     let local_now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -537,10 +549,12 @@ fn is_sane_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
             chrono::DateTime::<chrono::Utc>::from_timestamp(secs, d.subsec_nanos())
         })
         .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
-    if local_now >= epoch + chrono::TimeDelta::days(365) {
+    let local_trusted = local_now >= epoch + chrono::TimeDelta::days(365)
+        && prev_on_disk.is_none_or(|p| local_now + chrono::TimeDelta::days(1) >= p);
+    if local_trusted {
         dt <= local_now + chrono::TimeDelta::days(30)
     } else {
-        year <= 2100
+        true
     }
 }
 
@@ -557,12 +571,17 @@ fn acquire_watermark_flock(path: &Path) -> std::io::Result<std::fs::File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     ensure_private(path, &file.metadata()?, Entry::File)?;
-    // SAFETY: `file.as_raw_fd()` is a valid open descriptor held alive for the lock lifetime.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor held alive for the lock lifetime.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    Ok(file)
 }
 
 async fn read_private(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -1274,7 +1293,19 @@ mod tests {
         let bogus = chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
-        assert!(!is_sane_watermark(bogus));
+        assert!(!is_sane_stored_watermark(bogus, None));
+
+        // Valid 2026 watermark loaded from disk is preserved independent of SystemTime::now().
+        let wm_2026 = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let wm_pre_epoch = crate::flag_expired_peers_epoch() - chrono::TimeDelta::seconds(1);
+        let wm_2101 = chrono::DateTime::parse_from_rfc3339("2101-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(is_sane_loaded_watermark(wm_2026));
+        assert!(!is_sane_loaded_watermark(wm_pre_epoch));
+        assert!(!is_sane_loaded_watermark(wm_2101));
 
         std::fs::remove_dir_all(&dir).ok();
     }

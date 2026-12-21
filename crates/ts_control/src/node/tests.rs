@@ -1411,3 +1411,47 @@ fn post_b654850_signed_node_scans_past_bad_primary_and_filters_non_self_routes()
     assert!(bad_self.peerapi_addr().is_none());
     assert!(bad_self.peerapi_doh_addr().is_none());
 }
+
+#[test]
+fn post_93fc38e_refresh_service_vips_and_reject_port_zero() {
+    use ts_control_serde::{Service, ServiceProto};
+
+    let services = [
+        Service {
+            proto: ServiceProto::PeerApi4,
+            port: 0,
+            description: "zero".into(),
+        },
+        Service {
+            proto: ServiceProto::PeerApi6,
+            port: 0,
+            description: "zero6".into(),
+        },
+        Service {
+            proto: ServiceProto::PeerApiDnsProxy,
+            port: 1,
+            description: "dns".into(),
+        },
+    ];
+    let (port, dns_proxy) = peerapi_from_services(Some(&services));
+    assert_eq!(port, None);
+    assert!(dns_proxy);
+
+    let mut n = test_node();
+    n.tailnet_address.ipv4 = "100.64.0.12/32".parse().unwrap();
+    n.peerapi_port = Some(0);
+    assert!(n.peerapi_addr().is_none());
+    assert!(n.peerapi_doh_addr().is_none());
+
+    n.cap_map.insert(
+        ts_control_serde::NODE_ATTR_SERVICE_HOST.to_owned(),
+        vec![r#"{"svc:web":["100.64.200.1"]}"#.to_owned()],
+    );
+    n.refresh_service_vips();
+    assert!(
+        n.service_vips
+            .values()
+            .flatten()
+            .any(|ip| *ip == "100.64.200.1".parse::<std::net::IpAddr>().unwrap())
+    );
+}

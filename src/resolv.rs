@@ -69,6 +69,43 @@ pub fn restore_dns(state_dir: &Path) -> io::Result<()> {
     )
 }
 
+/// Validate `state_dir` path hygiene and ownership before restoring `/etc/resolv.conf` from
+/// `keel cleanup-net`.
+pub fn restore_dns_checked(state_dir: &Path) -> io::Result<()> {
+    crate::state::validate_no_dot_components(state_dir, "state_dir")
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if crate::state::is_forbidden_shared_state_dir(state_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing shared state_dir {}", state_dir.display()),
+        ));
+    }
+    crate::state::check_no_symlink_ancestors(state_dir)
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(state_dir) {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("state_dir {} is not a real directory", state_dir.display()),
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "state_dir {} owned by uid {}, expected uid {euid}",
+                    state_dir.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+    }
+    restore_dns(state_dir)
+}
+
 /// Validate a MagicDNS search suffix as a safe multi-label DNS domain name.
 fn validated_search_domain(raw: &str) -> Option<&str> {
     let trimmed = raw.trim().trim_end_matches('.');
@@ -145,7 +182,7 @@ fn apply_dns_at_inner(
 ) -> io::Result<()> {
     if !accept_dns {
         if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-            remove_openwrt_standby_dnsmasq();
+            remove_openwrt_standby_dnsmasq()?;
         }
         // Hard invariant: never touch `/etc/resolv.conf` unless we previously wrote it.
         if is_managed_file(resolv_path)? {
@@ -155,7 +192,7 @@ fn apply_dns_at_inner(
     }
     if tun_split_dns_active && (openwrt_release_path.is_file() || platform_native_split_dns) {
         if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-            remove_openwrt_standby_dnsmasq();
+            remove_openwrt_standby_dnsmasq()?;
         }
         if is_managed_file(resolv_path)? {
             return restore_dns_at(resolv_path, backup_path);
@@ -168,7 +205,7 @@ fn apply_dns_at_inner(
         ResolvTarget::SystemdResolved(link) => {
             if tun_split_dns_active {
                 if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-                    remove_openwrt_standby_dnsmasq();
+                    remove_openwrt_standby_dnsmasq()?;
                 }
                 return Ok(());
             }
@@ -201,18 +238,26 @@ fn apply_dns_at_inner(
             if openwrt_release_path.is_file() {
                 if tun_split_dns_active {
                     if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-                        remove_openwrt_standby_dnsmasq();
+                        remove_openwrt_standby_dnsmasq()?;
                     }
                     return Ok(());
                 }
-                if standby_only {
+                if standby_only || (exit_node_active && !tun_split_dns_active) {
                     let link_str = validated_symlink_backup_target(&link)?;
                     write_atomic_mode(
                         backup_path,
                         format!("{SYMLINK_BACKUP_PREFIX}{link_str}\n").as_bytes(),
                         0o600,
                     )?;
-                    let contents = format!("{MARKER_LINE}\nnameserver 100.100.100.100\n");
+                    let mut contents = format!("{MARKER_LINE}\nnameserver 100.100.100.100\n");
+                    if !standby_only
+                        && let Some(raw_suffix) = magic_dns_suffix
+                        && let Some(suffix) = validated_search_domain(raw_suffix)
+                    {
+                        contents.push_str("search ");
+                        contents.push_str(suffix);
+                        contents.push('\n');
+                    }
                     if let Err(err) =
                         replace_symlink_with_atomic_file(resolv_path, contents.as_bytes(), 0o644)
                     {
@@ -312,22 +357,57 @@ fn apply_dns_at_inner(
         if standby_only || (exit_node_active && !tun_split_dns_active) {
             apply_openwrt_standby_dnsmasq()?;
         } else {
-            remove_openwrt_standby_dnsmasq();
+            remove_openwrt_standby_dnsmasq()?;
         }
     }
     Ok(())
 }
 
 pub fn restore_dns_at(resolv_path: &Path, backup_path: &Path) -> io::Result<()> {
-    if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-        remove_openwrt_standby_dnsmasq();
+    let mut dnsmasq_err = None;
+    if resolv_path == Path::new(DEFAULT_RESOLV_CONF)
+        && let Err(e) = remove_openwrt_standby_dnsmasq()
+    {
+        dnsmasq_err = Some(e);
     }
     if !is_managed_file(resolv_path)? {
-        return Ok(());
+        return match dnsmasq_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
+    #[cfg(unix)]
+    match fs::symlink_metadata(backup_path) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt as _;
+            let euid = crate::ipc::current_euid();
+            if meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "resolv backup {} owned by uid {}, expected uid {euid}",
+                        backup_path.display(),
+                        meta.uid()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match dnsmasq_err {
+                Some(de) => Err(de),
+                None => Ok(()),
+            };
+        }
+        Err(e) => return Err(e),
     }
     let backup = match read_regular_nofollow(backup_path) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match dnsmasq_err {
+                Some(de) => Err(de),
+                None => Ok(()),
+            };
+        }
         Err(e) => return Err(e),
     };
     if let Some(rest) = backup.strip_prefix(SYMLINK_BACKUP_PREFIX.as_bytes()) {
@@ -351,7 +431,10 @@ pub fn restore_dns_at(resolv_path: &Path, backup_path: &Path) -> io::Result<()> 
         write_atomic_or_direct(resolv_path, &backup, 0o644)?;
     }
     drop(fs::remove_file(backup_path));
-    Ok(())
+    match dnsmasq_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 enum ResolvTarget {
@@ -874,13 +957,13 @@ fn apply_openwrt_standby_dnsmasq() -> io::Result<()> {
     Ok(())
 }
 
-fn remove_openwrt_standby_dnsmasq() {
+fn remove_openwrt_standby_dnsmasq() -> io::Result<()> {
     let dirs = discover_openwrt_standby_dnsmasq_dirs(
         Path::new("/tmp"),
         &[Path::new("/tmp/etc"), Path::new("/var/etc")],
     );
     let mut removed_any = false;
-    let mut had_remove_err = false;
+    let mut first_err: Option<io::Error> = None;
     for dir in &dirs {
         let dropin = dir.join(OPENWRT_STANDBY_DROPIN_NAME);
         if fs::symlink_metadata(&dropin).is_ok() {
@@ -888,8 +971,10 @@ fn remove_openwrt_standby_dnsmasq() {
                 Ok(()) => removed_any = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    had_remove_err = true;
                     tracing::warn!(error = %e, path = %dropin.display(), "failed to remove OpenWrt standby dnsmasq drop-in");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
@@ -898,7 +983,7 @@ fn remove_openwrt_standby_dnsmasq() {
     if removed_any || (!dirs.is_empty() && pending) {
         match restart_openwrt_dnsmasq() {
             Ok(()) => {
-                if !had_remove_err {
+                if first_err.is_none() {
                     OPENWRT_STANDBY_RESTART_PENDING
                         .store(false, std::sync::atomic::Ordering::Release);
                     OPENWRT_STANDBY_BOOT_SYNCED.store(true, std::sync::atomic::Ordering::Release);
@@ -907,8 +992,15 @@ fn remove_openwrt_standby_dnsmasq() {
             Err(err) => {
                 OPENWRT_STANDBY_RESTART_PENDING.store(true, std::sync::atomic::Ordering::Release);
                 tracing::warn!(error = %err, "failed to restart OpenWrt dnsmasq after removing standby drop-in");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -1876,6 +1968,45 @@ mod tests {
         fs::set_permissions(&writable_parent, fs::Permissions::from_mode(0o777)).unwrap();
         fs::set_permissions(&under_writable, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!is_safe_openwrt_dnsmasq_dir(&under_writable));
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_93fc38e_openwrt_unmanaged_symlink_active_exit_and_checked_restore() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile_dir("resolv_post_93fc38e");
+        // Dot-dot traversal and forbidden shared state dirs rejected by restore_dns_checked.
+        assert!(restore_dns_checked(Path::new("relative/../state")).is_err());
+        assert!(restore_dns_checked(Path::new("/tmp")).is_err());
+
+        let real_state = dir.join("state");
+        fs::create_dir_all(&real_state).unwrap();
+        fs::set_permissions(&real_state, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_state = dir.join("sym_state");
+        std::os::unix::fs::symlink(&real_state, &sym_state).unwrap();
+        assert!(restore_dns_checked(&sym_state).is_err());
+
+        // Valid OpenWrt unmanaged symlink with active exit node (non-standby, no split-DNS)
+        // must write standby DNS + symlink backup instead of returning early without pinning.
+        let resolv = dir.join("resolv.conf");
+        let tmp_dir = dir.join("tmp");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let target = tmp_dir.join("resolv.conf.auto");
+        fs::write(&target, "nameserver 1.1.1.1\n").unwrap();
+        std::os::unix::fs::symlink(&target, &resolv).unwrap();
+        let os_rel = dir.join("openwrt_release");
+        fs::write(&os_rel, "DISTRIB_ID='OpenWrt'\n").unwrap();
+        let backup = dir.join("resolv.conf.bak");
+        apply_dns_at_inner(
+            &resolv, &backup, &os_rel, true, None, false, true, false, false,
+        )
+        .unwrap();
+        let body = fs::read_to_string(&resolv).unwrap();
+        assert!(body.contains("nameserver 100.100.100.100"));
+        let bak = fs::read_to_string(&backup).unwrap();
+        assert!(bak.starts_with(SYMLINK_BACKUP_PREFIX));
 
         drop(fs::remove_dir_all(&dir));
     }

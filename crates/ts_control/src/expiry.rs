@@ -231,10 +231,11 @@ pub struct ExpiryManager {
     wire_expired_broken_order: VecDeque<NodePublicKey>,
 
     /// Full 32-byte canonical X25519 keys latched as locally expired with their highest
-    /// `expired_at_expiry` floor, surviving `StableId` rotation, key-bounce, and `retain_peers`
-    /// (`[H-02]`).
-    local_expired_keys: HashMap<[u8; 32], Option<DateTime<Utc>>>,
-    local_expired_order: VecDeque<[u8; 32]>,
+    /// `expired_at_expiry` floor and monotonic generation tag, surviving `StableId` rotation,
+    /// key-bounce, and `retain_peers` (`[H-02]`).
+    local_expired_keys: HashMap<[u8; 32], (Option<DateTime<Utc>>, u64)>,
+    local_expired_order: VecDeque<([u8; 32], u64)>,
+    next_latch_gen: u64,
 
     /// Highest accepted `ControlTime` observed by `on_control_time_at`, kept separate from
     /// `min_control_time_floor` so forward skew corrections still work (`[H-01]`).
@@ -301,54 +302,98 @@ impl ExpiryManager {
         let broken = canonical_broken(key);
         if self.wire_expired_broken.insert(broken) {
             self.wire_expired_broken_order.push_back(broken);
-            while self.wire_expired_broken_order.len() > MAX_LATCHED_EXPIRED_KEYS {
-                if let Some(evicted) = self.wire_expired_broken_order.pop_front() {
-                    self.wire_expired_broken.remove(&evicted);
+            if self.wire_expired_broken_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                let pinned_broken: HashSet<NodePublicKey> = self
+                    .previously_expired
+                    .values()
+                    .filter(|m| m.wire_expired)
+                    .map(|m| m.node_key)
+                    .collect();
+                let mut attempts = 0usize;
+                let max_attempts = self.wire_expired_broken_order.len();
+                while self.wire_expired_broken_order.len() > MAX_LATCHED_EXPIRED_KEYS
+                    && attempts < max_attempts
+                {
+                    if let Some(cand) = self.wire_expired_broken_order.pop_front() {
+                        if pinned_broken.contains(&cand) {
+                            self.wire_expired_broken_order.push_back(cand);
+                            attempts += 1;
+                        } else {
+                            self.wire_expired_broken.remove(&cand);
+                            break;
+                        }
+                    }
+                }
+                while self.wire_expired_broken_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                    if let Some(evicted) = self.wire_expired_broken_order.pop_front() {
+                        self.wire_expired_broken.remove(&evicted);
+                    }
                 }
             }
         }
     }
 
     fn latch_local_expired_key(&mut self, canon: [u8; 32], expiry: Option<DateTime<Utc>>) {
-        match self.local_expired_keys.entry(canon) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                let merged = match (*occ.get(), expiry) {
-                    (Some(old_exp), Some(new_exp)) => Some(old_exp.max(new_exp)),
-                    (old_exp, new_exp) => old_exp.or(new_exp),
-                };
-                occ.insert(merged);
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                vac.insert(expiry);
-                self.local_expired_order.push_back(canon);
-                if self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
-                    let pinned: HashSet<[u8; 32]> = self
-                        .previously_expired
-                        .values()
-                        .map(|m| canonical_bytes(m.node_key))
-                        .collect();
-                    let mut attempts = 0usize;
-                    let max_attempts = self.local_expired_order.len();
-                    while self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS
-                        && attempts < max_attempts
+        self.next_latch_gen = self.next_latch_gen.wrapping_add(1);
+        let latch_gen = self.next_latch_gen;
+        if let Some(occ) = self.local_expired_keys.get_mut(&canon) {
+            let merged = match (occ.0, expiry) {
+                (Some(old_exp), Some(new_exp)) => Some(old_exp.max(new_exp)),
+                (old_exp, new_exp) => old_exp.or(new_exp),
+            };
+            *occ = (merged, latch_gen);
+            self.local_expired_order.push_back((canon, latch_gen));
+        } else {
+            if self.local_expired_keys.len() >= MAX_LATCHED_EXPIRED_KEYS {
+                let pinned: HashSet<[u8; 32]> = self
+                    .previously_expired
+                    .values()
+                    .map(|m| canonical_bytes(m.node_key))
+                    .collect();
+                let mut attempts = 0usize;
+                let max_attempts = self.local_expired_order.len();
+                let mut evicted_one = false;
+                while attempts < max_attempts {
+                    let Some((cand, cand_gen)) = self.local_expired_order.pop_front() else {
+                        break;
+                    };
+                    if self
+                        .local_expired_keys
+                        .get(&cand)
+                        .is_none_or(|&(_, cur_gen)| cur_gen != cand_gen)
                     {
-                        if let Some(cand) = self.local_expired_order.pop_front() {
-                            if pinned.contains(&cand) {
-                                self.local_expired_order.push_back(cand);
-                                attempts += 1;
-                            } else {
-                                self.local_expired_keys.remove(&cand);
-                                break;
-                            }
-                        }
+                        attempts += 1;
+                        continue;
                     }
-                    while self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
-                        if let Some(evicted) = self.local_expired_order.pop_front() {
-                            self.local_expired_keys.remove(&evicted);
+                    if pinned.contains(&cand) {
+                        self.local_expired_order.push_back((cand, cand_gen));
+                        attempts += 1;
+                    } else {
+                        self.local_expired_keys.remove(&cand);
+                        evicted_one = true;
+                        break;
+                    }
+                }
+                if !evicted_one {
+                    while let Some((cand, cand_gen)) = self.local_expired_order.pop_front() {
+                        if self
+                            .local_expired_keys
+                            .get(&cand)
+                            .is_some_and(|&(_, cur_gen)| cur_gen == cand_gen)
+                        {
+                            self.local_expired_keys.remove(&cand);
+                            break;
                         }
                     }
                 }
             }
+            self.local_expired_keys.insert(canon, (expiry, latch_gen));
+            self.local_expired_order.push_back((canon, latch_gen));
+        }
+        if self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS * 4 {
+            let live = &self.local_expired_keys;
+            self.local_expired_order
+                .retain(|(cand, cand_gen)| live.get(cand).is_some_and(|&(_, g)| g == *cand_gen));
         }
     }
 
@@ -533,8 +578,11 @@ impl ExpiryManager {
         }
         let eff_local = self.effective_local_now_at(local_now, mono_now);
         let epoch_plus_year = flag_expired_peers_epoch() + TimeDelta::days(365);
-        if eff_local >= epoch_plus_year {
-            self.pre_ntp_origin = None;
+        let local_trusted = eff_local >= epoch_plus_year
+            && self
+                .min_control_time_raw_floor
+                .is_none_or(|f| eff_local + TimeDelta::days(1) >= f);
+        if local_trusted {
             if control_time > eff_local + TimeDelta::days(30) {
                 tracing::warn!(
                     %control_time,
@@ -548,18 +596,6 @@ impl ExpiryManager {
                 tracing::warn!(
                     %control_time,
                     "ignoring far-future pre-NTP MapResponse.ControlTime"
-                );
-                return self.clock_delta;
-            }
-            if self.control_time_anchor.is_none()
-                && let Some(floor) =
-                    self.effective_min_floor_with_boottime(mono_now, boot_now, false)
-                && control_time > floor + TimeDelta::days(30)
-            {
-                tracing::warn!(
-                    %control_time,
-                    %floor,
-                    "ignoring extreme forward initial pre-NTP MapResponse.ControlTime"
                 );
                 return self.clock_delta;
             }
@@ -582,7 +618,7 @@ impl ExpiryManager {
             }
         }
         if self.control_time_anchor.is_none()
-            && eff_local >= epoch_plus_year
+            && local_trusted
             && control_time < eff_local - TimeDelta::days(30)
         {
             tracing::warn!(
@@ -594,7 +630,7 @@ impl ExpiryManager {
         }
         const MAX_BACKWARD_SKEW_SECS: i64 = 600;
         let max_backward = TimeDelta::seconds(MAX_BACKWARD_SKEW_SECS);
-        let is_correction_to_local = eff_local >= flag_expired_peers_epoch()
+        let is_correction_to_local = local_trusted
             && (control_time - eff_local).abs() <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS);
         let mut advance_anchor = self.control_time_anchor.is_none();
         let mut was_downward_local_correction = false;
@@ -623,7 +659,8 @@ impl ExpiryManager {
                     .unwrap_or(DateTime::<Utc>::MAX_UTC)
                     .checked_sub_signed(max_backward)
                     .unwrap_or(flag_expired_peers_epoch());
-                if self.clock_delta <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS)
+                if prev_local < epoch_plus_year
+                    || self.clock_delta <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS)
                     || eff_local < expected_local_min
                 {
                     tracing::warn!(
@@ -639,7 +676,9 @@ impl ExpiryManager {
                 advance_anchor = true;
             }
         }
-        if eff_local < epoch_plus_year && self.pre_ntp_origin.is_none() {
+        if local_trusted {
+            self.pre_ntp_origin = None;
+        } else if self.pre_ntp_origin.is_none() {
             self.pre_ntp_origin = Some((control_time, mono_now, boot_now));
         }
         if advance_anchor {
@@ -899,18 +938,20 @@ impl ExpiryManager {
         is_wire_node: bool,
     ) -> Option<FlaggedPeer> {
         let peer_bytes = peer.node_key.to_bytes();
+        let is_already_broken = peer_bytes.starts_with(&ts_keys::BAD_OLD_PREFIX);
         let peer_key_is_canonical = ts_keys::is_canonical_x25519_public(&peer_bytes);
-        let peer_key_is_contributory = ts_keys::is_contributory_x25519_public(&peer_bytes);
         let peer_canon = canonical_bytes(peer.node_key);
+        let peer_canon_contributory =
+            !is_already_broken && ts_keys::is_contributory_x25519_public(&peer_canon);
         let broken_peer = canonical_broken(peer.node_key);
-        if is_wire_node && peer.expired && peer_key_is_contributory {
-            self.latch_wire_expired_key(peer.node_key);
+        if is_wire_node && peer.expired && peer_canon_contributory {
+            self.latch_wire_expired_key(NodePublicKey::from(peer_canon));
         }
         let key_wire_latched = if is_wire_node {
-            peer_key_is_contributory && self.wire_expired_keys.contains(&peer_canon)
+            peer_canon_contributory && self.wire_expired_keys.contains(&peer_canon)
         } else {
-            self.wire_expired_broken.contains(&broken_peer)
-                || (peer_key_is_contributory && self.wire_expired_keys.contains(&peer_canon))
+            (is_already_broken && self.wire_expired_broken.contains(&peer.node_key))
+                || (peer_canon_contributory && self.wire_expired_keys.contains(&peer_canon))
         };
         let usable_now = self.usable_control_now(local_now);
         let Some(control_now) = usable_now else {
@@ -926,7 +967,7 @@ impl ExpiryManager {
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.node_key = broken_peer;
-                        if is_wire_node && peer_key_is_contributory {
+                        if is_wire_node && peer_canon_contributory {
                             memo.wire_key_canon = Some(peer_canon);
                         }
                     })
@@ -936,7 +977,7 @@ impl ExpiryManager {
                         derp_region: None,
                         expired_at_expiry: peer.node_key_expiry,
                         wire_expired: true,
-                        wire_key_canon: (is_wire_node && peer_key_is_contributory)
+                        wire_key_canon: (is_wire_node && peer_canon_contributory)
                             .then_some(peer_canon),
                     });
                 if is_sanitized_input {
@@ -961,7 +1002,7 @@ impl ExpiryManager {
                         peer.node_key == broken_pristine
                             || peer_canon == canonical_bytes(pristine.node_key)
                     };
-                    if !same_key && peer_key_is_contributory {
+                    if !same_key && peer_canon_contributory {
                         self.previously_expired.remove(&peer.stable_id);
                         return None;
                     }
@@ -975,10 +1016,7 @@ impl ExpiryManager {
                         first_transition: false,
                     });
                 }
-                if is_wire_node
-                    && peer_key_is_contributory
-                    && self.local_expired_keys.contains_key(&peer_canon)
-                {
+                if peer_canon_contributory && self.local_expired_keys.contains_key(&peer_canon) {
                     let mut sanitized = peer.clone();
                     sanitized.expired = true;
                     sanitized.underlay_addresses.clear();
@@ -1003,7 +1041,7 @@ impl ExpiryManager {
                     } else {
                         peer.node_key == canonical_broken(memo.node_key) || peer_canon == memo_canon
                     };
-                    if !same_key && peer_key_is_contributory {
+                    if !same_key && peer_canon_contributory {
                         memo.node_key = peer.node_key;
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
@@ -1011,7 +1049,7 @@ impl ExpiryManager {
                         memo.wire_key_canon = is_wire_node.then_some(peer_canon);
                     } else if is_wire_node {
                         memo.wire_expired = true;
-                        if peer_key_is_contributory {
+                        if peer_canon_contributory {
                             memo.wire_key_canon = Some(peer_canon);
                         }
                     }
@@ -1022,8 +1060,7 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry,
                     wire_expired: is_wire_node,
-                    wire_key_canon: (is_wire_node && peer_key_is_contributory)
-                        .then_some(peer_canon),
+                    wire_key_canon: (is_wire_node && peer_canon_contributory).then_some(peer_canon),
                 });
             if is_sanitized_input {
                 return None;
@@ -1052,7 +1089,7 @@ impl ExpiryManager {
                     memo.underlay_addresses.clear();
                     memo.derp_region = None;
                     memo.node_key = broken_peer;
-                    if is_wire_node && peer_key_is_contributory {
+                    if is_wire_node && peer_canon_contributory {
                         memo.wire_key_canon = Some(peer_canon);
                     }
                     memo.expired_at_expiry = match (memo.expired_at_expiry, peer.node_key_expiry) {
@@ -1066,8 +1103,7 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                     wire_expired: true,
-                    wire_key_canon: (is_wire_node && peer_key_is_contributory)
-                        .then_some(peer_canon),
+                    wire_key_canon: (is_wire_node && peer_canon_contributory).then_some(peer_canon),
                 });
             if is_sanitized_input {
                 return None;
@@ -1100,7 +1136,7 @@ impl ExpiryManager {
                 } else {
                     peer.node_key == broken_pristine || peer_canon == pristine_canon
                 };
-                if !same_key && peer_key_is_contributory {
+                if !same_key && peer_canon_contributory {
                     self.previously_expired.remove(&peer.stable_id);
                 } else {
                     let key_ok = peer_key_is_canonical
@@ -1167,9 +1203,8 @@ impl ExpiryManager {
                     });
                 }
             }
-            if is_wire_node
-                && peer_key_is_contributory
-                && let Some(&latched_exp) = self.local_expired_keys.get(&peer_canon)
+            if peer_canon_contributory
+                && let Some(&(latched_exp, _)) = self.local_expired_keys.get(&peer_canon)
             {
                 let extended = !peer.expired
                     && peer_key_is_canonical
@@ -1227,7 +1262,7 @@ impl ExpiryManager {
                     } else {
                         peer.node_key == canonical_broken(memo.node_key) || peer_canon == memo_canon
                     };
-                    if !same_key && peer_key_is_contributory {
+                    if !same_key && peer_canon_contributory {
                         memo.node_key = peer.node_key;
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
@@ -1235,7 +1270,7 @@ impl ExpiryManager {
                         memo.wire_key_canon = is_wire_node.then_some(peer_canon);
                     } else if is_wire_node {
                         memo.wire_expired = true;
-                        if peer_key_is_contributory {
+                        if peer_canon_contributory {
                             memo.wire_key_canon = Some(peer_canon);
                         }
                     }
@@ -1253,8 +1288,7 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                     wire_expired: is_wire_node,
-                    wire_key_canon: (is_wire_node && peer_key_is_contributory)
-                        .then_some(peer_canon),
+                    wire_key_canon: (is_wire_node && peer_canon_contributory).then_some(peer_canon),
                 });
             if is_sanitized_input {
                 return None;
@@ -1282,7 +1316,7 @@ impl ExpiryManager {
                 } else {
                     peer.node_key == memo_broken || peer_canon == memo_canon
                 };
-                if same_key || !peer_key_is_contributory {
+                if same_key || !peer_canon_contributory {
                     memo.expired_at_expiry = match (memo.expired_at_expiry, peer.node_key_expiry) {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
@@ -1306,10 +1340,10 @@ impl ExpiryManager {
                         derp_region: peer.derp_region,
                         expired_at_expiry: peer.node_key_expiry,
                         wire_expired: key_wire_latched,
-                        wire_key_canon: (key_wire_latched && peer_key_is_contributory)
+                        wire_key_canon: (key_wire_latched && peer_canon_contributory)
                             .then_some(peer_canon),
                     };
-                    if !key_wire_latched && peer_key_is_contributory {
+                    if !key_wire_latched && peer_canon_contributory {
                         latch_local = Some((peer_canon, peer.node_key_expiry));
                     }
                     first_transition = !key_wire_latched;
@@ -1322,10 +1356,10 @@ impl ExpiryManager {
                     derp_region: peer.derp_region,
                     expired_at_expiry: peer.node_key_expiry,
                     wire_expired: key_wire_latched,
-                    wire_key_canon: (key_wire_latched && peer_key_is_contributory)
+                    wire_key_canon: (key_wire_latched && peer_canon_contributory)
                         .then_some(peer_canon),
                 });
-                if !key_wire_latched && peer_key_is_contributory {
+                if !key_wire_latched && peer_canon_contributory {
                     latch_local = Some((peer_canon, peer.node_key_expiry));
                 }
                 first_transition = !key_wire_latched;
@@ -1376,13 +1410,16 @@ impl ExpiryManager {
             let Some(expiry) = node.node_key_expiry else {
                 return; // tagged node: never expires
             };
-            if node.expired || expiry < control_now {
-                // Already expired — flagged, or past its expiry for some other reason. Either way
-                // there is no future event here and we must not return a time in the past.
+            if node.expired {
                 return;
             }
-            if next.is_none_or(|soonest| expiry < soonest) {
-                next = Some(expiry);
+            let due = if expiry <= control_now {
+                control_now
+            } else {
+                expiry
+            };
+            if next.is_none_or(|soonest| due < soonest) {
+                next = Some(due);
             }
         };
 
@@ -1405,9 +1442,9 @@ impl ExpiryManager {
         } else {
             next
         };
-        if next < local_now {
-            // The local clock is ahead of control's: `next` is a real future control-time but a
-            // past local time. Push it out so a timer built from it does not fire immediately.
+        if next <= local_now {
+            // The local clock is ahead of control's or the peer is already at/past expiry: push
+            // it out so a timer built from it does not fire immediately in a tight loop.
             return Some(local_now + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS));
         }
         Some(next)
@@ -1645,10 +1682,13 @@ mod tests {
             .expect("expiry == control's now is expired, matching Go's `After`");
         assert!(flagged.peer.expired);
 
-        // The same instant is still a "future" event to `next_peer_expiry` (Go's `Before`), which
-        // only matters for a peer that was never flagged: a flagged one is skipped outright.
+        // The same instant is clamped and floored to `local_now + CLOCK_SKEW_EXPIRY_FLOOR_SECS`
+        // so an unflagged peer cannot spin a 0ms timer loop; a flagged one is skipped outright.
         let em = ExpiryManager::new();
-        assert_eq!(em.next_peer_expiry([&p], None, now()), Some(now()));
+        assert_eq!(
+            em.next_peer_expiry([&p], None, now()),
+            Some(now() + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS))
+        );
         assert_eq!(
             em.next_peer_expiry([&flagged.peer], None, now()),
             None,
@@ -1728,36 +1768,39 @@ mod tests {
     }
 
     #[test]
-    fn next_peer_expiry_skips_expired_and_past_peers() {
+    fn next_peer_expiry_skips_expired_and_floors_past_unflagged_peers() {
         let em = ExpiryManager::new();
-        let mut flagged = peer("a", 1, Some(now() - TimeDelta::hours(1)));
+        let t = now();
+        let mut flagged = peer("a", 1, Some(t - TimeDelta::hours(1)));
         flagged.expired = true;
-        // Past its expiry but never flagged — Go skips this too rather than returning a past time.
-        let stale = peer("b", 2, Some(now() - TimeDelta::minutes(1)));
-
+        // Flagged expired peer is skipped; unflagged past-due peer is clamped and floored.
+        assert_eq!(em.next_peer_expiry([&flagged], None, t), None);
+        let stale = peer("b", 2, Some(t - TimeDelta::minutes(1)));
         assert_eq!(
-            em.next_peer_expiry([&flagged, &stale], None, now()),
-            None,
-            "no future event: the answer must not be a time in the past"
+            em.next_peer_expiry([&flagged, &stale], None, t),
+            Some(t + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS)),
+            "unflagged past-due peer must schedule floored retry instead of being skipped"
         );
     }
 
     #[test]
     fn next_peer_expiry_folds_in_the_self_node() {
         let em = ExpiryManager::new();
-        let self_expiry = now() + TimeDelta::minutes(2);
+        let t = now();
+        let self_expiry = t + TimeDelta::minutes(2);
         let self_node = peer("self", 9, Some(self_expiry));
-        let p = peer("a", 1, Some(now() + TimeDelta::hours(4)));
+        let p = peer("a", 1, Some(t + TimeDelta::hours(4)));
 
         assert_eq!(
-            em.next_peer_expiry([&p], Some(&self_node), now()),
+            em.next_peer_expiry([&p], Some(&self_node), t),
             Some(self_expiry)
         );
 
-        // An already-passed self expiry is skipped, leaving the peer's.
-        let expired_self = peer("self", 9, Some(now() - TimeDelta::minutes(2)));
+        // An already-flagged self expiry is skipped, leaving the peer's.
+        let mut expired_self = peer("self", 9, Some(t - TimeDelta::minutes(2)));
+        expired_self.expired = true;
         assert_eq!(
-            em.next_peer_expiry([&p], Some(&expired_self), now()),
+            em.next_peer_expiry([&p], Some(&expired_self), t),
             p.node_key_expiry
         );
     }
@@ -2240,6 +2283,56 @@ mod tests {
             after_suspend >= t0 + TimeDelta::hours(20) + TimeDelta::seconds(7190)
                 && after_suspend < t0 + TimeDelta::hours(30),
             "unexpected boottime-adjusted time: {after_suspend}"
+        );
+    }
+
+    #[test]
+    fn post_93fc38e_non_canonical_latch_patch_broken_fifo_and_past_due_timer() {
+        let mut em = ExpiryManager::new();
+        let t0 = now();
+        let raw_k = ts_keys::NodePrivateKey::random().public_key().to_bytes();
+        let mut non_canon_k = raw_k;
+        non_canon_k[31] |= 0x80;
+        let mut p_wire = peer("nc-wire", 70, Some(t0 - TimeDelta::minutes(1)));
+        p_wire.node_key = NodePublicKey::from(non_canon_k);
+        p_wire.expired = true;
+        drop(em.flag_expired_peer(&p_wire, t0));
+        let mut p_canon = peer("nc-canon", 71, Some(t0 + TimeDelta::hours(2)));
+        p_canon.node_key = NodePublicKey::from(raw_k);
+        assert!(
+            em.flag_expired_peer(&p_canon, t0).unwrap().peer.expired,
+            "non-canonical wire-expired key must latch canonical key"
+        );
+
+        // Local-expired key latch applies on PeersChangedPatch (`is_wire_node == false`),
+        // even after `retain_peers` drops `previously_expired`, while rejecting non-extended expiry.
+        let lk = ts_keys::NodePrivateKey::random().public_key();
+        let mut p_loc = peer("loc-patch", 72, Some(t0 - TimeDelta::minutes(5)));
+        p_loc.node_key = lk;
+        assert!(em.flag_expired_peer(&p_loc, t0).unwrap().peer.expired);
+        em.retain_peers(|_| false);
+        let mut p_patch = peer("loc-patch-2", 72, Some(t0 - TimeDelta::minutes(5)));
+        p_patch.node_key = lk;
+        assert!(
+            em.flag_expired_peer_from_patch(&p_patch, t0)
+                .unwrap()
+                .peer
+                .expired
+        );
+
+        // Contributory key sharing last 26 bytes with a wire-expired key must NOT hit wire_expired_broken.
+        let mut same_tail = raw_k;
+        same_tail[0] ^= 0x01;
+        same_tail[31] &= 0x7f;
+        let mut p_tail = peer("bad-look", 73, Some(t0 + TimeDelta::hours(2)));
+        p_tail.node_key = NodePublicKey::from(same_tail);
+        assert!(em.flag_expired_peer_from_patch(&p_tail, t0).is_none());
+
+        // Unflagged past-due peer returns floored retry instead of None.
+        let unflagged_past = peer("past", 74, Some(t0 - TimeDelta::seconds(30)));
+        assert_eq!(
+            em.next_peer_expiry([&unflagged_past], None, t0),
+            Some(t0 + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS))
         );
     }
 }

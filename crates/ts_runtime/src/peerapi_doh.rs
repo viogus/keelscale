@@ -778,79 +778,80 @@ async fn resolve(
             query,
             servfail,
         } => {
-            if let Some(proxy_cfg) = exit_proxy
-                && let Some(ans) = proxy_forward_upstreams(proxy_cfg, &upstreams, &query).await
-            {
-                return ans;
+            let allow_exit_sa = |sa: SocketAddr| {
+                ts_forwarder::refuse_direct_host_exit_dst(ts_forwarder::FlowClass::ExitNode, sa)
+                    .is_ok()
+            };
+            let eff_upstreams: Vec<UpstreamTarget> = upstreams
+                .into_iter()
+                .filter_map(|u| match u {
+                    UpstreamTarget::Udp(sa) => allow_exit_sa(sa).then_some(UpstreamTarget::Udp(sa)),
+                    UpstreamTarget::Doh(mut doh) => {
+                        if !doh.bootstrap_v4.is_empty() {
+                            doh.bootstrap_v4
+                                .retain(|ip| allow_exit_sa(SocketAddr::from((*ip, doh.port))));
+                            if doh.bootstrap_v4.is_empty() {
+                                return None;
+                            }
+                        } else if let Ok(ip) = doh.host.parse::<std::net::Ipv4Addr>()
+                            && !allow_exit_sa(SocketAddr::from((ip, doh.port)))
+                        {
+                            return None;
+                        }
+                        Some(UpstreamTarget::Doh(doh))
+                    }
+                })
+                .collect();
+            if eff_upstreams.is_empty() {
+                return servfail;
+            }
+            if let Some(proxy_cfg) = exit_proxy {
+                return proxy_forward_upstreams(proxy_cfg, &eff_upstreams, &query)
+                    .await
+                    .unwrap_or(servfail);
             }
             match channel {
                 #[cfg(feature = "tun")]
                 crate::forwarder_actor::OverlayChannel::TunHost(bind_v4) => {
-                    match crate::magic_dns::tun_forward_plan(view, upstreams, false) {
+                    match crate::magic_dns::tun_forward_plan(view, eff_upstreams, false) {
                         crate::magic_dns::TunForwardPlan::Upstreams(hops) => {
-                            // `[H-01]` & `[H-10]`: Allow `UnderlayHost` and `DohBootstrap::Lookup`
-                            // on normal TUN exit nodes (`exit_proxy.is_none()`), and strip them
-                            // strictly when `exit_proxy.is_some()` so host-IP egress never leaks!
+                            // Never let PeerAPI DoH pivot into overlay split-DNS / private upstreams
+                            // (`Dual 3B #2`, `RT3 #4/#5`).
                             let filtered_hops: Vec<crate::magic_dns::TunUpstreamHop> = hops
                                 .into_iter()
                                 .filter_map(|hop| match hop {
                                     crate::magic_dns::TunUpstreamHop::UnderlayHost(sa) => {
-                                        if exit_proxy.is_some()
-                                            || ts_forwarder::refuse_direct_host_exit_dst(
-                                                ts_forwarder::FlowClass::ExitNode,
-                                                sa,
-                                            )
-                                            .is_err()
-                                        {
-                                            None
-                                        } else {
-                                            Some(crate::magic_dns::TunUpstreamHop::UnderlayHost(sa))
-                                        }
+                                        allow_exit_sa(sa).then_some(
+                                            crate::magic_dns::TunUpstreamHop::UnderlayHost(sa),
+                                        )
                                     }
-                                    crate::magic_dns::TunUpstreamHop::Overlay(a) => {
-                                        Some(crate::magic_dns::TunUpstreamHop::Overlay(a))
-                                    }
+                                    crate::magic_dns::TunUpstreamHop::Overlay(_) => None,
                                     crate::magic_dns::TunUpstreamHop::Doh(mut doh_hop) => {
                                         match doh_hop.bootstrap {
                                             crate::magic_dns::DohBootstrap::Lookup(mut rt) => {
-                                                if exit_proxy.is_some() {
-                                                    None
-                                                } else {
-                                                    rt.fallback_ns_v4.retain(|ip| {
-                                                        ts_forwarder::refuse_direct_host_exit_dst(
-                                                            ts_forwarder::FlowClass::ExitNode,
-                                                            SocketAddr::from((
-                                                                *ip,
-                                                                doh_hop.doh.port,
-                                                            )),
-                                                        )
-                                                        .is_ok()
-                                                    });
-                                                    rt.refuse_private_underlay = true;
-                                                    doh_hop.bootstrap =
-                                                        crate::magic_dns::DohBootstrap::Lookup(rt);
-                                                    Some(crate::magic_dns::TunUpstreamHop::Doh(
-                                                        doh_hop,
-                                                    ))
-                                                }
+                                                rt.fallback_ns_v4.retain(|ip| {
+                                                    allow_exit_sa(SocketAddr::from((
+                                                        *ip,
+                                                        doh_hop.doh.port,
+                                                    )))
+                                                });
+                                                rt.refuse_private_underlay = true;
+                                                doh_hop.bootstrap =
+                                                    crate::magic_dns::DohBootstrap::Lookup(rt);
+                                                Some(crate::magic_dns::TunUpstreamHop::Doh(doh_hop))
                                             }
                                             crate::magic_dns::DohBootstrap::Ready(ip_hops) => {
                                                 let kept: Vec<_> = ip_hops
                                                     .into_iter()
-                                                    .filter(|ih| match ih {
+                                                    .filter(|ih| {
+                                                        match ih {
                                                         crate::magic_dns::TunIpHop::Overlay(_) => {
-                                                            true
+                                                            false
                                                         }
                                                         crate::magic_dns::TunIpHop::UnderlayHost(
                                                             sa,
-                                                        ) => {
-                                                            exit_proxy.is_none()
-                                                                && ts_forwarder::refuse_direct_host_exit_dst(
-                                                                    ts_forwarder::FlowClass::ExitNode,
-                                                                    *sa,
-                                                                )
-                                                                .is_ok()
-                                                        }
+                                                        ) => allow_exit_sa(*sa),
+                                                    }
                                                     })
                                                     .collect();
                                                 if kept.is_empty() {
@@ -884,26 +885,6 @@ async fn resolve(
                     }
                 }
                 crate::forwarder_actor::OverlayChannel::Ready(ch) => {
-                    let eff_upstreams: Vec<UpstreamTarget> = if exit_proxy.is_some() {
-                        upstreams
-                            .into_iter()
-                            .filter(|u| match u {
-                                UpstreamTarget::Udp(sa) => {
-                                    ts_forwarder::refuse_direct_host_exit_dst(
-                                        ts_forwarder::FlowClass::ExitNode,
-                                        *sa,
-                                    )
-                                    .is_err()
-                                }
-                                UpstreamTarget::Doh(_) => false,
-                            })
-                            .collect()
-                    } else {
-                        upstreams
-                    };
-                    if eff_upstreams.is_empty() {
-                        return servfail;
-                    }
                     forward_query(
                         ch,
                         &eff_upstreams,
@@ -916,9 +897,6 @@ async fn resolve(
                 }
                 #[cfg(feature = "tun")]
                 crate::forwarder_actor::OverlayChannel::Lazy(lazy) => {
-                    if exit_proxy.is_some() {
-                        return servfail;
-                    }
                     let channel = match lazy.get().await {
                         Ok(ch) => ch,
                         Err(e) => {
@@ -928,7 +906,7 @@ async fn resolve(
                     };
                     forward_query(
                         &channel,
-                        &upstreams,
+                        &eff_upstreams,
                         &query,
                         servfail,
                         PEER_CLIENT_TRANSPORT,

@@ -727,7 +727,7 @@ impl Node {
             return None;
         }
         let ipv4 = self.tailnet_address.ipv4.addr();
-        let port = self.peerapi_port?;
+        let port = self.peerapi_port.filter(|&p| p > 0)?;
         if !(self.peerapi_dns_proxy || self.cap >= Self::PEER_CAN_PROXY_DNS) {
             return None;
         }
@@ -756,8 +756,18 @@ impl Node {
             return None;
         }
         let ipv4 = self.tailnet_address.ipv4.addr();
-        let port = self.peerapi_port?;
+        let port = self.peerapi_port.filter(|&p| p > 0)?;
         Some(SocketAddr::new(IpAddr::V4(ipv4), port))
+    }
+
+    /// Recompute hosted VIP mappings (`service_vips`) from the current `cap_map` (e.g. after a
+    /// `PeersChangedPatch` updates capabilities).
+    pub fn refresh_service_vips(&mut self) {
+        if self.unsigned_peer_api_only {
+            self.service_vips.clear();
+            return;
+        }
+        self.service_vips = service_vips_from_cap_map(&self.cap_map);
     }
 
     /// Report whether the cap map contains `cap` as a key (Go `NodeCapMap.Contains` / `HasCap`).
@@ -1124,7 +1134,7 @@ fn peerapi_from_services(
     let mut dns_proxy = false;
     for svc in services {
         match svc.proto {
-            ServiceProto::PeerApi4 => port = Some(svc.port),
+            ServiceProto::PeerApi4 if svc.port > 0 => port = Some(svc.port),
             ServiceProto::PeerApiDnsProxy => dns_proxy = true,
             _ => {}
         }

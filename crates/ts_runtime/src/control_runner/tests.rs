@@ -2007,4 +2007,68 @@ mod h01_m04_control_clock_tests {
             "unexpected woken clock: {woken}"
         );
     }
+
+    #[test]
+    fn post_93fc38e_control_clock_boottime_glitch_proof_and_stale_clock_offline_boot() {
+        let prev_wm = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let server_t0 = chrono::DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let stale_local = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mono0 = Instant::now();
+
+        // Without a watermark above local clock, a plausible local clock rejects > +30d jumps.
+        let mut cc_trusted = ControlClock::default();
+        assert_eq!(
+            cc_trusted.observe_with_local_and_boottime(
+                server_t0,
+                stale_local,
+                mono0,
+                Some(Duration::from_secs(100))
+            ),
+            (false, false)
+        );
+
+        // With persisted watermark ahead of stale RTC, offline boot > 30d behind server anchors cleanly.
+        let mut cc = ControlClock::default();
+        cc.set_min_floor_with_boottime(prev_wm, mono0, Some(Duration::from_secs(100)));
+        assert_eq!(
+            cc.observe_with_local_and_boottime(
+                server_t0,
+                stale_local,
+                mono0,
+                Some(Duration::from_secs(100))
+            ),
+            (true, true)
+        );
+
+        // Boottime-backed clock ignores transient forward and backward SystemTime glitches.
+        let glitched_fwd = server_t0 + chrono::TimeDelta::days(30);
+        let got_fwd = cc.now_utc_with_boottime(
+            mono0 + Duration::from_secs(10),
+            Some(Duration::from_secs(110)),
+            glitched_fwd,
+        );
+        assert!(
+            got_fwd >= server_t0 + chrono::TimeDelta::seconds(5)
+                && got_fwd < server_t0 + chrono::TimeDelta::minutes(5),
+            "unexpected time on forward wall-clock glitch: {got_fwd}"
+        );
+
+        let glitched_back = server_t0 - chrono::TimeDelta::days(30);
+        let got_back = cc.now_utc_with_boottime(
+            mono0 + Duration::from_secs(20),
+            Some(Duration::from_secs(120)),
+            glitched_back,
+        );
+        assert!(
+            got_back >= server_t0 + chrono::TimeDelta::seconds(15)
+                && got_back < server_t0 + chrono::TimeDelta::minutes(5),
+            "unexpected time on backward wall-clock glitch: {got_back}"
+        );
+    }
 }

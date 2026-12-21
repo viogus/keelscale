@@ -120,7 +120,7 @@ pub struct ControlRunner {
     control_clock: ControlClock,
     boot_persisted_control_time: Option<ClockStamp>,
     last_persisted_control_time: Option<chrono::DateTime<chrono::Utc>>,
-    last_persisted_mono: Option<Instant>,
+    last_persisted_mono: Option<ClockStamp>,
     /// Coalescing channel feeding the single background `max_control_time` writer task (`[M-04]`).
     control_time_tx: watch::Sender<Option<chrono::DateTime<chrono::Utc>>>,
     /// Public key reported expired by `RegisterResponse.NodeKeyExpired` during `on_start`, kept
@@ -965,7 +965,13 @@ impl Actor for ControlRunner {
             boot_persisted_control_time: initial_ct_floor
                 .map(|f| (f, Instant::now(), ts_control::monotonic_boottime())),
             last_persisted_control_time: initial_ct_floor,
-            last_persisted_mono: initial_ct_floor.map(|_| Instant::now()),
+            last_persisted_mono: initial_ct_floor.map(|_| {
+                (
+                    chrono::DateTime::UNIX_EPOCH,
+                    Instant::now(),
+                    ts_control::monotonic_boottime(),
+                )
+            }),
             control_time_tx,
             boot_expired_key,
             self_expiry_timer: AbortOnDrop(None),
@@ -1396,8 +1402,11 @@ impl ControlClock {
         }
         let eff_local = self.effective_local_now(local_now, mono_now);
         let epoch_plus_year = ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
-        if eff_local >= epoch_plus_year {
-            self.pre_ntp_origin = None;
+        let local_trusted = eff_local >= epoch_plus_year
+            && self
+                .min_raw_floor
+                .is_none_or(|f| eff_local + chrono::TimeDelta::days(1) >= f);
+        if local_trusted {
             if control_time > eff_local + chrono::TimeDelta::days(30) {
                 tracing::warn!(%control_time, %eff_local, "ignoring far-future MapResponse.ControlTime");
                 return (false, false);
@@ -1405,13 +1414,6 @@ impl ControlClock {
         } else {
             if year > 2100 {
                 tracing::warn!(%control_time, "ignoring far-future pre-NTP MapResponse.ControlTime");
-                return (false, false);
-            }
-            if self.anchor.is_none()
-                && let Some(floor) = self.effective_floor(mono_now, boot_now, false)
-                && control_time > floor + chrono::TimeDelta::days(30)
-            {
-                tracing::warn!(%control_time, %floor, "ignoring extreme forward initial pre-NTP MapResponse.ControlTime");
                 return (false, false);
             }
             if let Some((orig_ct, orig_mono, orig_boot)) = self.pre_ntp_origin {
@@ -1430,38 +1432,74 @@ impl ControlClock {
             }
         }
         if self.anchor.is_none()
-            && eff_local >= epoch_plus_year
+            && local_trusted
             && control_time < eff_local - chrono::TimeDelta::days(30)
         {
             tracing::warn!(%control_time, %eff_local, "ignoring extreme backward initial MapResponse.ControlTime");
             return (false, false);
         }
         const MAX_BACKWARD_SKEW_MS: i64 = 10 * 60 * 1_000;
+        let is_correction_to_local = local_trusted
+            && (control_time - eff_local).abs()
+                <= chrono::TimeDelta::seconds(ts_control::MIN_CLOCK_DELTA_SECS);
         let advance_anchor = match self.anchor {
             None => true,
-            Some((prev_ct, _, prev_at, prev_boot)) => {
+            Some((prev_ct, prev_local_opt, prev_at, prev_boot)) => {
                 let elapsed = elapsed_with_boottime(mono_now, prev_at, boot_now, prev_boot);
                 let estimated = saturating_add_elapsed(prev_ct, elapsed);
                 let diff_ms = control_time
                     .timestamp_millis()
                     .saturating_sub(estimated.timestamp_millis());
                 if diff_ms < -MAX_BACKWARD_SKEW_MS {
-                    tracing::warn!(
-                        %control_time,
-                        %estimated,
-                        "ignoring backward-regressed MapResponse.ControlTime"
-                    );
-                    return (false, false);
+                    let allow_downward_reset = is_correction_to_local
+                        && prev_local_opt.is_some_and(|prev_local| {
+                            let expected_local_min = saturating_add_elapsed(prev_local, elapsed)
+                                .checked_sub_signed(chrono::TimeDelta::milliseconds(
+                                    MAX_BACKWARD_SKEW_MS,
+                                ))
+                                .unwrap_or_else(ts_control::flag_expired_peers_epoch);
+                            prev_local >= epoch_plus_year
+                                && prev_ct
+                                    > prev_local
+                                        + chrono::TimeDelta::seconds(
+                                            ts_control::MIN_CLOCK_DELTA_SECS,
+                                        )
+                                && eff_local >= expected_local_min
+                        });
+                    if !allow_downward_reset {
+                        tracing::warn!(
+                            %control_time,
+                            %estimated,
+                            "ignoring backward-regressed MapResponse.ControlTime"
+                        );
+                        return (false, false);
+                    }
+                    true
+                } else {
+                    diff_ms > 1_000
                 }
-                diff_ms > 1_000
             }
         };
-        if eff_local < epoch_plus_year && self.pre_ntp_origin.is_none() {
+        if local_trusted {
+            self.pre_ntp_origin = None;
+        } else if self.pre_ntp_origin.is_none() {
             self.pre_ntp_origin = Some((control_time, mono_now, boot_now));
         }
         let local_usable = eff_local >= ts_control::flag_expired_peers_epoch();
         if local_usable {
-            self.local_mono_anchor = Some((eff_local, mono_now));
+            let prev_mono_local = self
+                .local_mono_anchor
+                .map(|(al, at)| saturating_add_elapsed(al, mono_now.saturating_duration_since(at)));
+            let anchor_local = if eff_local
+                > control_time + chrono::TimeDelta::seconds(ts_control::MIN_CLOCK_DELTA_SECS)
+            {
+                control_time.max(prev_mono_local.unwrap_or(control_time))
+            } else {
+                eff_local
+            };
+            if anchor_local >= ts_control::flag_expired_peers_epoch() {
+                self.local_mono_anchor = Some((anchor_local, mono_now));
+            }
         }
         if advance_anchor {
             self.anchor = Some((
@@ -1491,19 +1529,21 @@ impl ControlClock {
         let eff_local = self.effective_local_now(fallback_local, mono_now);
         let base = match self.anchor {
             Some((ct, al_opt, at, ab)) => {
-                let boot_el = elapsed_with_boottime(mono_now, at, boot_now, ab);
-                if let Some(al) = al_opt
-                    && eff_local >= al
-                {
-                    let wall_el = (eff_local - al).to_std().unwrap_or(Duration::ZERO);
-                    if ct > al + chrono::TimeDelta::seconds(60) {
-                        saturating_add_elapsed(ct, boot_el).max(eff_local)
-                    } else {
-                        saturating_add_elapsed(ct, boot_el.max(wall_el))
+                let elapsed = match (boot_now, ab) {
+                    (Some(bn), Some(b0)) => bn.saturating_sub(b0),
+                    _ => {
+                        let mono_el = mono_now.saturating_duration_since(at);
+                        if let Some(al) = al_opt
+                            && eff_local >= al
+                        {
+                            let wall_el = (eff_local - al).to_std().unwrap_or(Duration::ZERO);
+                            mono_el.max(wall_el)
+                        } else {
+                            mono_el
+                        }
                     }
-                } else {
-                    saturating_add_elapsed(ct, boot_el)
-                }
+                };
+                saturating_add_elapsed(ct, elapsed)
             }
             None => eff_local,
         };
@@ -1801,7 +1841,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     let eff_local = self.control_clock.effective_local_now(local_now, mono_now);
                     let epoch_plus_year =
                         ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
-                    let capped_ct = if eff_local >= epoch_plus_year {
+                    let local_trusted = eff_local >= epoch_plus_year
+                        && self
+                            .boot_persisted_control_time
+                            .is_none_or(|(bf, _, _)| eff_local + chrono::TimeDelta::days(1) >= bf);
+                    let capped_ct = if local_trusted {
                         Some(ct.min(eff_local + chrono::TimeDelta::minutes(10)))
                     } else {
                         self.boot_persisted_control_time
@@ -1812,7 +1856,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                                         elapsed_with_boottime(
                                             mono_now, boot_mono, boot_now, boot_b0,
                                         ),
-                                    ) + chrono::TimeDelta::minutes(15),
+                                    ) + chrono::TimeDelta::minutes(10),
                                 )
                             })
                     };
@@ -1821,8 +1865,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             .checked_sub_signed(chrono::TimeDelta::seconds(600))
                             .unwrap_or(capped_ct)
                             .max(ts_control::flag_expired_peers_epoch());
-                        let mono_ok = self.last_persisted_mono.is_none_or(|prev_m| {
-                            mono_now.saturating_duration_since(prev_m) >= Duration::from_secs(60)
+                        let mono_ok = self.last_persisted_mono.is_none_or(|(_, prev_m, prev_b)| {
+                            elapsed_with_boottime(mono_now, prev_m, boot_now, prev_b)
+                                >= Duration::from_secs(60)
                         });
                         if mono_ok
                             && self.last_persisted_control_time.is_none_or(|prev| {
@@ -1830,7 +1875,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             })
                         {
                             self.last_persisted_control_time = Some(watermark);
-                            self.last_persisted_mono = Some(mono_now);
+                            self.last_persisted_mono =
+                                Some((chrono::DateTime::UNIX_EPOCH, mono_now, boot_now));
                             self.control_time_tx.send_replace(Some(watermark));
                         }
                     }

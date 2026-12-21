@@ -2940,9 +2940,11 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
         Ok(Message::CookieReply(_))
     ));
 
-    // Across 9 distinct peers sending 16 admitted forged responses each (9 * 16 = 144 >= 128),
-    // global `HandshakeLoad::under_load` trips and challenges un-cookied responses from fresh peers.
-    for idx in 10..18u32 {
+    // Across 8 distinct peers each targeting its own open `initiated_id` (`origin_id ==
+    // target_peer_id`, 8 * 16 = 128 + initial 16 = 144 >= 128), global `HandshakeLoad::under_load`
+    // trips and challenges un-cookied responses from fresh peer `PeerId(18)`.
+    let mut peer18_forged = None;
+    for idx in 10..=18u32 {
         let pid = PeerId(idx);
         let kp = NodeKeyPair::new();
         a_ep.upsert_peer(
@@ -2953,21 +2955,26 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
                 persistent_keepalive_interval: None,
             },
         );
-        let mut p_batch = Vec::with_capacity(16);
-        for _ in 0..16 {
-            p_batch.push(forged.clone());
+        let pid_init = first_initiation(&mut a_ep, pid);
+        let mut pid_forged = forged.clone();
+        pid_forged.as_mut()[8..12].copy_from_slice(&pid_init[0].as_ref()[4..8]);
+        let _ = mac_gen_for_a.write_macs(pid_forged.as_mut());
+        if idx < 18 {
+            let p_batch = vec![pid_forged; 16];
+            drop(a_ep.recv_from(Some(pid), p_batch));
+        } else {
+            peer18_forged = Some(pid_forged);
         }
-        drop(a_ep.recv_from(Some(pid), p_batch));
     }
     assert!(
         a_ep.state.loads[0].under_load(Instant::now()),
         "multi-peer admitted HandshakeResponse DH flood must trip HandshakeLoad::under_load"
     );
-    let under_load_res = a_ep.recv_from(Some(PeerId(10)), genuine_resp);
+    let under_load_res = a_ep.recv_from(Some(PeerId(18)), [peer18_forged.unwrap()]);
     assert!(under_load_res.sessions_established.is_empty());
     let ul_replies = under_load_res
         .to_peers
-        .get(&PeerId(10))
+        .get(&PeerId(18))
         .expect("under-load HandshakeResponse must emit CookieReply");
     assert_eq!(ul_replies.len(), 1);
     assert!(matches!(
@@ -3542,5 +3549,100 @@ fn post_b654850_per_origin_mac2_and_load_buckets_isolate_udp_from_authenticated_
     assert!(matches!(
         Message::try_from(replies[0].as_ref()),
         Ok(Message::HandshakeResponse(_))
+    ));
+}
+
+#[test]
+fn post_93fc38e_tunnel_rejects_self_key_and_cross_peer_handshake_response() {
+    let (a_static, b_static, c_static) =
+        (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer, c_peer) = (PeerId(1), PeerId(2), PeerId(3));
+    let psk = rand::random::<crate::config::Psk>();
+    let mut ep = Endpoint::new(a_static.clone());
+    // Self-key and zero low-order key are rejected by upsert_peer.
+    ep.upsert_peer(
+        PeerId(99),
+        PeerConfig {
+            key: a_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(!ep.peers.contains_key(&PeerId(99)));
+    ep.upsert_peer(
+        PeerId(98),
+        PeerConfig {
+            key: NodePublicKey::from([0u8; 32]),
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(!ep.peers.contains_key(&PeerId(98)));
+
+    ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(ep.peers.contains_key(&b_peer));
+    ep.upsert_peer(
+        c_peer,
+        PeerConfig {
+            key: c_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    let mut b_ep = Endpoint::new(b_static);
+    b_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk,
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    let init = first_initiation(&mut ep, b_peer);
+    let b_out = b_ep.recv_from_origin(Some(a_peer), true, init);
+    let resp = b_out.to_peers.get(&a_peer).unwrap()[0].clone();
+
+    // Rotating spoofed unauthenticated origins against B's single open `initiated_id`
+    // must NOT trip global `loads[0].under_load`.
+    let mut forged_resp = resp.clone();
+    forged_resp.as_mut()[48] ^= 0xff;
+    let mac_gen = MACSender::new(&a_static.public);
+    let _ = mac_gen.write_macs(forged_resp.as_mut());
+    for idx in 10..19u32 {
+        let pid = PeerId(idx);
+        ep.upsert_peer(
+            pid,
+            PeerConfig {
+                key: NodeKeyPair::new().public,
+                psk: rand::random::<crate::config::Psk>(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        drop(ep.recv_from_origin(Some(pid), false, vec![forged_resp.clone(); 16]));
+    }
+    assert!(!ep.state.loads[0].under_load(Instant::now()));
+
+    // Authenticated HandshakeResponse claiming peer C cannot complete peer B's handshake.
+    let bad_out = ep.recv_from_origin(Some(c_peer), true, [resp.clone()]);
+    assert!(bad_out.to_peers.is_empty());
+    assert!(!matches!(
+        ep.peers.get(&b_peer).unwrap().session,
+        SessionState::Active { .. }
+    ));
+
+    // Genuine origin peer B completes the handshake cleanly.
+    let ok_out = ep.recv_from_origin(Some(b_peer), true, [resp]);
+    drop(ok_out);
+    assert!(matches!(
+        ep.peers.get(&b_peer).unwrap().session,
+        SessionState::Active { .. }
     ));
 }

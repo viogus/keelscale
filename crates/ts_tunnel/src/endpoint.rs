@@ -1290,6 +1290,22 @@ impl Endpoint {
     /// If the [`NodePublicKey`] in the new [`PeerConfig`] collides with an existing key
     /// for a different [`PeerId`].
     pub fn upsert_peer(&mut self, id: PeerId, mut cfg: PeerConfig) -> Option<PeerConfig> {
+        let key_bytes = cfg.key.to_bytes();
+        if cfg.key == self.state.my_key.public
+            || !ts_keys::is_canonical_x25519_public(&key_bytes)
+            || !ts_keys::is_contributory_x25519_public(&key_bytes)
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &self.state.my_key.private.to_bytes(),
+                &key_bytes,
+            )
+        {
+            tracing::warn!(
+                ?id,
+                "ignoring peer upsert with self, non-canonical, or low-order node key"
+            );
+            self.remove_peer(id);
+            return None;
+        }
         // Check before touching the old peer so a collision cannot leave its indexes inconsistent.
         assert!(
             self.state
@@ -1672,6 +1688,18 @@ impl Endpoint {
         {
             return;
         }
+        if let Some(origin_id) = from
+            && origin_id != target_peer_id
+            && authenticated_origin
+        {
+            tracing::trace!(
+                ?origin_id,
+                ?target_peer_id,
+                "dropping cross-peer authenticated handshake response"
+            );
+            return;
+        }
+        let is_cross_peer = from.is_some_and(|origin_id| origin_id != target_peer_id);
         if !self.state.my_cookie.verify_macs(packet.as_bytes()) {
             tracing::trace!("dropping handshake response with an invalid mac1");
             return;
@@ -1740,10 +1768,11 @@ impl Endpoint {
                     return;
                 }
                 if !verified_mac2
-                    && !self
+                    && (!self
                         .peers
                         .get_mut(&origin_id)
                         .is_some_and(|p| p.has_bad_resp_token(false, authenticated_origin, now))
+                        || (is_cross_peer && !self.state.has_unattributed_init_token(now)))
                 {
                     let binding = cookie_binding(origin_id, authenticated_origin);
                     if !self
@@ -1787,7 +1816,9 @@ impl Endpoint {
             }
         }
 
-        self.state.loads[usize::from(authenticated_origin)].record_initiation(now);
+        if !is_cross_peer || verified_mac2 {
+            self.state.loads[usize::from(authenticated_origin)].record_initiation(now);
+        }
         *handshakes_processed += 1;
         let completed = self
             .peers
@@ -1798,6 +1829,9 @@ impl Endpoint {
                 Some(origin_id) => {
                     if let Some(origin) = self.peers.get_mut(&origin_id) {
                         origin.take_bad_resp_token(verified_mac2, authenticated_origin);
+                    }
+                    if is_cross_peer && !verified_mac2 {
+                        self.state.take_unattributed_init_token();
                     }
                 }
                 None => {

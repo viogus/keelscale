@@ -1157,7 +1157,12 @@ fn apply_tunnel_peer(
     persistent_keepalive_interval: Option<std::time::Duration>,
 ) {
     let id = ts_tunnel::PeerId(id.0);
-    if node.expired || node.unsigned_peer_api_only {
+    let key_bytes = node.node_key.to_bytes();
+    if node.expired
+        || node.unsigned_peer_api_only
+        || !ts_keys::is_canonical_x25519_public(&key_bytes)
+        || !ts_keys::is_contributory_x25519_public(&key_bytes)
+    {
         wg.remove_peer(id);
         return;
     }

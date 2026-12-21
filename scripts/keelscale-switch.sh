@@ -88,10 +88,15 @@ detect_platform() {
 
 cleanup_keel_net() {
   local iface="$1"
-  local state_dir="${KEEL_STATE_DIR:-/var/lib/keelscale}"
+  local default_state="/var/lib/keelscale"
+  if [ -f /etc/rc.common ] && [ -x /sbin/procd ]; then
+    default_state="/etc/keelscale"
+  fi
+  local state_dir="${KEEL_STATE_DIR:-$default_state}"
   if [ -x /usr/local/bin/keelscaled ] && /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
-    /usr/local/bin/keelscaled cleanup-net --tun "$iface" --state-dir "$state_dir" || true
-    return 0
+    if /usr/local/bin/keelscaled cleanup-net --tun "$iface" --state-dir "$state_dir"; then
+      return 0
+    fi
   fi
   if command -v ip >/dev/null 2>&1; then
     for p in 5267 5266 5265 5260 5245 5240; do

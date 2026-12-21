@@ -150,7 +150,7 @@ impl MagicSock {
         if self.only_tcp_443() {
             return;
         }
-        if frame.len() > Self::MAX_DISCO_FRAME_LEN {
+        if frame.len() > Self::MAX_UDP_DISCO_FRAME_LEN {
             return;
         }
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
@@ -974,6 +974,10 @@ impl MagicSock {
     ) -> Option<Arc<ts_disco_protocol::SalsaBox>> {
         if !ts_keys::is_contributory_x25519_public(&peer.to_bytes())
             || peer == self.our_disco.public_key()
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &self.our_disco.to_bytes(),
+                &peer.to_bytes(),
+            )
         {
             return None;
         }
@@ -1051,6 +1055,7 @@ impl MagicSock {
         lock(&self.relay_paths).clear();
         lock(&self.active_udp_legs).clear();
         lock(&self.connected).clear();
+        lock(&self.ping_waiters).clear();
     }
 
     pub(super) fn has_seen_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
@@ -1176,12 +1181,11 @@ impl MagicSock {
             ) {
                 return false;
             }
-        }
-        let sender_slot = {
-            use std::hash::BuildHasher as _;
-            (self.disco_src_hasher.hash_one(claimed_sender.to_bytes()) as usize) % 256
-        };
-        {
+            drop(src_buckets);
+            let sender_slot = {
+                use std::hash::BuildHasher as _;
+                (self.disco_src_hasher.hash_one(claimed_sender.to_bytes()) as usize) % 256
+            };
             let mut sender_buckets = lock(&self.udp_pre_aead_sender_buckets);
             if !Self::refill_and_take_mt(
                 &mut sender_buckets[sender_slot],
@@ -1301,14 +1305,7 @@ impl MagicSock {
             if !self.try_take_udp_pre_verifier_token(from_ip) {
                 return None;
             }
-            match self.binding_verifier.as_ref() {
-                Some(verify) => verify(&claimed_sender, None),
-                None => {
-                    self.warn_no_verifier_once();
-                    crate::metrics::metrics().disco_ping_recv_rejected.inc();
-                    false
-                }
-            }
+            self.disco_key_is_known_member(&claimed_sender)
         };
         if !allowed_pre_dh {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
@@ -1577,6 +1574,13 @@ impl MagicSock {
     ///
     /// Backs the Pong reflexive-harvest gate in [`handle_disco`](Self::handle_disco): a non-member
     /// must not be able to make us learn (and then advertise) a reflexive `src`.
+    pub(super) fn disco_key_is_known_member(&self, sender: &DiscoPublicKey) -> bool {
+        match self.member_verifier.as_ref() {
+            Some(verify) => verify(sender),
+            None => self.disco_sender_is_member(sender),
+        }
+    }
+
     pub(super) fn disco_sender_is_member(&self, sender: &DiscoPublicKey) -> bool {
         match self.binding_verifier.as_ref() {
             Some(verify) => verify(sender, None),
@@ -2027,13 +2031,21 @@ impl MagicSock {
                 if contested && self.allow_derp_peer_signal(sender, 5) {
                     let probe_tx: disco::TxId = rand::random();
                     let probe_now = Instant::now();
-                    lock(&self.paths)
-                        .entry(sender)
-                        .or_default()
-                        .note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
-                    let probe =
-                        disco::seal_ping(&self.our_disco, self.node_key(), &sender, probe_tx);
-                    if let Ok(probe_wire) = probe {
+                    let armed = {
+                        let mut paths = lock(&self.paths);
+                        if let Some(pp) = paths.get_mut(&sender)
+                            && pp.has_candidate(canon_from)
+                        {
+                            pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if armed
+                        && let Ok(probe_wire) =
+                            disco::seal_ping(&self.our_disco, self.node_key(), &sender, probe_tx)
+                    {
                         drop(
                             self.send_udp_for_peer(&sender, &probe_wire, canon_from, local_ip)
                                 .await,

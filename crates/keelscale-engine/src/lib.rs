@@ -457,6 +457,7 @@ impl Device {
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
         if let Some(peer) = self.peer_by_name(name).await?
             && !peer.expired
+            && !peer.unsigned_peer_api_only
         {
             let ip = peer.tailnet_address.ipv4.addr();
             return Ok((!ip.is_unspecified()).then_some(ip));

@@ -180,7 +180,11 @@ keelscaled_poststop()
     _sock_clean=$(keelscaled_clean_abs_path "${keelscaled_socket}") || _sock_clean=""
     _bin_clean=$(keelscaled_clean_abs_path "${keelscaled_bin}") || _bin_clean=""
     if [ -n "${_bin_clean}" ] && [ -x "${_bin_clean}" ] && [ -n "${_sock_clean}" ] && keelscaled_valid_tun "${keelscaled_tun}"; then
-        "${_bin_clean}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" 2>/dev/null || true
+        if [ -n "${_state_clean}" ] && ! keelscaled_is_shared_dir "${_state_clean}"; then
+            "${_bin_clean}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" --state-dir "${_state_clean}" 2>/dev/null || true
+        else
+            "${_bin_clean}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" 2>/dev/null || true
+        fi
     elif [ -x /sbin/ifconfig ] && keelscaled_valid_tun "${keelscaled_tun}"; then
         /sbin/ifconfig "${keelscaled_tun}" destroy 2>/dev/null || true
     fi

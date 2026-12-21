@@ -125,6 +125,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     channel: Channel,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
+    per_src_flows: Arc<crate::port_gate::PerSrcFlowLimiter>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     // The raw observer both suppresses the unmatched-SYN RST and reveals each SYN's dst port.
     let raw = channel.raw_open(true, IpProtocol::Tcp).await?;
@@ -135,9 +136,6 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     // `run_tcp_port` gets a clone; a flow holds a global permit for its lifetime (in addition to
     // the per-port cap). Bounds the per-port × MAX_PORTS multiplier (see [`MAX_GLOBAL_TCP_SPLICES`]).
     let global_inflight = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
-    let per_src_flows = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
-        crate::port_gate::MAX_FLOWS_PER_SRC,
-    ));
     let mut port_semaphores: HashMap<u16, Arc<Semaphore>> = HashMap::new();
 
     // (port, generation) channel: a per-port listener task sends its `(port, generation)` back when
@@ -265,6 +263,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     channel: Channel,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
+    per_src_flows: Arc<crate::port_gate::PerSrcFlowLimiter>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     let raw = channel.raw_open(true, IpProtocol::Udp).await?;
     tracing::debug!("udp all-port manager listening (raw datagram observer)");
@@ -273,9 +272,6 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     // analogue of the TCP manager's `global_inflight`); caps aggregate concurrent UDP flows across
     // all ports. See [`MAX_GLOBAL_UDP_FLOWS`].
     let global_flows = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
-    let per_src_flows = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
-        crate::port_gate::MAX_FLOWS_PER_SRC,
-    ));
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
@@ -403,14 +399,12 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
     dialer: Arc<D>,
     gate: PortGate,
     mut requests: OpenRequests,
+    per_src_flows: Arc<crate::port_gate::PerSrcFlowLimiter>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     use ts_netstack_smoltcp::netcore::{Error, InternalErrorKind};
 
     let global_tcp = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
     let global_udp = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
-    let per_src_flows = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
-        crate::port_gate::MAX_FLOWS_PER_SRC,
-    ));
     let mut tcp_port_semaphores: HashMap<u16, Arc<Semaphore>> = HashMap::new();
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<PortRef>();
 

@@ -255,7 +255,6 @@ impl MagicSock {
             let mut udp_bytes: i64 = 0;
             let mut hit_control = false;
 
-            let allows_direct = self.path_policy().allows_direct() && !self.only_tcp_443();
             {
                 let mut drain = batch_scratch.drain(..);
                 let mut processed = 0usize;
@@ -278,6 +277,7 @@ impl MagicSock {
                         break;
                     }
 
+                    let allows_direct = self.path_policy().allows_direct() && !self.only_tcp_443();
                     if !allows_direct {
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
@@ -663,6 +663,10 @@ impl MagicSock {
                     return Ok(None);
                 }
                 GeneveKind::WireGuard => {
+                    if self.only_tcp_443() {
+                        *last_peer = None;
+                        return Ok(None);
+                    }
                     // Attribute by (relay address, VNI): a relay endpoint is only ever
                     // confirmed for one peer, and an unrecognized pair is dropped rather than
                     // guessed at.

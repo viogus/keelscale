@@ -50,9 +50,12 @@ pub(crate) const MAX_UDP_FLOWS: usize = 512;
 const MAX_PENDING_DIALS: usize = 64;
 /// Max datagrams buffered per pending UDP flow while `dial_udp` completes.
 const MAX_PENDING_PKTS_PER_FLOW: usize = 4;
+/// Max total buffered payload bytes across all pending UDP dials on a single port (`256 KiB`).
+const MAX_PENDING_BYTES_PER_PORT: usize = 256 * 1024;
 
 /// State for one active UDP flow, keyed by `(peer, dst)`.
 struct FlowState {
+    flow_gen: u64,
     real: Arc<tokio::net::UdpSocket>,
     pump: tokio::task::AbortHandle,
     /// Last datagram in either direction, in milliseconds since the port's epoch. The reply pump
@@ -81,6 +84,7 @@ impl Drop for FlowState {
 
 struct PendingDial {
     pkts: Vec<Vec<u8>>,
+    bytes: usize,
     global_permit: Option<OwnedSemaphorePermit>,
     src_guard: Option<crate::port_gate::SrcFlowGuard>,
     task: tokio::task::AbortHandle,
@@ -89,6 +93,19 @@ struct PendingDial {
 impl Drop for PendingDial {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+struct DialAbortGuard {
+    tx: Option<tokio::sync::mpsc::Sender<DialOutcome>>,
+    key: (SocketAddr, SocketAddr),
+}
+
+impl Drop for DialAbortGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            drop(tx.try_send(DialOutcome::Failed { key: self.key }));
+        }
     }
 }
 
@@ -144,7 +161,11 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     let now_ms = move || u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut flows: HashMap<(SocketAddr, SocketAddr), FlowState> = HashMap::new();
     let mut pending_dials: HashMap<(SocketAddr, SocketAddr), PendingDial> = HashMap::new();
+    let mut pending_bytes: usize = 0;
+    let mut next_flow_gen: u64 = 1;
     let (dial_tx, mut dial_rx) = tokio::sync::mpsc::channel::<DialOutcome>(MAX_PENDING_DIALS);
+    let (evict_tx, mut evict_rx) =
+        tokio::sync::mpsc::channel::<((SocketAddr, SocketAddr), u64)>(MAX_UDP_FLOWS);
     // Reap at half the idle window so a flow lives at most ~1.5x `idle` after its last datagram.
     let mut reap = tokio::time::interval(idle / 2);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -167,7 +188,11 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                     continue;
                 }
                 if let Some(pending) = pending_dials.get_mut(&key) {
-                    if pending.pkts.len() < MAX_PENDING_PKTS_PER_FLOW {
+                    if pending.pkts.len() < MAX_PENDING_PKTS_PER_FLOW
+                        && pending_bytes.saturating_add(payload.len()) <= MAX_PENDING_BYTES_PER_PORT
+                    {
+                        pending_bytes += payload.len();
+                        pending.bytes += payload.len();
                         pending.pkts.push(payload.to_vec());
                     }
                     continue;
@@ -182,10 +207,12 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                     );
                     continue;
                 }
-                if pending_dials.len() >= MAX_PENDING_DIALS {
+                if pending_dials.len() >= MAX_PENDING_DIALS
+                    || pending_bytes.saturating_add(payload.len()) > MAX_PENDING_BYTES_PER_PORT
+                {
                     tracing::debug!(
                         %dst, %peer, max = MAX_PENDING_DIALS,
-                        "drop: at max pending udp dials"
+                        "drop: at max pending udp dials or byte cap"
                     );
                     continue;
                 }
@@ -222,6 +249,10 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 let dialer = dialer.clone();
                 let dial_tx = dial_tx.clone();
                 let task = tokio::spawn(async move {
+                    let mut abort_guard = DialAbortGuard {
+                        tx: Some(dial_tx.clone()),
+                        key,
+                    };
                     let outcome = match tokio::time::timeout(
                         UDP_DIAL_TIMEOUT,
                         dialer.dial_udp(class, dst),
@@ -238,13 +269,16 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             DialOutcome::Failed { key }
                         }
                     };
+                    abort_guard.tx = None;
                     drop(dial_tx.send(outcome).await);
                 })
                 .abort_handle();
+                pending_bytes = pending_bytes.saturating_add(payload.len());
                 pending_dials.insert(
                     key,
                     PendingDial {
                         pkts: vec![payload.to_vec()],
+                        bytes: payload.len(),
                         global_permit,
                         src_guard,
                         task,
@@ -254,27 +288,36 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
             Some(outcome) = dial_rx.recv() => {
                 match outcome {
                     DialOutcome::Failed { key } => {
-                        pending_dials.remove(&key);
+                        if let Some(removed) = pending_dials.remove(&key) {
+                            pending_bytes = pending_bytes.saturating_sub(removed.bytes);
+                        }
                     }
                     DialOutcome::Ok { key, dialed } => {
                         let Some(mut pending) = pending_dials.remove(&key) else {
                             continue;
                         };
+                        pending_bytes = pending_bytes.saturating_sub(pending.bytes);
                         let (peer, dst) = key;
+                        let flow_gen = next_flow_gen;
+                        next_flow_gen = next_flow_gen.wrapping_add(1);
                         let real = Arc::new(dialed.sock);
                         let last = Arc::new(AtomicU64::new(now_ms()));
                         let pump = spawn_reply_pump(
                             real.clone(),
                             overlay.clone(),
+                            key,
+                            flow_gen,
                             peer,
                             dialed.spoof_src,
                             last.clone(),
                             forwarded_packets.clone(),
+                            evict_tx.clone(),
                             now_ms,
                         );
                         flows.insert(
                             key,
                             FlowState {
+                                flow_gen,
                                 real: real.clone(),
                                 pump,
                                 last,
@@ -295,6 +338,11 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             }
                         }
                     }
+                }
+            }
+            Some((key, flow_gen)) = evict_rx.recv() => {
+                if flows.get(&key).is_some_and(|f| f.flow_gen == flow_gen) {
+                    flows.remove(&key);
                 }
             }
             _ = reap.tick() => {
@@ -318,19 +366,24 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
 ///
 /// A reply the overlay socket can't send (e.g. larger than its buffer) is dropped; the pump keeps
 /// running, so one oversized datagram doesn't silence the rest of the flow.
+#[allow(clippy::too_many_arguments)]
 fn spawn_reply_pump(
     real: Arc<tokio::net::UdpSocket>,
     overlay: Arc<OverlayUdpSocket>,
+    key: (SocketAddr, SocketAddr),
+    flow_gen: u64,
     peer: SocketAddr,
     spoof_src: IpAddr,
     last: Arc<AtomicU64>,
     forwarded_packets: Option<Arc<AtomicU64>>,
+    evict_tx: tokio::sync::mpsc::Sender<((SocketAddr, SocketAddr), u64)>,
     now_ms: impl Fn() -> u64 + Send + 'static,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         loop {
             if let Err(e) = real.readable().await {
                 tracing::debug!(%peer, error = %e, "udp reply recv failed");
+                let _ = evict_tx.try_send((key, flow_gen));
                 return;
             }
             let pkt = match real.try_io(tokio::io::Interest::READABLE, || {
@@ -353,8 +406,10 @@ fn spawn_reply_pump(
             }) {
                 Ok(pkt) => pkt,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     tracing::debug!(%peer, error = %e, "udp reply recv failed");
+                    let _ = evict_tx.try_send((key, flow_gen));
                     return;
                 }
             };
@@ -380,5 +435,18 @@ mod tests {
         assert_eq!(udp_idle(53), Duration::from_secs(30));
         assert_eq!(udp_idle(443), Duration::from_secs(120));
         assert_eq!(udp_idle(3478), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn post_93fc38e_udp_pending_byte_cap_and_abort_guard() {
+        assert_eq!(MAX_PENDING_BYTES_PER_PORT, 256 * 1024);
+        let lim = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(2));
+        let src: IpAddr = "100.64.0.7".parse().unwrap();
+        let g1 = lim.try_acquire(src).expect("slot 1");
+        let g2 = lim.try_acquire(src).expect("slot 2");
+        assert!(lim.try_acquire(src).is_none());
+        drop(g1);
+        let _g3 = lim.try_acquire(src).expect("slot freed after drop");
+        drop(g2);
     }
 }

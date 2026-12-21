@@ -1990,6 +1990,17 @@ impl Actor for DirectManager {
             }
             verify_binding(&verifier_db, &observed_tx, disco, claimed_node_key)
         });
+        let member_db = peer_db.clone();
+        let member_live = live_self_node_seen.clone();
+        let member_verifier: ts_magicsock::MemberVerifier = Arc::new(move |disco| {
+            if !member_live.load(Ordering::Acquire) {
+                return false;
+            }
+            let db = poisoned_read(&member_db);
+            db.as_ref()
+                .and_then(|db| db.peer_by_known_disco_key(disco))
+                .is_some_and(|(_, node, _)| !node.expired && !node.unsigned_peer_api_only)
+        });
 
         // The one netmap fact the inbound `CallMeMaybeVia` gate needs: the sending peer's
         // `Node.Cap`. `MagicSock` holds no netmap, so it cannot evaluate Go's
@@ -2031,6 +2042,7 @@ impl Actor for DirectManager {
             Ok(sock) => Arc::new(
                 sock.with_enable_ipv6(env.enable_ipv6)
                     .with_binding_verifier(binding_verifier)
+                    .with_member_verifier(member_verifier)
                     .with_peer_cap_version(peer_cap_version)
                     .with_relay_alloc_authorizer(relay_alloc_authorizer),
             ),
@@ -2375,6 +2387,7 @@ fn apply_self_node_knobs(
     }
 
     if let Some(sock) = sock {
+        sock.set_silent_disco(self_node.silent_disco());
         sock.set_only_tcp_443(self_node.only_tcp_443());
     }
 }
@@ -2418,6 +2431,7 @@ impl Message<Arc<PeerState>> for DirectManager {
         #[cfg(feature = "portmapper")]
         if live_self
             && !had_peers
+            && !self.sock.as_ref().is_some_and(|s| s.only_tcp_443())
             && stun_probe_should_run(&self.peer_db)
             && let Some(pm) = &self.portmap
         {

@@ -173,6 +173,10 @@ pub trait HostNet: Send + Sync {
     fn has_active_exit_killswitch(&mut self) -> bool {
         false
     }
+
+    /// Supply a candidate TUN interface name hint so a fresh `HostNet` handle can probe/adopt
+    /// custom `--tun` interface `/1` exit routes (e.g. FreeBSD crash/standby recovery).
+    fn adopt_exit_killswitch_hint(&mut self, _if_name: &str) {}
 }
 
 /// The tailnet's CGNAT range `100.64.0.0/10` (Go `tsaddr.CGNATRange`).

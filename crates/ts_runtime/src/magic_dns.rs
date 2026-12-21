@@ -508,6 +508,12 @@ fn is_blocked_unrouted_overlay_v4(
         if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
             return true;
         }
+        if accept_routes
+            && (ip.is_private() || ip.is_link_local())
+            && !local_subnets_v4.iter().any(|net| net.contains(&ip))
+        {
+            return true;
+        }
         return !recursive && !local_subnets_v4.iter().any(|net| net.contains(&ip));
     };
     if live_overlay_routed_by_peers_v4(peers, accept_routes, ip) {
@@ -1056,6 +1062,7 @@ fn decide_inner(
             rd,
             use_host_fallbacks,
             honor_local_accept_dns,
+            is_peerapi,
         ));
     }
 
@@ -1078,6 +1085,7 @@ fn decide_inner(
                 rd,
                 use_host_fallbacks,
                 honor_local_accept_dns,
+                is_peerapi,
             ),
         },
         QType::Aaaa => match serve_local_overlay
@@ -1108,6 +1116,7 @@ fn decide_inner(
                 rd,
                 use_host_fallbacks,
                 honor_local_accept_dns,
+                is_peerapi,
             ),
         },
         QType::Ptr => match q.name.ptr_to_ipv4() {
@@ -1134,6 +1143,7 @@ fn decide_inner(
                         rd,
                         use_host_fallbacks,
                         honor_local_accept_dns,
+                        is_peerapi,
                     ),
                 }
             }
@@ -1153,6 +1163,7 @@ fn decide_inner(
                 rd,
                 use_host_fallbacks,
                 honor_local_accept_dns,
+                is_peerapi,
             ),
         },
         // Anything else (TXT, SRV, MX, HTTPS/SVCB, CNAME, ...): we hold no authoritative record of
@@ -1170,6 +1181,7 @@ fn decide_inner(
             rd,
             use_host_fallbacks,
             honor_local_accept_dns,
+            is_peerapi,
         ),
     })
 }
@@ -1202,6 +1214,7 @@ fn forward_or_nxdomain(
     rd: bool,
     use_host_fallbacks: bool,
     honor_local_accept_dns: bool,
+    is_peerapi: bool,
 ) -> Decision {
     // NXDOMAIN for authoritative-absent names; SERVFAIL for an off-tailnet name we can't forward.
     // An authoritative NXDOMAIN carries the zone's SOA so a downstream cache bounds how long it
@@ -1233,25 +1246,34 @@ fn forward_or_nxdomain(
     let can_delegate_to_exit_doh =
         honor_local_accept_dns && matches!(recursive_plan(view, Vec::new()), RecursivePlan::Doh(_));
 
-    let (resolvers, recursive) = match view.route_for(canon, use_host_fallbacks) {
-        Upstreams::Route(resolvers) => (resolvers, false),
-        Upstreams::Recursive(resolvers) => (resolvers, true),
-        // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
-        // Go's `localDomains` *is* this route set, so the route's own suffix names the zone.
-        Upstreams::Block => return Decision::Reply(nxdomain(canon)),
-        // When an exit node exposes peerAPI DoH, recursive queries delegate over the overlay even
-        // when control pushed no tailnet resolvers and no local IPv4 fallback exists (`[H-12]`).
-        Upstreams::None if can_delegate_to_exit_doh => {
-            return Decision::Forward {
-                upstreams: Vec::new(),
-                query: buf.to_vec(),
-                servfail,
-                recursive: true,
-            };
+    let (resolvers, recursive) = if is_peerapi {
+        // PeerAPI DoH serves off-tailnet exit recursion only; never route through internal
+        // split-DNS `view.cfg.routes` (`RT3 #4/#5`).
+        if view.cfg.fallback_resolvers.is_empty() {
+            return Decision::Reply(servfail);
         }
-        // No route and no resolver: an off-tailnet name we have nowhere to forward — SERVFAIL, not
-        // a cacheable non-existence (Go forwarder.go:1207).
-        Upstreams::None => return Decision::Reply(servfail),
+        (view.cfg.fallback_resolvers.as_slice(), true)
+    } else {
+        match view.route_for(canon, use_host_fallbacks) {
+            Upstreams::Route(resolvers) => (resolvers, false),
+            Upstreams::Recursive(resolvers) => (resolvers, true),
+            // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
+            // Go's `localDomains` *is* this route set, so the route's own suffix names the zone.
+            Upstreams::Block => return Decision::Reply(nxdomain(canon)),
+            // When an exit node exposes peerAPI DoH, recursive queries delegate over the overlay even
+            // when control pushed no tailnet resolvers and no local IPv4 fallback exists (`[H-12]`).
+            Upstreams::None if can_delegate_to_exit_doh => {
+                return Decision::Forward {
+                    upstreams: Vec::new(),
+                    query: buf.to_vec(),
+                    servfail,
+                    recursive: true,
+                };
+            }
+            // No route and no resolver: an off-tailnet name we have nowhere to forward — SERVFAIL, not
+            // a cacheable non-existence (Go forwarder.go:1207).
+            Upstreams::None => return Decision::Reply(servfail),
+        }
     };
 
     let self_v4 = view
@@ -1336,6 +1358,7 @@ fn forward_or_nodata(
     rd: bool,
     use_host_fallbacks: bool,
     honor_local_accept_dns: bool,
+    is_peerapi: bool,
 ) -> Decision {
     // Authoritative tailnet name. For most unsupported types we answer NODATA (empty NOERROR) — the
     // name exists, we just hold no record of that type. But a small set of types Go's resolver
@@ -1390,6 +1413,7 @@ fn forward_or_nodata(
         rd,
         use_host_fallbacks,
         honor_local_accept_dns,
+        is_peerapi,
     )
 }
 

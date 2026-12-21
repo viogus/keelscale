@@ -104,6 +104,14 @@ if [ -x /etc/init.d/keelscaled ]; then
   /etc/init.d/keelscaled stop 2>/dev/null || true
   /etc/init.d/keelscaled disable 2>/dev/null || true
 fi
+_i=0
+while pidof keelscaled >/dev/null 2>&1 && [ "$$_i" -lt 5 ]; do
+  sleep 1
+  _i=$$((_i + 1))
+done
+if [ -x /usr/local/bin/keelscaled ]; then
+  /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
+fi
 exit 0
 endef
 

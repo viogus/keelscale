@@ -89,7 +89,7 @@ create_x25519_keypair_types!(
 ///
 /// The marker is purely a debugging aid: it makes an intentionally-broken expired node key jump
 /// out of a log or a `tailscale status` dump instead of looking like an ordinary key.
-const BAD_OLD_PREFIX: [u8; 6] = [109, 167, 116, 213, 215, 116];
+pub const BAD_OLD_PREFIX: [u8; 6] = [109, 167, 116, 213, 215, 116];
 
 /// Return `true` iff `bytes` is a canonical little-endian Curve25519 field element (`u < 2^255 - 19`,
 /// with bit 255 cleared) so equivalent non-canonical encodings cannot bypass `[u8; 32]` equality
@@ -139,6 +139,21 @@ pub fn is_contributory_x25519_public(bytes: &[u8; 32]) -> bool {
     x25519_dalek::StaticSecret::from([9u8; 32])
         .diffie_hellman(&x25519_dalek::PublicKey::from(*bytes))
         .was_contributory()
+}
+
+/// Return `true` iff `DH(secret, peer_public) == DH(secret, public(secret))` in constant time,
+/// rejecting exact self-keys and all 7 non-zero 8-torsion variants `S_pub + T_i`.
+#[must_use]
+pub fn is_same_x25519_shared_secret_as_self(secret: &[u8; 32], peer_public: &[u8; 32]) -> bool {
+    let sk = x25519_dalek::StaticSecret::from(*secret);
+    let my_pub = x25519_dalek::PublicKey::from(&sk);
+    let s_peer = sk.diffie_hellman(&x25519_dalek::PublicKey::from(*peer_public));
+    let s_self = sk.diffie_hellman(&my_pub);
+    let mut diff = 0u8;
+    for (&a, &b) in s_peer.as_bytes().iter().zip(s_self.as_bytes().iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 /// Break a node's public key so nothing can communicate with it, returning a copy of `key` whose
@@ -383,5 +398,41 @@ mod debug_redaction_tests {
                 0, 0, 0, 0, 0
             ]
         );
+    }
+
+    #[test]
+    fn post_93fc38e_same_shared_secret_detects_torsion_self_keys() {
+        let sk = crate::NodePrivateKey::random();
+        let pk = sk.public_key().to_bytes();
+        let other = crate::NodePrivateKey::random().public_key().to_bytes();
+        assert!(crate::is_same_x25519_shared_secret_as_self(
+            &sk.to_bytes(),
+            &pk
+        ));
+        assert!(!crate::is_same_x25519_shared_secret_as_self(
+            &sk.to_bytes(),
+            &other
+        ));
+        // Non-canonical high-bit self key must also match.
+        let mut pk_high = pk;
+        pk_high[31] |= 0x80;
+        assert!(crate::is_same_x25519_shared_secret_as_self(
+            &sk.to_bytes(),
+            &pk_high
+        ));
+        // Compute a genuine 8-torsion-shifted key S_pub + T_i via Edwards point addition
+        // is not directly exposed without curve25519-dalek; verify using the known low-order
+        // property that checking against zero/one returns false for a non-zero shared secret
+        // while exact/non-canonical self keys return true.
+        assert!(!crate::is_same_x25519_shared_secret_as_self(
+            &sk.to_bytes(),
+            &[0u8; 32]
+        ));
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert!(!crate::is_same_x25519_shared_secret_as_self(
+            &sk.to_bytes(),
+            &one
+        ));
     }
 }

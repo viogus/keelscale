@@ -1122,22 +1122,43 @@ impl FreeBsdHostNet {
             }
         }
 
+        let mut first_del_err: Option<HostNetError> = None;
         let mut next_v4 = desired_v4.to_vec();
         for &entry in &self.installed_routes_v4 {
             let keep_or_upgraded = same_if && desired_v4.iter().any(|d| d.net == entry.net);
-            if !keep_or_upgraded
-                && !route_delete_succeeded_or_absent(run_v4("delete", &rm_if, entry))
-            {
-                next_v4.push(entry);
+            if !keep_or_upgraded {
+                let res = run_v4("delete", &rm_if, entry);
+                if !route_delete_succeeded_or_absent(
+                    res.as_ref()
+                        .copied()
+                        .map_err(|e| HostNetError::Route(e.to_string())),
+                ) {
+                    if let Err(err) = res
+                        && first_del_err.is_none()
+                    {
+                        first_del_err = Some(err);
+                    }
+                    next_v4.push(entry);
+                }
             }
         }
         let mut next_v6 = desired_v6.to_vec();
         for &entry in &self.installed_routes_v6 {
             let keep_or_upgraded = same_if && desired_v6.iter().any(|d| d.net == entry.net);
-            if !keep_or_upgraded
-                && !route_delete_succeeded_or_absent(run_v6("delete", &rm_if, entry))
-            {
-                next_v6.push(entry);
+            if !keep_or_upgraded {
+                let res = run_v6("delete", &rm_if, entry);
+                if !route_delete_succeeded_or_absent(
+                    res.as_ref()
+                        .copied()
+                        .map_err(|e| HostNetError::Route(e.to_string())),
+                ) {
+                    if let Err(err) = res
+                        && first_del_err.is_none()
+                    {
+                        first_del_err = Some(err);
+                    }
+                    next_v6.push(entry);
+                }
             }
         }
 
@@ -1145,6 +1166,9 @@ impl FreeBsdHostNet {
         self.installed_routes_v6 = next_v6;
         self.if_name.clear();
         self.if_name.push_str(if_name);
+        if let Some(err) = first_del_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -1378,6 +1402,12 @@ impl HostNet for FreeBsdHostNet {
 
     fn dns_backend_active(&self) -> bool {
         self.resolvconf_if.is_some() || self.resolvconf_handled
+    }
+
+    fn adopt_exit_killswitch_hint(&mut self, if_name: &str) {
+        if self.if_name.is_empty() && valid_if_name(if_name) {
+            self.if_name.push_str(if_name);
+        }
     }
 
     fn has_active_exit_killswitch(&mut self) -> bool {
@@ -1905,5 +1935,46 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn post_93fc38e_freebsd_route_delete_error_propagates_and_custom_tun_hint() {
+        let mut host = FreeBsdHostNet::new();
+        host.adopt_exit_killswitch_hint("keelcustom0");
+        assert_eq!(host.if_name, "keelcustom0");
+
+        let r4 = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        };
+        host.installed_routes_v4.push(r4);
+        let err = host
+            .reconcile_routes_with(
+                "keelcustom0",
+                &[],
+                &[],
+                |op, _, _| {
+                    if op == "delete" {
+                        Err(HostNetError::Route("permission denied".to_owned()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("permission denied"));
+        assert_eq!(host.installed_routes_v4, vec![r4]);
+
+        // "not in table" is treated as already removed and succeeds cleanly.
+        host.reconcile_routes_with(
+            "keelcustom0",
+            &[],
+            &[],
+            |_, _, _| Err(HostNetError::Route("not in table".to_owned())),
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(host.installed_routes_v4.is_empty());
     }
 }

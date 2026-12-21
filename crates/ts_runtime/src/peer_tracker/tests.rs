@@ -2540,3 +2540,67 @@ fn post_b654850_peer_db_cross_field_name_rehome_and_control_idx_tiers() {
     db.upsert(&d_uns);
     assert_eq!(db.get(&88i64).unwrap().0, id_exp);
 }
+
+#[tokio::test]
+async fn post_93fc38e_zero_peer_live_map_and_tsmp_disco_conflict_guard() {
+    use crate::actor::Spawn as _;
+
+    struct Tap(Arc<std::sync::Mutex<Vec<(bool, usize)>>>);
+    impl Actor for Tap {
+        type Args = Arc<std::sync::Mutex<Vec<(bool, usize)>>>;
+        type Error = Error;
+        async fn on_start(a: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(a))
+        }
+    }
+    impl Message<Arc<PeerState>> for Tap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _c: &mut Context<Self, Self::Reply>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((m.from_cache, m.peers.peers().len()));
+        }
+    }
+
+    let env = test_env();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tap = Tap::spawn(seen.clone());
+    let tracker = PeerTracker::spawn(env.clone());
+    env.subscribe::<Arc<PeerState>>(&tap).await.unwrap();
+    drop(tracker.ask(AllPeers).await.unwrap());
+
+    let cached_peer = peer_node("cached-only", [0x31u8; 32]);
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![cached_peer])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 1).await;
+
+    // A 0-peer live `Full(vec![])` `new_map_session` must publish `from_cache = false` and evict cached peers.
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        new_map_session: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(Vec::new())),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 0).await;
+    assert_eq!(*seen.lock().unwrap(), vec![(true, 1), (false, 0)]);
+
+    // Control-learned disco key conflict guard: live signed peer with disco key evicts stale unsigned holder.
+    let shared_dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut unsigned_p = peer_node("unsigned-holder", [0x32u8; 32]);
+    unsigned_p.unsigned_peer_api_only = true;
+    unsigned_p.disco_key = Some(shared_dk);
+    let mut live_p = peer_node("signed-owner", [0x33u8; 32]);
+    live_p.disco_key = Some(shared_dk);
+    let mut db = PeerDb::default();
+    let _u = db.upsert(&unsigned_p);
+    let live_id = db.upsert(&live_p);
+    assert_eq!(db.get(&shared_dk).unwrap().0, live_id);
+}

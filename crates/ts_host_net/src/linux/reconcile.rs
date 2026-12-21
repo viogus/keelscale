@@ -2262,40 +2262,53 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
     }
 
     pub(crate) fn has_active_exit_killswitch(&mut self) -> bool {
-        if self.exit_killswitch_armed {
-            return true;
-        }
+        let mut active = self.exit_killswitch_armed;
+        let mut check_v6 = true;
         for family in [IpFamily::V4, IpFamily::V6] {
-            if family == IpFamily::V6 && !self.probe.kernel_ipv6_enabled() {
+            if family == IpFamily::V6 && (!check_v6 || !self.probe.kernel_ipv6_enabled()) {
                 continue;
             }
             let rules = match self.backend.list_rules(family) {
                 Ok(RuleDump::Supported(rules)) => rules,
-                Ok(RuleDump::Unsupported) => continue,
-                Err(_) => return true,
+                Ok(RuleDump::Unsupported) => {
+                    if family == IpFamily::V6 {
+                        check_v6 = false;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    active = true;
+                    continue;
+                }
             };
             let [s5267, _, s5265, _, _, _] = ordered_rule_specs(family);
-            if rules.iter().any(|r| r.matches(&s5267)) {
-                return true;
-            }
-            if rules.iter().any(|r| r.matches(&s5265)) {
-                let has_exit_slash1 =
-                    match self.backend.list_table_routes(family, KEEL_ROUTE_TABLE_ID) {
-                        Ok(routes) => routes.iter().any(|r| {
-                            r.dst_len == 1
-                                && matches!(
-                                    dumped_route_action(r),
-                                    Some(RouteAction::Blackhole | RouteAction::Unicast { .. })
-                                )
-                        }),
-                        Err(_) => true,
-                    };
-                if has_exit_slash1 {
-                    return true;
+            let family_active = if rules.iter().any(|r| r.matches(&s5267)) {
+                true
+            } else if rules.iter().any(|r| r.matches(&s5265)) {
+                match self.backend.list_table_routes(family, KEEL_ROUTE_TABLE_ID) {
+                    Ok(routes) => routes.iter().any(|r| {
+                        r.dst_len == 1
+                            && matches!(
+                                dumped_route_action(r),
+                                Some(RouteAction::Blackhole | RouteAction::Unicast { .. })
+                            )
+                    }),
+                    Err(_) => true,
+                }
+            } else {
+                false
+            };
+            if family_active {
+                active = true;
+                self.table_initialized = true;
+                self.exit_killswitch_armed = true;
+                match family {
+                    IpFamily::V4 => self.rules_v4_installed = true,
+                    IpFamily::V6 => self.rules_v6_installed = true,
                 }
             }
         }
-        false
+        active
     }
 }
 

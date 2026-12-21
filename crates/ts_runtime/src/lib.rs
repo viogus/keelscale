@@ -417,9 +417,11 @@ impl Runtime {
         // When no forwarding is active (ordinary VPS nodes or non-SNAT TUN subnet routers), it
         // stays dormant with zero `smoltcp` allocations until `UpdateRoutes` activates forwarding
         // or a TUN-mode consumer requests the overlay channel via `LazyForwarderChannel`.
+        let mut fwd_netstack_config = netstack_config.clone();
+        fwd_netstack_config.udp_buffer_size = fwd_netstack_config.udp_buffer_size.max(65_536);
         let forwarder = ForwarderActor::spawn((
             env.clone(),
-            netstack_config.clone(),
+            fwd_netstack_config,
             forwarder_up,
             forwarder_down,
             is_tun_mode,

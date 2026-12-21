@@ -8794,3 +8794,47 @@ async fn post_b654850_only_tcp_443_blocks_ping_now_sender_buckets_and_self_key()
         .unwrap();
     assert!(res.is_none());
 }
+
+#[tokio::test]
+async fn post_93fc38e_known_ip_exempt_from_sender_bucket_and_member_verifier_readonly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let our_disco = DiscoPrivateKey::random();
+    let peer_a = DiscoPrivateKey::random().public_key();
+    let bind_calls = Arc::new(AtomicUsize::new(0));
+    let member_calls = Arc::new(AtomicUsize::new(0));
+    let bc = Arc::clone(&bind_calls);
+    let mc = Arc::clone(&member_calls);
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([8u8; 32]),
+    )
+    .await
+    .unwrap()
+    .with_binding_verifier(Arc::new(move |_, _| {
+        bc.fetch_add(1, Ordering::SeqCst);
+        true
+    }))
+    .with_member_verifier(Arc::new(move |dk| {
+        mc.fetch_add(1, Ordering::SeqCst);
+        *dk == peer_a
+    }));
+
+    assert!(sock.disco_key_is_known_member(&peer_a));
+    assert_eq!(member_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bind_calls.load(Ordering::SeqCst), 0);
+
+    // `only_tcp_443` clears pending `ping_waiters` and drops `note_shared_sent`.
+    let ep: SocketAddr = "198.51.100.7:41641".parse().unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    sock.ping_waiters
+        .lock()
+        .unwrap()
+        .insert([9u8; 12], (ep, tx));
+    sock.set_only_tcp_443(true);
+    assert!(sock.ping_waiters.lock().unwrap().is_empty());
+    let shared_sock = sock.sock.borrow().clone().expect("bound udp sock");
+    sock.note_shared_sent(ep, 64, &shared_sock);
+    assert_eq!(sock.connected.lock().unwrap().counted(ep), Some(0));
+}

@@ -107,6 +107,7 @@ struct ClientSlot {
     ctrl_bucket: TokenBucket,
     answer_ctrl_bucket: TokenBucket,
     pre_aead_bucket: TokenBucket,
+    unbound_pre_aead_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
 
@@ -129,6 +130,7 @@ impl ClientSlot {
                 SLOT_PRE_AEAD_REFILL_PER_SEC,
                 now,
             ),
+            unbound_pre_aead_bucket: TokenBucket::new(1_024, 512, now),
             recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
         }
     }
@@ -197,9 +199,19 @@ impl TokenBucket {
 struct RelaySession {
     created_lamport: u64,
     slots: [ClientSlot; 2],
-    unbound_pre_aead_bucket: TokenBucket,
     steady_state_lifetime: Duration,
     expires_at: Instant,
+}
+
+fn sanitize_rx_local_ip(bound_ip: IpAddr, rx_local_ip: Option<IpAddr>) -> Option<IpAddr> {
+    let ip = rx_local_ip?.to_canonical();
+    if !crate::pktinfo::usable_local_ip(ip) || crate::local_addrs::is_tailscale_ip(ip) {
+        return None;
+    }
+    if !bound_ip.to_canonical().is_loopback() && ip.is_loopback() {
+        return None;
+    }
+    Some(ip)
 }
 
 impl RelaySession {
@@ -577,6 +589,14 @@ impl UdpRelayServerInner {
             || b == our_pub
             || !ts_keys::is_contributory_x25519_public(&a.to_bytes())
             || !ts_keys::is_contributory_x25519_public(&b.to_bytes())
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &self.our_disco.to_bytes(),
+                &a.to_bytes(),
+            )
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &self.our_disco.to_bytes(),
+                &b.to_bytes(),
+            )
         {
             return None;
         }
@@ -700,7 +720,6 @@ impl UdpRelayServerInner {
         let session = RelaySession {
             created_lamport: lamport_id,
             slots: [ClientSlot::new(a, b, now), ClientSlot::new(b, a, now)],
-            unbound_pre_aead_bucket: TokenBucket::new(1_024, 512, now),
             steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
             expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
         };
@@ -819,7 +838,7 @@ impl UdpRelayServerInner {
                 Ok((n, raw_from, local_ip)) => {
                     errors = 0;
                     let from = canonical_socket_addr(raw_from);
-                    let local_ip = local_ip.map(|ip| ip.to_canonical());
+                    let local_ip = sanitize_rx_local_ip(self.bound_addr.ip(), local_ip);
                     self.handle_datagram(&mut buf[..n], from, local_ip).await;
                 }
                 Err(e) => {
@@ -911,6 +930,10 @@ impl UdpRelayServerInner {
         };
         if claimed_sender == self.our_disco.public_key()
             || !ts_keys::is_contributory_x25519_public(&claimed_sender.to_bytes())
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &self.our_disco.to_bytes(),
+                &claimed_sender.to_bytes(),
+            )
         {
             return;
         }
@@ -944,10 +967,14 @@ impl UdpRelayServerInner {
                 }
             } else {
                 let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
-                if !sess.unbound_pre_aead_bucket.try_take(now) {
+                if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                     return;
                 }
-                if !st.src_pre_aead_buckets[src_idx].try_take(now) {
+                if !st
+                    .sessions_by_vni
+                    .get_mut(&vni)
+                    .is_some_and(|s| s.slots[slot_idx].unbound_pre_aead_bucket.try_take(now))
+                {
                     return;
                 }
             }
@@ -1187,6 +1214,7 @@ impl UdpRelayServerInner {
             };
             if let Some(lip) = rx_local_ip
                 && let Some(ref mut b) = sess.slots[src_idx].bound
+                && b.local_ip.is_none()
             {
                 b.local_ip = Some(lip);
             }
@@ -2346,5 +2374,44 @@ mod tests {
             "0x06 answer must remain isolated from 0x04 ctrl buckets"
         );
         srv.shutdown().await;
+    }
+
+    #[test]
+    fn post_93fc38e_relay_server_per_slot_bucket_and_rx_local_ip_sanitization() {
+        let now = Instant::now();
+        let a = DiscoPrivateKey::random().public_key();
+        let b = DiscoPrivateKey::random().public_key();
+        let mut s1 = ClientSlot::new(a, b, now);
+        let mut s2 = ClientSlot::new(b, a, now);
+        while s1.unbound_pre_aead_bucket.try_take(now) {}
+        assert!(!s1.unbound_pre_aead_bucket.try_take(now));
+        assert!(s2.unbound_pre_aead_bucket.try_take(now));
+
+        let public_bind: IpAddr = "198.51.100.1".parse().unwrap();
+        let loop_bind: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            sanitize_rx_local_ip(public_bind, Some("127.0.0.1".parse().unwrap())),
+            None
+        );
+        assert_eq!(
+            sanitize_rx_local_ip(public_bind, Some("0.0.0.0".parse().unwrap())),
+            None
+        );
+        assert_eq!(
+            sanitize_rx_local_ip(public_bind, Some("224.0.0.1".parse().unwrap())),
+            None
+        );
+        assert_eq!(
+            sanitize_rx_local_ip(public_bind, Some("100.64.0.5".parse().unwrap())),
+            None
+        );
+        assert_eq!(
+            sanitize_rx_local_ip(public_bind, Some("198.51.100.2".parse().unwrap())),
+            Some("198.51.100.2".parse().unwrap())
+        );
+        assert_eq!(
+            sanitize_rx_local_ip(loop_bind, Some("127.0.0.1".parse().unwrap())),
+            Some("127.0.0.1".parse().unwrap())
+        );
     }
 }

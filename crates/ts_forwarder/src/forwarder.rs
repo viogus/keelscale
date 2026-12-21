@@ -164,13 +164,17 @@ impl<D: RealDialer> Forwarder<D> {
     /// propagating its error.
     pub async fn run(self) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
         let mut tasks = tokio::task::JoinSet::new();
+        let shared_per_src = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
+            crate::port_gate::MAX_FLOWS_PER_SRC,
+        ));
 
         if let Some((gate, requests)) = self.gated {
             let channel = self.channel.clone();
             let routes = self.routes_rx.clone();
             let dialer = self.dialer.clone();
+            let per_src = Arc::clone(&shared_per_src);
             tasks.spawn(async move {
-                run_gated_all_ports(channel, routes, dialer, gate, requests).await
+                run_gated_all_ports(channel, routes, dialer, gate, requests, per_src).await
             });
         }
 
@@ -180,12 +184,19 @@ impl<D: RealDialer> Forwarder<D> {
                     let channel = self.channel.clone();
                     let routes = self.routes_rx.clone();
                     let dialer = self.dialer.clone();
-                    // Explicit-port mode: no global cap. The port set is operator-configured and
-                    // bounded, so the per-port caps suffice; a global cap could wrongly throttle a
-                    // legitimately busy multi-port config. (All-port mode passes `Some(..)`.)
+                    let per_src = Arc::clone(&shared_per_src);
                     tasks.spawn(async move {
                         run_tcp_port(
-                            channel, port, routes, dialer, None, None, None, None, None, None,
+                            channel,
+                            port,
+                            routes,
+                            dialer,
+                            None,
+                            None,
+                            Some(per_src),
+                            None,
+                            None,
+                            None,
                         )
                         .await
                     });
@@ -195,7 +206,10 @@ impl<D: RealDialer> Forwarder<D> {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
                 let dialer = self.dialer.clone();
-                tasks.spawn(async move { run_tcp_all_ports(channel, routes, dialer).await });
+                let per_src = Arc::clone(&shared_per_src);
+                tasks.spawn(
+                    async move { run_tcp_all_ports(channel, routes, dialer, per_src).await },
+                );
             }
         }
 
@@ -205,11 +219,20 @@ impl<D: RealDialer> Forwarder<D> {
                     let channel = self.channel.clone();
                     let routes = self.routes_rx.clone();
                     let dialer = self.dialer.clone();
-                    // Explicit-port mode: no global cap (bounded, operator-chosen port set; the
-                    // per-port caps suffice). All-port mode passes `Some(..)`.
+                    let per_src = Arc::clone(&shared_per_src);
                     tasks.spawn(async move {
-                        run_udp_port(channel, port, routes, dialer, None, None, None, None, None)
-                            .await
+                        run_udp_port(
+                            channel,
+                            port,
+                            routes,
+                            dialer,
+                            None,
+                            Some(per_src),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
                     });
                 }
             }
@@ -217,7 +240,10 @@ impl<D: RealDialer> Forwarder<D> {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
                 let dialer = self.dialer.clone();
-                tasks.spawn(async move { run_udp_all_ports(channel, routes, dialer).await });
+                let per_src = Arc::clone(&shared_per_src);
+                tasks.spawn(
+                    async move { run_udp_all_ports(channel, routes, dialer, per_src).await },
+                );
             }
         }
 

@@ -6305,3 +6305,32 @@ fn post_b654850_has_active_exit_killswitch_ignores_non_exit_subnets_and_detects_
     }
     assert!(core2.has_active_exit_killswitch());
 }
+
+#[test]
+fn post_93fc38e_linux_fresh_handle_adopts_and_tears_down_killswitch() {
+    let b = FakeBackend::with_iface("keel0", 5);
+    {
+        let mut bk = b.clone();
+        let [_, _, s5265, _, _, _] = ordered_rule_specs(IpFamily::V4);
+        bk.rule_add(&s5265).unwrap();
+        bk.route_replace(
+            KEEL_ROUTE_TABLE_ID,
+            IpPrefix::V4(crate::IPV4_LOW_HALF),
+            RouteAction::Blackhole,
+        )
+        .unwrap();
+    }
+    let mut core = LinuxHostNetCore::new(
+        b.clone(),
+        StaticProbe {
+            kernel_v6: false,
+            iface_v6: false,
+        },
+    );
+    assert!(core.has_active_exit_killswitch());
+    assert!(core.exit_killswitch_armed);
+    assert!(core.rules_v4_installed);
+    assert!(core.table_initialized);
+    core.teardown_routes();
+    assert!(!core.has_active_exit_killswitch());
+}

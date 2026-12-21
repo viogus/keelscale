@@ -176,7 +176,15 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
             tracing::error!(error = %err, "arming boot exit-node standby kill-switch failed");
         }
     } else {
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+        let active = ctx
+            .exit_guard
+            .has_active_killswitch_for(ctx.args.tun_name.as_deref());
+        crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
+            &ctx.args,
+            if active { Some(&boot_prefs) } else { None },
+            active,
+            boot_prefs.accept_dns,
+        );
     }
 
     let (listener, sock_inode) =
@@ -185,7 +193,7 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
             Err(err) => {
                 if !ctx
                     .exit_guard
-                    .teardown_and_probe_active(ctx.args.tun_name.is_some())
+                    .teardown_and_probe_active(ctx.args.tun_name.as_deref())
                 {
                     crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
                 }
@@ -1489,8 +1497,16 @@ async fn start_or_replace_device_with_prefs(
         && let Some(ref sb) = transition_standby
     {
         crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)?;
-    } else {
-        ctx.exit_guard.teardown();
+    } else if transition_standby.is_none() {
+        let active = ctx
+            .exit_guard
+            .teardown_and_probe_active(ctx.args.tun_name.as_deref());
+        crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
+            &ctx.args,
+            active.then_some(&prefs),
+            active,
+            prefs.accept_dns,
+        );
     }
 
     // Always subscribe `PersistSync` (`PERSIST_EVER_SUBSCRIBED_BIT = 1`) and spawn
@@ -1519,6 +1535,7 @@ async fn start_or_replace_device_with_prefs(
         ctx: &Arc<DaemonCtx>,
         switching_existing_server: bool,
         active_control_url: &str,
+        target_prefs: &PersistedPrefs,
         pre_watcher: Option<(
             watch::Sender<bool>,
             Arc<keelscale_engine::PersistAckGuard>,
@@ -1548,6 +1565,7 @@ async fn start_or_replace_device_with_prefs(
                 )
             })
             .unwrap_or((None, None));
+        let mut clean = true;
         if let Some(dev) = device {
             crate::daemon_exit_guard::configure_device_standby_on_shutdown(
                 &dev,
@@ -1558,17 +1576,12 @@ async fn start_or_replace_device_with_prefs(
                 &ctx.args,
                 standby_after_abort.as_ref(),
             );
-            if switching_existing_server {
-                let _ = dev.shutdown(Some(Duration::from_secs(3))).await;
+            clean = if switching_existing_server {
+                dev.shutdown(Some(Duration::from_secs(3))).await
             } else {
-                let _ = shutdown_and_sync_keys(
-                    ctx,
-                    dev,
-                    Duration::from_secs(3),
-                    Some(active_control_url),
-                )
-                .await;
-            }
+                shutdown_and_sync_keys(ctx, dev, Duration::from_secs(3), Some(active_control_url))
+                    .await
+            };
         }
         if let Some(persisted) = standby_after_abort {
             if let Err(e) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
@@ -1582,23 +1595,28 @@ async fn start_or_replace_device_with_prefs(
                 ctx.exit_guard.disarm_handoff_to_running_device();
             }
         } else {
-            if ctx
+            let has_exit_fallback =
+                crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, target_prefs)
+                    .is_some()
+                    || pre_abort_prefs.as_ref().is_some_and(|p| {
+                        crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
+                    });
+            let active = ctx
                 .exit_guard
-                .teardown_and_probe_active(ctx.args.tun_name.is_some())
-            {
-                if pre_abort_prefs.as_ref().is_some_and(|p| {
-                    p.accept_dns
-                        && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p)
-                            .is_some()
-                }) {
-                    crate::daemon_exit_guard::reconcile_standby_dns(
-                        &ctx.args,
-                        pre_abort_prefs.as_ref(),
-                    );
-                }
-            } else {
-                crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
-            }
+                .teardown_and_probe_active(ctx.args.tun_name.as_deref())
+                || (!clean && has_exit_fallback);
+            let accept_dns =
+                target_prefs.accept_dns || pre_abort_prefs.as_ref().is_some_and(|p| p.accept_dns);
+            crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
+                &ctx.args,
+                if active {
+                    pre_abort_prefs.as_ref().or(Some(target_prefs))
+                } else {
+                    None
+                },
+                active,
+                accept_dns,
+            );
         }
     }
 
@@ -1612,6 +1630,7 @@ async fn start_or_replace_device_with_prefs(
                     ctx,
                     switching_existing_server,
                     &prefs.control_url,
+                    &prefs,
                     pre_watcher.take(),
                     None,
                 )
@@ -1628,6 +1647,7 @@ async fn start_or_replace_device_with_prefs(
                 ctx,
                 switching_existing_server,
                 &prefs.control_url,
+                &prefs,
                 pre_watcher.take(),
                 Some(device),
             )
@@ -1641,6 +1661,7 @@ async fn start_or_replace_device_with_prefs(
             ctx,
             switching_existing_server,
             &prefs.control_url,
+            &prefs,
             pre_watcher.take(),
             Some(device),
         )
@@ -1662,6 +1683,7 @@ async fn start_or_replace_device_with_prefs(
                 ctx,
                 switching_existing_server,
                 &prefs.control_url,
+                &prefs,
                 pre_watcher.take(),
                 Some(device),
             )
@@ -1690,6 +1712,7 @@ async fn start_or_replace_device_with_prefs(
                 ctx,
                 switching_existing_server,
                 &prefs.control_url,
+                &prefs,
                 pre_watcher.take(),
                 Some(device),
             )
@@ -1763,6 +1786,7 @@ async fn start_or_replace_device_with_prefs(
             ctx,
             switching_existing_server,
             &prefs.control_url,
+            &prefs,
             pre_watcher.take(),
             Some(device),
         )
@@ -2271,6 +2295,10 @@ async fn shutdown_device_preserving(
     ctx: &Arc<DaemonCtx>,
     preserve_standby: Option<&PersistedPrefs>,
 ) {
+    if preserve_standby.is_none() {
+        let _ = teardown_device_and_exit_guard_non_preserving(ctx, None).await;
+        return;
+    }
     let _ = shutdown_device_without_dns_reconcile(ctx, preserve_standby).await;
     crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
 }
@@ -2285,15 +2313,21 @@ async fn teardown_device_and_exit_guard_non_preserving(
     });
     let active = ctx
         .exit_guard
-        .teardown_and_probe_active(ctx.args.tun_name.is_some())
+        .teardown_and_probe_active(ctx.args.tun_name.as_deref())
         || (!clean && has_exit_fallback);
     if active {
-        if fallback_prefs.is_some_and(|p| {
-            p.accept_dns
-                && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
-        }) {
-            crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, fallback_prefs);
-        }
+        let fallback_accept = ctx
+            .state
+            .lock()
+            .ok()
+            .map(|st| st.prefs.accept_dns)
+            .unwrap_or(false);
+        crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
+            &ctx.args,
+            fallback_prefs,
+            true,
+            fallback_accept,
+        );
         true
     } else {
         crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);

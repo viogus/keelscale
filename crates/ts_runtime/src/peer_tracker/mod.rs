@@ -785,6 +785,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // Track whether peers came strictly from cached netmap replay so `DirectManager` never
         // dials UDP/STUN/relay on unvalidated cached endpoints before live control sends a full
         // peer snapshot or opens a new map session (`[H-10]`).
+        let was_live_peers = self.has_live_peers;
         let mut cleared_cached_deletions = HashSet::default();
         if msg.from_cache && !self.seen_live_peer_snapshot {
             self.has_live_peers = false;
@@ -803,6 +804,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             self.seen_live_peer_snapshot = true;
             self.has_live_peers = true;
         }
+        let became_live_peers = !was_live_peers && self.has_live_peers;
 
         // Accumulate user profiles first — control sends them incrementally and a response may
         // carry profiles with no peer delta (or peers that reference a profile from an earlier
@@ -813,7 +815,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // to the expiry manager as its own event. From here on every expiry comparison is made
         // against control's time, not this host's, so a node with a skewed clock neither expires
         // peers early nor misses that they expired at all.
-        let clock_expired_upserts = if let Some(control_time) = msg.control_time {
+        if let Some(control_time) = msg.control_time {
             let delta = self.expiry.on_control_time(control_time, now);
             if !delta.is_zero() {
                 tracing::debug!(
@@ -821,14 +823,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     "control's clock differs from ours; expiry is judged against control's time"
                 );
             }
-            // Re-evaluate live peers immediately whenever `ControlTime` arrives (`[H-11]`): if
-            // control's clock jumped past a peer's `node_key_expiry` on a keepalive or delta
-            // `MapResponse` without restating that peer, flagging it BEFORE `rearm_expiry_timer`
-            // prevents `next_peer_expiry` from skipping an unflagged past-expiry peer forever.
-            self.reevaluate_expiry(now)
-        } else {
-            HashSet::default()
-        };
+        }
+        // Always re-evaluate live peers (`[H-11]`, `RT1 H-02`) even when `control_time` is absent,
+        // so peers expiring during the timer slack window or after host suspend are flagged before
+        // `rearm_expiry_timer` runs.
+        let clock_expired_upserts = self.reevaluate_expiry(now);
 
         // Remember the self node so it can be folded into the next-expiry computation below, exactly as Go
         // folds `nm.SelfNode` into `nextPeerExpiry`. Self is never a peer and is never flagged
@@ -862,9 +861,13 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 
             // No peer set or patch this response. If a liveness delta, `ControlTime` expiry
             // pass, or cached-peer clear mutated the netmap, publish the refreshed snapshot.
+            if became_live_peers {
+                self.prune_user_profiles(&msg.user_profiles);
+            }
             if liveness_changed
                 || !clock_expired_upserts.is_empty()
                 || !cleared_cached_deletions.is_empty()
+                || became_live_peers
             {
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
@@ -1174,14 +1177,18 @@ impl PeerTracker {
             );
             return false;
         }
-        if let Some((owner_id, owner_node, _)) = self.peer_db.peer_by_known_disco_key(&key)
-            && owner_id != peer
-            && !owner_node.expired
-            && !owner_node.unsigned_peer_api_only
+        if self
+            .peer_db
+            .peers()
+            .iter()
+            .any(|(&other_id, other_node)| other_id != peer && other_node.disco_key == Some(key))
+            || self.endpoint_disco.iter().any(|(&other_nk, ep)| {
+                other_nk != existing.node_key
+                    && (ep.key_from_control() == Some(key) || ep.key_from_tsmp() == Some(key))
+            })
         {
             tracing::warn!(
                 ?peer,
-                ?owner_id,
                 %key,
                 "ignoring TSMP disco-key advertisement attempting to claim another peer's disco key"
             );
@@ -1366,6 +1373,28 @@ impl PeerTracker {
             return self.store_disco(node, EndpointDisco::default());
         }
         let from_control = disco_key_from_control(node.disco_key);
+        if let Some(dk) = from_control {
+            // Control's assignment supersedes any competing peer's TSMP pre-claim on `dk`.
+            let stale_holders: Vec<NodePublicKey> = self
+                .endpoint_disco
+                .iter()
+                .filter(|(other_nk, ep)| **other_nk != node_key && ep.key_from_tsmp() == Some(dk))
+                .map(|(&other_nk, _)| other_nk)
+                .collect();
+            for other_nk in stale_holders {
+                if let Some(ep) = self.endpoint_disco.get_mut(&other_nk) {
+                    ep.update_from_tsmp(None);
+                    let updated = *ep;
+                    if updated.is_empty() {
+                        self.endpoint_disco.remove(&other_nk);
+                    }
+                    let holder = self.peer_db.get(&other_nk).map(|(_, h)| h.clone());
+                    if let Some(holder) = holder {
+                        self.store_disco(&holder, updated);
+                    }
+                }
+            }
+        }
 
         let disco = self.endpoint_disco.entry(node_key).or_default();
         if disco.key_from_control() != from_control {
@@ -1712,6 +1741,7 @@ impl PeerTracker {
                 && let Some(cap_map) = &patch.cap_map
             {
                 node.cap_map = cap_map.clone();
+                node.refresh_service_vips();
             }
             // The db entry carries the EFFECTIVE disco key, which may have been learned over TSMP,
             // so restate what CONTROL last said before folding the patch in. Otherwise a patch that

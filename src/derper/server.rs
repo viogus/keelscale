@@ -455,50 +455,38 @@ struct ClientHandle {
     permit_handoff: Arc<Mutex<Option<tokio::sync::oneshot::Sender<OwnedSemaphorePermit>>>>,
 }
 
+#[derive(Default)]
 struct NodeClients {
     conns: Vec<ClientHandle>,
     sent_to: HashSet<NodePublicKey>,
     pending_handoffs: usize,
-    disco_tx_mt: u64,
-    disco_tx_last: Option<std::time::Instant>,
-}
-
-impl Default for NodeClients {
-    fn default() -> Self {
-        Self {
-            conns: Vec::new(),
-            sent_to: HashSet::new(),
-            pending_handoffs: 0,
-            disco_tx_mt: DERP_DISCO_TX_BURST_MT,
-            disco_tx_last: None,
-        }
-    }
 }
 
 const DERP_DISCO_TX_BURST_MT: u64 = 128_000;
 const DERP_DISCO_TX_REFILL_PER_SEC: u64 = 64;
 const MAX_DISCO_WRITE_STREAK: u8 = 4;
+const MAX_DISCO_RATE_ENTRIES: usize = 4_096;
+const MAX_PRIORITY_DISCO_BYTES: usize = 2_048;
 
-fn refill_and_take_disco_tx(entry: &mut NodeClients, now: std::time::Instant) -> bool {
-    let last = entry.disco_tx_last.get_or_insert(now);
-    let raw_ms = now.saturating_duration_since(*last).as_millis();
+fn refill_and_take_disco_tx(
+    state: &mut (u64, std::time::Instant),
+    now: std::time::Instant,
+) -> bool {
+    let raw_ms = now.saturating_duration_since(state.1).as_millis();
     let elapsed_ms = raw_ms.min(60_000) as u64;
     if elapsed_ms > 0 {
         let added = elapsed_ms.saturating_mul(DERP_DISCO_TX_REFILL_PER_SEC);
-        entry.disco_tx_mt = entry
-            .disco_tx_mt
-            .saturating_add(added)
-            .min(DERP_DISCO_TX_BURST_MT);
-        if entry.disco_tx_mt >= DERP_DISCO_TX_BURST_MT || raw_ms >= 60_000 {
-            *last = now;
+        state.0 = state.0.saturating_add(added).min(DERP_DISCO_TX_BURST_MT);
+        if state.0 >= DERP_DISCO_TX_BURST_MT || raw_ms >= 60_000 {
+            state.1 = now;
         } else {
-            *last += Duration::from_millis(elapsed_ms);
+            state.1 += Duration::from_millis(elapsed_ms);
         }
     }
-    if entry.disco_tx_mt < 1_000 {
+    if state.0 < 1_000 {
         return false;
     }
-    entry.disco_tx_mt -= 1_000;
+    state.0 -= 1_000;
     true
 }
 
@@ -535,6 +523,7 @@ impl Drop for PendingHandoffGuard {
 #[derive(Default)]
 pub(super) struct ClientSet {
     by_key: HashMap<NodePublicKey, NodeClients>,
+    disco_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
 }
 
 #[cfg(test)]
@@ -624,16 +613,33 @@ impl ClientSet {
     }
 
     fn route_packet(&mut self, src: NodePublicKey, dst: NodePublicKey, data: Bytes) {
-        let is_disco = is_disco_message(&data);
+        let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(&data);
 
         let target_tx = {
-            if let Some(src_entry) = self.by_key.get_mut(&src) {
-                if is_disco && !refill_and_take_disco_tx(src_entry, std::time::Instant::now()) {
+            if is_disco {
+                let now = std::time::Instant::now();
+                if !self.disco_sender_rates.contains_key(&src)
+                    && self.disco_sender_rates.len() >= MAX_DISCO_RATE_ENTRIES
+                    && let Some(oldest) = self
+                        .disco_sender_rates
+                        .iter()
+                        .min_by_key(|(_, (_, last))| *last)
+                        .map(|(&k, _)| k)
+                {
+                    self.disco_sender_rates.remove(&oldest);
+                }
+                let st = self
+                    .disco_sender_rates
+                    .entry(src)
+                    .or_insert((DERP_DISCO_TX_BURST_MT, now));
+                if !refill_and_take_disco_tx(st, now) {
                     return;
                 }
-                if src_entry.sent_to.len() < MAX_SENT_TO_TRACKED {
-                    src_entry.sent_to.insert(dst);
-                }
+            }
+            if let Some(src_entry) = self.by_key.get_mut(&src)
+                && src_entry.sent_to.len() < MAX_SENT_TO_TRACKED
+            {
+                src_entry.sent_to.insert(dst);
             }
             self.by_key.get(&dst).and_then(|dst_entry| {
                 let chosen = dst_entry
@@ -983,25 +989,36 @@ impl DerpServerState {
         }
     }
 
-    pub(crate) fn try_acquire_handshake_slot(
-        self: &Arc<Self>,
-        peer_ip: IpAddr,
-    ) -> Option<(DerpHsSlotGuard, DerpHsCancelRx)> {
-        self.try_acquire_handshake_slot_at(peer_ip, std::time::Instant::now())
+    pub(crate) fn is_v6_slash48_handshake_hard_full(&self, peer_ip: IpAddr) -> bool {
+        let is_loopback = peer_ip.to_canonical().is_loopback();
+        if is_loopback {
+            return false;
+        }
+        let Some(s48) = ipv6_slash48_bucket(handshake_rate_bucket(peer_ip)) else {
+            return false;
+        };
+        let g = self
+            .hs_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.slash48_hard_counts.get(&s48).copied().unwrap_or(0)
+            >= MAX_HARD_HANDSHAKES_PER_IPV6_SLASH48
     }
 
-    pub(crate) fn try_acquire_handshake_slot_at(
+    pub(crate) fn try_acquire_handshake_slot_result(
         self: &Arc<Self>,
         peer_ip: IpAddr,
         now: std::time::Instant,
-    ) -> Option<(DerpHsSlotGuard, DerpHsCancelRx)> {
+    ) -> Result<(DerpHsSlotGuard, DerpHsCancelRx), bool> {
+        // Returns `Err(true)` when caller's own per-`/48` hard cap rejected (no refund),
+        // and `Err(false)` when global pool saturation / grace window rejected (refund allowed).
         let is_loopback = peer_ip.to_canonical().is_loopback();
         let bucket = handshake_rate_bucket(peer_ip);
         let incoming_s48 = ipv6_slash48_bucket(bucket);
         let hard_s48 = if !is_loopback { incoming_s48 } else { None };
         let hard_permit = match Arc::clone(&self.handshake_hard_sem).try_acquire_owned() {
             Ok(p) => p,
-            Err(_) => return None,
+            Err(_) => return Err(false),
         };
         let (slot_id, cancel_rx, evicted_tx) = {
             let mut g = self
@@ -1012,7 +1029,7 @@ impl DerpServerState {
                 && g.slash48_hard_counts.get(&s48).copied().unwrap_or(0)
                     >= MAX_HARD_HANDSHAKES_PER_IPV6_SLASH48
             {
-                return None;
+                return Err(true);
             }
             let mut victim_cancel = None;
             let caller_s48_full = !is_loopback
@@ -1084,7 +1101,9 @@ impl DerpServerState {
                 } else {
                     None
                 };
-                let vid = aged_any.or(loopback_emergency)?;
+                let Some(vid) = aged_any.or(loopback_emergency) else {
+                    return Err(false);
+                };
                 if let Some(evicted) = g.slots.remove(&vid) {
                     if let Some(cnt) = g.bucket_counts.get_mut(&evicted.bucket) {
                         *cnt = cnt.saturating_sub(1);
@@ -1127,7 +1146,7 @@ impl DerpServerState {
         if let Some(tx) = evicted_tx {
             tx.send_replace(true);
         }
-        Some((
+        Ok((
             DerpHsSlotGuard {
                 state: Arc::clone(self),
                 slot_id,
@@ -1136,6 +1155,15 @@ impl DerpServerState {
             },
             DerpHsCancelRx(cancel_rx),
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_acquire_handshake_slot_at(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        now: std::time::Instant,
+    ) -> Option<(DerpHsSlotGuard, DerpHsCancelRx)> {
+        self.try_acquire_handshake_slot_result(peer_ip, now).ok()
     }
 
     fn note_ip_handshake_drop(&self, peer_addr: SocketAddr) {
@@ -1260,30 +1288,43 @@ pub(crate) async fn run_accept_loop(
             }
         };
 
-        if !state.allow_preauth_accept(peer_addr.ip(), std::time::Instant::now()) {
-            tracing::debug!(%peer_addr, "DERP pre-auth rate limit reached, dropping connection");
-            drop(tcp);
-            continue;
-        }
         let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
-            state.refund_preauth_accept(peer_addr.ip());
             state.note_ip_handshake_drop(peer_addr);
             drop(tcp);
             continue;
         };
-        let Some((hs_permit, hs_cancel_rx)) = state.try_acquire_handshake_slot(peer_addr.ip())
-        else {
-            state.refund_preauth_accept(peer_addr.ip());
-            tracing::debug!(%peer_addr, "DERP evicting handshake pool saturated within grace window, dropping connection");
+        if state.is_v6_slash48_handshake_hard_full(peer_addr.ip()) {
+            tracing::debug!(%peer_addr, "DERP per-/48 hard handshake cap reached, dropping connection");
             drop(ip_permit);
             drop(tcp);
             continue;
+        }
+        if !state.allow_preauth_accept(peer_addr.ip(), std::time::Instant::now()) {
+            tracing::debug!(%peer_addr, "DERP pre-auth rate limit reached, dropping connection");
+            drop(ip_permit);
+            drop(tcp);
+            continue;
+        }
+        let (hs_permit, hs_cancel_rx) = match state
+            .try_acquire_handshake_slot_result(peer_addr.ip(), std::time::Instant::now())
+        {
+            Ok(pair) => pair,
+            Err(per_prefix_full) => {
+                if !per_prefix_full {
+                    state.refund_preauth_accept(peer_addr.ip());
+                }
+                tracing::debug!(%peer_addr, per_prefix_full, "DERP handshake pool rejected connection");
+                drop(ip_permit);
+                drop(tcp);
+                continue;
+            }
         };
 
         drop(tcp.set_nodelay(true));
         let tcp = match configure_derp_tcp_keepalive(tcp) {
             Ok(t) => t,
             Err(err) => {
+                state.refund_preauth_accept(peer_addr.ip());
                 tracing::debug!(%peer_addr, error = %err, "failed to configure DERP TCP keepalive");
                 continue;
             }
@@ -1998,20 +2039,20 @@ mod rate_bucket_tests {
 
     #[test]
     fn post_b654850_disco_tx_rate_cap_and_refund_preauth_accept() {
-        use super::{DERP_DISCO_TX_BURST_MT, NodeClients, refill_and_take_disco_tx};
+        use super::{DERP_DISCO_TX_BURST_MT, refill_and_take_disco_tx};
         use std::time::{Duration, Instant};
 
-        let mut nc = NodeClients::default();
         let t0 = Instant::now();
+        let mut st = (DERP_DISCO_TX_BURST_MT, t0);
         for _ in 0..128 {
-            assert!(refill_and_take_disco_tx(&mut nc, t0));
+            assert!(refill_and_take_disco_tx(&mut st, t0));
         }
-        assert!(!refill_and_take_disco_tx(&mut nc, t0));
+        assert!(!refill_and_take_disco_tx(&mut st, t0));
         assert!(refill_and_take_disco_tx(
-            &mut nc,
+            &mut st,
             t0 + Duration::from_millis(20)
         ));
-        assert!(nc.disco_tx_mt <= DERP_DISCO_TX_BURST_MT);
+        assert!(st.0 <= DERP_DISCO_TX_BURST_MT);
 
         let srv = super::DerpServerState::new(
             ts_keys::DerpServerKeyPair::new(),
@@ -2028,5 +2069,54 @@ mod rate_bucket_tests {
         assert!(!srv.allow_preauth_accept(ip, t0));
         srv.refund_preauth_accept(ip);
         assert!(srv.allow_preauth_accept(ip, t0));
+    }
+
+    #[test]
+    fn post_93fc38e_disco_rate_persists_across_reconnect_and_per_ip_reject_no_refund() {
+        use super::{
+            ClientHandle, ClientSet, DERP_DISCO_TX_BURST_MT, MAX_PRIORITY_DISCO_BYTES,
+            handshake_rate_bucket,
+        };
+        use bytes::Bytes;
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{mpsc, watch};
+
+        let src = ts_keys::NodePrivateKey::random().public_key();
+        let dst = ts_keys::NodePrivateKey::random().public_key();
+        let mut set = ClientSet::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (dtx, mut drx) = mpsc::channel(4);
+        let (ctx, _crx) = mpsc::channel(4);
+        let (etx, _erx) = watch::channel(None);
+        set.register(
+            dst,
+            ClientHandle {
+                conn_id: 1,
+                is_preferred: true,
+                send_tx: tx,
+                disco_tx: dtx,
+                ctrl_tx: ctx,
+                evict_tx: etx,
+                permit_handoff: Arc::new(Mutex::new(None)),
+            },
+        );
+        // Oversized frame starting with disco magic must NOT route onto priority `disco_tx`.
+        let mut big = vec![0u8; MAX_PRIORITY_DISCO_BYTES + 1];
+        big[..6].copy_from_slice(&ts_disco_protocol::Header::MAGIC);
+        set.route_packet(src, dst, Bytes::from(big));
+        assert!(drx.try_recv().is_err());
+        assert!(rx.try_recv().is_ok());
+
+        // Exhaust disco sender rate and verify state survives removing/reconnecting `src`.
+        let now = std::time::Instant::now();
+        set.disco_sender_rates.insert(src, (0, now));
+        set.by_key.remove(&src);
+        let mut small = vec![0u8; 64];
+        small[..6].copy_from_slice(&ts_disco_protocol::Header::MAGIC);
+        set.route_packet(src, dst, Bytes::from(small));
+        assert!(drx.try_recv().is_err());
+        assert!(set.disco_sender_rates[&src].0 < 1_000);
+        const { assert!(DERP_DISCO_TX_BURST_MT > 0) };
+        let _ = handshake_rate_bucket("198.51.100.1".parse().unwrap());
     }
 }

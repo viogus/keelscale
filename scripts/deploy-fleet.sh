@@ -535,20 +535,26 @@ if trailing:
     raise SystemExit("APK has trailing garbage after data.tar.gz")
 
 pkgname = pkgver = arch = datahash = ""
+allowed_ctrl = {".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"}
 with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as ctf:
     cnames = set()
     for cm in ctf.getmembers():
         cnorm = cm.name.rstrip("/")
         if not cnorm or cnorm.startswith("/") or ".." in cnorm.split("/") or "/" in cnorm:
             raise SystemExit(f"APK unsafe control member path: {cm.name}")
-        if not cm.isfile() or cm.size < 0 or cm.size > 262144:
+        if (
+            not cm.isfile()
+            or cm.issparse()
+            or any(k.startswith("GNU.sparse.") for k in cm.pax_headers)
+            or cm.size < 0
+            or cm.size > 262144
+        ):
             raise SystemExit(f"APK disallowed/oversized control member: {cm.name}")
         if cnorm in cnames:
             raise SystemExit(f"APK duplicate control member: {cm.name}")
         cnames.add(cnorm)
-    for req in (".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"):
-        if req not in cnames:
-            raise SystemExit(f"APK control missing required entry: {req}")
+    if cnames != allowed_ctrl:
+        raise SystemExit(f"APK control tar members {sorted(cnames)} != expected {sorted(allowed_ctrl)}")
     info = ctf.extractfile(".PKGINFO").read().decode("utf-8")
     for line in info.splitlines():
         if line.startswith("pkgname = "):
@@ -574,16 +580,43 @@ wanted = {
     "etc/init.d/keelscaled": None,
     "usr/local/sbin/keelscale-switch.sh": None,
 }
+allowed_files = set(wanted.keys()) | {
+    "etc/uci-defaults/99-keelscale",
+    "lib/upgrade/keep.d/keelscale",
+    "usr/share/licenses/keelscale/LICENSE",
+    "usr/share/licenses/keelscale/NOTICE",
+}
+allowed_dirs = {
+    "etc",
+    "etc/init.d",
+    "etc/keelscale",
+    "etc/uci-defaults",
+    "lib",
+    "lib/upgrade",
+    "lib/upgrade/keep.d",
+    "usr",
+    "usr/bin",
+    "usr/local",
+    "usr/local/bin",
+    "usr/local/sbin",
+    "usr/share",
+    "usr/share/licenses",
+    "usr/share/licenses/keelscale",
+}
 seen_dirs = set()
 seen_all = set()
 found_symlink = False
 bin_body = None
+total_extracted = 0
+max_total_extracted = max_bytes + 4 * 1024 * 1024
 
 with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
     for m in dtf.getmembers():
         norm = m.name.rstrip("/")
         if not norm or norm.startswith("/") or ".." in norm.split("/"):
             raise SystemExit(f"APK unsafe member path: {m.name}")
+        if m.issparse() or any(k.startswith("GNU.sparse.") for k in m.pax_headers):
+            raise SystemExit(f"APK sparse tar member refused: {m.name}")
         if norm in seen_all:
             raise SystemExit(f"APK duplicate member: {norm}")
         seen_all.add(norm)
@@ -591,9 +624,18 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
         if parent and parent not in seen_dirs:
             raise SystemExit(f"APK missing parent dir '{parent}' before '{m.name}'")
         if m.isdir():
+            if norm not in allowed_dirs:
+                raise SystemExit(f"APK disallowed directory entry: {norm}")
             seen_dirs.add(norm)
         elif m.isfile():
-            body = dtf.extractfile(m).read()
+            if norm not in allowed_files:
+                raise SystemExit(f"APK disallowed file entry: {norm}")
+            if m.size < 0 or m.size > max_bytes or (total_extracted + m.size) > max_total_extracted:
+                raise SystemExit(f"APK file exceeds size budget: {norm} ({m.size} B)")
+            body = dtf.extractfile(m).read(max_bytes + 1)
+            if len(body) != m.size:
+                raise SystemExit(f"APK file size mismatch for {norm}")
+            total_extracted += len(body)
             got_sha1 = m.pax_headers.get("APK-TOOLS.checksum.SHA1")
             if got_sha1 != hashlib.sha1(body).hexdigest():
                 raise SystemExit(f"APK missing/mismatched PAX SHA1 for {norm}")

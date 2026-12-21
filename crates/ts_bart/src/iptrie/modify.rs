@@ -104,14 +104,18 @@ where
                 // delete
                 RouteModification::Remove => {
                     let ret = node.remove_prefix(idx);
-                    let removal_info = remove::try_remove_last_child(
-                        node,
-                        octets,
-                        depth,
-                        prefix.addr().is_ipv4(),
-                        single_stack,
-                        compression_root_depth,
-                    );
+                    let removal_info = if ret.is_some() {
+                        remove::try_remove_last_child(
+                            node,
+                            octets,
+                            depth,
+                            prefix.addr().is_ipv4(),
+                            single_stack,
+                            compression_root_depth,
+                        )
+                    } else {
+                        None
+                    };
 
                     (ret, removal_info)
                 }
@@ -408,5 +412,34 @@ mod test {
             Some(&100)
         );
         assert_eq!(crate::iptrie::lookup::lookup_prefix_exact(&node, v6), None);
+    }
+
+    #[test]
+    fn post_93fc38e_bart_mixed_stack_no_cross_family_compression() {
+        let mut node = DefaultNode::EMPTY.clone();
+        let v4: ipnet::IpNet = "10.0.0.1/32".parse().unwrap();
+        let v6_a: ipnet::IpNet = "0a00:0001:0000:0000:1111::/80".parse().unwrap();
+        let v6_b: ipnet::IpNet = "0a00:0001:0000:0000:2222::/80".parse().unwrap();
+        assert!(crate::iptrie::insert(&mut node, v4, 1).is_none());
+        assert!(crate::iptrie::insert(&mut node, v6_a, 2).is_none());
+        assert!(crate::iptrie::insert(&mut node, v6_b, 3).is_none());
+        assert_eq!(crate::iptrie::remove(&mut node, v6_a), Some(2));
+        assert_eq!(
+            crate::iptrie::lookup::lookup_prefix_exact(&node, v4),
+            Some(&1)
+        );
+        assert_eq!(
+            crate::iptrie::lookup::lookup_prefix_exact(&node, v6_b),
+            Some(&3)
+        );
+        assert_eq!(crate::iptrie::remove(&mut node, v6_b), Some(3));
+        assert_eq!(
+            crate::iptrie::lookup::lookup_prefix_exact(&node, v4),
+            Some(&1)
+        );
+        assert_eq!(
+            crate::iptrie::lookup::lookup_prefix_exact(&node, v6_b),
+            None
+        );
     }
 }

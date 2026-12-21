@@ -141,6 +141,31 @@ pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedP
     }
 }
 
+/// Keep standby DNS pinned fail-closed whenever a kernel exit kill-switch remains stuck active and
+/// `accept_dns` is enabled on `prefs` (or `accept_dns_fallback` when `prefs` has no exit plan).
+pub(crate) fn reconcile_standby_dns_fail_closed(
+    args: &DaemonArgs,
+    prefs: Option<&PersistedPrefs>,
+    killswitch_stuck: bool,
+    accept_dns_fallback: bool,
+) {
+    if killswitch_stuck && prefs.is_none_or(|p| standby_exit_host_routes(args, p).is_none()) {
+        let keep_dns = prefs.map(|p| p.accept_dns).unwrap_or(accept_dns_fallback);
+        if keep_dns && args.tun_name.is_some() {
+            let mut synth = prefs.cloned().unwrap_or_default();
+            synth.want_running = true;
+            synth.advertise_exit_node = false;
+            synth.accept_dns = true;
+            if synth.exit_node.is_none() {
+                synth.exit_node = Some("standby".to_owned());
+            }
+            reconcile_standby_dns(args, Some(&synth));
+            return;
+        }
+    }
+    reconcile_standby_dns(args, prefs);
+}
+
 /// Pre-pin `/etc/resolv.conf` (Linux / non-openresolv FreeBSD), OpenWrt `keelscale-standby.conf`,
 /// or FreeBSD `openresolv` `keelstandby0` before `HostGuard::drop` tears down transient
 /// per-interface DNS, closing the multi-second cleartext leak window (`[H-12]`, `[H-15]`).
@@ -172,13 +197,18 @@ pub(crate) fn reconcile_dns_after_ensure_error(
     prev_prefs: &PersistedPrefs,
     next_prefs: &PersistedPrefs,
 ) {
-    if exit_guard.has_active_killswitch() {
+    if exit_guard.has_active_killswitch_for(args.tun_name.as_deref()) {
         let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
             prev_prefs
         } else {
             next_prefs
         };
-        reconcile_standby_dns(args, Some(dns_prefs));
+        reconcile_standby_dns_fail_closed(
+            args,
+            Some(dns_prefs),
+            true,
+            prev_prefs.accept_dns || next_prefs.accept_dns,
+        );
     } else {
         reconcile_standby_dns(args, None);
     }
@@ -193,14 +223,20 @@ pub(crate) fn rollback_offline_standby(
     next_prefs: &PersistedPrefs,
 ) {
     drop(exit_guard.ensure_standby(args, prev_prefs));
+    let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
     let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
         Some(prev_prefs)
-    } else if exit_guard.has_active_killswitch() {
+    } else if stuck {
         Some(next_prefs)
     } else {
         None
     };
-    reconcile_standby_dns(args, dns_prefs);
+    reconcile_standby_dns_fail_closed(
+        args,
+        dns_prefs,
+        stuck,
+        prev_prefs.accept_dns || next_prefs.accept_dns,
+    );
 }
 
 /// Compute the standby exit-guard preferences to keep armed after a startup abort (`[H-12]`).
@@ -243,8 +279,8 @@ pub(crate) fn arm_standby_and_reconcile_dns(
             Ok(())
         }
         Err(err) => {
-            if exit_guard.has_active_killswitch() {
-                reconcile_standby_dns(args, Some(prefs));
+            if exit_guard.has_active_killswitch_for(args.tun_name.as_deref()) {
+                reconcile_standby_dns_fail_closed(args, Some(prefs), true, prefs.accept_dns);
             } else {
                 reconcile_standby_dns(args, None);
             }
@@ -269,8 +305,7 @@ impl DaemonExitGuard {
         prefs: &PersistedPrefs,
     ) -> Result<(), String> {
         let Some(routes) = standby_exit_host_routes(args, prefs) else {
-            self.teardown();
-            if self.has_active_killswitch() {
+            if self.teardown_and_probe_active(args.tun_name.as_deref()) {
                 return Err("failed to tear down active exit-node kill-switch rules".to_string());
             }
             return Ok(());
@@ -303,23 +338,24 @@ impl DaemonExitGuard {
 
     /// Whether the daemon-held `HostNet` currently has active exit-node kill-switch rules.
     pub(crate) fn has_active_killswitch(&self) -> bool {
-        self.has_active_killswitch_for(false)
+        self.has_active_killswitch_for(None)
     }
 
-    /// Whether exit-node kill-switch rules are active, probing a fresh `HostNet` when `tun_mode`
-    /// is enabled and the daemon currently holds no guard handle (failing closed `true` on error).
-    pub(crate) fn has_active_killswitch_for(&self, tun_mode: bool) -> bool {
+    /// Whether exit-node kill-switch rules are active, probing a fresh `HostNet` with `tun_name`
+    /// hint when no guard handle is held (failing closed `true` on error).
+    pub(crate) fn has_active_killswitch_for(&self, tun_name: Option<&str>) -> bool {
         let Ok(mut guard) = self.host.lock() else {
-            return tun_mode;
+            return tun_name.is_some();
         };
         if let Some(host) = guard.as_mut() {
             return host.has_active_exit_killswitch();
         }
-        if !tun_mode {
+        let Some(if_name) = tun_name else {
             return false;
-        }
+        };
         match ts_host_net::host_net() {
             Ok(mut fresh) => {
+                fresh.adopt_exit_killswitch_hint(if_name);
                 let active = fresh.has_active_exit_killswitch();
                 if active {
                     *guard = Some(fresh);
@@ -333,11 +369,11 @@ impl DaemonExitGuard {
         }
     }
 
-    /// Tear down any daemon-held standby guard and probe kernel state when `tun_mode` is enabled
-    /// and no handle is held (retaining a handle if fail-closed rules survive, returning `true`).
-    pub(crate) fn teardown_and_probe_active(&self, tun_mode: bool) -> bool {
+    /// Tear down any daemon-held standby guard (or adopt and tear down surviving kernel rules when
+    /// `tun_name` is `Some` and no handle is held), retaining the handle if rules remain active.
+    pub(crate) fn teardown_and_probe_active(&self, tun_name: Option<&str>) -> bool {
         let Ok(mut guard) = self.host.lock() else {
-            return tun_mode;
+            return tun_name.is_some();
         };
         if let Some(mut host) = guard.take() {
             host.teardown();
@@ -350,11 +386,15 @@ impl DaemonExitGuard {
             }
             return active;
         }
-        if !tun_mode {
+        let Some(if_name) = tun_name else {
             return false;
-        }
+        };
         match ts_host_net::host_net() {
             Ok(mut fresh) => {
+                fresh.adopt_exit_killswitch_hint(if_name);
+                if fresh.has_active_exit_killswitch() {
+                    fresh.teardown();
+                }
                 let active = fresh.has_active_exit_killswitch();
                 if active {
                     tracing::error!(
@@ -382,7 +422,7 @@ impl DaemonExitGuard {
     /// Tear down any daemon-held standby kill-switch rules and `table 5280` routes, retaining the
     /// handle under lock if fail-closed kernel rules remain active (`[H-14]`).
     pub(crate) fn teardown(&self) {
-        let _ = self.teardown_and_probe_active(false);
+        let _ = self.teardown_and_probe_active(None);
     }
 }
 
@@ -419,11 +459,11 @@ impl DaemonExitGuard {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn has_active_killswitch_for(&self, _tun_mode: bool) -> bool {
+    pub(crate) fn has_active_killswitch_for(&self, _tun_name: Option<&str>) -> bool {
         false
     }
 
-    pub(crate) fn teardown_and_probe_active(&self, _tun_mode: bool) -> bool {
+    pub(crate) fn teardown_and_probe_active(&self, _tun_name: Option<&str>) -> bool {
         false
     }
 

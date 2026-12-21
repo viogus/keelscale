@@ -54,14 +54,18 @@ where
     for (depth, octet) in octets.iter().copied().enumerate() {
         if depth == stride_count {
             let ret = node.remove_prefix(BaseIndex::from_prefix(octet, overflow_bits));
-            let removal_info = try_remove_last_child(
-                node,
-                octets,
-                depth,
-                prefix.addr().is_ipv4(),
-                single_stack,
-                compression_root_depth,
-            );
+            let removal_info = if ret.is_some() {
+                try_remove_last_child(
+                    node,
+                    octets,
+                    depth,
+                    prefix.addr().is_ipv4(),
+                    single_stack,
+                    compression_root_depth,
+                )
+            } else {
+                None
+            };
 
             return (ret, removal_info);
         }
@@ -162,11 +166,11 @@ where
             },
         }),
         (0, 1) => {
-            let idx = node.prefix_bitset().first_set().expect("prefix_count == 1");
-            let idx = BaseIndex::new(idx as _);
-            if !single_stack && depth <= 4 && idx == BaseIndex::new(1) && !ipv4 {
+            if !single_stack && depth <= 4 {
                 return None;
             }
+            let idx = node.prefix_bitset().first_set().expect("prefix_count == 1");
+            let idx = BaseIndex::new(idx as _);
             let value = node.remove_prefix(idx).expect("first_set prefix exists");
 
             Some(RemovalInfo {
@@ -178,12 +182,13 @@ where
             })
         }
         (1, 0) => {
+            if !single_stack && depth <= 4 {
+                return None;
+            }
             let addr = node.child_bitset().first_set().expect("child_count == 1") as u8;
 
-            match node.get_child(addr).expect("first_set child exists") {
-                Child::Path(..) => return None,
-                Child::Fringe(..) if !single_stack && depth < 4 && !ipv4 => return None,
-                _ => {}
+            if let Child::Path(..) = node.get_child(addr).expect("first_set child exists") {
+                return None;
             }
 
             let (prefix, value) = match node.remove_child(addr).expect("first_set child exists") {

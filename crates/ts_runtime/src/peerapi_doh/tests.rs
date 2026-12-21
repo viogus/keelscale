@@ -1542,3 +1542,60 @@ fn l04_incremental_chunked_decoder_handles_split_chunks_and_rejects_bad_size() {
     assert!(try_decode_chunked_body(b"5\r\nhel").unwrap().is_none());
     assert!(try_decode_chunked_body(b"zz\r\n").is_err());
 }
+
+#[tokio::test]
+async fn post_93fc38e_peerapi_doh_blocks_overlay_split_dns_pivot() {
+    use netstack::HasChannel;
+
+    let mut cfg = DnsConfig {
+        fallback_resolvers: Vec::new(),
+        ..Default::default()
+    };
+    cfg.routes.insert(
+        "corp.internal".to_owned(),
+        vec![ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp("100.64.0.99:53".parse().unwrap()),
+            use_with_exit_node: false,
+        }],
+    );
+    let mut v = view(&[]);
+    v.cfg = cfg;
+    let q = query_for(0x9301, &["app", "corp", "internal"]);
+    assert!(
+        matches!(
+            server_decide(&v, &q, true, None),
+            ServerDecision::Reply(ref r) if rcode(r) == RCODE_SERVFAIL
+        ),
+        "split-DNS targeting tailnet IP must not be selected by server_decide"
+    );
+
+    // Exit proxy short-circuits forward_exit_egress even when using Ready overlay channel.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let proxy_cfg = ts_forwarder::ProxyConfig {
+        addr: dead_addr,
+        scheme: ts_forwarder::ProxyScheme::Socks5,
+        auth: None,
+    };
+    let mut v_pub = view(&[]);
+    v_pub.cfg = DnsConfig {
+        fallback_resolvers: vec![ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp("100.64.0.99:53".parse().unwrap()),
+            use_with_exit_node: false,
+        }],
+        ..Default::default()
+    };
+    let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+    let qp = query_for(0x9302, &["example", "com"]);
+    let resp = resolve(
+        &v_pub,
+        &qp,
+        &crate::forwarder_actor::OverlayChannel::Ready(netstack.command_channel()),
+        true,
+        None,
+        Some(&proxy_cfg),
+    )
+    .await;
+    assert_eq!(rcode(&resp), RCODE_SERVFAIL);
+}
