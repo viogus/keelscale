@@ -73,8 +73,11 @@ endef
 define Package/keelscale/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT:-}" ] && exit 0
-mkdir -p /etc/keelscale /var/run/keelscale
-chmod 0700 /etc/keelscale /var/run/keelscale
+for _d in /etc/keelscale /var/run/keelscale; do
+  [ -L "$$_d" ] && exit 1
+  mkdir -p -m 0700 "$$_d"
+  [ -d "$$_d" ] && [ ! -L "$$_d" ] && chmod 0700 "$$_d"
+done
 if pidof tailscaled >/dev/null 2>&1; then
   exit 0
 fi
@@ -109,8 +112,8 @@ while pidof keelscaled >/dev/null 2>&1 && [ "$$_i" -lt 15 ]; do
   sleep 1
   _i=$$((_i + 1))
 done
-if [ -x /usr/local/bin/keelscaled ]; then
-  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
+if [ -x /usr/local/bin/keelscaled ] && ! pidof tailscaled >/dev/null 2>&1 && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
+  /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
 fi
 exit 0
 endef

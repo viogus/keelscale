@@ -662,6 +662,7 @@ pub(crate) fn host_routes_from_node(
         && !node.expired
         && !node.unsigned_peer_api_only
     {
+        let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
         for (id, peer) in peers.peers() {
             if peer.expired || peer.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(*id) {
                 continue;
@@ -677,21 +678,13 @@ pub(crate) fn host_routes_from_node(
                     {
                         continue;
                     }
-                    if is_host {
-                        let addr_owner = peers.has(&route.addr());
-                        if addr_owner.is_some_and(|owner| owner != *id) {
-                            continue;
-                        }
-                        let is_service_vip = peer
-                            .service_vips
-                            .values()
-                            .flatten()
-                            .any(|vip| *vip == route.addr());
-                        if peer.is_self_address(route) && !is_service_vip && addr_owner != Some(*id)
-                        {
-                            continue;
-                        }
-                    } else if peer.is_self_address(route) && peers.has(&route.addr()) != Some(*id) {
+                    if !crate::route_updater::peer_route_allowed(
+                        peers,
+                        &vip_owners,
+                        *id,
+                        peer,
+                        *route,
+                    ) {
                         continue;
                     }
                     push_v4(&mut routed, *v4);
@@ -764,6 +757,7 @@ pub(crate) fn populate_v6_routes(
         && !node.expired
         && !node.unsigned_peer_api_only
     {
+        let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
         for (id, peer) in peers.peers() {
             if peer.expired || peer.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(*id) {
                 continue;
@@ -779,21 +773,13 @@ pub(crate) fn populate_v6_routes(
                     {
                         continue;
                     }
-                    if is_host {
-                        let addr_owner = peers.has(&route.addr());
-                        if addr_owner.is_some_and(|owner| owner != *id) {
-                            continue;
-                        }
-                        let is_service_vip = peer
-                            .service_vips
-                            .values()
-                            .flatten()
-                            .any(|vip| *vip == route.addr());
-                        if peer.is_self_address(route) && !is_service_vip && addr_owner != Some(*id)
-                        {
-                            continue;
-                        }
-                    } else if peer.is_self_address(route) && peers.has(&route.addr()) != Some(*id) {
+                    if !crate::route_updater::peer_route_allowed(
+                        peers,
+                        &vip_owners,
+                        *id,
+                        peer,
+                        *route,
+                    ) {
                         continue;
                     }
                     push_v6(&mut routes.routed_v6, *v6);

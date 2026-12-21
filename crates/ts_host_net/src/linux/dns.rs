@@ -306,22 +306,18 @@ pub(crate) fn dns_is_disabled(dns: &HostDns) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn sanitize_systemd_resolved_dns(dns: &HostDns, has_other_cgnat: bool) -> HostDns {
-    if !has_other_cgnat {
-        return dns.clone();
-    }
+    let keep = |d: &&String| {
+        !crate::is_forbidden_broad_reverse_domain(d)
+            && (!has_other_cgnat || !crate::is_cgnat_overlapping_rev_arpa_domain(d))
+    };
     HostDns {
         if_name: dns.if_name.clone(),
         nameservers: dns.nameservers.clone(),
-        match_domains: dns
-            .match_domains
-            .iter()
-            .filter(|d| !crate::is_cgnat_overlapping_rev_arpa_domain(d))
-            .cloned()
-            .collect(),
+        match_domains: dns.match_domains.iter().filter(keep).cloned().collect(),
         route_only_domains: dns
             .route_only_domains
             .iter()
-            .filter(|d| !crate::is_cgnat_overlapping_rev_arpa_domain(d))
+            .filter(keep)
             .cloned()
             .collect(),
         exit_global_dns: dns.exit_global_dns,
@@ -413,7 +409,8 @@ pub(crate) fn render_dnsmasq_split_dns_conf(
         // `rev-server=100.64.0.0/10,<ns>` covers all 64 CGNAT /16 reverse zones when safe; when
         // another interface already uses 100.64.0.0/10 (`include_cgnat_rev == false`), suppress
         // control-pushed CGNAT reverse zones and the covering `100.in-addr.arpa` apex too.
-        if crate::is_cgnat_rev_arpa_domain(dom)
+        if crate::is_forbidden_broad_reverse_domain(dom)
+            || crate::is_cgnat_rev_arpa_domain(dom)
             || (!include_cgnat_rev && crate::is_cgnat_overlapping_rev_arpa_domain(dom))
         {
             continue;
@@ -483,6 +480,11 @@ fn write_atomic_0644_nofollow(target: &Path, contents: &[u8]) -> std::io::Result
     let mut file = opts.open(&tmp_path)?;
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
         file.sync_all()?;
         Ok(())
     })();

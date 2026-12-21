@@ -395,11 +395,12 @@ impl ControlState {
         Ok(self.lock_inner())
     }
 
-    fn best_effort_restore_persisted_state(&self, guard: &InnerState) {
+    fn best_effort_restore_persisted_state(&self, guard: MutexGuard<'_, InnerState>) {
         if self.state_path.is_none() {
             return;
         }
-        let snap = build_persisted_state(guard);
+        let snap = build_persisted_state(&guard);
+        drop(guard);
         drop(self.persist_candidate_state(&snap));
     }
 
@@ -683,12 +684,13 @@ impl ControlState {
             .and_then(|k| guard.key_to_id.get(&k))
             .or_else(|| req.old_node_key.and_then(|k| guard.key_to_id.get(&k)))
             .and_then(|id| guard.nodes.get(id))
+            .filter(|n| verify_machine_key(n, client_machine_key))
             .and_then(|n| n.bootstrap_key_digest);
-        let bk_digest = supplied_digest
+        let matched_supplied_bk = supplied_digest
             .as_ref()
             .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
-            .map(|bk| bk.digest)
-            .or(target_bk);
+            .map(|bk| bk.digest);
+        let bk_digest = matched_supplied_bk.or(target_bk);
         let known_mk = bk_digest.is_some()
             || guard
                 .nodes
@@ -1170,7 +1172,7 @@ impl ControlState {
                         cross_key_evict.map(|(id, _, _)| id),
                     ) else {
                         let rb = self.lock_inner();
-                        self.best_effort_restore_persisted_state(&rb);
+                        self.best_effort_restore_persisted_state(rb);
                         return (
                             WireRegisterResponse::rejected(
                                 "control plane state persistence failed",
@@ -1384,8 +1386,11 @@ impl ControlState {
                     .get(&existing_id)
                     .is_none_or(|n| n.is_static || n.node_key != old_key);
             if collision_after_persist {
+                if let Some(live) = guard.nodes.get_mut(&existing_id) {
+                    live.persist_in_flight = false;
+                }
                 if did_persist {
-                    self.best_effort_restore_persisted_state(&guard);
+                    self.best_effort_restore_persisted_state(guard);
                 }
                 return (
                     WireRegisterResponse::rejected(
@@ -1428,7 +1433,7 @@ impl ControlState {
                         cross_key_evict.map(|(id, _, _)| id),
                     ) else {
                         let rb = self.lock_inner();
-                        self.best_effort_restore_persisted_state(&rb);
+                        self.best_effort_restore_persisted_state(rb);
                         return (
                             WireRegisterResponse::rejected(
                                 "control plane state persistence failed",
@@ -1630,7 +1635,7 @@ impl ControlState {
             if guard.key_to_id.contains_key(&node_key)
                 || (evict_id != Some(new_id) && guard.nodes.contains_key(&new_id))
             {
-                self.best_effort_restore_persisted_state(&guard);
+                self.best_effort_restore_persisted_state(guard);
                 return (
                     WireRegisterResponse::rejected(
                         "concurrent node registration conflicted during state persistence",
@@ -1654,7 +1659,7 @@ impl ControlState {
                         self.persist_override_with_rollback(guard, None, Some(&rec), evict_id)
                     else {
                         let rb = self.lock_inner();
-                        self.best_effort_restore_persisted_state(&rb);
+                        self.best_effort_restore_persisted_state(rb);
                         return (
                             WireRegisterResponse::rejected(
                                 "control plane state persistence failed",
@@ -1854,7 +1859,11 @@ impl ControlState {
         if did_persist {
             if !rate_prechecked
                 && !cand.is_static
-                && !guard.allow_durable_persist(client_machine_key, Instant::now())
+                && !guard.allow_durable_persist_with_bk(
+                    client_machine_key,
+                    cand.bootstrap_key_digest,
+                    Instant::now(),
+                )
             {
                 return Err(MapReject::RateLimited);
             }
@@ -1864,6 +1873,9 @@ impl ControlState {
                 return Err(MapReject::PersistFailed);
             };
             guard = reacquired;
+            if let Some(live) = guard.nodes.get_mut(&node_id) {
+                live.persist_in_flight = false;
+            }
         }
         if did_persist {
             let mut post_mutated = false;
@@ -1898,7 +1910,7 @@ impl ControlState {
                     self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
                 else {
                     let rb = self.lock_inner();
-                    self.best_effort_restore_persisted_state(&rb);
+                    self.best_effort_restore_persisted_state(rb);
                     return Err(MapReject::PersistFailed);
                 };
                 guard = reacquired2;
@@ -2076,7 +2088,11 @@ impl ControlState {
         if did_persist {
             if !rate_prechecked
                 && !cand.is_static
-                && !guard.allow_durable_persist(client_machine_key, Instant::now())
+                && !guard.allow_durable_persist_with_bk(
+                    client_machine_key,
+                    cand.bootstrap_key_digest,
+                    Instant::now(),
+                )
             {
                 return Err(MapReject::RateLimited);
             }
@@ -2086,6 +2102,9 @@ impl ControlState {
                 return Err(MapReject::PersistFailed);
             };
             guard = reacquired;
+            if let Some(live) = guard.nodes.get_mut(&node_id) {
+                live.persist_in_flight = false;
+            }
         }
         if did_persist {
             let mut post_mutated = false;
@@ -2120,7 +2139,7 @@ impl ControlState {
                     self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
                 else {
                     let rb = self.lock_inner();
-                    self.best_effort_restore_persisted_state(&rb);
+                    self.best_effort_restore_persisted_state(rb);
                     return Err(MapReject::PersistFailed);
                 };
                 guard = reacquired2;

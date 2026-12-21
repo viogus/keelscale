@@ -1694,24 +1694,11 @@ impl PeerTracker {
             }
             return id;
         }
-        let local_tn_owned = self.peer_db.local_tailnet().map(str::to_owned);
-        let local_tn = local_tn_owned.as_deref();
-        let foreign_dup_of_live_local = !node.in_local_tailnet(local_tn)
-            && (self.peer_db.get(&node_key).is_some_and(|(oid, owner)| {
-                owner.stable_id != node.stable_id
-                    && self.peer_db.is_tunnel_peer_owner(oid)
-                    && owner.in_local_tailnet(local_tn)
-            }) || ts_keys::x25519_cofactor_id(&node_key.to_bytes())
-                .and_then(|cid| self.peer_db.cofactor_owner(&cid))
-                .and_then(|oid| self.peer_db.get(&oid))
-                .is_some_and(|(oid, owner)| {
-                    owner.stable_id != node.stable_id
-                        && self.peer_db.is_tunnel_peer_owner(oid)
-                        && owner.in_local_tailnet(local_tn)
-                }));
-        if foreign_dup_of_live_local {
+        if !self.peer_db.would_win_node_key(node) {
             return self.store_disco(node, EndpointDisco::default());
         }
+        let local_tn_owned = self.peer_db.local_tailnet().map(str::to_owned);
+        let local_tn = local_tn_owned.as_deref();
         if self
             .endpoint_disco_owners
             .get(&node_key)
@@ -2202,7 +2189,11 @@ impl PeerTracker {
                     reply.send(
                         self.peer_db
                             .get_route(ip.into())
-                            .filter(|(_id, node)| !node.expired && !node.unsigned_peer_api_only)
+                            .filter(|(id, node)| {
+                                !node.expired
+                                    && !node.unsigned_peer_api_only
+                                    && self.peer_db.is_tunnel_peer_owner(*id)
+                            })
                             .map(|(_id, node)| node.clone())
                             .collect(),
                     );

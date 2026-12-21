@@ -417,7 +417,7 @@ impl Netstack {
             self.remove_socket(h);
         }
         for h in closed {
-            self.queue_pending_tcp_close(h);
+            self.remove_socket(h);
         }
         let Some(accepted) = self
             .tcp_listeners
@@ -439,7 +439,7 @@ impl Netstack {
             }
         }
         for h in stale_accept {
-            self.queue_pending_tcp_close(h);
+            self.remove_socket(h);
         }
     }
 
@@ -449,42 +449,81 @@ impl Netstack {
     /// half-open queue is empty are established-but-unaccepted sockets shed. Aborted sockets are
     /// pushed to `pending_tcp_closes` so `drain_tcp_closes` reclaims them once they reach `Closed`.
     fn enforce_listen_backlog(&mut self, handle: ListenerHandle) {
+        use alloc::collections::BTreeMap;
+        use core::net::IpAddr;
+
         let backlog = self.config.tcp_listen_backlog.max(1);
         loop {
-            let listener = match self.tcp_listeners.get_mut(&handle) {
-                Some(l) => l,
-                None => return,
+            let (total, victim) = {
+                let Some(listener) = self.tcp_listeners.get(&handle) else {
+                    return;
+                };
+                let total = listener.half_open_queue.len() + listener.accept_queue.len();
+                if total < backlog {
+                    return;
+                }
+                let mut src_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                let mut src_oldest_ho: BTreeMap<IpAddr, (usize, SocketId)> = BTreeMap::new();
+                let mut src_oldest_acc: BTreeMap<IpAddr, (usize, SocketId)> = BTreeMap::new();
+                for (idx, &(h, _)) in listener.half_open_queue.iter().enumerate() {
+                    if self.socket_matches::<tcp::Socket>(h)
+                        && let Some(ep) =
+                            self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
+                    {
+                        let ip: IpAddr = ep.addr.into();
+                        *src_counts.entry(ip).or_default() += 1;
+                        src_oldest_ho.entry(ip).or_insert((idx, h));
+                    }
+                }
+                for (idx, &h) in listener.accept_queue.iter().enumerate() {
+                    if self.socket_matches::<tcp::Socket>(h)
+                        && let Some(ep) =
+                            self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
+                    {
+                        let ip: IpAddr = ep.addr.into();
+                        *src_counts.entry(ip).or_default() += 1;
+                        src_oldest_acc.entry(ip).or_insert((idx, h));
+                    }
+                }
+                let fair_share = (backlog / src_counts.len().max(1)).max(1);
+                let over_ip = src_counts
+                    .iter()
+                    .filter(|&(_, &cnt)| cnt > fair_share)
+                    .max_by_key(|&(_, &cnt)| cnt)
+                    .map(|(&ip, _)| ip);
+                let picked = over_ip.and_then(|ip| {
+                    src_oldest_ho
+                        .get(&ip)
+                        .map(|&(idx, _)| (true, idx))
+                        .or_else(|| src_oldest_acc.get(&ip).map(|&(idx, _)| (false, idx)))
+                });
+                (total, picked)
             };
-            // Room for the one about to be enqueued?
-            if listener.half_open_queue.len() + listener.accept_queue.len() < backlog {
+            let _ = total;
+            let Some(listener) = self.tcp_listeners.get_mut(&handle) else {
                 return;
-            }
-            // Shed the oldest half-open first; only when none remain shed the oldest
-            // established-but-unaccepted (it carries real buffered data, so it is the costlier drop).
-            let victim = listener
-                .half_open_queue
-                .pop_front()
-                .map(|(h, _)| h)
-                .or_else(|| listener.accept_queue.pop_front());
+            };
+            let victim = match victim {
+                Some((true, idx)) => listener.half_open_queue.remove(idx).map(|(h, _)| h),
+                Some((false, idx)) => listener.accept_queue.remove(idx),
+                None => listener
+                    .half_open_queue
+                    .pop_front()
+                    .map(|(h, _)| h)
+                    .or_else(|| listener.accept_queue.pop_front()),
+            };
             let Some(victim) = victim else {
-                // Both queues empty but the sum still >= backlog is impossible; guard anyway.
                 return;
             };
             tracing::debug!(
                 ?victim,
                 backlog,
-                "accept backlog full; aborting oldest pending connection to make room"
+                "accept backlog full; aborting pending connection to make room"
             );
-            // `abort()` (RST) rather than `close()` (FIN) so the slot frees on the next
-            // `drain_tcp_closes` without a `FinWait` lifetime: abort moves the socket to `Closed`
-            // synchronously, which is exactly the state `drain_tcp_closes` reaps.
             if self.socket_matches::<tcp::Socket>(victim) {
                 self.socket_set.get_mut::<tcp::Socket>(victim.slot).abort();
                 self.defer_aborted_tcp_reap(victim);
             }
-            // Same diagnostic guard as the accept-path close: under a sustained flood every shed
-            // victim lands here, and `drain_tcp_closes` only runs once per poll, so a burst can
-            // pile up between drains.
             if self.pending_tcp_closes.len() > 10000 {
                 tracing::warn!("large number of pending closes");
             }
@@ -1377,7 +1416,10 @@ mod tests {
                 .all(|&(h, _)| h != closed_h),
             "closed socket in half_open_queue must be reaped by prune_reset_half_open"
         );
-        assert!(stack.pending_tcp_closes.contains_key(&closed_h));
+        assert!(
+            !stack.socket_set.iter().any(|(s, _)| s == closed_h.slot),
+            "closed socket in half_open_queue must be removed immediately"
+        );
     }
 
     #[test]
@@ -1426,6 +1468,9 @@ mod tests {
             .push_back(dead_h);
         stack.prune_reset_half_open(l_quiet);
         assert!(!stack.tcp_listeners[&l_quiet].accept_queue.contains(&dead_h));
-        assert!(stack.pending_tcp_closes.contains_key(&dead_h));
+        assert!(
+            !stack.socket_set.iter().any(|(s, _)| s == dead_h.slot),
+            "closed socket in accept_queue must be removed immediately"
+        );
     }
 }

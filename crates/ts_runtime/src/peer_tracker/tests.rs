@@ -2404,6 +2404,8 @@ async fn m06_h10_live_to_live_rehome_and_from_cache_flag() {
     let mut live_b = live_a.clone();
     live_b.stable_id = StableNodeId("b-live-2".to_string());
     live_b.id = 201;
+    live_b.node_key = ts_keys::NodeKeyPair::new().public;
+    live_b.disco_key = Some(ts_keys::DiscoPrivateKey::random().public_key());
     let id_a = db.upsert(&live_a);
     let id_b = db.upsert(&live_b);
     assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_a));
@@ -2414,6 +2416,52 @@ async fn m06_h10_live_to_live_rehome_and_from_cache_flag() {
     db.upsert(&live_a_renamed);
     assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_b));
     assert_eq!(db.get(&"renamed-host").map(|(id, _)| id), Some(id_a));
+
+    // Sibling promotion via `remove` rebuilds `ip_idx`, `name_idx`, `disco_idx`, and `route_idx`.
+    let shared_nk = ts_keys::NodeKeyPair::new().public;
+    let mut s1 = peer_node("sib-a", [71u8; 32]);
+    s1.stable_id = StableNodeId("a-sib".to_string());
+    s1.id = 301;
+    s1.node_key = shared_nk;
+    s1.disco_key = Some(ts_keys::DiscoPrivateKey::random().public_key());
+    s1.tailnet_address.ipv4 = "100.64.0.41/32".parse().unwrap();
+    s1.addresses = vec!["100.64.0.41/32".parse().unwrap()];
+    s1.accepted_routes = vec!["10.77.0.0/24".parse().unwrap()];
+
+    let mut s2 = peer_node("sib-b", [72u8; 32]);
+    s2.stable_id = StableNodeId("b-sib".to_string());
+    s2.id = 302;
+    s2.node_key = shared_nk;
+    s2.disco_key = Some(ts_keys::DiscoPrivateKey::random().public_key());
+    s2.tailnet_address.ipv4 = "100.64.0.42/32".parse().unwrap();
+    s2.addresses = vec!["100.64.0.42/32".parse().unwrap()];
+    s2.accepted_routes = vec!["10.88.0.0/24".parse().unwrap()];
+
+    let id_s1 = db.upsert(&s1);
+    let id_s2 = db.upsert(&s2);
+    assert!(db.is_tunnel_peer_owner(id_s1));
+    assert!(!db.is_tunnel_peer_owner(id_s2));
+    assert!(db.remove(&id_s1).is_some());
+    assert!(db.is_tunnel_peer_owner(id_s2));
+    assert_eq!(db.get(&"sib-b").map(|(id, _)| id), Some(id_s2));
+    assert_eq!(
+        db.get(&IpAddr::V4("100.64.0.42".parse().unwrap()))
+            .map(|(id, _)| id),
+        Some(id_s2)
+    );
+    assert!(
+        db.get_route("10.88.0.1/32".parse().unwrap())
+            .any(|(id, _)| id == id_s2)
+    );
+    // Foreign Tailscale CGNAT `/32` accepted_routes are rejected by `peer_route_allowed`.
+    let vip_owners = crate::route_updater::compute_vip_owners(&db, db.local_tailnet());
+    assert!(!crate::route_updater::peer_route_allowed(
+        &db,
+        &vip_owners,
+        id_s2,
+        &s2,
+        "100.64.0.99/32".parse().unwrap(),
+    ));
 
     // `[H-10]`: cached replay publishes `from_cache: true`, cleared once a live update arrives.
     use crate::actor::Spawn as _;

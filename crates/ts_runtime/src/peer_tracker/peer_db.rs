@@ -211,6 +211,61 @@ impl PeerDb {
         self.index_state.nk_cofactor_idx.get(cid).copied()
     }
 
+    /// Return whether `incoming` would win canonical ownership of its canonical contributory
+    /// X25519 `node_key` and cofactor ID under `upsert` / `rebuild_unique_indices` priority rules.
+    pub fn would_win_node_key(&self, incoming: &Node) -> bool {
+        if incoming.unsigned_peer_api_only {
+            return false;
+        }
+        let kb = incoming.node_key.to_bytes();
+        if !ts_keys::is_canonical_x25519_public(&kb) {
+            return false;
+        }
+        let Some(cid) = ts_keys::x25519_cofactor_id(&kb) else {
+            return false;
+        };
+        let incoming_id = self
+            .index_state
+            .stableid_idx
+            .get(&incoming.stable_id)
+            .copied();
+        let peer_tier = |n: &Node| -> u8 {
+            if n.unsigned_peer_api_only {
+                0
+            } else if n.expired {
+                1
+            } else {
+                2
+            }
+        };
+        let local_tn = self.local_tailnet.as_deref();
+        let beats = |existing: Option<PeerId>| -> bool {
+            let Some(owner) = existing else {
+                return true;
+            };
+            if incoming_id == Some(owner) || !self.is_node_owner(owner) {
+                return true;
+            }
+            let Some(owner_node) = self.peers.get(&owner) else {
+                return true;
+            };
+            let t_in = peer_tier(incoming);
+            let t_own = peer_tier(owner_node);
+            if t_in != t_own {
+                return t_in > t_own;
+            }
+            (
+                !incoming.in_local_tailnet(local_tn),
+                incoming.stable_id.0.as_str(),
+            ) < (
+                !owner_node.in_local_tailnet(local_tn),
+                owner_node.stable_id.0.as_str(),
+            )
+        };
+        beats(self.index_state.nk_idx.get(&incoming.node_key).copied())
+            && beats(self.index_state.nk_cofactor_idx.get(&cid).copied())
+    }
+
     fn rebuild_unique_indices(&mut self) {
         let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
         self.index_state.control_idx.clear();
@@ -219,6 +274,7 @@ impl PeerDb {
         self.index_state.disco_idx.clear();
         self.index_state.name_idx.clear();
         self.index_state.ip_idx = ts_bart::Table::default();
+        self.index_state.route_idx = ts_bart::Table::default();
         let mut ordered: Vec<(PeerId, &Node)> = self.peers.iter().map(|(&id, n)| (id, n)).collect();
         ordered.sort_by(|a, b| {
             let ta = if a.1.unsigned_peer_api_only {
@@ -251,18 +307,33 @@ impl PeerDb {
             if node.unsigned_peer_api_only {
                 continue;
             }
-            self.index_state.nk_idx.entry(node.node_key).or_insert(id);
             let kb = node.node_key.to_bytes();
             let raw_cof = ts_keys::x25519_cofactor_id(&kb);
-            if let Some(cid) = Self::node_cofactor(node) {
-                self.index_state.nk_cofactor_idx.entry(cid).or_insert(id);
-            }
-            let won_nk = ts_keys::is_canonical_x25519_public(&kb)
-                && self.index_state.nk_idx.get(&node.node_key) == Some(&id)
-                && raw_cof
-                    .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
-            if !won_nk {
+            if !ts_keys::is_canonical_x25519_public(&kb) {
                 continue;
+            }
+            let Some(cid) = raw_cof else {
+                continue;
+            };
+            if self.index_state.nk_idx.contains_key(&node.node_key)
+                || self.index_state.nk_cofactor_idx.contains_key(&cid)
+            {
+                continue;
+            }
+            self.index_state.nk_idx.insert(node.node_key, id);
+            self.index_state.nk_cofactor_idx.insert(cid, id);
+            if !node.expired {
+                for &route in &node.accepted_routes {
+                    self.index_state.route_idx.modify(route, |val| {
+                        if let Some(val) = val {
+                            if !val.contains(&id) {
+                                val.push(id);
+                            }
+                            return RouteModification::Noop;
+                        }
+                        RouteModification::Insert(smallvec::smallvec![id])
+                    });
+                }
             }
             if let Some(dk) = node.disco_key
                 && (is_live(node)
@@ -429,6 +500,11 @@ impl PeerDb {
         // `name_idx`, `ip_idx`, and `route_idx`; `expired` peers never overwrite live signed peers
         // in shared indices (`[H-09]`). Enforce symmetric `won_nk` ownership with
         // `rebuild_unique_indices` and retract displaced losers.
+        let old_owned_nk = old.is_some_and(|o| {
+            self.index_state.nk_idx.get(&o.node_key) == Some(&id)
+                && Self::node_cofactor(o)
+                    .is_some_and(|c| self.index_state.nk_cofactor_idx.get(&c) == Some(&id))
+        });
         if let Some(old_node) = old
             && (new.unsigned_peer_api_only || old_node.node_key != new.node_key)
         {
@@ -438,37 +514,48 @@ impl PeerDb {
             }
         }
         let mut displaced_nk_owners: Vec<PeerId> = Vec::new();
-        if !new.unsigned_peer_api_only {
+        let new_kb = new.node_key.to_bytes();
+        let new_canonical = ts_keys::is_canonical_x25519_public(&new_kb);
+        let new_cof = if new_canonical {
+            ts_keys::x25519_cofactor_id(&new_kb)
+        } else {
+            None
+        };
+        if !new.unsigned_peer_api_only
+            && let Some(new_cid) = new_cof
+        {
             let prev_nk_owner = self.index_state.nk_idx.get(&new.node_key).copied();
-            if can_claim_unique(prev_nk_owner, &self.peers, new) {
+            let prev_cof_owner = self.index_state.nk_cofactor_idx.get(&new_cid).copied();
+            let nk_claimable = prev_nk_owner.is_some_and(|p| !self.is_node_owner(p))
+                || can_claim_unique(prev_nk_owner, &self.peers, new);
+            let cof_claimable = prev_cof_owner.is_some_and(|p| !self.is_node_owner(p))
+                || can_claim_unique(prev_cof_owner, &self.peers, new);
+            if nk_claimable && cof_claimable {
                 if let Some(prev) = prev_nk_owner
                     && prev != id
                 {
                     displaced_nk_owners.push(prev);
                 }
-                self.index_state.nk_idx.insert(new.node_key, id);
-            }
-        }
-        if !new.unsigned_peer_api_only
-            && let Some(new_cid) = Self::node_cofactor(new)
-        {
-            let prev_cof_owner = self.index_state.nk_cofactor_idx.get(&new_cid).copied();
-            if can_claim_unique(prev_cof_owner, &self.peers, new) {
                 if let Some(prev) = prev_cof_owner
                     && prev != id
                     && !displaced_nk_owners.contains(&prev)
                 {
                     displaced_nk_owners.push(prev);
                 }
+                self.index_state.nk_idx.insert(new.node_key, id);
                 self.index_state.nk_cofactor_idx.insert(new_cid, id);
             }
         }
-        let new_kb = new.node_key.to_bytes();
         let won_nk = !new.unsigned_peer_api_only
-            && ts_keys::is_canonical_x25519_public(&new_kb)
+            && new_canonical
             && self.index_state.nk_idx.get(&new.node_key) == Some(&id)
-            && ts_keys::x25519_cofactor_id(&new_kb)
-                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
+            && new_cof.is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
+        let need_full_rebuild = !displaced_nk_owners.is_empty()
+            || (old_owned_nk
+                && (!won_nk
+                    || old.is_some_and(|o| {
+                        o.node_key != new.node_key || (is_live(o) && !is_live(new))
+                    })));
         for loser in displaced_nk_owners {
             if let Some(ln) = self.peers.get(&loser) {
                 delete_if_owned(&mut self.index_state.nk_idx, &ln.node_key, loser);
@@ -695,7 +782,9 @@ impl PeerDb {
         }
 
         self.peers.insert(id, new.clone());
-        if let Some(old_node) = old_live_snapshot {
+        if need_full_rebuild {
+            self.rebuild_unique_indices();
+        } else if let Some(old_node) = old_live_snapshot {
             self.rehome_unique_indices(&old_node);
         }
 
@@ -705,10 +794,25 @@ impl PeerDb {
     /// Remove a peer by a given indexed field.
     pub fn remove(&mut self, field: &dyn IndexedField) -> Option<(PeerId, Node)> {
         let id = field.lookup(self)?;
-
         let node = self.peers.remove(&id)?;
+        let vacated_nk = self.index_state.nk_idx.get(&node.node_key) == Some(&id)
+            || Self::node_cofactor(&node)
+                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
         self.index_state.remove(id, &node);
-        self.rehome_unique_indices(&node);
+        let has_sibling = vacated_nk && {
+            let dep_cid = Self::node_cofactor(&node);
+            self.peers.values().any(|cand| {
+                !cand.unsigned_peer_api_only
+                    && ts_keys::is_canonical_x25519_public(&cand.node_key.to_bytes())
+                    && (cand.node_key == node.node_key
+                        || (dep_cid.is_some() && Self::node_cofactor(cand) == dep_cid))
+            })
+        };
+        if has_sibling {
+            self.rebuild_unique_indices();
+        } else {
+            self.rehome_unique_indices(&node);
+        }
 
         Some((id, node))
     }
@@ -900,13 +1004,31 @@ impl PeerDb {
             }
         };
         let local_tn = self.local_tailnet.as_deref();
+        let is_nk_owner = |id: PeerId,
+                           n: &Node,
+                           nk_idx: &HashMap<NodePublicKey, PeerId>,
+                           nk_cof: &HashMap<[u8; 32], PeerId>|
+         -> bool {
+            let kb = n.node_key.to_bytes();
+            !n.unsigned_peer_api_only
+                && ts_keys::is_canonical_x25519_public(&kb)
+                && nk_idx.get(&n.node_key) == Some(&id)
+                && ts_keys::x25519_cofactor_id(&kb).is_some_and(|cid| nk_cof.get(&cid) == Some(&id))
+        };
         let pick_candidate = |peers: &HashMap<PeerId, Node>,
+                              nk_idx: &HashMap<NodePublicKey, PeerId>,
+                              nk_cof: &HashMap<[u8; 32], PeerId>,
                               require_live: bool,
+                              require_owner: bool,
                               matches: &dyn Fn(&Node) -> bool|
          -> Option<PeerId> {
             peers
                 .iter()
-                .filter(|(_, n)| !n.unsigned_peer_api_only && (!require_live || is_live(n)))
+                .filter(|(id, n)| {
+                    !n.unsigned_peer_api_only
+                        && (!require_live || is_live(n))
+                        && (!require_owner || is_nk_owner(**id, n, nk_idx, nk_cof))
+                })
                 .filter(|(_, n)| matches(n))
                 .min_by_key(|(_, n)| {
                     (
@@ -958,8 +1080,17 @@ impl PeerDb {
             self.index_state.nk_idx.get(&departed.node_key).copied(),
         );
         if need_nk
-            && let Some(cand) =
-                pick_candidate(&self.peers, live_only, &|n| n.node_key == departed.node_key)
+            && let Some(cand) = pick_candidate(
+                &self.peers,
+                &self.index_state.nk_idx,
+                &self.index_state.nk_cofactor_idx,
+                live_only,
+                false,
+                &|n| {
+                    ts_keys::is_canonical_x25519_public(&n.node_key.to_bytes())
+                        && n.node_key == departed.node_key
+                },
+            )
         {
             self.index_state.nk_idx.insert(departed.node_key, cand);
         }
@@ -969,9 +1100,17 @@ impl PeerDb {
                 self.index_state.nk_cofactor_idx.get(&dep_cid).copied(),
             );
             if need_cof
-                && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    Self::node_cofactor(n) == Some(dep_cid)
-                })
+                && let Some(cand) = pick_candidate(
+                    &self.peers,
+                    &self.index_state.nk_idx,
+                    &self.index_state.nk_cofactor_idx,
+                    live_only,
+                    false,
+                    &|n| {
+                        ts_keys::is_canonical_x25519_public(&n.node_key.to_bytes())
+                            && Self::node_cofactor(n) == Some(dep_cid)
+                    },
+                )
             {
                 self.index_state.nk_cofactor_idx.insert(dep_cid, cand);
             }
@@ -981,8 +1120,14 @@ impl PeerDb {
             let (need_dk, live_only) =
                 needs_rehome(&self.peers, self.index_state.disco_idx.get(&dk).copied());
             if need_dk
-                && let Some(cand) =
-                    pick_candidate(&self.peers, live_only, &|n| n.disco_key == Some(dk))
+                && let Some(cand) = pick_candidate(
+                    &self.peers,
+                    &self.index_state.nk_idx,
+                    &self.index_state.nk_cofactor_idx,
+                    live_only,
+                    true,
+                    &|n| n.disco_key == Some(dk),
+                )
             {
                 self.index_state.disco_idx.insert(dk, cand);
             }
@@ -1002,12 +1147,19 @@ impl PeerDb {
             let (need_name, live_only) =
                 needs_rehome(&self.peers, self.index_state.name_idx.get(&key).copied());
             if need_name
-                && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    (is_bare_host
-                        && canon_name(&n.hostname) == key
-                        && Self::bare_hostname_allowed(local_tn, n))
-                        || n.fqdn_opt(false).is_some_and(|f| canon_name(&f) == key)
-                })
+                && let Some(cand) = pick_candidate(
+                    &self.peers,
+                    &self.index_state.nk_idx,
+                    &self.index_state.nk_cofactor_idx,
+                    live_only,
+                    true,
+                    &|n| {
+                        (is_bare_host
+                            && canon_name(&n.hostname) == key
+                            && Self::bare_hostname_allowed(local_tn, n))
+                            || n.fqdn_opt(false).is_some_and(|f| canon_name(&f) == key)
+                    },
+                )
             {
                 self.index_state.name_idx.insert(key, cand);
             }
@@ -1020,10 +1172,17 @@ impl PeerDb {
                 self.index_state.ip_idx.lookup_prefix_exact(v4_net).copied(),
             );
             if need_v4
-                && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    ipnet::IpNet::from(n.tailnet_address.ipv4) == v4_net
-                        || Self::secondary_host_prefixes(n).contains(&v4_net)
-                })
+                && let Some(cand) = pick_candidate(
+                    &self.peers,
+                    &self.index_state.nk_idx,
+                    &self.index_state.nk_cofactor_idx,
+                    live_only,
+                    true,
+                    &|n| {
+                        ipnet::IpNet::from(n.tailnet_address.ipv4) == v4_net
+                            || Self::secondary_host_prefixes(n).contains(&v4_net)
+                    },
+                )
             {
                 self.index_state.ip_idx.insert(v4_net, cand);
             }
@@ -1035,10 +1194,17 @@ impl PeerDb {
                 self.index_state.ip_idx.lookup_prefix_exact(v6_net).copied(),
             );
             if need_v6
-                && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    ipnet::IpNet::from(n.tailnet_address.ipv6) == v6_net
-                        || Self::secondary_host_prefixes(n).contains(&v6_net)
-                })
+                && let Some(cand) = pick_candidate(
+                    &self.peers,
+                    &self.index_state.nk_idx,
+                    &self.index_state.nk_cofactor_idx,
+                    live_only,
+                    true,
+                    &|n| {
+                        ipnet::IpNet::from(n.tailnet_address.ipv6) == v6_net
+                            || Self::secondary_host_prefixes(n).contains(&v6_net)
+                    },
+                )
             {
                 self.index_state.ip_idx.insert(v6_net, cand);
             }
@@ -1052,11 +1218,18 @@ impl PeerDb {
                     .copied(),
             );
             if need_sec
-                && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    ipnet::IpNet::from(n.tailnet_address.ipv4) == sec_net
-                        || ipnet::IpNet::from(n.tailnet_address.ipv6) == sec_net
-                        || Self::secondary_host_prefixes(n).contains(&sec_net)
-                })
+                && let Some(cand) = pick_candidate(
+                    &self.peers,
+                    &self.index_state.nk_idx,
+                    &self.index_state.nk_cofactor_idx,
+                    live_only,
+                    true,
+                    &|n| {
+                        ipnet::IpNet::from(n.tailnet_address.ipv4) == sec_net
+                            || ipnet::IpNet::from(n.tailnet_address.ipv6) == sec_net
+                            || Self::secondary_host_prefixes(n).contains(&sec_net)
+                    },
+                )
             {
                 self.index_state.ip_idx.insert(sec_net, cand);
             }

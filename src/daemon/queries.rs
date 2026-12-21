@@ -22,7 +22,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         let st = ctx
             .state
             .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (st.prefs.control_url.clone(), st.prefs.clone())
     };
 

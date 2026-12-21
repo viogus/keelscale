@@ -887,15 +887,33 @@ impl FreeBsdHostNet {
                 .pending_rm_v6
                 .iter()
                 .any(|(_, r)| r.net.prefix_len() <= 1);
-        let v4_live_exit = self
+        let v4_any_live_slash1 = self
             .installed_routes_v4
             .iter()
-            .any(|r| r.net.prefix_len() <= 1 && r.target != RouteTarget::Blackhole);
-        let v6_live_exit = self
+            .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Interface);
+        let v6_any_live_slash1 = self
             .installed_routes_v6
             .iter()
-            .any(|r| r.net.prefix_len() <= 1 && r.target != RouteTarget::Blackhole);
-        pending_slash1 || (v4_blackhole && !v4_live_exit) || (v6_blackhole && !v6_live_exit)
+            .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Interface);
+        let has_live_v4_pair = !v4_blackhole
+            && [IPV4_LOW_HALF, IPV4_HIGH_HALF].into_iter().all(|half| {
+                self.installed_routes_v4.contains(&TrackedRouteV4 {
+                    net: half,
+                    target: RouteTarget::Interface,
+                })
+            });
+        let has_live_v6_pair = !v6_blackhole
+            && [IPV6_LOW_HALF, IPV6_HIGH_HALF].into_iter().all(|half| {
+                self.installed_routes_v6.contains(&TrackedRouteV6 {
+                    net: half,
+                    target: RouteTarget::Interface,
+                })
+            });
+        pending_slash1
+            || (v4_blackhole && v4_any_live_slash1)
+            || (v6_blackhole && v6_any_live_slash1)
+            || (v4_blackhole && !has_live_v6_pair)
+            || (v6_blackhole && !has_live_v4_pair)
     }
 
     fn restore_addresses_on_error(
@@ -2327,9 +2345,60 @@ mod tests {
         });
         assert!(host.has_blackhole_or_stuck_exit_killswitch());
         host.installed_routes_v6.push(TrackedRouteV6 {
-            net: IPV6_LOW_HALF,
+            net: IPV6_HIGH_HALF,
             target: RouteTarget::Interface,
         });
-        assert!(!host.has_blackhole_or_stuck_exit_killswitch());
+        assert!(
+            host.has_blackhole_or_stuck_exit_killswitch(),
+            "half-blackholed IPv6 family must still block DNS clear"
+        );
+        host.installed_routes_v6 = vec![
+            TrackedRouteV6 {
+                net: IPV6_LOW_HALF,
+                target: RouteTarget::Interface,
+            },
+            TrackedRouteV6 {
+                net: IPV6_HIGH_HALF,
+                target: RouteTarget::Interface,
+            },
+        ];
+        host.installed_routes_v4 = vec![
+            TrackedRouteV4 {
+                net: IPV4_LOW_HALF,
+                target: RouteTarget::Blackhole,
+            },
+            TrackedRouteV4 {
+                net: IPV4_HIGH_HALF,
+                target: RouteTarget::Blackhole,
+            },
+        ];
+        assert!(
+            !host.has_blackhole_or_stuck_exit_killswitch(),
+            "live IPv6 exit pair allows DNS clear while IPv4 is blackholed"
+        );
+        host.installed_routes_v4 = vec![
+            TrackedRouteV4 {
+                net: IPV4_LOW_HALF,
+                target: RouteTarget::Interface,
+            },
+            TrackedRouteV4 {
+                net: IPV4_HIGH_HALF,
+                target: RouteTarget::Interface,
+            },
+        ];
+        host.installed_routes_v6 = vec![
+            TrackedRouteV6 {
+                net: IPV6_LOW_HALF,
+                target: RouteTarget::Blackhole,
+            },
+            TrackedRouteV6 {
+                net: IPV6_HIGH_HALF,
+                target: RouteTarget::Blackhole,
+            },
+        ];
+        assert!(
+            !host.has_blackhole_or_stuck_exit_killswitch(),
+            "live IPv4 exit pair allows DNS clear while IPv6 is blackholed"
+        );
     }
 }

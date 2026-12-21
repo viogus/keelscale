@@ -2242,3 +2242,100 @@ fn post_7f7a06a_reload_manifest_cofactor_collision_and_old_key_self_torsion() {
     m2.nodes[1].node_key = nk1_noncanon;
     assert!(state.reload_manifest(m2).is_err());
 }
+
+#[test]
+fn post_2ab1ce6_quota_isolation_atomic_bk_debit_and_multi_ephemeral_reap() {
+    let nk_v = ts_keys::NodeKeyPair::new().public;
+    let mk_v = ts_keys::MachineKeyPair::new().public;
+    let mk_atk = ts_keys::MachineKeyPair::new().public;
+    let secret = "post2ab1ce6-eph-secret";
+    let sha = sha256_hex(secret);
+    let raw = format!(
+        r#"{{
+  "domain": "corp.ts.net",
+  "bootstrap_keys": [{{"name": "eph", "key_sha256": "{sha}", "tags": ["tag:ci"], "ephemeral": true}}],
+  "tagOwners": {{"tag:ci": ["a@corp.ts.net"]}},
+  "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}]
+}}"#
+    );
+    let manifest = crate::manifest::TailnetManifest::parse_and_validate(&raw).unwrap();
+    let bk_digest = manifest.bootstrap_keys[0].digest;
+    let state = ControlState::new(manifest, None).unwrap();
+    let (resp, _) = state.handle_register(
+        mk_v,
+        WireRegisterRequest {
+            node_key: Some(nk_v),
+            auth: Some(crate::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ephemeral: true,
+            ..Default::default()
+        },
+    );
+    assert!(resp.machine_authorized);
+
+    // Cross-tenant register quota check must NOT debit victim's bootstrap-key bucket.
+    let before_bk = state
+        .lock_inner()
+        .register_bk_buckets
+        .get(&bk_digest)
+        .map(|b| b.millitokens());
+    assert!(state.try_acquire_register_quota(
+        mk_atk,
+        &WireRegisterRequest {
+            node_key: Some(nk_v),
+            ..Default::default()
+        },
+    ));
+    let after_bk = state
+        .lock_inner()
+        .register_bk_buckets
+        .get(&bk_digest)
+        .map(|b| b.millitokens());
+    assert_eq!(after_bk, before_bk);
+
+    // Atomic two-phase durable persist check must not drain machine bucket when BK bucket is empty.
+    let now = Instant::now();
+    {
+        let mut g = state.lock_inner();
+        g.durable_bk_buckets.insert(
+            bk_digest,
+            crate::state_helpers::SimpleRateBucket::new(0, 0, now),
+        );
+        assert!(!g.allow_durable_persist_with_bk(mk_v, Some(bk_digest), now));
+        assert!(!g.machine_durable_persist_buckets.contains_key(&mk_v));
+    }
+
+    // Reaping 2 isolated route-less ephemerals emits per-node revisions (not global bump).
+    let nk_v2 = ts_keys::NodeKeyPair::new().public;
+    let mk_v2 = ts_keys::MachineKeyPair::new().public;
+    let (resp2, _) = state.handle_register(
+        mk_v2,
+        WireRegisterRequest {
+            node_key: Some(nk_v2),
+            auth: Some(crate::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ephemeral: true,
+            ..Default::default()
+        },
+    );
+    assert!(resp2.machine_authorized);
+    let mut g = state.lock_inner();
+    let prev_rev = g.revision;
+    for rec in g.nodes.values_mut() {
+        rec.created = chrono::Utc::now() - chrono::Duration::seconds(120);
+        rec.last_seen = None;
+    }
+    assert!(crate::state_helpers::sync_reaped_ephemerals(
+        &mut g,
+        &state.rev_tx,
+        chrono::Utc::now(),
+        None
+    ));
+    assert_eq!(g.revision, prev_rev + 2);
+    assert_eq!(
+        g.recent_single_node_revs[(g.revision as usize) & 31].0,
+        g.revision
+    );
+}

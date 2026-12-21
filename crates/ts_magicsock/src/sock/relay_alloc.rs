@@ -303,9 +303,8 @@ impl MagicSock {
             // Clear in-flight direct pings and untrust `best` so pongs dropped by `RelayOnly`'s
             // own inbound gate are never misattributed as network packet loss.
             let mut paths = lock(&self.paths);
-            for pp in paths.values_mut() {
-                pp.invalidate_best();
-            }
+            paths.invalidate_all_best();
+            self.has_pending_udp_rx.store(false, Ordering::Release);
         } else if !prev.allows_direct() {
             let mut paths = lock(&self.paths);
             for pp in paths.values_mut() {

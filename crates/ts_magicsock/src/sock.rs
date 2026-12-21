@@ -497,7 +497,7 @@ impl MagicSock {
                 receiver: crate::receive_batch::enabled()
                     .then(|| crate::receive_batch::Receiver::with_gro(udp_gro)),
                 rebound,
-                last_activity: None,
+                last_activity: ([None; 16], 0),
                 connected_streak: 0,
             }),
             udp_gro_active: AtomicBool::new(udp_gro),
@@ -965,9 +965,7 @@ impl MagicSock {
         *lock(&self.cached_dynamic_relay_ips) = None;
         {
             let mut paths = lock(&self.paths);
-            for peer in paths.values_mut() {
-                peer.invalidate_best();
-            }
+            paths.invalidate_all_best();
             self.has_pending_udp_rx.store(false, Ordering::Release);
         }
         lock(&self.stun_in_flight).clear();
@@ -1530,9 +1528,7 @@ impl MagicSock {
             return;
         }
         let mut paths = lock(&self.paths);
-        for pp in paths.values_mut() {
-            pp.set_heartbeat_disabled(silent);
-        }
+        paths.set_all_heartbeat_disabled(silent);
         if !silent {
             self.has_pending_udp_rx.store(false, Ordering::Release);
         }
@@ -1545,8 +1541,13 @@ impl MagicSock {
     }
 
     /// Confirm a previously recorded pending UDP receive after WireGuard AEAD verifies a direct
-    /// UDP packet from `confirmed_src` (`Dual 2A H-02`, `post-b9dc61e`).
-    pub fn confirm_authenticated_udp_rx(&self, peer: &DiscoPublicKey, confirmed_src: SocketAddr) {
+    /// UDP packet from `(confirmed_src, confirmed_local_ip)` (`Dual 2A H-02`, `Dual 2A #3`).
+    pub fn confirm_authenticated_udp_rx(
+        &self,
+        peer: &DiscoPublicKey,
+        confirmed_src: SocketAddr,
+        confirmed_local_ip: Option<IpAddr>,
+    ) {
         if !self.silent_disco.load(Ordering::Relaxed)
             || self.only_tcp_443()
             || !self.has_pending_udp_rx.load(Ordering::Acquire)
@@ -1556,11 +1557,14 @@ impl MagicSock {
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Instant::now();
         let mut paths = lock(&self.paths);
-        if let Some(pp) = paths.get_mut(peer)
-            && pp.confirm_pending_udp_rx(confirmed_src, now)
-            && !paths.values().any(PeerPaths::has_pending_udp_rx)
-        {
-            self.has_pending_udp_rx.store(false, Ordering::Release);
+        if let Some(pp) = paths.get_mut(peer) {
+            let had_before = pp.has_pending_udp_rx();
+            let _ = pp.confirm_pending_udp_rx_with_local_ip(confirmed_src, confirmed_local_ip, now);
+            let has_after = pp.has_pending_udp_rx();
+            paths.note_pending_udp_rx_delta(had_before, has_after);
+            if had_before && !has_after && !paths.has_any_pending_udp_rx() {
+                self.has_pending_udp_rx.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -1635,6 +1639,7 @@ impl MagicSock {
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
                 .add_inbound_ping_candidates_at(eps, now);
+            paths.sync_peer_candidates(peer);
             let netmap_claims: std::collections::HashSet<SocketAddr> = learned
                 .accepted
                 .iter()
@@ -1750,6 +1755,7 @@ impl MagicSock {
         let mut paths = self.paths.lock().unwrap();
         self.peer_paths_entry(&mut paths, peer)
             .add_learned_candidates(eps);
+        paths.sync_peer_candidates(peer);
         drop(paths);
         self.record_path_cofactor(peer);
     }
@@ -1783,24 +1789,30 @@ impl MagicSock {
         let now = Instant::now();
         let paths = lock(&self.paths);
         for &addr in addrs {
+            let Some(owners) = paths.candidate_owners_for(&addr) else {
+                continue;
+            };
             let mut confirmed_owner = None;
-            let mut netmap_owner = None;
             let mut learned_owner = None;
-            for (&other_peer, pp) in paths.iter() {
+            let mut netmap_owner = None;
+            for &other_peer in owners {
                 if exclude == Some(&other_peer) {
                     continue;
                 }
+                let Some(pp) = paths.get(&other_peer) else {
+                    continue;
+                };
                 if pp.has_verified_best_addr(addr, now) {
                     confirmed_owner = Some(other_peer);
                     break;
                 }
-                if netmap_owner.is_none() && pp.has_netmap_candidate(addr) {
-                    netmap_owner = Some(other_peer);
-                } else if learned_owner.is_none() && pp.has_verified_or_netmap_candidate(addr) {
+                if learned_owner.is_none() && pp.has_learned_candidate(addr) {
                     learned_owner = Some(other_peer);
+                } else if netmap_owner.is_none() && pp.has_netmap_candidate(addr) {
+                    netmap_owner = Some(other_peer);
                 }
             }
-            if let Some(owner) = confirmed_owner.or(netmap_owner).or(learned_owner) {
+            if let Some(owner) = confirmed_owner.or(learned_owner).or(netmap_owner) {
                 out.insert(addr, owner);
             }
         }
@@ -1836,22 +1848,44 @@ impl MagicSock {
         }
 
         let _owners = lock(&self.endpoint_owners);
-        let (removed, inserted_path, netmap_other_claims) = {
+        let (removed, inserted_path, verified_other_claims) = {
+            let now = Instant::now();
             let mut paths = lock(&self.paths);
             let removed = if eps.is_empty() && !paths.contains_key(&peer) {
                 Vec::new()
             } else {
-                self.peer_paths_entry(&mut paths, peer)
-                    .reconcile_netmap_candidates(eps.iter().copied())
+                let pp = self.peer_paths_entry(&mut paths, peer);
+                let had_before = pp.has_pending_udp_rx();
+                let rem = pp.reconcile_netmap_candidates(eps.iter().copied());
+                let has_after = pp.has_pending_udp_rx();
+                paths.note_pending_udp_rx_delta(had_before, has_after);
+                if had_before && !has_after && !paths.has_any_pending_udp_rx() {
+                    self.has_pending_udp_rx.store(false, Ordering::Release);
+                }
+                rem
             };
             paths.sync_netmap_owners(peer, &eps, &removed);
-            let netmap_claims: std::collections::HashSet<SocketAddr> = eps
+            paths.sync_peer_candidates(peer);
+            // Only block an unclaimed `set_netmap_endpoints` claim if another peer has a
+            // Pong-verified `best_addr` or `CandidateSource::Learned` entry (never an unverified
+            // pre-squatted `Netmap` candidate that does not even hold `addr_to_disco`, `RT2 #1`).
+            let verified_claims: std::collections::HashSet<SocketAddr> = eps
                 .iter()
                 .copied()
-                .filter(|ep| paths.has_other_netmap_owner(ep, &peer))
+                .filter(|ep| {
+                    paths.candidate_owners_for(ep).is_some_and(|owners| {
+                        owners.iter().any(|&other| {
+                            other != peer
+                                && paths.get(&other).is_some_and(|pp| {
+                                    pp.has_verified_best_addr(*ep, now)
+                                        || pp.has_learned_candidate(*ep)
+                                })
+                        })
+                    })
+                })
                 .collect();
             let inserted = paths.contains_key(&peer);
-            (removed, inserted, netmap_claims)
+            (removed, inserted, verified_claims)
         };
         let a2d_other_owners: Vec<(SocketAddr, DiscoPublicKey)> = {
             let a2d = lock(&self.addr_to_disco);
@@ -1859,25 +1893,30 @@ impl MagicSock {
                 .filter_map(|&ep| a2d.get(&ep).filter(|&&o| o != peer).map(|&o| (ep, o)))
                 .collect()
         };
-        let mut live_other_claims = if a2d_other_owners.is_empty() {
-            std::collections::HashSet::new()
+        let (mut live_other_claims, other_holders) = if a2d_other_owners.is_empty() {
+            (
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            )
         } else {
             let now = Instant::now();
             let paths = lock(&self.paths);
-            a2d_other_owners
-                .into_iter()
-                .filter_map(|(ep, other)| {
-                    paths
-                        .get(&other)
-                        .is_some_and(|pp| {
-                            pp.has_verified_best_addr(ep, now)
-                                || pp.has_verified_or_netmap_candidate(ep)
-                        })
-                        .then_some(ep)
-                })
-                .collect()
+            let mut other_claims = std::collections::HashSet::new();
+            let mut holders = std::collections::HashSet::new();
+            for (ep, other) in a2d_other_owners {
+                if let Some(pp) = paths.get(&other) {
+                    if pp.has_verified_best_addr(ep, now) || pp.has_verified_or_netmap_candidate(ep)
+                    {
+                        other_claims.insert(ep);
+                    }
+                    if pp.has_candidate(ep) {
+                        holders.insert((ep, other));
+                    }
+                }
+            }
+            (other_claims, holders)
         };
-        live_other_claims.extend(netmap_other_claims);
+        live_other_claims.extend(verified_other_claims);
         if inserted_path || eps.is_empty() {
             self.record_path_cofactor(peer);
         }
@@ -1894,6 +1933,16 @@ impl MagicSock {
                             %peer,
                             existing = %existing,
                             "refusing unconfirmed netmap endpoint hijack of address owned by another live peer"
+                        );
+                    }
+                    Some(existing)
+                        if *existing != peer && other_holders.contains(&(*ep, *existing)) =>
+                    {
+                        tracing::debug!(
+                            %ep,
+                            %peer,
+                            existing = %existing,
+                            "refusing unconfirmed netmap endpoint overwrite of live peer attribution"
                         );
                     }
                     None if live_other_claims.contains(ep) => {
@@ -2159,7 +2208,11 @@ impl MagicSock {
                 Vec::new();
             {
                 let mut paths = lock(&self.paths);
+                let mut expired_pending = false;
                 for (&peer, pp) in paths.iter_mut() {
+                    if pp.expire_pending_udp_rx(now) {
+                        expired_pending = true;
+                    }
                     pp.prune_expired_pings(now);
                     // Apply Go's cadence gates (heartbeat only while active, 5s discovery floor on
                     // non-best candidates, good-enough quiet-down, 60s upgrade re-probe) so the on-wire
@@ -2168,6 +2221,13 @@ impl MagicSock {
                     // refreshes on the `REFRESH_BEFORE_EXPIRY` schedule.
                     let addrs = pp.pings_due(now);
                     Self::queue_candidate_pings(peer, pp, addrs, now, &mut to_ping);
+                }
+                if expired_pending {
+                    let live_pending = paths.values().filter(|p| p.has_pending_udp_rx()).count();
+                    paths.set_pending_udp_rx_count(live_pending);
+                    if live_pending == 0 {
+                        self.has_pending_udp_rx.store(false, Ordering::Release);
+                    }
                 }
             }
             self.emit_disco_pings(to_ping).await?

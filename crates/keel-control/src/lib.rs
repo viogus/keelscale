@@ -37,6 +37,8 @@ pub mod server;
 #[forbid(unsafe_code)]
 pub mod state;
 #[forbid(unsafe_code)]
+mod state_ha;
+#[forbid(unsafe_code)]
 mod state_helpers;
 #[forbid(unsafe_code)]
 mod state_reload;
@@ -402,9 +404,7 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
             if !should_sync {
                 continue;
             }
-            if retry_delay.is_none()
-                && let Some(prev) = last_sync_at
-            {
+            if let Some(prev) = last_sync_at {
                 let elapsed = prev.elapsed();
                 if elapsed < MIN_AUTH_SYNC_INTERVAL {
                     let wait = MIN_AUTH_SYNC_INTERVAL - elapsed;

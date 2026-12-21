@@ -536,12 +536,13 @@ impl Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(mut params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let (initial_ct_floor, cached_self_node) = replay_cached_netmap(&params).await;
-
         let mut init_keys = params
             .initial_keys
             .take()
             .unwrap_or_else(|| (*params.env.keys).clone());
+        let (initial_ct_floor, mut cached_self_node) =
+            replay_cached_netmap(&params, &init_keys.node_keys.public).await;
+
         let pre_boot_keys = init_keys.clone();
         let reauth_auth_key = params.auth_key.take();
         let has_reauth_key = reauth_auth_key.is_some();
@@ -580,6 +581,12 @@ impl Actor for ControlRunner {
             {
                 Ok(prep) => prep,
                 Err(ce) => {
+                    revoke_cached_netmap(
+                        &params,
+                        &mut cached_self_node,
+                        init_keys.node_keys.public,
+                    )
+                    .await;
                     let reason = crate::RegistrationError::from(&ce);
                     params
                         .state_tx
@@ -672,12 +679,24 @@ impl Actor for ControlRunner {
                             "supplied auth key rejected during node-key rotation; rolled back to \
                              prior node key and stopping runner"
                         );
+                        revoke_cached_netmap(
+                            &params,
+                            &mut cached_self_node,
+                            init_keys.node_keys.public,
+                        )
+                        .await;
                         params
                             .state_tx
                             .send_replace(crate::DeviceState::Failed(reason));
                         return Err(e.into());
                     }
                     Err(ControlError::MachineNotAuthorized(u)) => {
+                        revoke_cached_netmap(
+                            &params,
+                            &mut cached_self_node,
+                            init_keys.node_keys.public,
+                        )
+                        .await;
                         interactive_login_started = true;
                         let url = login_url.get_or_insert(u).clone();
                         tracing::info!(
@@ -696,6 +715,12 @@ impl Actor for ControlRunner {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                     Err(ControlError::NeedsMachineAuth) => {
+                        revoke_cached_netmap(
+                            &params,
+                            &mut cached_self_node,
+                            init_keys.node_keys.public,
+                        )
+                        .await;
                         let had_old = init_keys.old_node_key.is_some()
                             || init_keys.old_node_private_key.is_some();
                         init_keys.clear_old_node_key();
@@ -764,6 +789,12 @@ impl Actor for ControlRunner {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                             continue;
                         }
+                        revoke_cached_netmap(
+                            &params,
+                            &mut cached_self_node,
+                            init_keys.node_keys.public,
+                        )
+                        .await;
                         let reason = crate::RegistrationError::from(&e);
                         tracing::error!(error = %e, "registration failed; control runner stopping");
                         params
@@ -842,6 +873,12 @@ impl Actor for ControlRunner {
                     tokio::time::sleep(retry_after).await;
                 }
                 Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
+                    revoke_cached_netmap(
+                        &params,
+                        &mut cached_self_node,
+                        init_keys.node_keys.public,
+                    )
+                    .await;
                     tracing::info!(
                         "machine awaiting admin approval during session bring-up; polling until \
                          approved"
@@ -852,6 +889,12 @@ impl Actor for ControlRunner {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
                 Err(e) => {
+                    revoke_cached_netmap(
+                        &params,
+                        &mut cached_self_node,
+                        init_keys.node_keys.public,
+                    )
+                    .await;
                     tracing::error!(error = %e, "bringing up the control session failed");
                     let reason = match &e {
                         ControlRunnerError::Control(ce) => crate::RegistrationError::from(ce),
@@ -872,17 +915,17 @@ impl Actor for ControlRunner {
         // `wait_until_running` fails fast with `KeyExpired` rather than briefly reporting `Running`.
         let boot_expired_key = boot_key_expired.then_some(init_keys.node_keys.public);
         let mut initial_self_node = None;
-        if boot_key_expired && let Some(replayed_self) = cached_self_node {
-            let node_opt = replayed_self.map(|mut expired_self| {
-                expired_self.expired = true;
-                expired_self.node_key = init_keys.node_keys.public;
-                expired_self
-            });
-            initial_self_node = node_opt.clone();
+        if boot_key_expired {
+            let mut expired_self = cached_self_node
+                .take()
+                .unwrap_or_else(|| minimal_expired_self_node(init_keys.node_keys.public));
+            expired_self.expired = true;
+            expired_self.node_key = init_keys.node_keys.public;
+            initial_self_node = Some(expired_self.clone());
             if let Err(e) = params
                 .env
                 .publish(Arc::new(ts_control::StateUpdate {
-                    node: node_opt,
+                    node: Some(expired_self),
                     peer_update: Some(ts_control::PeerUpdate::Full(Vec::new())),
                     from_cache: true,
                     ..Default::default()
@@ -1001,7 +1044,9 @@ impl Actor for ControlRunner {
             control_time_tx,
             boot_expired_key,
             local_expired_self: None,
-            wire_self_node: initial_self_node,
+            // Never seed `wire_self_node` from cached/synthesized boot expiry so a split-brain
+            // `KeyExpiry: null` first wire frame cannot falsely trigger `expiry_cleared` (`Dual 3A H-1`).
+            wire_self_node: None,
             self_expiry_timer: AbortOnDrop(None),
             reauth_cooldown_timer: AbortOnDrop(None),
             reauth_bridge,
@@ -1415,12 +1460,73 @@ pub use msg_impl::*;
 #[allow(missing_docs)]
 mod msg_impl;
 
-/// Publish the cached netmap (and persisted monotonic `ControlTime` watermark), if present.
-/// Returns `(floor, replayed_self_marker)` so `on_start` can revoke cached state immediately when
-/// control reports `NodeKeyExpired: true` on boot (`Red-Team 3 #2`).
+fn minimal_expired_self_node(node_key: ts_keys::NodePublicKey) -> Node {
+    Node {
+        id: 0,
+        stable_id: ts_control::StableNodeId(String::new()),
+        hostname: String::new(),
+        user_id: 0,
+        tailnet: None,
+        tags: Vec::new(),
+        addresses: Vec::new(),
+        tailnet_address: ts_control::TailnetAddress {
+            ipv4: ipnet::Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 32),
+            ipv6: ipnet::Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 128),
+        },
+        node_key,
+        node_key_expiry: None,
+        expired: true,
+        online: Some(false),
+        last_seen: None,
+        machine_key: None,
+        disco_key: None,
+        accepted_routes: Vec::new(),
+        underlay_addresses: Vec::new(),
+        derp_region: None,
+        cap: ts_capability::CapabilityVersion::default(),
+        cap_map: ts_control::NodeCapMap::new(),
+        peerapi_port: None,
+        peerapi_dns_proxy: false,
+        is_wireguard_only: false,
+        exit_node_dns_resolvers: Vec::new(),
+        peer_relay: false,
+        ssh_host_keys: Vec::new(),
+        service_vips: Default::default(),
+        unsigned_peer_api_only: false,
+        unsigned_wire_caps: Vec::new(),
+    }
+}
+
+async fn revoke_cached_netmap(
+    params: &Params,
+    cached_self_node: &mut Option<Node>,
+    active_key: ts_keys::NodePublicKey,
+) {
+    let Some(mut revoked) = cached_self_node.take() else {
+        return;
+    };
+    revoked.expired = true;
+    revoked.node_key = active_key;
+    if let Err(e) = params
+        .env
+        .publish(Arc::new(ts_control::StateUpdate {
+            node: Some(revoked),
+            peer_update: Some(ts_control::PeerUpdate::Full(Vec::new())),
+            from_cache: true,
+            ..Default::default()
+        }))
+        .await
+    {
+        tracing::warn!(error = %e, "publishing cached netmap revocation update");
+    }
+}
+
+/// Publish the cached netmap (and persisted monotonic `ControlTime` watermark) if valid against
+/// `active_key` and current/persisted time (`Dual 3A H-1`, `RT3 #4`).
 async fn replay_cached_netmap(
     params: &Params,
-) -> (Option<chrono::DateTime<chrono::Utc>>, Option<Option<Node>>) {
+    active_key: &ts_keys::NodePublicKey,
+) -> (Option<chrono::DateTime<chrono::Utc>>, Option<Node>) {
     let Some(dir) = params.config.netmap_cache_dir.as_ref() else {
         return (None, None);
     };
@@ -1440,7 +1546,28 @@ async fn replay_cached_netmap(
     else {
         return (floor, None);
     };
-    let cached_self = update.node.clone();
+    let local_now = local_now_utc();
+    let check_now = floor.map_or(local_now, |f| f.max(local_now));
+    let active_bytes = active_key.to_bytes();
+    let Some(n) = update.node.as_ref() else {
+        tracing::warn!("skipping cached netmap replay without self node");
+        return (floor, None);
+    };
+    let n_bytes = n.node_key.to_bytes();
+    let valid = !n.expired
+        && !n.unsigned_peer_api_only
+        && ts_keys::is_canonical_x25519_public(&n_bytes)
+        && ts_keys::x25519_keys_share_cofactor(&n_bytes, &active_bytes)
+        && !n.node_key_expiry.is_some_and(|exp| {
+            check_now >= ts_control::flag_expired_peers_epoch() && exp <= check_now
+        });
+    if !valid {
+        tracing::warn!(
+            "skipping cached netmap replay due to expired, unsigned, or mismatched self node"
+        );
+        return (floor, None);
+    }
+    let cached_self = n.clone();
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
         _ => 0,
@@ -1448,6 +1575,7 @@ async fn replay_cached_netmap(
     tracing::info!(peers, "replaying cached netmap on cold start");
     if let Err(e) = params.env.publish(Arc::new(update)).await {
         tracing::warn!(error = %e, "publishing the cached netmap");
+        return (floor, None);
     }
     (floor, Some(cached_self))
 }
@@ -1529,14 +1657,21 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     // whose key is in the past means the node must re-authenticate; the arrival of a
                     // fresh (non-expired) self-node confirms we are Running (recovering the state if a
                     // prior update had flipped it to Expired/Reauthenticating).
-                    let expiry_cleared = self
-                        .wire_self_node
-                        .as_ref()
-                        .is_some_and(|prev| prev.expired || prev.node_key_expiry.is_some())
+                    let active_nk = self.params.env.active_node_key_rx.borrow().public;
+                    let node_bytes = node.node_key.to_bytes();
+                    let wire_matches_active = ts_keys::is_canonical_x25519_public(&node_bytes)
+                        && ts_keys::x25519_keys_share_cofactor(&node_bytes, &active_nk.to_bytes());
+                    let expiry_cleared = wire_matches_active
+                        && self
+                            .wire_self_node
+                            .as_ref()
+                            .is_some_and(|prev| prev.expired || prev.node_key_expiry.is_some())
                         && !node.expired
                         && node.node_key_expiry.is_none();
                     let wire_node = node.clone();
-                    self.wire_self_node = Some(wire_node.clone());
+                    if wire_matches_active {
+                        self.wire_self_node = Some(wire_node.clone());
+                    }
                     let key_expired = self
                         .evaluate_self_node_expiry(&wire_node, mono_now, local_now, expiry_cleared)
                         .await;

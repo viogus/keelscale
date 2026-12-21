@@ -391,6 +391,9 @@ impl ControlState {
         guard
             .register_bk_buckets
             .retain(|d, _| active_bk_by_digest.contains_key(d));
+        guard
+            .durable_bk_buckets
+            .retain(|d, _| active_bk_by_digest.contains_key(d));
 
         guard.manifest = next_arc;
         guard.nodes = new_nodes;

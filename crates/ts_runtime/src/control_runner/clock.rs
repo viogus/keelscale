@@ -509,7 +509,6 @@ pub(crate) fn self_node_key_expired_latched(
         || active_cid.is_none()
         || wire_cid != active_cid
     {
-        *local_expired_self = Some((active_node_key, node.node_key_expiry, true));
         return true;
     }
     if node.expired {

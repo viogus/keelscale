@@ -1550,3 +1550,32 @@ fn post_b9dc61e_revoked_live_key_survives_removal_and_fifo_churn_and_occupied_fl
             .first_transition
     );
 }
+
+#[test]
+fn post_2ab1ce6_previously_live_lru_and_protected_priority_eviction() {
+    let mut em = ExpiryManager::new();
+    let cap = super::MAX_PREVIOUSLY_EXPIRED_PEERS;
+    for i in 0..(cap + 4) {
+        let mut raw = [0x21u8; 32];
+        raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let cid = ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public(raw)).unwrap();
+        em.record_previously_live(cid);
+    }
+    assert_eq!(em.previously_live_seq.len(), cap);
+    assert_eq!(em.previously_live_lru.len(), cap);
+
+    // Protected priority-LRU never lets a never-live churn key evict a previously-live key.
+    let mut em2 = ExpiryManager::new();
+    for i in 0..cap {
+        let mut raw = [0x33u8; 32];
+        raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let cid = ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public(raw)).unwrap();
+        em2.record_previously_live(cid);
+        em2.protect_expired_cofactor(cid);
+    }
+    let churn_cid =
+        ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public([0x77u8; 32])).unwrap();
+    em2.protect_expired_cofactor(churn_cid);
+    assert!(!em2.protected_expired_cofactors.contains_key(&churn_cid));
+    assert_eq!(em2.protected_expired_cofactors.len(), cap);
+}

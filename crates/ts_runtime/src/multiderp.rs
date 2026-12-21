@@ -372,6 +372,12 @@ impl Multiderp {
     /// outright, and self-heals to the peer's real region the moment one is observed or the netmap
     /// supplies it. `None` only if we have learned no route *and* have no home region yet.
     pub fn region_for_peer(&self, peer: PeerId) -> Option<RegionId> {
+        let allowed = poisoned_read(&self.peer_db)
+            .as_ref()
+            .is_some_and(|db| db.is_tunnel_peer_owner(peer));
+        if !allowed {
+            return None;
+        }
         let observed = poisoned_read(&self.observed_routes).get(&peer).copied();
         resolve_region_for_peer(observed, self.current_home_derp, |r| {
             self.derps.contains_key(&r)
@@ -869,7 +875,7 @@ impl ts_transport::PeerLookup<PeerId, NodePublicKey> for PeerDbLookup<'_> {
         let db = db.as_ref()?;
 
         let (_, node) = db.get(&id)?;
-        if node.expired || node.unsigned_peer_api_only {
+        if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
             return None;
         }
         Some(node.node_key)
@@ -882,7 +888,7 @@ impl ts_transport::PeerLookup<NodePublicKey, PeerId> for PeerDbLookup<'_> {
         let db = db.as_ref()?;
 
         let (id, node) = db.get(&key)?;
-        if node.expired || node.unsigned_peer_api_only {
+        if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
             return None;
         }
 
@@ -1427,9 +1433,9 @@ impl Message<Arc<PeerState>> for Multiderp {
         // pin a stale region forever (bounds the map to the live peer set). Done before swapping the
         // db so the retain reads the incoming snapshot.
         poisoned_write(&self.observed_routes).retain(|peer_id, _| {
-            msg.peers
-                .get(peer_id)
-                .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+            msg.peers.get(peer_id).is_some_and(|(id, node)| {
+                !node.expired && !node.unsigned_peer_api_only && msg.peers.is_tunnel_peer_owner(id)
+            })
         });
 
         let mut db = poisoned_write(&self.peer_db);

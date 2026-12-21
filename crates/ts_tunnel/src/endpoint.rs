@@ -1778,7 +1778,7 @@ impl Endpoint {
         target_peer_id: PeerId,
         from: Option<PeerId>,
         authenticated_origin: bool,
-        direct_udp_src: Option<core::net::SocketAddr>,
+        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -2300,9 +2300,8 @@ pub struct RecvResult {
     /// Empty for the overwhelmingly common batch that establishes nothing. The caller decides what
     /// (if anything) to send on the fresh session — see [`Endpoint::send_priority_message`].
     pub sessions_established: Vec<PeerId>,
-    /// Distinct `(peer, direct_udp_src)` pairs for which at least one direct-UDP WireGuard
-    /// packet authenticated in this batch under `silent_disco`.
-    pub authenticated_peers: Vec<(PeerId, core::net::SocketAddr)>,
+    /// Distinct `(peer, direct_udp_src, local_ip)` tuples authenticated via direct-UDP WireGuard.
+    pub authenticated_peers: Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
 }
 
 impl RecvResult {
@@ -2318,12 +2317,12 @@ impl RecvResult {
     fn note_authenticated_peer(
         &mut self,
         peer: PeerId,
-        direct_udp_src: Option<core::net::SocketAddr>,
+        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
     ) {
-        if let Some(src) = direct_udp_src
-            && !self.authenticated_peers.contains(&(peer, src))
+        if let Some((src, lip)) = direct_udp_src
+            && !self.authenticated_peers.contains(&(peer, src, lip))
         {
-            self.authenticated_peers.push((peer, src));
+            self.authenticated_peers.push((peer, src, lip));
         }
     }
 }

@@ -446,11 +446,16 @@ impl DnsView {
     }
 
     pub(crate) fn is_blocked_unrouted_overlay_v4(&self, ip: Ipv4Addr, recursive: bool) -> bool {
+        let self_expired_or_unsigned = self
+            .self_node
+            .as_ref()
+            .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         is_blocked_unrouted_overlay_v4(
             self.peers.as_deref(),
             self.accept_routes,
             &self.local_subnets_v4,
             recursive,
+            self_expired_or_unsigned,
             ip,
         )
     }
@@ -482,20 +487,24 @@ fn is_valid_peer_host_v4(net: &ipnet::IpNet, ip: Ipv4Addr) -> bool {
 }
 
 fn live_overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
+    let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
     peers
         .peers()
         .iter()
         .filter(|(id, peer)| {
             !peer.expired && !peer.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**id)
         })
-        .map(|(_, peer)| peer)
-        .any(|peer| {
+        .any(|(id, peer)| {
             let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
-            if is_valid_peer_host_v4(&primary, ip)
+            if (is_valid_peer_host_v4(&primary, ip)
                 || peer
                     .addresses
                     .iter()
-                    .any(|net| is_valid_peer_host_v4(net, ip))
+                    .any(|net| is_valid_peer_host_v4(net, ip)))
+                && peers
+                    .has(&IpAddr::V4(ip))
+                    .filter(|o| peers.is_tunnel_peer_owner(*o))
+                    == Some(*id)
             {
                 return true;
             }
@@ -504,20 +513,30 @@ fn live_overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4
                 .any(|route| {
                     matches!(
                         route,
-                        ipnet::IpNet::V4(v4) if v4.prefix_len() >= 2 && v4.contains(&ip)
+                        ipnet::IpNet::V4(v4)
+                            if v4.prefix_len() >= 2
+                                && v4.contains(&ip)
+                                && crate::route_updater::peer_route_allowed(
+                                    peers,
+                                    &vip_owners,
+                                    *id,
+                                    peer,
+                                    *route,
+                                )
                     )
                 })
         })
 }
 
-/// Fail-closed gate preventing DNS upstreams aimed at expired/`unsigned_peer_api_only` peers (or
-/// unverified CGNAT/non-local split-DNS targets before the first peer list arrives) from falling
-/// through to host underlay (`[H-10]`).
+/// Fail-closed gate preventing DNS upstreams aimed at expired/`unsigned_peer_api_only` peers,
+/// any peer while self is expired/unsigned, or unverified CGNAT/non-local split-DNS targets from
+/// falling through to host underlay (`[H-10]`, `Dual 3A H-2`, `RT3 #2`).
 fn is_blocked_unrouted_overlay_v4(
     peers: Option<&PeerDb>,
     accept_routes: bool,
     local_subnets_v4: &[ipnet::Ipv4Net],
     recursive: bool,
+    self_expired_or_unsigned: bool,
     ip: Ipv4Addr,
 ) -> bool {
     if !recursive && local_subnets_v4.iter().any(|net| net.contains(&ip)) {
@@ -535,7 +554,7 @@ fn is_blocked_unrouted_overlay_v4(
         }
         return !recursive && !local_subnets_v4.iter().any(|net| net.contains(&ip));
     };
-    if live_overlay_routed_by_peers_v4(peers, accept_routes, ip) {
+    if !self_expired_or_unsigned && live_overlay_routed_by_peers_v4(peers, accept_routes, ip) {
         return false;
     }
     if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
@@ -544,9 +563,14 @@ fn is_blocked_unrouted_overlay_v4(
     let in_local_lan = local_subnets_v4.iter().any(|net| net.contains(&ip));
     peers
         .peers()
-        .values()
-        .filter(|peer| peer.expired || peer.unsigned_peer_api_only)
-        .any(|peer| {
+        .iter()
+        .filter(|(id, peer)| {
+            self_expired_or_unsigned
+                || peer.expired
+                || peer.unsigned_peer_api_only
+                || !peers.is_tunnel_peer_owner(**id)
+        })
+        .any(|(_, peer)| {
             let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
             if is_valid_peer_host_v4(&primary, ip)
                 || peer
@@ -556,7 +580,7 @@ fn is_blocked_unrouted_overlay_v4(
             {
                 return true;
             }
-            if accept_routes && peer.expired && !in_local_lan {
+            if accept_routes && !in_local_lan {
                 return peer
                     .accepted_routes
                     .iter()
@@ -598,17 +622,6 @@ impl OverlayRouteSnapshot {
             .as_ref()
             .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         let peers_loaded = view.peers.is_some();
-        if self_expired_or_unsigned {
-            return Self {
-                recursive,
-                accept_routes: view.accept_routes,
-                exit_node_configured: view.exit_node_configured,
-                peers_loaded,
-                local_subnets_v4: view.local_subnets_v4.clone(),
-                overlay_prefixes_v4,
-                blocked_prefixes_v4,
-            };
-        }
         let self_owns_v4 = |v4: Ipv4Addr| -> bool {
             let ip = IpAddr::V4(v4);
             let pfx = ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4));
@@ -619,9 +632,14 @@ impl OverlayRouteSnapshot {
             })
         };
         if let Some(peers) = view.peers.as_ref() {
+            let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
             for (&pid, peer) in peers.peers() {
                 let is_owner = peers.is_tunnel_peer_owner(pid);
-                let target_list = if peer.expired || peer.unsigned_peer_api_only || !is_owner {
+                let to_blocked = self_expired_or_unsigned
+                    || peer.expired
+                    || peer.unsigned_peer_api_only
+                    || !is_owner;
+                let target_list = if to_blocked {
                     &mut blocked_prefixes_v4
                 } else {
                     &mut overlay_prefixes_v4
@@ -631,7 +649,11 @@ impl OverlayRouteSnapshot {
                     if let ipnet::IpNet::V4(v4) = net
                         && ts_control::is_valid_self_v4_prefix(*v4)
                         && !self_owns_v4(v4.addr())
-                        && (!is_owner || peers.has(&IpAddr::V4(v4.addr())) == Some(pid))
+                        && (to_blocked
+                            || peers
+                                .has(&IpAddr::V4(v4.addr()))
+                                .filter(|o| peers.is_tunnel_peer_owner(*o))
+                                == Some(pid))
                         && !target_list.contains(v4)
                     {
                         target_list.push(*v4);
@@ -641,25 +663,27 @@ impl OverlayRouteSnapshot {
                 for addr in &peer.addresses {
                     push_host(addr);
                 }
-                if is_owner && !peer.expired && !peer.unsigned_peer_api_only {
+                if !to_blocked {
                     for route in peer
                         .routes_to_install(view.accept_routes, None)
                         .filter(|r| !ts_control::is_forbidden_non_exit_prefix(r))
                     {
                         if let ipnet::IpNet::V4(v4) = route
                             && v4.prefix_len() >= 2
-                            && (v4.prefix_len() < 32
-                                || (!self_owns_v4(v4.addr())
-                                    && peers
-                                        .has(&IpAddr::V4(v4.addr()))
-                                        .filter(|o| peers.is_tunnel_peer_owner(*o))
-                                        .is_none_or(|o| o == pid)))
+                            && (v4.prefix_len() < 32 || !self_owns_v4(v4.addr()))
+                            && crate::route_updater::peer_route_allowed(
+                                peers,
+                                &vip_owners,
+                                pid,
+                                peer,
+                                *route,
+                            )
                             && !overlay_prefixes_v4.contains(v4)
                         {
                             overlay_prefixes_v4.push(*v4);
                         }
                     }
-                } else if view.accept_routes && peer.expired {
+                } else if view.accept_routes {
                     for route in peer
                         .accepted_routes
                         .iter()
@@ -1614,6 +1638,10 @@ pub(crate) fn forward_plan(
     upstreams: Vec<UpstreamTarget>,
     recursive: bool,
 ) -> RecursivePlan {
+    let self_exp = view
+        .self_node
+        .as_ref()
+        .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
     let filter_blocked = |targets: Vec<UpstreamTarget>| -> Vec<UpstreamTarget> {
         targets
             .into_iter()
@@ -1624,6 +1652,7 @@ pub(crate) fn forward_plan(
                         view.accept_routes,
                         &view.local_subnets_v4,
                         recursive,
+                        self_exp,
                         *v4.ip(),
                     ) {
                         None
@@ -1638,6 +1667,7 @@ pub(crate) fn forward_plan(
                             view.accept_routes,
                             &view.local_subnets_v4,
                             recursive,
+                            self_exp,
                             ip,
                         )
                     });

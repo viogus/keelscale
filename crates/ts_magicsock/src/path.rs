@@ -327,9 +327,9 @@ pub struct PeerPaths {
     inactive_disco: Option<DiscoPublicKey>,
     /// Which peer disco key sealed the pong that last confirmed [`best`](Self::best).
     confirmed_by: Option<DiscoPublicKey>,
-    /// Most recent pre-AEAD UDP WireGuard-shaped datagram observed from `best` under silent-disco,
-    /// confirmed into `trust_until` only after WireGuard AEAD verifies (`Dual 2A H-02`).
-    pending_udp_rx: Option<(SocketAddr, Instant)>,
+    /// Most recent pre-AEAD UDP WireGuard-shaped datagram `(src, local_ip, rx_at)` observed from
+    /// `best` under silent-disco, confirmed into `trust_until` only after WireGuard AEAD verifies.
+    pending_udp_rx: Option<(SocketAddr, Option<core::net::IpAddr>, Instant)>,
 }
 
 impl PeerPaths {
@@ -579,12 +579,38 @@ impl PeerPaths {
         self.pending_udp_rx.is_some()
     }
 
-    /// Record the source address/time of an inbound UDP datagram matching `best` under silent-disco
-    /// WITHOUT extending `trust_until` until WireGuard AEAD verifies via [`Self::confirm_pending_udp_rx`].
-    /// Returns `true` if a pending observation was stored.
+    /// Record the source `(address, local_ip)`/time of an inbound UDP datagram matching `best`
+    /// under silent-disco WITHOUT extending `trust_until` until WireGuard AEAD verifies.
     pub fn record_pending_udp_rx(&mut self, src: SocketAddr, now: Instant) -> bool {
-        if self.heartbeat_disabled && self.best == Some(src) {
-            self.pending_udp_rx = Some((src, now));
+        self.record_pending_udp_rx_with_local_ip(src, None, now)
+    }
+
+    /// Like [`Self::record_pending_udp_rx`], binding the pending observation to canonical `local_ip`.
+    pub fn record_pending_udp_rx_with_local_ip(
+        &mut self,
+        src: SocketAddr,
+        local_ip: Option<core::net::IpAddr>,
+        now: Instant,
+    ) -> bool {
+        if !self.heartbeat_disabled || self.best != Some(src) {
+            return false;
+        }
+        let canon_lip = local_ip.as_ref().map(core::net::IpAddr::to_canonical);
+        if let (Some(cand_lip), Some(rx_lip)) = (self.candidate_local_ip(src), canon_lip)
+            && cand_lip.to_canonical() != rx_lip
+        {
+            return false;
+        }
+        self.pending_udp_rx = Some((src, canon_lip, now));
+        true
+    }
+
+    /// Lazily expire a stale `pending_udp_rx` older than `TRUST_DURATION`, returning `true` if removed.
+    pub fn expire_pending_udp_rx(&mut self, now: Instant) -> bool {
+        if let Some((_, _, rx_at)) = self.pending_udp_rx
+            && now.saturating_duration_since(rx_at) > TRUST_DURATION
+        {
+            self.pending_udp_rx = None;
             return true;
         }
         false
@@ -592,17 +618,37 @@ impl PeerPaths {
 
     /// Extend `trust_until` after WireGuard AEAD authenticates a direct UDP packet arriving from
     /// `confirmed_src` matching both the recorded pending source and the stored `best`.
-    /// Returns `true` if a pending observation was cleared.
     pub fn confirm_pending_udp_rx(&mut self, confirmed_src: SocketAddr, now: Instant) -> bool {
+        self.confirm_pending_udp_rx_with_local_ip(confirmed_src, None, now)
+    }
+
+    /// Like [`Self::confirm_pending_udp_rx`], requiring matching canonical `local_ip` (`Dual 2A #3`).
+    pub fn confirm_pending_udp_rx_with_local_ip(
+        &mut self,
+        confirmed_src: SocketAddr,
+        confirmed_local_ip: Option<core::net::IpAddr>,
+        now: Instant,
+    ) -> bool {
         if !self.heartbeat_disabled {
             return self.pending_udp_rx.take().is_some();
         }
-        if let Some((src, rx_at)) = self.pending_udp_rx {
+        if let Some((src, pending_lip, rx_at)) = self.pending_udp_rx {
             if now.saturating_duration_since(rx_at) > TRUST_DURATION {
                 self.pending_udp_rx = None;
                 return true;
             }
-            if src == confirmed_src && self.best == Some(confirmed_src) {
+            let canon_clip = confirmed_local_ip
+                .as_ref()
+                .map(core::net::IpAddr::to_canonical);
+            let cand_ok = match (self.candidate_local_ip(confirmed_src), canon_clip) {
+                (Some(cand_lip), Some(clip)) => cand_lip.to_canonical() == clip,
+                _ => true,
+            };
+            if src == confirmed_src
+                && self.best == Some(confirmed_src)
+                && canon_clip == pending_lip
+                && cand_ok
+            {
                 self.trust_until = Some(now + TRUST_DURATION);
                 self.pending_udp_rx = None;
                 return true;
@@ -652,6 +698,13 @@ impl PeerPaths {
     /// Whether `addr` is currently tracked in this peer's direct candidate set.
     pub fn has_candidate(&self, addr: SocketAddr) -> bool {
         self.candidates.contains_key(&addr)
+    }
+
+    /// Whether `addr` is tracked as a `Pong`-confirmed direct UDP candidate (`CandidateSource::Learned`).
+    pub fn has_learned_candidate(&self, addr: SocketAddr) -> bool {
+        self.candidates
+            .get(&addr)
+            .is_some_and(|c| c.source == CandidateSource::Learned)
     }
 
     /// Whether `addr` is tracked as an authoritative control-plane netmap candidate (`[M-13]`).

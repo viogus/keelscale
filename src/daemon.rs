@@ -166,7 +166,7 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         let st = ctx
             .state
             .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             st.prefs.has_logged_in,
             st.prefs.want_running,
@@ -824,7 +824,7 @@ async fn commit_prefs_to_state(
         let st_guard = ctx
             .state
             .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut candidate = st_guard.clone();
         candidate.prefs = next_prefs.clone();
         candidate
@@ -835,10 +835,14 @@ async fn commit_prefs_to_state(
     tokio::task::spawn_blocking(move || {
         let _guard = write_guard;
         let res = save_state_atomic(&state_path, &st);
-        if res.is_ok()
-            && let Ok(mut st_guard) = ctx_for_write.state.lock()
-        {
+        if res.is_ok() {
+            let mut st_guard = ctx_for_write
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st_guard.prefs = next_prefs_for_commit;
+            drop(st_guard);
+            ctx_for_write.state.clear_poison();
         }
         res
     })
@@ -1047,7 +1051,7 @@ async fn handle_up(
         let st = ctx
             .state
             .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev_has_identity = st.prefs.has_logged_in
             || st.keys.old_node_key.is_some()
             || st.keys.old_node_private_key.is_some();
@@ -1133,7 +1137,7 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         let st = ctx
             .state
             .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old = st.prefs.clone();
         let mut next = old.clone();
         apply_common_pref_patch(
@@ -1815,7 +1819,7 @@ async fn start_or_replace_device_with_prefs_inner(
             let st = ctx
                 .state
                 .lock()
-                .map_err(|_| "state lock poisoned".to_string())?;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let keys_changed = !persist_keys_equal(&st.keys, &latest_keys);
             let prefs_staged = target_prefs.is_some();
             if prefs_staged || keys_changed || !st.prefs.has_logged_in || !st.prefs.want_running {
@@ -1843,10 +1847,14 @@ async fn start_or_replace_device_with_prefs_inner(
                 let res = save_state_atomic(&state_path, &candidate);
                 match &res {
                     Ok(()) => {
-                        if let Ok(mut st) = ctx_for_write.state.lock() {
-                            st.keys = candidate.keys;
-                            st.prefs = candidate.prefs;
-                        }
+                        let mut st = ctx_for_write
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.keys = candidate.keys;
+                        st.prefs = candidate.prefs;
+                        drop(st);
+                        ctx_for_write.state.clear_poison();
                         committed_flag.store(true, Ordering::Release);
                     }
                     Err(_) => {
@@ -2155,9 +2163,10 @@ async fn sync_persist_state_if_changed(
 ) {
     let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
     let candidate = {
-        let Ok(st) = ctx.state.lock() else {
-            return;
-        };
+        let st = ctx
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if persist_keys_equal(&st.keys, &latest_keys) {
             None
         } else {
@@ -2182,15 +2191,19 @@ async fn sync_persist_state_if_changed(
         let write_res = tokio::task::spawn_blocking(move || {
             let _guard = write_guard;
             let res = save_state_atomic(&state_path, &st);
-            if res.is_ok()
-                && let Ok(mut guard) = ctx_for_write.state.lock()
-            {
+            if res.is_ok() {
+                let mut guard = ctx_for_write
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.keys = latest_keys;
                 if !guard.prefs.has_logged_in
                     && let Some(url) = url_for_commit
                 {
                     guard.prefs.control_url = url;
                 }
+                drop(guard);
+                ctx_for_write.state.clear_poison();
             }
             res
         })

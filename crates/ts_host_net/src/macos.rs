@@ -401,15 +401,15 @@ impl HostNet for MacOsHostNet {
         } else {
             crate::has_cgnat_interface(&dns.if_name).unwrap_or(true)
         };
-        let effective_domains: Vec<String> = if has_other_cgnat {
-            dns.match_domains
-                .iter()
-                .filter(|d| !crate::is_cgnat_overlapping_rev_arpa_domain(d))
-                .cloned()
-                .collect()
-        } else {
-            dns.match_domains.clone()
-        };
+        let effective_domains: Vec<String> = dns
+            .match_domains
+            .iter()
+            .filter(|d| {
+                !crate::is_forbidden_broad_reverse_domain(d)
+                    && (!has_other_cgnat || !crate::is_cgnat_overlapping_rev_arpa_domain(d))
+            })
+            .cloned()
+            .collect();
         // Never point the resolver at a dead server, and never install a GLOBAL/primary resolver
         // when `match_domains` is empty UNLESS `exit_global_dns` explicitly asked for global DNS
         // capture (`[H-11]`).

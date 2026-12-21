@@ -1109,16 +1109,17 @@ impl RuntimeQueryHandle {
             return Ok(None);
         };
 
-        if let Some(self_node) = self.self_node().await? {
-            if self_node.expired
-                || self_node.unsigned_peer_api_only
-                || node_owns_single_ip(&self_node, addr.ip())
-            {
-                return Ok(None);
-            }
-            let grants = self.cap_grants_rx.borrow();
-            whois.cap_map = peer_whois_caps(&grants, &whois.node, addr.ip(), &self_node);
+        let Some(self_node) = self.self_node().await? else {
+            return Ok(None);
+        };
+        if self_node.expired
+            || self_node.unsigned_peer_api_only
+            || node_owns_single_ip(&self_node, addr.ip())
+        {
+            return Ok(None);
         }
+        let grants = self.cap_grants_rx.borrow();
+        whois.cap_map = peer_whois_caps(&grants, &whois.node, addr.ip(), &self_node);
 
         Ok(Some(whois))
     }
@@ -2208,6 +2209,22 @@ fn peer_whois_caps(
 }
 
 fn node_owns_single_ip(node: &ts_control::Node, dst: core::net::IpAddr) -> bool {
+    if dst.is_unspecified() {
+        return false;
+    }
+    if ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4)
+        && core::net::IpAddr::V4(node.tailnet_address.ipv4.addr()) == dst
+    {
+        return true;
+    }
+    if ts_control::is_valid_self_v6_prefix(node.tailnet_address.ipv6)
+        && core::net::IpAddr::V6(node.tailnet_address.ipv6.addr()) == dst
+    {
+        return true;
+    }
+    if !ts_control::is_reserved_infra_ip(dst) && node.service_addresses().contains(&dst) {
+        return true;
+    }
     node.addresses.iter().any(|prefix| {
         let single = match prefix {
             ipnet::IpNet::V4(_) => prefix.prefix_len() == 32,

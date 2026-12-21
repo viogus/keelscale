@@ -867,7 +867,14 @@ pub(crate) fn open_verified_private_dir_fd(
 pub(crate) fn try_lock_existing_state_dir(
     state_dir: &Path,
 ) -> Result<Option<StateDirLock>, String> {
-    let dir = strip_trailing_slashes(state_dir);
+    let abs_dir = if state_dir.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir for {}: {e}", state_dir.display()))?
+            .join(state_dir)
+    } else {
+        state_dir.to_path_buf()
+    };
+    let dir = strip_trailing_slashes(&abs_dir);
     #[cfg(unix)]
     {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
@@ -975,6 +982,14 @@ pub struct StateDirLock(#[allow(dead_code)] fs::File);
 /// initializing `state.json` so two `keelscaled` instances sharing a state dir (even on different
 /// sockets) cannot race initialization or overwrite each other's keys (`Red-Team 4 #4`).
 pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> {
+    let abs_dir = if state_dir.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir for {}: {e}", state_dir.display()))?
+            .join(state_dir)
+    } else {
+        state_dir.to_path_buf()
+    };
+    let state_dir = abs_dir.as_path();
     let lock_path = state_dir.join(".keelscaled.lock");
     #[cfg(unix)]
     {
@@ -1067,6 +1082,14 @@ pub fn load_or_init_state(state_dir: &Path) -> Result<KeelState, String> {
 }
 
 pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
+    let abs_path = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir for {}: {e}", path.display()))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let path = abs_path.as_path();
     #[cfg(unix)]
     let file = {
         use std::ffi::CString;
@@ -1896,6 +1919,11 @@ mod tests {
         std::os::unix::fs::symlink(&custom_0755, &sym).unwrap();
         assert!(open_verified_private_dir_fd(&sym, false, true).is_err());
         assert!(open_verified_private_dir_fd(Path::new("relative/dir"), false, false).is_err());
+        assert!(
+            try_lock_existing_state_dir(Path::new("nonexistent-rel-keel-state-dir"))
+                .unwrap()
+                .is_none()
+        );
         drop(fs::remove_dir_all(&dir));
     }
 }

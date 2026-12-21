@@ -107,6 +107,7 @@ impl SourceFilterUpdater {
         for pfx in ts_control::overlay_notch_out_prefixes(allow_v6_notch) {
             src_filter.insert(pfx, None);
         }
+        let vip_owners = crate::route_updater::compute_vip_owners(&state_update.peers, local_tn);
 
         for (id, node) in ordered_peers {
             if !node.cap_map.is_empty() {
@@ -117,7 +118,11 @@ impl SourceFilterUpdater {
                     if addr_net.prefix_len() == host_len
                         && !ip.is_unspecified()
                         && !self_owns_ip(ip)
-                        && state_update.peers.has(&ip) == Some(*id)
+                        && state_update
+                            .peers
+                            .has(&ip)
+                            .filter(|o| state_update.peers.is_tunnel_peer_owner(*o))
+                            == Some(*id)
                     {
                         peer_caps.insert((*id, ip), Arc::clone(&caps));
                     }
@@ -127,7 +132,11 @@ impl SourceFilterUpdater {
                 if v4_net.prefix_len() == 32
                     && !v4_net.addr().is_unspecified()
                     && !self_owns_ip(v4_ip)
-                    && state_update.peers.has(&v4_ip) == Some(*id)
+                    && state_update
+                        .peers
+                        .has(&v4_ip)
+                        .filter(|o| state_update.peers.is_tunnel_peer_owner(*o))
+                        == Some(*id)
                 {
                     peer_caps.insert((*id, v4_ip), Arc::clone(&caps));
                 }
@@ -136,7 +145,11 @@ impl SourceFilterUpdater {
                 if v6_net.prefix_len() == 128
                     && !v6_net.addr().is_unspecified()
                     && !self_owns_ip(v6_ip)
-                    && state_update.peers.has(&v6_ip) == Some(*id)
+                    && state_update
+                        .peers
+                        .has(&v6_ip)
+                        .filter(|o| state_update.peers.is_tunnel_peer_owner(*o))
+                        == Some(*id)
                 {
                     peer_caps.insert((*id, v6_ip), Arc::clone(&caps));
                 }
@@ -171,29 +184,13 @@ impl SourceFilterUpdater {
                 {
                     continue;
                 }
-                if is_host_prefix {
-                    let addr_owner = state_update
-                        .peers
-                        .has(&route.addr())
-                        .filter(|o| state_update.peers.is_tunnel_peer_owner(*o));
-                    if addr_owner.is_some_and(|owner| owner != *id) {
-                        continue;
-                    }
-                    let is_service_vip = node
-                        .service_vips
-                        .values()
-                        .flatten()
-                        .any(|vip| *vip == route.addr());
-                    if node.is_self_address(route) && !is_service_vip && addr_owner != Some(*id) {
-                        continue;
-                    }
-                } else if node.is_self_address(route)
-                    && state_update
-                        .peers
-                        .has(&route.addr())
-                        .filter(|o| state_update.peers.is_tunnel_peer_owner(*o))
-                        != Some(*id)
-                {
+                if !crate::route_updater::peer_route_allowed(
+                    &state_update.peers,
+                    &vip_owners,
+                    *id,
+                    node,
+                    *route,
+                ) {
                     continue;
                 }
                 src_filter.insert(route.to_owned(), Some(*id));

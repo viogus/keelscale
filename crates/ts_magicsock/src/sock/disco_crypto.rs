@@ -413,8 +413,8 @@ impl MagicSock {
         const SRC_REFILL_PER_SEC: u64 = 128;
         const SOFT_AGG_BURST_MT: u64 = 8_192_000;
         const SOFT_AGG_REFILL_PER_SEC: u64 = 8_192;
-        const SOFT_SENDER_BURST_MT: u64 = 256_000;
-        const SOFT_SENDER_REFILL_PER_SEC: u64 = 128;
+        const SOFT_SENDER_BURST_MT: u64 = 64_000;
+        const SOFT_SENDER_REFILL_PER_SEC: u64 = 32;
         const KNOWN_BURST_MT: u64 = 1_024_000;
         const KNOWN_REFILL_PER_SEC: u64 = 512;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
@@ -476,6 +476,28 @@ impl MagicSock {
                     return false;
                 }
                 drop(src_buckets);
+                // Try uncontested global reserve first so idle/normal unadvertised traffic never
+                // drains the contested soft-reserve buckets (`Dual 2B #2`, `RT2 #3`).
+                let uncontested_ok = {
+                    let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
+                    Self::refill_and_take_mt_with_reserve(
+                        &mut bucket,
+                        now,
+                        PRE_AEAD_BURST_MT,
+                        PRE_AEAD_REFILL_PER_SEC,
+                        UNCONTESTED_GLOBAL_RESERVE_MT,
+                    )
+                };
+                if uncontested_ok {
+                    let mut soft = lock(&self.udp_pre_aead_soft_sender_buckets);
+                    let _ = Self::refill_and_take_mt(
+                        &mut soft[sender_slot],
+                        now,
+                        SOFT_SENDER_BURST_MT,
+                        SOFT_SENDER_REFILL_PER_SEC,
+                    );
+                    return true;
+                }
                 let soft_agg_ready = {
                     let soft_agg = lock(&self.udp_pre_aead_soft_agg_bucket);
                     Self::has_mt_at(
@@ -486,7 +508,10 @@ impl MagicSock {
                         1_000,
                     )
                 };
-                let soft_sender_ready = if soft_agg_ready {
+                if !soft_agg_ready {
+                    return false;
+                }
+                let soft_sender_ready = {
                     let soft = lock(&self.udp_pre_aead_soft_sender_buckets);
                     Self::has_mt_at(
                         &soft[sender_slot],
@@ -495,15 +520,10 @@ impl MagicSock {
                         SOFT_SENDER_REFILL_PER_SEC,
                         1_000,
                     )
-                } else {
-                    false
                 };
-                let soft_ready = soft_agg_ready && soft_sender_ready;
-                let reserve = if soft_ready {
-                    KNOWN_GLOBAL_RESERVE_MT
-                } else {
-                    UNCONTESTED_GLOBAL_RESERVE_MT
-                };
+                if !soft_sender_ready {
+                    return false;
+                }
                 let admitted = {
                     let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
                     Self::refill_and_take_mt_with_reserve(
@@ -511,29 +531,27 @@ impl MagicSock {
                         now,
                         PRE_AEAD_BURST_MT,
                         PRE_AEAD_REFILL_PER_SEC,
-                        reserve,
+                        KNOWN_GLOBAL_RESERVE_MT,
                     )
                 };
                 if !admitted {
                     return false;
                 }
-                if soft_ready {
-                    let mut soft_agg = lock(&self.udp_pre_aead_soft_agg_bucket);
-                    let _ = Self::refill_and_take_mt(
-                        &mut soft_agg,
-                        now,
-                        SOFT_AGG_BURST_MT,
-                        SOFT_AGG_REFILL_PER_SEC,
-                    );
-                    drop(soft_agg);
-                    let mut soft = lock(&self.udp_pre_aead_soft_sender_buckets);
-                    let _ = Self::refill_and_take_mt(
-                        &mut soft[sender_slot],
-                        now,
-                        SOFT_SENDER_BURST_MT,
-                        SOFT_SENDER_REFILL_PER_SEC,
-                    );
-                }
+                let mut soft_agg = lock(&self.udp_pre_aead_soft_agg_bucket);
+                let _ = Self::refill_and_take_mt(
+                    &mut soft_agg,
+                    now,
+                    SOFT_AGG_BURST_MT,
+                    SOFT_AGG_REFILL_PER_SEC,
+                );
+                drop(soft_agg);
+                let mut soft = lock(&self.udp_pre_aead_soft_sender_buckets);
+                let _ = Self::refill_and_take_mt(
+                    &mut soft[sender_slot],
+                    now,
+                    SOFT_SENDER_BURST_MT,
+                    SOFT_SENDER_REFILL_PER_SEC,
+                );
                 true
             }
         }

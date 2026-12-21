@@ -914,9 +914,12 @@ impl MagicSock {
         let evicted = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
-            self.peer_paths_entry(&mut paths, peer)
+            let out = self
+                .peer_paths_entry(&mut paths, peer)
                 .add_call_me_maybe_candidates_at(eps, now)
-                .evicted
+                .evicted;
+            paths.sync_peer_candidates(peer);
+            out
         };
         if evicted.is_empty() {
             return;
@@ -1675,8 +1678,13 @@ impl MagicSock {
                     let direct_hit = if let Some(pp) = paths.get_mut(&sender) {
                         let target = pp.in_flight_target(&tx_id);
                         let had_best = pp.best_addr(now).is_some();
-                        pp.note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
-                            .map(|rtt| (rtt, !had_best, target.map(|t| (sender, t))))
+                        let res = pp
+                            .note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
+                            .map(|rtt| (rtt, !had_best, target.map(|t| (sender, t))));
+                        if res.is_some() {
+                            paths.sync_peer_candidates(sender);
+                        }
+                        res
                     } else {
                         None
                     };
@@ -1685,15 +1693,26 @@ impl MagicSock {
                         // Also check entries carrying `sender` in their inactive slot: before a
                         // promoted key moves `PeerPaths`, outbound probes to `inactive_disco`
                         // live on the active key's `PeerPaths`.
-                        None => paths
-                            .inactive_owner_mut_with_key(&sender)
-                            .and_then(|(active, pp)| {
-                                let target = pp.in_flight_target(&tx_id);
-                                let had_best = pp.best_addr(now).is_some();
-                                pp.note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
-                                    .map(|rtt| (Some(rtt), !had_best, target.map(|t| (active, t))))
-                            })
-                            .unwrap_or((None, false, None)),
+                        None => {
+                            let res = paths.inactive_owner_mut_with_key(&sender).and_then(
+                                |(active, pp)| {
+                                    let target = pp.in_flight_target(&tx_id);
+                                    let had_best = pp.best_addr(now).is_some();
+                                    pp.note_pong_from_with_local_ip(
+                                        tx_id, from, local_ip, now, sender,
+                                    )
+                                    .map(|rtt| {
+                                        (active, Some(rtt), !had_best, target.map(|t| (active, t)))
+                                    })
+                                },
+                            );
+                            if let Some((active, rtt, newly, tgt)) = res {
+                                paths.sync_peer_candidates(active);
+                                (rtt, newly, tgt)
+                            } else {
+                                (None, false, None)
+                            }
+                        }
                     }
                 };
                 let solicited = latency.is_some();
@@ -1752,11 +1771,20 @@ impl MagicSock {
                                 });
                             owner_and_best.filter(|&(owner, best)| {
                                 let from_matches = canonical_socket_addr(from) == best;
-                                !paths.iter().any(|(&other, pp)| {
-                                    other != owner
-                                        && (pp.has_verified_best_addr(best, now)
-                                            || (!from_matches
-                                                && pp.has_verified_or_netmap_candidate(best)))
+                                let owner_has_netmap = paths
+                                    .get(&owner)
+                                    .is_some_and(|opp| opp.has_netmap_candidate(best));
+                                !paths.candidate_owners_for(&best).is_some_and(|owners| {
+                                    owners.iter().any(|&other| {
+                                        other != owner
+                                            && paths.get(&other).is_some_and(|pp| {
+                                                pp.has_verified_best_addr(best, now)
+                                                    || (!from_matches
+                                                        && (pp.has_learned_candidate(best)
+                                                            || (!owner_has_netmap
+                                                                && pp.has_netmap_candidate(best))))
+                                            })
+                                    })
                                 })
                             })
                         };
@@ -1769,15 +1797,28 @@ impl MagicSock {
                         {
                             let from_matches = canonical_socket_addr(from) == confirmed_ep;
                             let paths = lock(&self.paths);
+                            let owner_has_netmap = paths
+                                .get(&owner)
+                                .is_some_and(|opp| opp.has_netmap_candidate(confirmed_ep));
                             let owner_verified = paths.get(&owner).is_some_and(|pp| {
                                 pp.has_verified_or_netmap_candidate(confirmed_ep)
                             });
-                            let other_holds = paths.iter().any(|(&other, pp)| {
-                                other != owner
-                                    && (pp.has_verified_best_addr(confirmed_ep, now)
-                                        || (!from_matches
-                                            && pp.has_verified_or_netmap_candidate(confirmed_ep)))
-                            });
+                            let other_holds = paths
+                                .candidate_owners_for(&confirmed_ep)
+                                .is_some_and(|owners| {
+                                    owners.iter().any(|&other| {
+                                        other != owner
+                                            && paths.get(&other).is_some_and(|pp| {
+                                                pp.has_verified_best_addr(confirmed_ep, now)
+                                                    || (!from_matches
+                                                        && (pp.has_learned_candidate(confirmed_ep)
+                                                            || (!owner_has_netmap
+                                                                && pp.has_netmap_candidate(
+                                                                    confirmed_ep,
+                                                                ))))
+                                            })
+                                    })
+                                });
                             if owner_verified && !other_holds {
                                 to_reclaim.push((confirmed_ep, owner));
                             }
@@ -1849,11 +1890,12 @@ impl MagicSock {
         let canonical_from = canonical_socket_addr(from);
         let mut paths = lock(&self.paths);
         if let Some(pp) = paths.get_mut(peer) {
-            let ip_matches = match (pp.candidate_local_ip(canonical_from), local_ip) {
-                (Some(pinned), Some(rx_ip)) => rx_ip.to_canonical() == pinned,
-                _ => true,
-            };
-            if ip_matches && pp.record_pending_udp_rx(canonical_from, Instant::now()) {
+            let had_before = pp.has_pending_udp_rx();
+            let stored =
+                pp.record_pending_udp_rx_with_local_ip(canonical_from, local_ip, Instant::now());
+            let has_after = pp.has_pending_udp_rx();
+            paths.note_pending_udp_rx_delta(had_before, has_after);
+            if stored {
                 self.has_pending_udp_rx.store(true, Ordering::Release);
             }
         }
@@ -1945,7 +1987,7 @@ impl MagicSock {
             .values()
             .filter_map(|pp| pp.inactive_disco())
             .collect();
-        if !paths.values().any(PeerPaths::has_pending_udp_rx) {
+        if !paths.has_any_pending_udp_rx() {
             self.has_pending_udp_rx.store(false, Ordering::Release);
         }
         drop(paths);
@@ -1977,6 +2019,7 @@ impl MagicSock {
                 connected.remove(addr);
             }
         }
+        drop(_owners);
 
         let mut active_legs = lock(&self.active_udp_legs);
         active_legs.retain(|peer, _| live.contains(peer));

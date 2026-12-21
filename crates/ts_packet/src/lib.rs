@@ -188,9 +188,9 @@ pub struct PacketMut {
     /// `[headroom..]` holds the active payload bytes.
     contents: BytesMut,
     headroom: usize,
-    /// Underlay source address when received as a naked direct-UDP datagram under `silent_disco`
-    /// (never set on Geneve peer-relay frames or DERP traffic). Discarded by [`Self::into_bytes_mut`].
-    direct_udp_src: Option<core::net::SocketAddr>,
+    /// Underlay source address (and canonical `local_ip`) when received as a naked direct-UDP datagram
+    /// under `silent_disco` (never set on Geneve peer-relay frames or DERP traffic).
+    direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
 }
 
 impl PacketMut {
@@ -254,15 +254,18 @@ impl PacketMut {
         }
     }
 
-    /// Returns the direct-UDP source address tagged on inbound `silent_disco` packets, if any.
+    /// Returns the direct-UDP `(source, local_ip)` tagged on inbound `silent_disco` packets, if any.
     #[inline]
-    pub fn direct_udp_src(&self) -> Option<core::net::SocketAddr> {
+    pub fn direct_udp_src(&self) -> Option<(core::net::SocketAddr, Option<core::net::IpAddr>)> {
         self.direct_udp_src
     }
 
-    /// Tags (or clears) the direct-UDP source address for inbound `silent_disco` confirmation.
+    /// Tags (or clears) the direct-UDP `(source, local_ip)` for inbound `silent_disco` confirmation.
     #[inline]
-    pub fn set_direct_udp_src(&mut self, src: Option<core::net::SocketAddr>) {
+    pub fn set_direct_udp_src(
+        &mut self,
+        src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    ) {
         self.direct_udp_src = src;
     }
 

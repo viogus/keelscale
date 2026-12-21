@@ -2,8 +2,11 @@
 # Disable Go tailscaled init on first boot ONLY when Go tailscaled is not active and either
 # Keelscale state already exists or no Go tailscaled state is present. That preserves active
 # Go tailscaled on fresh routers (until `keelscale-switch.sh to-keel`) and after rollback.
-mkdir -p /etc/keelscale /var/run/keelscale
-chmod 0700 /etc/keelscale /var/run/keelscale
+for _d in /etc/keelscale /var/run/keelscale; do
+  [ -L "$_d" ] && exit 1
+  mkdir -p -m 0700 "$_d"
+  [ -d "$_d" ] && [ ! -L "$_d" ] && chmod 0700 "$_d"
+done
 if pidof tailscaled >/dev/null 2>&1; then
   exit 0
 fi

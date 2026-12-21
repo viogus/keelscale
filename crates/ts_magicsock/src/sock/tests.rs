@@ -9162,11 +9162,11 @@ async fn post_d1d7da5_silent_disco_requires_aead_confirm_and_retain_prunes_relay
 
     // Post-AEAD confirmation from a different source MUST NOT extend `trust_until`.
     let other_addr: SocketAddr = "127.0.0.1:51845".parse().unwrap();
-    sock.confirm_authenticated_udp_rx(&peer_pub, other_addr);
+    sock.confirm_authenticated_udp_rx(&peer_pub, other_addr, None);
     assert!(sock.best_addr(&peer_pub).is_none());
 
     // Post-AEAD confirmation matching `pending_udp_rx` and `best` extends `trust_until`.
-    sock.confirm_authenticated_udp_rx(&peer_pub, addr);
+    sock.confirm_authenticated_udp_rx(&peer_pub, addr, None);
     assert_eq!(sock.best_addr(&peer_pub), Some(addr));
 
     // `retain_peers` purges removed targets from `relay_alloc`.
@@ -9328,4 +9328,57 @@ async fn post_b9dc61e_torsion_key_rejected_after_cache_and_silent_disco_clears_p
         pp.invalidate_best();
         assert!(!pp.has_pending_udp_rx());
     }
+}
+
+#[tokio::test]
+async fn post_2ab1ce6_netmap_inbound_ping_protection_and_silent_disco_local_ip() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = NodePublicKey::from([9u8; 32]);
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    let p_ping = DiscoPrivateKey::random().public_key();
+    let p_netmap = DiscoPrivateKey::random().public_key();
+    let shared_ep: SocketAddr = "198.51.100.120:41641".parse().unwrap();
+    sock.add_peer_endpoints(p_ping, [shared_ep]);
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&shared_ep),
+        Some(&p_ping)
+    );
+    // Unconfirmed netmap push must not steal `addr_to_disco` from an active InboundPing holder.
+    sock.set_netmap_endpoints(p_netmap, [shared_ep]);
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&shared_ep),
+        Some(&p_ping)
+    );
+
+    // Unclaimed netmap entry may be taken by another authoritative netmap push when unverified.
+    let ep2: SocketAddr = "198.51.100.121:41641".parse().unwrap();
+    sock.set_netmap_endpoints(p_ping, [ep2]);
+    sock.addr_to_disco.lock().unwrap().remove(&ep2);
+    sock.set_netmap_endpoints(p_netmap, [ep2]);
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&ep2),
+        Some(&p_netmap)
+    );
+
+    // `silent_disco`: mismatched `local_ip` must NOT confirm `pending_udp_rx`.
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51850".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_silent_disco(true);
+    let wan1: IpAddr = "203.0.113.1".parse().unwrap();
+    let wan2: IpAddr = "203.0.113.2".parse().unwrap();
+    lock(&sock.paths)
+        .get_mut(&peer_pub)
+        .unwrap()
+        .invalidate_disco_path();
+    sock.record_pending_udp_rx_with_local_ip(&peer_pub, addr, Some(wan1));
+    sock.confirm_authenticated_udp_rx(&peer_pub, addr, Some(wan2));
+    assert!(sock.best_addr(&peer_pub).is_none());
+    sock.confirm_authenticated_udp_rx(&peer_pub, addr, Some(wan1));
+    assert_eq!(sock.best_addr(&peer_pub), Some(addr));
 }

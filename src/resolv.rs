@@ -578,13 +578,21 @@ fn unlink_stale_trusted_backup(backup_path: &Path) {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let Some(file_name) = backup_path.file_name() else {
+    let abs_backup = if backup_path.is_relative() {
+        let Ok(cwd) = std::env::current_dir() else {
+            return;
+        };
+        cwd.join(backup_path)
+    } else {
+        backup_path.to_path_buf()
+    };
+    let Some(file_name) = abs_backup.file_name() else {
         return;
     };
-    let parent = backup_path
+    let parent = abs_backup
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("/"));
     let Ok(c_name) = CString::new(file_name.as_bytes()) else {
         return;
     };
@@ -659,6 +667,11 @@ fn write_atomic_mode(target: &Path, contents: &[u8], mode: u32) -> io::Result<()
 
     let res = (|| -> io::Result<()> {
         file.write_all(contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.sync_all()?;
         Ok(())
     })();
@@ -733,6 +746,11 @@ fn replace_symlink_with_atomic_file(target: &Path, contents: &[u8], mode: u32) -
 
     let res = (|| -> io::Result<()> {
         file.write_all(contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.sync_all()?;
         Ok(())
     })();

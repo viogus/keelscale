@@ -157,6 +157,14 @@ pub(crate) fn acquire_socket_lock(socket_path: &Path) -> Result<DaemonSocketLock
     use std::ffi::CString;
     use std::os::fd::FromRawFd as _;
 
+    let abs_socket = if socket_path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current dir for {}: {e}", socket_path.display()))?
+            .join(socket_path)
+    } else {
+        socket_path.to_path_buf()
+    };
+    let socket_path = abs_socket.as_path();
     validate_or_create_socket_parent(socket_path)?;
     let (_socket_path, parent, file_name) = validate_socket_path(socket_path)?;
     let lock_name = format!(".{}.lock", file_name.to_string_lossy());

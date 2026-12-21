@@ -53,9 +53,16 @@ pub const RESERVED_INFRA_V4: [Ipv4Addr; 4] = [
     Ipv4Addr::new(100, 100, 2, 138),
 ];
 
-/// Whether `addr` is one of [`RESERVED_INFRA_V4`].
+/// Reserved IPv6 MagicDNS address (`fd7a:115c:a1e0::53`) that must never be claimed as a VIP or peer route.
+pub const RESERVED_INFRA_V6: [Ipv6Addr; 1] =
+    [Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53)];
+
+/// Whether `addr` is one of [`RESERVED_INFRA_V4`] or `RESERVED_INFRA_V6` (`fd7a:115c:a1e0::53`).
 pub fn is_reserved_infra_ip(addr: IpAddr) -> bool {
-    matches!(addr, IpAddr::V4(v4) if RESERVED_INFRA_V4.contains(&v4))
+    match addr {
+        IpAddr::V4(v4) => RESERVED_INFRA_V4.contains(&v4),
+        IpAddr::V6(v6) => RESERVED_INFRA_V6.contains(&v6),
+    }
 }
 
 /// Whether a non-exit (`prefix_len > 1`) route overlaps host-local, link-local, multicast,

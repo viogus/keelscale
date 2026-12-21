@@ -1286,12 +1286,38 @@ async fn post_7f7a06a_relay_bound_bad_aead_preserves_slot_and_uncontested_reserv
             .handle_control_disco(&mut pkt, ip.parse().unwrap(), None, ep.vni, now)
             .await;
     }
+    // Uncontested-first admission spends headroom above GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE while
+    // debiting the per-slot soft bucket (leaving the shared aggregate untouched), so once the
+    // uncontested headroom runs dry the flooding slot halts strictly at the uncontested reserve.
+    let floor = u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE) * 1000;
     let rem = lock_state(&srv.inner.state)
         .global_pre_aead_bucket
         .millitokens;
     assert!(
-        rem >= u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE) * 1000,
-        "single-VNI multi-IP flood drained global bucket below uncontested reserve: {rem}"
+        rem >= floor,
+        "single-VNI multi-IP flood drained global bucket below uncontested reserve {floor}: {rem}"
+    );
+    let agg_mt = lock_state(&srv.inner.state)
+        .aggregate_soft_unbound_bucket
+        .millitokens;
+    assert_eq!(
+        agg_mt,
+        u64::from(AGGREGATE_SOFT_UNBOUND_PRE_AEAD_BURST) * 1000,
+        "single-VNI multi-IP flood must leave aggregate_soft_unbound_bucket untouched"
+    );
+    for i in 0..100u32 {
+        let ip = format!("198.51.100.{}:40001", (i % 250) + 1);
+        let mut pkt = forged.clone();
+        srv.inner
+            .handle_control_disco(&mut pkt, ip.parse().unwrap(), None, ep.vni, now)
+            .await;
+    }
+    let rem_after_more = lock_state(&srv.inner.state)
+        .global_pre_aead_bucket
+        .millitokens;
+    assert_eq!(
+        rem_after_more, floor,
+        "single-VNI multi-IP flood must halt strictly at uncontested reserve={floor}"
     );
     srv.shutdown().await;
 }

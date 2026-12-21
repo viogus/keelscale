@@ -322,20 +322,6 @@ pub(super) async fn reconcile_peer_db_to_sock(
 ) {
     sock.set_silent_disco(silent_disco);
 
-    let rotations = disco_observer::disco_key_rotations(previous, current);
-    let mut needs_probe = Vec::new();
-    for rotation in rotations {
-        tracing::info!(
-            node_key = %rotation.node_key,
-            previous = %rotation.previous,
-            current = %rotation.current,
-            "peer disco key changed; dropping the direct path built under the old key",
-        );
-        if sock.changed_active_disco(&rotation.previous, &rotation.current) {
-            needs_probe.push(rotation.current);
-        }
-    }
-
     let mut transferred = HashSet::new();
     if let Some(prev) = previous {
         for (peer_id, node) in current.peers() {
@@ -348,25 +334,46 @@ pub(super) async fn reconcile_peer_db_to_sock(
             let Some(disco) = node.disco_key else {
                 continue;
             };
-            let prev_owner = prev
-                .get(&disco)
-                .filter(|(oid, _)| prev.is_tunnel_peer_owner(*oid))
-                .map(|(oid, _)| oid);
+            let prev_owner = prev.peer_by_known_disco_key(&disco).map(|(oid, _, _)| oid);
             if prev_owner.is_some_and(|oid| oid != *peer_id) {
                 transferred.insert(disco);
             }
         }
         if !transferred.is_empty() {
-            let keep: HashSet<DiscoPublicKey> = prev
-                .peers()
-                .iter()
-                .filter(|(oid, n)| {
-                    !n.expired && !n.unsigned_peer_api_only && prev.is_tunnel_peer_owner(**oid)
-                })
-                .filter_map(|(_, n)| n.disco_key)
-                .filter(|dk| !transferred.contains(dk))
-                .collect();
+            let mut keep = HashSet::new();
+            for (oid, n) in prev.peers() {
+                if n.expired || n.unsigned_peer_api_only || !prev.is_tunnel_peer_owner(*oid) {
+                    continue;
+                }
+                if let Some(dk) = n.disco_key
+                    && !transferred.contains(&dk)
+                {
+                    keep.insert(dk);
+                }
+                if let Some(inact) = prev.inactive_disco_key(*oid)
+                    && !transferred.contains(&inact)
+                {
+                    keep.insert(inact);
+                }
+            }
             sock.retain_peers(&keep);
+        }
+    }
+
+    let rotations = disco_observer::disco_key_rotations(previous, current);
+    let mut needs_probe = Vec::new();
+    for rotation in rotations {
+        if transferred.contains(&rotation.current) || transferred.contains(&rotation.previous) {
+            continue;
+        }
+        tracing::info!(
+            node_key = %rotation.node_key,
+            previous = %rotation.previous,
+            current = %rotation.current,
+            "peer disco key changed; dropping the direct path built under the old key",
+        );
+        if sock.changed_active_disco(&rotation.previous, &rotation.current) {
+            needs_probe.push(rotation.current);
         }
     }
 

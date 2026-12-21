@@ -949,12 +949,9 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
         elif k == "datahash":
             datahash = v
     expected_ctrl_shas = {
-        ".post-install": {"fe40c86ab0a377d282a5da7ac18df2a224fe63c6d4d04382a99dd36f2043e406"},
-        ".post-upgrade": {"8023ea903c72d74bd28f4163f5069323d30a91005da2b18c375810655beb0b9c"},
-        ".pre-deinstall": {
-            "8d02aaac113573ec3ef42add8931f9f179a883420d6de776d35196f66b456ffa",
-            "73ade39e88a442740e468edafedd2c697b16c40469245e230e330fb1d7cceba1",
-        },
+        ".post-install": {"09f700a47cf12b0bce20daad681a4b92da623c21c851a4e5b358f2ddc3ede19d"},
+        ".post-upgrade": {"e2f0078aff6b61fdd953a0fb0536debac26cb6105032b8ed526a255f4c95e14f"},
+        ".pre-deinstall": {"11a473224b2811ca43d8c249743521656d8ef6399f7cc54377351b1f3438f291"},
     }
     for cname, ok_shas in expected_ctrl_shas.items():
         csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
@@ -1062,7 +1059,7 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
             seen_files.add(norm)
             if norm == "etc/uci-defaults/99-keelscale":
                 uci_sha = hashlib.sha256(body).hexdigest()
-                if uci_sha != "e8f5b07a766a9ae997e514f4bb9da4996e7c06fb15b10fc2af7b04ed736739e9":
+                if uci_sha != "4103c78c2613f532bb7f2aabc2e803001196bb344f1a1e08e7d373255bcd23db":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
             if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
                 raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")

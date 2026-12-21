@@ -5762,7 +5762,6 @@ fn openwrt_dnsmasq_discovery_render_apply_skip_and_rollback() {
             "63.100.in-addr.arpa".to_owned(),
             "128.100.in-addr.arpa".to_owned(),
             "064.100.in-addr.arpa".to_owned(),
-            "100.in-addr.arpa".to_owned(),
             "10.168.192.in-addr.arpa".to_owned(),
             "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".to_owned(),
         ],
@@ -5778,7 +5777,6 @@ fn openwrt_dnsmasq_discovery_render_apply_skip_and_rollback() {
             "server=/63.100.in-addr.arpa/100.100.100.100\n",
             "server=/128.100.in-addr.arpa/100.100.100.100\n",
             "server=/064.100.in-addr.arpa/100.100.100.100\n",
-            "server=/100.in-addr.arpa/100.100.100.100\n",
             "server=/10.168.192.in-addr.arpa/100.100.100.100\n",
             "server=/0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa/100.100.100.100\n",
             "rev-server=100.64.0.0/10,100.100.100.100\n",
@@ -5798,10 +5796,24 @@ fn openwrt_dnsmasq_discovery_render_apply_skip_and_rollback() {
             "server=/0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa/100.100.100.100\n",
         )
     );
-    for broad in ["arpa", "in-addr.arpa", "ip6.arpa", "in-addr.arpa."] {
+    for broad in [
+        "arpa",
+        "in-addr.arpa",
+        "ip6.arpa",
+        "in-addr.arpa.",
+        "100.in-addr.arpa",
+        "100.in-addr.arpa.",
+    ] {
         assert!(!crate::valid_dns_name(broad), "{broad} must be rejected");
         assert!(crate::is_forbidden_broad_reverse_domain(broad));
     }
+    let bad_apex_dns = HostDns {
+        route_only_domains: vec!["100.in-addr.arpa".to_owned()],
+        ..dns.clone()
+    };
+    assert!(super::dns::render_dnsmasq_split_dns_conf(&bad_apex_dns, true).is_err());
+    let sanitized_apex = super::dns::sanitize_systemd_resolved_dns(&bad_apex_dns, false);
+    assert!(sanitized_apex.route_only_domains.is_empty());
     let bad_cgnat_rev_dns = HostDns {
         route_only_domains: vec!["64.100.in-addr.arpa\nserver=/evil.com/6.6.6.6".to_owned()],
         ..dns.clone()

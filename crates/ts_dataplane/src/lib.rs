@@ -2065,7 +2065,7 @@ impl DataPlane {
         } else {
             authenticated_peers
                 .into_iter()
-                .map(|(p, src)| (PeerId(p.0), src))
+                .map(|(p, src, lip)| (PeerId(p.0), src, lip))
                 .collect()
         };
 
@@ -2411,7 +2411,7 @@ pub struct InboundResult {
     /// Peers and verified direct-UDP source addresses for which at least one
     /// unauthenticated-underlay (UDP) WireGuard packet verified AEAD in this batch (used to
     /// confirm silent-disco path trust post-AEAD).
-    pub authenticated_udp_peers: Vec<(PeerId, core::net::SocketAddr)>,
+    pub authenticated_udp_peers: Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
 }
 
 /// The result of processing an event.

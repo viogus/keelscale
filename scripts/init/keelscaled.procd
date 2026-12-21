@@ -44,25 +44,27 @@ keelscaled_daemon_running() {
       */keelscaled|*/keelscaled\ \(deleted\)) ;;
       *) continue ;;
     esac
+    [ ! -e "$pdir/cmdline" ] && continue
     [ -r "$pdir/cmdline" ] || return 0
     _is_daemon=$(tr '\0' '\n' < "$pdir/cmdline" 2>/dev/null | awk '
       NR==1 {
+        seen=1
         sub(/^.*\//, "", $0)
         if ($0 == "keel" || $0 == "keel-derper") { skip=1; exit }
         next
       }
       {
         if (expect_val) { expect_val=0; next }
-        if ($0 == "--") { exit }
-        if ($0 == "--help" || $0 == "-h" || $0 == "--version" || $0 == "-V") { skip=1; exit }
-        if ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--userspace-networking" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--log-level") { expect_val=1; next }
-        if ($0 ~ /^--/) { next }
+        if (!endopts && $0 == "--") { endopts=1; next }
+        if (!endopts && ($0 == "--help" || $0 == "-h" || $0 == "--version" || $0 == "-V")) { skip=1; exit }
+        if (!endopts && ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--log-level")) { expect_val=1; next }
+        if (!endopts && $0 ~ /^--/) { next }
         if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
         exit
       }
-      END { print (skip ? "0" : "1") }
+      END { print ((!seen || skip) ? "0" : "1") }
     ')
-    [ "$_is_daemon" = "1" ] && return 0
+    [ "$_is_daemon" = "0" ] || return 0
   done
   return 1
 }

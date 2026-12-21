@@ -777,8 +777,10 @@ fn peer_cap_version_of(
     node_key: &NodePublicKey,
 ) -> Option<CapabilityVersion> {
     let db = poisoned_read(peer_db);
-    let (_, node) = db.as_ref()?.get(node_key)?;
-    (!node.expired && !node.unsigned_peer_api_only).then_some(node.cap)
+    let db = db.as_ref()?;
+    let (id, node) = db.get(node_key)?;
+    (!node.expired && !node.unsigned_peer_api_only && db.is_tunnel_peer_owner(id))
+        .then_some(node.cap)
 }
 
 /// Read an [`RwLock`] guarding the peer db, recovering from poisoning rather than propagating the
@@ -1092,8 +1094,8 @@ fn stun_probe_should_run(peer_db: &RwLock<Option<Arc<PeerDb>>>) -> bool {
     let db = poisoned_read(peer_db);
     db.as_ref().is_some_and(|db| {
         db.peers()
-            .values()
-            .any(|n| !n.expired && !n.unsigned_peer_api_only)
+            .iter()
+            .any(|(id, n)| !n.expired && !n.unsigned_peer_api_only && db.is_tunnel_peer_owner(*id))
     })
 }
 
@@ -1547,8 +1549,8 @@ async fn probe_after_handshake_response(
     let disco = {
         let db = poisoned_read(peer_db);
         db.as_ref().and_then(|db| {
-            let (_, node) = db.get(&peer)?;
-            if node.expired || node.unsigned_peer_api_only {
+            let (id, node) = db.get(&peer)?;
+            if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
                 return None;
             }
             node.disco_key
@@ -1585,8 +1587,8 @@ async fn discover_on_traffic(
     let target = {
         let db = poisoned_read(peer_db);
         db.as_ref().and_then(|db| {
-            let (_, node) = db.get(&peer)?;
-            if node.expired || node.unsigned_peer_api_only {
+            let (id, node) = db.get(&peer)?;
+            if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
                 return None;
             }
             Some((
@@ -1781,17 +1783,25 @@ impl Actor for DirectManager {
                     let Some(db_ref) = db.as_ref() else {
                         return;
                     };
-                    for &(peer_id, confirmed_src) in peers {
+                    for &(peer_id, confirmed_src, confirmed_local_ip) in peers {
                         if !db_ref.is_tunnel_peer_owner(peer_id) {
                             continue;
                         }
                         if let Some((_, node)) = db_ref.get(&peer_id)
                             && let Some(dk) = node.disco_key
                         {
-                            hook_sock.confirm_authenticated_udp_rx(&dk, confirmed_src);
+                            hook_sock.confirm_authenticated_udp_rx(
+                                &dk,
+                                confirmed_src,
+                                confirmed_local_ip,
+                            );
                         }
                         if let Some(inact) = db_ref.inactive_disco_key(peer_id) {
-                            hook_sock.confirm_authenticated_udp_rx(&inact, confirmed_src);
+                            hook_sock.confirm_authenticated_udp_rx(
+                                &inact,
+                                confirmed_src,
+                                confirmed_local_ip,
+                            );
                         }
                     }
                 }));

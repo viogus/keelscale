@@ -60,10 +60,10 @@ pub(super) fn spawn_key_persist_watcher(
                         continue;
                     }
                     let candidate = {
-                        let Ok(st) = ctx.state.lock() else {
-                            persist_rx.nack_seq(seq);
-                            break;
-                        };
+                        let st = ctx
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if persist_keys_equal(&st.keys, &next_keys) {
                             None
                         } else {
@@ -90,15 +90,19 @@ pub(super) fn spawn_key_persist_watcher(
                             let write_res = tokio::task::spawn_blocking(move || {
                                 let _guard = write_guard;
                                 let res = save_state_atomic(&state_path, &st);
-                                if res.is_ok()
-                                    && let Ok(mut guard) = ctx_for_write.state.lock()
-                                {
+                                if res.is_ok() {
+                                    let mut guard = ctx_for_write
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     guard.keys = next_keys_for_commit;
                                     if !guard.prefs.has_logged_in
                                         && let Some(url) = url_for_commit
                                     {
                                         guard.prefs.control_url = url;
                                     }
+                                    drop(guard);
+                                    ctx_for_write.state.clear_poison();
                                 }
                                 res
                             })

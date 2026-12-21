@@ -53,8 +53,8 @@ const GLOBAL_BOUND_PRE_AEAD_RESERVE: u32 = 4_096;
 const GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE: u32 = 12_288;
 const AGGREGATE_SOFT_UNBOUND_PRE_AEAD_BURST: u32 = 8_192;
 const AGGREGATE_SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC: u32 = 8_192;
-const SOFT_UNBOUND_PRE_AEAD_BURST: u32 = 256;
-const SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
+const SOFT_UNBOUND_PRE_AEAD_BURST: u32 = 64;
+const SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC: u32 = 32;
 const BOUND_SRC_PRE_AEAD_BURST: u32 = 1_024;
 const BOUND_SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 512;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
@@ -1017,22 +1017,25 @@ impl UdpRelayServerInner {
                 if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                     return;
                 }
-                let soft_ready = st.aggregate_soft_unbound_bucket.can_take(now)
-                    && st.sessions_by_vni.get_mut(&vni).is_some_and(|s| {
-                        s.slots[slot_idx].soft_unbound_pre_aead_bucket.can_take(now)
-                    });
-                let reserve = if soft_ready {
-                    GLOBAL_BOUND_PRE_AEAD_RESERVE
-                } else {
-                    GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE
-                };
-                if !st
+                if st
                     .global_pre_aead_bucket
-                    .try_take_with_reserve(now, reserve)
+                    .try_take_with_reserve(now, GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE)
                 {
-                    return;
-                }
-                if soft_ready {
+                    if let Some(s) = st.sessions_by_vni.get_mut(&vni) {
+                        let _ = s.slots[slot_idx].soft_unbound_pre_aead_bucket.try_take(now);
+                    }
+                } else {
+                    let soft_ready = st.aggregate_soft_unbound_bucket.can_take(now)
+                        && st.sessions_by_vni.get_mut(&vni).is_some_and(|s| {
+                            s.slots[slot_idx].soft_unbound_pre_aead_bucket.can_take(now)
+                        });
+                    if !soft_ready
+                        || !st
+                            .global_pre_aead_bucket
+                            .try_take_with_reserve(now, GLOBAL_BOUND_PRE_AEAD_RESERVE)
+                    {
+                        return;
+                    }
                     let _ = st.aggregate_soft_unbound_bucket.try_take(now);
                     if let Some(s) = st.sessions_by_vni.get_mut(&vni) {
                         let _ = s.slots[slot_idx].soft_unbound_pre_aead_bucket.try_take(now);

@@ -21,6 +21,11 @@ pub struct ReceivedData {
     pub data: PacketMut,
 }
 
+pub(super) type LastActivityRing = (
+    [Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>, Instant)>; 16],
+    usize,
+);
+
 pub(super) struct ReceiveState {
     pub(super) connected: mpsc::Receiver<crate::connected::Received>,
     pub(super) pending: VecDeque<crate::receive_batch::Datagram>,
@@ -36,9 +41,9 @@ pub(super) struct ReceiveState {
     /// Reused watch subscription for `MagicSock::sock` (avoids per-batch `watch::subscribe()`
     /// while never retaining a cloned `Arc<UdpSocket>` across calls, preserving rebind semantics).
     pub(super) rebound: tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
-    /// Throttle `note_data_recv_activity_with_local_ip` (`self.paths` lock) to once per 250 ms
-    /// for identical `(peer, from, local_ip)` while silent-disco is active.
-    pub(super) last_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>, Instant)>,
+    /// 16-slot ring throttling `record_pending_udp_rx_with_local_ip` (`self.paths` lock) to once
+    /// per 250 ms per `(peer, from, local_ip)` while silent-disco is active without multi-peer thrashing.
+    pub(super) last_activity: LastActivityRing,
     /// Bounds consecutive `connected` channel drains so a flooding connected-socket peer cannot
     /// starve the shared UDP socket (STUN, Disco, and non-connected peers).
     #[cfg_attr(
@@ -61,6 +66,7 @@ pub(super) const MAX_CONNECTED_STREAK: u8 = 4;
 pub(super) struct BatchDemuxCache {
     pub(super) last_peer: Option<(SocketAddr, DiscoPublicKey)>,
     pub(super) deferred_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>,
+    pub(super) last_activity: LastActivityRing,
 }
 
 pub(super) const MAX_DEMUX_BATCH: usize = 128;
@@ -108,14 +114,18 @@ pub(super) async fn demux_receive_batch<
     .0
 }
 
-/// Per-peer path map paired with O(1) `inactive_disco -> active_disco` and
-/// `netmap_addr -> active_discos` reverse indices so pre-AEAD UDP/DERP Disco checks and
-/// endpoint anti-squatting never scan all peers under `self.paths`.
+/// Per-peer path map paired with O(1) `inactive_disco -> active_disco`,
+/// `netmap_addr -> active_discos`, `candidate_addr -> active_discos` reverse indices, and an O(1)
+/// `pending_udp_rx_count` tracker so pre-AEAD checks, anti-squatting, and silent-disco confirmations
+/// never scan all peers under `self.paths`.
 #[derive(Default)]
 pub(super) struct PathTable {
     by_active: HashMap<DiscoPublicKey, PeerPaths>,
     inactive_to_active: HashMap<DiscoPublicKey, DiscoPublicKey>,
     netmap_owners: HashMap<SocketAddr, std::collections::HashSet<DiscoPublicKey>>,
+    candidate_owners: HashMap<SocketAddr, std::collections::HashSet<DiscoPublicKey>>,
+    peer_candidate_cache: HashMap<DiscoPublicKey, Vec<SocketAddr>>,
+    pending_udp_rx_count: usize,
 }
 
 impl core::ops::Deref for PathTable {
@@ -224,6 +234,76 @@ impl PathTable {
         }
     }
 
+    pub(super) fn candidate_owners_for(
+        &self,
+        addr: &SocketAddr,
+    ) -> Option<&std::collections::HashSet<DiscoPublicKey>> {
+        self.candidate_owners.get(addr)
+    }
+
+    pub(super) fn has_any_pending_udp_rx(&self) -> bool {
+        self.pending_udp_rx_count > 0
+    }
+
+    pub(super) fn set_pending_udp_rx_count(&mut self, count: usize) {
+        self.pending_udp_rx_count = count;
+    }
+
+    pub(super) fn note_pending_udp_rx_delta(&mut self, had_before: bool, has_after: bool) {
+        match (had_before, has_after) {
+            (false, true) => {
+                self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_add(1);
+            }
+            (true, false) => {
+                self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn invalidate_all_best(&mut self) {
+        for pp in self.by_active.values_mut() {
+            pp.invalidate_best();
+        }
+        self.pending_udp_rx_count = 0;
+    }
+
+    pub(super) fn set_all_heartbeat_disabled(&mut self, disabled: bool) {
+        for pp in self.by_active.values_mut() {
+            pp.set_heartbeat_disabled(disabled);
+        }
+        if !disabled {
+            self.pending_udp_rx_count = 0;
+        }
+    }
+
+    pub(super) fn sync_peer_candidates(&mut self, active: DiscoPublicKey) {
+        let old = self
+            .peer_candidate_cache
+            .remove(&active)
+            .unwrap_or_default();
+        for addr in old {
+            if let Some(owners) = self.candidate_owners.get_mut(&addr) {
+                owners.remove(&active);
+                if owners.is_empty() {
+                    self.candidate_owners.remove(&addr);
+                }
+            }
+        }
+        if let Some(pp) = self.by_active.get(&active) {
+            let cur = pp.candidate_addrs();
+            for &addr in &cur {
+                self.candidate_owners
+                    .entry(addr)
+                    .or_default()
+                    .insert(active);
+            }
+            if !cur.is_empty() {
+                self.peer_candidate_cache.insert(active, cur);
+            }
+        }
+    }
+
     pub(super) fn has_other_netmap_owner(
         &self,
         addr: &SocketAddr,
@@ -247,6 +327,9 @@ impl PathTable {
 
     pub(super) fn insert_active(&mut self, active: DiscoPublicKey, mut pp: PeerPaths) {
         if let Some(old_pp) = self.by_active.get(&active) {
+            if old_pp.has_pending_udp_rx() {
+                self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_sub(1);
+            }
             if let Some(old) = old_pp.inactive_disco()
                 && self.inactive_to_active.get(&old) == Some(&active)
             {
@@ -260,6 +343,9 @@ impl PathTable {
                     }
                 }
             }
+        }
+        if pp.has_pending_udp_rx() {
+            self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_add(1);
         }
         for addr in pp.netmap_candidates() {
             self.netmap_owners.entry(addr).or_default().insert(active);
@@ -275,16 +361,21 @@ impl PathTable {
             }
         }
         self.by_active.insert(active, pp);
+        self.sync_peer_candidates(active);
     }
 
     pub(super) fn remove_active(&mut self, active: &DiscoPublicKey) -> Option<PeerPaths> {
         let removed = self.by_active.remove(active)?;
+        if removed.has_pending_udp_rx() {
+            self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_sub(1);
+        }
         if let Some(prev) = removed.inactive_disco()
             && self.inactive_to_active.get(&prev) == Some(active)
         {
             self.inactive_to_active.remove(&prev);
         }
         self.remove_netmap_owners_for(active, &removed);
+        self.sync_peer_candidates(*active);
         Some(removed)
     }
 
@@ -294,9 +385,15 @@ impl PathTable {
     ) {
         let inactive_idx = &mut self.inactive_to_active;
         let netmap_owners = &mut self.netmap_owners;
+        let candidate_owners = &mut self.candidate_owners;
+        let peer_candidate_cache = &mut self.peer_candidate_cache;
+        let pending_count = &mut self.pending_udp_rx_count;
         self.by_active.retain(|k, v| {
             let kept = keep(k, v);
             if !kept {
+                if v.has_pending_udp_rx() {
+                    *pending_count = pending_count.saturating_sub(1);
+                }
                 if let Some(prev) = v.inactive_disco()
                     && inactive_idx.get(&prev) == Some(k)
                 {
@@ -307,6 +404,16 @@ impl PathTable {
                         owners.remove(k);
                         if owners.is_empty() {
                             netmap_owners.remove(&addr);
+                        }
+                    }
+                }
+                if let Some(old_addrs) = peer_candidate_cache.remove(k) {
+                    for addr in old_addrs {
+                        if let Some(owners) = candidate_owners.get_mut(&addr) {
+                            owners.remove(k);
+                            if owners.is_empty() {
+                                candidate_owners.remove(&addr);
+                            }
                         }
                     }
                 }

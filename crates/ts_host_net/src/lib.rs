@@ -338,6 +338,7 @@ pub fn is_forbidden_broad_reverse_domain(dom: &str) -> bool {
     norm.eq_ignore_ascii_case("arpa")
         || norm.eq_ignore_ascii_case("in-addr.arpa")
         || norm.eq_ignore_ascii_case("ip6.arpa")
+        || norm.eq_ignore_ascii_case("100.in-addr.arpa")
 }
 
 pub(crate) fn valid_dns_name(s: &str) -> bool {
