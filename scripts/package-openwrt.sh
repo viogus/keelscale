@@ -289,7 +289,7 @@ apk_pre_deinstall = (
     "  _i=$((_i + 1))\n"
     "done\n"
     "if [ -x /usr/local/bin/keelscaled ]; then\n"
-    "  /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true\n"
+    "  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true\n"
     "fi\n"
     "exit 0\n"
 ).encode("utf-8")
@@ -309,7 +309,7 @@ ipk_prerm = (
     "  _i=$((_i + 1))\n"
     "done\n"
     "if [ -x /usr/local/bin/keelscaled ]; then\n"
-    "  /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true\n"
+    "  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true\n"
     "fi\n"
     "exit 0\n"
 ).encode("utf-8")

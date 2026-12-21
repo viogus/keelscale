@@ -50,6 +50,9 @@ pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 const GLOBAL_PRE_AEAD_BURST: u32 = 65_536;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 32_768;
 const GLOBAL_BOUND_PRE_AEAD_RESERVE: u32 = 4_096;
+const GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE: u32 = 12_288;
+const SOFT_UNBOUND_PRE_AEAD_BURST: u32 = 256;
+const SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC: u32 = 128;
 const BOUND_SRC_PRE_AEAD_BURST: u32 = 1_024;
 const BOUND_SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 512;
 const SLOT_PRE_AEAD_BURST: u32 = 512;
@@ -110,6 +113,7 @@ struct ClientSlot {
     ctrl_bucket: TokenBucket,
     answer_ctrl_bucket: TokenBucket,
     pre_aead_bucket: TokenBucket,
+    soft_unbound_pre_aead_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
 
@@ -130,6 +134,11 @@ impl ClientSlot {
             pre_aead_bucket: TokenBucket::new(
                 SLOT_PRE_AEAD_BURST,
                 SLOT_PRE_AEAD_REFILL_PER_SEC,
+                now,
+            ),
+            soft_unbound_pre_aead_bucket: TokenBucket::new(
+                SOFT_UNBOUND_PRE_AEAD_BURST,
+                SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC,
                 now,
             ),
             recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
@@ -969,7 +978,7 @@ impl UdpRelayServerInner {
         }
         let mut rx_nonce = [0u8; 24];
         rx_nonce.copy_from_slice(&inner[38..62]);
-        let cached_box = {
+        let (cached_box, charge_bound_slot_pre_aead) = {
             let mut st = lock_state(&self.state);
             let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
                 return;
@@ -984,33 +993,38 @@ impl UdpRelayServerInner {
             };
             let from_ip = from.ip().to_canonical();
             // Pre-AEAD only exempts IPs already proven via an AEAD + challenge-verified `bound`
-            // address (never unverified `pending` entries), and never debits per-slot or shared
-            // verified-source buckets before AEAD (`[H-08]`).
+            // address (never unverified `pending` entries), and never debits per-slot
+            // `pre_aead_bucket` before AEAD proves key possession (`Red-Team 2 #2`).
             let bound_slot_ip = sess.slots[slot_idx]
                 .bound
                 .is_some_and(|b| b.addr.ip().to_canonical() == from_ip);
             let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
-            if bound_slot_ip {
-                // Bound source IPs use dedicated per-slot + per-source buckets and can spend the
-                // reserved global headroom so unbound floods cannot starve renewals (`Red-Team 2 #1`).
-                if !sess.slots[slot_idx].pre_aead_bucket.try_take(now)
-                    || !st.bound_src_pre_aead_buckets[src_idx].try_take(now)
+            let charge_bound = if bound_slot_ip {
+                if !st.bound_src_pre_aead_buckets[src_idx].try_take(now)
                     || !st.global_pre_aead_bucket.try_take(now)
                 {
                     return;
                 }
+                true
             } else {
-                // Never debit per-slot `unbound_pre_aead_bucket` before AEAD so multi-IP spoofing
-                // cannot starve slot binding or roaming (`Red-Team 2 #1`).
+                let soft_ok = sess.slots[slot_idx]
+                    .soft_unbound_pre_aead_bucket
+                    .try_take(now);
+                let reserve = if soft_ok {
+                    GLOBAL_BOUND_PRE_AEAD_RESERVE
+                } else {
+                    GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE
+                };
                 if !st.src_pre_aead_buckets[src_idx].try_take(now)
                     || !st
                         .global_pre_aead_bucket
-                        .try_take_with_reserve(now, GLOBAL_BOUND_PRE_AEAD_RESERVE)
+                        .try_take_with_reserve(now, reserve)
                 {
                     return;
                 }
-            }
-            st.disco_boxes.get(&claimed_sender).cloned()
+                false
+            };
+            (st.disco_boxes.get(&claimed_sender).cloned(), charge_bound)
         };
         let cached_box = match cached_box {
             Some(bx) => bx,
@@ -1037,6 +1051,18 @@ impl UdpRelayServerInner {
             Ok(msg) => msg,
             Err(_) => return,
         };
+        if charge_bound_slot_pre_aead {
+            let mut st = lock_state(&self.state);
+            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                return;
+            };
+            let Some(idx) = sess.slot_index(&claimed_sender) else {
+                return;
+            };
+            if !sess.slots[idx].pre_aead_bucket.try_take(now) {
+                return;
+            }
+        }
         match msg {
             Inbound::BindUdpRelayEndpoint { sender, common } => {
                 if common.vni != vni || common.generation == 0 {

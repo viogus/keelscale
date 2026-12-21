@@ -8948,3 +8948,34 @@ async fn post_33064f1_pre_aead_no_sender_starvation_invalid_cache_and_post_aead_
     assert!(!sock_mv.disco_boxes.lock().unwrap().contains_key(&peer_pub));
     assert!(sock_mv.derp_uncached_dh_buckets.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn post_7f7a06a_in_paths_uncached_derp_miss_is_rate_limited() {
+    let our_disco = ts_keys::DiscoPrivateKey::random();
+    let our_pub = our_disco.public_key();
+    let peer_sk = ts_keys::DiscoPrivateKey::random();
+    let peer_pub = peer_sk.public_key();
+    let peer_node = NodePublicKey::from([0x7au8; 32]);
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([0x7bu8; 32]),
+    )
+    .await
+    .unwrap();
+    sock.set_netmap_endpoints(peer_pub, []);
+    let mut forged = disco::seal_ping(&peer_sk, peer_node, &our_pub, [9u8; 12]).unwrap();
+    let tail = forged.len() - 1;
+    forged[tail] ^= 0x55;
+    assert!(
+        sock.open_derp_disco_cached(&mut forged, &peer_node)
+            .is_err()
+    );
+    assert!(
+        sock.derp_uncached_dh_buckets
+            .lock()
+            .unwrap()
+            .contains_key(&peer_node),
+        "in_paths uncached DERP miss must charge derp_uncached_dh_buckets"
+    );
+}

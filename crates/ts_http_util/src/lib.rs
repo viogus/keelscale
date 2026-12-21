@@ -338,15 +338,30 @@ fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
         let Some(token) = rest.split_whitespace().next() else {
             continue;
         };
-        if let Ok(ip) = token.parse::<core::net::IpAddr>()
-            && !ip.is_unspecified()
-            && !ip.is_loopback()
-            && !ip.is_multicast()
-            && ip != core::net::IpAddr::V4(core::net::Ipv4Addr::new(100, 100, 100, 100))
-            && !matches!(ip, core::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
-            && !out.contains(&ip)
-        {
-            out.push(ip);
+        if let Ok(ip) = token.parse::<core::net::IpAddr>() {
+            let ip = ip.to_canonical();
+            let forbidden_v4 = matches!(ip, core::net::IpAddr::V4(v4) if {
+                let oct = v4.octets();
+                oct[0] == 0
+                    || oct[0] >= 240
+                    || v4 == core::net::Ipv4Addr::new(100, 100, 100, 100)
+                    || v4 == core::net::Ipv4Addr::new(100, 100, 100, 200)
+                    || v4 == core::net::Ipv4Addr::new(169, 254, 169, 254)
+                    || v4 == core::net::Ipv4Addr::new(192, 0, 0, 192)
+            });
+            let forbidden_v6 = matches!(ip, core::net::IpAddr::V6(v6) if {
+                v6.is_unicast_link_local()
+                    || v6 == core::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+            });
+            if !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !forbidden_v4
+                && !forbidden_v6
+                && !out.contains(&ip)
+            {
+                out.push(ip);
+            }
         }
     }
     out
@@ -951,12 +966,23 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     servers
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn is_cloud_dns_v4(ip: core::net::Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        [169, 254, 169, 253] | [168, 63, 129, 16] | [100, 100, 2, 136] | [100, 100, 2, 138]
+    )
+}
+
 /// Return `true` if `ip` is a usable DNS/DoH target even when private underlay addresses are
 /// allowed (rejects `0.0.0.0/8`, loopback, link-local / cloud IMDS, multicast, `240.0.0.0/4`
-/// incl. broadcast, MagicDNS `100.100.100.100`, Alibaba IMDS `100.100.100.200`, and Azure
-/// WireServer `168.63.129.16`).
+/// incl. broadcast, IANA protocol assignments `192.0.0.0/24`, benchmarking `198.18.0.0/15`,
+/// MagicDNS `100.100.100.100`, Alibaba IMDS `100.100.100.200` / VPC DNS `100.100.2.136/.138`,
+/// and Azure WireServer `168.63.129.16`).
 pub(crate) fn is_usable_bootstrap_target_v4(ip: core::net::Ipv4Addr) -> bool {
     let oct = ip.octets();
+    let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+    let is_benchmarking = oct[0] == 198 && (oct[1] & 0xfe) == 18;
     oct[0] != 0
         && oct[0] < 240
         && !ip.is_unspecified()
@@ -964,8 +990,12 @@ pub(crate) fn is_usable_bootstrap_target_v4(ip: core::net::Ipv4Addr) -> bool {
         && !ip.is_link_local()
         && !ip.is_multicast()
         && !ip.is_broadcast()
+        && !is_ietf_proto
+        && !is_benchmarking
         && ip != core::net::Ipv4Addr::new(100, 100, 100, 100)
         && ip != core::net::Ipv4Addr::new(100, 100, 100, 200)
+        && ip != core::net::Ipv4Addr::new(100, 100, 2, 136)
+        && ip != core::net::Ipv4Addr::new(100, 100, 2, 138)
         && ip != core::net::Ipv4Addr::new(168, 63, 129, 16)
 }
 
@@ -1021,11 +1051,10 @@ pub(crate) async fn lookup_marked_v4_no_system_with_resolv(
     allow_private_underlay: bool,
     use_system_resolv: bool,
 ) -> Vec<core::net::Ipv4Addr> {
-    let aws_vpc_dns = core::net::Ipv4Addr::new(169, 254, 169, 253);
     let mut servers = Vec::new();
     for &ns in extra_servers_v4 {
         let allowed = if allow_private_underlay {
-            is_usable_bootstrap_target_v4(ns) || ns == aws_vpc_dns
+            is_usable_bootstrap_target_v4(ns)
         } else {
             is_public_bootstrap_ns_v4(ns)
         };
@@ -1036,7 +1065,7 @@ pub(crate) async fn lookup_marked_v4_no_system_with_resolv(
     if allow_private_underlay && use_system_resolv {
         for ip in trusted_resolv_servers() {
             if let core::net::IpAddr::V4(v4) = ip
-                && (is_usable_bootstrap_target_v4(v4) || v4 == aws_vpc_dns)
+                && (is_usable_bootstrap_target_v4(v4) || is_cloud_dns_v4(v4))
                 && !servers.contains(&v4)
             {
                 servers.push(v4);
@@ -1592,5 +1621,31 @@ mod tests {
                 "{ok} must remain permitted as bootstrap target"
             );
         }
+    }
+
+    #[test]
+    fn post_7f7a06a_bootstrap_and_resolv_reject_reserved_and_imds() {
+        for bad in ["192.0.0.1", "198.18.0.1", "100.100.2.136", "100.100.2.138"] {
+            let ip: core::net::Ipv4Addr = bad.parse().unwrap();
+            assert!(!is_usable_bootstrap_target_v4(ip), "{bad} must be rejected");
+        }
+        let parsed = parse_resolv_nameservers(
+            "nameserver 0.0.0.1\n\
+             nameserver 240.0.0.1\n\
+             nameserver 169.254.169.254\n\
+             nameserver 100.100.100.200\n\
+             nameserver 192.0.0.192\n\
+             nameserver fd00:ec2::254\n\
+             nameserver ::ffff:169.254.169.254\n\
+             nameserver 168.63.129.16\n\
+             nameserver 198.51.100.42\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "168.63.129.16".parse::<core::net::IpAddr>().unwrap(),
+                "198.51.100.42".parse::<core::net::IpAddr>().unwrap(),
+            ]
+        );
     }
 }

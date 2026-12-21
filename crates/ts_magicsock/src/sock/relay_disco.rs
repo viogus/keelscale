@@ -44,7 +44,9 @@ impl MagicSock {
             return false;
         }
         let m = crate::metrics::metrics();
-        if !self.is_valid_peer_disco_key(&peer)
+        if endpoint.vni == 0
+            || endpoint.vni > 0x00FF_FFFF
+            || !self.is_valid_peer_disco_key(&peer)
             || !self.is_valid_peer_disco_key(&endpoint.server_disco)
             || !endpoint.is_for_pair(&self.our_disco_pub, &peer)
         {

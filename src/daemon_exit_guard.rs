@@ -276,7 +276,7 @@ pub(crate) fn arm_standby_and_reconcile_dns_with_fallback(
     let accept_dns = prefs.accept_dns || accept_dns_fallback;
     match exit_guard.ensure_standby(args, prefs) {
         Ok(()) => {
-            if standby_exit_host_routes(args, prefs).is_none() && extra_stuck_killswitch {
+            if extra_stuck_killswitch {
                 reconcile_standby_dns_fail_closed(args, Some(prefs), true, accept_dns);
             } else {
                 reconcile_standby_dns(args, Some(prefs));
@@ -307,19 +307,28 @@ pub(crate) fn rollback_offline_standby(
 ) -> Result<(), String> {
     let res = exit_guard.ensure_standby(args, prev_prefs);
     let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
-    let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
-        Some(prev_prefs)
-    } else if stuck {
-        Some(attempted_prefs)
-    } else {
-        None
-    };
-    reconcile_standby_dns_fail_closed(
-        args,
-        dns_prefs,
-        stuck,
-        prev_prefs.accept_dns || attempted_prefs.accept_dns,
-    );
+    let prev_has_exit = standby_exit_host_routes(args, prev_prefs).is_some();
+    match (&res, stuck) {
+        (Ok(()), _) => {
+            reconcile_standby_dns(args, prev_has_exit.then_some(prev_prefs));
+        }
+        (Err(_), true) => {
+            let dns_prefs = if prev_has_exit {
+                prev_prefs
+            } else {
+                attempted_prefs
+            };
+            reconcile_standby_dns_fail_closed(
+                args,
+                Some(dns_prefs),
+                true,
+                prev_prefs.accept_dns || attempted_prefs.accept_dns,
+            );
+        }
+        (Err(_), false) => {
+            reconcile_standby_dns(args, None);
+        }
+    }
     res
 }
 

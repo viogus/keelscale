@@ -251,8 +251,11 @@ impl ExitNodeSelector {
         if matches!(self, ExitNodeSelector::Ip(ip) if ip.is_unspecified()) {
             return None;
         }
+        let has_local_tailnet = local_tailnet
+            .map(|s| s.trim().trim_end_matches('.').trim())
+            .is_some_and(|s| !s.is_empty());
         let bare_name_query = match self {
-            ExitNodeSelector::Name(name) => !name.trim_end_matches('.').contains('.'),
+            ExitNodeSelector::Name(name) => !name.trim().trim_end_matches('.').contains('.'),
             _ => false,
         };
         peers
@@ -262,7 +265,11 @@ impl ExitNodeSelector {
                 ExitNodeSelector::StableId(id) => &node.stable_id == id,
                 ExitNodeSelector::Ip(ip) => node.tailnet_address.contains(*ip),
                 ExitNodeSelector::Name(name) => {
-                    if bare_name_query && !node.in_local_tailnet(local_tailnet) {
+                    if bare_name_query {
+                        if !node.in_local_tailnet(local_tailnet) {
+                            return false;
+                        }
+                    } else if has_local_tailnet && node.tailnet.is_none() {
                         return false;
                     }
                     node.matches_name(name)
@@ -438,14 +445,14 @@ impl Node {
     /// `None` or mismatches.
     pub fn in_local_tailnet(&self, local_tailnet: Option<&str>) -> bool {
         let Some(tn) = local_tailnet
-            .map(|s| s.trim_end_matches('.').trim())
+            .map(|s| s.trim().trim_end_matches('.').trim())
             .filter(|s| !s.is_empty())
         else {
             return true;
         };
         self.tailnet
             .as_deref()
-            .map(|s| s.trim_end_matches('.').trim())
+            .map(|s| s.trim().trim_end_matches('.').trim())
             .is_some_and(|pt| pt.eq_ignore_ascii_case(tn))
     }
 
@@ -1207,7 +1214,7 @@ impl TailnetAddress {
 }
 
 fn sanitize_tailnet_domain(raw: &str) -> Option<String> {
-    let trimmed = raw.strip_suffix('.').unwrap_or(raw).trim();
+    let trimmed = raw.trim().trim_end_matches('.').trim();
     if trimmed.is_empty() || trimmed.len() > 253 || trimmed == "~." || !trimmed.contains('.') {
         return None;
     }
@@ -1225,7 +1232,8 @@ fn sanitize_tailnet_domain(raw: &str) -> Option<String> {
 
 impl From<&ts_control_serde::Node<'_>> for Node {
     fn from(value: &ts_control_serde::Node) -> Self {
-        let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
+        let clean_name: String = value.name.chars().filter(|c| !c.is_control()).collect();
+        let fqdn_without_trailing_dot = clean_name.strip_suffix('.').unwrap_or(&clean_name);
 
         let (raw_hostname, tailnet) = match fqdn_without_trailing_dot.split_once('.') {
             Some((hostname, raw_tailnet)) => match sanitize_tailnet_domain(raw_tailnet) {
@@ -1235,7 +1243,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             },
             None => (fqdn_without_trailing_dot, None),
         };
-        let hostname: String = raw_hostname.chars().filter(|c| !c.is_control()).collect();
+        let hostname = raw_hostname.to_owned();
 
         let (peerapi_port, peerapi_dns_proxy) =
             peerapi_from_services(value.host_info.services.as_deref());

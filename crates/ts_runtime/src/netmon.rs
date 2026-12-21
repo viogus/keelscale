@@ -193,6 +193,7 @@ async fn run<A>(
             event = events.recv() => {
                 match event {
                     Some(_link_change) => {
+                        ts_forwarder::invalidate_attached_subnets_cache();
                         // Event-storm backstop: an event landing too soon after the last completed
                         // rebind is DEFERRED, not dropped. (The debouncer already coalesces a single
                         // change's burst; this guards distinct settled events arriving back-to-back,

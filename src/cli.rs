@@ -356,6 +356,7 @@ Usage: keel cleanup-net [OPTIONS]
 Options:
       --tun <TUN>            Kernel TUN interface name (`keel*` or `tailscale*`)
       --state-dir <DIR>      keelscaled state directory for DNS backup restoration
+      --force                Override standby exit-node state guard (package removal only)
       --socket <SOCKET>
   -h, --help
 "
@@ -465,6 +466,8 @@ pub enum CliCommand {
         tun: String,
         /// State directory holding DNS backup metadata.
         state_dir: PathBuf,
+        /// Override active standby exit-node isolation guard (used by package removal hooks).
+        force: bool,
     },
     /// Print CLI binary version and connected keelscaled version/PID.
     Version,
@@ -633,8 +636,12 @@ impl CliArgs {
             "ping" => parse_ping(&args, &mut idx, &mut socket)?,
             "migrate-state" => parse_migrate_state(&args, &mut idx, &mut socket)?,
             "cleanup-net" => {
-                let (tun, state_dir) = parse_cleanup_net(&args, &mut idx, &mut socket)?;
-                CliCommand::CleanupNet { tun, state_dir }
+                let (tun, state_dir, force) = parse_cleanup_net(&args, &mut idx, &mut socket)?;
+                CliCommand::CleanupNet {
+                    tun,
+                    state_dir,
+                    force,
+                }
             }
             "version" => {
                 parse_no_args(&args, &mut idx, &mut socket, sub)?;
@@ -927,13 +934,68 @@ fn parse_migrate_state(
     })
 }
 
+pub(crate) fn check_cleanup_standby_allowed(state_dir: &Path, force: bool) -> Result<(), String> {
+    if force {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(state_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing cleanup-net: state directory {} is symlinked or not a directory",
+                    state_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "refusing cleanup-net: cannot stat state directory {}: {e}",
+                state_dir.display()
+            ));
+        }
+    }
+    let state_path = crate::state::state_file_path(state_dir);
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "refusing cleanup-net: cannot stat state file {}: {e}",
+                state_path.display()
+            ));
+        }
+    }
+    let st = crate::state::load_state_file(&state_path).map_err(|e| {
+        format!(
+            "refusing cleanup-net: cannot verify standby exit-node state in {}: {e}",
+            state_path.display()
+        )
+    })?;
+    if st.prefs.want_running
+        && !st.prefs.advertise_exit_node
+        && st
+            .prefs
+            .exit_node
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(format!(
+            "refusing cleanup-net while standby exit-node isolation is active in {} (pass --force to override)",
+            state_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn parse_cleanup_net(
     args: &[String],
     idx: &mut usize,
     socket: &mut PathBuf,
-) -> Result<(String, PathBuf), CliParseError> {
+) -> Result<(String, PathBuf, bool), CliParseError> {
     let mut tun = DEFAULT_TUN_NAME.to_string();
     let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut force = false;
     while *idx < args.len() {
         if check_global_or_help(args, idx, socket, "cleanup-net")? {
             *idx += 1;
@@ -944,6 +1006,8 @@ fn parse_cleanup_net(
             tun = take_value(args, idx, "--tun", inline)?;
         } else if flag == "--state-dir" {
             state_dir = PathBuf::from(take_value(args, idx, "--state-dir", inline)?);
+        } else if flag == "--force" && inline.is_none() {
+            force = true;
         } else {
             return Err(CliParseError::invalid(format!(
                 "error: unexpected argument '{}' found\n",
@@ -952,7 +1016,7 @@ fn parse_cleanup_net(
         }
         *idx += 1;
     }
-    Ok((tun, state_dir))
+    Ok((tun, state_dir, force))
 }
 
 struct CommonPrefFields<'a> {
@@ -1465,7 +1529,11 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
-        CliCommand::CleanupNet { tun, state_dir } => {
+        CliCommand::CleanupNet {
+            tun,
+            state_dir,
+            force,
+        } => {
             crate::daemon_socket::validate_socket_path(&socket)?;
             let _lock = crate::daemon_socket::acquire_cleanup_socket_lock(&socket)?;
             match crate::daemon_socket::probe_unix_socket_liveness(&socket) {
@@ -1483,6 +1551,7 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
                     ));
                 }
             }
+            check_cleanup_standby_allowed(&state_dir, force)?;
             ts_host_net::cleanup_host_net(&tun).map_err(|e| e.to_string())?;
             crate::resolv::restore_dns_checked(&state_dir).map_err(|e| format!("restore DNS: {e}"))
         }

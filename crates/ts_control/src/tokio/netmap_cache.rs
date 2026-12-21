@@ -103,20 +103,53 @@ pub fn netmap_caching_enabled(cap_map: &NodeCapMap) -> bool {
 /// Constructed from [`Config::netmap_cache_dir`](crate::Config::netmap_cache_dir). Cheap to clone
 /// (it is a path); all I/O errors are logged and swallowed — a cache is an optimization, and losing
 /// it must never take the netmap stream or the node's start-up down with it.
-type PreNtpOrigin = std::sync::Arc<
-    std::sync::Mutex<
-        Option<(
-            chrono::DateTime<chrono::Utc>,
-            std::time::Instant,
-            Option<std::time::Duration>,
-        )>,
-    >,
->;
+type PreNtpOriginStamp = (
+    chrono::DateTime<chrono::Utc>,
+    std::time::Instant,
+    Option<std::time::Duration>,
+);
+
+const MAX_PRE_NTP_ORIGINS: usize = 64;
+
+fn pre_ntp_origins()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, PreNtpOriginStamp>> {
+    static ORIGINS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, PreNtpOriginStamp>>,
+    > = std::sync::OnceLock::new();
+    ORIGINS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn origin_dir_key(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn get_or_insert_pre_ntp_origin(
+    dir: &Path,
+    seed: Option<PreNtpOriginStamp>,
+) -> Option<PreNtpOriginStamp> {
+    let key = origin_dir_key(dir);
+    let mut map = pre_ntp_origins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&existing) = map.get(&key) {
+        return Some(existing);
+    }
+    let val = seed?;
+    if map.len() >= MAX_PRE_NTP_ORIGINS
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, inst, _))| *inst)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, val);
+    Some(val)
+}
 
 #[derive(Debug, Clone)]
 pub struct NetmapCache {
     dir: PathBuf,
-    pre_ntp_origin: PreNtpOrigin,
 }
 
 impl NetmapCache {
@@ -124,10 +157,7 @@ impl NetmapCache {
     /// not here, so constructing a cache for a node control never grants the attribute to touches
     /// the filesystem exactly zero times.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
-            dir: dir.into(),
-            pre_ntp_origin: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        }
+        Self { dir: dir.into() }
     }
 
     /// The file the cached netmap frame lives in.
@@ -354,12 +384,11 @@ impl NetmapCache {
             return None;
         }
         let epoch_plus_year = crate::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
-        if local_now < epoch_plus_year || dt > local_now + chrono::TimeDelta::days(30) {
-            let mut origin = self
-                .pre_ntp_origin
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            origin.get_or_insert((dt, std::time::Instant::now(), crate::monotonic_boottime()));
+        if local_now < epoch_plus_year || dt > local_now + chrono::TimeDelta::days(7) {
+            let _ = get_or_insert_pre_ntp_origin(
+                &self.dir,
+                Some((dt, std::time::Instant::now(), crate::monotonic_boottime())),
+            );
         }
         Some(dt)
     }
@@ -406,18 +435,9 @@ impl NetmapCache {
         let boot_now = crate::monotonic_boottime();
         let epoch_plus_year = crate::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
         let pre_ntp_anchor = if local_now < epoch_plus_year
-            || prev.is_some_and(|p| p > local_now + chrono::TimeDelta::days(30))
+            || prev.is_some_and(|p| p > local_now + chrono::TimeDelta::days(7))
         {
-            let mut origin = self
-                .pre_ntp_origin
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if origin.is_none()
-                && let Some(p) = prev
-            {
-                *origin = Some((p, mono_now, boot_now));
-            }
-            *origin
+            get_or_insert_pre_ntp_origin(&self.dir, prev.map(|p| (p, mono_now, boot_now)))
         } else {
             None
         };
@@ -630,16 +650,31 @@ fn is_sane_stored_watermark_with_anchor(
         return false;
     }
     let epoch = crate::flag_expired_peers_epoch();
-    if local_now >= epoch + chrono::TimeDelta::days(365)
-        && prev_on_disk.is_none_or(|p| p <= local_now + chrono::TimeDelta::days(30))
-    {
-        // Post-epoch host with consistent watermark: always bound stored watermark strictly to
-        // `local_now + 30d` so repeated writes can never ratchet forward.
-        return dt <= local_now + chrono::TimeDelta::days(30);
+    let post_epoch = local_now >= epoch + chrono::TimeDelta::days(365);
+    if post_epoch && prev_on_disk.is_none_or(|p| p <= local_now + chrono::TimeDelta::days(7)) {
+        // Post-epoch host with consistent watermark: cap writes at `local_now + 7d`, leaving
+        // 23 days of hysteresis below `ExpiryManager`'s `+30d` `local_trusted` boundary.
+        return dt <= local_now + chrono::TimeDelta::days(7);
     }
-    // Pre-NTP host (or stale-RTC host with `prev_on_disk > local_now + 30d`): require an existing
-    // watermark and bound advancement against the immutable in-process `pre_ntp_anchor` (+30d
-    // offline gap margin) rather than mutating `prev_on_disk`.
+    if post_epoch {
+        // Post-epoch stale-RTC host (`prev_on_disk > local_now + 7d`): allow advancement only by
+        // elapsed monotonic/boottime against the process-global anchor (zero `+30d` ratchet bonus).
+        if let Some((orig_ct, orig_mono, orig_boot)) = pre_ntp_anchor {
+            let elapsed = match (boot_now, orig_boot) {
+                (Some(b_now), Some(b0)) if b_now >= b0 => b_now - b0,
+                _ => mono_now.saturating_duration_since(orig_mono),
+            };
+            let expected = orig_ct
+                .checked_add_signed(
+                    chrono::TimeDelta::from_std(elapsed).unwrap_or(chrono::TimeDelta::zero()),
+                )
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+            return prev_on_disk.is_some() && dt <= expected;
+        }
+        return false;
+    }
+    // Pre-NTP host (`local_now < epoch + 365d`): require an existing watermark and bound
+    // advancement against the immutable process-global `pre_ntp_anchor` (+30d offline gap margin).
     if let Some((orig_ct, orig_mono, orig_boot)) = pre_ntp_anchor {
         let elapsed = match (boot_now, orig_boot) {
             (Some(b_now), Some(b0)) if b_now >= b0 => b_now - b0,
@@ -1469,13 +1504,24 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         let pre_epoch = crate::flag_expired_peers_epoch() - chrono::TimeDelta::days(30);
-        // Post-epoch host rejects loaded `+366d` watermark and never ratchets `local+29d` past `local+30d`.
+        // Post-epoch host rejects loaded `+366d` watermark, caps consistent writes at `local+7d`,
+        // and grants zero `+30d` ratchet bonus when `prev_on_disk > local+7d`.
         assert!(!is_sane_loaded_watermark_at(
             local_2026 + chrono::TimeDelta::days(366),
             local_2026
         ));
+        assert!(is_sane_stored_watermark_at(
+            local_2026 + chrono::TimeDelta::days(6),
+            Some(local_2026 + chrono::TimeDelta::days(5)),
+            local_2026
+        ));
         assert!(!is_sane_stored_watermark_at(
-            local_2026 + chrono::TimeDelta::days(31),
+            local_2026 + chrono::TimeDelta::days(8),
+            Some(local_2026 + chrono::TimeDelta::days(6)),
+            local_2026
+        ));
+        assert!(!is_sane_stored_watermark_at(
+            local_2026 + chrono::TimeDelta::days(30),
             Some(local_2026 + chrono::TimeDelta::days(29)),
             local_2026
         ));
@@ -1498,5 +1544,25 @@ mod tests {
             mono0,
             None,
         ));
+    }
+
+    #[test]
+    fn post_7f7a06a_pre_ntp_origin_persists_across_instances() {
+        let dir = scratch_dir("pre-ntp-origin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_a = NetmapCache::new(&dir);
+        let cache_b = NetmapCache::new(&dir);
+        let seed_ct = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mono0 = std::time::Instant::now();
+        let first =
+            get_or_insert_pre_ntp_origin(cache_a.dir.as_path(), Some((seed_ct, mono0, None)));
+        let later = seed_ct + chrono::TimeDelta::days(90);
+        let second =
+            get_or_insert_pre_ntp_origin(cache_b.dir.as_path(), Some((later, mono0, None)));
+        assert_eq!(first.map(|v| v.0), Some(seed_ct));
+        assert_eq!(second.map(|v| v.0), Some(seed_ct));
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

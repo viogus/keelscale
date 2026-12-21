@@ -78,9 +78,14 @@ fn parses_gate2_up_flags_both_equals_and_bare() {
 fn parses_cleanup_net_default_and_explicit_tun() {
     let default_args = CliArgs::try_parse_from(["keel", "cleanup-net"]).unwrap();
     match default_args.command {
-        CliCommand::CleanupNet { tun, state_dir } => {
+        CliCommand::CleanupNet {
+            tun,
+            state_dir,
+            force,
+        } => {
             assert_eq!(tun, DEFAULT_TUN_NAME);
             assert_eq!(state_dir, PathBuf::from(DEFAULT_STATE_DIR));
+            assert!(!force);
         }
         _ => panic!("expected CleanupNet subcommand"),
     }
@@ -92,12 +97,18 @@ fn parses_cleanup_net_default_and_explicit_tun() {
         "tailscale0",
         "--state-dir",
         "/var/lib/custom-keel",
+        "--force",
     ])
     .unwrap();
     match explicit.command {
-        CliCommand::CleanupNet { tun, state_dir } => {
+        CliCommand::CleanupNet {
+            tun,
+            state_dir,
+            force,
+        } => {
             assert_eq!(tun, "tailscale0");
             assert_eq!(state_dir, PathBuf::from("/var/lib/custom-keel"));
+            assert!(force);
         }
         _ => panic!("expected CleanupNet subcommand"),
     }

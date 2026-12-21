@@ -1552,3 +1552,31 @@ fn post_33064f1_service_vips_name_validation_and_strict_tailnet_scoping() {
         None
     );
 }
+
+#[test]
+fn post_7f7a06a_control_chars_whitespace_dot_and_dotted_tailnetless_exit_selector() {
+    let raw: ts_control_serde::Node = serde_json::from_str(
+        r#"{
+            "ID": 8,
+            "StableID": "ctrl-dot",
+            "Name": "exit.\u0007home.ts.net.",
+            "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
+            "Addresses": ["100.64.0.80/32"],
+            "AllowedIPs": ["100.64.0.80/32", "0.0.0.0/0"]
+        }"#,
+    )
+    .unwrap();
+    let parsed = Node::from(&raw);
+    assert_eq!(parsed.hostname, "exit");
+    assert_eq!(parsed.tailnet.as_deref(), Some("home.ts.net"));
+    assert!(parsed.in_local_tailnet(Some("  home.ts.net.  ")));
+    assert!(parsed.in_local_tailnet(Some("home.ts.net . ")));
+
+    let mut no_tn_dotted = exit_node_with("no-tn-dot", "100.64.0.81", "gw.home.ts.net", None);
+    no_tn_dotted.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
+    let sel = ExitNodeSelector::Name("gw.home.ts.net".to_owned());
+    assert_eq!(
+        sel.resolve_in_tailnet([&no_tn_dotted].into_iter(), Some("home.ts.net")),
+        None
+    );
+}

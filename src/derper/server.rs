@@ -15,10 +15,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use crypto_box::{
-    SalsaBox,
-    aead::{Aead, AeadCore, OsRng},
-};
 use futures::{SinkExt as _, StreamExt as _};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::{
@@ -28,9 +24,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{FramedRead, FramedWrite};
 use ts_derp::frame::{
-    self, ClientInfo, ClientInfoPayload, Codec, FrameType, Magic, NotePreferred, PROTOCOL_VERSION,
-    PeerGone, PeerGoneReason, Ping, Pong, RawFrame, RecvPacket, SendPacket, ServerCodec,
-    ServerInfo, ServerInfoPayload, ServerKey,
+    self, Codec, FrameType, NotePreferred, PeerGone, PeerGoneReason, Ping, Pong, RawFrame,
+    RecvPacket, SendPacket, ServerCodec,
 };
 use ts_disco_protocol::is_disco_message;
 use ts_keys::{DerpServerKeyPair, DerpServerPrivateKey, NodePublicKey};
@@ -539,22 +534,21 @@ const MAX_DISCO_WRITE_STREAK: u8 = 4;
 const MAX_DISCO_RATE_ENTRIES: usize = 4_096;
 const MAX_PRIORITY_DISCO_BYTES: usize = 1_536;
 
-fn refill_and_take_data_tx_rate(
+fn refill_bucket(
     state: &mut (u64, std::time::Instant),
-    bytes: u64,
-    burst_bytes: u64,
-    rate_bytes_per_sec: u64,
+    burst: u64,
+    rate_per_sec: u64,
     now: std::time::Instant,
-) -> bool {
+) {
     let raw_ms = now.saturating_duration_since(state.1).as_millis();
     let elapsed_ms = raw_ms.min(60_000) as u64;
     if elapsed_ms > 0 {
         let added = elapsed_ms
-            .saturating_mul(rate_bytes_per_sec)
+            .saturating_mul(rate_per_sec)
             .saturating_div(1_000);
         if added > 0 {
-            state.0 = state.0.saturating_add(added).min(burst_bytes);
-            if state.0 >= burst_bytes || raw_ms >= 60_000 {
+            state.0 = state.0.saturating_add(added).min(burst);
+            if state.0 >= burst || raw_ms >= 60_000 {
                 state.1 = now;
             } else {
                 state.1 += Duration::from_millis(elapsed_ms);
@@ -563,11 +557,6 @@ fn refill_and_take_data_tx_rate(
             state.1 = now;
         }
     }
-    if state.0 < bytes {
-        return false;
-    }
-    state.0 -= bytes;
-    true
 }
 
 fn refill_and_take_disco_tx_rate(
@@ -592,6 +581,25 @@ fn refill_and_take_disco_tx_rate(
     }
     state.0 -= 1_000;
     true
+}
+
+fn refill_disco_bucket_mt(
+    state: &mut (u64, std::time::Instant),
+    burst_mt: u64,
+    refill_per_sec: u64,
+    now: std::time::Instant,
+) {
+    let raw_ms = now.saturating_duration_since(state.1).as_millis();
+    let elapsed_ms = raw_ms.min(60_000) as u64;
+    if elapsed_ms > 0 {
+        let added = elapsed_ms.saturating_mul(refill_per_sec);
+        state.0 = state.0.saturating_add(added).min(burst_mt);
+        if state.0 >= burst_mt || raw_ms >= 60_000 {
+            state.1 = now;
+        } else {
+            state.1 += Duration::from_millis(elapsed_ms);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -876,6 +884,9 @@ impl ClientSet {
 
         let target = {
             if is_disco {
+                // Two-phase check-all-before-debit so a throttled sender or IP never drains the
+                // shared `/48` or IP bucket (`Dual 1A #5`, `Red-Team 1 #4`).
+                prune_rate_map(&mut self.disco_sender_rates, &src);
                 if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
                     if let Some(s48) = opt_s48 {
                         prune_rate_map(&mut self.disco_s48_rates, &s48);
@@ -883,46 +894,64 @@ impl ClientSet {
                             .disco_s48_rates
                             .entry(s48)
                             .or_insert((DERP_DISCO_S48_BURST_MT, now));
-                        if !refill_and_take_disco_tx_rate(
+                        refill_disco_bucket_mt(
                             s48_st,
                             DERP_DISCO_S48_BURST_MT,
                             DERP_DISCO_S48_REFILL_PER_SEC,
                             now,
-                        ) {
-                            return;
-                        }
+                        );
                     }
                     prune_rate_map(&mut self.disco_ip_rates, &ip_bucket);
                     let ip_st = self
                         .disco_ip_rates
                         .entry(ip_bucket)
                         .or_insert((DERP_DISCO_TX_BURST_MT, now));
-                    if !refill_and_take_disco_tx_rate(
+                    refill_disco_bucket_mt(
                         ip_st,
                         DERP_DISCO_TX_BURST_MT,
                         DERP_DISCO_TX_REFILL_PER_SEC,
                         now,
-                    ) {
-                        return;
-                    }
+                    );
                 }
-                prune_rate_map(&mut self.disco_sender_rates, &src);
-                let st = self
+                let src_st = self
                     .disco_sender_rates
                     .entry(src)
                     .or_insert((DERP_DISCO_TX_BURST_MT, now));
-                if !refill_and_take_disco_tx_rate(
-                    st,
+                refill_disco_bucket_mt(
+                    src_st,
                     DERP_DISCO_TX_BURST_MT,
                     DERP_DISCO_TX_REFILL_PER_SEC,
                     now,
-                ) {
+                );
+                let src_ok = src_st.0 >= 1_000;
+                let ip_ok = src_open_ip_bucket
+                    .and_then(|(ip_b, _)| self.disco_ip_rates.get(&ip_b))
+                    .is_none_or(|st| st.0 >= 1_000);
+                let s48_ok = src_open_ip_bucket
+                    .and_then(|(_, opt_s48)| opt_s48)
+                    .and_then(|s48| self.disco_s48_rates.get(&s48))
+                    .is_none_or(|st| st.0 >= 1_000);
+                if !(src_ok && ip_ok && s48_ok) {
                     return;
+                }
+                if let Some(st) = self.disco_sender_rates.get_mut(&src) {
+                    st.0 -= 1_000;
+                }
+                if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
+                    if let Some(st) = self.disco_ip_rates.get_mut(&ip_b) {
+                        st.0 -= 1_000;
+                    }
+                    if let Some(s48) = opt_s48
+                        && let Some(st) = self.disco_s48_rates.get_mut(&s48)
+                    {
+                        st.0 -= 1_000;
+                    }
                 }
             } else {
                 let billed = (data.len() as u64)
                     .saturating_add(DERP_DATA_MIN_FRAME_BYTES)
                     .max(DERP_DATA_MIN_FRAME_BYTES);
+                prune_rate_map(&mut self.data_sender_rates, &src);
                 if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
                     if let Some(s48) = opt_s48 {
                         prune_rate_map(&mut self.data_s48_rates, &s48);
@@ -930,44 +959,58 @@ impl ClientSet {
                             .data_s48_rates
                             .entry(s48)
                             .or_insert((DERP_DATA_TX_BURST_BYTES.saturating_mul(2), now));
-                        if !refill_and_take_data_tx_rate(
+                        refill_bucket(
                             s48_st,
-                            billed,
                             DERP_DATA_TX_BURST_BYTES.saturating_mul(2),
                             DERP_DATA_TX_BYTES_PER_SEC.saturating_mul(2),
                             now,
-                        ) {
-                            return;
-                        }
+                        );
                     }
                     prune_rate_map(&mut self.data_ip_rates, &ip_bucket);
                     let ip_st = self
                         .data_ip_rates
                         .entry(ip_bucket)
                         .or_insert((DERP_DATA_TX_BURST_BYTES, now));
-                    if !refill_and_take_data_tx_rate(
+                    refill_bucket(
                         ip_st,
-                        billed,
                         DERP_DATA_TX_BURST_BYTES,
                         DERP_DATA_TX_BYTES_PER_SEC,
                         now,
-                    ) {
-                        return;
-                    }
+                    );
                 }
-                prune_rate_map(&mut self.data_sender_rates, &src);
-                let st = self
+                let src_st = self
                     .data_sender_rates
                     .entry(src)
                     .or_insert((DERP_DATA_TX_BURST_BYTES, now));
-                if !refill_and_take_data_tx_rate(
-                    st,
-                    billed,
+                refill_bucket(
+                    src_st,
                     DERP_DATA_TX_BURST_BYTES,
                     DERP_DATA_TX_BYTES_PER_SEC,
                     now,
-                ) {
+                );
+                let src_ok = src_st.0 >= billed;
+                let ip_ok = src_open_ip_bucket
+                    .and_then(|(ip_b, _)| self.data_ip_rates.get(&ip_b))
+                    .is_none_or(|st| st.0 >= billed);
+                let s48_ok = src_open_ip_bucket
+                    .and_then(|(_, opt_s48)| opt_s48)
+                    .and_then(|s48| self.data_s48_rates.get(&s48))
+                    .is_none_or(|st| st.0 >= billed);
+                if !(src_ok && ip_ok && s48_ok) {
                     return;
+                }
+                if let Some(st) = self.data_sender_rates.get_mut(&src) {
+                    st.0 -= billed;
+                }
+                if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
+                    if let Some(st) = self.data_ip_rates.get_mut(&ip_b) {
+                        st.0 -= billed;
+                    }
+                    if let Some(s48) = opt_s48
+                        && let Some(st) = self.data_s48_rates.get_mut(&s48)
+                    {
+                        st.0 -= billed;
+                    }
                 }
             }
             if let Some(src_entry) = self.by_key.get_mut(&src)
@@ -2185,6 +2228,8 @@ async fn run_derp_session(
 
     let mut awaiting_ping_ack = false;
     let mut ping_seq = 0u64;
+    let mut last_preferred: Option<bool> = None;
+    let mut ctrl_bucket = (64_000u64, std::time::Instant::now());
 
     loop {
         let read_wait = async {
@@ -2250,10 +2295,15 @@ async fn run_derp_session(
         };
 
         let f = owned.get();
+        let now_ctrl = std::time::Instant::now();
         #[allow(deprecated)]
         match f.header.typ {
             FrameType::SendPacket => {
                 if owned.raw_body.len() <= 32 {
+                    if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
+                        tracing::debug!(%client_key, conn_id, "closing DERP session: control-frame flood");
+                        break;
+                    }
                     continue;
                 }
                 if let Some((hdr, _)) = f.as_type::<SendPacket>() {
@@ -2275,20 +2325,37 @@ async fn run_derp_session(
             }
             FrameType::NotePreferred => {
                 if let Some((np, _)) = f.as_type::<NotePreferred>() {
+                    let is_home = np.is_home != 0;
+                    if last_preferred == Some(is_home) {
+                        continue;
+                    }
+                    if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
+                        tracing::debug!(%client_key, conn_id, "closing DERP session: NotePreferred flood");
+                        break;
+                    }
+                    last_preferred = Some(is_home);
                     let mut set = state
                         .clients
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    set.set_preferred(client_key, conn_id, np.is_home != 0);
+                    set.set_preferred(client_key, conn_id, is_home);
                 }
             }
             FrameType::Ping => {
+                if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
+                    tracing::debug!(%client_key, conn_id, "closing DERP session: Ping flood");
+                    break;
+                }
                 if let Some((ping, _)) = f.as_type::<Ping>() {
                     drop(ctrl_tx.try_send(ControlFrame::Pong(ping.payload)));
                 }
             }
             FrameType::Pong | FrameType::KeepAlive => {}
             _ => {
+                if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
+                    tracing::debug!(%client_key, conn_id, "closing DERP session: unknown-frame flood");
+                    break;
+                }
                 tracing::trace!(%client_key, typ = ?f.header.typ, "ignoring client frame type");
             }
         }
@@ -2303,148 +2370,10 @@ async fn run_derp_session(
     tracing::debug!(%peer_addr, %client_key, conn_id, "DERP client disconnected");
 }
 
-async fn perform_derp_handshake<R, W>(
-    fr: &mut FramedRead<R, ServerCodec>,
-    fw: &mut FramedWrite<W, Codec>,
-    state: &DerpServerState,
-    peer_ip: IpAddr,
-) -> Result<(NodePublicKey, bool), DerperError>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let server_key = ServerKey {
-        magic: Magic::MAGIC,
-        key: state.keypair.public,
-    };
-    let sk_raw = RawFrame::from_body(&server_key, 0)
-        .map_err(|e| DerperError::Protocol(format!("build ServerKey frame: {e}")))?;
-    fw.send((sk_raw, &[][..]))
-        .await
-        .map_err(|source| DerperError::Io {
-            context: "send ServerKey",
-            source,
-        })?;
-
-    let first_frame = fr
-        .next()
-        .await
-        .ok_or_else(|| DerperError::Protocol("EOF before ClientInfo".into()))?
-        .map_err(|source| DerperError::Io {
-            context: "read ClientInfo",
-            source,
-        })?;
-    let raw_ci = first_frame.get();
-    let (ci, ciphertext) = raw_ci
-        .as_type::<ClientInfo>()
-        .ok_or_else(|| DerperError::Protocol("expected ClientInfo frame".into()))?;
-    if ci.key.to_bytes() == [0u8; 32] {
-        return Err(DerperError::Protocol(
-            "rejecting all-zero client node key".into(),
-        ));
-    }
-    if ciphertext.len() > MAX_CLIENT_INFO_CIPHERTEXT {
-        return Err(DerperError::Protocol(format!(
-            "ClientInfo ciphertext exceeds {MAX_CLIENT_INFO_CIPHERTEXT} bytes"
-        )));
-    }
-    if !state.verifier.check_static(&ci.key) {
-        return Err(DerperError::Policy(format!(
-            "peer {} rejected by --authorized-keys-file",
-            ci.key
-        )));
-    }
-    let source_bucket = handshake_rate_bucket(peer_ip);
-    let Some(precheck_charged) = state
-        .verifier
-        .precheck_before_crypto(&ci.key, source_bucket)
-    else {
-        return Err(DerperError::Policy(format!(
-            "peer {} rejected or throttled prior to handshake crypto",
-            ci.key
-        )));
-    };
-    if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes())
-        || ci.key.to_bytes() == state.keypair.public.to_bytes()
-        || ts_keys::is_same_x25519_shared_secret_as_self(
-            &state.keypair.private.to_bytes(),
-            &ci.key.to_bytes(),
-        )
-    {
-        return Err(DerperError::Protocol(
-            "rejecting non-canonical, low-order, or self-equivalent Curve25519 client node key"
-                .into(),
-        ));
-    }
-
-    let cbox = SalsaBox::new(&(&ci.key).into(), &(&state.keypair.private).into());
-    let plaintext = cbox
-        .decrypt(&ci.nonce.into(), ciphertext)
-        .map_err(|e| DerperError::Protocol(format!("decrypt ClientInfo: {e}")))?;
-    let info: ClientInfoPayload = serde_json::from_slice(&plaintext)
-        .map_err(|e| DerperError::Protocol(format!("decode ClientInfo JSON: {e}")))?;
-
-    if info.version != PROTOCOL_VERSION as i32 {
-        return Err(DerperError::Protocol(format!(
-            "unsupported client DERP protocol version {}",
-            info.version
-        )));
-    }
-    if info.mesh_key.as_deref().is_some_and(|k| !k.is_empty()) {
-        return Err(DerperError::Protocol(
-            "mesh connections are disabled on this DERP server".into(),
-        ));
-    }
-
-    let post_bucket = (!precheck_charged).then_some(source_bucket);
-    if state
-        .verifier
-        .verify_peer_with_ip(ci.key, post_bucket, false, false)
-        .await
-        != crate::derper::verify::VerifyOutcome::Admitted
-    {
-        return Err(DerperError::Policy(format!(
-            "peer {} rejected by --verify-socket",
-            ci.key
-        )));
-    }
-
-    let server_info_payload = serde_json::to_vec(&ServerInfoPayload {
-        version: PROTOCOL_VERSION as i32,
-        token_bucket_bytes_per_second: None,
-        token_bucket_bytes_burst: None,
-    })
-    .map_err(|e| DerperError::Protocol(format!("encode ServerInfo JSON: {e}")))?;
-    let nonce = SalsaBox::generate_nonce(&mut OsRng);
-    let encrypted_si = cbox
-        .encrypt(&nonce, &server_info_payload[..])
-        .map_err(|e| DerperError::Protocol(format!("encrypt ServerInfo: {e}")))?;
-    let si_header = ServerInfo {
-        nonce: nonce.into(),
-    };
-    let si_raw = RawFrame::from_body(&si_header, encrypted_si.len())
-        .map_err(|e| DerperError::Protocol(format!("build ServerInfo frame: {e}")))?;
-    fw.send((si_raw, &encrypted_si[..]))
-        .await
-        .map_err(|source| DerperError::Io {
-            context: "send ServerInfo",
-            source,
-        })?;
-
-    Ok((ci.key, info.can_ack_pings))
-}
-
-/// Canonicalize `ip` and group non-loopback IPv6 addresses by `/64` subnet so an attacker holding
-/// a single `/64` allocation cannot rotate host bits to bypass [`MAX_HANDSHAKES_PER_IP`].
-pub(crate) fn handshake_rate_bucket(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
-            u128::from(v6) & !0xffff_ffff_ffff_ffff,
-        )),
-    }
-}
+#[path = "handshake.rs"]
+mod handshake;
+pub(crate) use handshake::handshake_rate_bucket;
+use handshake::perform_derp_handshake;
 
 #[cfg(test)]
 #[path = "server_tests.rs"]

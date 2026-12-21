@@ -467,6 +467,9 @@ impl RelayPaths {
         generation: u32,
         now: Instant,
     ) -> bool {
+        if endpoint.vni == 0 || endpoint.vni > 0x00FF_FFFF {
+            return false;
+        }
         // On any honest relay server, a VNI is allocated exclusively to one 2-peer `client_disco`
         // pair (`[us, peer]`). Refuse cross-peer `(server_disco, vni)` collisions after pruning
         // expired slots so another peer can never squat or hijack an active `(server_disco, vni)`.
@@ -1892,5 +1895,28 @@ mod tests {
         assert!(paths.slots(&peer_a).is_empty());
         assert_eq!(paths.peer_for_addr(honest_addr, 555), None);
         assert_eq!(paths.peer_for_addr(evil_addr, 555), None);
+    }
+
+    #[test]
+    fn post_7f7a06a_relay_paths_rejects_out_of_range_vni() {
+        let mut paths = RelayPaths::default();
+        let peer = key(7);
+        let srv = key(8);
+        let addr: SocketAddr = "198.51.100.5:41641".parse().unwrap();
+        let ep_zero = RelayServerEndpoint {
+            server_disco: srv,
+            vni: 0,
+            lamport_id: 1,
+            addr_ports: vec![addr],
+            client_disco: [key(1), peer],
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+        };
+        let ep_big = RelayServerEndpoint {
+            vni: 0x0100_0000,
+            ..ep_zero.clone()
+        };
+        assert!(!paths.insert_at(peer, ep_zero, 1, Instant::now()));
+        assert!(!paths.insert_at(peer, ep_big, 1, Instant::now()));
     }
 }

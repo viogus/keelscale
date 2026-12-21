@@ -2207,4 +2207,51 @@ mod h01_m04_control_clock_tests {
         );
         assert_eq!(cc.anchor_local(), Some(t0 + chrono::TimeDelta::seconds(1)));
     }
+
+    #[test]
+    fn post_7f7a06a_pre_ntp_latch_clears_after_trusted_anchor_recovery() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pre_epoch = ts_control::flag_expired_peers_epoch() - chrono::TimeDelta::days(30);
+        let exp = t0 + chrono::TimeDelta::hours(2);
+        let self_n = super::self_node_key_expired_tests::make_self_node(0x66, Some(exp), false);
+        let mono0 = Instant::now();
+        let mut cc = ControlClock::default();
+        // Unanchored / pre-NTP server sample claiming future past `exp` latches as untrusted.
+        assert!(
+            cc.observe_with_local_and_boottime(
+                exp + chrono::TimeDelta::hours(1),
+                pre_epoch,
+                mono0,
+                None,
+            )
+            .0
+        );
+        let mut boot_exp = None;
+        let mut local_exp = None;
+        assert!(crate::control_runner::self_node_key_expired_latched(
+            &self_n,
+            &cc,
+            mono0,
+            pre_epoch,
+            &mut boot_exp,
+            &mut local_exp,
+            false,
+        ));
+        // Once NTP syncs to trusted `t0`, untrusted pre-NTP latch clears because `exp > t0`.
+        assert!(
+            cc.observe_with_local_and_boottime(t0, t0, mono0 + Duration::from_secs(1), None)
+                .0
+        );
+        assert!(!crate::control_runner::self_node_key_expired_latched(
+            &self_n,
+            &cc,
+            mono0 + Duration::from_secs(1),
+            t0,
+            &mut boot_exp,
+            &mut local_exp,
+            false,
+        ));
+    }
 }

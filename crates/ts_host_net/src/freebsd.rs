@@ -1073,6 +1073,24 @@ impl FreeBsdHostNet {
                     return Err(e);
                 }
                 changed_v4.push((rm_if.clone(), old, entry));
+            } else if let Some((old_if, old)) = self
+                .pending_rm_v4
+                .iter()
+                .find(|(_, r)| r.net == entry.net)
+                .cloned()
+            {
+                if let Err(e) = run_v4("change", if_name, entry) {
+                    rollback(
+                        &added_v4,
+                        &changed_v4,
+                        &added_v6,
+                        &changed_v6,
+                        &mut run_v4,
+                        &mut run_v6,
+                    );
+                    return Err(e);
+                }
+                changed_v4.push((old_if, old, entry));
             } else {
                 if let Err(e) = run_v4("add", if_name, entry) {
                     rollback(
@@ -1108,6 +1126,24 @@ impl FreeBsdHostNet {
                     return Err(e);
                 }
                 changed_v6.push((rm_if.clone(), old, entry));
+            } else if let Some((old_if, old)) = self
+                .pending_rm_v6
+                .iter()
+                .find(|(_, r)| r.net == entry.net)
+                .cloned()
+            {
+                if let Err(e) = run_v6("change", if_name, entry) {
+                    rollback(
+                        &added_v4,
+                        &changed_v4,
+                        &added_v6,
+                        &changed_v6,
+                        &mut run_v4,
+                        &mut run_v6,
+                    );
+                    return Err(e);
+                }
+                changed_v6.push((old_if, old, entry));
             } else {
                 if let Err(e) = run_v6("add", if_name, entry) {
                     rollback(
@@ -1500,25 +1536,6 @@ impl HostNet for FreeBsdHostNet {
 
     fn teardown(&mut self) {
         self.resolvconf_handled = false;
-        let had_exit_routes = self
-            .installed_routes_v4
-            .iter()
-            .any(|r| r.net.prefix_len() <= 1)
-            || self
-                .installed_routes_v6
-                .iter()
-                .any(|r| r.net.prefix_len() <= 1)
-            || self
-                .pending_rm_v4
-                .iter()
-                .any(|(_, r)| r.net.prefix_len() <= 1)
-            || self
-                .pending_rm_v6
-                .iter()
-                .any(|(_, r)| r.net.prefix_len() <= 1);
-        if !had_exit_routes && let Some(prev_if) = self.resolvconf_if.take() {
-            run_resolvconf_del_ignore(&prev_if);
-        }
         let if_name = self.if_name.clone();
         self.pending_rm_v6.retain(|(old_if, entry)| {
             !route_delete_succeeded_or_absent(run_route_verb_v6("delete", old_if, *entry))
@@ -2184,5 +2201,34 @@ mod tests {
             vec![("change".to_owned(), "keel_final0".to_owned(), iface_route)]
         );
         assert_eq!(host.installed_routes_v4, vec![iface_route]);
+    }
+
+    #[test]
+    fn post_7f7a06a_pending_rm_readd_uses_change_not_add() {
+        let mut host = FreeBsdHostNet::new();
+        let entry = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        };
+        host.pending_rm_v4.push(("keel_old0".to_owned(), entry));
+        let mut ops = Vec::new();
+        assert!(
+            host.reconcile_routes_with(
+                "keel_new0",
+                &[entry],
+                &[],
+                |op, ifn, r| {
+                    ops.push((op.to_owned(), ifn.to_owned(), r));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            ops,
+            vec![("change".to_owned(), "keel_new0".to_owned(), entry)]
+        );
     }
 }

@@ -122,11 +122,13 @@ pub struct ControlRunner {
     /// latched so an opening `MapResponse` with a pre-NTP clock or omitted `KeyExpiry` cannot
     /// clobber startup `DeviceState::Expired` back to `Running`.
     boot_expired_key: Option<ts_keys::NodePublicKey>,
-    /// Latched local self-node expiry `(node_key, node_key_expiry)` so downward clock steps
-    /// cannot resurrect an expired self-node back to `Running` without rotation or extension.
+    /// Latched local self-node expiry `(node_key, node_key_expiry, trusted_anchor)` so downward
+    /// clock steps cannot resurrect an expired self-node back to `Running` without rotation,
+    /// extension, or post-NTP trusted recovery.
     local_expired_self: Option<(
         ts_keys::NodePublicKey,
         Option<chrono::DateTime<chrono::Utc>>,
+        bool,
     )>,
     /// Timer armed for `self_node`'s next future `node_key_expiry` (+ `EXPIRY_TIMER_SLACK_SECS`) so
     /// natural wall-clock expiry on an idle `/machine/map` stream triggers `evaluate_self_node_expiry`
@@ -1510,7 +1512,15 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                         *self.params.state_tx.borrow(),
                         crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
                     );
-                    if !in_reauth_or_expired
+                    let retry_ready =
+                        matches!(*self.params.state_tx.borrow(), crate::DeviceState::Expired)
+                            && self.has_reauth_key
+                            && !self.reauth_exhausted
+                            && self.reauth_attempts < MAX_REAUTH_ATTEMPTS
+                            && self
+                                .reauth_cooldown_until
+                                .is_some_and(|until| mono_now >= until);
+                    if (!in_reauth_or_expired || retry_ready)
                         && let Some(node) = cached
                         && (control_time_changed
                             || node.node_key_expiry.is_some()
@@ -1724,7 +1734,16 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
             *self.params.state_tx.borrow(),
             crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
         );
-        if !in_reauth_or_expired && let Some(node) = node {
+        let retry_ready = matches!(*self.params.state_tx.borrow(), crate::DeviceState::Expired)
+            && self.has_reauth_key
+            && !self.reauth_exhausted
+            && self.reauth_attempts < MAX_REAUTH_ATTEMPTS
+            && self
+                .reauth_cooldown_until
+                .is_some_and(|until| mono_now >= until);
+        if (!in_reauth_or_expired || retry_ready)
+            && let Some(node) = node
+        {
             let key_expired = self
                 .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                 .await;
@@ -1746,11 +1765,11 @@ impl Message<RetryExpiredReauthAfterCooldown> for ControlRunner {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
         let node = self.self_node.borrow().clone();
-        let in_reauth_or_expired = matches!(
+        let in_reauth = matches!(
             *self.params.state_tx.borrow(),
-            crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
+            crate::DeviceState::Reauthenticating
         );
-        if !in_reauth_or_expired && let Some(node) = node {
+        if !in_reauth && let Some(node) = node {
             let key_expired = self
                 .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                 .await;

@@ -762,22 +762,49 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
     if cnames != allowed_ctrl:
         raise SystemExit(f"APK control tar members {sorted(cnames)} != expected {sorted(allowed_ctrl)}")
     info = ctf.extractfile(".PKGINFO").read().decode("utf-8")
+    allowed_info_keys = {
+        "pkgname", "pkgver", "pkgdesc", "url", "size",
+        "arch", "origin", "license", "depend", "datahash",
+    }
+    allowed_depends = {"kmod-tun", "firewall4"}
     seen_info_keys = set()
     for line in info.splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            k = line.split("=", 1)[0].strip()
-            if k in ("pkgname", "pkgver", "arch", "datahash"):
-                if k in seen_info_keys:
-                    raise SystemExit(f"APK duplicate .PKGINFO key: {k}")
-                seen_info_keys.add(k)
-        if line.startswith("pkgname = "):
-            pkgname = line.split(" = ", 1)[1].strip()
-        elif line.startswith("pkgver = "):
-            pkgver = line.split(" = ", 1)[1].strip()
-        elif line.startswith("arch = "):
-            arch = line.split(" = ", 1)[1].strip()
-        elif line.startswith("datahash = "):
-            datahash = line.split(" = ", 1)[1].strip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if " = " not in line:
+            raise SystemExit(f"APK malformed .PKGINFO line: {line!r}")
+        k, v = line.split(" = ", 1)
+        k = k.strip()
+        v = v.strip()
+        if k not in allowed_info_keys:
+            raise SystemExit(f"APK unexpected .PKGINFO key: {k!r}")
+        if k == "depend":
+            if v not in allowed_depends:
+                raise SystemExit(f"APK unexpected .PKGINFO depend: {v!r}")
+        else:
+            if k in seen_info_keys:
+                raise SystemExit(f"APK duplicate .PKGINFO key: {k}")
+            seen_info_keys.add(k)
+        if k == "pkgname":
+            pkgname = v
+        elif k == "pkgver":
+            pkgver = v
+        elif k == "arch":
+            arch = v
+        elif k == "datahash":
+            datahash = v
+    expected_ctrl_shas = {
+        ".post-install": {"fe40c86ab0a377d282a5da7ac18df2a224fe63c6d4d04382a99dd36f2043e406"},
+        ".post-upgrade": {"8023ea903c72d74bd28f4163f5069323d30a91005da2b18c375810655beb0b9c"},
+        ".pre-deinstall": {
+            "8d02aaac113573ec3ef42add8931f9f179a883420d6de776d35196f66b456ffa",
+            "73ade39e88a442740e468edafedd2c697b16c40469245e230e330fb1d7cceba1",
+        },
+    }
+    for cname, ok_shas in expected_ctrl_shas.items():
+        csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
+        if csha not in ok_shas:
+            raise SystemExit(f"APK control script {cname} SHA-256 {csha} not in pinned allowlist")
 
 if pkgname != "keelscale":
     raise SystemExit(f"unexpected pkgname '{pkgname}'")
@@ -862,6 +889,10 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
             if got_sha1 != hashlib.sha1(body).hexdigest():
                 raise SystemExit(f"APK missing/mismatched PAX SHA1 for {norm}")
             seen_files.add(norm)
+            if norm == "etc/uci-defaults/99-keelscale":
+                uci_sha = hashlib.sha256(body).hexdigest()
+                if uci_sha != "e8f5b07a766a9ae997e514f4bb9da4996e7c06fb15b10fc2af7b04ed736739e9":
+                    raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
             if norm == "usr/local/bin/keelscaled":
                 bin_body = body
         elif m.issym():

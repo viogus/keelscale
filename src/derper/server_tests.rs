@@ -295,3 +295,54 @@ fn post_33064f1_zero_byte_drop_64b_floor_open_origin_caps_and_pending_guard() {
     }
     assert_eq!(srv.clients.lock().unwrap().open_ip_counts.get(&ip), None);
 }
+
+#[test]
+fn post_7f7a06a_route_packet_two_phase_does_not_drain_shared_buckets() {
+    use super::{ClientHandle, ClientSet, InflightTracker, ipv6_slash48_bucket};
+    use bytes::Bytes;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{mpsc, watch};
+    use ts_keys::NodePublicKey;
+
+    let mut set = ClientSet::default();
+    let src_a = NodePublicKey::from([0x31u8; 32]);
+    let dst = NodePublicKey::from([0x33u8; 32]);
+    let (tx, _rx) = mpsc::channel(32);
+    let (dtx, mut drd) = mpsc::channel(32);
+    let (ctx, _crx) = mpsc::channel(4);
+    let (etx, _erx) = watch::channel(None);
+    set.register(
+        dst,
+        ClientHandle {
+            conn_id: 1,
+            is_preferred: true,
+            open_ip_bucket: None,
+            send_tx: tx,
+            disco_tx: dtx,
+            data_inflight: InflightTracker::new(),
+            disco_inflight: InflightTracker::new(),
+            ctrl_tx: ctx,
+            evict_tx: etx,
+            permit_handoff: Arc::new(Mutex::new(None)),
+        },
+    );
+    let ip6: std::net::IpAddr = "2001:db8:abcd::1".parse().unwrap();
+    let s48 = ipv6_slash48_bucket(ip6).unwrap();
+    let (ctrl_a, _crx_a) = mpsc::channel(4);
+    let mut disco_bytes = vec![0u8; 64];
+    disco_bytes[..6].copy_from_slice(&ts_disco_protocol::Header::MAGIC);
+    let disco = Bytes::from(disco_bytes);
+    // Exhaust `src_a` sender bucket while leaving shared IP/`/48` buckets intact.
+    for _ in 0..24 {
+        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, disco.clone());
+    }
+    let ip_after_first = set.disco_ip_rates[&ip6].0;
+    let s48_after_first = set.disco_s48_rates[&s48].0;
+    // Further drops from throttled `src_a` must NOT debit `ip` or `/48` buckets.
+    for _ in 0..10 {
+        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, disco.clone());
+    }
+    assert_eq!(set.disco_ip_rates[&ip6].0, ip_after_first);
+    assert_eq!(set.disco_s48_rates[&s48].0, s48_after_first);
+    while drd.try_recv().is_ok() {}
+}

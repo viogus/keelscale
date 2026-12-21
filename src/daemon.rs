@@ -42,6 +42,10 @@ use tokio::net::UnixListener;
 
 mod queries;
 use queries::*;
+#[path = "daemon_shutdown.rs"]
+mod shutdown;
+pub(crate) use shutdown::wait_for_shutdown_signal;
+use shutdown::*;
 
 pub struct DaemonArgs {
     pub state_dir: PathBuf,
@@ -104,6 +108,7 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     crate::state::validate_no_dot_components(&args.socket_path, "socket path")?;
     args.state_dir = crate::state::strip_trailing_slashes(&args.state_dir).to_path_buf();
     args.socket_path = crate::state::strip_trailing_slashes(&args.socket_path).to_path_buf();
+    let _state_lock = crate::state::acquire_state_dir_lock(&args.state_dir)?;
     let mut initial_state = load_or_init_state(&args.state_dir)?;
     initial_state.prefs.wg_port = args.wg_port;
     if let Some(ref tun) = args.tun_name {
@@ -409,8 +414,6 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             Err(message) => IpcResponse::Error { message },
         },
         IpcRequest::Down => {
-            ctx.auto_boot_cancelled.store(true, Ordering::Release);
-            ctx.env_auto_boot_active.store(false, Ordering::Release);
             let _lifecycle = ctx.lifecycle_lock.lock().await;
             let pre_down_prefs = ctx.state.lock().ok().map(|st| st.prefs.clone());
             {
@@ -426,7 +429,9 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                     let write_res = tokio::task::spawn_blocking(move || {
                         let _guard = write_guard;
                         let res = save_state_atomic(&state_path, &st);
-                        if let Ok(mut st_guard) = ctx_for_write.state.lock() {
+                        if res.is_ok()
+                            && let Ok(mut st_guard) = ctx_for_write.state.lock()
+                        {
                             st_guard.prefs.want_running = false;
                         }
                         res
@@ -435,17 +440,25 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                     match write_res {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
-                            tracing::warn!(error = %err, "persisting want_running=false failed");
+                            tracing::error!(error = %err, "persisting want_running=false failed; refusing teardown");
+                            return IpcResponse::Error {
+                                message: format!("failed to persist want_running=false: {err}"),
+                            };
                         }
                         Err(err) => {
-                            tracing::warn!(
+                            tracing::error!(
                                 error = %err,
-                                "persisting want_running=false blocking task panicked"
+                                "persisting want_running=false blocking task panicked; refusing teardown"
                             );
+                            return IpcResponse::Error {
+                                message: format!("failed to persist want_running=false: {err}"),
+                            };
                         }
                     }
                 }
             }
+            ctx.auto_boot_cancelled.store(true, Ordering::Release);
+            ctx.env_auto_boot_active.store(false, Ordering::Release);
             if teardown_device_and_exit_guard_non_preserving(ctx, pre_down_prefs.as_ref()).await {
                 return IpcResponse::Error {
                     message: "tailnet session stopped, but exit-node kill-switch rules could not be fully removed (host remains fail-closed)".to_string(),
@@ -946,8 +959,8 @@ async fn rebuild_device_with_rollback(
     auth: Option<SecretString>,
     explicit_reauth: bool,
 ) -> Result<(), String> {
-    if let Err(err) =
-        start_or_replace_device_with_prefs(ctx, auth, Some(next_prefs), explicit_reauth).await
+    if let Err((err, standby_already_reconciled)) =
+        start_or_replace_device_with_prefs_inner(ctx, auth, Some(next_prefs), explicit_reauth).await
     {
         // A failed rebuild already tore down the previous device (and with it `keel0`, `table
         // 5280` and the exit-node kill switch). `ctx.state.prefs` was never overwritten with
@@ -964,6 +977,7 @@ async fn rebuild_device_with_rollback(
                 tracing::warn!("rebuild failed; restored previous device configuration");
             }
         } else if !has_running
+            && !standby_already_reconciled
             && !err.starts_with("daemon shutting down")
             && let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
@@ -1412,22 +1426,24 @@ async fn start_or_replace_device(
     ctx: &Arc<DaemonCtx>,
     auth_key: Option<SecretString>,
 ) -> Result<(), String> {
-    start_or_replace_device_with_prefs(ctx, auth_key, None, false).await
+    start_or_replace_device_with_prefs_inner(ctx, auth_key, None, false)
+        .await
+        .map_err(|(err, _)| err)
 }
 
-async fn start_or_replace_device_with_prefs(
+async fn start_or_replace_device_with_prefs_inner(
     ctx: &Arc<DaemonCtx>,
     auth_key: Option<SecretString>,
     target_prefs: Option<&PersistedPrefs>,
     rotate_for_reauth: bool,
-) -> Result<(), String> {
+) -> Result<(), (String, bool)> {
     let _starting = StartingGuard::new(&ctx.starting);
 
     let (initial_keys, prefs, switching_existing_server) = {
         let st = ctx
             .state
             .lock()
-            .map_err(|_| "state lock poisoned".to_string())?;
+            .map_err(|_| ("state lock poisoned".to_string(), false))?;
         let prev_has_identity = st.prefs.has_logged_in
             || st.keys.old_node_key.is_some()
             || st.keys.old_node_private_key.is_some();
@@ -1451,7 +1467,7 @@ async fn start_or_replace_device_with_prefs(
 
     // `[H-04]`: Validate engine configuration BEFORE shutting down an existing live device so
     // malformed flags never tear down an active exit-node tunnel or kill-switch!
-    let mut cfg = build_engine_config(&ctx.args, &engine_keys, &prefs)?;
+    let mut cfg = build_engine_config(&ctx.args, &engine_keys, &prefs).map_err(|e| (e, false))?;
     cfg.force_reauth = engine_force_reauth;
     if let Some(tun) = &ctx.args.tun_name {
         cfg = cfg.use_tun(Some(tun.clone()), Some(ctx.args.tun_mtu));
@@ -1515,7 +1531,8 @@ async fn start_or_replace_device_with_prefs(
     if ctx.device.read().await.is_none()
         && let Some(ref sb) = transition_standby
     {
-        crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)?;
+        crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)
+            .map_err(|e| (e, true))?;
     }
     shutdown_device_preserving(ctx, transition_standby.as_ref()).await;
     // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby
@@ -1523,7 +1540,8 @@ async fn start_or_replace_device_with_prefs(
     if ctx.device.read().await.is_none()
         && let Some(ref sb) = transition_standby
     {
-        crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)?;
+        crate::daemon_exit_guard::arm_standby_and_reconcile_dns(&ctx.exit_guard, &ctx.args, sb)
+            .map_err(|e| (e, true))?;
     } else if transition_standby.is_none() {
         let active = ctx
             .exit_guard
@@ -1663,7 +1681,7 @@ async fn start_or_replace_device_with_prefs(
                     None,
                 )
                 .await;
-                return Err(format!("start engine device: {e}"));
+                return Err((format!("start engine device: {e}"), true));
             }
         };
 
@@ -1680,7 +1698,7 @@ async fn start_or_replace_device_with_prefs(
                 Some(device),
             )
             .await;
-            return Err("daemon shutting down during startup".to_string());
+            return Err(("daemon shutting down during startup".to_string(), true));
         }
     };
 
@@ -1695,10 +1713,16 @@ async fn start_or_replace_device_with_prefs(
         )
         .await;
         return match err {
-            RegistrationError::NeedsLogin(url) => Err(format!(
-                "interactive login required: open {url} (or pass KEEL_AUTHKEY=tskey-auth-...)"
+            RegistrationError::NeedsLogin(url) => Err((
+                format!(
+                    "interactive login required: open {url} (or pass KEEL_AUTHKEY=tskey-auth-...)"
+                ),
+                true,
             )),
-            other => Err(format!("device failed to reach Running state: {other}")),
+            other => Err((
+                format!("device failed to reach Running state: {other}"),
+                true,
+            )),
         };
     }
 
@@ -1716,7 +1740,7 @@ async fn start_or_replace_device_with_prefs(
                 Some(device),
             )
             .await;
-            return Err(format!("TUN configuration failed: {tun_err}"));
+            return Err((format!("TUN configuration failed: {tun_err}"), true));
         }
     }
 
@@ -1745,8 +1769,9 @@ async fn start_or_replace_device_with_prefs(
                 Some(device),
             )
             .await;
-            return Err(format!(
-                "configuring exit-node resolv.conf failed (fail-closed): {err}"
+            return Err((
+                format!("configuring exit-node resolv.conf failed (fail-closed): {err}"),
+                true,
             ));
         }
         tracing::warn!(error = %err, "updating resolv.conf failed");
@@ -1759,7 +1784,7 @@ async fn start_or_replace_device_with_prefs(
             let st = ctx
                 .state
                 .lock()
-                .map_err(|_| "state lock poisoned".to_string())?;
+                .map_err(|_| ("state lock poisoned".to_string(), false))?;
             let keys_changed = !persist_keys_equal(&st.keys, &latest_keys);
             let prefs_staged = target_prefs.is_some();
             if prefs_staged || keys_changed || !st.prefs.has_logged_in || !st.prefs.want_running {
@@ -1803,7 +1828,12 @@ async fn start_or_replace_device_with_prefs(
                 res
             })
             .await
-            .map_err(|e| format!("state persistence blocking task panicked: {e}"))?
+            .map_err(|e| {
+                (
+                    format!("state persistence blocking task panicked: {e}"),
+                    false,
+                )
+            })?
         } else {
             cross_server_committed.store(true, Ordering::Release);
             Ok(())
@@ -1819,7 +1849,7 @@ async fn start_or_replace_device_with_prefs(
             Some(device),
         )
         .await;
-        return Err(err);
+        return Err((err, true));
     }
 
     let (key_persist_cancel_tx, persist_ack, key_persist_task) = pre_watcher
@@ -2147,320 +2177,6 @@ async fn sync_persist_state_if_changed(
                 tracing::warn!(error = %err, "syncing node key state blocking task panicked");
             }
         }
-    }
-}
-
-async fn shutdown_and_sync_keys(
-    ctx: &Arc<DaemonCtx>,
-    device: Device,
-    timeout: Duration,
-    active_control_url: Option<&str>,
-) -> bool {
-    let persist_rx = device.watch_persist_state();
-    let clean = device.shutdown(Some(timeout)).await;
-    let latest_keys = persist_rx.borrow().clone();
-    sync_persist_state_if_changed(ctx, latest_keys, active_control_url).await;
-    clean
-}
-
-async fn stop_key_persist_watcher(
-    cancel_tx: &watch::Sender<bool>,
-    persist_ack: &keelscale_engine::PersistAckGuard,
-    task: tokio::task::JoinHandle<()>,
-) {
-    let _ = cancel_tx.send(true);
-    persist_ack.cancel();
-    drop(task.await);
-}
-
-fn spawn_key_persist_watcher(
-    ctx: Arc<DaemonCtx>,
-    mut persist_rx: keelscale_engine::PersistSyncedReceiver,
-    mut cancel_rx: watch::Receiver<bool>,
-    cross_server_committed: Arc<AtomicBool>,
-    active_control_url: String,
-) -> tokio::task::JoinHandle<()> {
-    let mut shutdown_rx = ctx.shutdown_rx.clone();
-    tokio::spawn(async move {
-        while !*shutdown_rx.borrow() && !*cancel_rx.borrow() {
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                _ = cancel_rx.changed() => break,
-                res = persist_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
-                    if *cancel_rx.borrow() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    // Read `(seq, next_keys)` atomically after acquiring `state_write_lock` so rapid
-                    // rotation + confirmation updates coalesce into a single `fsync`, and commit
-                    // in-memory `st.keys` + `ack_seq(seq)` ONLY after `save_state_atomic` succeeds
-                    // (or call `nack_seq(seq)` immediately on failure so `/machine/register` is
-                    // withheld without waiting for timeout).
-                    let (seq, next_keys) = persist_rx.borrow_and_update();
-                    if !cross_server_committed.load(Ordering::Acquire) {
-                        persist_rx.nack_seq(seq);
-                        tracing::warn!(
-                            "withholding cross-server node-key rotation before initial session commit"
-                        );
-                        continue;
-                    }
-                    let candidate = {
-                        let Ok(st) = ctx.state.lock() else {
-                            persist_rx.nack_seq(seq);
-                            break;
-                        };
-                        if persist_keys_equal(&st.keys, &next_keys) {
-                            None
-                        } else {
-                            let mut next = st.clone();
-                            let has_anchor = next_keys.old_node_key.is_some()
-                                || next_keys.old_node_private_key.is_some();
-                            next.keys = next_keys.clone();
-                            if !next.prefs.has_logged_in && has_anchor {
-                                next.prefs.control_url = active_control_url.trim().to_string();
-                            }
-                            Some((next, has_anchor))
-                        }
-                    };
-                    match candidate {
-                        None => {
-                            persist_rx.ack_seq(seq);
-                        }
-                        Some((st, sync_url)) => {
-                            let state_path = state_file_path(&ctx.args.state_dir);
-                            let ctx_for_write = Arc::clone(&ctx);
-                            let next_keys_for_commit = next_keys.clone();
-                            let url_for_commit =
-                                (sync_url && !st.prefs.has_logged_in).then(|| st.prefs.control_url.clone());
-                            let write_res = tokio::task::spawn_blocking(move || {
-                                let _guard = write_guard;
-                                let res = save_state_atomic(&state_path, &st);
-                                if res.is_ok()
-                                    && let Ok(mut guard) = ctx_for_write.state.lock()
-                                {
-                                    guard.keys = next_keys_for_commit;
-                                    if !guard.prefs.has_logged_in
-                                        && let Some(url) = url_for_commit
-                                    {
-                                        guard.prefs.control_url = url;
-                                    }
-                                }
-                                res
-                            })
-                            .await;
-                            match write_res {
-                                Ok(Ok(())) => {
-                                    persist_rx.ack_seq(seq);
-                                    tracing::info!("persisted rotated node key state to disk");
-                                }
-                                Ok(Err(err)) => {
-                                    persist_rx.nack_seq(seq);
-                                    tracing::warn!(
-                                        error = %err,
-                                        "persisting rotated node key state failed"
-                                    );
-                                }
-                                Err(err) => {
-                                    persist_rx.nack_seq(seq);
-                                    tracing::warn!(
-                                        error = %err,
-                                        "key persistence blocking task panicked"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-
-async fn shutdown_device_without_dns_reconcile(
-    ctx: &Arc<DaemonCtx>,
-    preserve_standby: Option<&PersistedPrefs>,
-) -> bool {
-    let old = {
-        let mut guard = ctx.device.write().await;
-        guard.take()
-    };
-    if let Some(running) = old {
-        stop_key_persist_watcher(
-            &running.key_persist_cancel_tx,
-            &running.persist_ack,
-            running.key_persist_task,
-        )
-        .await;
-        crate::daemon_exit_guard::configure_device_standby_on_shutdown(
-            &running.device,
-            &ctx.args,
-            preserve_standby,
-        );
-        crate::daemon_exit_guard::pre_pin_standby_dns_before_teardown(&ctx.args, preserve_standby);
-        // Sync after `device.shutdown` completes so any registration confirmation or rollback
-        // finalized during runner teardown is captured on disk, and `HostGuard::drop` restores
-        // transient openresolv/resolvectl/dnsmasq state BEFORE standby DNS is pinned (`[H-19]`).
-        let clean = shutdown_and_sync_keys(
-            ctx,
-            running.device,
-            Duration::from_secs(5),
-            Some(&running.control_url),
-        )
-        .await;
-        if !clean {
-            tracing::warn!("engine shutdown timed out after 5s");
-        }
-        clean
-    } else {
-        true
-    }
-}
-
-async fn shutdown_device_preserving(
-    ctx: &Arc<DaemonCtx>,
-    preserve_standby: Option<&PersistedPrefs>,
-) {
-    if preserve_standby.is_none() {
-        let _ = teardown_device_and_exit_guard_non_preserving(ctx, None).await;
-        return;
-    }
-    let _ = shutdown_device_without_dns_reconcile(ctx, preserve_standby).await;
-    crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
-}
-
-async fn teardown_device_and_exit_guard_non_preserving(
-    ctx: &Arc<DaemonCtx>,
-    fallback_prefs: Option<&PersistedPrefs>,
-) -> bool {
-    let clean = shutdown_device_without_dns_reconcile(ctx, None).await;
-    let has_exit_fallback = fallback_prefs.is_some_and(|p| {
-        crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
-    });
-    let active = ctx
-        .exit_guard
-        .teardown_and_probe_active(ctx.args.tun_name.as_deref())
-        || (!clean && has_exit_fallback);
-    if active {
-        let fallback_accept = ctx
-            .state
-            .lock()
-            .ok()
-            .map(|st| st.prefs.accept_dns)
-            .unwrap_or(false);
-        crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
-            &ctx.args,
-            fallback_prefs,
-            true,
-            fallback_accept,
-        );
-        true
-    } else {
-        crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
-        false
-    }
-}
-
-fn read_authkey_env() -> Option<SecretString> {
-    for var in ["KEEL_AUTHKEY", "TS_AUTHKEY"] {
-        if let Ok(mut val) = std::env::var(var) {
-            let trimmed = val.trim().to_string();
-            val.zeroize();
-            if !trimmed.is_empty() {
-                return Some(SecretString::from(trimmed));
-            }
-        }
-    }
-    None
-}
-
-fn spawn_boot_retry_loop(ctx: Arc<DaemonCtx>, auth: Option<SecretString>) {
-    tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(1);
-        loop {
-            if ctx.auto_boot_cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            let res = {
-                let _guard = ctx.lifecycle_lock.lock().await;
-                if *ctx.shutdown_rx.borrow()
-                    || ctx.auto_boot_cancelled.load(Ordering::Acquire)
-                    || ctx.device.read().await.is_some()
-                {
-                    return;
-                }
-                let should_boot = match ctx.state.lock() {
-                    Ok(st) => {
-                        (st.prefs.has_logged_in && st.prefs.want_running)
-                            || (!st.prefs.has_logged_in && auth.is_some())
-                    }
-                    Err(_) => false,
-                };
-                if !should_boot {
-                    return;
-                }
-                let attempt_auth = match ctx.state.lock() {
-                    Ok(st) if st.prefs.has_logged_in => None,
-                    _ => auth.clone(),
-                };
-                start_or_replace_device(&ctx, attempt_auth).await
-            };
-
-            match res {
-                Ok(()) => return,
-                Err(err) if is_permanent_boot_error(&err) => {
-                    tracing::error!(
-                        error = %err,
-                        "auto-booting tailnet session failed permanently; staying up for `keel up`"
-                    );
-                    return;
-                }
-                Err(err) => {
-                    if ctx.auto_boot_cancelled.load(Ordering::Acquire) {
-                        return;
-                    }
-                    tracing::warn!(
-                        error = %err,
-                        retry_in_ms = backoff.as_millis() as u64,
-                        "auto-booting tailnet session failed; retrying"
-                    );
-                    let mut shutdown_rx = ctx.shutdown_rx.clone();
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {}
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                return;
-                            }
-                        }
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(15));
-                }
-            }
-        }
-    });
-}
-
-pub(crate) async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
-        drop(tokio::signal::ctrl_c().await);
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                let _ = sig.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
     }
 }
 

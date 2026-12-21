@@ -36,6 +36,18 @@ impl MagicSock {
         peer: DiscoPublicKey,
         rate_limit_uncached_udp: bool,
     ) -> Option<Arc<ts_disco_protocol::SalsaBox>> {
+        let (bx, insert_stamp) = self.lookup_or_compute_disco_box(peer, rate_limit_uncached_udp)?;
+        if let Some(stamp) = insert_stamp {
+            return Some(self.insert_disco_box_lru(peer, bx, stamp));
+        }
+        Some(bx)
+    }
+
+    fn lookup_or_compute_disco_box(
+        &self,
+        peer: DiscoPublicKey,
+        rate_limit_uncached_udp: bool,
+    ) -> Option<(Arc<ts_disco_protocol::SalsaBox>, Option<u64>)> {
         if !self.is_plausible_peer_disco_wire(&peer) {
             return None;
         }
@@ -47,11 +59,8 @@ impl MagicSock {
             let mut boxes = lock(&self.disco_boxes);
             if let Some((bx, ts)) = boxes.get_mut(&peer) {
                 *ts = stamp;
-                return Some(Arc::clone(bx));
+                return Some((Arc::clone(bx), None));
             }
-        }
-        if !self.is_valid_peer_disco_key(&peer) {
-            return None;
         }
         if rate_limit_uncached_udp {
             let now = Instant::now();
@@ -60,8 +69,15 @@ impl MagicSock {
                 return None;
             }
         }
+        if !self.is_valid_peer_disco_key(&peer) {
+            if rate_limit_uncached_udp {
+                let mut dh = lock(&self.udp_uncached_dh_bucket);
+                dh.0 = dh.0.saturating_add(1_000).min(128_000);
+            }
+            return None;
+        }
         let computed = Arc::new(disco::precompute_box(&self.our_disco, &peer));
-        Some(self.insert_disco_box_lru(peer, computed, stamp))
+        Some((computed, Some(stamp)))
     }
 
     fn insert_disco_box_lru(
@@ -226,16 +242,20 @@ impl MagicSock {
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,
         from_ip: IpAddr,
-        _claimed_sender: DiscoPublicKey,
+        claimed_sender: DiscoPublicKey,
         known_ip_for_sender: bool,
     ) -> bool {
         const SRC_BURST_MT: u64 = 256_000;
         const SRC_REFILL_PER_SEC: u64 = 128;
+        const SOFT_SENDER_MAX_ENTRIES: usize = 256;
+        const SOFT_SENDER_BURST_MT: u64 = 256_000;
+        const SOFT_SENDER_REFILL_PER_SEC: u64 = 128;
         const KNOWN_BURST_MT: u64 = 1_024_000;
         const KNOWN_REFILL_PER_SEC: u64 = 512;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
         const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         const KNOWN_GLOBAL_RESERVE_MT: u64 = 4_096_000;
+        const UNCONTESTED_GLOBAL_RESERVE_MT: u64 = 12_288_000;
         let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
         if known_ip_for_sender {
@@ -262,13 +282,36 @@ impl MagicSock {
                 return false;
             }
             drop(src_buckets);
+            let soft_ok = {
+                let mut soft = lock(&self.udp_pre_aead_soft_sender_buckets);
+                if soft.len() >= SOFT_SENDER_MAX_ENTRIES
+                    && !soft.contains_key(&claimed_sender)
+                    && let Some(evict) = soft.iter().min_by_key(|(_, (_, ts))| *ts).map(|(&k, _)| k)
+                {
+                    soft.remove(&evict);
+                }
+                let entry = soft
+                    .entry(claimed_sender)
+                    .or_insert((SOFT_SENDER_BURST_MT, now));
+                Self::refill_and_take_mt(
+                    entry,
+                    now,
+                    SOFT_SENDER_BURST_MT,
+                    SOFT_SENDER_REFILL_PER_SEC,
+                )
+            };
+            let reserve = if soft_ok {
+                KNOWN_GLOBAL_RESERVE_MT
+            } else {
+                UNCONTESTED_GLOBAL_RESERVE_MT
+            };
             let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
             Self::refill_and_take_mt_with_reserve(
                 &mut bucket,
                 now,
                 PRE_AEAD_BURST_MT,
                 PRE_AEAD_REFILL_PER_SEC,
-                KNOWN_GLOBAL_RESERVE_MT,
+                reserve,
             )
         }
     }
@@ -395,9 +438,17 @@ impl MagicSock {
         if !self.try_take_udp_pre_aead_disco_token(from_ip, claimed_sender, known_ip) {
             return None;
         }
-        // Verify XSalsa20-Poly1305 AEAD authenticity via the cached `SalsaBox` strictly BEFORE
-        // debiting per-sender or global token buckets (`[H-02]`, `[H-13]`).
-        let bx = self.get_or_cache_disco_box(claimed_sender, true)?;
+        // Cache `SalsaBox` on first miss for verified tailnet members (`known_in_paths` or passed
+        // a configured verifier) so forged off-path UDP frames spoofing a known member's key
+        // cannot drain `udp_uncached_dh_bucket`; in unverified standalone mode, defer LRU insert
+        // until after `open_with_box` succeeds so arbitrary keys cannot pollute `disco_boxes`.
+        let sender_verified_member =
+            known_in_paths || self.member_verifier.is_some() || self.binding_verifier.is_some();
+        let (bx, insert_stamp) = if sender_verified_member {
+            (self.get_or_cache_disco_box(claimed_sender, true)?, None)
+        } else {
+            self.lookup_or_compute_disco_box(claimed_sender, true)?
+        };
         let msg = match disco::open_with_box(&bx, datagram) {
             Ok(msg) => msg,
             Err(e) => {
@@ -405,23 +456,50 @@ impl MagicSock {
                 return None;
             }
         };
+        if let Some(stamp) = insert_stamp {
+            drop(self.insert_disco_box_lru(claimed_sender, bx, stamp));
+        }
         if self.has_seen_disco_nonce(claimed_sender, rx_nonce) {
             return None;
         }
         Some((msg, rx_nonce))
     }
 
+    fn try_take_derp_uncached_dh_token(&self, derp_src: &NodePublicKey) -> bool {
+        const DERP_UNCACHED_DH_BURST_MT: u64 = 32_000;
+        const DERP_UNCACHED_DH_REFILL_PER_SEC: u64 = 8;
+        let now = Instant::now();
+        let mut buckets = lock(&self.derp_uncached_dh_buckets);
+        if buckets.len() >= Self::MAX_DISCO_AUX_ENTRIES
+            && !buckets.contains_key(derp_src)
+            && let Some(evict) = buckets
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            buckets.remove(&evict);
+        }
+        let entry = buckets
+            .entry(*derp_src)
+            .or_insert((DERP_UNCACHED_DH_BURST_MT, now));
+        Self::refill_and_take_mt(
+            entry,
+            now,
+            DERP_UNCACHED_DH_BURST_MT,
+            DERP_UNCACHED_DH_REFILL_PER_SEC,
+        )
+    }
+
     /// Open a DERP-relayed disco frame, reusing a cached `SalsaBox` if one already exists for
     /// `claimed_sender` without invoking `binding_verifier` ahead of capability checks (`[M-10]`),
-    /// rate-limiting uncached X25519 DH misses per DERP source node (`[D-L02]`), and checking the
-    /// two-generation nonce filter read-only (`[H-06]`).
+    /// rate-limiting uncached X25519 DH misses per DERP source node BEFORE cofactor validation
+    /// (`Dual 2A #1`, `Dual 2B #1`, `Red-Team 2 #1`), and checking the two-generation nonce filter
+    /// read-only (`[H-06]`).
     pub(super) fn open_derp_disco_cached(
         &self,
         frame: &mut [u8],
         derp_src: &NodePublicKey,
     ) -> Result<(Inbound, [u8; 24]), crate::error::DiscoError> {
-        const DERP_UNCACHED_DH_BURST_MT: u64 = 32_000;
-        const DERP_UNCACHED_DH_REFILL_PER_SEC: u64 = 8;
         if frame.len() > Self::MAX_DISCO_FRAME_LEN || frame.len() < 62 {
             return Err(crate::error::DiscoError::Malformed);
         }
@@ -442,51 +520,22 @@ impl MagicSock {
         };
         let msg = if let Some(bx) = existing {
             disco::open_with_box(&bx, frame)?
-        } else if lock(&self.paths).contains_key(&claimed_sender) {
-            if !self.is_valid_peer_disco_key(&claimed_sender) {
-                return Err(crate::error::DiscoError::Malformed);
-            }
-            let stamp = self.disco_box_clock.fetch_add(1, Ordering::Relaxed);
-            let computed = Arc::new(disco::precompute_box(&self.our_disco, &claimed_sender));
-            let msg = disco::open_with_box(&computed, frame)?;
-            drop(self.insert_disco_box_lru(claimed_sender, computed, stamp));
-            msg
         } else {
-            if lock(&self.invalid_disco_keys).contains(&claimed_sender)
-                || (self
-                    .member_verifier
-                    .as_ref()
-                    .is_some_and(|verify| !verify(&claimed_sender))
-                    && !self.has_pending_relay_server(&claimed_sender))
+            let in_paths = lock(&self.paths).contains_key(&claimed_sender);
+            if !in_paths
+                && (lock(&self.invalid_disco_keys).contains(&claimed_sender)
+                    || (self
+                        .member_verifier
+                        .as_ref()
+                        .is_some_and(|verify| !verify(&claimed_sender))
+                        && !self.has_pending_relay_server(&claimed_sender)))
             {
                 return Err(crate::error::DiscoError::Malformed);
             }
-            if !self.is_valid_peer_disco_key(&claimed_sender) {
+            if !self.try_take_derp_uncached_dh_token(derp_src) {
                 return Err(crate::error::DiscoError::Malformed);
             }
-            let now = Instant::now();
-            let allowed = {
-                let mut buckets = lock(&self.derp_uncached_dh_buckets);
-                if buckets.len() >= Self::MAX_DISCO_AUX_ENTRIES
-                    && !buckets.contains_key(derp_src)
-                    && let Some(evict) = buckets
-                        .iter()
-                        .min_by_key(|(_, (_, ts))| *ts)
-                        .map(|(&k, _)| k)
-                {
-                    buckets.remove(&evict);
-                }
-                let entry = buckets
-                    .entry(*derp_src)
-                    .or_insert((DERP_UNCACHED_DH_BURST_MT, now));
-                Self::refill_and_take_mt(
-                    entry,
-                    now,
-                    DERP_UNCACHED_DH_BURST_MT,
-                    DERP_UNCACHED_DH_REFILL_PER_SEC,
-                )
-            };
-            if !allowed {
+            if !self.is_valid_peer_disco_key(&claimed_sender) {
                 return Err(crate::error::DiscoError::Malformed);
             }
             let stamp = self.disco_box_clock.fetch_add(1, Ordering::Relaxed);

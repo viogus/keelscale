@@ -846,10 +846,7 @@ async fn resolve(
                                         match doh_hop.bootstrap {
                                             crate::magic_dns::DohBootstrap::Lookup(mut rt) => {
                                                 rt.fallback_ns_v4.retain(|ip| {
-                                                    allow_exit_sa(SocketAddr::from((
-                                                        *ip,
-                                                        doh_hop.doh.port,
-                                                    )))
+                                                    allow_exit_sa(SocketAddr::from((*ip, 53)))
                                                 });
                                                 rt.refuse_private_underlay = true;
                                                 doh_hop.bootstrap =
@@ -928,8 +925,8 @@ async fn host_forward_upstreams(
         }
         match sa {
             SocketAddr::V4(v4) => {
-                !view.is_overlay_routed_v4(*v4.ip(), false)
-                    && !view.is_blocked_unrouted_overlay_v4(*v4.ip(), false)
+                !view.is_overlay_routed_v4(*v4.ip(), true)
+                    && !view.is_blocked_unrouted_overlay_v4(*v4.ip(), true)
             }
             SocketAddr::V6(_) => false,
         }

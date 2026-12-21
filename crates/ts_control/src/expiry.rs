@@ -356,10 +356,29 @@ impl ExpiryManager {
                 );
             }
             std::collections::btree_map::Entry::Vacant(vac) => {
-                // Keep `previously_expired` bounded to at most half of `MAX_LATCHED_EXPIRED_KEYS`
-                // so pinned entries can never saturate any latch queue or force `O(N^2)` scans /
-                // pinned victim eviction (`Red-Team 1 #2`).
                 if prev_len >= MAX_PREVIOUSLY_EXPIRED_PEERS {
+                    // Drop the vacant entry and continue inserting so `latch_local` and
+                    // `first_transition` are never skipped under table pressure (`Red-Team 1 #1`).
+                    // Prefer evicting a non-`wire_expired` peer so wire-expired pins survive.
+                    let key = vac.into_key();
+                    let victim = self
+                        .previously_expired
+                        .iter()
+                        .find(|(_, p)| !p.wire_expired)
+                        .map(|(k, _)| k.clone())
+                        .or_else(|| self.previously_expired.keys().next().cloned());
+                    if let Some(vid) = victim {
+                        self.remove_pristine(&vid);
+                    }
+                    let memo = insert();
+                    Self::inc_pin_fields(
+                        &mut self.pinned_cofactor_counts,
+                        &mut self.pinned_broken_counts,
+                        memo.key_cofactor_id,
+                        memo.wire_expired,
+                        memo.node_key,
+                    );
+                    self.previously_expired.insert(key, memo);
                     return;
                 }
                 let memo = insert();
@@ -657,10 +676,15 @@ impl ExpiryManager {
                 .min_control_time_raw_floor
                 .is_none_or(|f| eff_local + TimeDelta::days(30) >= f);
         if local_trusted {
-            if control_time > eff_local + TimeDelta::days(30) {
+            let trusted_upper = self
+                .min_control_time_raw_floor
+                .map_or(eff_local, |f| eff_local.max(f))
+                + TimeDelta::days(30);
+            if control_time > trusted_upper {
                 tracing::warn!(
                     %control_time,
                     %eff_local,
+                    %trusted_upper,
                     "ignoring far-future MapResponse.ControlTime"
                 );
                 return self.clock_delta;
@@ -1150,7 +1174,24 @@ impl ExpiryManager {
                         });
                     }
                 }
-                if peer_cofactor_id.is_some_and(|cid| self.local_expired_keys.contains_key(&cid)) {
+                if let Some(cid) = peer_cofactor_id
+                    && let Some(&(latched_exp, latched_canon, _)) =
+                        self.local_expired_keys.get(&cid)
+                {
+                    if !self.previously_expired.contains_key(&peer.stable_id) {
+                        self.upsert_pristine(
+                            peer.stable_id.clone(),
+                            |_| {},
+                            || PristinePeer {
+                                node_key: NodePublicKey::from(latched_canon),
+                                underlay_addresses: Vec::new(),
+                                derp_region: None,
+                                expired_at_expiry: latched_exp,
+                                wire_expired: false,
+                                key_cofactor_id: Some(cid),
+                            },
+                        );
+                    }
                     let mut sanitized = peer.clone();
                     sanitized.expired = true;
                     sanitized.underlay_addresses.clear();

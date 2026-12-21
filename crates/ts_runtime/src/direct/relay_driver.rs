@@ -354,9 +354,10 @@ fn warm_auto_exit_candidates(sock: &MagicSock, peer_db: &RwLock<Option<Arc<PeerD
         let Some(db) = db.as_ref() else {
             return;
         };
+        let local_tn = db.local_tailnet();
         db.peers()
             .values()
-            .filter(|n| crate::auto_exit::is_eligible_exit_peer(n))
+            .filter(|n| crate::auto_exit::is_eligible_exit_peer(n) && n.in_local_tailnet(local_tn))
             .filter_map(|n| n.disco_key)
             .collect()
     };

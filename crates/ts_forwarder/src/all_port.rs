@@ -238,7 +238,12 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         e.last = now;
                         return true;
                     }
-                    let keep = e.last.elapsed() < PORT_IDLE;
+                    let idle_limit = if e.last_activity_count > 0 {
+                        PORT_IDLE
+                    } else {
+                        UDP_UNVALIDATED_PORT_IDLE
+                    };
+                    let keep = e.last.elapsed() < idle_limit;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -364,7 +369,12 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         e.last = now;
                         return true;
                     }
-                    let keep = e.last.elapsed() < PORT_IDLE;
+                    let idle_limit = if e.last_activity_count > 0 {
+                        PORT_IDLE
+                    } else {
+                        UDP_UNVALIDATED_PORT_IDLE
+                    };
+                    let keep = e.last.elapsed() < idle_limit;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {

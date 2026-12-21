@@ -1454,3 +1454,27 @@ fn post_33064f1_arm_standby_fallback_and_offline_rollback_preserve_accept_dns() 
     ));
     drop(rollback_offline_standby(&guard, &args, &prev, &attempted));
 }
+
+#[test]
+fn post_7f7a06a_state_dir_lock_and_cleanup_standby_guard() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ks_lock_{}_{}", std::process::id(), nanos % 10_000));
+    let _lock = crate::state::acquire_state_dir_lock(&dir).expect("first lock");
+    #[cfg(unix)]
+    assert!(
+        crate::state::acquire_state_dir_lock(&dir).is_err(),
+        "second lock on same state_dir must fail"
+    );
+
+    let mut st = KeelState::default();
+    st.prefs.want_running = true;
+    st.prefs.exit_node = Some("100.64.0.2".to_owned());
+    crate::state::save_state_atomic(&crate::state::state_file_path(&dir), &st).unwrap();
+    assert!(crate::cli::check_cleanup_standby_allowed(&dir, false).is_err());
+    assert!(crate::cli::check_cleanup_standby_allowed(&dir, true).is_ok());
+    drop(std::fs::remove_dir_all(&dir));
+}

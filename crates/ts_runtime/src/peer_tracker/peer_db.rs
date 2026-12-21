@@ -144,7 +144,7 @@ impl PeerDb {
     }
 
     fn bare_hostname_allowed(local_tailnet: Option<&str>, node: &Node) -> bool {
-        node.in_local_tailnet(local_tailnet)
+        !node.hostname.contains('.') && node.in_local_tailnet(local_tailnet)
     }
 
     fn rebuild_name_idx(&mut self) {
@@ -330,7 +330,12 @@ impl PeerDb {
                     Some(owner) => match self.peers.get(&owner) {
                         None => true,
                         Some(owner_node) if is_live(new) && is_live(owner_node) => {
-                            new.stable_id < owner_node.stable_id
+                            let local_tn = self.local_tailnet.as_deref();
+                            (!new.in_local_tailnet(local_tn), &new.stable_id)
+                                < (
+                                    !owner_node.in_local_tailnet(local_tn),
+                                    &owner_node.stable_id,
+                                )
                         }
                         Some(owner_node) => is_live(new) || !is_live(owner_node),
                     },
@@ -347,7 +352,12 @@ impl PeerDb {
                     Some(owner) => match self.peers.get(&owner) {
                         None => true,
                         Some(owner_node) if is_live(new) && is_live(owner_node) => {
-                            new.stable_id < owner_node.stable_id
+                            let local_tn = self.local_tailnet.as_deref();
+                            (!new.in_local_tailnet(local_tn), &new.stable_id)
+                                < (
+                                    !owner_node.in_local_tailnet(local_tn),
+                                    &owner_node.stable_id,
+                                )
                         }
                         Some(owner_node) => is_live(new) || !is_live(owner_node),
                     },
@@ -696,7 +706,11 @@ impl PeerDb {
             if need_name
                 && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
                     (canon_name(&n.hostname) == key
-                        && (!is_bare_host || Self::bare_hostname_allowed(local_tn, n)))
+                        && if is_bare_host {
+                            Self::bare_hostname_allowed(local_tn, n)
+                        } else {
+                            local_tn.is_none() || n.in_local_tailnet(local_tn)
+                        })
                         || n.fqdn_opt(false).is_some_and(|f| canon_name(&f) == key)
                 })
             {

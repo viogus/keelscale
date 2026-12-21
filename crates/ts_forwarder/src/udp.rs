@@ -58,10 +58,11 @@ struct FlowState {
     flow_gen: u64,
     real: Arc<tokio::net::UdpSocket>,
     pump: tokio::task::AbortHandle,
-    /// Last datagram in either direction, in milliseconds since the port's epoch. The reply pump
-    /// updates it too, so a flow that mostly receives (a stream answering a quiet client) is not
-    /// reaped while replies are still flowing.
+    /// Last datagram in either direction (or creation time before the first reply), in
+    /// milliseconds since the port's epoch. Outbound packets only refresh `last` once `replied`
+    /// is true so one-way floods cannot keep unvalidated flows alive past 15s (`Dual 3B #3`).
     last: Arc<AtomicU64>,
+    replied: Arc<core::sync::atomic::AtomicBool>,
     /// Owned permit from the optional process-wide (cross-port) flow semaphore, held for the
     /// flow's lifetime: it is released when this `FlowState` is dropped (i.e. when the flow is
     /// reaped for idleness or removed on a send error), freeing a slot in the global budget.
@@ -166,8 +167,9 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     let (dial_tx, mut dial_rx) = tokio::sync::mpsc::channel::<DialOutcome>(MAX_PENDING_DIALS);
     let (evict_tx, mut evict_rx) =
         tokio::sync::mpsc::channel::<((SocketAddr, SocketAddr), u64)>(MAX_UDP_FLOWS);
-    // Reap at half the idle window so a flow lives at most ~1.5x `idle` after its last datagram.
-    let mut reap = tokio::time::interval(idle / 2);
+    // Reap at half the shorter unvalidated idle window so unvalidated flows time out promptly.
+    let unvalidated_idle = idle.min(crate::all_port::UDP_UNVALIDATED_PORT_IDLE);
+    let mut reap = tokio::time::interval(unvalidated_idle / 2);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -177,13 +179,13 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 let key = (peer, dst);
 
                 if let Some(flow) = flows.get_mut(&key) {
-                    flow.last.store(now_ms(), Ordering::Relaxed);
+                    if flow.replied.load(Ordering::Relaxed) {
+                        flow.last.store(now_ms(), Ordering::Relaxed);
+                    }
                     let real = flow.real.clone();
                     if let Err(e) = real.send(&payload).await {
                         tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
                         flows.remove(&key);
-                    } else if let Some(ref pkts) = forwarded_packets {
-                        pkts.fetch_add(1, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -302,6 +304,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                         next_flow_gen = next_flow_gen.wrapping_add(1);
                         let real = Arc::new(dialed.sock);
                         let last = Arc::new(AtomicU64::new(now_ms()));
+                        let replied = Arc::new(core::sync::atomic::AtomicBool::new(false));
                         let pump = spawn_reply_pump(
                             real.clone(),
                             overlay.clone(),
@@ -310,6 +313,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             peer,
                             dialed.spoof_src,
                             last.clone(),
+                            replied.clone(),
                             forwarded_packets.clone(),
                             evict_tx.clone(),
                             now_ms,
@@ -321,6 +325,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 real: real.clone(),
                                 pump,
                                 last,
+                                replied,
                                 _global_permit: pending.global_permit.take(),
                                 _src_guard: pending.src_guard.take(),
                                 live: live.clone().inspect(|l| {
@@ -333,8 +338,6 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
                                 flows.remove(&key);
                                 break;
-                            } else if let Some(ref pkts) = forwarded_packets {
-                                pkts.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -350,8 +353,19 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 // Age, not a `now - idle` cutoff: near the epoch that cutoff saturates to 0, and a
                 // flow created in the port's first millisecond (`last == 0`, e.g. the gate's held
                 // first datagram) would be reaped by `interval`'s immediate first tick.
-                let (now, idle_ms) = (now_ms(), u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
-                flows.retain(|_, f| now.saturating_sub(f.last.load(Ordering::Relaxed)) < idle_ms);
+                let (now, idle_ms, unvalidated_ms) = (
+                    now_ms(),
+                    u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+                    u64::try_from(unvalidated_idle.as_millis()).unwrap_or(u64::MAX),
+                );
+                flows.retain(|_, f| {
+                    let limit = if f.replied.load(Ordering::Relaxed) {
+                        idle_ms
+                    } else {
+                        unvalidated_ms
+                    };
+                    now.saturating_sub(f.last.load(Ordering::Relaxed)) < limit
+                });
                 let reaped = before - flows.len();
                 if reaped > 0 {
                     tracing::trace!(reaped, "reaped idle udp flows");
@@ -375,6 +389,7 @@ fn spawn_reply_pump(
     peer: SocketAddr,
     spoof_src: IpAddr,
     last: Arc<AtomicU64>,
+    replied: Arc<core::sync::atomic::AtomicBool>,
     forwarded_packets: Option<Arc<AtomicU64>>,
     evict_tx: tokio::sync::mpsc::Sender<((SocketAddr, SocketAddr), u64)>,
     now_ms: impl Fn() -> u64 + Send + 'static,
@@ -413,6 +428,7 @@ fn spawn_reply_pump(
                     return;
                 }
             };
+            replied.store(true, Ordering::Relaxed);
             last.store(now_ms(), Ordering::Relaxed);
             if let Some(ref pkts) = forwarded_packets {
                 pkts.fetch_add(1, Ordering::Relaxed);

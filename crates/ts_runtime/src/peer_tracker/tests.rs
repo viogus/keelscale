@@ -2749,3 +2749,27 @@ async fn post_33064f1_fqdn_tie_break_and_tsmp_alternation_cooldown() {
     }
     assert_eq!(accepted, 4, "TSMP burst must cap rapid alternations at 4");
 }
+
+#[tokio::test]
+async fn post_7f7a06a_control_disco_cannot_steal_live_tsmp_disco_key() {
+    let mut tracker = PeerTracker::for_test(test_env());
+    let now = local_now();
+    let mut a = peer_node("peer-a", [0x61u8; 32]);
+    a.id = 1;
+    let id_a = tracker.upsert_from_control(&a, now);
+    let tsmp_dk = ts_keys::DiscoPrivateKey::random().public_key();
+    assert!(tracker.learn_disco_key(id_a, tsmp_dk));
+    // Another live peer claiming `tsmp_dk` via control must NOT steal or clear peer-a's key.
+    let mut b = peer_node("peer-b", [0x62u8; 32]);
+    b.id = 2;
+    b.disco_key = Some(tsmp_dk);
+    let id_b = tracker.upsert_from_control(&b, now);
+    assert_eq!(
+        tracker.peer_db.get(&id_a).and_then(|(_, n)| n.disco_key),
+        Some(tsmp_dk)
+    );
+    assert_eq!(
+        tracker.peer_db.get(&id_b).and_then(|(_, n)| n.disco_key),
+        None
+    );
+}

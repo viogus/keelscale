@@ -761,6 +761,71 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// RAII handle owning an exclusive `flock(2)` on `<state_dir>/.keelscaled.lock`.
+pub struct StateDirLock(#[allow(dead_code)] fs::File);
+
+/// Acquire a non-blocking exclusive `flock(2)` on `<state_dir>/.keelscaled.lock` before reading or
+/// initializing `state.json` so two `keelscaled` instances sharing a state dir (even on different
+/// sockets) cannot race initialization or overwrite each other's keys (`Red-Team 4 #4`).
+pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> {
+    ensure_private_dir(state_dir)?;
+    let lock_path = state_dir.join(".keelscaled.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("open state dir lock {}: {e}", lock_path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat state dir lock {}: {e}", lock_path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular state dir lock {}",
+                lock_path.display()
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if !crate::ipc::is_authorized_ipc_uid(meta.uid(), euid) {
+            return Err(format!(
+                "refusing state dir lock {} owned by untrusted uid {} (expected root or uid {})",
+                lock_path.display(),
+                meta.uid(),
+                euid
+            ));
+        }
+        drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `file` owns an open regular file descriptor; `LOCK_EX | LOCK_NB` never blocks.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(format!(
+                    "another keelscaled instance is already locking state directory {}",
+                    state_dir.display()
+                ));
+            }
+            return Err(format!(
+                "lock state dir guard {}: {err}",
+                lock_path.display()
+            ));
+        }
+        Ok(StateDirLock(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("open state dir lock {}: {e}", lock_path.display()))?;
+        Ok(StateDirLock(file))
+    }
+}
+
 /// Load existing state or initialize and atomically persist a fresh `0600` state file.
 pub fn load_or_init_state(state_dir: &Path) -> Result<KeelState, String> {
     ensure_private_dir(state_dir)?;

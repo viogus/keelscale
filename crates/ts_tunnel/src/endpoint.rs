@@ -302,12 +302,17 @@ struct IdMap {
     // TODO: track recently abandoned session IDs, avoid reusing them for
     // one or two session lifetimes to avoid confusion with reordered packets.
     node_keys: HashMap<NodePublicKey, PeerId>,
+    cofactor_ids: HashMap<[u8; 32], PeerId>,
 }
 
 impl IdMap {
     /// Return the peer handle for a node public key, if any.
     fn get_by_nodekey(&self, key: &NodePublicKey) -> Option<PeerId> {
         self.node_keys.get(key).copied()
+    }
+
+    fn get_by_cofactor(&self, cid: &[u8; 32]) -> Option<PeerId> {
+        self.cofactor_ids.get(cid).copied()
     }
 
     /// Return the peer handle for a session, if any.
@@ -324,6 +329,9 @@ impl IdMap {
         }
 
         self.node_keys.insert(*key, id);
+        if let Some(cid) = ts_keys::x25519_cofactor_id(&key.to_bytes()) {
+            self.cofactor_ids.insert(cid, id);
+        }
         true
     }
 
@@ -365,6 +373,9 @@ impl IdMap {
     /// Panics in debug builds if there is no peer currently using that key.
     fn remove_peer(&mut self, key: &NodePublicKey) {
         let existed = self.node_keys.remove(key).is_some();
+        if let Some(cid) = ts_keys::x25519_cofactor_id(&key.to_bytes()) {
+            self.cofactor_ids.remove(&cid);
+        }
         debug_assert!(existed, "peer key {key:?} was not in use");
     }
 }
@@ -1098,6 +1109,7 @@ pub struct Endpoint {
 
 struct EndpointState {
     my_key: NodeKeyPair,
+    my_cofactor_id: Option<[u8; 32]>,
 
     my_cookie: MACReceiver,
     /// Responder-side cookie issuance, consulted only while [`HandshakeLoad`] says we are under
@@ -1238,9 +1250,11 @@ impl Endpoint {
         // `Copy`, so this just copies the 32 public bytes out.
         let my_cookie = MACReceiver::new(&my_key.public);
         let cookies = CookieGenerator::new(&my_key.public);
+        let my_cofactor_id = ts_keys::x25519_cofactor_id(&my_key.public.to_bytes());
         Self {
             state: EndpointState {
                 my_key,
+                my_cofactor_id,
                 my_cookie,
                 cookies,
                 loads: Default::default(),
@@ -1300,8 +1314,10 @@ impl Endpoint {
         for pid in torsion_or_invalid {
             self.remove_peer(pid);
         }
+        let my_cofactor_id = ts_keys::x25519_cofactor_id(&my_key.public.to_bytes());
         self.state.my_cookie = MACReceiver::new(&my_key.public);
         self.state.cookies = CookieGenerator::new(&my_key.public);
+        self.state.my_cofactor_id = my_cofactor_id;
         self.state.my_key = my_key;
         self.state.clear_init_digests();
         for peer in self.peers.values_mut() {
@@ -1328,23 +1344,13 @@ impl Endpoint {
     /// for a different [`PeerId`].
     pub fn upsert_peer(&mut self, id: PeerId, mut cfg: PeerConfig) -> Option<PeerConfig> {
         let key_bytes = cfg.key.to_bytes();
-        if cfg.key == self.state.my_key.public
-            || !ts_keys::is_canonical_x25519_public(&key_bytes)
-            || !ts_keys::is_contributory_x25519_public(&key_bytes)
-            || ts_keys::is_same_x25519_shared_secret_as_self(
-                &self.state.my_key.private.to_bytes(),
-                &key_bytes,
-            )
-        {
-            tracing::warn!(
-                ?id,
-                "ignoring peer upsert with self, non-canonical, or low-order node key"
-            );
+        // Fast-path exact match with our own public key or non-canonical/invalid keys.
+        if cfg.key == self.state.my_key.public {
+            tracing::warn!(?id, "ignoring peer upsert with self node key");
             self.remove_peer(id);
             return None;
         }
-        // Check before touching the old peer so an exact collision panics per `# Panics`
-        // without leaving indexes inconsistent.
+        // Check exact NodePublicKey collision before modifying existing peer per `# Panics`.
         assert!(
             self.state
                 .ids
@@ -1352,20 +1358,44 @@ impl Endpoint {
                 .is_none_or(|owner| owner == id),
             "nodekey collision"
         );
-        // Reject pairwise 8-torsion colliding NodePublicKeys across distinct PeerIds (`Dual 2B #2`).
-        if self.peers.iter().any(|(&other_id, other)| {
-            other_id != id
-                && other.config.key != cfg.key
-                && ts_keys::x25519_keys_share_cofactor(
-                    &other.config.key.to_bytes(),
-                    &cfg.key.to_bytes(),
-                )
-        }) {
-            tracing::warn!(
-                ?id,
-                "ignoring peer upsert whose node key shares a Curve25519 cofactor with another peer"
-            );
-            return None;
+        // Short-circuit unchanged key to avoid repeated X25519 cofactor scalar mults on endpoint/
+        // allowed-IP updates (`Dual 2A #2`).
+        let key_unchanged = self
+            .peers
+            .get(&id)
+            .is_some_and(|existing| existing.config.key == cfg.key);
+        if !key_unchanged {
+            let cand_cid = ts_keys::is_canonical_x25519_public(&key_bytes)
+                .then(|| ts_keys::x25519_cofactor_id(&key_bytes))
+                .flatten();
+            let Some(cid) = cand_cid else {
+                tracing::warn!(
+                    ?id,
+                    "ignoring peer upsert with non-canonical or low-order node key"
+                );
+                self.remove_peer(id);
+                return None;
+            };
+            if self.state.my_cofactor_id == Some(cid) {
+                tracing::warn!(
+                    ?id,
+                    "ignoring peer upsert with self-equivalent Curve25519 node key"
+                );
+                self.remove_peer(id);
+                return None;
+            }
+            // Reject pairwise 8-torsion colliding NodePublicKeys across distinct PeerIds in O(1)
+            // and drop any prior peer entry at `id` so stale keys cannot linger (`Dual 2B #2/#3`).
+            if let Some(owner) = self.state.ids.get_by_cofactor(&cid)
+                && owner != id
+            {
+                tracing::warn!(
+                    ?id,
+                    "ignoring peer upsert whose node key shares a Curve25519 cofactor with another peer"
+                );
+                self.remove_peer(id);
+                return None;
+            }
         }
         match self.peers.get_mut(&id) {
             Some(peer) => {

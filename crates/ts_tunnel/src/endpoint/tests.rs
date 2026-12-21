@@ -51,7 +51,9 @@ fn rekey_retransmit_delay_is_jittered_upward_within_go_bounds() {
 /// (`get_recv`, `encrypt_or_queue`) directly, without standing up a full handshake.
 fn bare_endpoint_state() -> EndpointState {
     let my_key = NodeKeyPair::new();
+    let my_cofactor_id = ts_keys::x25519_cofactor_id(&my_key.public.to_bytes());
     EndpointState {
+        my_cofactor_id,
         my_cookie: MACReceiver::new(&my_key.public),
         cookies: CookieGenerator::new(&my_key.public),
         loads: Default::default(),
@@ -3784,4 +3786,58 @@ fn post_33064f1_upsert_peer_rejects_cofactor_colliding_node_key() {
     );
     assert!(ep.peers.contains_key(&p1));
     assert!(!ep.peers.contains_key(&p2));
+}
+
+#[test]
+fn post_7f7a06a_cofactor_collision_removes_prior_peer_entry() {
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let p1 = PeerId(1);
+    let p2 = PeerId(2);
+    let k1 = NodePublicKey::from([
+        0x12, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0x47,
+    ]);
+    let k_other = NodeKeyPair::new().public;
+    // Flip high bit (non-canonical alias of k1 sharing cofactor with k1).
+    let mut k1_alias_bytes = k1.to_bytes();
+    k1_alias_bytes[31] |= 0x80;
+    let k1_alias = NodePublicKey::from(k1_alias_bytes);
+    assert!(
+        ep.upsert_peer(
+            p1,
+            PeerConfig {
+                key: k1,
+                psk: crate::Psk::from([0u8; 32]),
+                persistent_keepalive_interval: None,
+            },
+        )
+        .is_none()
+    );
+    assert!(
+        ep.upsert_peer(
+            p2,
+            PeerConfig {
+                key: k_other,
+                psk: crate::Psk::from([0u8; 32]),
+                persistent_keepalive_interval: None,
+            },
+        )
+        .is_none()
+    );
+    assert_eq!(ep.peer_key(p2), Some(k_other));
+    // Updating existing p2 to a non-canonical alias colliding with p1 removes p2 cleanly.
+    assert!(
+        ep.upsert_peer(
+            p2,
+            PeerConfig {
+                key: k1_alias,
+                psk: crate::Psk::from([0u8; 32]),
+                persistent_keepalive_interval: None,
+            },
+        )
+        .is_none()
+    );
+    assert_eq!(ep.peer_key(p2), None);
+    assert_eq!(ep.peer_key(p1), Some(k1));
 }

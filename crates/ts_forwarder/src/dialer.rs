@@ -547,12 +547,13 @@ impl AttachedSubnets {
                 Err(_) => 0,
             }
         };
+        let started_at = Instant::now();
         let fresh = Arc::new(Self::from_interfaces(&if_addrs::get_if_addrs()?));
-        let done_at = Instant::now();
         if let Ok(mut guard) = cache.lock()
             && guard.0 == gen_before
         {
-            guard.1 = Some((done_at, Arc::clone(&fresh)));
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = Some((started_at, Arc::clone(&fresh)));
         }
         Ok(fresh)
     }

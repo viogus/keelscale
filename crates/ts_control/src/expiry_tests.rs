@@ -1140,3 +1140,74 @@ fn post_33064f1_local_trusted_30d_pin_cap_and_unusable_clock_rotation() {
     assert!(em2.previously_expired.len() <= super::MAX_PREVIOUSLY_EXPIRED_PEERS);
     assert!(em2.wire_expired_keys.contains(&victim_cid));
 }
+
+#[test]
+fn post_7f7a06a_expiry_cap_eviction_unusable_pin_and_trusted_floor_upper_bound() {
+    use chrono::TimeDelta;
+
+    let mut em = ExpiryManager::new();
+    let local_2026 = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let floor = local_2026 + TimeDelta::days(20);
+    let mono0 = std::time::Instant::now();
+    em.set_min_control_time_floor_at(floor, mono0);
+    // `local_trusted` upper bound uses `eff_local.max(floor) + 30d`.
+    let accepted = floor + TimeDelta::days(25);
+    let delta = em.on_control_time_at(accepted, local_2026, mono0);
+    assert!(delta > TimeDelta::zero(), "floor+25d must be accepted");
+
+    // Fill `previously_expired` to cap and verify a newly inserted expired peer still runs
+    // `insert()` and latches `local_expired_keys`.
+    for i in 0..super::MAX_PREVIOUSLY_EXPIRED_PEERS {
+        let mut raw = [0x22u8; 32];
+        raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let k = NodePublicKey::from(ts_keys::canonicalize_x25519_public(raw));
+        let cid = ts_keys::x25519_cofactor_id(&k.to_bytes());
+        em.upsert_pristine(
+            StableId(format!("fill-{i}")),
+            |_| {},
+            || super::PristinePeer {
+                node_key: k,
+                underlay_addresses: Vec::new(),
+                derp_region: None,
+                expired_at_expiry: None,
+                wire_expired: false,
+                key_cofactor_id: cid,
+            },
+        );
+    }
+    let fresh_key = NodePublicKey::from(ts_keys::canonicalize_x25519_public([0x77u8; 32]));
+    let fresh_cid = ts_keys::x25519_cofactor_id(&fresh_key.to_bytes()).unwrap();
+    let mut peer = test_node();
+    peer.stable_id = StableId("overflow-local".to_string());
+    peer.node_key = fresh_key;
+    peer.node_key_expiry = Some(local_2026 - TimeDelta::hours(1));
+    let flagged = em.flag_expired_peer(&peer, local_2026).expect("flagged");
+    assert!(flagged.first_transition);
+    assert!(em.local_expired_keys.contains_key(&fresh_cid));
+    assert!(em.previously_expired.len() <= super::MAX_PREVIOUSLY_EXPIRED_PEERS);
+
+    // Unusable clock + `!peer.expired` matching `local_expired_keys` pins `previously_expired`.
+    let mut em_unusable = ExpiryManager::new();
+    let pre_epoch = crate::flag_expired_peers_epoch() - TimeDelta::days(10);
+    let mut p_rot = test_node();
+    p_rot.stable_id = StableId("rot-unusable".to_string());
+    p_rot.node_key = fresh_key;
+    p_rot.expired = false;
+    p_rot.node_key_expiry = Some(local_2026 + TimeDelta::days(1));
+    em_unusable.latch_local_expired_key(
+        fresh_cid,
+        ts_keys::canonicalize_x25519_public(fresh_key.to_bytes()),
+        Some(local_2026),
+    );
+    let res = em_unusable
+        .flag_expired_peer(&p_rot, pre_epoch)
+        .expect("sanitized");
+    assert!(res.peer.expired);
+    assert!(
+        em_unusable
+            .previously_expired
+            .contains_key(&p_rot.stable_id)
+    );
+}

@@ -370,6 +370,7 @@ pub struct MagicSock {
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_known_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    udp_pre_aead_soft_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
@@ -529,6 +530,7 @@ impl MagicSock {
             udp_uncached_dh_bucket: Mutex::new((128_000, now_init)),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
             udp_pre_aead_known_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
+            udp_pre_aead_soft_sender_buckets: Mutex::default(),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),

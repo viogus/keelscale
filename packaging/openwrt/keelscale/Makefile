@@ -110,7 +110,7 @@ while pidof keelscaled >/dev/null 2>&1 && [ "$$_i" -lt 15 ]; do
   _i=$$((_i + 1))
 done
 if [ -x /usr/local/bin/keelscaled ]; then
-  /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
+  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
 fi
 exit 0
 endef

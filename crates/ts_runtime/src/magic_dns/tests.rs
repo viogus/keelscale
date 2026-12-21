@@ -4319,3 +4319,35 @@ fn post_33064f1_bare_self_node_priority_and_vpc_dns_not_blocked() {
         assert!(!snap.is_blocked_v4(AWS_VPC_DNS_V4));
     }
 }
+
+#[test]
+fn post_7f7a06a_magic_dns_bare_query_prefers_local_over_foreign_search_domain() {
+    let mut v = DnsView {
+        accept_dns: true,
+        ..Default::default()
+    };
+    v.cfg.magic_dns = true;
+    v.cfg.search_domains = vec!["other.ts.net".to_owned(), "home.ts.net".to_owned()];
+    let mut local_peer = test_node();
+    local_peer.stable_id = ts_control::StableNodeId("local-gw".to_owned());
+    local_peer.hostname = "gw".to_owned();
+    local_peer.tailnet = Some("home.ts.net".to_owned());
+    local_peer.tailnet_address.ipv4 = "100.64.0.10/32".parse().unwrap();
+
+    let mut foreign = test_node();
+    foreign.stable_id = ts_control::StableNodeId("foreign-gw".to_owned());
+    foreign.hostname = "gw".to_owned();
+    foreign.tailnet = Some("other.ts.net".to_owned());
+    foreign.tailnet_address.ipv4 = "100.64.0.99/32".parse().unwrap();
+
+    let mut db = crate::peer_tracker::PeerDb::default();
+    db.set_local_tailnet(Some("home.ts.net".to_owned()));
+    db.upsert(&foreign);
+    db.upsert(&local_peer);
+    v.peers = Some(Arc::new(db));
+
+    assert_eq!(
+        v.resolve_addr("gw", true),
+        Some("100.64.0.10".parse().unwrap())
+    );
+}

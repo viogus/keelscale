@@ -1078,6 +1078,7 @@ pub(crate) fn disco_key_cofactor_conflicts(
     let cb = candidate.to_bytes();
     nodes.values().any(|n| {
         n.id != owner_node_id
+            && !n.expired
             && n.disco_key
                 .is_some_and(|other| ts_keys::x25519_keys_share_cofactor(&other.to_bytes(), &cb))
     })
@@ -2114,7 +2115,7 @@ fn push_persisted_record(
             ipv6: rec.ipv6,
             advertised_routes: rec.advertised_routes.clone(),
             home_derp: rec.home_derp,
-            disco_key: rec.disco_key,
+            disco_key: if rec.expired { None } else { rec.disco_key },
             cap: rec.cap,
             created: rec.created,
             last_seen: rec.last_seen,

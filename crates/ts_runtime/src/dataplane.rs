@@ -1166,6 +1166,14 @@ fn apply_tunnel_peer(
         wg.remove_peer(id);
         return;
     }
+    if wg.peer_id(node.node_key).is_some_and(|owner| owner != id) {
+        tracing::warn!(
+            ?id,
+            "ignoring peer upsert in dataplane whose node_key is already owned by another peer"
+        );
+        wg.remove_peer(id);
+        return;
+    }
     wg.upsert_peer(
         id,
         ts_tunnel::PeerConfig {

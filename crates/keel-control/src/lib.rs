@@ -39,6 +39,8 @@ pub mod state;
 #[forbid(unsafe_code)]
 mod state_helpers;
 #[forbid(unsafe_code)]
+mod state_reload;
+#[forbid(unsafe_code)]
 mod state_restore;
 pub mod sys;
 #[forbid(unsafe_code)]

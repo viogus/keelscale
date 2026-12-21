@@ -19,6 +19,8 @@ fn decode_with_policy(
     // continue`) and the next frame is then attempted in the same call, rather than tearing down
     // the connection. DERP is forward-extensible — a newer peer may emit frame types this enum
     // does not list — so established sessions tolerate (skip) them within `max_body_len`.
+    const MAX_CONSECUTIVE_UNKNOWN_FRAMES: usize = 16;
+    let mut skipped_unknown = 0usize;
     loop {
         if src.len() < Header::LEN_BYTES {
             return Ok(None);
@@ -73,7 +75,13 @@ fn decode_with_policy(
         let header = match resolution {
             HeaderResolution::Known(header) => header,
             HeaderResolution::Unknown(t) => {
-                tracing::debug!(frame_type = t, body_len, "skipping unknown DERP frame type");
+                skipped_unknown += 1;
+                if skipped_unknown > MAX_CONSECUTIVE_UNKNOWN_FRAMES {
+                    return Err(std::io::Error::other(
+                        "too many consecutive unknown DERP frames",
+                    ));
+                }
+                tracing::trace!(frame_type = t, body_len, "skipping unknown DERP frame type");
                 src.advance(full_packet_len);
                 continue;
             }
@@ -412,5 +420,19 @@ mod tests {
         put_frame(&mut small_unknown, FrameType::Ping as u8, &[0x22; 8]);
         let next = sc.decode(&mut small_unknown).unwrap().unwrap();
         assert_eq!(next.get().header.typ, FrameType::Ping);
+    }
+
+    #[test]
+    fn post_7f7a06a_codec_rejects_excessive_consecutive_unknown_frames() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut buf = BytesMut::new();
+        for _ in 0..17 {
+            put_frame(&mut buf, 0x7f, &[0x11; 4]);
+        }
+        put_frame(&mut buf, FrameType::Ping as u8, &[0x22; 8]);
+        let mut sc = super::ServerCodec::pre_auth(4152);
+        sc.enter_established();
+        assert!(sc.decode(&mut buf).is_err());
     }
 }

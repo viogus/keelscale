@@ -6,7 +6,7 @@
 
 set -eu
 
-KEEL_BIN="/usr/local/bin/keel"
+KEEL_BIN="${KEEL_BIN:-/usr/local/bin/keel}"
 ACTION="${1:-}"
 [ -n "$ACTION" ] || { echo "Usage: $0 {to-keel|rollback} [--tun IFACE] [--hostname NAME] [--timeout SECS]" >&2; exit 2; }
 shift
@@ -95,9 +95,23 @@ cleanup_keel_net() {
   fi
   local state_dir="${KEEL_STATE_DIR:-$default_state}"
   local sock_path="${KEEL_SOCKET:-/var/run/keelscale/keelscaled.sock}"
-  local kbin="${KEEL_BIN:-/usr/local/bin/keelscaled}"
-  if [ ! -x "$kbin" ] && [ -x /usr/local/bin/keelscaled ]; then
-    kbin="/usr/local/bin/keelscaled"
+  if pidof keelscaled >/dev/null 2>&1 || pgrep -x keelscaled >/dev/null 2>&1; then
+    echo "Refusing cleanup while keelscaled is still running" >&2
+    [ "$strict" = "1" ] && return 1 || return 0
+  fi
+  if [ -L "$state_dir" ] || [ -L "$state_dir/state.json" ]; then
+    echo "Refusing cleanup with symlinked state path in $state_dir" >&2
+    [ "$strict" = "1" ] && return 1 || return 0
+  fi
+  if [ -f "$state_dir/state.json" ] \
+    && grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+    && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
+    echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
+    [ "$strict" = "1" ] && return 1 || return 0
+  fi
+  local kbin="${KEELSCALED_BIN:-/usr/local/bin/keelscaled}"
+  if [ ! -x "$kbin" ] && [ -x "${KEEL_BIN:-}" ]; then
+    kbin="$KEEL_BIN"
   fi
   if [ -x "$kbin" ] && "$kbin" cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
     # Never fall through to raw `ip rule del` when `cleanup-net` refuses fail-closed.
@@ -108,16 +122,6 @@ cleanup_keel_net() {
       return 0
     fi
   elif command -v ip >/dev/null 2>&1; then
-    if pidof keelscaled >/dev/null 2>&1 || pgrep -x keelscaled >/dev/null 2>&1; then
-      echo "Refusing raw ip cleanup while keelscaled is still running" >&2
-      [ "$strict" = "1" ] && return 1 || return 0
-    fi
-    if [ -f "$state_dir/state.json" ] && [ ! -L "$state_dir/state.json" ] \
-      && grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
-      && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
-      echo "Refusing raw ip cleanup with standby exit-node state active in $state_dir/state.json" >&2
-      [ "$strict" = "1" ] && return 1 || return 0
-    fi
     for p in 5267 5266 5265 5260 5245 5240; do
       while ip -4 rule del pref "$p" 2>/dev/null; do :; done
       while ip -6 rule del pref "$p" 2>/dev/null; do :; done
@@ -186,10 +190,14 @@ start_go_service() {
 
 stop_keel_service() {
   case "$PLATFORM" in
-    systemd) systemctl disable --now keelscaled.service 2>/dev/null || true ;;
+    systemd)
+      systemctl disable --now keelscaled.service 2>/dev/null || true
+      wait_proc_gone keelscaled "$IFACE"
+      ;;
     openrc)
       rc-service keelscaled stop 2>/dev/null || true
       rc-update del keelscaled default 2>/dev/null || true
+      wait_proc_gone keelscaled "$IFACE"
       ;;
     procd)
       /etc/init.d/keelscaled stop 2>/dev/null || true
@@ -239,8 +247,11 @@ case "$ACTION" in
         if ! systemctl enable --now keelscaled.service || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           stop_keel_service
-          cleanup_keel_net "$IFACE"
-          start_go_service || true
+          if cleanup_keel_net "$IFACE" 1; then
+            start_go_service || true
+          else
+            echo "Refusing auto-rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
+          fi
           exit 1
         fi
         ;;
@@ -250,8 +261,11 @@ case "$ACTION" in
         if ! rc-update add keelscaled default || ! rc-service keelscaled start || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           stop_keel_service
-          cleanup_keel_net "$IFACE"
-          start_go_service || true
+          if cleanup_keel_net "$IFACE" 1; then
+            start_go_service || true
+          else
+            echo "Refusing auto-rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
+          fi
           exit 1
         fi
         ;;
@@ -263,8 +277,11 @@ case "$ACTION" in
         if ! /etc/init.d/keelscaled enable || ! /etc/init.d/keelscaled start || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to $GO_SERVICE" >&2
           stop_keel_service
-          cleanup_keel_net "$IFACE"
-          start_go_service || true
+          if cleanup_keel_net "$IFACE" 1; then
+            start_go_service || true
+          else
+            echo "Refusing auto-rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
+          fi
           exit 1
         fi
         ;;

@@ -224,8 +224,10 @@ impl ControlClock {
                 .min_raw_floor
                 .is_none_or(|f| eff_local + chrono::TimeDelta::days(30) >= f);
         if local_trusted {
-            if control_time > eff_local + chrono::TimeDelta::days(30) {
-                tracing::warn!(%control_time, %eff_local, "ignoring far-future MapResponse.ControlTime");
+            let trusted_upper = self.min_raw_floor.map_or(eff_local, |f| eff_local.max(f))
+                + chrono::TimeDelta::days(30);
+            if control_time > trusted_upper {
+                tracing::warn!(%control_time, %eff_local, %trusted_upper, "ignoring far-future MapResponse.ControlTime");
                 return (false, false);
             }
         } else {
@@ -344,14 +346,27 @@ impl ControlClock {
         } else if is_correction_to_local
             && local_usable
             && (!self.anchor_local_trusted
-                || self.anchor.is_some_and(|(_, al_opt, _, _)| {
+                || self.anchor.is_some_and(|(_, al_opt, at, ab)| {
                     al_opt.is_none_or(|al| {
-                        (eff_local - al).abs()
+                        let el = elapsed_with_boottime(mono_now, at, boot_now, ab);
+                        let est_local = saturating_add_elapsed(al, el);
+                        (eff_local - est_local).abs()
                             > chrono::TimeDelta::seconds(ts_control::MIN_CLOCK_DELTA_SECS)
                     })
                 }))
         {
-            self.anchor = Some((control_time, Some(eff_local), mono_now, boot_now));
+            let next_ct = self.anchor.map_or(control_time, |(prev_ct, _, at, ab)| {
+                let est = saturating_add_elapsed(
+                    prev_ct,
+                    elapsed_with_boottime(mono_now, at, boot_now, ab),
+                );
+                if self.anchor_local_trusted {
+                    est.max(control_time)
+                } else {
+                    control_time
+                }
+            });
+            self.anchor = Some((next_ct, Some(eff_local), mono_now, boot_now));
             self.anchor_local_trusted = local_trusted;
         }
         (true, advance_anchor)
@@ -379,7 +394,7 @@ impl ControlClock {
                     _ => {
                         let mono_el = mono_now.saturating_duration_since(at);
                         if let Some(al) = al_opt {
-                            let baseline = al.max(ct);
+                            let baseline = if eff_local <= ct { al } else { al.max(ct) };
                             if eff_local >= baseline {
                                 let wall_el =
                                     (eff_local - baseline).to_std().unwrap_or(Duration::ZERO);
@@ -451,6 +466,9 @@ pub(crate) fn self_node_key_expired(
 
 /// Latching variant of [`self_node_key_expired`] preventing downward clock adjustments from
 /// flipping a locally expired self-node back to `Running` without key rotation or expiry extension.
+/// The third tuple element records whether the latch was stamped under a trusted post-NTP anchor;
+/// once `control_clock.anchor_local_trusted` transitions to `true`, a pre-NTP latch is cleared if
+/// `node_key_expiry > control_now` (`Dual 3B #4`, `Red-Team 3 #3`).
 pub(crate) fn self_node_key_expired_latched(
     node: &Node,
     control_clock: &ControlClock,
@@ -460,38 +478,45 @@ pub(crate) fn self_node_key_expired_latched(
     local_expired_self: &mut Option<(
         ts_keys::NodePublicKey,
         Option<chrono::DateTime<chrono::Utc>>,
+        bool,
     )>,
     expiry_cleared_by_control: bool,
 ) -> bool {
     if boot_expired_key.is_some_and(|k| k != node.node_key) {
         *boot_expired_key = None;
     }
-    if local_expired_self.is_some_and(|(k, _)| k != node.node_key) {
+    if local_expired_self.is_some_and(|(k, _, _)| k != node.node_key) {
         *local_expired_self = None;
     }
     if node.expired {
-        *local_expired_self = Some((node.node_key, node.node_key_expiry));
+        *local_expired_self = Some((node.node_key, node.node_key_expiry, true));
         return true;
     }
     let control_now = control_clock.now_utc(mono_now, fallback_local);
     let clock_usable = control_now >= ts_control::flag_expired_peers_epoch();
+    let trusted_now = control_clock.anchor_local_trusted;
     if clock_usable
         && let Some(exp) = node.node_key_expiry
         && exp <= control_now
     {
-        *local_expired_self = Some((node.node_key, Some(exp)));
+        *local_expired_self = Some((node.node_key, Some(exp), trusted_now));
         return true;
     }
-    if let Some((latched_key, latched_exp)) = *local_expired_self
+    if let Some((latched_key, latched_exp, latched_trusted)) = *local_expired_self
         && latched_key == node.node_key
     {
-        let extended = match (node.node_key_expiry, latched_exp) {
-            (Some(new_exp), Some(old_exp)) => {
-                clock_usable && new_exp > old_exp && new_exp > control_now
-            }
-            (Some(new_exp), None) => clock_usable && new_exp > control_now,
-            (None, _) => expiry_cleared_by_control,
-        };
+        let recovered_from_untrusted = !latched_trusted
+            && trusted_now
+            && clock_usable
+            && node.node_key_expiry.is_some_and(|exp| exp > control_now);
+        let extended = recovered_from_untrusted
+            || match (node.node_key_expiry, latched_exp) {
+                (Some(new_exp), Some(old_exp)) => {
+                    clock_usable && new_exp > old_exp && new_exp > control_now
+                }
+                (Some(new_exp), None) => clock_usable && new_exp > control_now,
+                (None, _) => expiry_cleared_by_control,
+            };
         if extended {
             *local_expired_self = None;
         } else {

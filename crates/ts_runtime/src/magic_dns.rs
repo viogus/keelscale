@@ -320,13 +320,6 @@ impl DnsView {
         {
             return Some(addr_of(me.clone()));
         }
-        if !canon.contains('.') && !self.cfg.search_domains.is_empty() {
-            for suffix in &self.cfg.search_domains {
-                if let Some(node) = self.node_by_name(&format!("{canon}.{suffix}")) {
-                    return Some(addr_of(node));
-                }
-            }
-        }
         if let Some(node) = self.node_by_name(canon) {
             return Some(addr_of(node));
         }

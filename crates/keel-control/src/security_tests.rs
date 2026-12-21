@@ -2169,3 +2169,76 @@ fn post_33064f1_cofactor_uniqueness_and_s48_hard_cap_no_limiter_churn() {
     assert!(pool.try_acquire_at(overflow_ip, &ip_lim, now).is_none());
     drop(held);
 }
+
+#[test]
+fn post_7f7a06a_reload_manifest_cofactor_collision_and_old_key_self_torsion() {
+    let nk1 = ts_keys::NodeKeyPair::new().public;
+    let mk1 = ts_keys::MachineKeyPair::new().public;
+    let dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let base_raw = format!(
+        r#"{{
+  "domain": "corp.ts.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "a@corp.ts.net"}}],
+  "nodes": [
+    {{"id": 1, "name": "n1", "user": "a@corp.ts.net", "node_key": "{nk1}", "machine_key": "{mk1}", "ipv4": "100.64.0.1"}}
+  ],
+  "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}]
+}}"#
+    );
+    let m1 = crate::manifest::TailnetManifest::parse_and_validate(&base_raw).unwrap();
+    let state = ControlState::new(m1, None).unwrap();
+    let _ = state
+        .apply_map_update(
+            mk1,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(nk1),
+                disco_key: Some(dk),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Flip high bit to produce a non-canonical encoding sharing `nk1`'s X25519 cofactor.
+    let mut alt = ts_keys::canonicalize_x25519_public(nk1.to_bytes());
+    alt[31] |= 0x80;
+    let nk1_noncanon = NodePublicKey::from(alt);
+    assert_ne!(nk1_noncanon, nk1);
+    assert!(ts_keys::x25519_keys_share_cofactor(
+        &nk1.to_bytes(),
+        &nk1_noncanon.to_bytes()
+    ));
+
+    // Self-torsion OldNodeKey rotation must be rejected.
+    let rej = state
+        .preflight_register(
+            mk1,
+            &WireRegisterRequest {
+                node_key: Some(nk1_noncanon),
+                old_node_key: Some(nk1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(!rej.error.is_empty());
+
+    // reload_manifest must reject a second static node sharing cofactor with node 1.
+    let nk2 = ts_keys::NodeKeyPair::new().public;
+    let mk2 = ts_keys::MachineKeyPair::new().public;
+    let dup_raw = format!(
+        r#"{{
+  "domain": "corp.ts.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "a@corp.ts.net"}}],
+  "nodes": [
+    {{"id": 1, "name": "n1", "user": "a@corp.ts.net", "node_key": "{nk1}", "machine_key": "{mk1}", "ipv4": "100.64.0.1"}},
+    {{"id": 2, "name": "n2", "user": "a@corp.ts.net", "node_key": "{nk2}", "machine_key": "{mk2}", "ipv4": "100.64.0.2"}}
+  ],
+  "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}]
+}}"#
+    );
+    let mut m2 = crate::manifest::TailnetManifest::parse_and_validate(&dup_raw).unwrap();
+    m2.nodes[1].node_key = nk1_noncanon;
+    assert!(state.reload_manifest(m2).is_err());
+}
