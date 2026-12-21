@@ -880,3 +880,118 @@ pub(super) async fn spawn_dns_tcp_netstack(
 
     (up_tx, down_rx)
 }
+
+/// Match an inbound non-fragmented IPv4/TCP packet addressed to one of this node's active TUN
+/// addresses on `port` so non-Linux/macOS TUN mode can terminate PeerAPI inside the WireGuard
+/// datapath rather than on an unpinned host socket (`RT3 S3-5`).
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+pub(super) fn is_ipv4_tun_peerapi_tcp(pkt: &[u8], allowed_dst_v4: &[Ipv4Addr], port: u16) -> bool {
+    if pkt.len() < 40 || (pkt[0] >> 4) != 4 {
+        return false;
+    }
+    let ihl = usize::from(pkt[0] & 0x0f) * 4;
+    if ihl < 20 || pkt.len() < ihl + 20 {
+        return false;
+    }
+    // Reject fragmented IPv4 datagrams (MF bit or non-zero fragment offset).
+    if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0 || pkt[9] != 6 {
+        return false;
+    }
+    let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    if !allowed_dst_v4.contains(&dst_ip) {
+        return false;
+    }
+    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    dst_port == port
+}
+
+/// Lazily build an in-datapath `smoltcp` service netstack for PeerAPI on platforms without OS TUN
+/// interface pinning (`SO_BINDTODEVICE` / `IP_BOUND_IF`). Only packets decrypted by WireGuard and
+/// passing the dataplane packet filter ever enter `up_tx`, and replies exit via `down_rx` into the
+/// overlay uplink.
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn spawn_tun_peerapi_netstack(
+    joinset: &mut JoinSet<()>,
+    mtu: u16,
+    port: u16,
+    mut self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
+    dns_view_rx: watch::Receiver<Arc<DnsView>>,
+    filter_rx: crate::packetfilter::LiveFilterRx,
+    forward_channel: LazyForwarderChannel,
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+    exit_proxy: Option<ts_forwarder::ProxyConfig>,
+) -> (netstack::WakingPipeSender, netstack::WakingPipeReceiver) {
+    let config = netstack::netcore::Config {
+        mtu: usize::from(mtu),
+        tcp_buffer_size: DNS_TCP_BUFFER,
+        tcp_listen_backlog: DNS_TCP_BACKLOG,
+        ..Default::default()
+    };
+    let (
+        mut netstack,
+        netstack::WakingPipe {
+            rx: down_rx,
+            tx: up_tx,
+        },
+    ) = netstack::piped_ingress_bounded(config, 256, 256 * 1024);
+    let channel = netstack.command_channel();
+
+    joinset.spawn(async move {
+        netstack.run_tokio().await;
+        tracing::warn!("tun peerapi netstack stopped!");
+    });
+
+    let initial_ips: Vec<core::net::IpAddr> = self_v4_rx
+        .borrow_and_update()
+        .iter()
+        .copied()
+        .filter(|ip| !ip.is_unspecified())
+        .map(core::net::IpAddr::V4)
+        .collect();
+    if let Err(e) = channel.set_ips(initial_ips).await {
+        tracing::error!(error = %e, "tun peerapi netstack initial IP assignment failed");
+    }
+
+    let ip_sync_ch = channel.clone();
+    joinset.spawn(async move {
+        while self_v4_rx.changed().await.is_ok() {
+            let ips: Vec<core::net::IpAddr> = self_v4_rx
+                .borrow_and_update()
+                .iter()
+                .copied()
+                .filter(|ip| !ip.is_unspecified())
+                .map(core::net::IpAddr::V4)
+                .collect();
+            if let Err(e) = ip_sync_ch.set_ips(ips).await {
+                tracing::warn!(error = %e, "tun peerapi netstack IP sync failed");
+                break;
+            }
+        }
+    });
+
+    // Bind before returning `(up_tx, down_rx)` so the first SYN pushed by the lazy divert path
+    // never races ahead of `tcp_listen` and gets RSTed.
+    use netstack::CreateSocket;
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+    match channel.tcp_listen(addr).await {
+        Ok(listener) => {
+            joinset.spawn(crate::peerapi::serve_tun_netstack(
+                listener,
+                forward_channel,
+                port,
+                dns_view_rx,
+                filter_rx,
+                forward_exit_egress,
+                host_resolver,
+                exit_proxy,
+            ));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, %addr, "tun peerapi netstack listen failed; server inert");
+        }
+    }
+
+    (up_tx, down_rx)
+}

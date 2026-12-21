@@ -713,7 +713,7 @@ impl MagicSock {
         let bound_addr = *lock(&self.bound_addr);
         let invalidated =
             crate::pktinfo::send_to_from(&sock, buf, addr, local_ip, bound_addr).await?;
-        self.note_shared_sent(addr, buf.len(), &sock);
+        self.note_shared_sent(addr, buf.len(), &sock, local_ip);
         Ok((true, invalidated))
     }
 
@@ -804,7 +804,13 @@ impl MagicSock {
     /// socket opened now would share the old socket's port. The check is made under the
     /// `connected` lock, which a rebind takes to clear the table after publishing, so a socket
     /// opened here is never left behind by one.
-    fn note_shared_sent(&self, addr: SocketAddr, len: usize, sock: &Arc<UdpSocket>) {
+    fn note_shared_sent(
+        &self,
+        addr: SocketAddr,
+        len: usize,
+        sock: &Arc<UdpSocket>,
+        expected_local_ip: Option<IpAddr>,
+    ) {
         if !self.connected_sockets || self.only_tcp_443() {
             return;
         }
@@ -818,7 +824,7 @@ impl MagicSock {
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, sock));
         if current {
-            c.note_sent(addr, len, sock);
+            c.note_sent_with_local_ip(addr, len, sock, expected_local_ip);
         }
     }
 
@@ -1550,22 +1556,48 @@ impl MagicSock {
         confirmed_src: SocketAddr,
         confirmed_local_ip: Option<IpAddr>,
     ) {
-        if !self.silent_disco.load(Ordering::Relaxed)
-            || self.only_tcp_443()
-            || !self.has_pending_udp_rx.load(Ordering::Acquire)
-        {
+        if self.only_tcp_443() {
             return;
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Instant::now();
-        let mut paths = lock(&self.paths);
-        if let Some(pp) = paths.get_mut(peer) {
-            let had_before = pp.has_pending_udp_rx();
-            let _ = pp.confirm_pending_udp_rx_with_local_ip(confirmed_src, confirmed_local_ip, now);
-            let has_after = pp.has_pending_udp_rx();
-            paths.note_pending_udp_rx_delta(had_before, has_after);
-            if had_before && !has_after && !paths.has_any_pending_udp_rx() {
-                self.has_pending_udp_rx.store(false, Ordering::Release);
+        if self.silent_disco.load(Ordering::Relaxed)
+            && self.has_pending_udp_rx.load(Ordering::Acquire)
+        {
+            let mut paths = lock(&self.paths);
+            if let Some(pp) = paths.get_mut(peer) {
+                let had_before = pp.has_pending_udp_rx();
+                let _ =
+                    pp.confirm_pending_udp_rx_with_local_ip(confirmed_src, confirmed_local_ip, now);
+                let has_after = pp.has_pending_udp_rx();
+                paths.note_pending_udp_rx_delta(had_before, has_after);
+                if had_before && !has_after && !paths.has_any_pending_udp_rx() {
+                    self.has_pending_udp_rx.store(false, Ordering::Release);
+                }
+            }
+        }
+        if lock(&self.addr_to_disco).get(&confirmed_src).copied() != Some(*peer) {
+            let _owners = lock(&self.endpoint_owners);
+            let existing = lock(&self.addr_to_disco).get(&confirmed_src).copied();
+            if existing != Some(*peer) {
+                let repair = {
+                    let paths = lock(&self.paths);
+                    let peer_claims = paths.get(peer).is_some_and(|pp| {
+                        pp.has_verified_or_netmap_candidate(confirmed_src)
+                            || pp.has_authenticated_disco_candidate(confirmed_src)
+                    });
+                    peer_claims
+                        && match existing {
+                            None => true,
+                            Some(other) => !paths.get(&other).is_some_and(|other_pp| {
+                                other_pp.has_verified_best_addr(confirmed_src, now)
+                                    || other_pp.has_return_verified_candidate(confirmed_src)
+                            }),
+                        }
+                };
+                if repair {
+                    lock(&self.addr_to_disco).insert(confirmed_src, *peer);
+                }
             }
         }
     }
@@ -1830,10 +1862,10 @@ impl MagicSock {
         &self,
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
-    ) {
+    ) -> bool {
         if !self.is_valid_peer_disco_key(&peer) {
             tracing::debug!(%peer, "ignoring set_netmap_endpoints for invalid or self-equivalent disco key");
-            return;
+            return false;
         }
         const MAX_NETMAP_CANDIDATES_PER_PEER: usize = 64;
         let mut eps: Vec<SocketAddr> = Vec::new();
@@ -1854,28 +1886,70 @@ impl MagicSock {
             }
         }
 
+        if eps.is_empty() {
+            let _owners = lock(&self.endpoint_owners);
+            let (removed, inserted_path) = {
+                let mut paths = lock(&self.paths);
+                let removed = if !paths.contains_key(&peer) {
+                    Vec::new()
+                } else {
+                    let pp = self.peer_paths_entry(&mut paths, peer);
+                    let had_before = pp.has_pending_udp_rx();
+                    let rem = pp.reconcile_netmap_candidates(std::iter::empty());
+                    let has_after = pp.has_pending_udp_rx();
+                    paths.note_pending_udp_rx_delta(had_before, has_after);
+                    if had_before && !has_after && !paths.has_any_pending_udp_rx() {
+                        self.has_pending_udp_rx.store(false, Ordering::Release);
+                    }
+                    rem
+                };
+                paths.sync_peer_candidates(peer);
+                let inserted = paths.contains_key(&peer);
+                (removed, inserted)
+            };
+            if inserted_path {
+                self.record_path_cofactor(peer);
+            }
+            let fallback_owners = self.find_fallback_owners(&removed, Some(&peer));
+            let mut released = Vec::new();
+            {
+                let mut a2d = lock(&self.addr_to_disco);
+                for addr in removed {
+                    if a2d.get(&addr) == Some(&peer) {
+                        if let Some(&fallback) = fallback_owners.get(&addr) {
+                            a2d.insert(addr, fallback);
+                        } else {
+                            a2d.remove(&addr);
+                            released.push(addr);
+                        }
+                    }
+                }
+            }
+            if !released.is_empty() {
+                let mut connected = lock(&self.connected);
+                for addr in released {
+                    connected.remove(addr);
+                }
+            }
+            return false;
+        }
+
         let _owners = lock(&self.endpoint_owners);
         let (removed, inserted_path, verified_other_claims) = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
-            let removed = if eps.is_empty() && !paths.contains_key(&peer) {
-                Vec::new()
-            } else {
-                let pp = self.peer_paths_entry(&mut paths, peer);
-                let had_before = pp.has_pending_udp_rx();
-                let rem = pp.reconcile_netmap_candidates(eps.iter().copied());
-                let has_after = pp.has_pending_udp_rx();
-                paths.note_pending_udp_rx_delta(had_before, has_after);
-                if had_before && !has_after && !paths.has_any_pending_udp_rx() {
-                    self.has_pending_udp_rx.store(false, Ordering::Release);
-                }
-                rem
-            };
-            paths.sync_netmap_owners(peer, &eps, &removed);
+            let pp = self.peer_paths_entry(&mut paths, peer);
+            let had_before = pp.has_pending_udp_rx();
+            let rem = pp.reconcile_netmap_candidates(eps.iter().copied());
+            let has_after = pp.has_pending_udp_rx();
+            paths.note_pending_udp_rx_delta(had_before, has_after);
+            if had_before && !has_after && !paths.has_any_pending_udp_rx() {
+                self.has_pending_udp_rx.store(false, Ordering::Release);
+            }
             paths.sync_peer_candidates(peer);
             // Only block an unclaimed `set_netmap_endpoints` claim if another peer has a
-            // Pong-verified `best_addr` or `CandidateSource::Learned` entry (never an unverified
-            // pre-squatted `Netmap` candidate that does not even hold `addr_to_disco`, `RT2 #1`).
+            // Pong-verified `best_addr` or return-verified entry (never an unverified
+            // pre-squatted `Netmap` candidate, `RT2 #1`).
             let verified_claims: std::collections::HashSet<SocketAddr> = eps
                 .iter()
                 .copied()
@@ -1892,7 +1966,7 @@ impl MagicSock {
                 })
                 .collect();
             let inserted = paths.contains_key(&peer);
-            (removed, inserted, verified_claims)
+            (rem, inserted, verified_claims)
         };
         let a2d_other_owners: Vec<(SocketAddr, DiscoPublicKey)> = {
             let a2d = lock(&self.addr_to_disco);
@@ -1912,8 +1986,7 @@ impl MagicSock {
             let mut holders = std::collections::HashSet::new();
             for (ep, other) in a2d_other_owners {
                 if let Some(pp) = paths.get(&other) {
-                    if pp.has_verified_best_addr(ep, now) || pp.has_verified_or_netmap_candidate(ep)
-                    {
+                    if pp.has_verified_best_addr(ep, now) || pp.has_return_verified_candidate(ep) {
                         other_claims.insert(ep);
                     }
                     if pp.has_candidate(ep) {
@@ -1924,11 +1997,12 @@ impl MagicSock {
             (other_claims, holders)
         };
         live_other_claims.extend(verified_other_claims);
-        if inserted_path || eps.is_empty() {
+        if inserted_path {
             self.record_path_cofactor(peer);
         }
         let fallback_owners = self.find_fallback_owners(&removed, Some(&peer));
 
+        let mut contested_unverified = false;
         let mut released = Vec::new();
         {
             let mut a2d = lock(&self.addr_to_disco);
@@ -1945,6 +2019,7 @@ impl MagicSock {
                     Some(existing)
                         if *existing != peer && other_holders.contains(&(*ep, *existing)) =>
                     {
+                        contested_unverified = true;
                         tracing::debug!(
                             %ep,
                             %peer,
@@ -1981,6 +2056,7 @@ impl MagicSock {
                 connected.remove(addr);
             }
         }
+        contested_unverified
     }
 
     /// Record (or clear) a peer's secondary known disco key (the inactive slot from
@@ -2058,7 +2134,7 @@ impl MagicSock {
 
         let _owners = lock(&self.endpoint_owners);
         // Locked disjointly, never nested (as in `rebind`).
-        let (moved, needs_probe) = {
+        let (moved, needs_probe, evicted_from_target) = {
             let mut paths = lock(&self.paths);
             match paths.remove_active(previous) {
                 Some(mut state) if !paths.contains_key(current) => {
@@ -2069,7 +2145,7 @@ impl MagicSock {
                     }
                     state.set_inactive_disco(None);
                     paths.insert_active(*current, state);
-                    (true, !keep_confirmed)
+                    (true, !keep_confirmed, Vec::new())
                 }
                 Some(mut prev_state) => {
                     let now = Instant::now();
@@ -2079,17 +2155,21 @@ impl MagicSock {
                         .get(current)
                         .is_some_and(|pp| pp.best_addr(now).is_none());
                     if prev_confirmed_by_current && cur_unconfirmed {
-                        if let Some(stub) = paths.remove_active(current) {
-                            prev_state.merge_candidates_preserving_source(&stub, now);
-                        }
+                        let evicted = if let Some(stub) = paths.remove_active(current) {
+                            prev_state.merge_candidates_preserving_source(&stub, now)
+                        } else {
+                            Vec::new()
+                        };
                         prev_state.set_inactive_disco(None);
                         paths.insert_active(*current, prev_state);
-                        (true, false)
+                        (true, false, evicted)
                     } else {
                         prev_state.invalidate_disco_path();
-                        if let Some(cur_pp) = paths.get_mut(current) {
-                            cur_pp.merge_candidates_preserving_source(&prev_state, now);
-                        }
+                        let evicted = if let Some(cur_pp) = paths.get_mut(current) {
+                            cur_pp.merge_candidates_preserving_source(&prev_state, now)
+                        } else {
+                            Vec::new()
+                        };
                         paths.sync_peer_candidates(*current);
                         if !paths.has_any_pending_udp_rx() {
                             self.has_pending_udp_rx.store(false, Ordering::Release);
@@ -2099,30 +2179,43 @@ impl MagicSock {
                             "disco key changed but path state already exists under the new key; \
                              merging candidates into the state the peer built under the key it is using"
                         );
-                        (false, cur_unconfirmed)
+                        (false, cur_unconfirmed, evicted)
                     }
                 }
-                None => (false, false),
+                None => (false, false, Vec::new()),
             }
         };
         self.record_path_cofactor(*current);
         self.migrate_disco_relay_state(previous, current);
+        let evicted_set: std::collections::HashSet<SocketAddr> =
+            evicted_from_target.iter().copied().collect();
         if !moved {
-            let stale_addrs: Vec<SocketAddr> = lock(&self.addr_to_disco)
+            let mut to_reconcile: Vec<SocketAddr> = lock(&self.addr_to_disco)
                 .iter()
-                .filter_map(|(&addr, owner)| (owner == previous).then_some(addr))
+                .filter_map(|(&addr, owner)| {
+                    (owner == previous || (owner == current && evicted_set.contains(&addr)))
+                        .then_some(addr)
+                })
                 .collect();
-            if !stale_addrs.is_empty() {
-                let fallback_owners = self.find_fallback_owners(&stale_addrs, Some(previous));
-                let cur_has_cand: std::collections::HashSet<SocketAddr> = {
+            for &a in &evicted_from_target {
+                if !to_reconcile.contains(&a) {
+                    to_reconcile.push(a);
+                }
+            }
+            if !to_reconcile.is_empty() {
+                let fallback_owners = self.find_fallback_owners(&to_reconcile, Some(previous));
+                let cur_transferable: std::collections::HashSet<SocketAddr> = {
                     let paths = lock(&self.paths);
                     paths
                         .get(current)
                         .map(|pp| {
-                            stale_addrs
+                            to_reconcile
                                 .iter()
                                 .copied()
-                                .filter(|&a| pp.has_candidate(a))
+                                .filter(|&a| {
+                                    pp.has_verified_or_netmap_candidate(a)
+                                        || pp.has_authenticated_disco_candidate(a)
+                                })
                                 .collect()
                         })
                         .unwrap_or_default()
@@ -2130,17 +2223,24 @@ impl MagicSock {
                 let mut released = Vec::new();
                 {
                     let mut a2d = lock(&self.addr_to_disco);
-                    for addr in stale_addrs {
-                        if a2d.get(&addr) != Some(previous) {
-                            continue;
-                        }
-                        if cur_has_cand.contains(&addr) {
-                            a2d.insert(addr, *current);
-                        } else if let Some(&fb) = fallback_owners.get(&addr) {
-                            a2d.insert(addr, fb);
-                        } else {
-                            a2d.remove(&addr);
-                            released.push(addr);
+                    for addr in to_reconcile {
+                        let owner = a2d.get(&addr).copied();
+                        if owner == Some(*previous) {
+                            if cur_transferable.contains(&addr) && !evicted_set.contains(&addr) {
+                                a2d.insert(addr, *current);
+                            } else if let Some(&fb) = fallback_owners.get(&addr) {
+                                a2d.insert(addr, fb);
+                            } else {
+                                a2d.remove(&addr);
+                                released.push(addr);
+                            }
+                        } else if owner == Some(*current) && evicted_set.contains(&addr) {
+                            if let Some(&fb) = fallback_owners.get(&addr) {
+                                a2d.insert(addr, fb);
+                            } else {
+                                a2d.remove(&addr);
+                                released.push(addr);
+                            }
                         }
                     }
                 }
@@ -2154,10 +2254,35 @@ impl MagicSock {
             return needs_probe;
         }
 
-        let mut a2d = lock(&self.addr_to_disco);
-        for peer in a2d.values_mut() {
-            if peer == previous {
-                *peer = *current;
+        let evicted_fallbacks = if evicted_from_target.is_empty() {
+            HashMap::new()
+        } else {
+            self.find_fallback_owners(&evicted_from_target, Some(current))
+        };
+        let mut released = Vec::new();
+        {
+            let mut a2d = lock(&self.addr_to_disco);
+            let mut evicted_keys = Vec::new();
+            for (&addr, peer) in a2d.iter_mut() {
+                if (peer == previous || peer == current) && evicted_set.contains(&addr) {
+                    evicted_keys.push(addr);
+                } else if peer == previous {
+                    *peer = *current;
+                }
+            }
+            for addr in evicted_keys {
+                if let Some(&fb) = evicted_fallbacks.get(&addr) {
+                    a2d.insert(addr, fb);
+                } else {
+                    a2d.remove(&addr);
+                    released.push(addr);
+                }
+            }
+        }
+        if !released.is_empty() {
+            let mut connected = lock(&self.connected);
+            for addr in released {
+                connected.remove(addr);
             }
         }
         needs_probe

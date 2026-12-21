@@ -14,7 +14,7 @@ const DEPTH_MASK: usize = MAX_DEPTH - 1;
 #[inline]
 pub const fn is_fringe(depth: usize, prefix: &ipnet::IpNet) -> bool {
     let (octet_count, overflow_bits) = stride_count_and_overflow(prefix);
-    depth == octet_count - 1 && overflow_bits == 0
+    matches!(octet_count.checked_sub(1), Some(d) if d == depth) && overflow_bits == 0
 }
 
 /// Reconstruct a complete prefix from a trie traversal path and a final
@@ -347,5 +347,20 @@ mod test {
         assert!(!is_fringe(8, &pfx!("2001:db8::/65")));
         assert!(!is_fringe(0, &pfx!("2001:db8::/16")));
         assert!(!is_fringe(6, &pfx!("2001:db8::/64")));
+    }
+
+    #[test]
+    fn post_d4ccb32_is_fringe_handles_short_prefixes_without_underflow() {
+        for p in [
+            "0.0.0.0/0",
+            "0.0.0.0/1",
+            "10.0.0.0/7",
+            "::/0",
+            "::/1",
+            "2000::/7",
+        ] {
+            let net: ipnet::IpNet = p.parse().unwrap();
+            assert!(!is_fringe(0, &net), "short prefix {p} must not panic/match");
+        }
     }
 }

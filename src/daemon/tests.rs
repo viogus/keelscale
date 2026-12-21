@@ -1212,11 +1212,18 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         .strip_prefix("ExecStopPost=/bin/sh -c '")
         .and_then(|s| s.strip_suffix('\''))
         .expect("unexpected ExecStopPost format");
-    // Real systemd EXTRACT_CUNESCAPE validation (`a,b,f,n,r,t,v,\,",',s`) + `$$ -> $`.
+    // Verify zero unescaped `%` systemd specifiers (`%%` only) before unescaping.
     let mut unescaped = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        if c == '%' {
+            assert_eq!(
+                chars.next(),
+                Some('%'),
+                "unescaped systemd % specifier in ExecStopPost"
+            );
+            unescaped.push('%');
+        } else if c == '\\' {
             let next = chars.next().expect("dangling backslash in ExecStopPost");
             let mapped = match next {
                 'a' => '\x07',
@@ -1298,6 +1305,22 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         "truncated JSON must not trigger cleanup-net"
     );
 
+    // Case (b2): multi-line truncated JSON with an earlier nested '}' fails closed.
+    std::fs::write(
+        &state_path,
+        "{\n  \"keys\": {\n    \"a\": 1\n  }\n  \"prefs\": {\n    \"wg_port\": 41641,\n",
+    )
+    .unwrap();
+    let out_ml_trunc = std::process::Command::new("/bin/sh")
+        .args(["-c", &patched])
+        .output()
+        .unwrap();
+    assert!(out_ml_trunc.status.success());
+    assert!(
+        !marker.exists(),
+        "multi-line truncated JSON must not trigger cleanup-net"
+    );
+
     // Case (c): complete non-exit JSON invokes cleanup-net cleanly.
     std::fs::write(
         &state_path,
@@ -1317,6 +1340,51 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         marker.exists(),
         "complete non-exit JSON must trigger cleanup-net"
     );
+
+    // Case (d): raw `ip` fallback (`cleanup-net` missing) must abort before deleting bypass rules
+    // when `ip -4 rule show` still reports `5267:`.
+    let fake_bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let bypass_marker = dir.join("deleted_bypass");
+    let fake_ip = fake_bin_dir.join("ip");
+    std::fs::write(
+        &fake_ip,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = \"rule\" ] && [ \"$3\" = \"show\" ]; then\n  echo '5267: from all unreachable'\n  exit 0\nfi\nif [ \"$2\" = \"rule\" ] && [ \"$3\" = \"del\" ] && [ \"$5\" = \"5266\" ]; then\n  : > '{}'\nfi\nexit 0\n",
+            bypass_marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&fake_ip, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let no_cleanup_bin = dir.join("no_cleanup");
+    std::fs::write(&no_cleanup_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&no_cleanup_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let patched_raw = unescaped
+        .replace("SD=/var/lib/keelscale", &format!("SD={}", dir.display()))
+        .replace(
+            "/usr/local/bin/keelscaled",
+            &no_cleanup_bin.display().to_string(),
+        )
+        .replace(
+            "/etc/resolv.conf",
+            &dir.join("resolv.conf").display().to_string(),
+        );
+    // Note: on macOS `/proc/$$` doesn't exist so the `/proc` guard exits 0 safely unless Linux;
+    // execute only when `/proc/self/status` exists.
+    if std::path::Path::new("/proc/self/status").exists() {
+        let out_raw = std::process::Command::new("/bin/sh")
+            .args(["-c", &patched_raw])
+            .env("PATH", format!("{}:/usr/bin:/bin", fake_bin_dir.display()))
+            .output()
+            .unwrap();
+        assert!(out_raw.status.success());
+        assert!(
+            !bypass_marker.exists(),
+            "surviving 5267: rule must abort raw cleanup before deleting bypass rules"
+        );
+    }
 
     drop(std::fs::remove_dir_all(&dir));
 }

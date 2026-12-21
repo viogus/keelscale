@@ -1781,7 +1781,9 @@ async fn address_ownership_updates_are_serialized() {
     type Update = Box<dyn Fn(&MagicSock) + Send>;
     let updates: [Update; 4] = [
         Box::new(move |n| n.add_peer_endpoints(peer, [addr(100)])),
-        Box::new(move |n| n.set_netmap_endpoints(peer, [addr(200)])),
+        Box::new(move |n| {
+            n.set_netmap_endpoints(peer, [addr(200)]);
+        }),
         Box::new(move |n| {
             n.changed_active_disco(&peer, &rotated);
         }),
@@ -4083,10 +4085,10 @@ async fn connected_send_racing_a_rebind_counts_nothing() {
     assert!(!Arc::ptr_eq(&old, &new));
 
     let threshold = crate::connected::CONNECT_AFTER_BYTES as usize;
-    node.note_shared_sent(peer, threshold, &old);
+    node.note_shared_sent(peer, threshold, &old, None);
     assert_eq!(lock(&node.connected).counted(peer), Some(0));
     assert_eq!(lock(&node.connected).ready_count(), 0);
-    node.note_shared_sent(peer, threshold, &new);
+    node.note_shared_sent(peer, threshold, &new, None);
     assert_eq!(lock(&node.connected).ready_count(), 1);
 }
 
@@ -8862,7 +8864,7 @@ async fn post_93fc38e_known_ip_exempt_from_sender_bucket_and_member_verifier_rea
     sock.set_only_tcp_443(true);
     assert!(sock.ping_waiters.lock().unwrap().is_empty());
     let shared_sock = sock.sock.borrow().clone().expect("bound udp sock");
-    sock.note_shared_sent(ep, 64, &shared_sock);
+    sock.note_shared_sent(ep, 64, &shared_sock, None);
     assert_eq!(sock.connected.lock().unwrap().counted(ep), Some(0));
 }
 
@@ -9451,5 +9453,130 @@ async fn post_dc9425c_source_verified_squatter_inactive_ping_and_multislot_pendi
         pp.invalidate_disco_path();
         pp.set_candidate_local_ip(addr, Some(lip1));
         assert!(!pp.record_pending_udp_rx_with_local_ip(addr, None, Instant::now()));
+    }
+}
+
+#[tokio::test]
+async fn post_d4ccb32_contested_netmap_repair_invalidate_learned_and_rotation_eviction() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = NodePublicKey::from([12u8; 32]);
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    // 1) Contested unverified `Netmap` returns `true` (needs_probe) without overwriting `a2d`,
+    //    `record_pending_udp_rx_with_local_ip` records for candidate owner despite squatter holding
+    //    `a2d`, and `confirm_authenticated_udp_rx` repairs `a2d` and renews `silent-disco` trust.
+    let squatter = DiscoPrivateKey::random().public_key();
+    let victim = DiscoPrivateKey::random();
+    let victim_pub = victim.public_key();
+    let shared_ep: SocketAddr = "198.51.100.140:41641".parse().unwrap();
+    assert!(!sock.set_netmap_endpoints(squatter, [shared_ep]));
+    assert_eq!(lock(&sock.addr_to_disco).get(&shared_ep), Some(&squatter));
+    assert!(
+        sock.set_netmap_endpoints(victim_pub, [shared_ep]),
+        "contested unverified netmap owner must signal needs_probe"
+    );
+    assert_eq!(lock(&sock.addr_to_disco).get(&shared_ep), Some(&squatter));
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&victim_pub).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, shared_ep, Instant::now());
+        assert!(pp.note_pong(tx, shared_ep, Instant::now()).is_some());
+        assert!(pp.has_return_verified_candidate(shared_ep));
+        pp.invalidate_disco_path();
+        assert!(!pp.has_return_verified_candidate(shared_ep));
+    }
+    // Re-add victim's path as best (without `a2d`), verify squatter-attributed pending rx still
+    // records for victim and `confirm_authenticated_udp_rx` repairs `a2d` + confirms trust.
+    sock.set_silent_disco(true);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&victim_pub).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, shared_ep, Instant::now());
+        assert!(pp.note_pong(tx, shared_ep, Instant::now()).is_some());
+        pp.invalidate_disco_path();
+    }
+    sock.record_pending_udp_rx_with_local_ip(&squatter, shared_ep, None);
+    sock.confirm_authenticated_udp_rx(&victim_pub, shared_ep, None);
+    assert_eq!(lock(&sock.addr_to_disco).get(&shared_ep), Some(&victim_pub));
+    assert_eq!(sock.best_addr(&victim_pub), Some(shared_ep));
+
+    // 2) `invalidate_disco_path` clears `has_return_verified_candidate` on `Learned`.
+    let learned_peer = DiscoPrivateKey::random().public_key();
+    let ep_l: SocketAddr = "198.51.100.141:41641".parse().unwrap();
+    sock.add_peer_endpoints_unfiltered(learned_peer, [ep_l]);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&learned_peer).unwrap();
+        assert!(pp.has_return_verified_candidate(ep_l));
+        pp.invalidate_disco_path();
+        assert!(!pp.has_return_verified_candidate(ep_l));
+    }
+
+    // 3) `Inbound::Ping` from a contested source does not steal an existing `addr_to_disco` owner.
+    let owner = DiscoPrivateKey::random().public_key();
+    let attacker = DiscoPrivateKey::random();
+    let attacker_node = NodePublicKey::from([13u8; 32]);
+    let ep_c: SocketAddr = "198.51.100.142:41641".parse().unwrap();
+    sock.set_netmap_endpoints(owner, [ep_c]);
+    let mut ping =
+        disco::seal_ping(&attacker, attacker_node, &our_disco.public_key(), [7; 12]).unwrap();
+    let inbound = disco::open(&our_disco, &mut ping).unwrap();
+    drop(
+        sock.handle_disco_with_nonce(inbound, ep_c, None, None)
+            .await,
+    );
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&ep_c),
+        Some(&owner),
+        "contested Inbound::Ping must not overwrite existing owner before Pong proof"
+    );
+
+    // 4) `changed_active_disco` does not promote unverified `CallMeMaybe` into `addr_to_disco`
+    //    and cleans up evicted entries from `addr_to_disco`.
+    let old_k = DiscoPrivateKey::random().public_key();
+    let new_k = DiscoPrivateKey::random().public_key();
+    let cmm_ep: SocketAddr = "198.51.100.143:41641".parse().unwrap();
+    let mut old_eps = Vec::new();
+    for i in 0..crate::path::MAX_LEARNED_CANDIDATES_PER_PEER {
+        old_eps.push(SocketAddr::from(([198, 51, 100, 1], 40000 + i as u16)));
+    }
+    let old_best = old_eps[0];
+    sock.add_peer_endpoints(old_k, old_eps.clone());
+    sock.add_call_me_maybe_endpoints(new_k, [cmm_ep]);
+    // Confirm old_k under new_k while also leaving old_eps[1..] older than new_k's CallMeMaybe set.
+    let mut new_cmm = Vec::new();
+    for i in 0..crate::path::MAX_LEARNED_CANDIDATES_PER_PEER {
+        new_cmm.push(SocketAddr::from(([203, 0, 113, 1], 41000 + i as u16)));
+    }
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&old_k).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, old_best, Instant::now());
+        assert!(
+            pp.note_pong_from(tx, old_best, Instant::now(), new_k)
+                .is_some()
+        );
+    }
+    sock.add_call_me_maybe_endpoints(new_k, new_cmm);
+    assert!(sock.addr_to_disco.lock().unwrap().get(&cmm_ep).is_none());
+    let _ = sock.changed_active_disco(&old_k, &new_k);
+    // Every `a2d` entry attributed to `new_k` must exist in `paths[new_k]` (no orphan leak).
+    let a2d_new: Vec<SocketAddr> = lock(&sock.addr_to_disco)
+        .iter()
+        .filter_map(|(&a, &o)| (o == new_k).then_some(a))
+        .collect();
+    let paths = lock(&sock.paths);
+    let new_pp = paths.get(&new_k).unwrap();
+    for a in a2d_new {
+        assert!(
+            new_pp.has_candidate(a),
+            "evicted candidate {a} must not stay orphaned in addr_to_disco"
+        );
     }
 }

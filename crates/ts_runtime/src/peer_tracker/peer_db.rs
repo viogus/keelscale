@@ -253,20 +253,24 @@ impl PeerDb {
                 return true;
             };
             if incoming_id == Some(owner) {
-                if !incoming.in_local_tailnet(local_tn) {
-                    let t_in = peer_tier(incoming);
-                    let has_better_local = self.peers.iter().any(|(&sid, sn)| {
-                        Some(sid) != incoming_id
-                            && !sn.unsigned_peer_api_only
-                            && sn.in_local_tailnet(local_tn)
-                            && ts_keys::is_canonical_x25519_public(&sn.node_key.to_bytes())
-                            && (sn.node_key == incoming.node_key
-                                || Self::node_cofactor(sn) == Some(cid))
-                            && peer_tier(sn) >= t_in
-                    });
-                    return !has_better_local;
-                }
-                return true;
+                let in_rank = (
+                    peer_tier(incoming),
+                    incoming.in_local_tailnet(local_tn),
+                    core::cmp::Reverse(incoming.stable_id.0.as_str()),
+                );
+                let displaced = self.peers.iter().any(|(&sid, sn)| {
+                    Some(sid) != incoming_id
+                        && !sn.unsigned_peer_api_only
+                        && ts_keys::is_canonical_x25519_public(&sn.node_key.to_bytes())
+                        && (sn.node_key == incoming.node_key
+                            || Self::node_cofactor(sn) == Some(cid))
+                        && (
+                            peer_tier(sn),
+                            sn.in_local_tailnet(local_tn),
+                            core::cmp::Reverse(sn.stable_id.0.as_str()),
+                        ) > in_rank
+                });
+                return !displaced;
             }
             if !self.is_node_owner(owner) {
                 return true;

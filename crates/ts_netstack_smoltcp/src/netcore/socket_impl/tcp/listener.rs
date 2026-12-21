@@ -461,7 +461,13 @@ impl Netstack {
             }
             core::net::IpAddr::V6(v6) => {
                 let s = v6.segments();
-                core::net::IpAddr::V6(core::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+                if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                    core::net::IpAddr::V6(v6)
+                } else {
+                    core::net::IpAddr::V6(core::net::Ipv6Addr::new(
+                        s[0], s[1], s[2], s[3], 0, 0, 0, 0,
+                    ))
+                }
             }
         }
     }
@@ -481,52 +487,67 @@ impl Netstack {
                 if total < backlog {
                     return;
                 }
-                // Partition strictly by phase: while any half-open SYN exists, shed only from
-                // `half_open_queue` by subnet fair-share so distributed /24 SYNs never abort
-                // established `accept_queue` sockets (`RT3 M-4`).
-                if ho_len > 0 {
-                    let mut src_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                    let mut src_oldest_ho: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                    for (idx, &(h, _)) in listener.half_open_queue.iter().enumerate() {
-                        if self.socket_matches::<tcp::Socket>(h)
-                            && let Some(ep) =
-                                self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
-                        {
-                            let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
-                            *src_counts.entry(bucket).or_default() += 1;
-                            src_oldest_ho.entry(bucket).or_insert(idx);
-                        }
+                // Balanced phase-aware shedding: shed over-share `half_open_queue` buckets first,
+                // then shed over-share `accept_queue` buckets so an `accept_queue` hog cannot starve
+                // unrelated half-open handshakes; fall back to `half_open_queue` when no source is
+                // over-share (protecting distributed established connections).
+                let mut ho_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                let mut acc_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                let mut all_buckets: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                let mut src_oldest_ho: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                let mut src_oldest_acc: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                for (idx, &(h, _)) in listener.half_open_queue.iter().enumerate() {
+                    if self.socket_matches::<tcp::Socket>(h)
+                        && let Some(ep) =
+                            self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
+                    {
+                        let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
+                        *ho_counts.entry(bucket).or_default() += 1;
+                        *all_buckets.entry(bucket).or_default() += 1;
+                        src_oldest_ho.entry(bucket).or_insert(idx);
                     }
-                    let fair_share = (ho_len / src_counts.len().max(1)).max(1);
-                    let picked = src_counts
+                }
+                for (idx, &h) in listener.accept_queue.iter().enumerate() {
+                    if self.socket_matches::<tcp::Socket>(h)
+                        && let Some(ep) =
+                            self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
+                    {
+                        let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
+                        *acc_counts.entry(bucket).or_default() += 1;
+                        *all_buckets.entry(bucket).or_default() += 1;
+                        src_oldest_acc.entry(bucket).or_insert(idx);
+                    }
+                }
+                let picked = if ho_len > 0 {
+                    let ho_fair_share = (ho_len / ho_counts.len().max(1)).max(1);
+                    let total_fair_share = (backlog / all_buckets.len().max(1)).max(1);
+                    ho_counts
                         .iter()
-                        .filter(|&(_, &cnt)| cnt > fair_share)
+                        .filter(|&(_, &cnt)| {
+                            cnt > ho_fair_share
+                                || (ho_counts.len() == 1 && ho_len > backlog / 2 && cnt == ho_len)
+                        })
                         .max_by_key(|&(_, &cnt)| cnt)
                         .and_then(|(bucket, _)| src_oldest_ho.get(bucket).copied())
-                        .map(|idx| (true, idx));
-                    (total, picked)
+                        .map(|idx| (true, idx))
+                        .or_else(|| {
+                            acc_counts
+                                .iter()
+                                .filter(|&(_, &cnt)| cnt > total_fair_share)
+                                .max_by_key(|&(_, &cnt)| cnt)
+                                .and_then(|(bucket, _)| src_oldest_acc.get(bucket).copied())
+                                .map(|idx| (false, idx))
+                        })
                 } else {
-                    let mut src_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                    let mut src_oldest_acc: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                    for (idx, &h) in listener.accept_queue.iter().enumerate() {
-                        if self.socket_matches::<tcp::Socket>(h)
-                            && let Some(ep) =
-                                self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
-                        {
-                            let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
-                            *src_counts.entry(bucket).or_default() += 1;
-                            src_oldest_acc.entry(bucket).or_insert(idx);
-                        }
-                    }
-                    let fair_share = (backlog / src_counts.len().max(1)).max(1);
-                    let picked = src_counts
+                    let fair_share = (backlog / acc_counts.len().max(1)).max(1);
+                    acc_counts
                         .iter()
                         .filter(|&(_, &cnt)| cnt > fair_share)
                         .max_by_key(|&(_, &cnt)| cnt)
                         .and_then(|(bucket, _)| src_oldest_acc.get(bucket).copied())
-                        .map(|idx| (false, idx));
-                    (total, picked)
-                }
+                        .map(|idx| (false, idx))
+                };
+                (total, picked)
             };
             let _ = total;
             let Some(listener) = self.tcp_listeners.get_mut(&handle) else {
@@ -576,148 +597,176 @@ impl Netstack {
                 return;
             }
 
-            let picked: Option<(ListenerHandle, SocketId)> = if ho_total > 0 {
-                let mut src_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                let mut src_oldest_ho: BTreeMap<IpAddr, (u64, ListenerHandle, SocketId)> =
-                    BTreeMap::new();
-                for (&lh, l) in &self.tcp_listeners {
-                    for &(h, seq) in &l.half_open_queue {
-                        if !self.socket_matches::<tcp::Socket>(h) {
-                            continue;
-                        }
-                        if let Some(ep) =
-                            self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
+            let mut ho_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+            let mut acc_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+            let mut all_buckets: BTreeMap<IpAddr, usize> = BTreeMap::new();
+            let mut src_oldest_ho: BTreeMap<IpAddr, (u64, ListenerHandle, SocketId)> =
+                BTreeMap::new();
+            let mut src_oldest_acc: BTreeMap<IpAddr, (ListenerHandle, SocketId)> = BTreeMap::new();
+            for (&lh, l) in &self.tcp_listeners {
+                for &(h, seq) in &l.half_open_queue {
+                    if !self.socket_matches::<tcp::Socket>(h) {
+                        continue;
+                    }
+                    if let Some(ep) = self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint() {
+                        let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
+                        *ho_counts.entry(bucket).or_default() += 1;
+                        *all_buckets.entry(bucket).or_default() += 1;
+                        if src_oldest_ho
+                            .get(&bucket)
+                            .is_none_or(|&(old_seq, _, _)| seq < old_seq)
                         {
-                            let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
-                            *src_counts.entry(bucket).or_default() += 1;
-                            if src_oldest_ho
-                                .get(&bucket)
-                                .is_none_or(|&(old_seq, _, _)| seq < old_seq)
-                            {
-                                src_oldest_ho.insert(bucket, (seq, lh, h));
-                            }
+                            src_oldest_ho.insert(bucket, (seq, lh, h));
                         }
                     }
                 }
-                let ho_fair_share = (ho_total / src_counts.len().max(1)).max(1);
-                let over_bucket = src_counts
-                    .iter()
-                    .filter(|&(_, &cnt)| cnt > ho_fair_share)
-                    .max_by_key(|&(b, &cnt)| {
-                        let oldest_seq = src_oldest_ho.get(b).map_or(u64::MAX, |&(seq, _, _)| seq);
-                        (cnt, core::cmp::Reverse(oldest_seq))
-                    })
-                    .map(|(&b, _)| b);
-                over_bucket
-                    .and_then(|b| src_oldest_ho.get(&b).copied())
-                    .and_then(|(_, lh, h)| {
-                        let l = self.tcp_listeners.get_mut(&lh)?;
-                        let pos = l.half_open_queue.iter().position(|&(sid, _)| sid == h)?;
-                        l.half_open_queue.remove(pos).map(|(sid, _)| (lh, sid))
-                    })
-            } else {
-                let mut src_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                let mut src_oldest_acc: BTreeMap<IpAddr, (ListenerHandle, SocketId)> =
-                    BTreeMap::new();
-                for (&lh, l) in &self.tcp_listeners {
-                    for &h in &l.accept_queue {
-                        if !self.socket_matches::<tcp::Socket>(h) {
-                            continue;
-                        }
-                        if let Some(ep) =
-                            self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint()
-                        {
-                            let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
-                            *src_counts.entry(bucket).or_default() += 1;
-                            src_oldest_acc.entry(bucket).or_insert((lh, h));
-                        }
+                for &h in &l.accept_queue {
+                    if !self.socket_matches::<tcp::Socket>(h) {
+                        continue;
+                    }
+                    if let Some(ep) = self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint() {
+                        let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
+                        *acc_counts.entry(bucket).or_default() += 1;
+                        *all_buckets.entry(bucket).or_default() += 1;
+                        src_oldest_acc.entry(bucket).or_insert((lh, h));
                     }
                 }
-                let fair_share = (global_cap / src_counts.len().max(1)).max(1);
-                let over_bucket = src_counts
-                    .iter()
-                    .filter(|&(_, &cnt)| cnt > fair_share)
-                    .max_by_key(|&(_, &cnt)| cnt)
-                    .map(|(&b, _)| b);
-                over_bucket
-                    .and_then(|b| src_oldest_acc.get(&b).copied())
-                    .and_then(|(lh, h)| {
-                        let l = self.tcp_listeners.get_mut(&lh)?;
-                        let pos = l.accept_queue.iter().position(|&sid| sid == h)?;
-                        l.accept_queue.remove(pos).map(|sid| (lh, sid))
-                    })
+            }
+
+            let picked: Option<(ListenerHandle, SocketId)> = {
+                let ho_pick = if ho_total > 0 {
+                    let ho_fair_share = (ho_total / ho_counts.len().max(1)).max(1);
+                    let over_ho = ho_counts
+                        .iter()
+                        .filter(|&(_, &cnt)| {
+                            cnt > ho_fair_share
+                                || (ho_counts.len() == 1
+                                    && ho_total > global_cap / 2
+                                    && cnt == ho_total)
+                        })
+                        .max_by_key(|&(b, &cnt)| {
+                            let oldest_seq =
+                                src_oldest_ho.get(b).map_or(u64::MAX, |&(seq, _, _)| seq);
+                            (cnt, core::cmp::Reverse(oldest_seq))
+                        })
+                        .map(|(&b, _)| b);
+                    over_ho
+                        .and_then(|b| src_oldest_ho.get(&b).copied())
+                        .and_then(|(_, lh, h)| {
+                            let l = self.tcp_listeners.get_mut(&lh)?;
+                            let pos = l.half_open_queue.iter().position(|&(sid, _)| sid == h)?;
+                            l.half_open_queue.remove(pos).map(|(sid, _)| (lh, sid))
+                        })
+                } else {
+                    None
+                };
+                ho_pick.or_else(|| {
+                    let total_fair_share = (global_cap / all_buckets.len().max(1)).max(1);
+                    let over_acc = acc_counts
+                        .iter()
+                        .filter(|&(_, &cnt)| {
+                            cnt > total_fair_share
+                                || (all_buckets.len() == 1 && ho_total == 0 && cnt > 0)
+                        })
+                        .max_by_key(|&(_, &cnt)| cnt)
+                        .map(|(&b, _)| b);
+                    over_acc
+                        .and_then(|b| src_oldest_acc.get(&b).copied())
+                        .and_then(|(lh, h)| {
+                            let l = self.tcp_listeners.get_mut(&lh)?;
+                            let pos = l.accept_queue.iter().position(|&sid| sid == h)?;
+                            l.accept_queue.remove(pos).map(|sid| (lh, sid))
+                        })
+                })
             };
 
             let victim = match picked {
                 Some((_, v)) => v,
-                None if ho_total > 0 => {
+                None => {
                     let active_ho_listeners = self
                         .tcp_listeners
                         .values()
                         .filter(|l| !l.half_open_queue.is_empty())
                         .count()
                         .max(1);
-                    let ho_fair_share = (ho_total / active_ho_listeners).max(1);
-                    let target_lh = self
+                    let active_listeners = self
                         .tcp_listeners
-                        .iter()
-                        .filter(|(_, l)| l.half_open_queue.len() > ho_fair_share)
-                        .filter_map(|(&lh, l)| l.half_open_queue.front().map(|&(_, seq)| (lh, seq)))
-                        .min_by_key(|&(_, seq)| seq)
-                        .map(|(lh, _)| lh)
-                        .or_else(|| {
+                        .values()
+                        .filter(|l| !l.half_open_queue.is_empty() || !l.accept_queue.is_empty())
+                        .count()
+                        .max(1);
+                    let ho_listener_share = (ho_total / active_ho_listeners).max(1);
+                    let total_listener_share = (global_cap / active_listeners).max(1);
+                    let over_ho_lh = (ho_total > 0)
+                        .then(|| {
                             self.tcp_listeners
                                 .iter()
+                                .filter(|(_, l)| l.half_open_queue.len() > ho_listener_share)
                                 .filter_map(|(&lh, l)| {
                                     l.half_open_queue.front().map(|&(_, seq)| (lh, seq))
                                 })
                                 .min_by_key(|&(_, seq)| seq)
                                 .map(|(lh, _)| lh)
-                        });
-                    let Some(lh) = target_lh else {
-                        return;
-                    };
-                    let Some((v, _)) = self
-                        .tcp_listeners
-                        .get_mut(&lh)
-                        .and_then(|l| l.half_open_queue.pop_front())
-                    else {
-                        return;
-                    };
-                    v
-                }
-                None => {
-                    let active_acc_listeners = self
-                        .tcp_listeners
-                        .values()
-                        .filter(|l| !l.accept_queue.is_empty())
-                        .count()
-                        .max(1);
-                    let acc_fair_share = (global_cap / active_acc_listeners).max(1);
-                    let target_lh = self
+                        })
+                        .flatten();
+                    if let Some(lh) = over_ho_lh {
+                        let Some((v, _)) = self
+                            .tcp_listeners
+                            .get_mut(&lh)
+                            .and_then(|l| l.half_open_queue.pop_front())
+                        else {
+                            return;
+                        };
+                        v
+                    } else if let Some(lh) = self
                         .tcp_listeners
                         .iter()
-                        .filter(|(_, l)| l.accept_queue.len() > acc_fair_share)
+                        .filter(|(_, l)| l.accept_queue.len() > total_listener_share)
                         .max_by_key(|(_, l)| l.accept_queue.len())
                         .map(|(&lh, _)| lh)
-                        .or_else(|| {
-                            self.tcp_listeners
-                                .iter()
-                                .filter(|(_, l)| !l.accept_queue.is_empty())
-                                .max_by_key(|(_, l)| l.accept_queue.len())
-                                .map(|(&lh, _)| lh)
-                        });
-                    let Some(lh) = target_lh else {
-                        return;
-                    };
-                    let Some(v) = self
+                    {
+                        let Some(v) = self
+                            .tcp_listeners
+                            .get_mut(&lh)
+                            .and_then(|l| l.accept_queue.pop_front())
+                        else {
+                            return;
+                        };
+                        v
+                    } else if let Some(lh) = self
                         .tcp_listeners
-                        .get_mut(&lh)
-                        .and_then(|l| l.accept_queue.pop_front())
-                    else {
-                        return;
-                    };
-                    v
+                        .iter()
+                        .filter_map(|(&lh, l)| l.half_open_queue.front().map(|&(_, seq)| (lh, seq)))
+                        .min_by_key(|&(_, seq)| seq)
+                        .map(|(lh, _)| lh)
+                    {
+                        let Some((v, _)) = self
+                            .tcp_listeners
+                            .get_mut(&lh)
+                            .and_then(|l| l.half_open_queue.pop_front())
+                        else {
+                            return;
+                        };
+                        v
+                    } else {
+                        let Some(lh) = self
+                            .tcp_listeners
+                            .iter()
+                            .filter(|(_, l)| !l.accept_queue.is_empty())
+                            .max_by_key(|(_, l)| l.accept_queue.len())
+                            .map(|(&lh, _)| lh)
+                        else {
+                            return;
+                        };
+                        let Some(v) = self
+                            .tcp_listeners
+                            .get_mut(&lh)
+                            .and_then(|l| l.accept_queue.pop_front())
+                        else {
+                            return;
+                        };
+                        v
+                    }
                 }
             };
 
@@ -1494,13 +1543,15 @@ mod tests {
                 .push_back(h);
             flood_acc.push(h);
         }
-        // Phase-ordered backlog (`RT3 M-4`): half-open SYNs are shed strictly before established
-        // `accept_queue` sockets, protecting `l_flood.accept_queue`.
+        // Balanced phase-aware shedding: `l_flood` holds 3 of 4 global slots in `accept_queue`
+        // (above listener fair share `4 / 2 = 2`) while `l_quiet` holds only 1 half-open handshake,
+        // so `l_flood.accept_queue[0]` is evicted instead of starving `l_quiet`.
         stack.enforce_global_unaccepted_backlog();
-        assert_eq!(stack.tcp_listeners[&l_quiet].half_open_queue.len(), 0);
-        assert_eq!(stack.tcp_listeners[&l_flood].accept_queue.len(), 3);
+        assert_eq!(stack.tcp_listeners[&l_quiet].half_open_queue.len(), 1);
+        assert_eq!(stack.tcp_listeners[&l_flood].accept_queue.len(), 2);
+        assert!(stack.aborted_tcp_reap.contains(&flood_acc[0]));
 
-        // When half_open_queue is empty, a 4th accept_queue entry sheds the oldest accept_queue item.
+        // A 4th accept_queue entry sheds `flood_acc[1]` while still protecting `l_quiet`'s sole SYN.
         let s4 = stack.new_tcp_socket();
         let h4 = stack.add_socket(s4);
         stack
@@ -1510,8 +1561,9 @@ mod tests {
             .accept_queue
             .push_back(h4);
         stack.enforce_global_unaccepted_backlog();
-        assert_eq!(stack.tcp_listeners[&l_flood].accept_queue.len(), 3);
-        assert!(stack.aborted_tcp_reap.contains(&flood_acc[0]));
+        assert_eq!(stack.tcp_listeners[&l_quiet].half_open_queue.len(), 1);
+        assert_eq!(stack.tcp_listeners[&l_flood].accept_queue.len(), 2);
+        assert!(stack.aborted_tcp_reap.contains(&flood_acc[1]));
 
         // Closed socket with no unread data in accept_queue is reclaimed by prune_reset_half_open.
         let mut dead = stack.new_tcp_socket();
@@ -1528,6 +1580,24 @@ mod tests {
         assert!(
             !stack.socket_set.iter().any(|(s, _)| s == dead_h.slot),
             "closed socket in accept_queue must be removed immediately"
+        );
+    }
+
+    #[test]
+    fn post_d4ccb32_ipv6_tailscale_ula_uses_128_buckets() {
+        let a: core::net::IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let b: core::net::IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+        assert_eq!(Netstack::tcp_backlog_src_bucket(a), a);
+        assert_eq!(Netstack::tcp_backlog_src_bucket(b), b);
+        assert_ne!(
+            Netstack::tcp_backlog_src_bucket(a),
+            Netstack::tcp_backlog_src_bucket(b)
+        );
+        let pub1: core::net::IpAddr = "2001:db8:1::1".parse().unwrap();
+        let pub2: core::net::IpAddr = "2001:db8:1::2".parse().unwrap();
+        assert_eq!(
+            Netstack::tcp_backlog_src_bucket(pub1),
+            Netstack::tcp_backlog_src_bucket(pub2)
         );
     }
 }

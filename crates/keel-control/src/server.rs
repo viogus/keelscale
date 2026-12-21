@@ -66,6 +66,9 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
+    let abs_path = crate::sys::absolutize_checked_path(path, "Noise key path")?;
+    let path = abs_path.as_path();
+
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure_safe_key_parent(path, false)?;

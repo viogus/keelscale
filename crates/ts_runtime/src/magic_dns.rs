@@ -631,13 +631,9 @@ impl OverlayRouteSnapshot {
             .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         let peers_loaded = view.peers.is_some();
         let self_owns_v4 = |v4: Ipv4Addr| -> bool {
-            let ip = IpAddr::V4(v4);
-            let pfx = ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4));
-            view.self_node.as_ref().is_some_and(|me| {
-                me.tailnet_address.ipv4.addr() == v4
-                    || me.is_self_address(&pfx)
-                    || me.service_addresses().contains(&ip)
-            })
+            view.self_node
+                .as_ref()
+                .is_some_and(|me| crate::node_owns_single_ip(me, IpAddr::V4(v4)))
         };
         if let Some(peers) = view.peers.as_ref() {
             let vip_owners = peers.vip_owners();
@@ -1559,7 +1555,7 @@ fn filter_exit_recursive_targets(
                 });
                 (!doh.bootstrap_v4.is_empty()).then_some(UpstreamTarget::Doh(doh))
             }
-            UpstreamTarget::Doh(doh) => Some(UpstreamTarget::Doh(doh)),
+            UpstreamTarget::Doh(_) => None,
             UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
                 let ip = *v4.ip();
                 (is_safe_exit_recursive_ip_v4(view, ip)

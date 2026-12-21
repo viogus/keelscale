@@ -142,21 +142,30 @@ keelscaled_daemon_running() {
     [ -d "$pdir" ] || continue
     p="${pdir##*/}"
     [ "$p" = "$$" ] && continue
-    [ ! -e "$pdir/status" ] && continue
-    [ -r "$pdir/status" ] || return 0
-    uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null || true)
+    if [ ! -r "$pdir/status" ]; then
+      [ -d "$pdir" ] && return 0
+      continue
+    fi
+    uid_line=$(awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); if(rc==0)print $2; exit} END{exit rc}' "$pdir/status" 2>/dev/null || true)
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
     if [ -z "$exe" ]; then
-      [ ! -e "$pdir/exe" ] && continue
+      [ -d "$pdir" ] || continue
+      if [ -L "$pdir/exe" ] && [ -r "$pdir/status" ] \
+          && ! grep -q '^VmSize:' "$pdir/status" 2>/dev/null \
+          && [ -r "$pdir/cmdline" ] && [ ! -s "$pdir/cmdline" ]; then
+        continue
+      fi
       return 0
     fi
     case "$exe" in
       */keelscaled|*/keelscaled\ \(deleted\)) ;;
       *) continue ;;
     esac
-    [ ! -e "$pdir/cmdline" ] && continue
-    [ -r "$pdir/cmdline" ] || return 0
+    if [ ! -r "$pdir/cmdline" ]; then
+      [ -d "$pdir" ] && return 0
+      continue
+    fi
     is_daemon=$(tr '\0' '\n' < "$pdir/cmdline" 2>/dev/null | awk '
       NR==1 {
         seen=1
@@ -256,7 +265,7 @@ cleanup_keel_net() {
     else
       if ! grep -q '"prefs"' "$state_dir/state.json" 2>/dev/null \
         || ! grep -q '"wg_port"' "$state_dir/state.json" 2>/dev/null \
-        || ! grep -Eq '\}[[:space:]]*$' "$state_dir/state.json" 2>/dev/null; then
+        || ! awk 'NF{last=$0} END{exit(last ~ /}[[:space:]]*$/ ? 0 : 1)}' "$state_dir/state.json" 2>/dev/null; then
         echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
         [ "$strict" = "1" ] && return 1 || return 0
       fi
@@ -335,8 +344,17 @@ wait_proc_gone() {
       if ! keelscaled_daemon_running && [ ! -e "/sys/class/net/$iface" ]; then
         return 0
       fi
-    elif ! pidof "$proc" >/dev/null 2>&1 && ! pgrep -x "$proc" >/dev/null 2>&1 && [ ! -e "/sys/class/net/$iface" ]; then
-      return 0
+    else
+      local proc_alive=0 _p
+      for _p in $(pidof "$proc" 2>/dev/null || true); do
+        if awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$_p/status" 2>/dev/null; then
+          proc_alive=1
+          break
+        fi
+      done
+      if [ "$proc_alive" = "0" ] && ! pgrep -u 0 -x "$proc" >/dev/null 2>&1 && [ ! -e "/sys/class/net/$iface" ]; then
+        return 0
+      fi
     fi
     i=$((i + 1))
     sleep 1

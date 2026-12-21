@@ -284,10 +284,10 @@ pub(crate) fn rollback_offline_standby(
     let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
     let prev_has_exit = standby_exit_host_routes(args, prev_prefs).is_some();
     match (&res, stuck) {
-        (Ok(()), _) => {
+        (Ok(()), false) => {
             reconcile_standby_dns(args, prev_has_exit.then_some(prev_prefs));
         }
-        (Err(_), true) => {
+        (Err(_), true) | (Ok(()), true) => {
             let dns_prefs = if prev_has_exit {
                 prev_prefs
             } else {
@@ -299,6 +299,11 @@ pub(crate) fn rollback_offline_standby(
                 true,
                 prev_prefs.accept_dns || attempted_prefs.accept_dns,
             );
+            if res.is_ok() && !prev_has_exit {
+                return Err(
+                    "exit-node kill-switch remained active after standby rollback".to_string(),
+                );
+            }
         }
         (Err(_), false) => {
             reconcile_standby_dns(args, None);

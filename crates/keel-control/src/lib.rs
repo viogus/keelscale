@@ -133,7 +133,8 @@ pub fn sync_authorized_keys_file(
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    ensure_safe_key_parent(out_path, true)?;
+    let abs_out = ensure_safe_key_parent(out_path, true)?;
+    let out_path = abs_out.as_path();
     if let Ok(meta) = fs::symlink_metadata(out_path)
         && meta.file_type().is_symlink()
     {

@@ -62,6 +62,11 @@ use tokio::sync::Semaphore;
 const MAX_PORTS: usize = 1024;
 /// Maximum active fallback ports attributed to a single source IP (`[M-10]`).
 const MAX_PORTS_PER_SRC: usize = 256;
+/// Maximum unvalidated (`last_accepted_flows == 0`) fallback ports globally and per source.
+const MAX_UNVALIDATED_PORTS: usize = 256;
+const MAX_UNVALIDATED_PORTS_PER_SRC: usize = 64;
+/// Maximum concurrent in-flight fallback TCP flows per source bucket.
+const MAX_INFLIGHT_PER_SRC: usize = 256;
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it is
 /// reaped (its task aborted and the port freed so a later packet can re-trigger it).
@@ -250,6 +255,8 @@ async fn run_observer(
         let g = arc.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&g.global_inflight)
     };
+    let per_src_inflight: Arc<Mutex<HashMap<Ipv4Addr, usize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<Ipv4Addr, usize> = HashMap::new();
@@ -277,6 +284,19 @@ async fn run_observer(
                     tracing::warn!(%port, %src_ip, "fallback-tcp: per-source port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
+                let (unval_total, unval_src) = ports.values().fold((0usize, 0usize), |(tot, src), e| {
+                    if e.last_accepted_flows == 0 {
+                        (tot + 1, src + usize::from(e.owner_src == src_bucket))
+                    } else {
+                        (tot, src)
+                    }
+                });
+                if unval_total >= MAX_UNVALIDATED_PORTS
+                    || unval_src >= MAX_UNVALIDATED_PORTS_PER_SRC
+                {
+                    tracing::warn!(%port, %src_ip, unval_total, unval_src, "fallback-tcp: unvalidated port cap reached");
+                    continue;
+                }
                 // Cold path only: skip ports an explicit listener already owns so a fallback
                 // listener never competes with a real one. Read-only registry query.
                 match channel.bound_tcp_ports().await {
@@ -287,9 +307,18 @@ async fn run_observer(
                         continue;
                     }
                 }
+                let (unval_total2, unval_src2) = ports.values().fold((0usize, 0usize), |(tot, src), e| {
+                    if e.last_accepted_flows == 0 {
+                        (tot + 1, src + usize::from(e.owner_src == src_bucket))
+                    } else {
+                        (tot, src)
+                    }
+                });
                 if ports.contains_key(&port)
                     || ports.len() >= MAX_PORTS
                     || src_counts.get(&src_bucket).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC
+                    || unval_total2 >= MAX_UNVALIDATED_PORTS
+                    || unval_src2 >= MAX_UNVALIDATED_PORTS_PER_SRC
                 {
                     continue;
                 }
@@ -303,14 +332,22 @@ async fn run_observer(
                 let channel = channel.clone();
                 let exit_tx = exit_tx.clone();
                 let global_inflight = global_inflight.clone();
+                let per_src_inflight = per_src_inflight.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
                 let task_live = Arc::clone(&live_flows);
                 let accepted_flows = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let task_accepted = Arc::clone(&accepted_flows);
                 let handle = tokio::spawn(async move {
-                    if let Err(e) =
-                        run_port(channel, port, inner, global_inflight, task_live, task_accepted)
-                            .await
+                    if let Err(e) = run_port(
+                        channel,
+                        port,
+                        inner,
+                        global_inflight,
+                        per_src_inflight,
+                        task_live,
+                        task_accepted,
+                    )
+                    .await
                     {
                         tracing::warn!(%port, error = %e, "fallback-tcp listener exited");
                     }
@@ -383,9 +420,26 @@ async fn run_port(
     port: u16,
     inner: Arc<Mutex<Inner>>,
     global_inflight: Arc<Semaphore>,
+    per_src_inflight: Arc<Mutex<HashMap<Ipv4Addr, usize>>>,
     live_flows: Arc<AtomicUsize>,
     accepted_flows: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(), netstack::netcore::Error> {
+    struct SrcInflightGuard {
+        map: Arc<Mutex<HashMap<Ipv4Addr, usize>>>,
+        bucket: Ipv4Addr,
+    }
+    impl Drop for SrcInflightGuard {
+        fn drop(&mut self) {
+            let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cnt) = m.get_mut(&self.bucket) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    m.remove(&self.bucket);
+                }
+            }
+        }
+    }
+
     let listen_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
     tracing::debug!(%port, "fallback-tcp listener accepting");
@@ -409,6 +463,31 @@ async fn run_port(
                 peer = %overlay.remote_addr(),
                 "fallback-tcp drop: at max global in-flight flows"
             );
+            continue;
+        };
+        let src_bucket = match overlay.remote_addr().ip().to_canonical() {
+            core::net::IpAddr::V4(v4) => fallback_src_bucket(v4),
+            core::net::IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        };
+        let src_guard = {
+            let mut m = per_src_inflight.lock().unwrap_or_else(|e| e.into_inner());
+            let cnt = m.entry(src_bucket).or_insert(0);
+            if *cnt >= MAX_INFLIGHT_PER_SRC {
+                tracing::warn!(
+                    %port,
+                    peer = %overlay.remote_addr(),
+                    "fallback-tcp drop: per-source in-flight cap reached ({MAX_INFLIGHT_PER_SRC})"
+                );
+                None
+            } else {
+                *cnt += 1;
+                Some(SrcInflightGuard {
+                    map: Arc::clone(&per_src_inflight),
+                    bucket: src_bucket,
+                })
+            }
+        };
+        let Some(src_guard) = src_guard else {
             continue;
         };
 
@@ -435,6 +514,7 @@ async fn run_port(
                 tokio::spawn(async move {
                     let _permit = permit; // released when the handler future completes
                     let _global_permit = global_permit;
+                    let _src_guard = src_guard;
                     let _live_guard = guard;
                     conn_handler(overlay).await;
                 });

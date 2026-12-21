@@ -1423,17 +1423,17 @@ impl Message<Arc<PeerState>> for Multiderp {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
-        // Prune observed routes for peers that left the netmap, so a departed/reassigned peer can't
-        // pin a stale region forever (bounds the map to the live peer set). Done before swapping the
-        // db so the retain reads the incoming snapshot.
+        // Swap `peer_db` before retaining `observed_routes` so concurrent region readers cannot
+        // validate a departed peer against the stale db and re-insert it after `retain`.
+        {
+            let mut db = poisoned_write(&self.peer_db);
+            *db = Some(msg.peers.clone());
+        }
         poisoned_write(&self.observed_routes).retain(|peer_id, _| {
             msg.peers.get(peer_id).is_some_and(|(id, node)| {
                 !node.expired && !node.unsigned_peer_api_only && msg.peers.is_tunnel_peer_owner(id)
             })
         });
-
-        let mut db = poisoned_write(&self.peer_db);
-        *db = Some(msg.peers.clone());
     }
 }
 

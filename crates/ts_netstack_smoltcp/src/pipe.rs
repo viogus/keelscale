@@ -545,6 +545,7 @@ impl smoltcp::phy::Device for WakingPipeDev {
         } else {
             let buf = self.pipe.rx.rx.try_recv().ok()?;
             release(&self.pipe.rx.budget, buf.len());
+            self.pipe.rx.remote_waker.wake();
             buf
         };
 

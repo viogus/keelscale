@@ -86,9 +86,9 @@ impl IpProto {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::Deserialize;
-
-        let v = Option::<alloc::vec::Vec<Self>>::deserialize(deser)?.unwrap_or_default();
+        let v =
+            crate::wire::bounded_opt_vec::<D, Self, { crate::wire::MAX_FILTER_IP_PROTOS }>(deser)?
+                .unwrap_or_default();
 
         if v.is_empty() {
             Ok(Self::NULL_DEFAULTS.to_vec())

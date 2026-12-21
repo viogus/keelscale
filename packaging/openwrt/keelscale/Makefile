@@ -78,9 +78,11 @@ for _d in /etc/keelscale /var/run/keelscale; do
   mkdir -p -m 0700 "$$_d" || exit 1
   [ -d "$$_d" ] && [ ! -L "$$_d" ] && chmod 0700 "$$_d" || exit 1
 done
-if pidof tailscaled >/dev/null 2>&1; then
-  exit 0
-fi
+for _p in $$(pidof tailscaled 2>/dev/null || true); do
+  if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
+    exit 0
+  fi
+done
 if [ -f /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; then
   if [ -x /etc/init.d/tailscale ]; then
     /etc/init.d/tailscale disable 2>/dev/null || true
@@ -108,11 +110,26 @@ if [ -x /etc/init.d/keelscaled ]; then
   /etc/init.d/keelscaled disable 2>/dev/null || true
 fi
 _i=0
-while pidof keelscaled >/dev/null 2>&1 && [ "$$_i" -lt 15 ]; do
+while [ "$$_i" -lt 15 ]; do
+  _ka=0
+  for _p in $$(pidof keelscaled 2>/dev/null || true); do
+    if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
+      _ka=1
+      break
+    fi
+  done
+  [ "$$_ka" = "1" ] || break
   sleep 1
   _i=$$((_i + 1))
 done
-if [ -x /usr/local/bin/keelscaled ] && ! pidof tailscaled >/dev/null 2>&1 && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
+_ts=0
+for _p in $$(pidof tailscaled 2>/dev/null || true); do
+  if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
+    _ts=1
+    break
+  fi
+done
+if [ -x /usr/local/bin/keelscaled ] && [ "$$_ts" = "0" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
   /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
 fi
 exit 0

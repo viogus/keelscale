@@ -1096,7 +1096,14 @@ impl ControlRunner {
         let cooldown_active = self
             .reauth_cooldown_until
             .is_some_and(|until| Instant::now() < until);
-        let has_usable_auth_key = self.has_reauth_key && !self.reauth_exhausted && !cooldown_active;
+        let interactive_login_active = matches!(
+            &*self.params.state_tx.borrow(),
+            crate::DeviceState::NeedsLogin(_)
+        );
+        let has_usable_auth_key = self.has_reauth_key
+            && !self.reauth_exhausted
+            && !cooldown_active
+            && !interactive_login_active;
         let action = expiry_action(
             key_expired,
             has_usable_auth_key,
@@ -1306,15 +1313,18 @@ pub(crate) fn apply_reauth_abort_to_state(state_tx: &watch::Sender<crate::Device
 }
 
 /// Apply the `DeviceState` produced by [`reauth_circuit_step`] without clobbering an active
-/// [`DeviceState::NeedsLogin`] URL when `next` is bare [`DeviceState::Expired`].
+/// [`DeviceState::NeedsLogin`] URL when `next` is [`DeviceState::Expired`] or
+/// [`DeviceState::Reauthenticating`].
 pub(crate) fn apply_reauth_step_to_state(
     state_tx: &watch::Sender<crate::DeviceState>,
     next: &crate::DeviceState,
 ) -> bool {
     state_tx.send_if_modified(|s| {
         if *s == *next
-            || (*next == crate::DeviceState::Expired
-                && matches!(*s, crate::DeviceState::NeedsLogin(_)))
+            || (matches!(
+                *next,
+                crate::DeviceState::Expired | crate::DeviceState::Reauthenticating
+            ) && matches!(*s, crate::DeviceState::NeedsLogin(_)))
         {
             false
         } else {
@@ -1554,7 +1564,7 @@ async fn replay_cached_netmap(
     {
         tracing::warn!(error = %e, "publishing persisted ControlTime watermark");
     }
-    let Some(update) = cache
+    let Some(mut update) = cache
         .load_state_update_for_url(&params.config.server_url)
         .await
     else {
@@ -1567,19 +1577,47 @@ async fn replay_cached_netmap(
         tracing::warn!("skipping cached netmap replay without self node");
         return (floor, None);
     };
+    let pre_epoch = check_now < ts_control::flag_expired_peers_epoch();
     let n_bytes = n.node_key.to_bytes();
     let valid = !n.expired
         && !n.unsigned_peer_api_only
         && ts_keys::is_canonical_x25519_public(&n_bytes)
         && ts_keys::x25519_keys_share_cofactor(&n_bytes, &active_bytes)
-        && !n.node_key_expiry.is_some_and(|exp| {
-            check_now < ts_control::flag_expired_peers_epoch() || exp <= check_now
-        });
+        && !n
+            .node_key_expiry
+            .is_some_and(|exp| pre_epoch || exp <= check_now);
     if !valid {
         tracing::warn!(
             "skipping cached netmap replay due to expired, unsigned, or mismatched self node"
         );
         return (floor, None);
+    }
+    if pre_epoch {
+        // Without a trusted post-epoch clock, never admit cached peers carrying finite key expiry
+        // (even when the self node is tagged with `KeyExpiry: null`).
+        match update.peer_update.as_mut() {
+            Some(ts_control::PeerUpdate::Full(peers)) => {
+                let before = peers.len();
+                peers.retain(|p| p.node_key_expiry.is_none());
+                if peers.len() < before {
+                    tracing::warn!(
+                        dropped = before - peers.len(),
+                        "dropping cached peers with finite key expiry on pre-epoch clock"
+                    );
+                }
+            }
+            Some(ts_control::PeerUpdate::Delta { upsert, .. }) => {
+                let before = upsert.len();
+                upsert.retain(|p| p.node_key_expiry.is_none());
+                if upsert.len() < before {
+                    tracing::warn!(
+                        dropped = before - upsert.len(),
+                        "dropping cached delta peers with finite key expiry on pre-epoch clock"
+                    );
+                }
+            }
+            None => {}
+        }
     }
     let cached_self = n.clone();
     let peers = match update.peer_update.as_ref() {
@@ -1675,13 +1713,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     let node_bytes = node.node_key.to_bytes();
                     let wire_matches_active = ts_keys::is_canonical_x25519_public(&node_bytes)
                         && ts_keys::x25519_keys_share_cofactor(&node_bytes, &active_nk.to_bytes());
-                    let boot_matches_active = self.boot_expired_key.is_some_and(|bk| {
-                        ts_keys::x25519_keys_share_cofactor(&bk.to_bytes(), &active_nk.to_bytes())
-                    });
                     let expiry_cleared = wire_matches_active
-                        && self.wire_self_node.as_ref().is_some_and(|prev| {
-                            prev.expired || prev.node_key_expiry.is_some() || boot_matches_active
-                        })
+                        && self
+                            .wire_self_node
+                            .as_ref()
+                            .is_some_and(|prev| prev.expired || prev.node_key_expiry.is_some())
                         && !node.expired
                         && node.node_key_expiry.is_none();
                     let wire_node = node.clone();
@@ -2038,6 +2074,8 @@ impl Message<RetryExpiredReauthAfterCooldown> for ControlRunner {
         let in_reauth = matches!(
             *self.params.state_tx.borrow(),
             crate::DeviceState::Reauthenticating
+                | crate::DeviceState::NeedsLogin(_)
+                | crate::DeviceState::Failed(_)
         );
         if !in_reauth && let Some(node) = node {
             let prev_eff_expired = self.self_node.borrow().as_ref().is_some_and(|n| n.expired);

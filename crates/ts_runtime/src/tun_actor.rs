@@ -95,6 +95,7 @@ pub struct TunActor {
     host_guard: Option<HostGuard>,
 
     /// Active `peerapi::serve_host` listener `(bind_ip, abort_handle)`, rebound if `self_v4` rotates.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     peerapi_task: Option<(Ipv4Addr, tokio::task::AbortHandle)>,
 
     /// Tasks pumping packets between the device and the dataplane. Dropped AFTER `host_guard` so
@@ -160,6 +161,7 @@ pub struct TunActor {
     applied_self_v4: Option<watch::Sender<Vec<Ipv4Addr>>>,
     /// Serializes `peerapi::serve_host` socket binds so an aborted predecessor task always drops
     /// its `TcpListener` before a rapid `A -> B -> A` rebind calls `TcpListener::bind`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     peerapi_bind_lock: Arc<tokio::sync::Mutex<()>>,
     /// Reports fatal TUN bring-up or host-route programming errors to `Runtime::tun_error()` and `Status::health`.
     tun_error_tx: watch::Sender<Option<String>>,
@@ -1013,7 +1015,9 @@ impl Actor for TunActor {
             channel,
             live_filter_rx,
             applied_self_v4: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             peerapi_task: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             peerapi_bind_lock: Arc::new(tokio::sync::Mutex::new(())),
             tun_error_tx,
             tun_dns_warning_tx,
@@ -1340,6 +1344,21 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Lazy handle to the forwarder overlay `Channel` used by MagicDNS forwarding (and by
         // the lazily-started DNS-over-TCP service netstack on first quad-100 TCP/53 packet).
         let dns_channel = self.channel.clone();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let peerapi_in_datapath = self.env.peerapi_port.map(|port| {
+            (
+                port,
+                up.clone(),
+                self_v4_rx.clone(),
+                self.dns_view.subscribe(),
+                self.live_filter_rx.clone(),
+                self.channel.clone(),
+                device_config.mtu.get(),
+                self.env.forward_exit_egress,
+                self.env.exit_host_resolver(),
+                self.env.exit_proxy.clone(),
+            )
+        });
         self._joinset.spawn(up_pump(
             dev_up,
             up,
@@ -1349,10 +1368,15 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             self_v4_rx,
         ));
 
-        // DOWN: dataplane -> device.
+        // DOWN: dataplane -> device (diverting PeerAPI TCP into an in-datapath netstack on
+        // platforms without OS TUN interface pinning).
         let dev_down = device.clone();
         let mut down = down;
         self._joinset.spawn(async move {
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let mut peerapi_tasks: JoinSet<()> = JoinSet::new();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let mut peerapi_tx: Option<netstack::WakingPipeSender> = None;
             const MAX_DOWN_COALESCED_PKTS: usize = 128;
             const IDLE_TRIM_AFTER: std::time::Duration = ts_packet::pool::POOL_IDLE_TRIM;
             let mut idle_wait: Option<std::time::Duration> = None;
@@ -1391,6 +1415,65 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                     match down.try_recv() {
                         Ok(more) => bufs.extend(more),
                         Err(_) => break,
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                if let Some((
+                    port,
+                    ref up_for_peerapi,
+                    ref self_v4_rx,
+                    ref view_rx,
+                    ref filter_rx,
+                    ref fwd_ch,
+                    mtu,
+                    fwd_exit,
+                    host_res,
+                    ref exit_proxy,
+                )) = peerapi_in_datapath
+                {
+                    let allowed = self_v4_rx.borrow().clone();
+                    let mut to_tun = Vec::with_capacity(bufs.len());
+                    for pkt in bufs {
+                        if is_ipv4_tun_peerapi_tcp(pkt.as_ref(), &allowed, port) {
+                            let tx = match &peerapi_tx {
+                                Some(tx) => tx,
+                                None => {
+                                    let (up_tx, mut down_rx) = spawn_tun_peerapi_netstack(
+                                        &mut peerapi_tasks,
+                                        mtu,
+                                        port,
+                                        self_v4_rx.clone(),
+                                        view_rx.clone(),
+                                        filter_rx.clone(),
+                                        fwd_ch.clone(),
+                                        fwd_exit,
+                                        host_res,
+                                        exit_proxy.clone(),
+                                    )
+                                    .await;
+                                    let up_reply = up_for_peerapi.clone();
+                                    peerapi_tasks.spawn(async move {
+                                        while let Some(buf) = down_rx.recv_async().await {
+                                            if up_reply
+                                                .send(vec![ts_packet::PacketMut::from(&buf[..])])
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    peerapi_tx.insert(up_tx)
+                                }
+                            };
+                            let _ = tx.try_send(pkt.as_ref());
+                        } else {
+                            to_tun.push(pkt);
+                        }
+                    }
+                    bufs = to_tun;
+                    if bufs.is_empty() {
+                        idle_wait = Some(IDLE_TRIM_AFTER);
+                        continue;
                     }
                 }
                 if let Err(e) = dev_down.send(bufs).await {
@@ -1593,6 +1676,7 @@ fn spawn_linux_tamper_watcher(
 pub(crate) struct ApplyRoutesNow;
 
 impl TunActor {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_peerapi_host(&mut self, bind_ip: Ipv4Addr) {
         let Some(port) = self.env.peerapi_port else {
             return;
@@ -1637,6 +1721,9 @@ impl TunActor {
         });
         self.peerapi_task = Some((bind_ip, abort_handle));
     }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn ensure_peerapi_host(&mut self, _bind_ip: Ipv4Addr) {}
 
     /// Synchronize `applied_self_v4` (`up_pump` source filter) and `peerapi::serve_host` with the
     /// ground-truth IPv4 address(es) currently active on the OS TUN interface (including when a

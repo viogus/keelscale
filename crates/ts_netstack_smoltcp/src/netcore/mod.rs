@@ -1005,7 +1005,6 @@ impl Netstack {
 
         let mut remaining = budget.unwrap_or(usize::MAX);
         let mut exhausted = false;
-        let mut tcp_accept_dirty = false;
         loop {
             if remaining == 0 {
                 exhausted = true;
@@ -1019,9 +1018,6 @@ impl Netstack {
                     polled_successfully = true;
                 }
                 Poll::Pending => {
-                    if tcp_accept_dirty {
-                        self.pump_tcp_accept();
-                    }
                     // If we get a pending now but we have already polled successfully, don't return
                     // pending (we need to report that we made progress).
                     return if polled_successfully {
@@ -1046,10 +1042,10 @@ impl Netstack {
                 PollIngressSingleResult::SocketStateChanged => {
                     processed = true;
                     changed = true;
-                    tcp_accept_dirty = true;
-                    if self.pending_tcp_closes.len() >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD {
+                    if !self.tcp_listeners.is_empty() {
                         self.pump_tcp_accept();
-                        tcp_accept_dirty = false;
+                    }
+                    if self.pending_tcp_closes.len() >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD {
                         self.reap_closed_pending_tcp();
                     }
                     tracing::trace!("socket state changed");
@@ -1057,9 +1053,6 @@ impl Netstack {
             }
         }
 
-        if tcp_accept_dirty {
-            self.pump_tcp_accept();
-        }
         if changed {
             // TODO(npry): need to validate through more thorough inspection of smoltcp
             //  source, but I don't _think_ the below comment is true: since receive()

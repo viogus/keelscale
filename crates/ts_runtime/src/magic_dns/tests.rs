@@ -4370,3 +4370,33 @@ fn post_35f8b10_expired_self_node_does_not_resolve_in_dns_view() {
     v.cfg.search_domains = vec!["home.ts.net".to_owned()];
     assert_eq!(v.resolve_addr("selfhost", true), None);
 }
+
+#[test]
+fn post_d4ccb32_empty_bootstrap_doh_does_not_shadow_exit_doh() {
+    let exit_doh: SocketAddr = "100.64.0.9:100".parse().unwrap();
+    let hostname_doh = DohUpstream {
+        url: Arc::from("https://dns.example.invalid/dns-query"),
+        host: Arc::from("dns.example.invalid"),
+        host_header: Arc::from("dns.example.invalid"),
+        port: 443,
+        path_and_query: Arc::from("/dns-query"),
+        bootstrap_v4: vec![],
+    };
+    let mut v = DnsView {
+        accept_dns: true,
+        exit_node_configured: true,
+        exit_doh: Some(exit_doh),
+        ..Default::default()
+    };
+    v.cfg.resolvers = vec![ts_control::DnsResolver {
+        transport: ts_control::ResolverTransport::Doh(
+            ts_control::DohEndpoint::parse("https://dns.example.invalid/dns-query", &[]).unwrap(),
+        ),
+        use_with_exit_node: true,
+    }];
+    assert_eq!(
+        filter_exit_recursive_targets(&v, vec![UpstreamTarget::Doh(hostname_doh)], false),
+        vec![]
+    );
+    assert_eq!(recursive_plan(&v, vec![]), RecursivePlan::Doh(exit_doh));
+}

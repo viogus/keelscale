@@ -482,6 +482,58 @@ pub(crate) async fn recv_from(
 
 /// Async single-datagram receive on a `connect()`ed socket extracting `(len, local_ip)` without
 /// requiring the kernel to populate `msg_name`, falling back to `local_addr()` when no cmsg
+/// Synchronous non-blocking connected-socket receive returning `(bytes, cmsg_info, cmsg_truncated)`
+/// without requiring the kernel to populate `msg_name`.
+pub(crate) fn try_recv_connected_cmsg(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, CmsgInfo, bool)> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+    {
+        use std::os::fd::AsRawFd;
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut cmsg_buf = AlignedCmsgBuf::default();
+        // SAFETY: zeroed `msghdr` avoids platform private padding fields.
+        let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
+        hdr.msg_iov = &raw mut iov;
+        hdr.msg_iovlen = 1 as _;
+        hdr.msg_control = cmsg_buf.buf.as_mut_ptr().cast();
+        hdr.msg_controllen = core::mem::size_of_val(&cmsg_buf.buf) as _;
+        // SAFETY: all pointers inside `hdr` refer to live buffers for this syscall.
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut hdr, libc::MSG_DONTWAIT) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let truncated = (hdr.msg_flags & libc::MSG_CTRUNC) != 0;
+        // SAFETY: `hdr` was just filled by `recvmsg` using `cmsg_buf`.
+        let info = unsafe { parse_cmsg_info(&hdr) };
+        Ok(((n as usize).min(buf.len()), info, truncated))
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
+    {
+        let n = sock.try_recv(buf)?;
+        Ok((n.min(buf.len()), CmsgInfo::default(), false))
+    }
+}
+
+/// Async connected-socket receive returning `(bytes, cmsg_info, cmsg_truncated)` without requiring
+/// `msg_name`.
+#[cfg_attr(any(target_vendor = "apple", target_os = "linux"), allow(dead_code))]
+pub(crate) async fn recv_connected_cmsg(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, CmsgInfo, bool)> {
+    sock.async_io(tokio::io::Interest::READABLE, || {
+        try_recv_connected_cmsg(sock, buf)
+    })
+    .await
+}
+
+/// Receive on a connected socket while preserving packet-info `local_ip` without requiring
+/// `msg_name`, falling back to the kernel-pinned `local_addr()` only when no ancillary control
 /// truncation occurred.
 pub(crate) async fn recv_connected(
     sock: &UdpSocket,
@@ -489,32 +541,7 @@ pub(crate) async fn recv_connected(
 ) -> io::Result<(usize, Option<IpAddr>)> {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     {
-        use std::os::fd::AsRawFd;
-        let (n, info, truncated) = sock
-            .async_io(tokio::io::Interest::READABLE, || {
-                let mut iov = libc::iovec {
-                    iov_base: buf.as_mut_ptr().cast(),
-                    iov_len: buf.len(),
-                };
-                let mut cmsg_buf = AlignedCmsgBuf::default();
-                // SAFETY: zeroed `msghdr` avoids platform private padding fields.
-                let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
-                hdr.msg_iov = &raw mut iov;
-                hdr.msg_iovlen = 1 as _;
-                hdr.msg_control = cmsg_buf.buf.as_mut_ptr().cast();
-                hdr.msg_controllen = core::mem::size_of_val(&cmsg_buf.buf) as _;
-                // SAFETY: all pointers inside `hdr` refer to live buffers for this syscall.
-                let n =
-                    unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut hdr, libc::MSG_DONTWAIT) };
-                if n < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let truncated = (hdr.msg_flags & libc::MSG_CTRUNC) != 0;
-                // SAFETY: `hdr` was just filled by `recvmsg` using `cmsg_buf`.
-                let info = unsafe { parse_cmsg_info(&hdr) };
-                Ok(((n as usize).min(buf.len()), info, truncated))
-            })
-            .await?;
+        let (n, info, truncated) = recv_connected_cmsg(sock, buf).await?;
         let local_ip = info.local_ip.or_else(|| {
             if truncated {
                 return None;

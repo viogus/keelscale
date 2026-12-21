@@ -1090,7 +1090,7 @@ if [ "$QUICK" = "0" ]; then
     }
     PID=""
     for p in $(pidof keelscaled 2>/dev/null || true); do
-      awk '/^Uid:/{exit ($2 == 0 ? 0 : 1)}' "/proc/$p/status" 2>/dev/null || continue
+      awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null || continue
       cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
       case "$cmdline" in
         (/usr/local/bin/keelscaled\ --*|/usr/local/bin/keelscaled\ |/usr/local/bin/keelscaled)
@@ -1525,9 +1525,9 @@ EOF
         echo "$1"
         exit 0
       }
-      if pidof derper >/dev/null 2>&1; then
-        fail_derp "legacy_go_derper"
-      fi
+      for p in $(pidof derper 2>/dev/null || true); do
+        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null && fail_derp "legacy_go_derper"
+      done
       case "$INIT_SYS" in
         systemd) systemctl is-active --quiet "$SERVICE" 2>/dev/null || fail_derp "svc_inactive" ;;
         openrc)  rc-service "$SERVICE" status >/dev/null 2>&1 || fail_derp "svc_inactive" ;;
@@ -1536,7 +1536,7 @@ EOF
       DPID=""
       DCOUNT=0
       for p in $(pidof keel-derper 2>/dev/null || true); do
-        awk '/^Uid:/{exit ($2 == 0 ? 0 : 1)}' "/proc/$p/status" 2>/dev/null || continue
+        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null || continue
         cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
         case "$cmdline" in
           (/usr/local/bin/keel-derper\ *|keel-derper\ *)

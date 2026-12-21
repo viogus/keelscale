@@ -168,7 +168,7 @@ impl MagicSock {
                         }
                         m.send_udp_bytes.add(total_bytes as i64);
                         if self.connected_sockets {
-                            self.note_shared_sent(addr, total_bytes, &sock);
+                            self.note_shared_sent(addr, total_bytes, &sock, local_ip);
                         }
                     }
                     rest = &pkts[sent..];
@@ -305,11 +305,9 @@ impl MagicSock {
                     if is_wg {
                         let canon_from = canonical_socket_addr(from);
                         let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
-                        if self.silent_disco.load(Ordering::Relaxed) {
-                            dgram
-                                .data
-                                .set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
-                        }
+                        dgram
+                            .data
+                            .set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
                         let activity = (from_disco, canon_from, canonical_rx_ip);
                         if deferred_activity != Some(activity)
                             && let Some((prev_peer, prev_from, prev_ip)) =
@@ -664,6 +662,7 @@ impl MagicSock {
             data: mut buf,
             from,
             local_ip,
+            cmsg_truncated: _,
         }: crate::receive_batch::Datagram,
         last_peer: &mut Option<(SocketAddr, DiscoPublicKey)>,
         deferred_activity: Option<&mut Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>>,
@@ -821,7 +820,7 @@ impl MagicSock {
                 }
             }
 
-            if self.silent_disco.load(Ordering::Relaxed) && is_wg {
+            if is_wg {
                 buf.set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
             }
             let m = crate::metrics::metrics();
@@ -922,18 +921,21 @@ impl MagicSock {
                 }
                 let m = crate::metrics::metrics();
                 if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+                    let path_owner = lock(&self.paths)
+                        .inactive_owner_key(&sender)
+                        .unwrap_or(sender);
                     if self.has_seen_derp_disco_nonce(sender, rx_nonce)
-                        || !self.allow_derp_peer_signal(sender, 0)
+                        || !self.allow_derp_peer_signal(path_owner, 0)
                         || self.record_derp_disco_nonce(sender, rx_nonce)
                     {
                         return RelayedDisco::Consumed;
                     }
                     m.disco_call_me_maybe_recv.inc();
-                    self.add_call_me_maybe_endpoints(sender, endpoints);
+                    self.add_call_me_maybe_endpoints(path_owner, endpoints);
                     // Force an immediate ping of every candidate, bypassing the 5s discovery floor,
                     // subject to the per-peer token bucket (`burst = 6`, `1/sec` sustained) checked
                     // above before committing the nonce or mutating candidate tables (`[M-03]`).
-                    if let Err(e) = self.send_pings_to_peer_now(&sender).await {
+                    if let Err(e) = self.send_pings_to_owner_now(&path_owner, &sender).await {
                         tracing::debug!(error = %e, "relayed call-me-maybe immediate ping failed");
                     }
                 } else {
@@ -955,8 +957,11 @@ impl MagicSock {
                         .inc();
                     return RelayedDisco::Consumed;
                 }
+                let path_owner = lock(&self.paths)
+                    .inactive_owner_key(&sender)
+                    .unwrap_or(sender);
                 if self.has_seen_derp_disco_nonce(sender, rx_nonce)
-                    || !self.allow_derp_peer_signal(sender, 1)
+                    || !self.allow_derp_peer_signal(path_owner, 1)
                     || self.record_derp_disco_nonce(sender, rx_nonce)
                 {
                     return RelayedDisco::Consumed;

@@ -163,7 +163,62 @@ pub(crate) async fn serve(
             return;
         }
     };
-    tracing::debug!(%addr, "peerapi server accepting");
+    let overlay_channel = OverlayChannel::Ready(channel);
+    serve_on_netstack(
+        listener,
+        overlay_channel,
+        port,
+        view_rx,
+        filter_rx,
+        forward_exit_egress,
+        host_resolver,
+        exit_proxy,
+    )
+    .await;
+}
+
+/// Serve peerAPI over a pre-bound in-datapath TUN service netstack (`listener`), routing
+/// outbound DNS/DoH lookups through `forward_channel` (`OverlayChannel::Lazy`) so platforms
+/// without OS TUN interface pinning (e.g., FreeBSD) never expose an unpinned host TCP socket.
+#[cfg(feature = "tun")]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_tun_netstack(
+    listener: netstack::netsock::TcpListener,
+    forward_channel: crate::forwarder_actor::LazyForwarderChannel,
+    port: u16,
+    view_rx: watch::Receiver<Arc<DnsView>>,
+    filter_rx: LiveFilterRx,
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+    exit_proxy: Option<ts_forwarder::ProxyConfig>,
+) {
+    let overlay_channel = OverlayChannel::Lazy(forward_channel);
+    serve_on_netstack(
+        listener,
+        overlay_channel,
+        port,
+        view_rx,
+        filter_rx,
+        forward_exit_egress,
+        host_resolver,
+        exit_proxy,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_on_netstack(
+    listener: netstack::netsock::TcpListener,
+    overlay_channel: OverlayChannel,
+    port: u16,
+    view_rx: watch::Receiver<Arc<DnsView>>,
+    filter_rx: LiveFilterRx,
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+    exit_proxy: Option<ts_forwarder::ProxyConfig>,
+) {
+    tracing::debug!(%port, "peerapi server accepting");
 
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT));
     let per_peer = PeerConnTracker::new();
@@ -196,7 +251,7 @@ pub(crate) async fn serve(
             continue;
         };
 
-        let channel = OverlayChannel::Ready(channel.clone());
+        let channel = overlay_channel.clone();
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
         let exit_proxy = exit_proxy.clone();
@@ -267,23 +322,25 @@ pub(crate) async fn serve_host(
                 SocketAddr::V6(_) => sock.bind_device_by_index_v6(Some(idx))?,
             }
         }
-        #[cfg(target_os = "freebsd")]
-        if let Some(tun) = tun_name.as_deref()
-            && ts_host_net::interface_index(tun).is_none()
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
+            let _ = tun_name;
             return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("peerapi host listener TUN interface '{tun}' not found"),
+                std::io::ErrorKind::Unsupported,
+                "peerapi host listener requires OS TUN interface pinning (SO_BINDTODEVICE/IP_BOUND_IF)",
             ));
         }
         sock.bind(&bind_addr.into())?;
         sock.listen(128)?;
         tokio::net::TcpListener::from_std(sock.into())
     })();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-    let bind_res = {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let bind_res: std::io::Result<tokio::net::TcpListener> = {
         let _ = &tun_name;
-        tokio::net::TcpListener::bind(bind_addr).await
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "peerapi host listener requires OS TUN interface pinning (SO_BINDTODEVICE/IP_BOUND_IF)",
+        ))
     };
     let listener = match bind_res {
         Ok(l) => l,

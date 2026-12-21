@@ -25,7 +25,7 @@
 //! from its address although the connected socket has received nothing for [`SILENT_REVERT`]
 //! (it was opened on a local address the peer no longer reaches).
 
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 use std::{
     collections::HashMap,
     sync::{
@@ -194,7 +194,18 @@ impl ConnectedSockets {
     /// connected socket on `shared`'s local address once `addr` has crossed the threshold. Call it
     /// only after a send succeeded, and only while `shared` is the published socket. Must be
     /// called from within a Tokio runtime.
+    #[cfg(test)]
     pub(crate) fn note_sent(&mut self, addr: SocketAddr, len: usize, shared: &UdpSocket) {
+        self.note_sent_with_local_ip(addr, len, shared, None);
+    }
+
+    pub(crate) fn note_sent_with_local_ip(
+        &mut self,
+        addr: SocketAddr,
+        len: usize,
+        shared: &UdpSocket,
+        expected_local_ip: Option<IpAddr>,
+    ) {
         if !self.settings.connected_sockets {
             return;
         }
@@ -209,9 +220,9 @@ impl ConnectedSockets {
         if *sent < CONNECT_AFTER_BYTES || !self.make_room() {
             return;
         }
-        let opened = shared
-            .local_addr()
-            .and_then(|local| open(local, addr, self.settings.dont_fragment).map(|s| (s, local)));
+        let opened = shared.local_addr().and_then(|local| {
+            open(local, addr, self.settings.dont_fragment, expected_local_ip).map(|s| (s, local))
+        });
         match opened {
             Ok((sock, local)) => {
                 let sock = Arc::new(sock);
@@ -375,10 +386,33 @@ impl Drop for ConnectedSockets {
 }
 
 /// Bind a reuse-port socket to the shared socket's `local` address and connect it to `remote`.
-fn open(local: SocketAddr, remote: SocketAddr, dont_fragment: bool) -> std::io::Result<UdpSocket> {
+fn open(
+    local: SocketAddr,
+    remote: SocketAddr,
+    dont_fragment: bool,
+    expected_local_ip: Option<IpAddr>,
+) -> std::io::Result<UdpSocket> {
     let s = reuse_port_socket(local)?;
     let mapped_remote = crate::pktinfo::map_dst_for_socket(remote, local.is_ipv6());
     s.connect(&mapped_remote.into())?;
+    if let Some(want) = expected_local_ip {
+        let actual = s
+            .local_addr()?
+            .as_socket()
+            .map(|a| a.ip().to_canonical())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "connected socket missing local_addr",
+                )
+            })?;
+        if actual != want.to_canonical() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("connected socket local_ip {actual} != expected {want}"),
+            ));
+        }
+    }
     if dont_fragment && local.is_ipv4() && remote.is_ipv4() {
         set_dont_fragment(&s)?;
     }
@@ -470,13 +504,22 @@ fn spawn_pump(
         } else {
             vec![0u8; PUMP_BUF]
         };
+        let fallback_lip = sock
+            .local_addr()
+            .ok()
+            .map(|a| a.ip().to_canonical())
+            .filter(|&ip| crate::pktinfo::usable_local_ip(ip));
         let mut turns = 0;
         loop {
             let received = if let Some(receiver) = receiver.as_mut() {
-                receiver
-                    .recv(&sock, Some(remote))
-                    .await
-                    .map(crate::receive_batch::Received::Batch)
+                receiver.recv(&sock, Some(remote)).await.map(|mut batch| {
+                    for d in &mut batch {
+                        if d.local_ip.is_none() && !d.cmsg_truncated {
+                            d.local_ip = fallback_lip;
+                        }
+                    }
+                    crate::receive_batch::Received::Batch(batch)
+                })
             } else {
                 crate::pktinfo::recv_connected(&sock, &mut buf)
                     .await

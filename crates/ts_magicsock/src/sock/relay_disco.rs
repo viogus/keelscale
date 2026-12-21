@@ -1576,16 +1576,59 @@ impl MagicSock {
                 }
                 // Learn this source under the peer's active path owner (when `sender` is registered
                 // as an `inactive_disco` slot) so Inbound::Ping never spawns a duplicate `by_active`
-                // entry (`RT2 M-2`).
+                // entry (`RT2 M-2`). If another peer already owns `canon_from`, record the
+                // candidate without overwriting `addr_to_disco` until return-routability is proven.
                 let path_owner = lock(&self.paths)
                     .inactive_owner_key(&sender)
                     .unwrap_or(sender);
-                self.add_peer_endpoints(path_owner, [from]);
                 let canon_from = canonical_socket_addr(from);
-                let contested = matches!(
+                let pre_contested = matches!(
                     lock(&self.addr_to_disco).get(&canon_from).copied(),
                     Some(other) if other != path_owner
                 );
+                if pre_contested {
+                    if self.is_learnable_candidate(&canon_from) {
+                        let _owners = lock(&self.endpoint_owners);
+                        let mut paths = lock(&self.paths);
+                        let evicted = self
+                            .peer_paths_entry(&mut paths, path_owner)
+                            .add_inbound_ping_candidates_at([canon_from], Instant::now())
+                            .evicted;
+                        paths.sync_peer_candidates(path_owner);
+                        drop(paths);
+                        self.record_path_cofactor(path_owner);
+                        if !evicted.is_empty() {
+                            let fallback_owners =
+                                self.find_fallback_owners(&evicted, Some(&path_owner));
+                            let mut a2d = lock(&self.addr_to_disco);
+                            let mut released = Vec::with_capacity(evicted.len());
+                            for ep in &evicted {
+                                if a2d.get(ep) == Some(&path_owner) {
+                                    if let Some(&fb) = fallback_owners.get(ep) {
+                                        a2d.insert(*ep, fb);
+                                    } else {
+                                        a2d.remove(ep);
+                                        released.push(*ep);
+                                    }
+                                }
+                            }
+                            drop(a2d);
+                            if !released.is_empty() {
+                                let mut connected = lock(&self.connected);
+                                for ep in released {
+                                    connected.remove(ep);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.add_peer_endpoints(path_owner, [from]);
+                }
+                let contested = pre_contested
+                    || matches!(
+                        lock(&self.addr_to_disco).get(&canon_from).copied(),
+                        Some(other) if other != path_owner
+                    );
                 if let Some(ip) = local_ip {
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&path_owner) {
@@ -1763,14 +1806,14 @@ impl MagicSock {
                                 .get(&sender)
                                 .and_then(|pp| {
                                     pp.best_addr(now)
-                                        .filter(|&b| pp.has_verified_or_netmap_candidate(b))
+                                        .filter(|&b| pp.has_return_verified_candidate(b))
                                         .map(|b| (sender, b))
                                 })
                                 .or_else(|| {
                                     paths.inactive_owner_key(&sender).and_then(|active| {
                                         let pp = paths.get(&active)?;
                                         pp.best_addr(now)
-                                            .filter(|&b| pp.has_verified_or_netmap_candidate(b))
+                                            .filter(|&b| pp.has_return_verified_candidate(b))
                                             .map(|b| (active, b))
                                     })
                                 });
@@ -1797,9 +1840,9 @@ impl MagicSock {
                         {
                             let from_matches = canonical_socket_addr(from) == confirmed_ep;
                             let paths = lock(&self.paths);
-                            let owner_verified = paths.get(&owner).is_some_and(|pp| {
-                                pp.has_verified_or_netmap_candidate(confirmed_ep)
-                            });
+                            let owner_verified = paths
+                                .get(&owner)
+                                .is_some_and(|pp| pp.has_return_verified_candidate(confirmed_ep));
                             let other_holds = paths
                                 .candidate_owners_for(&confirmed_ep)
                                 .is_some_and(|owners| {
@@ -1883,16 +1926,32 @@ impl MagicSock {
             return;
         }
         let canonical_from = canonical_socket_addr(from);
+        let now = Instant::now();
         let mut paths = lock(&self.paths);
+        let mut any_stored = false;
+        let extra_owners: Vec<DiscoPublicKey> = paths
+            .candidate_owners_for(&canonical_from)
+            .filter(|owners| owners.len() > 1)
+            .map(|owners| owners.iter().copied().filter(|o| o != peer).collect())
+            .unwrap_or_default();
         if let Some(pp) = paths.get_mut(peer) {
             let had_before = pp.has_pending_udp_rx();
-            let stored =
-                pp.record_pending_udp_rx_with_local_ip(canonical_from, local_ip, Instant::now());
+            let stored = pp.record_pending_udp_rx_with_local_ip(canonical_from, local_ip, now);
             let has_after = pp.has_pending_udp_rx();
             paths.note_pending_udp_rx_delta(had_before, has_after);
-            if stored {
-                self.has_pending_udp_rx.store(true, Ordering::Release);
+            any_stored |= stored;
+        }
+        for other in extra_owners {
+            if let Some(pp) = paths.get_mut(&other) {
+                let had_before = pp.has_pending_udp_rx();
+                let stored = pp.record_pending_udp_rx_with_local_ip(canonical_from, local_ip, now);
+                let has_after = pp.has_pending_udp_rx();
+                paths.note_pending_udp_rx_delta(had_before, has_after);
+                any_stored |= stored;
             }
+        }
+        if any_stored {
+            self.has_pending_udp_rx.store(true, Ordering::Release);
         }
     }
 

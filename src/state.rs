@@ -1274,6 +1274,23 @@ pub fn migrate_from_tailscaled_state_with_hostname(
     force: bool,
     hostname_override: Option<&str>,
 ) -> Result<MigratedSummary, String> {
+    let abs_src = absolutize_checked_path(src, "Go tailscaled state path")?;
+    let abs_dst = absolutize_checked_path(dst, "keelscale destination state path")?;
+    let src = abs_src.as_path();
+    let dst = abs_dst.as_path();
+    #[cfg(unix)]
+    {
+        let src_parent = match src.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("/"),
+        };
+        check_no_symlink_ancestors(src_parent)?;
+        let dst_parent = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("/"),
+        };
+        check_no_symlink_ancestors(dst_parent)?;
+    }
     match fs::symlink_metadata(dst) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {

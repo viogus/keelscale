@@ -458,4 +458,14 @@ mod test {
 
         test_roundtrip(TEST_DST_PORTS, expected)
     }
+
+    #[test]
+    fn post_d4ccb32_network_rule_ip_proto_bounded() {
+        let protos = alloc::vec![6u8; crate::wire::MAX_FILTER_IP_PROTOS + 1];
+        let json = alloc::format!(
+            r#"{{"SrcIPs":["100.64.0.1"],"IPProto":{},"DstPorts":[]}}"#,
+            serde_json::to_string(&protos).unwrap()
+        );
+        assert!(serde_json::from_str::<NetworkRule<'_>>(&json).is_err());
+    }
 }

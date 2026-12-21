@@ -7,9 +7,11 @@ for _d in /etc/keelscale /var/run/keelscale; do
   mkdir -p -m 0700 "$_d" || exit 1
   [ -d "$_d" ] && [ ! -L "$_d" ] && chmod 0700 "$_d" || exit 1
 done
-if pidof tailscaled >/dev/null 2>&1; then
-  exit 0
-fi
+for _p in $(pidof tailscaled 2>/dev/null || true); do
+  if awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$_p/status" 2>/dev/null; then
+    exit 0
+  fi
+done
 if [ -f /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; then
   if [ -x /etc/init.d/tailscale ]; then
     /etc/init.d/tailscale disable 2>/dev/null || true

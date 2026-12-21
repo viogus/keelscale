@@ -251,9 +251,9 @@ pub struct ExpiryManager {
     local_expired_evict: BTreeSet<(u64, [u8; 32])>,
     next_latch_gen: u64,
 
-    /// Cofactors previously accepted as live (non-expired), bounded LRU with first-seen
-    /// timestamp so churn cannot permanently freeze admission (`Dual 1A M-3`, `RT1 M-2`).
-    previously_live_seq: HashMap<[u8; 32], (u64, std::time::Instant)>,
+    /// Cofactors previously accepted as live (non-expired), bounded LRU storing finalized
+    /// dwell status (`dwelt: bool`) so absent 1-frame keys never age into Tier 2 (`post-d4ccb32`).
+    previously_live_seq: HashMap<[u8; 32], (u64, bool)>,
     previously_live_lru: BTreeMap<u64, [u8; 32]>,
     next_live_seq: u64,
     /// Currently-live peers indexed by `StableId` and cofactor so untouched peers stay protected
@@ -370,6 +370,12 @@ impl ExpiryManager {
             && self.wire_expired_broken_queued.insert(broken)
         {
             self.wire_expired_broken_order.push_back(broken);
+        }
+    }
+
+    fn remove_local_expired_key(&mut self, cid: &[u8; 32]) {
+        if let Some((_, _, lgen)) = self.local_expired_keys.remove(cid) {
+            self.local_expired_evict.remove(&(lgen, *cid));
         }
     }
 
@@ -534,7 +540,7 @@ impl ExpiryManager {
     }
 
     fn clear_active_live_peer(&mut self, id: &StableId) {
-        let Some((cid, _, seq)) = self.active_live_peers.remove(id) else {
+        let Some((cid, first_seen, seq)) = self.active_live_peers.remove(id) else {
             return;
         };
         self.active_live_lru.remove(&seq);
@@ -544,18 +550,23 @@ impl ExpiryManager {
                 self.active_live_cofactors.remove(&cid);
             }
         }
+        let dwelt =
+            std::time::Instant::now().saturating_duration_since(first_seen) >= LIVE_DWELL_PROTECT;
+        if dwelt {
+            self.record_previously_live(cid, true);
+        }
     }
 
-    fn record_previously_live(&mut self, cid: [u8; 32], mono_now: std::time::Instant) {
+    fn record_previously_live(&mut self, cid: [u8; 32], dwelt: bool) {
         self.next_live_seq = self.next_live_seq.wrapping_add(1).max(1);
         let seq = self.next_live_seq;
-        let first_seen = if let Some((old_seq, old_first)) = self.previously_live_seq.remove(&cid) {
+        let eff_dwelt = if let Some((old_seq, old_dwelt)) = self.previously_live_seq.remove(&cid) {
             self.previously_live_lru.remove(&old_seq);
-            old_first.min(mono_now)
+            old_dwelt || dwelt
         } else {
-            mono_now
+            dwelt
         };
-        self.previously_live_seq.insert(cid, (seq, first_seen));
+        self.previously_live_seq.insert(cid, (seq, eff_dwelt));
         self.previously_live_lru.insert(seq, cid);
         while self.previously_live_seq.len() > MAX_PREVIOUSLY_EXPIRED_PEERS {
             let Some((_, oldest_cid)) = self.previously_live_lru.pop_first() else {
@@ -566,18 +577,18 @@ impl ExpiryManager {
     }
 
     fn live_tier_for(&self, cid: &[u8; 32], mono_now: std::time::Instant) -> u8 {
-        let earliest = match (
-            self.active_live_cofactors.get(cid).map(|&(_, t)| t),
-            self.previously_live_seq.get(cid).map(|&(_, t)| t),
-        ) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => return 0,
-        };
-        if mono_now.saturating_duration_since(earliest) >= LIVE_DWELL_PROTECT {
-            2
-        } else {
+        if let Some(&(_, active_first)) = self.active_live_cofactors.get(cid)
+            && mono_now.saturating_duration_since(active_first) >= LIVE_DWELL_PROTECT
+        {
+            return 2;
+        }
+        if let Some(&(_, dwelt)) = self.previously_live_seq.get(cid) {
+            return if dwelt { 2 } else { 1 };
+        }
+        if self.active_live_cofactors.contains_key(cid) {
             1
+        } else {
+            0
         }
     }
 
@@ -1589,7 +1600,7 @@ impl ExpiryManager {
                 }
                 if is_wire_node && let Some(cid) = peer_cofactor_id {
                     let mono_now = std::time::Instant::now();
-                    self.record_previously_live(cid, mono_now);
+                    self.record_previously_live(cid, false);
                     self.note_active_live_peer(&peer.stable_id, cid, mono_now);
                 }
                 return None;
@@ -1730,13 +1741,16 @@ impl ExpiryManager {
                         };
                     if extended {
                         if let Some(cid) = pristine_cid {
-                            self.local_expired_keys.remove(&cid);
+                            let was_dwelt = self
+                                .protected_expired_cofactors
+                                .get(&cid)
+                                .is_some_and(|&(t, _)| t >= 2)
+                                || self.previously_live_seq.get(&cid).is_some_and(|&(_, d)| d);
+                            self.remove_local_expired_key(&cid);
                             self.remove_protected_cofactor(&cid);
                             let mono_now = std::time::Instant::now();
-                            let ext_first =
-                                mono_now.checked_sub(LIVE_DWELL_PROTECT).unwrap_or(mono_now);
-                            self.record_previously_live(cid, ext_first);
-                            self.note_active_live_peer(&peer.stable_id, cid, ext_first);
+                            self.record_previously_live(cid, was_dwelt);
+                            self.note_active_live_peer(&peer.stable_id, cid, mono_now);
                         }
                         let pristine = self
                             .remove_pristine(&peer.stable_id)
@@ -1811,12 +1825,16 @@ impl ExpiryManager {
                         (None, _) => false,
                     };
                 if extended {
-                    self.local_expired_keys.remove(&cid);
+                    let was_dwelt = self
+                        .protected_expired_cofactors
+                        .get(&cid)
+                        .is_some_and(|&(t, _)| t >= 2)
+                        || self.previously_live_seq.get(&cid).is_some_and(|&(_, d)| d);
+                    self.remove_local_expired_key(&cid);
                     self.remove_protected_cofactor(&cid);
                     let mono_now = std::time::Instant::now();
-                    let ext_first = mono_now.checked_sub(LIVE_DWELL_PROTECT).unwrap_or(mono_now);
-                    self.record_previously_live(cid, ext_first);
-                    self.note_active_live_peer(&peer.stable_id, cid, ext_first);
+                    self.record_previously_live(cid, was_dwelt);
+                    self.note_active_live_peer(&peer.stable_id, cid, mono_now);
                 } else {
                     if !self.previously_expired.contains_key(&peer.stable_id) {
                         self.upsert_pristine(
@@ -1855,7 +1873,7 @@ impl ExpiryManager {
             if !peer.expired {
                 if let Some(cid) = peer_cofactor_id {
                     let mono_now = std::time::Instant::now();
-                    self.record_previously_live(cid, mono_now);
+                    self.record_previously_live(cid, false);
                     self.note_active_live_peer(&peer.stable_id, cid, mono_now);
                 }
                 return None;

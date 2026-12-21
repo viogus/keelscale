@@ -148,21 +148,26 @@ mod reauth_bridge_tests {
             &tx,
             &DeviceState::Expired
         ));
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
+        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u.clone()));
 
-        assert!(super::super::apply_reauth_step_to_state(
+        assert!(!super::super::apply_reauth_step_to_state(
             &tx,
             &DeviceState::Reauthenticating
         ));
-        assert_eq!(*rx.borrow(), DeviceState::Reauthenticating);
+        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
 
-        let u2 = url("https://login.example/k-old-2");
-        tx.send_replace(DeviceState::NeedsLogin(u2));
         assert!(super::super::apply_reauth_step_to_state(
             &tx,
             &DeviceState::Running
         ));
         assert_eq!(*rx.borrow(), DeviceState::Running);
+
+        tx.send_replace(DeviceState::Expired);
+        assert!(super::super::apply_reauth_step_to_state(
+            &tx,
+            &DeviceState::Reauthenticating
+        ));
+        assert_eq!(*rx.borrow(), DeviceState::Reauthenticating);
     }
 }
 
@@ -2304,5 +2309,22 @@ mod h01_m04_control_clock_tests {
             "unanchored clock must never clear boot_expired_key even when local wall clock looks post-epoch"
         );
         assert_eq!(boot_exp, Some(self_n.node_key));
+    }
+
+    #[test]
+    fn post_d4ccb32_needs_login_protected_against_reauthenticating() {
+        let login = crate::DeviceState::NeedsLogin(
+            url::Url::parse("https://example.invalid/login").unwrap(),
+        );
+        let (tx, rx) = tokio::sync::watch::channel(login.clone());
+        assert!(!crate::control_runner::apply_reauth_step_to_state(
+            &tx,
+            &crate::DeviceState::Expired
+        ));
+        assert!(!crate::control_runner::apply_reauth_step_to_state(
+            &tx,
+            &crate::DeviceState::Reauthenticating
+        ));
+        assert_eq!(*rx.borrow(), login);
     }
 }

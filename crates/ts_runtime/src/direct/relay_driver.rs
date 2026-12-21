@@ -163,13 +163,11 @@ pub(super) fn revalidate_relay_server_sessions(
 
 fn self_usable_ips(node: &ts_control::Node) -> Vec<IpAddr> {
     let mut out = Vec::with_capacity(2);
-    let v4 = IpAddr::V4(node.tailnet_address.ipv4.addr());
-    if !v4.is_unspecified() {
-        out.push(v4);
+    if ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4) {
+        out.push(IpAddr::V4(node.tailnet_address.ipv4.addr()));
     }
-    let v6 = IpAddr::V6(node.tailnet_address.ipv6.addr());
-    if !v6.is_unspecified() {
-        out.push(v6);
+    if ts_control::is_valid_self_v6_prefix(node.tailnet_address.ipv6) {
+        out.push(IpAddr::V6(node.tailnet_address.ipv6.addr()));
     }
     out
 }

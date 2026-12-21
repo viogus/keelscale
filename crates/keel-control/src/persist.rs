@@ -151,6 +151,9 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
+    let abs_path = crate::sys::absolutize_checked_path(path, "control state path")?;
+    let path = abs_path.as_path();
+
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure_safe_key_parent(path, false)?;
@@ -253,7 +256,8 @@ pub fn save_persisted_state(path: &Path, state: &PersistedControlState) -> Resul
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    ensure_safe_key_parent(path, true)?;
+    let abs_path = ensure_safe_key_parent(path, true)?;
+    let path = abs_path.as_path();
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {

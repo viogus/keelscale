@@ -949,9 +949,9 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
         elif k == "datahash":
             datahash = v
     expected_ctrl_shas = {
-        ".post-install": {"c68c9b85c41aaa86b931f8f2e417e141ed2e114c2827a5eccb575478fbfa03b8"},
-        ".post-upgrade": {"2aff1831ff36cfdd4f77c846be3c041ca9ed9a954d46effff66c6e22898fcf79"},
-        ".pre-deinstall": {"11a473224b2811ca43d8c249743521656d8ef6399f7cc54377351b1f3438f291"},
+        ".post-install": {"7d3b6f421dc23aa74dd3d350c08bb80e2cab5e412390946d6b521381ff354606"},
+        ".post-upgrade": {"eb3eaaf4960ac1ebe129c5848a125904551292dd16f28a3104dd2ec958f709b3"},
+        ".pre-deinstall": {"3747f59ce55935cc1d9293412035604ab79935e78c1132c8ffcc6074ee785ab9"},
     }
     for cname, ok_shas in expected_ctrl_shas.items():
         csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
@@ -1059,7 +1059,7 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
             seen_files.add(norm)
             if norm == "etc/uci-defaults/99-keelscale":
                 uci_sha = hashlib.sha256(body).hexdigest()
-                if uci_sha != "fa97a04349aed912fd37443d74d32d901bf6d7a09adb1c59db20c8bf4f06f409":
+                if uci_sha != "2d677aa6a88190ac1f99f598f28de5504a252f68269fb4ebee56d7dd81b023d8":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
             if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
                 raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")
@@ -1342,7 +1342,12 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
       /etc/init.d/tailscale disable 2>/dev/null || true
     fi
     j=0
-    while pidof tailscaled >/dev/null 2>&1; do
+    while :; do
+      _ts=0
+      for _p in \$(pidof tailscaled 2>/dev/null || true); do
+        awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$_p/status\" 2>/dev/null && { _ts=1; break; }
+      done
+      [ \"\$_ts\" = \"1\" ] || break
       [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
       j=\$((j + 1))
       sleep 1
@@ -1444,7 +1449,12 @@ else
       systemctl stop tailscaled.service 2>/dev/null || true
       systemctl disable tailscaled.service 2>/dev/null || true
       j=0
-      while pidof tailscaled >/dev/null 2>&1; do
+      while :; do
+        _ts=0
+        for _p in \$(pidof tailscaled 2>/dev/null || true); do
+          awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$_p/status\" 2>/dev/null && { _ts=1; break; }
+        done
+        [ \"\$_ts\" = \"1\" ] || break
         [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
         j=\$((j + 1))
         sleep 1
@@ -1462,7 +1472,7 @@ else
         fi
       fi
       j=0
-      while pgrep -x tailscaled >/dev/null 2>&1; do
+      while pgrep -u 0 -x tailscaled >/dev/null 2>&1; do
         [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
         j=\$((j + 1))
         sleep 1
@@ -1489,7 +1499,12 @@ else
         fi
       done
       j=0
-      while pidof tailscaled >/dev/null 2>&1; do
+      while :; do
+        _ts=0
+        for _p in \$(pidof tailscaled 2>/dev/null || true); do
+          awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$_p/status\" 2>/dev/null && { _ts=1; break; }
+        done
+        [ \"\$_ts\" = \"1\" ] || break
         [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
         j=\$((j + 1))
         sleep 1

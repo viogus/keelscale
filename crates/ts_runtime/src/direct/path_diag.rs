@@ -172,9 +172,11 @@ impl Message<InspectPeerPath> for DirectManager {
 
         let relay_server_names: Vec<(DiscoPublicKey, String, Option<u32>)> = db
             .peers()
-            .values()
-            .filter(|p| !p.expired && !p.unsigned_peer_api_only)
-            .filter_map(|p| {
+            .iter()
+            .filter(|(id, p)| {
+                !p.expired && !p.unsigned_peer_api_only && db.is_tunnel_peer_owner(**id)
+            })
+            .filter_map(|(_, p)| {
                 Some((
                     p.disco_key?,
                     p.hostname.clone(),

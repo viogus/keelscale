@@ -22,6 +22,7 @@ pub(crate) struct Datagram {
     pub(crate) data: ts_packet::PacketMut,
     pub(crate) from: SocketAddr,
     pub(crate) local_ip: Option<IpAddr>,
+    pub(crate) cmsg_truncated: bool,
 }
 
 impl Datagram {
@@ -34,6 +35,21 @@ impl Datagram {
             data,
             from,
             local_ip,
+            cmsg_truncated: false,
+        }
+    }
+
+    pub(crate) fn new_with_trunc(
+        data: ts_packet::PacketMut,
+        from: SocketAddr,
+        local_ip: Option<IpAddr>,
+        cmsg_truncated: bool,
+    ) -> Self {
+        Self {
+            data,
+            from,
+            local_ip,
+            cmsg_truncated,
         }
     }
 
@@ -235,6 +251,7 @@ struct ParsedMeta {
     from: SocketAddr,
     local_ip: Option<IpAddr>,
     gro_stride: Option<u16>,
+    cmsg_truncated: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -368,17 +385,28 @@ impl Receiver {
             if self.fallback_buf.len() < BUFFER_LEN {
                 self.fallback_buf.resize(BUFFER_LEN, 0);
             }
-            let (n, peer, info) =
-                crate::pktinfo::recv_from_info(socket, &mut self.fallback_buf).await?;
-            let (from, local_ip) = match remote {
-                Some(r) => (r, None),
-                None => (peer, info.local_ip),
+            let dgram = match remote {
+                Some(r) => {
+                    let (n, info, truncated) =
+                        crate::pktinfo::recv_connected_cmsg(socket, &mut self.fallback_buf).await?;
+                    Datagram::new_with_trunc(
+                        ts_packet::PacketMut::from(&self.fallback_buf[..n]),
+                        r,
+                        info.local_ip,
+                        truncated,
+                    )
+                }
+                None => {
+                    let (n, peer, info) =
+                        crate::pktinfo::recv_from_info(socket, &mut self.fallback_buf).await?;
+                    Datagram::new(
+                        ts_packet::PacketMut::from(&self.fallback_buf[..n]),
+                        peer,
+                        info.local_ip,
+                    )
+                }
             };
-            Ok(vec![Datagram::new(
-                ts_packet::PacketMut::from(&self.fallback_buf[..n]),
-                from,
-                local_ip,
-            )])
+            Ok(vec![dgram])
         }
     }
 
@@ -512,19 +540,30 @@ mod sys {
         remote: Option<SocketAddr>,
         out: &mut Vec<Datagram>,
     ) -> io::Result<()> {
-        let (n, peer, info) = crate::pktinfo::try_recv_from_info(socket, buffer)?;
-        let (from, local_ip) = match remote {
-            Some(r) => (r, None),
-            None => (peer, info.local_ip),
+        let (n, from, info, cmsg_truncated) = match remote {
+            Some(r) => {
+                let (n, info, trunc) = crate::pktinfo::try_recv_connected_cmsg(socket, buffer)?;
+                (n, r, info, trunc)
+            }
+            None => {
+                let (n, peer, info) = crate::pktinfo::try_recv_from_info(socket, buffer)?;
+                (n, peer, info, false)
+            }
         };
+        let before = out.len();
         push_received_slice(
             &buffer[..n],
             info.gro_stride,
             from,
-            local_ip,
+            info.local_ip,
             scratch_bufs,
             out,
         );
+        if cmsg_truncated {
+            for d in &mut out[before..] {
+                d.cmsg_truncated = true;
+            }
+        }
         Ok(())
     }
 
@@ -602,8 +641,14 @@ mod sys {
                 && len > stride
             {
                 if stride <= INPLACE_COPY_THRESHOLD {
+                    let before = out.len();
                     let tight = BytesMut::from(raw);
                     split_datagram_bytes(tight, meta.gro_stride, meta.from, meta.local_ip, out);
+                    if meta.cmsg_truncated {
+                        for d in &mut out[before..] {
+                            d.cmsg_truncated = true;
+                        }
+                    }
                 } else if stride <= ts_packet::pool::DEFAULT_BUF_CAP {
                     let mut off = 0usize;
                     while off < len {
@@ -612,10 +657,11 @@ mod sys {
                             .pop()
                             .unwrap_or_else(|| BytesMut::with_capacity(stride));
                         buf.extend_from_slice(&raw[off..end]);
-                        out.push(Datagram::new(
+                        out.push(Datagram::new_with_trunc(
                             ts_packet::PacketMut::from_bytes_mut(buf),
                             meta.from,
                             meta.local_ip,
+                            meta.cmsg_truncated,
                         ));
                         off = end;
                     }
@@ -623,10 +669,11 @@ mod sys {
                     let mut off = 0usize;
                     while off < len {
                         let end = (off + stride).min(len);
-                        out.push(Datagram::new(
+                        out.push(Datagram::new_with_trunc(
                             ts_packet::PacketMut::from(&raw[off..end]),
                             meta.from,
                             meta.local_ip,
+                            meta.cmsg_truncated,
                         ));
                         off = end;
                     }
@@ -643,7 +690,12 @@ mod sys {
                 } else {
                     ts_packet::PacketMut::from(raw)
                 };
-                out.push(Datagram::new(pkt, meta.from, meta.local_ip));
+                out.push(Datagram::new_with_trunc(
+                    pkt,
+                    meta.from,
+                    meta.local_ip,
+                    meta.cmsg_truncated,
+                ));
             }
             slot.clear();
         }
@@ -734,8 +786,9 @@ mod sys {
             if metrics && flags & libc::MSG_TRUNC != 0 {
                 TRUNCATED.fetch_add(1, Ordering::Relaxed);
             }
-            let (from, local_ip, gro_stride) = {
-                let (local_ip, gro_stride) = if flags & libc::MSG_CTRUNC != 0 {
+            let (from, local_ip, gro_stride, cmsg_truncated) = {
+                let cmsg_truncated = flags & libc::MSG_CTRUNC != 0;
+                let (local_ip, gro_stride) = if cmsg_truncated {
                     tracing::debug!(
                         slot = i,
                         "magicsock: ancillary cmsg truncated (MSG_CTRUNC); skipping cmsgs"
@@ -748,7 +801,7 @@ mod sys {
                     (info.local_ip, info.gro_stride)
                 };
                 match remote {
-                    Some(r) => (r, local_ip, gro_stride),
+                    Some(r) => (r, local_ip, gro_stride, cmsg_truncated),
                     None => {
                         // SAFETY: `recvmmsg` initialized `namelen` bytes of `addrs_ptr[i]`.
                         let addr_storage = unsafe { *addrs_ptr.add(i) };
@@ -762,7 +815,7 @@ mod sys {
                                 continue;
                             }
                         };
-                        (from, local_ip, gro_stride)
+                        (from, local_ip, gro_stride, cmsg_truncated)
                     }
                 }
             };
@@ -773,6 +826,7 @@ mod sys {
                 from,
                 local_ip,
                 gro_stride,
+                cmsg_truncated,
             });
         }
         materialize_batch(&mut buffers[..count], &metas[..count], scratch_bufs, out);
@@ -877,7 +931,8 @@ mod sys {
                     }
                 },
             };
-            let local_ip = if flags & libc::MSG_CTRUNC != 0 {
+            let cmsg_truncated = flags & libc::MSG_CTRUNC != 0;
+            let local_ip = if cmsg_truncated {
                 None
             } else {
                 // SAFETY: zeroed `msghdr` avoids platform private padding fields.
@@ -895,6 +950,7 @@ mod sys {
                 from,
                 local_ip,
                 gro_stride: None,
+                cmsg_truncated,
             });
         }
         materialize_batch(&mut buffers[..count], &metas[..count], scratch_bufs, out);
@@ -1315,24 +1371,28 @@ mod tests {
                 from: peer_a,
                 local_ip: None,
                 gro_stride: None,
+                cmsg_truncated: false,
             }),
             Some(ParsedMeta {
                 len: 3 * 1280,
                 from: peer_b,
                 local_ip: None,
                 gro_stride: Some(1280),
+                cmsg_truncated: false,
             }),
             Some(ParsedMeta {
                 len: 1312,
                 from: peer_a,
                 local_ip: None,
                 gro_stride: None,
+                cmsg_truncated: false,
             }),
             Some(ParsedMeta {
                 len: 1665,
                 from: peer_b,
                 local_ip: None,
                 gro_stride: None,
+                cmsg_truncated: false,
             }),
         ];
 

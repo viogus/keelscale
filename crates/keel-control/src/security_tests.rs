@@ -2417,3 +2417,18 @@ fn post_dc9425c_two_phase_register_bk_magic_dns_v6_and_ephemeral_rev() {
         (g.revision, eph_id)
     );
 }
+
+#[test]
+fn post_d4ccb32_ensure_safe_key_parent_rejects_dots_and_forbidden_dirs() {
+    use std::path::Path;
+    assert!(crate::sys::ensure_safe_key_parent(Path::new("sub/../noise.key"), false).is_err());
+    assert!(crate::sys::ensure_safe_key_parent(Path::new("/etc/noise.key"), false).is_err());
+    assert!(
+        crate::sys::ensure_safe_key_parent(Path::new("/private/var/run/noise.key"), false).is_err()
+    );
+    assert!(crate::sys::ensure_safe_key_parent(Path::new("."), false).is_err());
+    assert!(crate::sys::ensure_safe_key_parent(Path::new(""), false).is_err());
+    assert!(
+        crate::sys::ensure_safe_key_parent(Path::new("/private/var/tmp/noise.key"), false).is_err()
+    );
+}

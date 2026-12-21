@@ -928,6 +928,8 @@ impl FreeBsdHostNet {
             || (v6_blackhole && !has_live_v4_pair)
             || (v4_blackhole && !has_full_v4_blackhole_pair)
             || (v6_blackhole && !has_full_v6_blackhole_pair)
+            || (v4_any_live_slash1 && !has_live_v4_pair)
+            || (v6_any_live_slash1 && !has_live_v6_pair)
     }
 
     fn restore_addresses_on_error(
@@ -2330,6 +2332,10 @@ mod tests {
             net: IPV4_LOW_HALF,
             target: RouteTarget::Interface,
         });
+        host.installed_routes_v4.push(TrackedRouteV4 {
+            net: IPV4_HIGH_HALF,
+            target: RouteTarget::Interface,
+        });
         assert!(
             !host.has_blackhole_or_stuck_exit_killswitch(),
             "live interface-routed exit default must not block DNS clearing"
@@ -2422,5 +2428,21 @@ mod tests {
             host.has_blackhole_or_stuck_exit_killswitch(),
             "single-half IPv6 blackhole must block DNS clear"
         );
+    }
+
+    #[test]
+    fn post_d4ccb32_single_half_live_interface_route_blocks_dns_clear() {
+        let mut host = FreeBsdHostNet::new();
+        host.installed_routes_v4.push(TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Interface,
+        });
+        assert!(host.has_blackhole_or_stuck_exit_killswitch());
+        let mut host6 = FreeBsdHostNet::new();
+        host6.installed_routes_v6.push(TrackedRouteV6 {
+            net: IPV6_HIGH_HALF,
+            target: RouteTarget::Interface,
+        });
+        assert!(host6.has_blackhole_or_stuck_exit_killswitch());
     }
 }

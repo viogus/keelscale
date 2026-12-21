@@ -121,6 +121,8 @@ pub(crate) struct ReloadableAuthorizedKeys {
 
 impl ReloadableAuthorizedKeys {
     pub(crate) fn load(path: PathBuf) -> Result<Self, DerperError> {
+        let path = crate::state::absolutize_checked_path(&path, "authorized-keys path")
+            .map_err(DerperError::Policy)?;
         let stamp = read_stamp(&path, "authorized-keys")?;
         let raw = read_regular_limited(&path, stamp, MAX_AUTHORIZED_KEYS_BYTES, "authorized-keys")?;
         let keys = parse_authorized_keys(&raw, &path)?;

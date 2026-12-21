@@ -205,7 +205,7 @@ pub(crate) fn compute_vip_owners_uncached(
     };
     let mut live: Vec<(PeerId, &ts_control::Node)> = Vec::new();
     for (&id, p) in peers.peers() {
-        if !p.unsigned_peer_api_only {
+        if !p.unsigned_peer_api_only && peers.is_node_owner(id) {
             if ts_control::is_valid_self_v4_prefix(p.tailnet_address.ipv4) {
                 record_holder(core::net::IpAddr::V4(p.tailnet_address.ipv4.addr()), id);
             }
@@ -213,7 +213,11 @@ pub(crate) fn compute_vip_owners_uncached(
                 record_holder(core::net::IpAddr::V6(p.tailnet_address.ipv6.addr()), id);
             }
             for a in &p.addresses {
-                if a.prefix_len() == (if a.addr().is_ipv4() { 32 } else { 128 }) {
+                let valid = match a {
+                    ipnet::IpNet::V4(v4) => ts_control::is_valid_self_v4_prefix(*v4),
+                    ipnet::IpNet::V6(v6) => ts_control::is_valid_self_v6_prefix(*v6),
+                };
+                if valid {
                     record_holder(a.addr(), id);
                 }
             }

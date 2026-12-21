@@ -38,21 +38,30 @@ keelscaled_daemon_running() {
     [ -d "$pdir" ] || continue
     p="${pdir##*/}"
     [ "$p" = "$$" ] && continue
-    [ ! -e "$pdir/status" ] && continue
-    [ -r "$pdir/status" ] || return 0
-    uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null || true)
+    if [ ! -r "$pdir/status" ]; then
+      [ -d "$pdir" ] && return 0
+      continue
+    fi
+    uid_line=$(awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); if(rc==0)print $2; exit} END{exit rc}' "$pdir/status" 2>/dev/null || true)
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
     if [ -z "$exe" ]; then
-      [ ! -e "$pdir/exe" ] && continue
+      [ -d "$pdir" ] || continue
+      if [ -L "$pdir/exe" ] && [ -r "$pdir/status" ] \
+          && ! grep -q '^VmSize:' "$pdir/status" 2>/dev/null \
+          && [ -r "$pdir/cmdline" ] && [ ! -s "$pdir/cmdline" ]; then
+        continue
+      fi
       return 0
     fi
     case "$exe" in
       */keelscaled|*/keelscaled\ \(deleted\)) ;;
       *) continue ;;
     esac
-    [ ! -e "$pdir/cmdline" ] && continue
-    [ -r "$pdir/cmdline" ] || return 0
+    if [ ! -r "$pdir/cmdline" ]; then
+      [ -d "$pdir" ] && return 0
+      continue
+    fi
     _is_daemon=$(tr '\0' '\n' < "$pdir/cmdline" 2>/dev/null | awk '
       NR==1 {
         seen=1
@@ -132,7 +141,7 @@ service_stopped() {
     [ -r "$_sd/state.json" ] || return 0
     grep -q '"prefs"' "$_sd/state.json" 2>/dev/null || return 0
     grep -q '"wg_port"' "$_sd/state.json" 2>/dev/null || return 0
-    grep -Eq '\}[[:space:]]*$' "$_sd/state.json" 2>/dev/null || return 0
+    awk 'NF{last=$0} END{exit(last ~ /}[[:space:]]*$/ ? 0 : 1)}' "$_sd/state.json" 2>/dev/null || return 0
     if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
         && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
       return 0

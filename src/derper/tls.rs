@@ -38,25 +38,30 @@ pub(crate) struct FileStamp {
 }
 
 pub(crate) fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, DerperError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let pmeta = fs::symlink_metadata(parent).map_err(|source| DerperError::Io {
-            context: "stat parent directory",
-            source,
-        })?;
-        if pmeta.file_type().is_symlink() {
-            return Err(DerperError::Policy(format!(
-                "refusing symlinked {label} directory {}",
-                parent.display()
-            )));
-        }
-        if !pmeta.is_dir() {
-            return Err(DerperError::Policy(format!(
-                "{label} parent path {} is not a directory",
-                parent.display()
-            )));
-        }
+    let abs_path =
+        crate::state::absolutize_checked_path(path, label).map_err(DerperError::Policy)?;
+    let path = abs_path.as_path();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("/"),
+    };
+    #[cfg(unix)]
+    super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
+    let pmeta = fs::symlink_metadata(parent).map_err(|source| DerperError::Io {
+        context: "stat parent directory",
+        source,
+    })?;
+    if pmeta.file_type().is_symlink() {
+        return Err(DerperError::Policy(format!(
+            "refusing symlinked {label} directory {}",
+            parent.display()
+        )));
+    }
+    if !pmeta.is_dir() {
+        return Err(DerperError::Policy(format!(
+            "{label} parent path {} is not a directory",
+            parent.display()
+        )));
     }
 
     let meta = fs::symlink_metadata(path).map_err(|source| DerperError::Io {
@@ -97,11 +102,14 @@ pub(crate) fn read_regular_limited(
     max_bytes: u64,
     label: &'static str,
 ) -> Result<Vec<u8>, DerperError> {
+    let abs_path =
+        crate::state::absolutize_checked_path(path, label).map_err(DerperError::Policy)?;
+    let path = abs_path.as_path();
     #[cfg(unix)]
     {
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+            _ => Path::new("/"),
         };
         super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
     }
@@ -114,11 +122,14 @@ fn read_private_key_limited(
     max_bytes: u64,
     label: &'static str,
 ) -> Result<Vec<u8>, DerperError> {
+    let abs_path =
+        crate::state::absolutize_checked_path(path, label).map_err(DerperError::Policy)?;
+    let path = abs_path.as_path();
     #[cfg(unix)]
     {
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+            _ => Path::new("/"),
         };
         super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
     }
@@ -262,6 +273,10 @@ pub(crate) struct ReloadableCertResolver {
 
 impl ReloadableCertResolver {
     pub(crate) fn load(cert_path: PathBuf, key_path: PathBuf) -> Result<Self, DerperError> {
+        let cert_path = crate::state::absolutize_checked_path(&cert_path, "TLS certificate path")
+            .map_err(DerperError::Policy)?;
+        let key_path = crate::state::absolutize_checked_path(&key_path, "TLS key path")
+            .map_err(DerperError::Policy)?;
         let cert_stamp = read_stamp(&cert_path, "TLS")?;
         let key_stamp = read_stamp(&key_path, "TLS")?;
         let cert_pem = read_regular_limited(&cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;

@@ -115,14 +115,13 @@ pub(super) async fn demux_receive_batch<
 }
 
 /// Per-peer path map paired with O(1) `inactive_disco -> active_disco`,
-/// `netmap_addr -> active_discos`, `candidate_addr -> active_discos` reverse indices, and an O(1)
+/// `candidate_addr -> active_discos` reverse indices, and an O(1)
 /// `pending_udp_rx_count` tracker so pre-AEAD checks, anti-squatting, and silent-disco confirmations
 /// never scan all peers under `self.paths`.
 #[derive(Default)]
 pub(super) struct PathTable {
     by_active: HashMap<DiscoPublicKey, PeerPaths>,
     inactive_to_active: HashMap<DiscoPublicKey, DiscoPublicKey>,
-    netmap_owners: HashMap<SocketAddr, std::collections::HashSet<DiscoPublicKey>>,
     candidate_owners: HashMap<SocketAddr, std::collections::HashSet<DiscoPublicKey>>,
     peer_candidate_cache: HashMap<DiscoPublicKey, Vec<SocketAddr>>,
     pending_udp_rx_count: usize,
@@ -210,27 +209,6 @@ impl PathTable {
         }
         if let Some(pp) = self.by_active.get_mut(&active) {
             pp.set_inactive_disco(inactive);
-        }
-    }
-
-    pub(super) fn sync_netmap_owners(
-        &mut self,
-        active: DiscoPublicKey,
-        added: &[SocketAddr],
-        removed: &[SocketAddr],
-    ) {
-        for &addr in removed {
-            if let Some(owners) = self.netmap_owners.get_mut(&addr) {
-                owners.remove(&active);
-                if owners.is_empty() {
-                    self.netmap_owners.remove(&addr);
-                }
-            }
-        }
-        if self.by_active.contains_key(&active) {
-            for &addr in added {
-                self.netmap_owners.entry(addr).or_default().insert(active);
-            }
         }
     }
 
@@ -334,17 +312,6 @@ impl PathTable {
             .retain(|inact, _| !transferred.contains(inact));
     }
 
-    fn remove_netmap_owners_for(&mut self, active: &DiscoPublicKey, pp: &PeerPaths) {
-        for addr in pp.netmap_candidates() {
-            if let Some(owners) = self.netmap_owners.get_mut(&addr) {
-                owners.remove(active);
-                if owners.is_empty() {
-                    self.netmap_owners.remove(&addr);
-                }
-            }
-        }
-    }
-
     pub(super) fn insert_active(&mut self, active: DiscoPublicKey, mut pp: PeerPaths) {
         if let Some(old_pp) = self.by_active.get(&active) {
             if old_pp.has_pending_udp_rx() {
@@ -355,20 +322,9 @@ impl PathTable {
             {
                 self.inactive_to_active.remove(&old);
             }
-            for addr in old_pp.netmap_candidates() {
-                if let Some(owners) = self.netmap_owners.get_mut(&addr) {
-                    owners.remove(&active);
-                    if owners.is_empty() {
-                        self.netmap_owners.remove(&addr);
-                    }
-                }
-            }
         }
         if pp.has_pending_udp_rx() {
             self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_add(1);
-        }
-        for addr in pp.netmap_candidates() {
-            self.netmap_owners.entry(addr).or_default().insert(active);
         }
         if let Some(inact) = pp.inactive_disco() {
             pp.set_inactive_disco(Some(inact));
@@ -394,7 +350,6 @@ impl PathTable {
         {
             self.inactive_to_active.remove(&prev);
         }
-        self.remove_netmap_owners_for(active, &removed);
         self.sync_peer_candidates(*active);
         Some(removed)
     }
@@ -404,7 +359,6 @@ impl PathTable {
         mut keep: impl FnMut(&DiscoPublicKey, &mut PeerPaths) -> bool,
     ) {
         let inactive_idx = &mut self.inactive_to_active;
-        let netmap_owners = &mut self.netmap_owners;
         let candidate_owners = &mut self.candidate_owners;
         let peer_candidate_cache = &mut self.peer_candidate_cache;
         let pending_count = &mut self.pending_udp_rx_count;
@@ -418,14 +372,6 @@ impl PathTable {
                     && inactive_idx.get(&prev) == Some(k)
                 {
                     inactive_idx.remove(&prev);
-                }
-                for addr in v.netmap_candidates() {
-                    if let Some(owners) = netmap_owners.get_mut(&addr) {
-                        owners.remove(k);
-                        if owners.is_empty() {
-                            netmap_owners.remove(&addr);
-                        }
-                    }
                 }
                 if let Some(old_addrs) = peer_candidate_cache.remove(k) {
                     for addr in old_addrs {

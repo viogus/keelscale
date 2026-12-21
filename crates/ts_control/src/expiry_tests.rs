@@ -1555,13 +1555,12 @@ fn post_b9dc61e_revoked_live_key_survives_removal_and_fifo_churn_and_occupied_fl
 #[test]
 fn post_2ab1ce6_previously_live_lru_and_protected_priority_eviction() {
     let mut em = ExpiryManager::new();
-    let now = std::time::Instant::now();
     let cap = super::MAX_PREVIOUSLY_EXPIRED_PEERS;
     for i in 0..(cap + 4) {
         let mut raw = [0x21u8; 32];
         raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         let cid = ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public(raw)).unwrap();
-        em.record_previously_live(cid, now);
+        em.record_previously_live(cid, false);
     }
     assert_eq!(em.previously_live_seq.len(), cap);
     assert_eq!(em.previously_live_lru.len(), cap);
@@ -1572,7 +1571,7 @@ fn post_2ab1ce6_previously_live_lru_and_protected_priority_eviction() {
         let mut raw = [0x33u8; 32];
         raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         let cid = ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public(raw)).unwrap();
-        em2.record_previously_live(cid, now);
+        em2.record_previously_live(cid, false);
         em2.protect_expired_cofactor(cid);
     }
     let churn_cid =
@@ -1617,5 +1616,84 @@ fn post_dc9425c_dedup_evict_queues_and_three_tier_dwell_broken_propagation() {
     assert_eq!(
         em2.protected_expired_broken.get(&broken).unwrap().0,
         expected_tier
+    );
+}
+
+#[test]
+fn post_d4ccb32_no_zero_ms_tier2_escalation_and_local_expired_evict_cleanup() {
+    let mut em = ExpiryManager::new();
+    let t_now = now();
+    em.on_control_time(t_now, t_now);
+
+    let mut p = peer("zero-ms-ext", 0x11, Some(t_now - TimeDelta::seconds(1)));
+    let cid = ts_keys::x25519_cofactor_id(&p.node_key.to_bytes()).unwrap();
+    let sid = p.stable_id.clone();
+
+    // Frame 1: locally expired key (never live -> Tier 0).
+    assert!(em.flag_expired_peer(&p, t_now).is_some());
+    assert!(em.local_expired_keys.contains_key(&cid));
+    assert!(!em.previously_live_seq.get(&cid).is_some_and(|&(_, d)| d));
+
+    // Drop peer so `(lgen, cid)` enters `local_expired_evict` if unprotected.
+    em.remove_protected_cofactor(&cid);
+    em.remove_peer(&sid);
+    assert!(!em.local_expired_evict.is_empty());
+
+    // Frame 2 (Path B: clean wire extension after peer removal): must clear `local_expired_evict`
+    // and NOT mint Tier 2.
+    p.node_key_expiry = Some(t_now + TimeDelta::seconds(60));
+    assert!(em.flag_expired_peer(&p, t_now).is_none());
+    assert!(!em.local_expired_keys.contains_key(&cid));
+    assert!(
+        em.local_expired_evict.is_empty(),
+        "extending a locally-expired key must remove its (lgen, cid) from local_expired_evict"
+    );
+    assert_eq!(
+        em.previously_live_seq.get(&cid).map(|&(_, d)| d),
+        Some(false)
+    );
+
+    // Frame 3: wire-expire immediately -> must get Tier 1 (not forged Tier 2).
+    p.expired = true;
+    drop(em.flag_expired_peer(&p, t_now));
+    assert_eq!(
+        em.protected_expired_cofactors.get(&cid).map(|&(t, _)| t),
+        Some(1)
+    );
+
+    // Path A: pristine memo present while `(lgen, cid3)` sits in `local_expired_evict`.
+    let mut p3 = peer(
+        "zero-ms-ext-pristine",
+        0x13,
+        Some(t_now - TimeDelta::seconds(1)),
+    );
+    let cid3 = ts_keys::x25519_cofactor_id(&p3.node_key.to_bytes()).unwrap();
+    let sid3 = p3.stable_id.clone();
+    assert!(em.flag_expired_peer(&p3, t_now).is_some());
+    em.remove_protected_cofactor(&cid3);
+    em.remove_peer(&sid3);
+    assert!(!em.local_expired_evict.is_empty());
+    // Re-populate `previously_expired` while `(lgen, cid3)` remains in `local_expired_evict`.
+    assert!(em.flag_expired_peer(&p3, t_now).is_some());
+    p3.node_key_expiry = Some(t_now + TimeDelta::seconds(60));
+    let ext = em
+        .flag_expired_peer(&p3, t_now)
+        .expect("pristine extension restores peer");
+    assert!(ext.first_transition);
+    assert!(em.local_expired_evict.is_empty());
+
+    // Absent 1-frame live key stores `dwelt = false`, never an Instant that ages to Tier 2.
+    let p2 = peer("one-frame", 0x12, Some(t_now + TimeDelta::seconds(60)));
+    let cid2 = ts_keys::x25519_cofactor_id(&p2.node_key.to_bytes()).unwrap();
+    let sid2 = p2.stable_id.clone();
+    assert!(em.flag_expired_peer(&p2, t_now).is_none());
+    em.remove_peer(&sid2);
+    assert_eq!(
+        em.previously_live_seq.get(&cid2).map(|&(_, d)| d),
+        Some(false)
+    );
+    assert_eq!(
+        em.live_tier_for(&cid2, std::time::Instant::now() + super::LIVE_DWELL_PROTECT),
+        1
     );
 }

@@ -3067,3 +3067,77 @@ fn post_d1d7da5_service_vips_routed_self_and_peer_spoofing_rejected_and_v6_servi
         crate::tun_actor::ServiceIpPacket::Absorbed { reset: None }
     ));
 }
+
+#[tokio::test]
+async fn post_d4ccb32_tun_peerapi_netstack_filter_and_in_datapath_serve() {
+    let self_ip: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_ip: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let mk_tcp = |src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16, frag: u16| -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(40u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&frag.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x02; // SYN
+        pkt
+    };
+    let good = mk_tcp(peer_ip, self_ip, 50000, 0);
+    assert!(super::is_ipv4_tun_peerapi_tcp(&good, &[self_ip], 50000));
+    assert!(!super::is_ipv4_tun_peerapi_tcp(&good, &[self_ip], 50001));
+    assert!(!super::is_ipv4_tun_peerapi_tcp(
+        &mk_tcp(peer_ip, peer_ip, 50000, 0),
+        &[self_ip],
+        50000
+    ));
+    assert!(!super::is_ipv4_tun_peerapi_tcp(
+        &mk_tcp(peer_ip, self_ip, 50000, 0x2000),
+        &[self_ip],
+        50000
+    ));
+
+    let (_v4_tx, v4_rx) = watch::channel(vec![self_ip]);
+    let (_view_tx, view_rx) = watch::channel(Arc::new(DnsView::default()));
+    let (_filter_tx, filter_rx) = watch::channel(None);
+    let fwd_ch = crate::forwarder_actor::LazyForwarderChannel::empty_for_test();
+    let mut joinset = tokio::task::JoinSet::new();
+    let (up_tx, mut down_rx) = super::spawn_tun_peerapi_netstack(
+        &mut joinset,
+        1280,
+        50000,
+        v4_rx,
+        view_rx,
+        filter_rx,
+        fwd_ch,
+        false,
+        None,
+        None,
+    )
+    .await;
+    // Feed a valid IPv4 TCP SYN (with checksums) and verify a SYN-ACK comes back out `down_rx`.
+    let syn = etherparse::PacketBuilder::ipv4(peer_ip.octets(), self_ip.octets(), 64)
+        .tcp(12345, 50000, 1, 65535)
+        .syn();
+    let mut raw = Vec::new();
+    syn.write(&mut raw, &[]).unwrap();
+    assert!(up_tx.try_send(&raw));
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), down_rx.recv_async())
+        .await
+        .expect("timed out waiting for peerapi SYN-ACK")
+        .expect("peerapi downlink closed");
+    let sliced = etherparse::SlicedPacket::from_ip(&reply).unwrap();
+    match sliced.transport {
+        Some(etherparse::TransportSlice::Tcp(tcp)) => {
+            assert_eq!(tcp.source_port(), 50000);
+            assert_eq!(tcp.destination_port(), 12345);
+            assert!(tcp.syn() && tcp.ack());
+        }
+        other => panic!("expected TCP SYN-ACK, got {other:?}"),
+    }
+    joinset.abort_all();
+}

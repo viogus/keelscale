@@ -403,6 +403,7 @@ impl PeerPaths {
                     {
                         cand.source = CandidateSource::Learned;
                     }
+                    cand.source_verified = true;
                     cand.last_learned = Some(now);
                 }
                 CandidateSource::InboundPing => {
@@ -499,38 +500,89 @@ impl PeerPaths {
     }
 
     /// Merge candidates from `other` into `self` while preserving each candidate's original
-    /// `CandidateSource` so unverified `CallMeMaybe` / `InboundPing` entries are never promoted
-    /// to `Learned` without a solicited `Pong` (`[L-04]`).
-    pub fn merge_candidates_preserving_source(&mut self, other: &PeerPaths, now: Instant) {
-        let mut by_source: [(CandidateSource, Vec<(SocketAddr, bool)>); 4] = [
-            (CandidateSource::Netmap, Vec::new()),
-            (CandidateSource::Learned, Vec::new()),
-            (CandidateSource::InboundPing, Vec::new()),
-            (CandidateSource::CallMeMaybe, Vec::new()),
-        ];
-        for (&addr, cand) in &other.candidates {
-            let idx = match cand.source {
-                CandidateSource::Netmap => 0,
-                CandidateSource::Learned => 1,
-                CandidateSource::InboundPing => 2,
-                CandidateSource::CallMeMaybe => 3,
-            };
-            by_source[idx].1.push((addr, cand.source_verified));
-        }
-        for (src, addrs) in by_source {
-            if !addrs.is_empty() {
-                let raw: Vec<SocketAddr> = addrs.iter().map(|&(a, _)| a).collect();
-                let res = self.add_candidates(raw, src, now);
-                for (a, verified) in addrs {
-                    if verified
-                        && res.accepted.contains(&a)
-                        && let Some(dst) = self.candidates.get_mut(&a)
-                    {
-                        dst.source_verified = true;
-                    }
+    /// `CandidateSource` and `last_learned` timestamp so unverified `CallMeMaybe` / `InboundPing`
+    /// entries are never promoted to `Learned` without a solicited `Pong` (`[L-04]`) and stale
+    /// pre-rotation candidates never evict fresher post-rotation candidates. Returns any
+    /// addresses evicted from `self` so the caller can keep `addr_to_disco` / `connected` synced.
+    pub fn merge_candidates_preserving_source(
+        &mut self,
+        other: &PeerPaths,
+        now: Instant,
+    ) -> Vec<SocketAddr> {
+        let mut evicted = Vec::new();
+        let netmap_addrs: Vec<(SocketAddr, bool)> = other
+            .candidates
+            .iter()
+            .filter(|(_, c)| c.source == CandidateSource::Netmap)
+            .map(|(&a, c)| (a, c.source_verified))
+            .collect();
+        if !netmap_addrs.is_empty() {
+            let raw: Vec<SocketAddr> = netmap_addrs.iter().map(|&(a, _)| a).collect();
+            let res = self.add_candidates(raw, CandidateSource::Netmap, now);
+            evicted.extend(res.evicted);
+            for (a, verified) in netmap_addrs {
+                if verified
+                    && res.accepted.contains(&a)
+                    && let Some(dst) = self.candidates.get_mut(&a)
+                {
+                    dst.source_verified = true;
                 }
             }
         }
+
+        let mut learned: Vec<(SocketAddr, CandidateSource, bool, Option<Instant>)> = other
+            .candidates
+            .iter()
+            .filter(|(_, c)| c.source != CandidateSource::Netmap)
+            .map(|(&a, c)| (a, c.source, c.source_verified, c.last_learned))
+            .collect();
+        // Process freshest candidates first so older pre-rotation entries never displace newer ones.
+        learned.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+        let rank = |s: CandidateSource| match s {
+            CandidateSource::Netmap => 3u8,
+            CandidateSource::Learned => 2u8,
+            CandidateSource::InboundPing => 1u8,
+            CandidateSource::CallMeMaybe => 0u8,
+        };
+
+        for (addr, src, verified, orig_ts) in learned {
+            if let Some(dst) = self.candidates.get_mut(&addr) {
+                if rank(src) > rank(dst.source) {
+                    dst.source = src;
+                }
+                if verified {
+                    dst.source_verified = true;
+                }
+                dst.last_learned = match (dst.last_learned, orig_ts) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                continue;
+            }
+            if self.learned_candidate_count() >= MAX_LEARNED_CANDIDATES_PER_PEER {
+                let Some(stalest) = self.stalest_evictable_learned(&[]) else {
+                    continue;
+                };
+                let stalest_ts = self.candidates.get(&stalest).and_then(|c| c.last_learned);
+                if orig_ts <= stalest_ts {
+                    continue;
+                }
+                self.candidates.remove(&stalest);
+                self.in_flight.retain(|_, inflight| inflight.to != stalest);
+                evicted.push(stalest);
+            }
+            self.candidates.insert(
+                addr,
+                Candidate {
+                    source: src,
+                    source_verified: verified,
+                    last_learned: orig_ts,
+                    ..Candidate::default()
+                },
+            );
+        }
+        evicted
     }
 
     /// Add unverified peer-claimed candidates from a DERP `CallMeMaybe` (`[H-07]`).
@@ -747,21 +799,19 @@ impl PeerPaths {
             .is_some_and(|c| c.source == CandidateSource::Learned)
     }
 
-    /// Whether `addr` has been return-verified by an exact-source solicited `Pong` (either
-    /// `CandidateSource::Learned` or a `Netmap` candidate with `source_verified == true`).
+    /// Whether `addr` has been return-verified by an exact-source solicited `Pong`.
     pub fn has_return_verified_candidate(&self, addr: SocketAddr) -> bool {
         self.candidates
             .get(&addr)
-            .is_some_and(|c| c.source == CandidateSource::Learned || c.source_verified)
+            .is_some_and(|c| c.source_verified)
     }
 
-    /// Whether `addr` is backed by authenticated direct disco proof (`Learned`, `InboundPing`,
-    /// `CallMeMaybe`, or an exact-`Pong`-verified `Netmap` candidate), excluding unverified
-    /// `MapRequest.Endpoints` squatters (`RT2 H-1`).
+    /// Whether `addr` is backed by authenticated direct disco proof (`InboundPing` or an
+    /// exact-`Pong`-verified candidate), excluding unverified `Netmap` and `CallMeMaybe` claims.
     pub fn has_authenticated_disco_candidate(&self, addr: SocketAddr) -> bool {
         self.candidates
             .get(&addr)
-            .is_some_and(|c| c.source != CandidateSource::Netmap || c.source_verified)
+            .is_some_and(|c| c.source_verified || c.source == CandidateSource::InboundPing)
     }
 
     /// Whether `addr` is tracked as an authoritative control-plane netmap candidate (`[M-13]`).
@@ -769,14 +819,6 @@ impl PeerPaths {
         self.candidates
             .get(&addr)
             .is_some_and(|c| c.source == CandidateSource::Netmap)
-    }
-
-    /// Iterate over authoritative control-plane netmap candidate addresses.
-    pub(crate) fn netmap_candidates(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.candidates
-            .iter()
-            .filter(|(_, c)| c.source == CandidateSource::Netmap)
-            .map(|(&addr, _)| addr)
     }
 
     /// Whether `addr` is backed by control-plane netmap authority OR a `Pong`-confirmed direct UDP
@@ -787,10 +829,10 @@ impl PeerPaths {
             .is_some_and(|c| matches!(c.source, CandidateSource::Netmap | CandidateSource::Learned))
     }
 
-    /// Whether `addr` is both the current `best_addr` AND backed by control-plane netmap
-    /// authority or a same-source `Pong`-confirmed direct UDP candidate (`[M-05]`).
+    /// Whether `addr` is both the current `best_addr` AND backed by exact-source `Pong` return
+    /// verification (never an unverified `Netmap` candidate after a cross-source `Pong`).
     pub fn has_verified_best_addr(&self, addr: SocketAddr, now: Instant) -> bool {
-        self.best_addr(now) == Some(addr) && self.has_verified_or_netmap_candidate(addr)
+        self.best_addr(now) == Some(addr) && self.has_return_verified_candidate(addr)
     }
 
     /// Whether `ip` (canonicalized) matches any control-plane netmap or `Pong`-confirmed direct UDP
@@ -912,12 +954,15 @@ impl PeerPaths {
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
-            // Keep where the candidate came from and when the peer last named it; every measurement
-            // is pre-rotation. Go keeps `lastGotPing` across the rotation too (it only zeroes
-            // `lastPing`, `invalidateDiscoPathLocked`), so a source the peer named just before it
-            // rotated still outranks one it named a day ago when the learned set is full.
+            // Keep where the candidate came from (downgrading `Learned` to `InboundPing` so
+            // invalidated paths require fresh exact-source `Pong` verification) and when the
+            // peer last named it; every measurement is pre-rotation.
+            let source = match cand.source {
+                CandidateSource::Learned => CandidateSource::InboundPing,
+                other => other,
+            };
             *cand = Candidate {
-                source: cand.source,
+                source,
                 last_learned: cand.last_learned,
                 ..Candidate::default()
             };

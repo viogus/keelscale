@@ -206,6 +206,14 @@ keelscaled_poststop()
             rm -f "${pidfile}"
             return 0
         }
+        grep -q '"wg_port"' "${_state_clean}/state.json" 2>/dev/null || {
+            rm -f "${pidfile}"
+            return 0
+        }
+        awk 'NF{last=$0} END{exit(last ~ /}[[:space:]]*$/ ? 0 : 1)}' "${_state_clean}/state.json" 2>/dev/null || {
+            rm -f "${pidfile}"
+            return 0
+        }
         if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "${_state_clean}/state.json" 2>/dev/null \
             && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "${_state_clean}/state.json" 2>/dev/null; then
             rm -f "${pidfile}"

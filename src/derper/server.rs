@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read as _, Write as _},
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr as _,
     sync::{
         Arc, Mutex,
@@ -80,75 +80,13 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 
 #[cfg(unix)]
 pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
-    let abs = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current_dir for {}: {e}", dir.display()))?
-            .join(dir)
-    };
-    let euid = crate::ipc::current_euid();
-    let egid = crate::ipc::current_egid();
-
-    let mut cur = Some(abs.as_path());
-    while let Some(anc) = cur {
-        if anc.as_os_str().is_empty() {
-            break;
-        }
-        match fs::symlink_metadata(anc) {
-            Ok(smeta) => {
-                let dmeta = if smeta.file_type().is_symlink() {
-                    if smeta.uid() != 0 {
-                        return Err(format!(
-                            "refusing non-root symlinked ancestor directory {} (uid {})",
-                            anc.display(),
-                            smeta.uid()
-                        ));
-                    }
-                    fs::metadata(anc)
-                        .map_err(|e| format!("stat resolved ancestor {}: {e}", anc.display()))?
-                } else {
-                    smeta
-                };
-                if !dmeta.is_dir() {
-                    return Err(format!(
-                        "ancestor path {} is not a directory",
-                        anc.display()
-                    ));
-                }
-                if dmeta.uid() != 0 && dmeta.uid() != euid {
-                    return Err(format!(
-                        "refusing ancestor directory {} owned by untrusted uid {} (expected root or uid {euid})",
-                        anc.display(),
-                        dmeta.uid()
-                    ));
-                }
-                let mode = dmeta.permissions().mode();
-                let is_root_sticky = dmeta.uid() == 0 && (mode & 0o1000 != 0);
-                if (mode & 0o002 != 0 && !is_root_sticky)
-                    || (mode & 0o020 != 0
-                        && !is_root_sticky
-                        && dmeta.gid() != 0
-                        && dmeta.gid() != egid)
-                {
-                    return Err(format!(
-                        "refusing unsafe writable ancestor directory {} (mode {:04o})",
-                        anc.display(),
-                        mode & 0o7777
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!("stat ancestor directory {}: {e}", anc.display()));
-            }
-        }
-        cur = anc.parent();
-    }
-    Ok(())
+    crate::state::check_no_symlink_ancestors(dir)
 }
 
-pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
+pub(crate) fn ensure_safe_key_parent(
+    path: &Path,
+    create_if_missing: bool,
+) -> Result<PathBuf, String> {
     let abs_path = crate::state::absolutize_checked_path(path, "server key path")?;
     let path = abs_path.as_path();
     if path.file_name().is_none() {
@@ -229,10 +167,12 @@ pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Re
         }
         Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),
     }
-    Ok(())
+    Ok(abs_path)
 }
 
 pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, String> {
+    let abs_path = crate::state::absolutize_checked_path(path, "server key path")?;
+    let path = abs_path.as_path();
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure_safe_key_parent(path, false)?;
@@ -374,7 +314,7 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
     }
     let sync_parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+        _ => Path::new("/"),
     };
     #[cfg(unix)]
     {

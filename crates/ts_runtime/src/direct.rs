@@ -1776,7 +1776,7 @@ impl Actor for DirectManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(Arc::new(move |peers| {
-                    if !hook_live.load(Ordering::Acquire) || !hook_sock.is_silent_disco() {
+                    if !hook_live.load(Ordering::Acquire) {
                         return;
                     }
                     let db = poisoned_read(&hook_db);

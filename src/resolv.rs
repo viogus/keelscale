@@ -562,13 +562,20 @@ fn write_atomic_or_direct(target: &Path, contents: &[u8], mode: u32) -> io::Resu
             }
             use std::io::Write as _;
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).truncate(true).mode(mode);
+            opts.write(true).mode(mode);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let mut f = opts.open(target)?;
-            f.write_all(contents)?;
+            if !f.metadata()?.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular resolv target {}", target.display()),
+                ));
+            }
             #[cfg(unix)]
             f.set_permissions(fs::Permissions::from_mode(mode))?;
+            f.set_len(0)?;
+            f.write_all(contents)?;
             f.sync_all()
         }
     }

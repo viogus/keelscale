@@ -131,7 +131,11 @@ impl MagicSock {
     /// freshly-learned addresses too. Each ping is stamped via [`PeerPaths::note_ping_sent`] under
     /// the same lock, so a periodic [`send_pings`](Self::send_pings) in the same window will floor
     /// them rather than double-probe. Pinging an unknown peer (no path entry) is a no-op.
-    pub async fn send_pings_to_peer_now(&self, peer: &DiscoPublicKey) -> Result<usize, Error> {
+    pub(super) async fn send_pings_to_owner_now(
+        &self,
+        path_owner: &DiscoPublicKey,
+        seal_to: &DiscoPublicKey,
+    ) -> Result<usize, Error> {
         if self.only_tcp_443() || !self.path_policy().allows_direct() {
             return Ok(0);
         }
@@ -141,14 +145,18 @@ impl MagicSock {
             Vec::new();
         {
             let mut paths = lock(&self.paths);
-            let Some(pp) = paths.get_mut(peer) else {
+            let Some(pp) = paths.get_mut(path_owner) else {
                 return Ok(0);
             };
             let addrs = pp.force_ping_sweep(now);
-            Self::queue_candidate_pings(*peer, pp, addrs, now, &mut to_ping);
+            Self::queue_candidate_pings(*seal_to, pp, addrs, now, &mut to_ping);
         }
 
         self.emit_disco_pings(to_ping).await
+    }
+
+    pub async fn send_pings_to_peer_now(&self, peer: &DiscoPublicKey) -> Result<usize, Error> {
+        self.send_pings_to_owner_now(peer, peer).await
     }
 
     /// Seal and send one disco ping per `(peer, addr, local_ip, tx_id)` entry from the bound underlay socket,
@@ -324,7 +332,6 @@ impl MagicSock {
             ConfirmedOnly(Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>),
             ConfirmedWithFallback {
                 primary: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
-                alt: DiscoPublicKey,
                 cands: Vec<SocketAddr>,
             },
         }
@@ -369,11 +376,7 @@ impl MagicSock {
                     pp.note_ping_sent(tx_id, best_addr, now);
                     let primary = vec![(*peer, best_addr, local_ip, tx_id)];
                     match inactive {
-                        Some(alt) => PingPlan::ConfirmedWithFallback {
-                            primary,
-                            alt,
-                            cands,
-                        },
+                        Some(_alt) => PingPlan::ConfirmedWithFallback { primary, cands },
                         None => PingPlan::ConfirmedOnly(primary),
                     }
                 }
@@ -384,11 +387,7 @@ impl MagicSock {
             PingPlan::Unconfirmed(planned) | PingPlan::ConfirmedOnly(planned) => {
                 self.ping_now_planned(planned, timeout).await
             }
-            PingPlan::ConfirmedWithFallback {
-                primary,
-                alt,
-                cands,
-            } => {
+            PingPlan::ConfirmedWithFallback { primary, cands } => {
                 let primary_wait = (timeout / 2).max(Duration::from_millis(250)).min(timeout);
                 let t0 = Instant::now();
                 if let Some(ans) = self.ping_now_planned(primary, primary_wait).await? {
@@ -406,8 +405,11 @@ impl MagicSock {
                     let Some(pp) = paths.get_mut(peer) else {
                         return Ok(None);
                     };
-                    // Re-read live candidates after `primary_wait` so evicted `CallMeMaybe` or
-                    // revoked `Netmap` candidates cannot be resurrected (`[M-03]`).
+                    // Re-read both live candidates and `inactive_disco` after `primary_wait` so
+                    // revoked candidates or detached/transferred keys are never probed.
+                    let Some(live_alt) = pp.inactive_disco() else {
+                        return Ok(None);
+                    };
                     let live_cands = pp.candidate_addrs();
                     if live_cands.is_empty() {
                         return Ok(None);
@@ -419,7 +421,7 @@ impl MagicSock {
                             let local_ip = None;
                             let tx_id = disco::random_tx_id();
                             pp.note_ping_sent_tracked(tx_id, addr, now_fb, false);
-                            (alt, addr, local_ip, tx_id)
+                            (live_alt, addr, local_ip, tx_id)
                         })
                         .collect()
                 };

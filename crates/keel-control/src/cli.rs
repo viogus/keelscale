@@ -601,7 +601,8 @@ pub fn execute_export_headscale(
                 .map_err(|e| format!("write exported manifest to stdout: {e}"))?;
         }
         Some(target) => {
-            ensure_safe_key_parent(target, true)?;
+            let abs_target = ensure_safe_key_parent(target, true)?;
+            let target = abs_target.as_path();
             if let Ok(meta) = fs::symlink_metadata(target)
                 && meta.file_type().is_symlink()
             {

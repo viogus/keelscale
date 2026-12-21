@@ -3064,3 +3064,31 @@ fn post_dc9425c_retain_sibling_promotion_tailnet_downgrade_and_cached_vip_owners
     assert!(db.is_tunnel_peer_owner(id_l3));
     assert!(!db.is_tunnel_peer_owner(id_l2));
 }
+
+#[test]
+fn post_d4ccb32_would_win_node_key_local_expiry_and_foreign_tiebreak() {
+    let k = ts_keys::NodePrivateKey::from([0x63u8; 32])
+        .public_key()
+        .to_bytes();
+    let mut db = PeerDb::default();
+    db.set_local_tailnet(Some("home.ts.net".to_owned()));
+
+    // 1) Local owner downgrading to expired must lose to live foreign sibling.
+    let mut local_z = peer_node("local-z", k);
+    local_z.tailnet = Some("home.ts.net".to_owned());
+    local_z.stable_id = ts_control::StableNodeId("z-node".to_owned());
+    let mut foreign_a = peer_node("foreign-a", k);
+    foreign_a.tailnet = Some("other.ts.net".to_owned());
+    foreign_a.stable_id = ts_control::StableNodeId("a-node".to_owned());
+    let id_z = db.upsert(&local_z);
+    let _id_a = db.upsert(&foreign_a);
+    assert!(db.is_tunnel_peer_owner(id_z));
+
+    local_z.expired = true;
+    assert!(!db.would_win_node_key(&local_z));
+
+    // 2) Live local "z" downgrading to foreign must lose to live foreign "a" ("a" < "z").
+    local_z.expired = false;
+    local_z.tailnet = Some("other.ts.net".to_owned());
+    assert!(!db.would_win_node_key(&local_z));
+}

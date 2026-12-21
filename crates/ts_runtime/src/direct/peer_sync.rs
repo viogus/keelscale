@@ -385,12 +385,24 @@ pub(super) async fn reconcile_peer_db_to_sock(
         if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
             continue;
         }
+        if let Some(disco) = node.disco_key {
+            live.insert(disco);
+        }
+    }
+    // Prune departed peers before applying `set_netmap_endpoints` so removed owners never block
+    // immediate endpoint reassignment in the same delta.
+    sock.retain_peers(&live);
+
+    for (peer_id, node) in current.peers() {
+        if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
+            continue;
+        }
         let Some(disco) = node.disco_key else {
             continue;
         };
-        live.insert(disco);
         let cur_inact = current.inactive_disco_key(*peer_id);
         let unchanged = !transferred.contains(&disco)
+            && cur_inact.is_none_or(|k| !transferred.contains(&k))
             && previous.is_some_and(|prev| {
                 prev.is_tunnel_peer_owner(*peer_id)
                     && prev.get(peer_id).is_some_and(|(_, old)| {
@@ -400,11 +412,14 @@ pub(super) async fn reconcile_peer_db_to_sock(
                     && prev.inactive_disco_key(*peer_id) == cur_inact
             });
         if !unchanged {
-            sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied());
+            if sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied())
+                && !needs_probe.contains(&disco)
+            {
+                needs_probe.push(disco);
+            }
             sock.set_peer_inactive_disco(disco, cur_inact);
         }
     }
-    sock.retain_peers(&live);
 
     let pings = disco_observer::reprobe_rotated_peers(sock, &needs_probe).await;
     if pings > 0 {

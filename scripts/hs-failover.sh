@@ -704,7 +704,16 @@ cmd_failback() {
     run_root "$src" '
       rc-service headscale stop >/dev/null 2>&1 || true
       n=0
-      while pidof headscale >/dev/null 2>&1; do
+      hs_uid=$(id -u headscale 2>/dev/null || true)
+      while :; do
+        hs_alive=0
+        for p in $(pidof headscale 2>/dev/null || true); do
+          if awk -v hu="$hs_uid" '\''BEGIN{rc=1} /^Uid:/{rc=($2=="0"||(hu!=""&&$2==hu)?0:1); exit} END{exit rc}'\'' "/proc/$p/status" 2>/dev/null; then
+            hs_alive=1
+            break
+          fi
+        done
+        [ "$hs_alive" = "1" ] || break
         n=$((n + 1))
         if [ "$n" -gt 15 ]; then
           echo headscale still running after stop >&2
@@ -873,7 +882,16 @@ cmd_failback() {
     [ -d /var/lib/headscale ] && [ ! -L /var/lib/headscale ]
     $primary_stop_cmd
     n=0
-    while pidof headscale >/dev/null 2>&1; do
+    hs_uid=\$(id -u headscale 2>/dev/null || true)
+    while :; do
+      hs_alive=0
+      for p in \$(pidof headscale 2>/dev/null || true); do
+        if awk -v hu=\"\$hs_uid\" 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"||(hu!=\"\"&&\$2==hu)?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null; then
+          hs_alive=1
+          break
+        fi
+      done
+      [ \"\$hs_alive\" = \"1\" ] || break
       n=\$((n + 1))
       if [ \"\$n\" -gt 15 ]; then
         echo headscale still running after stop, refusing to replace live DB >&2
@@ -1005,19 +1023,32 @@ probe_derp_auth_keys_path() {
   local r_host="$1" r_sudo="$2" sudo_prefix=""
   [ "$r_sudo" = "1" ] && sudo_prefix="sudo -n "
   ssh_run_n "$r_host" "${sudo_prefix}sh -eu -c '
+    found=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
+      awk '\''BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}'\'' \"/proc/\$p/status\" 2>/dev/null || continue
+      exe=\$(readlink \"/proc/\$p/exe\" 2>/dev/null || true)
+      case \"\$exe\" in
+        \"/usr/local/bin/keel-derper\"|\"/usr/local/bin/keel-derper (deleted)\") ;;
+        *) continue ;;
+      esac
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
-        /usr/local/bin/keel-derper\\ *|keel-derper\\ *)
-          tr \"\\0\" \"\\n\" 2>/dev/null < \"/proc/\$p/cmdline\" | awk '\''
+        /usr/local/bin/keel-derper\\ *)
+          cand=\$(tr \"\\0\" \"\\n\" 2>/dev/null < \"/proc/\$p/cmdline\" | awk '\''
             want_ak { print \$0; exit }
             \$0 == \"--authorized-keys-file\" { want_ak = 1; next }
             /^--authorized-keys-file=/ { print substr(\$0, 24); exit }
-          '\''
-          exit 0
+          '\'')
+          if [ -n \"\$cand\" ]; then
+            if [ -n \"\$found\" ] && [ \"\$found\" != \"\$cand\" ]; then
+              exit 1
+            fi
+            found=\"\$cand\"
+          fi
           ;;
       esac
     done
+    [ -n \"\$found\" ] && printf \"%s\\n\" \"\$found\"
   '" 2>/dev/null | tail -n 1 || true
 }
 

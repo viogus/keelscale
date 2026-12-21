@@ -56,28 +56,29 @@ pub struct FileStamp {
 
 /// Inspect a regular file without following symlinks on either the file or its parent directory.
 pub fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, TlsError> {
+    let abs_path = crate::sys::absolutize_checked_path(path, label).map_err(TlsError::Policy)?;
+    let path = abs_path.as_path();
     let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => Some(p),
-        Some(_) => Some(Path::new(".")),
-        None => None,
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("/"),
     };
-    if let Some(parent) = parent {
-        let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
-            context: "stat parent directory",
-            source,
-        })?;
-        if pmeta.file_type().is_symlink() {
-            return Err(TlsError::Policy(format!(
-                "refusing symlinked {label} directory {}",
-                parent.display()
-            )));
-        }
-        if !pmeta.is_dir() {
-            return Err(TlsError::Policy(format!(
-                "{label} parent path {} is not a directory",
-                parent.display()
-            )));
-        }
+    #[cfg(unix)]
+    crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
+    let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
+        context: "stat parent directory",
+        source,
+    })?;
+    if pmeta.file_type().is_symlink() {
+        return Err(TlsError::Policy(format!(
+            "refusing symlinked {label} directory {}",
+            parent.display()
+        )));
+    }
+    if !pmeta.is_dir() {
+        return Err(TlsError::Policy(format!(
+            "{label} parent path {} is not a directory",
+            parent.display()
+        )));
     }
 
     let meta = fs::symlink_metadata(path).map_err(|source| TlsError::Io {
@@ -116,6 +117,9 @@ pub fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, TlsErro
 /// parent directory, and opened file descriptor (`fstat`) are owned by `root` or `current_euid()`,
 /// have single hardlink count (`nlink == 1`), and are neither group- nor world-writable.
 pub fn read_trusted_pid_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, TlsError> {
+    let abs_path =
+        crate::sys::absolutize_checked_path(path, "derper PID").map_err(TlsError::Policy)?;
+    let path = abs_path.as_path();
     let stamp = read_stamp(path, "derper PID")?;
     #[cfg(unix)]
     {
@@ -123,7 +127,7 @@ pub fn read_trusted_pid_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tls
 
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+            _ => Path::new("/"),
         };
         crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
         let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
@@ -156,11 +160,13 @@ pub fn read_regular_limited(
     max_bytes: u64,
     label: &'static str,
 ) -> Result<Vec<u8>, TlsError> {
+    let abs_path = crate::sys::absolutize_checked_path(path, label).map_err(TlsError::Policy)?;
+    let path = abs_path.as_path();
     #[cfg(unix)]
     {
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+            _ => Path::new("/"),
         };
         crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
     }
@@ -173,11 +179,13 @@ fn read_private_key_limited(
     max_bytes: u64,
     label: &'static str,
 ) -> Result<Vec<u8>, TlsError> {
+    let abs_path = crate::sys::absolutize_checked_path(path, label).map_err(TlsError::Policy)?;
+    let path = abs_path.as_path();
     #[cfg(unix)]
     {
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+            _ => Path::new("/"),
         };
         crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
     }
@@ -320,6 +328,10 @@ pub struct ReloadableCertResolver {
 
 impl ReloadableCertResolver {
     pub fn load(cert_path: PathBuf, key_path: PathBuf) -> Result<Self, TlsError> {
+        let cert_path = crate::sys::absolutize_checked_path(&cert_path, "TLS certificate path")
+            .map_err(TlsError::Policy)?;
+        let key_path = crate::sys::absolutize_checked_path(&key_path, "TLS key path")
+            .map_err(TlsError::Policy)?;
         let cert_stamp = read_stamp(&cert_path, "TLS")?;
         let key_stamp = read_stamp(&key_path, "TLS")?;
         let cert_pem = read_regular_limited(&cert_path, cert_stamp, MAX_PEM_BYTES, "TLS")?;
