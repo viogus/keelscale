@@ -8713,12 +8713,11 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
 
     // `[M-03]`: `retain_peers` keeps `inactive_disco` entries in `disco_boxes`.
     let active_k = DiscoPrivateKey::random().public_key();
+    sock.paths.lock().unwrap().entry(active_k).or_default();
     sock.paths
         .lock()
         .unwrap()
-        .entry(active_k)
-        .or_default()
-        .set_inactive_disco(Some(p_old));
+        .set_inactive_for(active_k, Some(p_old));
     drop(sock.get_or_cache_disco_box(p_old, false, None).unwrap());
     sock.retain_peers(&std::collections::HashSet::from([active_k]));
     assert!(sock.disco_boxes.lock().unwrap().contains_key(&p_old));
@@ -9141,4 +9140,49 @@ async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor
     live.insert(peer_pub);
     sock.retain_peers(&live);
     assert!(sock.has_seen_disco_nonce(peer_pub, nonce));
+}
+
+#[tokio::test]
+async fn post_d1d7da5_silent_disco_requires_aead_confirm_and_retain_prunes_relay_alloc() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51844".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_silent_disco(true);
+    lock(&sock.paths)
+        .get_mut(&peer_pub)
+        .unwrap()
+        .invalidate_disco_path();
+    assert!(sock.best_addr(&peer_pub).is_none());
+
+    // Pre-AEAD pending UDP observation MUST NOT extend `trust_until`.
+    sock.record_pending_udp_rx_with_local_ip(&peer_pub, addr, None);
+    assert!(sock.best_addr(&peer_pub).is_none());
+
+    // Post-AEAD confirmation extends `trust_until`.
+    sock.confirm_authenticated_udp_rx(&peer_pub);
+    assert_eq!(sock.best_addr(&peer_pub), Some(addr));
+
+    // `retain_peers` purges removed targets from `relay_alloc`.
+    let srv = DiscoPrivateKey::random().public_key();
+    {
+        let mut st = lock(&sock.relay_alloc);
+        st.pending_by_gen.insert(
+            7,
+            super::relay_alloc::PendingRelayAlloc {
+                relay_server_disco: srv,
+                target_peer_disco: peer_pub,
+                target_peer_node: ts_keys::NodePrivateKey::random().public_key(),
+                target_peer_region: Some(1),
+                sent_at: Instant::now(),
+            },
+        );
+    }
+    sock.retain_peers(&std::collections::HashSet::new());
+    assert!(lock(&sock.relay_alloc).pending_by_gen.is_empty());
 }

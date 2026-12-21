@@ -22,6 +22,12 @@ impl MagicSock {
         if lock(&self.invalid_disco_keys).contains(key) {
             return None;
         }
+        if let Some(&(_, _, cid)) = lock(&self.disco_boxes).get(key) {
+            return Some(cid);
+        }
+        if let Some(&cid) = lock(&self.key_cofactors).get(key) {
+            return Some(cid);
+        }
         let cid = ts_keys::x25519_cofactor_id(&key.to_bytes()).filter(|cid| {
             self.our_disco_cofactor_id.is_some_and(|my_cid| {
                 let mut diff = 0u8;
@@ -31,15 +37,24 @@ impl MagicSock {
                 diff != 0
             })
         });
-        if cid.is_none() {
-            const MAX_INVALID_DISCO_KEYS: usize = 256;
-            let mut inv = lock(&self.invalid_disco_keys);
-            if inv.len() >= MAX_INVALID_DISCO_KEYS {
-                inv.clear();
+        if let Some(cid) = cid {
+            let mut kc = lock(&self.key_cofactors);
+            if kc.len() >= Self::MAX_KEY_COFACTORS
+                && !kc.contains_key(key)
+                && let Some(ev) = kc.keys().next().copied()
+            {
+                kc.remove(&ev);
             }
-            inv.insert(*key);
+            kc.insert(*key, cid);
+            return Some(cid);
         }
-        cid
+        const MAX_INVALID_DISCO_KEYS: usize = 256;
+        let mut inv = lock(&self.invalid_disco_keys);
+        if inv.len() >= MAX_INVALID_DISCO_KEYS {
+            inv.clear();
+        }
+        inv.insert(*key);
+        None
     }
 
     /// Return `true` iff `key` is canonical, contributory, and not equal or 8-torsion equivalent

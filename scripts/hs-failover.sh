@@ -825,6 +825,7 @@ cmd_failback() {
     tar -o -C /var/run/hs-failback-stage/unpack -xzf /var/run/hs-failback-stage/hs-failback-cfg.tgz
     [ -z \"\$(find /var/run/hs-failback-stage/unpack -type l)\" ]
     [ -z \"\$(find /var/run/hs-failback-stage/unpack ! -type d -links +1)\" ]
+    [ -z \"\$(find /var/run/hs-failback-stage/unpack ! -type f ! -type d)\" ]
     if [ -d /etc/headscale/policies ] && [ ! -L /etc/headscale/policies ]; then
       if [ -d /var/run/hs-failback-stage/unpack/policies ]; then
         for existing in /etc/headscale/policies/* /etc/headscale/policies/.*; do

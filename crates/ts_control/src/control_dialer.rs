@@ -108,7 +108,8 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
             let is_wireserver = oct == [168, 63, 129, 16];
             let is_bench_or_ietf = (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
-                || (oct[0] == 198 && (oct[1] & 0xfe) == 18);
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99);
             if v4.is_unspecified()
                 || v4.is_link_local()
                 || v4.is_multicast()
@@ -137,6 +138,9 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
             let is_6to4 = seg[0] == 0x2002;
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_bmwg_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
+            let is_orchid_v6 = seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1]);
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_doc = (seg[0] == 0x2001 && seg[1] == 0x0db8)
                 || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0);
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
@@ -145,11 +149,14 @@ fn is_permitted_control_plan_ip(ip: core::net::IpAddr, control_host: &str) -> bo
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
+                || is_site_local
                 || is_nat64
                 || is_v4_compat
                 || is_siit
                 || is_6to4
                 || is_teredo
+                || is_bmwg_v6
+                || is_orchid_v6
                 || is_doc
                 || is_discard
                 || is_ts_ula

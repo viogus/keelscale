@@ -2427,3 +2427,150 @@ fn post_44e71b3_dynamic_node_without_hostinfo_does_not_claim_auto_approve_routes
     );
     assert!(inner.primary_owners.is_empty());
 }
+
+#[test]
+fn post_d1d7da5_expired_dynamic_node_clears_persisted_routes() {
+    let tmp = TempControlDir::new("post-d1d7da5-exp-routes");
+    let bk_secret = "kctl-postd1d7da5-exp-routes-secret";
+    let manifest_json = format!(
+        r#"{{
+  "domain": "postd1d7da5.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:rtr": ["ops@example.com"]}},
+  "bootstrap_keys": [{{
+    "key_sha256": "{}",
+    "tags": ["tag:rtr"],
+    "auto_approve_routes": ["10.77.0.0/24"]
+  }}],
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        sha256_hex(bk_secret)
+    );
+    let state_path = tmp.path().join("state.json");
+    let manifest = TailnetManifest::parse_and_validate(&manifest_json).expect("valid manifest");
+    let state = super::state::ControlState::new_with_state_file(
+        manifest.clone(),
+        None,
+        Some(state_path.clone()),
+    )
+    .unwrap();
+    let node_a = NodeState::generate();
+    let route: ipnet::IpNet = "10.77.0.0/24".parse().unwrap();
+    let (reg, _) = state.handle_register(
+        node_a.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_a.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: bk_secret.to_string(),
+            }),
+            hostinfo: Some(super::wire::WireHostInfo {
+                routable_ips: vec![route],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(reg.machine_authorized);
+    let (exp_reg, _) = state.handle_register(
+        node_a.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_a.node_keys.public),
+            expiry: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+            ..Default::default()
+        },
+    );
+    assert!(exp_reg.node_key_expired);
+    {
+        let inner = state.lock_inner();
+        let nid = inner.key_to_id[&node_a.node_keys.public];
+        let rec = &inner.nodes[&nid];
+        assert!(rec.expired);
+        assert!(rec.advertised_routes.is_empty());
+        assert!(rec.hostinfo.routable_ips.is_empty());
+        assert!(!rec.has_reported_hostinfo);
+    }
+    let persisted = super::persist::load_persisted_state(&state_path)
+        .unwrap()
+        .expect("persisted state exists");
+    assert_eq!(persisted.dynamic_nodes.len(), 1);
+    assert!(persisted.dynamic_nodes[0].advertised_routes.is_empty());
+
+    // Simulate a legacy persisted state file with routes on an expired node: restore must clear.
+    let mut legacy = persisted;
+    legacy.dynamic_nodes[0].advertised_routes = vec![route];
+    super::persist::save_persisted_state(&state_path, &legacy).unwrap();
+    let reloaded =
+        super::state::ControlState::new_with_state_file(manifest, None, Some(state_path)).unwrap();
+    let inner = reloaded.lock_inner();
+    let nid = inner.key_to_id[&node_a.node_keys.public];
+    assert!(inner.nodes[&nid].advertised_routes.is_empty());
+    assert!(inner.nodes[&nid].hostinfo.routable_ips.is_empty());
+    assert!(!inner.nodes[&nid].has_reported_hostinfo);
+}
+
+#[test]
+fn post_d1d7da5_pure_online_flip_skips_unrelated_peer_broadcast_across_multi_rev_burst() {
+    let to_hex = |seed: u8| -> String {
+        ts_keys::NodePrivateKey::from([seed; 32])
+            .public_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let (k1, k2, k3) = (to_hex(0x11), to_hex(0x22), to_hex(0x33));
+    let manifest_json = format!(
+        r#"{{
+  "domain": "revburst.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [
+    {{"id": 1, "login_name": "a@example.com"}},
+    {{"id": 2, "login_name": "b@example.com"}}
+  ],
+  "nodes": [
+    {{"id": 1, "name": "alice", "user": "a@example.com", "ipv4": "100.64.0.1", "node_key": "nodekey:{k1}"}},
+    {{"id": 2, "name": "bob", "user": "b@example.com", "ipv4": "100.64.0.2", "node_key": "nodekey:{k2}"}},
+    {{"id": 3, "name": "carol", "user": "b@example.com", "ipv4": "100.64.0.3", "node_key": "nodekey:{k3}"}}
+  ],
+  "acls": [{{"src": ["b@example.com"], "dst": ["b@example.com:*"]}}]
+}}"#
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_json).expect("valid manifest");
+    let state = super::state::ControlState::new_with_state_file(manifest, None, None).unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(1u64);
+    drop(rx);
+    let mut inner = state.lock_inner();
+    let start_rev = inner.revision;
+    let (tx2, _rx2) = tokio::sync::watch::channel(start_rev);
+    // Flip bob (2) and carol (3) online without route/policy change across 2 revisions.
+    super::state_helpers::handle_node_online_transition(&mut inner, &tx2, 2, false);
+    super::state_helpers::handle_node_online_transition(&mut inner, &tx2, 3, false);
+    let end_rev = inner.revision;
+    assert_eq!(end_rev, start_rev + 2);
+    let alice_visible = std::collections::BTreeSet::new();
+    assert!(super::state_helpers::can_skip_single_node_rev_inner(
+        &inner,
+        start_rev,
+        end_rev,
+        1,
+        &alice_visible,
+    ));
+    let bob_visible: std::collections::BTreeSet<i64> = [3].into_iter().collect();
+    assert!(!super::state_helpers::can_skip_single_node_rev_inner(
+        &inner,
+        start_rev,
+        end_rev,
+        2,
+        &bob_visible,
+    ));
+    // A global revision inside the window prevents skipping.
+    super::state_helpers::bump_revision(&mut inner, &tx2);
+    assert!(!super::state_helpers::can_skip_single_node_rev_inner(
+        &inner,
+        start_rev,
+        inner.revision,
+        1,
+        &alice_visible,
+    ));
+}

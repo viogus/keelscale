@@ -4065,3 +4065,55 @@ fn l08_lockdown_suppresses_outbound_disco_advertisement() {
         "lockdown filter must suppress outbound disco advertisement and emit only queued data"
     );
 }
+
+#[test]
+fn post_d1d7da5_responder_handshake_response_duplicates_to_fallback_underlay() {
+    let a_key = NodeKeyPair::new();
+    let b_key = NodeKeyPair::new();
+    let a_pub = a_key.public;
+    let b_pub = b_key.public;
+    let peer_a = PeerId(1);
+    let peer_b = PeerId(2);
+    let direct_tid = UnderlayTransportId(10);
+    let derp_tid = UnderlayTransportId(20);
+
+    let mut a = DataPlane::new(a_key);
+    let mut b = DataPlane::new(b_key);
+    a.wireguard.upsert_peer(
+        ts_tunnel::PeerId(peer_b.0),
+        ts_tunnel::PeerConfig {
+            key: b_pub,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b.wireguard.upsert_peer(
+        ts_tunnel::PeerId(peer_a.0),
+        ts_tunnel::PeerConfig {
+            key: a_pub,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b.ur_out.table.insert(peer_a, direct_tid);
+    b.fallback_ur_out.insert(peer_a, derp_tid);
+
+    let init = a
+        .wireguard
+        .send([(
+            ts_tunnel::PeerId(peer_b.0),
+            vec![PacketMut::from(&b"hello"[..])],
+        )])
+        .to_peers
+        .remove(&ts_tunnel::PeerId(peer_b.0))
+        .expect("handshake initiation");
+    let res = b.process_inbound(init);
+    assert!(
+        res.to_peers.contains_key(&(direct_tid, peer_a)),
+        "primary direct underlay must receive handshake response"
+    );
+    assert!(
+        res.to_peers.contains_key(&(derp_tid, peer_a)),
+        "fallback DERP underlay must receive duplicated handshake response"
+    );
+}

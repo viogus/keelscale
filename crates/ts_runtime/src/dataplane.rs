@@ -518,6 +518,8 @@ pub struct DataplaneActor {
     disco_key_task: tokio::task::JoinHandle<()>,
     /// Refreshes the WireGuard static keypair in-place when control confirms a rotated node key.
     node_key_task: tokio::task::JoinHandle<()>,
+    /// Live confirmed node keypair for rejecting peer keys sharing our X25519 cofactor.
+    active_node_key_rx: tokio::sync::watch::Receiver<ts_keys::NodeKeyPair>,
     /// Persistent-keepalive interval applied to every upserted peer (or `None` to disable). Snapshot
     /// of [`Env::persistent_keepalive_interval`] taken at actor start. See the peer-upsert handler.
     persistent_keepalive_interval: Option<std::time::Duration>,
@@ -799,6 +801,19 @@ impl Actor for DataplaneActor {
             })))
             .await;
 
+        let auth_udp_rx_hook = env.auth_udp_rx_hook.clone();
+        dataplane
+            .install_authenticated_udp_rx_hook(Some(Arc::new(move |peers| {
+                let cb = auth_udp_rx_hook
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(cb) = cb {
+                    cb(peers);
+                }
+            })))
+            .await;
+
         let disco_key_env = env.clone();
         let disco_key_task = tokio::task::spawn(async move {
             while let Some((peer, advert)) = disco_key_rx.recv().await {
@@ -830,6 +845,7 @@ impl Actor for DataplaneActor {
             task_dataplane.run().await;
         });
 
+        let active_node_key_rx = node_key_rx.clone();
         let mut node_key_shutdown = env.shutdown.clone();
         let node_key_dp = dataplane.clone();
         let node_key_task = tokio::task::spawn(async move {
@@ -856,6 +872,7 @@ impl Actor for DataplaneActor {
             task,
             disco_key_task,
             node_key_task,
+            active_node_key_rx,
             persistent_keepalive_interval,
             forward_routes_rx,
             enable_ipv6,
@@ -1129,8 +1146,17 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
             let wg = &mut dp.wireguard;
 
+            let self_pub_bytes = self.active_node_key_rx.borrow().public.to_bytes();
+            let mut vacated_cofactors: std::collections::HashSet<[u8; 32]> =
+                std::collections::HashSet::new();
             for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
+                let ts_id = ts_tunnel::PeerId(delete.0);
+                if let Some(old_key) = wg.peer_key(ts_id)
+                    && let Some(cid) = ts_keys::x25519_cofactor_id(&old_key.to_bytes())
+                {
+                    vacated_cofactors.insert(cid);
+                }
+                wg.remove_peer(ts_id);
             }
 
             let local_tn = msg.peers.local_tailnet();
@@ -1148,19 +1174,51 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             for &upsert in &sorted_upserts {
                 let ts_id = ts_tunnel::PeerId(upsert.0);
                 let Some((_, node)) = msg.peers.get(&upsert) else {
+                    if let Some(old_key) = wg.peer_key(ts_id)
+                        && let Some(cid) = ts_keys::x25519_cofactor_id(&old_key.to_bytes())
+                    {
+                        vacated_cofactors.insert(cid);
+                    }
                     wg.remove_peer(ts_id);
                     continue;
                 };
-                let is_nk_owner = msg.peers.has(&node.node_key) == Some(upsert);
                 let key_bytes = node.node_key.to_bytes();
-                let invalid = !is_nk_owner
+                let invalid = !msg.peers.is_tunnel_peer_owner(upsert)
                     || node.expired
                     || node.unsigned_peer_api_only
                     || !ts_keys::is_canonical_x25519_public(&key_bytes)
-                    || !ts_keys::is_contributory_x25519_public(&key_bytes);
+                    || !ts_keys::is_contributory_x25519_public(&key_bytes)
+                    || ts_keys::x25519_keys_share_cofactor(&key_bytes, &self_pub_bytes);
                 if invalid || wg.peer_key(ts_id).is_some_and(|k| k != node.node_key) {
+                    if let Some(old_key) = wg.peer_key(ts_id)
+                        && let Some(cid) = ts_keys::x25519_cofactor_id(&old_key.to_bytes())
+                    {
+                        vacated_cofactors.insert(cid);
+                    }
                     wg.remove_peer(ts_id);
                 }
+            }
+
+            // If removing a displaced or deleted peer vacated its X25519 cofactor slot, re-upsert
+            // the surviving authoritative owner even when it wasn't listed in `msg.upserts`.
+            let mut added_survivor = false;
+            for cid in vacated_cofactors {
+                if let Some(survivor) = msg.peers.cofactor_owner(&cid)
+                    && msg.peers.is_tunnel_peer_owner(survivor)
+                    && !sorted_upserts.contains(&survivor)
+                {
+                    sorted_upserts.push(survivor);
+                    added_survivor = true;
+                }
+            }
+            if added_survivor {
+                sorted_upserts.sort_by_key(|p| {
+                    let is_foreign = !msg
+                        .peers
+                        .get(p)
+                        .is_some_and(|(_, n)| n.in_local_tailnet(local_tn));
+                    (is_foreign, p.0)
+                });
             }
 
             // Pass 2: clear any stale owner holding `node.node_key` under a different `PeerId`,
@@ -1173,10 +1231,15 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     );
                     continue;
                 };
-                if msg.peers.has(&node.node_key) != Some(upsert) {
+                if !msg.peers.is_tunnel_peer_owner(upsert) {
                     continue;
                 }
-                if let Some(cid) = ts_keys::x25519_cofactor_id(&node.node_key.to_bytes())
+                let key_bytes = node.node_key.to_bytes();
+                if ts_keys::x25519_keys_share_cofactor(&key_bytes, &self_pub_bytes) {
+                    wg.remove_peer(ts_tunnel::PeerId(upsert.0));
+                    continue;
+                }
+                if let Some(cid) = ts_keys::x25519_cofactor_id(&key_bytes)
                     && let Some(cof_owner) = wg.peer_id_by_cofactor(&cid)
                     && cof_owner != ts_tunnel::PeerId(upsert.0)
                 {
@@ -1186,7 +1249,7 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                         Some((_, onode)) => {
                             onode.expired
                                 || onode.unsigned_peer_api_only
-                                || msg.peers.has(&onode.node_key) != Some(owner_pid)
+                                || !msg.peers.is_tunnel_peer_owner(owner_pid)
                                 || (node.in_local_tailnet(local_tn)
                                     && !onode.in_local_tailnet(local_tn))
                         }

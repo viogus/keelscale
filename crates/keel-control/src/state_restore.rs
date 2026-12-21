@@ -150,17 +150,21 @@ pub(crate) fn restore_persisted_dynamic_nodes(
             persist_in_flight: false,
             expired: pd.expired,
         };
-        let rem_approved = MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
-        let clean_routes = filter_advertised_routes_for_record(
-            &rec,
-            pd.advertised_routes.iter().copied(),
-            manifest_arc,
-            rem_approved,
-        );
-        rec.has_reported_hostinfo = !clean_routes.is_empty();
-        rec.advertised_routes = clean_routes.clone();
-        rec.hostinfo.routable_ips = clean_routes;
-        if !rec.expired {
+        if rec.expired {
+            rec.has_reported_hostinfo = false;
+            rec.advertised_routes.clear();
+            rec.hostinfo.routable_ips.clear();
+        } else {
+            let rem_approved = MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
+            let clean_routes = filter_advertised_routes_for_record(
+                &rec,
+                pd.advertised_routes.iter().copied(),
+                manifest_arc,
+                rem_approved,
+            );
+            rec.has_reported_hostinfo = !clean_routes.is_empty();
+            rec.advertised_routes = clean_routes.clone();
+            rec.hostinfo.routable_ips = clean_routes;
             total_dyn_routes += rec.candidate_approved_routes(manifest_arc).len();
         }
         used_v4.insert(rec.ipv4);

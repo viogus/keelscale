@@ -108,8 +108,109 @@ pub(super) async fn demux_receive_batch<
     .0
 }
 
+/// Per-peer path map paired with an O(1) `inactive_disco -> active_disco` reverse index so
+/// pre-AEAD UDP and DERP Disco checks never scan all peers under `self.paths`.
+#[derive(Default)]
+pub(super) struct PathTable {
+    by_active: HashMap<DiscoPublicKey, PeerPaths>,
+    inactive_to_active: HashMap<DiscoPublicKey, DiscoPublicKey>,
+}
+
+impl core::ops::Deref for PathTable {
+    type Target = HashMap<DiscoPublicKey, PeerPaths>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_active
+    }
+}
+
+impl core::ops::DerefMut for PathTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.by_active
+    }
+}
+
+impl PathTable {
+    pub(super) fn inactive_owner(&self, key: &DiscoPublicKey) -> Option<&PeerPaths> {
+        let active = self.inactive_to_active.get(key)?;
+        self.by_active.get(active)
+    }
+
+    pub(super) fn contains_inactive(&self, key: &DiscoPublicKey) -> bool {
+        self.inactive_to_active.contains_key(key)
+    }
+
+    pub(super) fn set_inactive_for(
+        &mut self,
+        active: DiscoPublicKey,
+        inactive: Option<DiscoPublicKey>,
+    ) {
+        if let Some(prev) = self
+            .by_active
+            .get(&active)
+            .and_then(PeerPaths::inactive_disco)
+            && self.inactive_to_active.get(&prev) == Some(&active)
+        {
+            self.inactive_to_active.remove(&prev);
+        }
+        if let Some(pp) = self.by_active.get_mut(&active) {
+            pp.set_inactive_disco(inactive);
+            if let Some(inact) = inactive {
+                self.inactive_to_active.insert(inact, active);
+            }
+        }
+    }
+
+    pub(super) fn insert_active(&mut self, active: DiscoPublicKey, mut pp: PeerPaths) {
+        if let Some(old) = self
+            .by_active
+            .get(&active)
+            .and_then(PeerPaths::inactive_disco)
+            && self.inactive_to_active.get(&old) == Some(&active)
+        {
+            self.inactive_to_active.remove(&old);
+        }
+        if let Some(inact) = pp.inactive_disco() {
+            pp.set_inactive_disco(Some(inact));
+            self.inactive_to_active.insert(inact, active);
+        }
+        self.by_active.insert(active, pp);
+    }
+
+    pub(super) fn remove_active(&mut self, active: &DiscoPublicKey) -> Option<PeerPaths> {
+        let removed = self.by_active.remove(active)?;
+        if let Some(prev) = removed.inactive_disco()
+            && self.inactive_to_active.get(&prev) == Some(active)
+        {
+            self.inactive_to_active.remove(&prev);
+        }
+        Some(removed)
+    }
+
+    pub(super) fn retain_active(
+        &mut self,
+        mut keep: impl FnMut(&DiscoPublicKey, &mut PeerPaths) -> bool,
+    ) {
+        let inactive_idx = &mut self.inactive_to_active;
+        self.by_active.retain(|k, v| {
+            let kept = keep(k, v);
+            if !kept
+                && let Some(prev) = v.inactive_disco()
+                && inactive_idx.get(&prev) == Some(k)
+            {
+                inactive_idx.remove(&prev);
+            }
+            kept
+        });
+        let by_active = &self.by_active;
+        self.inactive_to_active.retain(|inact, active| {
+            by_active.get(active).and_then(PeerPaths::inactive_disco) == Some(*inact)
+        });
+    }
+}
+
 /// Shared, per-peer path state keyed by the peer's disco key.
-pub(super) type Paths = Arc<Mutex<HashMap<DiscoPublicKey, PeerPaths>>>;
+pub(super) type Paths = Arc<Mutex<PathTable>>;
 
 /// Cap on the number of outstanding (unanswered) STUN Binding Requests we track at once.
 ///

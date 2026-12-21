@@ -247,79 +247,100 @@ impl RouteUpdater {
             return;
         };
 
+        let self_expired_or_unsigned = self
+            .last_self_node
+            .as_ref()
+            .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         let mut overlay_out = ts_bart::Table::default();
         let mut overlay_entries: Vec<(ipnet::IpNet, PeerId)> = Vec::new();
         let mut derp_underlay = HashMap::default();
-        let peer_ids: Vec<PeerId> = state.peers.peers().keys().copied().collect();
+        let local_tn = state.peers.local_tailnet();
+        let owned_peers: Vec<(&PeerId, &ts_control::Node)> = if self_expired_or_unsigned {
+            Vec::new()
+        } else {
+            let mut v: Vec<(&PeerId, &ts_control::Node)> = state
+                .peers
+                .peers()
+                .iter()
+                .filter(|(id, p)| {
+                    !p.expired
+                        && !p.unsigned_peer_api_only
+                        && state.peers.is_tunnel_peer_owner(**id)
+                })
+                .collect();
+            v.sort_by_key(|(_, p)| (p.in_local_tailnet(local_tn), p.stable_id.0.as_str()));
+            v
+        };
+        let peer_ids: Vec<PeerId> = owned_peers.iter().map(|(id, _)| **id).collect();
 
         // Query the direct manager once for live UDP path summaries (`Direct` or `PeerRelay`),
         // supplying both `direct_ready` and quality/cost telemetry for `ExitNodeSelector::Auto`.
-        let udp_paths = match self
-            .direct
-            .ask(direct::PeerUdpPaths { ids: peer_ids })
-            .await
-        {
-            Ok(paths) => paths,
-            Err(e) => {
-                tracing::error!(error = %e, "direct manager unavailable, staying on derp");
-                HashMap::new()
+        let udp_paths = if self_expired_or_unsigned {
+            HashMap::new()
+        } else {
+            match self
+                .direct
+                .ask(direct::PeerUdpPaths { ids: peer_ids })
+                .await
+            {
+                Ok(paths) => paths,
+                Err(e) => {
+                    tracing::error!(error = %e, "direct manager unavailable, staying on derp");
+                    HashMap::new()
+                }
             }
         };
         let direct_ready: HashSet<PeerId> = udp_paths.keys().copied().collect();
 
         let exit_node_selector = self.env.exit_node();
         let mut auto_exit_changed = false;
-        let exit_node_id = match exit_node_selector.as_ref() {
-            Some(ts_control::ExitNodeSelector::Auto) => {
-                let home_region = *self.home_region_rx.borrow();
-                let picked = crate::auto_exit::pick_auto_exit_node_in_tailnet(
-                    state.peers.peers().iter(),
-                    &udp_paths,
-                    home_region,
-                    self.last_exit_node_id.as_ref(),
-                    state.peers.local_tailnet(),
-                );
-                if *self.auto_exit_tx.borrow() != picked {
-                    self.auto_exit_tx.send_replace(picked.clone());
-                    auto_exit_changed = true;
-                    force = true;
-                }
-                picked
+        let exit_node_id = if self_expired_or_unsigned {
+            if self.auto_exit_tx.borrow().is_some() {
+                self.auto_exit_tx.send_replace(None);
+                auto_exit_changed = true;
             }
-            Some(sel) => {
-                if self.auto_exit_tx.borrow().is_some() {
-                    self.auto_exit_tx.send_replace(None);
-                    auto_exit_changed = true;
+            None
+        } else {
+            match exit_node_selector.as_ref() {
+                Some(ts_control::ExitNodeSelector::Auto) => {
+                    let home_region = *self.home_region_rx.borrow();
+                    let picked = crate::auto_exit::pick_auto_exit_node_in_tailnet(
+                        owned_peers.iter().copied(),
+                        &udp_paths,
+                        home_region,
+                        self.last_exit_node_id.as_ref(),
+                        local_tn,
+                    );
+                    if *self.auto_exit_tx.borrow() != picked {
+                        self.auto_exit_tx.send_replace(picked.clone());
+                        auto_exit_changed = true;
+                        force = true;
+                    }
+                    picked
                 }
-                sel.resolve_in_tailnet(state.peers.peers().values(), state.peers.local_tailnet())
-            }
-            None => {
-                if self.auto_exit_tx.borrow().is_some() {
-                    self.auto_exit_tx.send_replace(None);
-                    auto_exit_changed = true;
+                Some(sel) => {
+                    if self.auto_exit_tx.borrow().is_some() {
+                        self.auto_exit_tx.send_replace(None);
+                        auto_exit_changed = true;
+                    }
+                    sel.resolve_in_tailnet(owned_peers.iter().map(|(_, p)| *p), local_tn)
                 }
-                None
+                None => {
+                    if self.auto_exit_tx.borrow().is_some() {
+                        self.auto_exit_tx.send_replace(None);
+                        auto_exit_changed = true;
+                    }
+                    None
+                }
             }
         };
         // Whether the configured exit node (if any) was matched to a peer that actually advertises
         // a default route. Stays false on a typo'd/stale selector or a peer that dropped its `/0`,
         // which is fail-closed (internet-bound traffic is dropped) but otherwise silent — we warn
         // below so the black-hole is diagnosable in the field.
-        let mut exit_node_satisfied = exit_node_selector.is_none();
+        let mut exit_node_satisfied = exit_node_selector.is_none() || self_expired_or_unsigned;
 
-        let local_tn = state.peers.local_tailnet();
-        let mut ordered_peers: Vec<(&PeerId, &ts_control::Node)> = state
-            .peers
-            .peers()
-            .iter()
-            .filter(|(id, p)| {
-                !p.expired
-                    && !p.unsigned_peer_api_only
-                    && state.peers.has(&p.node_key) == Some(**id)
-            })
-            .collect();
-        ordered_peers.sort_by_key(|(_, p)| (p.in_local_tailnet(local_tn), p.stable_id.0.as_str()));
-        for (id, peer) in ordered_peers {
+        for (id, peer) in &owned_peers {
             let span = tracing::trace_span!(
                 "peer_update",
                 peer_key = %peer.node_key,
@@ -353,14 +374,42 @@ impl RouteUpdater {
                 if ts_control::is_forbidden_non_exit_prefix(route) {
                     continue;
                 }
-                if peer.is_self_address(route) && state.peers.has(&route.addr()) != Some(*id) {
+                let is_host_prefix = matches!(route, ipnet::IpNet::V4(v4) if v4.prefix_len() == 32)
+                    || matches!(route, ipnet::IpNet::V6(v6) if v6.prefix_len() == 128);
+                let route_is_self = self.last_self_node.as_ref().is_some_and(|me| {
+                    me.is_self_address(route)
+                        || (is_host_prefix
+                            && (route.addr()
+                                == core::net::IpAddr::V4(me.tailnet_address.ipv4.addr())
+                                || route.addr()
+                                    == core::net::IpAddr::V6(me.tailnet_address.ipv6.addr())))
+                });
+                if route_is_self {
+                    continue;
+                }
+                if is_host_prefix {
+                    let addr_owner = state.peers.has(&route.addr());
+                    if addr_owner.is_some_and(|owner| owner != **id) {
+                        continue;
+                    }
+                    let is_service_vip = peer
+                        .service_vips
+                        .values()
+                        .flatten()
+                        .any(|vip| *vip == route.addr());
+                    if peer.is_self_address(route) && !is_service_vip && addr_owner != Some(**id) {
+                        continue;
+                    }
+                } else if peer.is_self_address(route)
+                    && state.peers.has(&route.addr()) != Some(**id)
+                {
                     continue;
                 }
                 if matches!(route, ipnet::IpNet::V4(_)) && route.prefix_len() <= 1 {
                     exit_node_satisfied = true;
                 }
-                overlay_out.insert(*route, OutboundRouteAction::Wireguard(*id));
-                overlay_entries.push((*route, *id));
+                overlay_out.insert(*route, OutboundRouteAction::Wireguard(**id));
+                overlay_entries.push((*route, **id));
             }
 
             // The relay region for this peer. Prefer the netmap's home region; when control carried
@@ -375,7 +424,7 @@ impl RouteUpdater {
                 Some(region) => Some(region),
                 None => match self
                     .multiderp
-                    .ask(multiderp::RegionForPeer { peer: *id })
+                    .ask(multiderp::RegionForPeer { peer: **id })
                     .await
                 {
                     Ok(region) => region,
@@ -396,7 +445,7 @@ impl RouteUpdater {
                 .await
             {
                 Ok(Some(transport_id)) => {
-                    derp_underlay.insert(*id, transport_id);
+                    derp_underlay.insert(**id, transport_id);
                 }
                 Ok(None) => {
                     tracing::error!(parent: &span, "no region stored in multiderp, no underlay route");
@@ -443,15 +492,16 @@ impl RouteUpdater {
         // Republish the active exit node for the MagicDNS responder's DoH delegation. Only an exit
         // node that was actually satisfied (matched a peer advertising a default route) is eligible;
         // a stale/typo'd selector publishes `None` so recursion stays local (fail-closed, no leak).
-        let active_exit_id = exit_node_satisfied.then(|| exit_node_id.clone()).flatten();
+        let active_exit_id = if self_expired_or_unsigned {
+            None
+        } else {
+            exit_node_satisfied.then(|| exit_node_id.clone()).flatten()
+        };
         let active_exit_node = active_exit_id.as_ref().and_then(|id| {
-            state
-                .peers
-                .peers()
-                .values()
-                .find(|peer| &peer.stable_id == id)
-                .cloned()
-                .map(Arc::new)
+            owned_peers
+                .iter()
+                .find(|(_, peer)| &peer.stable_id == id)
+                .map(|(_, peer)| Arc::new((*peer).clone()))
         });
         let active_exit_doh = active_exit_node
             .as_deref()
@@ -614,6 +664,9 @@ fn split_inbound_routes(
     advertised_routes: &[ipnet::IpNet],
 ) -> ts_bart::Table<InboundRouteAction> {
     let mut out = ts_bart::Table::default();
+    if node.expired || node.unsigned_peer_api_only {
+        return out;
+    }
 
     for &accepted_route in &node.accepted_routes {
         let r = accepted_route.trunc();
@@ -773,7 +826,7 @@ mod tests {
                 ipv4: "100.64.0.7/32".parse().unwrap(),
                 ipv6: "fd7a:115c:a1e0::7/128".parse().unwrap(),
             },
-            node_key: [0u8; 32].into(),
+            node_key: ts_keys::NodePrivateKey::from([0x44u8; 32]).public_key(),
             node_key_expiry: None,
             expired: false,
             online: None,

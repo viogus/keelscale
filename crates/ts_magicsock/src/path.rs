@@ -327,6 +327,9 @@ pub struct PeerPaths {
     inactive_disco: Option<DiscoPublicKey>,
     /// Which peer disco key sealed the pong that last confirmed [`best`](Self::best).
     confirmed_by: Option<DiscoPublicKey>,
+    /// Most recent pre-AEAD UDP WireGuard-shaped datagram observed from `best` under silent-disco,
+    /// confirmed into `trust_until` only after WireGuard AEAD verifies (`Dual 2A H-02`).
+    pending_udp_rx: Option<(SocketAddr, Instant)>,
 }
 
 impl PeerPaths {
@@ -563,6 +566,30 @@ impl PeerPaths {
     pub fn note_recv_activity(&mut self, src: SocketAddr, now: Instant) {
         if self.heartbeat_disabled && self.best == Some(src) {
             self.trust_until = Some(now + TRUST_DURATION);
+            self.pending_udp_rx = None;
+        }
+    }
+
+    /// Record the source address/time of an inbound UDP datagram matching `best` under silent-disco
+    /// WITHOUT extending `trust_until` until WireGuard AEAD verifies via [`Self::confirm_pending_udp_rx`].
+    pub fn record_pending_udp_rx(&mut self, src: SocketAddr, now: Instant) {
+        if self.heartbeat_disabled && self.best == Some(src) {
+            self.pending_udp_rx = Some((src, now));
+        }
+    }
+
+    /// Extend `trust_until` after WireGuard AEAD authenticates a UDP packet from this peer.
+    pub fn confirm_pending_udp_rx(&mut self, now: Instant) {
+        if !self.heartbeat_disabled {
+            self.pending_udp_rx = None;
+            return;
+        }
+        if let Some((src, rx_at)) = self.pending_udp_rx
+            && self.best == Some(src)
+            && now.saturating_duration_since(rx_at) <= TRUST_DURATION
+        {
+            self.trust_until = Some(now + TRUST_DURATION);
+            self.pending_udp_rx = None;
         }
     }
 

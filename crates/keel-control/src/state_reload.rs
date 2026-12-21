@@ -256,15 +256,19 @@ impl ControlState {
             dyn_rec.ephemeral |= bk.ephemeral;
             dyn_rec.persist_in_flight = false;
             let rem_approved = MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
-            let clean_routes = filter_advertised_routes_for_record(
-                &dyn_rec,
-                dyn_rec.advertised_routes.iter().copied(),
-                &next_arc,
-                rem_approved,
-            );
-            dyn_rec.advertised_routes = clean_routes.clone();
-            dyn_rec.hostinfo.routable_ips = clean_routes;
-            if !dyn_rec.expired {
+            if dyn_rec.expired {
+                dyn_rec.advertised_routes.clear();
+                dyn_rec.hostinfo.routable_ips.clear();
+                dyn_rec.has_reported_hostinfo = false;
+            } else {
+                let clean_routes = filter_advertised_routes_for_record(
+                    &dyn_rec,
+                    dyn_rec.advertised_routes.iter().copied(),
+                    &next_arc,
+                    rem_approved,
+                );
+                dyn_rec.advertised_routes = clean_routes.clone();
+                dyn_rec.hostinfo.routable_ips = clean_routes;
                 total_dyn_routes += dyn_rec.candidate_approved_routes(&next_arc).len();
             }
             if used_names.contains(&dyn_rec.name) {

@@ -45,12 +45,23 @@ impl SourceFilterUpdater {
         let mut src_filter = Table::default();
         let mut peer_caps = ts_dataplane::PeerCapsMap::new();
 
-        // Resolve the exit-node selector against the live peer set once via `Env::resolve_exit_node`
-        // so `ExitNodeSelector::Auto` reads `RouteUpdater`'s exact `auto_exit_rx` choice.
-        let exit_node_id = self.env.resolve_exit_node_in_tailnet(
-            state_update.peers.peers().values(),
-            state_update.peers.local_tailnet(),
-        );
+        let self_expired_or_unsigned = self
+            .last_self_node
+            .as_ref()
+            .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
+        if self_expired_or_unsigned {
+            if let Err(e) = self
+                .env
+                .publish(SourceFilterState {
+                    table: Arc::new(src_filter),
+                    peer_caps: Arc::new(peer_caps),
+                })
+                .await
+            {
+                tracing::error!(error = %e, "publishing empty source filter state for expired self");
+            }
+            return;
+        }
 
         let local_tn = state_update.peers.local_tailnet();
         let mut ordered_peers: Vec<(&PeerId, &ts_control::Node)> = state_update
@@ -60,10 +71,28 @@ impl SourceFilterUpdater {
             .filter(|(id, n)| {
                 !n.expired
                     && !n.unsigned_peer_api_only
-                    && state_update.peers.has(&n.node_key) == Some(**id)
+                    && state_update.peers.is_tunnel_peer_owner(**id)
             })
             .collect();
         ordered_peers.sort_by_key(|(_, n)| (n.in_local_tailnet(local_tn), n.stable_id.0.as_str()));
+
+        // Resolve the exit-node selector against the live peer set once via `Env::resolve_exit_node`
+        // so `ExitNodeSelector::Auto` reads `RouteUpdater`'s exact `auto_exit_rx` choice.
+        let exit_node_id = self
+            .env
+            .resolve_exit_node_in_tailnet(ordered_peers.iter().map(|(_, n)| *n), local_tn);
+
+        let self_owns_ip = |ip: core::net::IpAddr| -> bool {
+            self.last_self_node.as_ref().is_some_and(|me| {
+                let pfx = match ip {
+                    core::net::IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
+                    core::net::IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
+                };
+                me.is_self_address(&pfx)
+                    || ip == core::net::IpAddr::V4(me.tailnet_address.ipv4.addr())
+                    || ip == core::net::IpAddr::V6(me.tailnet_address.ipv6.addr())
+            })
+        };
 
         for (id, node) in ordered_peers {
             if !node.cap_map.is_empty() {
@@ -71,23 +100,31 @@ impl SourceFilterUpdater {
                 for addr_net in &node.addresses {
                     let ip = addr_net.addr();
                     let host_len = if ip.is_ipv4() { 32 } else { 128 };
-                    if addr_net.prefix_len() == host_len && !ip.is_unspecified() {
+                    if addr_net.prefix_len() == host_len
+                        && !ip.is_unspecified()
+                        && !self_owns_ip(ip)
+                        && state_update.peers.has(&ip) == Some(*id)
+                    {
                         peer_caps.insert((*id, ip), Arc::clone(&caps));
                     }
                 }
                 let v4_net = node.tailnet_address.ipv4;
-                if v4_net.prefix_len() == 32 && !v4_net.addr().is_unspecified() {
-                    peer_caps.insert(
-                        (*id, std::net::IpAddr::V4(v4_net.addr())),
-                        Arc::clone(&caps),
-                    );
+                let v4_ip = std::net::IpAddr::V4(v4_net.addr());
+                if v4_net.prefix_len() == 32
+                    && !v4_net.addr().is_unspecified()
+                    && !self_owns_ip(v4_ip)
+                    && state_update.peers.has(&v4_ip) == Some(*id)
+                {
+                    peer_caps.insert((*id, v4_ip), Arc::clone(&caps));
                 }
                 let v6_net = node.tailnet_address.ipv6;
-                if v6_net.prefix_len() == 128 && !v6_net.addr().is_unspecified() {
-                    peer_caps.insert(
-                        (*id, std::net::IpAddr::V6(v6_net.addr())),
-                        Arc::clone(&caps),
-                    );
+                let v6_ip = std::net::IpAddr::V6(v6_net.addr());
+                if v6_net.prefix_len() == 128
+                    && !v6_net.addr().is_unspecified()
+                    && !self_owns_ip(v6_ip)
+                    && state_update.peers.has(&v6_ip) == Some(*id)
+                {
+                    peer_caps.insert((*id, v6_ip), Arc::clone(&caps));
                 }
             }
             // Inbound source validation. This MUST use the same filtered set as the outbound
@@ -117,7 +154,31 @@ impl SourceFilterUpdater {
                 if ts_control::is_forbidden_non_exit_prefix(route) {
                     continue;
                 }
-                if node.is_self_address(route) && state_update.peers.has(&route.addr()) != Some(*id)
+                let is_host_prefix = matches!(route, ipnet::IpNet::V4(v4) if v4.prefix_len() == 32)
+                    || matches!(route, ipnet::IpNet::V6(v6) if v6.prefix_len() == 128);
+                if self
+                    .last_self_node
+                    .as_ref()
+                    .is_some_and(|me| me.is_self_address(route))
+                    || (is_host_prefix && self_owns_ip(route.addr()))
+                {
+                    continue;
+                }
+                if is_host_prefix {
+                    let addr_owner = state_update.peers.has(&route.addr());
+                    if addr_owner.is_some_and(|owner| owner != *id) {
+                        continue;
+                    }
+                    let is_service_vip = node
+                        .service_vips
+                        .values()
+                        .flatten()
+                        .any(|vip| *vip == route.addr());
+                    if node.is_self_address(route) && !is_service_vip && addr_owner != Some(*id) {
+                        continue;
+                    }
+                } else if node.is_self_address(route)
+                    && state_update.peers.has(&route.addr()) != Some(*id)
                 {
                     continue;
                 }
@@ -220,7 +281,7 @@ mod tests {
                 ipv4: "100.64.0.7/32".parse().unwrap(),
                 ipv6: "fd7a:115c:a1e0::7/128".parse().unwrap(),
             },
-            node_key: [0u8; 32].into(),
+            node_key: ts_keys::NodePrivateKey::from([0x55u8; 32]).public_key(),
             node_key_expiry: None,
             expired: false,
             online: None,

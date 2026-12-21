@@ -785,6 +785,7 @@ impl Peer {
                 // Today's consumers honor this (smoltcp reads the IP total-length; the fallback-TCP /
                 // src-addr paths use fixed header offsets), so the trailing pad is inert.
                 out.queue_to_local(self.id).append(&mut packets);
+                out.note_authenticated_peer(self.id);
 
                 if data_received {
                     self.schedule_keepalive(&mut endpoint.scheduler);
@@ -816,6 +817,7 @@ impl Peer {
 
         let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
         out.queue_to_local(self.id).append(&mut packets);
+        out.note_authenticated_peer(self.id);
 
         // The peer initiated and we responded; this transport packet confirms the tentative
         // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
@@ -1918,6 +1920,9 @@ impl Endpoint {
             .peers
             .get_mut(&target_peer_id)
             .is_some_and(|p| p.finish_handshake_response(&mut self.state, packet, now, out));
+        if completed {
+            out.note_authenticated_peer(target_peer_id);
+        }
         if !completed {
             match from {
                 Some(origin_id) => {
@@ -2135,6 +2140,9 @@ impl Endpoint {
         };
 
         let was_replay = peer.respond_to_handshake(&mut self.state, handshake, now, out);
+        if !was_replay {
+            out.note_authenticated_peer(peer_id);
+        }
         if was_replay {
             match from {
                 Some(origin_id) => {
@@ -2284,6 +2292,8 @@ pub struct RecvResult {
     /// Empty for the overwhelmingly common batch that establishes nothing. The caller decides what
     /// (if anything) to send on the fresh session — see [`Endpoint::send_priority_message`].
     pub sessions_established: Vec<PeerId>,
+    /// Distinct peers for which at least one WireGuard packet authenticated in this batch.
+    pub authenticated_peers: Vec<PeerId>,
 }
 
 impl RecvResult {
@@ -2294,6 +2304,12 @@ impl RecvResult {
     /// Record that `peer`'s keypair just became current for forward transmission.
     fn note_session_established(&mut self, peer: PeerId) {
         self.sessions_established.push(peer);
+    }
+
+    fn note_authenticated_peer(&mut self, peer: PeerId) {
+        if !self.authenticated_peers.contains(&peer) {
+            self.authenticated_peers.push(peer);
+        }
     }
 }
 

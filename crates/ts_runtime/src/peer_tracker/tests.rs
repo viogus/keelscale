@@ -231,7 +231,10 @@ mod tsmp_disco_key_tests {
             "a control-side key change must not preempt an active TSMP-learned key"
         );
         assert_eq!(
-            tracker.control_disco_key(&PEER_NODE_KEY.into()),
+            tracker.control_disco_key(
+                &PEER_NODE_KEY.into(),
+                &ts_control::StableNodeId("peer".to_owned())
+            ),
             Some(DiscoPublicKey::from(CONTROL_CAUGHT_UP)),
             "but control's new key IS recorded in control's slot"
         );
@@ -331,7 +334,10 @@ mod tsmp_disco_key_tests {
             "a patch carrying a new disco key does not preempt the active TSMP-learned key either"
         );
         assert_eq!(
-            tracker.control_disco_key(&PEER_NODE_KEY.into()),
+            tracker.control_disco_key(
+                &PEER_NODE_KEY.into(),
+                &ts_control::StableNodeId("peer".to_owned())
+            ),
             Some(DiscoPublicKey::from(CONTROL_CAUGHT_UP)),
             "the patched key is still recorded as what control now says"
         );
@@ -369,7 +375,10 @@ mod tsmp_disco_key_tests {
             "and control's new key is not what we send to"
         );
         assert_eq!(
-            tracker.control_disco_key(&PEER_NODE_KEY.into()),
+            tracker.control_disco_key(
+                &PEER_NODE_KEY.into(),
+                &ts_control::StableNodeId("peer".to_owned())
+            ),
             Some(caught_up),
             "control's new key is recorded all the same — it is not discarded, just not active"
         );
@@ -486,7 +495,10 @@ mod tsmp_disco_key_tests {
             Some((peer, peer_db::DiscoKeyMatch::Active))
         );
         assert_eq!(
-            tracker.control_disco_key(&PEER_NODE_KEY.into()),
+            tracker.control_disco_key(
+                &PEER_NODE_KEY.into(),
+                &ts_control::StableNodeId("peer".to_owned())
+            ),
             None,
             "control's slot is cleared, so there is no second key to accept"
         );
@@ -2852,7 +2864,10 @@ fn post_35f8b10_foreign_peer_cannot_overwrite_live_local_in_peer_db() {
 fn post_44e71b3_set_local_tailnet_rebuilds_all_unique_indices_and_clears_foreign_dup() {
     let mut db = PeerDb::default();
     let dk = ts_keys::DiscoPrivateKey::random().public_key();
-    let mut local = peer_node("gw", [0x81u8; 32]);
+    let k81 = ts_keys::NodePrivateKey::from([0x11u8; 32])
+        .public_key()
+        .to_bytes();
+    let mut local = peer_node("gw", k81);
     local.id = 20;
     local.stable_id = ts_control::StableNodeId("local-gw".to_owned());
     local.tailnet = Some("home.ts.net".to_owned());
@@ -2860,7 +2875,7 @@ fn post_44e71b3_set_local_tailnet_rebuilds_all_unique_indices_and_clears_foreign
     local.tailnet_address.ipv4 = "100.64.0.20/32".parse().unwrap();
     let id_local = db.upsert(&local);
 
-    let mut foreign = peer_node("gw", [0x81u8; 32]);
+    let mut foreign = peer_node("gw", k81);
     foreign.id = 20;
     foreign.stable_id = ts_control::StableNodeId("foreign-gw".to_owned());
     foreign.tailnet = Some("other.ts.net".to_owned());
@@ -2883,7 +2898,12 @@ fn post_44e71b3_set_local_tailnet_rebuilds_all_unique_indices_and_clears_foreign
 async fn post_44e71b3_unauthenticated_pong_does_not_verify_tsmp_and_foreign_dup_clears_disco() {
     let mut tracker = PeerTracker::for_test(test_env());
     let now = local_now();
-    let mut peer_a = peer_node("peer-a", [0x80u8; 32]);
+    let mut peer_a = peer_node(
+        "peer-a",
+        ts_keys::NodePrivateKey::from([0x12u8; 32])
+            .public_key()
+            .to_bytes(),
+    );
     let from_control = DiscoPublicKey::from([0x40u8; 32]);
     let tsmp_dk = DiscoPublicKey::from([0x25u8; 32]);
     let readvertised = DiscoPublicKey::from([0x5au8; 32]);
@@ -2905,10 +2925,13 @@ async fn post_44e71b3_unauthenticated_pong_does_not_verify_tsmp_and_foreign_dup_
     tracker
         .peer_db
         .set_local_tailnet(Some("home.ts.net".to_owned()));
-    let mut local = peer_node("gw", [0x82u8; 32]);
+    let k82 = ts_keys::NodePrivateKey::from([0x13u8; 32])
+        .public_key()
+        .to_bytes();
+    let mut local = peer_node("gw", k82);
     local.tailnet = Some("home.ts.net".to_owned());
     local.disco_key = Some(from_control);
-    let mut foreign = peer_node("gw", [0x82u8; 32]);
+    let mut foreign = peer_node("gw", k82);
     foreign.stable_id = ts_control::StableNodeId("foreign-dup".to_owned());
     foreign.tailnet = Some("other.ts.net".to_owned());
     foreign.disco_key = Some(readvertised);
@@ -2921,5 +2944,32 @@ async fn post_44e71b3_unauthenticated_pong_does_not_verify_tsmp_and_foreign_dup_
             .and_then(|(_, n)| n.disco_key),
         None,
         "foreign duplicate of live local peer must have disco_key cleared"
+    );
+}
+
+#[tokio::test]
+async fn post_d1d7da5_foreign_then_local_cofactor_displacement() {
+    let now = local_now();
+    let mut tracker = PeerTracker::for_test(test_env());
+    tracker
+        .peer_db
+        .set_local_tailnet(Some("home.ts.net".to_owned()));
+    let k91 = ts_keys::NodePrivateKey::from([0x14u8; 32])
+        .public_key()
+        .to_bytes();
+    let mut foreign = peer_node("f", k91);
+    foreign.tailnet = Some("other.ts.net".to_owned());
+    let mut local = peer_node("l", k91);
+    local.tailnet = Some("home.ts.net".to_owned());
+    let id_f = tracker.upsert_from_control(&foreign, now);
+    assert!(tracker.peer_db.is_tunnel_peer_owner(id_f));
+    let id_l = tracker.upsert_from_control(&local, now);
+    assert!(
+        tracker.peer_db.is_tunnel_peer_owner(id_l),
+        "live local peer must take ownership over previously inserted foreign peer"
+    );
+    assert!(
+        !tracker.peer_db.is_tunnel_peer_owner(id_f),
+        "displaced foreign peer must no longer be tunnel peer owner"
     );
 }

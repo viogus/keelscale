@@ -1,6 +1,11 @@
 //! RFC 5389 UDP STUN responder (`:3478/udp`).
 
-use std::net::SocketAddr;
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher as _, Hasher as _},
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::{net::UdpSocket, sync::watch};
@@ -9,6 +14,52 @@ use ts_magicsock::stun::{encode_binding_response, parse_binding_request};
 use super::{fallback_v4_addr, should_fallback_ipv6_to_v4};
 
 const MAX_STUN_DGRAM: usize = 1500;
+const MAX_STUN_REQ_BYTES: usize = 256;
+const STUN_STRIPE_COUNT: usize = 1024;
+const STUN_SRC_BURST_MT: u64 = 32_000;
+const STUN_SRC_REFILL_PER_SEC: u64 = 16;
+const STUN_GLOBAL_BURST_MT: u64 = 4_096_000;
+const STUN_GLOBAL_REFILL_PER_SEC: u64 = 2_048;
+
+fn stun_src_stripe(ip: IpAddr, hasher_state: &RandomState) -> usize {
+    let mut hasher = hasher_state.build_hasher();
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            hasher.write_u8(4);
+            hasher.write(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            hasher.write_u8(6);
+            let oct = v6.octets();
+            hasher.write(&oct[..6]);
+        }
+    }
+    (hasher.finish() as usize) & (STUN_STRIPE_COUNT - 1)
+}
+
+fn refill_and_take_mt(
+    entry: &mut (u64, Instant),
+    burst_mt: u64,
+    refill_per_sec: u64,
+    now: Instant,
+) -> bool {
+    let raw_ms = now.saturating_duration_since(entry.1).as_millis();
+    let elapsed_ms = raw_ms.min(60_000) as u64;
+    if elapsed_ms > 0 {
+        let added = elapsed_ms.saturating_mul(refill_per_sec);
+        entry.0 = entry.0.saturating_add(added).min(burst_mt);
+        if entry.0 >= burst_mt || raw_ms >= 60_000 {
+            entry.1 = now;
+        } else {
+            entry.1 += Duration::from_millis(elapsed_ms);
+        }
+    }
+    if entry.0 < 1_000 {
+        return false;
+    }
+    entry.0 -= 1_000;
+    true
+}
 
 pub(crate) fn bind_udp_socket(
     addr: SocketAddr,
@@ -45,6 +96,10 @@ fn bind_udp_once(addr: SocketAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
 
 pub(crate) async fn run_stun_loop(sock: UdpSocket, mut shutdown_rx: watch::Receiver<bool>) {
     let mut buf = [0u8; MAX_STUN_DGRAM];
+    let hasher_state = RandomState::new();
+    let now0 = Instant::now();
+    let mut src_buckets = vec![(STUN_SRC_BURST_MT, now0); STUN_STRIPE_COUNT];
+    let mut global_bucket = (STUN_GLOBAL_BURST_MT, now0);
     loop {
         let (len, peer) = tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -61,6 +116,25 @@ pub(crate) async fn run_stun_loop(sock: UdpSocket, mut shutdown_rx: watch::Recei
                 }
             }
         };
+
+        if peer.port() == 0 || len > MAX_STUN_REQ_BYTES {
+            continue;
+        }
+        let now = Instant::now();
+        let stripe = stun_src_stripe(peer.ip(), &hasher_state);
+        if !refill_and_take_mt(
+            &mut src_buckets[stripe],
+            STUN_SRC_BURST_MT,
+            STUN_SRC_REFILL_PER_SEC,
+            now,
+        ) || !refill_and_take_mt(
+            &mut global_bucket,
+            STUN_GLOBAL_BURST_MT,
+            STUN_GLOBAL_REFILL_PER_SEC,
+            now,
+        ) {
+            continue;
+        }
 
         let Some(tx_id) = parse_binding_request(&buf[..len]) else {
             continue;

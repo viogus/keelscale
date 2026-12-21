@@ -168,6 +168,7 @@ pub struct Client<Io> {
     /// without blocking `recv_one` across `select!` cancellation points.
     pong_tx: tokio::sync::mpsc::Sender<[u8; 8]>,
     pong_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<[u8; 8]>>>,
+    last_health_warn: std::sync::Mutex<Option<Instant>>,
 }
 
 /// Establish and upgrade a http connection to the derp region.
@@ -332,6 +333,7 @@ where
             rx_notify: Arc::new(tokio::sync::Notify::new()),
             pong_tx,
             pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
         })
     }
 
@@ -528,7 +530,26 @@ where
                     if problem.is_empty() {
                         tracing::debug!("derp server reports connection healthy again");
                     } else {
-                        tracing::warn!(%problem, "derp server reports connection health problem");
+                        let now = Instant::now();
+                        let should_warn = {
+                            let mut last = self
+                                .last_health_warn
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let ok = last.is_none_or(|prev| {
+                                now.saturating_duration_since(prev)
+                                    >= core::time::Duration::from_secs(10)
+                            });
+                            if ok {
+                                *last = Some(now);
+                            }
+                            ok
+                        };
+                        if should_warn {
+                            tracing::warn!(%problem, "derp server reports connection health problem");
+                        } else {
+                            tracing::debug!(%problem, "derp server reports repeated connection health problem");
+                        }
                     }
                 }
                 FrameType::Restarting => {
@@ -734,6 +755,7 @@ mod tests {
             rx_notify: Arc::new(tokio::sync::Notify::new()),
             pong_tx,
             pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
         }
     }
 
@@ -766,6 +788,7 @@ mod tests {
             rx_notify: Arc::new(tokio::sync::Notify::new()),
             pong_tx,
             pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
         };
 
         let dest = NodePublicKey::from([0x42u8; 32]);
@@ -915,6 +938,7 @@ mod tests {
             rx_notify: Arc::new(tokio::sync::Notify::new()),
             pong_tx,
             pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
         };
 
         let (got_src, pkt) = client

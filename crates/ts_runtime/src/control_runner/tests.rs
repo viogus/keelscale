@@ -2273,4 +2273,30 @@ mod h01_m04_control_clock_tests {
         );
         assert_eq!(got, ct + chrono::TimeDelta::seconds(5));
     }
+
+    #[test]
+    fn post_d1d7da5_unanchored_trusted_local_does_not_clear_boot_expired_key() {
+        let cc = ControlClock::default();
+        assert!(!cc.is_anchored());
+        let now = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let exp = now + chrono::TimeDelta::hours(24);
+        let self_n = super::self_node_key_expired_tests::make_self_node(0x77, Some(exp), false);
+        let mut boot_exp = Some(self_n.node_key);
+        let mut local_exp = None;
+        assert!(
+            crate::control_runner::self_node_key_expired_latched(
+                &self_n,
+                &cc,
+                Instant::now(),
+                now,
+                &mut boot_exp,
+                &mut local_exp,
+                false,
+            ),
+            "unanchored clock must never clear boot_expired_key even when local wall clock looks post-epoch"
+        );
+        assert_eq!(boot_exp, Some(self_n.node_key));
+    }
 }

@@ -710,12 +710,24 @@ pub(crate) fn dns_source_allowed(
     filter: Option<&(dyn ts_packetfilter::Filter + Send + Sync)>,
     src: std::net::IpAddr,
 ) -> bool {
-    let Some((_, peer_node)) = view.peers.as_ref().and_then(|p| p.get(&src)) else {
+    if view
+        .self_node
+        .as_ref()
+        .is_some_and(|n| n.expired || n.unsigned_peer_api_only)
+    {
+        tracing::debug!(%src, "peerapi doh: self node is expired or unsigned");
+        return false;
+    }
+    let Some(peers) = view.peers.as_ref() else {
         tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
         return false;
     };
-    if peer_node.expired || peer_node.unsigned_peer_api_only {
-        tracing::debug!(%src, "peerapi doh: source peer is expired or unsigned");
+    let Some((pid, peer_node)) = peers.get(&src) else {
+        tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
+        return false;
+    };
+    if peer_node.expired || peer_node.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(pid) {
+        tracing::debug!(%src, "peerapi doh: source peer is expired, unsigned, or displaced");
         return false;
     }
 

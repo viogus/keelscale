@@ -127,10 +127,19 @@ impl Drop for PeerConnGuard {
 }
 
 fn accept_peer_allowed(view: &DnsView, peer_ip: std::net::IpAddr) -> bool {
-    view.peers
+    if view
+        .self_node
         .as_ref()
-        .and_then(|peers| peers.get(&peer_ip))
-        .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+        .is_some_and(|n| n.expired || n.unsigned_peer_api_only)
+    {
+        return false;
+    }
+    let Some(peers) = view.peers.as_ref() else {
+        return false;
+    };
+    peers.get(&peer_ip).is_some_and(|(pid, node)| {
+        !node.expired && !node.unsigned_peer_api_only && peers.is_tunnel_peer_owner(pid)
+    })
 }
 
 pub(crate) async fn serve(
@@ -493,7 +502,10 @@ fn validate_peerapi_request_for_port(
         }
     }
     match host_val {
-        Some("peer") => true,
+        Some("peer") => view
+            .self_node
+            .as_ref()
+            .is_some_and(|n| !n.expired && !n.unsigned_peer_api_only),
         Some(host) => host.parse::<std::net::SocketAddr>().is_ok_and(|sa| {
             is_self_address(view, sa.ip()) && expected_port.is_none_or(|p| sa.port() == p)
         }),
@@ -630,5 +642,27 @@ mod tests {
             b"GET /dns-query HTTP/1.1\r\nHost: 100.64.0.1:8080\r\nHost: evil.example:80\r\n\r\n",
             &v
         ));
+    }
+
+    #[test]
+    fn post_d1d7da5_host_peer_rejected_when_self_expired_or_unsigned() {
+        let mut v = view_with(&["100.64.0.9".parse().unwrap()]);
+        assert!(validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: peer\r\n\r\n",
+            &v
+        ));
+        v.self_node.as_mut().unwrap().expired = true;
+        assert!(!validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: peer\r\n\r\n",
+            &v
+        ));
+        assert!(!accept_peer_allowed(&v, "100.64.0.9".parse().unwrap()));
+        v.self_node.as_mut().unwrap().expired = false;
+        v.self_node.as_mut().unwrap().unsigned_peer_api_only = true;
+        assert!(!validates(
+            b"GET /dns-query HTTP/1.1\r\nHost: peer\r\n\r\n",
+            &v
+        ));
+        assert!(!accept_peer_allowed(&v, "100.64.0.9".parse().unwrap()));
     }
 }

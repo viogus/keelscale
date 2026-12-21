@@ -63,6 +63,7 @@ struct FlowState {
     /// is true so one-way floods cannot keep unvalidated flows alive past 15s (`Dual 3B #3`).
     last: Arc<AtomicU64>,
     replied: Arc<core::sync::atomic::AtomicBool>,
+    evicted: Arc<core::sync::atomic::AtomicBool>,
     /// Owned permit from the optional process-wide (cross-port) flow semaphore, held for the
     /// flow's lifetime: it is released when this `FlowState` is dropped (i.e. when the flow is
     /// reaped for idleness or removed on a send error), freeing a slot in the global budget.
@@ -74,6 +75,7 @@ struct FlowState {
 
 impl Drop for FlowState {
     fn drop(&mut self) {
+        self.evicted.store(true, Ordering::Release);
         self.pump.abort();
     }
 }
@@ -184,10 +186,112 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
 
     loop {
         tokio::select! {
+            biased;
+            Some((key, flow_gen)) = evict_rx.recv() => {
+                if flows.get(&key).is_some_and(|f| f.flow_gen == flow_gen) {
+                    flows.remove(&key);
+                }
+                while let Ok((k, g)) = evict_rx.try_recv() {
+                    if flows.get(&k).is_some_and(|f| f.flow_gen == g) {
+                        flows.remove(&k);
+                    }
+                }
+            }
+            Some(outcome) = dial_rx.recv() => {
+                match outcome {
+                    DialOutcome::Failed { key } => {
+                        if let Some(removed) = pending_dials.remove(&key) {
+                            pending_bytes = pending_bytes.saturating_sub(removed.bytes);
+                        }
+                    }
+                    DialOutcome::Ok { key, dialed } => {
+                        let Some(mut pending) = pending_dials.remove(&key) else {
+                            continue;
+                        };
+                        pending_bytes = pending_bytes.saturating_sub(pending.bytes);
+                        let (peer, dst) = key;
+                        let flow_gen = next_flow_gen;
+                        next_flow_gen = next_flow_gen.wrapping_add(1);
+                        let real = Arc::new(dialed.sock);
+                        let last = Arc::new(AtomicU64::new(now_ms()));
+                        let replied = Arc::new(core::sync::atomic::AtomicBool::new(false));
+                        let evicted = Arc::new(core::sync::atomic::AtomicBool::new(false));
+                        let pump = spawn_reply_pump(
+                            real.clone(),
+                            overlay.clone(),
+                            key,
+                            flow_gen,
+                            peer,
+                            dialed.spoof_src,
+                            last.clone(),
+                            replied.clone(),
+                            evicted.clone(),
+                            live.clone(),
+                            forwarded_packets.clone(),
+                            evict_tx.clone(),
+                            now_ms,
+                        );
+                        flows.insert(
+                            key,
+                            FlowState {
+                                flow_gen,
+                                real: real.clone(),
+                                pump,
+                                last,
+                                replied,
+                                evicted,
+                                _global_permit: pending.global_permit.take(),
+                                _src_guard: pending.src_guard.take(),
+                            },
+                        );
+                        for pkt in pending.pkts.drain(..) {
+                            if let Err(e) = real.send(&pkt).await {
+                                tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
+                                flows.remove(&key);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            _ = reap.tick() => {
+                let before = flows.len();
+                // Age, not a `now - idle` cutoff: near the epoch that cutoff saturates to 0, and a
+                // flow created in the port's first millisecond (`last == 0`, e.g. the gate's held
+                // first datagram) would be reaped by `interval`'s immediate first tick.
+                let (now, idle_ms, unvalidated_ms) = (
+                    now_ms(),
+                    u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+                    u64::try_from(unvalidated_idle.as_millis()).unwrap_or(u64::MAX),
+                );
+                flows.retain(|_, f| {
+                    let limit = if f.replied.load(Ordering::Relaxed) {
+                        idle_ms
+                    } else {
+                        unvalidated_ms
+                    };
+                    let keep = !f.evicted.load(Ordering::Acquire)
+                        && !f.pump.is_finished()
+                        && now.saturating_sub(f.last.load(Ordering::Relaxed)) < limit;
+                    if !keep {
+                        f.evicted.store(true, Ordering::Release);
+                    }
+                    keep
+                });
+                let reaped = before - flows.len();
+                if reaped > 0 {
+                    tracing::trace!(reaped, "reaped idle udp flows");
+                }
+            }
             recv = overlay.recv_from_with_dst_bytes() => {
                 let (peer, dst, payload) = recv?;
                 let key = (peer, dst);
 
+                if let Some(flow) = flows.get(&key)
+                    && (flow.evicted.load(Ordering::Acquire) || flow.pump.is_finished())
+                {
+                    flows.remove(&key);
+                }
                 if let Some(flow) = flows.get_mut(&key) {
                     if flow.replied.load(Ordering::Relaxed) {
                         flow.last.store(now_ms(), Ordering::Relaxed);
@@ -297,88 +401,6 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                     },
                 );
             }
-            Some(outcome) = dial_rx.recv() => {
-                match outcome {
-                    DialOutcome::Failed { key } => {
-                        if let Some(removed) = pending_dials.remove(&key) {
-                            pending_bytes = pending_bytes.saturating_sub(removed.bytes);
-                        }
-                    }
-                    DialOutcome::Ok { key, dialed } => {
-                        let Some(mut pending) = pending_dials.remove(&key) else {
-                            continue;
-                        };
-                        pending_bytes = pending_bytes.saturating_sub(pending.bytes);
-                        let (peer, dst) = key;
-                        let flow_gen = next_flow_gen;
-                        next_flow_gen = next_flow_gen.wrapping_add(1);
-                        let real = Arc::new(dialed.sock);
-                        let last = Arc::new(AtomicU64::new(now_ms()));
-                        let replied = Arc::new(core::sync::atomic::AtomicBool::new(false));
-                        let pump = spawn_reply_pump(
-                            real.clone(),
-                            overlay.clone(),
-                            key,
-                            flow_gen,
-                            peer,
-                            dialed.spoof_src,
-                            last.clone(),
-                            replied.clone(),
-                            live.clone(),
-                            forwarded_packets.clone(),
-                            evict_tx.clone(),
-                            now_ms,
-                        );
-                        flows.insert(
-                            key,
-                            FlowState {
-                                flow_gen,
-                                real: real.clone(),
-                                pump,
-                                last,
-                                replied,
-                                _global_permit: pending.global_permit.take(),
-                                _src_guard: pending.src_guard.take(),
-                            },
-                        );
-                        for pkt in pending.pkts.drain(..) {
-                            if let Err(e) = real.send(&pkt).await {
-                                tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
-                                flows.remove(&key);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Some((key, flow_gen)) = evict_rx.recv() => {
-                if flows.get(&key).is_some_and(|f| f.flow_gen == flow_gen) {
-                    flows.remove(&key);
-                }
-            }
-            _ = reap.tick() => {
-                let before = flows.len();
-                // Age, not a `now - idle` cutoff: near the epoch that cutoff saturates to 0, and a
-                // flow created in the port's first millisecond (`last == 0`, e.g. the gate's held
-                // first datagram) would be reaped by `interval`'s immediate first tick.
-                let (now, idle_ms, unvalidated_ms) = (
-                    now_ms(),
-                    u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
-                    u64::try_from(unvalidated_idle.as_millis()).unwrap_or(u64::MAX),
-                );
-                flows.retain(|_, f| {
-                    let limit = if f.replied.load(Ordering::Relaxed) {
-                        idle_ms
-                    } else {
-                        unvalidated_ms
-                    };
-                    now.saturating_sub(f.last.load(Ordering::Relaxed)) < limit
-                });
-                let reaped = before - flows.len();
-                if reaped > 0 {
-                    tracing::trace!(reaped, "reaped idle udp flows");
-                }
-            }
         }
     }
 }
@@ -398,6 +420,7 @@ fn spawn_reply_pump(
     spoof_src: IpAddr,
     last: Arc<AtomicU64>,
     replied: Arc<core::sync::atomic::AtomicBool>,
+    evicted: Arc<core::sync::atomic::AtomicBool>,
     live: Option<Arc<AtomicUsize>>,
     forwarded_packets: Option<Arc<AtomicU64>>,
     evict_tx: tokio::sync::mpsc::Sender<((SocketAddr, SocketAddr), u64)>,
@@ -411,6 +434,7 @@ fn spawn_reply_pump(
         loop {
             if let Err(e) = real.readable().await {
                 tracing::debug!(%peer, error = %e, "udp reply recv failed");
+                evicted.store(true, Ordering::Release);
                 let _ = evict_tx.try_send((key, flow_gen));
                 return;
             }
@@ -437,6 +461,7 @@ fn spawn_reply_pump(
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     tracing::debug!(%peer, error = %e, "udp reply recv failed");
+                    evicted.store(true, Ordering::Release);
                     let _ = evict_tx.try_send((key, flow_gen));
                     return;
                 }

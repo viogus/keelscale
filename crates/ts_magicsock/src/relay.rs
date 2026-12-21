@@ -617,9 +617,23 @@ impl RelayPaths {
                 || p.confirmed
                     .is_some_and(|c| c.addr.ip().to_canonical() == from_ip)
         };
+        let slot_expired = |p: &RelayPath| {
+            let bind_cap = p.endpoint.bind_lifetime.min(MAX_RELAY_BIND_LIFETIME);
+            let steady_cap = p
+                .endpoint
+                .steady_state_lifetime
+                .min(MAX_RELAY_STEADY_STATE_LIFETIME);
+            match p.confirmed {
+                Some(c) if c.trust_until <= now => {
+                    now.saturating_duration_since(c.trust_until) >= steady_cap
+                }
+                None => p.age(now) >= bind_cap,
+                Some(_) => false,
+            }
+        };
         let slot_confirmed_exact = |p: &RelayPath| {
             p.confirmed.is_some_and(|c| {
-                now <= c.trust_until
+                c.trust_until > now
                     && SocketAddr::new(c.addr.ip().to_canonical(), c.addr.port()) == from_canon
             })
         };
@@ -628,7 +642,10 @@ impl RelayPaths {
         if control {
             for slots in self.by_peer.values() {
                 for p in slots {
-                    if p.endpoint.vni == vni && p.endpoint.server_disco == *sender {
+                    if p.endpoint.vni == vni
+                        && p.endpoint.server_disco == *sender
+                        && !slot_expired(p)
+                    {
                         expects = true;
                         if slot_confirmed_exact(p) {
                             return (true, PreAeadAddrTier::ConfirmedAddr);
@@ -641,7 +658,7 @@ impl RelayPaths {
             }
         } else if let Some(slots) = self.by_peer.get(sender) {
             for p in slots {
-                if p.endpoint.vni == vni {
+                if p.endpoint.vni == vni && !slot_expired(p) {
                     expects = true;
                     if slot_confirmed_exact(p) {
                         return (true, PreAeadAddrTier::ConfirmedAddr);

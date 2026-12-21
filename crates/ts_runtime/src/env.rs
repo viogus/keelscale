@@ -430,6 +430,12 @@ pub struct Env {
     /// to promote the peer immediately instead of waiting for the 2s poll interval.
     pub direct_path_changed: Arc<tokio::sync::Notify>,
 
+    /// Optional callback invoked by `DataplaneActor` when unauthenticated-origin UDP datagrams
+    /// pass WireGuard AEAD authentication (`DirectManager` installs this to confirm pending
+    /// `silent_disco` probes).
+    pub auth_udp_rx_hook:
+        Arc<std::sync::Mutex<Option<ts_dataplane::async_tokio::AuthenticatedUdpRxHook>>>,
+
     /// Latest [`crate::direct::EndpointAdvertisement`] snapshot recorded by [`crate::direct::DirectManager`]
     /// so [`crate::control_runner::ControlRunner`] seeds local/reflexive endpoints immediately after
     /// subscribing to the non-replaying message bus.
@@ -647,6 +653,7 @@ impl Env {
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
             direct_path_changed: Arc::new(tokio::sync::Notify::new()),
+            auth_udp_rx_hook: Arc::new(std::sync::Mutex::new(None)),
             latest_endpoints: Arc::new(std::sync::Mutex::new(None)),
         };
 

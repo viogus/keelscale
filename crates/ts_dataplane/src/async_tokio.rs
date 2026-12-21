@@ -184,6 +184,9 @@ pub type OutboundActivityHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
 /// peers (captured before `ur_out` routing, so a missing or stalled DERP underlay does not mask it).
 pub type HandshakeResponseHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
 
+/// Callback invoked when unauthenticated-underlay (UDP) WireGuard packets authenticate via AEAD.
+pub type AuthenticatedUdpRxHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     core_state: Mutex<CoreState>,
@@ -258,6 +261,7 @@ struct CoreState {
     /// Hook invoked when an inbound handshake initiation produces a WireGuard handshake response,
     /// captured before `ur_out` drops peers lacking a reachable DERP or direct underlay.
     handshake_response_hook: Option<HandshakeResponseHook>,
+    authenticated_udp_rx_hook: Option<AuthenticatedUdpRxHook>,
 }
 
 /// State that must be held during async polling.
@@ -386,6 +390,7 @@ impl DataPlane {
                 disco_key_sink: None,
                 outbound_activity_hook: None,
                 handshake_response_hook: None,
+                authenticated_udp_rx_hook: None,
             }),
 
             poll_state: Mutex::new(PollState {
@@ -522,6 +527,11 @@ impl DataPlane {
     /// initiation causes the dataplane to emit a handshake response toward one or more peers.
     pub async fn install_handshake_response_hook(&self, hook: Option<HandshakeResponseHook>) {
         self.core_state.lock().await.handshake_response_hook = hook;
+    }
+
+    /// Install (`Some`) or clear (`None`) the hook notified after UDP WireGuard packets verify AEAD.
+    pub async fn install_authenticated_udp_rx_hook(&self, hook: Option<AuthenticatedUdpRxHook>) {
+        self.core_state.lock().await.authenticated_udp_rx_hook = hook;
     }
 
     /// Atomically install new outbound overlay + underlay routing tables and re-emit any pending
@@ -838,6 +848,7 @@ impl DataPlane {
         let mut learned_disco_keys = Vec::new();
         let mut outbound_active_peers = Vec::new();
         let mut handshake_responded_peers = Vec::new();
+        let mut authenticated_udp_peers = Vec::new();
 
         let (to_peers, to_local) = match select_result {
             SelectResult::OverlayDown(overlay_down) => {
@@ -866,6 +877,7 @@ impl DataPlane {
                     // is no second consumer here yet.
                     rejected_flows: _,
                     handshake_responded_peers: responded,
+                    authenticated_udp_peers: auth_udp,
                 } = core.sync.process_inbound_from_origin(
                     Some(peer_id),
                     authenticated,
@@ -874,6 +886,7 @@ impl DataPlane {
 
                 learned_disco_keys = learned;
                 handshake_responded_peers = responded;
+                authenticated_udp_peers = auth_udp;
 
                 (Some(to_peers), Some(to_local))
             }
@@ -902,6 +915,12 @@ impl DataPlane {
             && let Some(hook) = &core.handshake_response_hook
         {
             hook(&handshake_responded_peers);
+        }
+
+        if !authenticated_udp_peers.is_empty()
+            && let Some(hook) = &core.authenticated_udp_rx_hook
+        {
+            hook(&authenticated_udp_peers);
         }
 
         if !learned_disco_keys.is_empty()

@@ -152,7 +152,12 @@ mod tests {
                 ipv4: "100.64.0.10/32".parse().unwrap(),
                 ipv6: "fd7a:115c:a1e0::10/128".parse().unwrap(),
             },
-            node_key: [id as u8; 32].into(),
+            node_key: {
+                let mut sk = [0u8; 32];
+                sk[1..9].copy_from_slice(&id.to_le_bytes());
+                sk[31] = 0x42;
+                ts_keys::NodePrivateKey::from(sk).public_key()
+            },
             node_key_expiry: None,
             expired: false,
             online,

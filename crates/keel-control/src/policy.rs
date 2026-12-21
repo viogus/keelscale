@@ -862,6 +862,7 @@ fn collect_approved_subnet_excludes(
     manifest: &ValidatedManifest,
     nodes: &[PolicyNode],
 ) -> Result<Vec<IpNet>, String> {
+    let mut seen = HashSet::new();
     let mut subnets = Vec::new();
     for route_str in manifest.raw.auto_approvers.routes.keys() {
         let net: IpNet = route_str
@@ -873,13 +874,13 @@ fn collect_approved_subnet_excludes(
             manifest.raw.ipv6_pool,
         )
         .map_err(|e| format!("autoApprovers.routes '{route_str}': {e}"))?;
-        if !subnets.contains(&tr) {
+        if seen.insert(tr) {
             subnets.push(tr);
         }
     }
     for n in nodes {
         for &r in &n.approved_routes {
-            if r.prefix_len() > 0 && !subnets.contains(&r) {
+            if r.prefix_len() > 0 && seen.insert(r) {
                 subnets.push(r);
             }
         }

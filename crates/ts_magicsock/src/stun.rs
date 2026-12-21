@@ -71,18 +71,31 @@ const FINGERPRINT_XOR: u32 = 0x5354_554E;
 /// A 12-byte STUN transaction id, matching the on-wire layout (`bytes[8..20]`).
 pub type StunTxId = [u8; 12];
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// CRC-32 (IEEE 802.3, the `crc32.ChecksumIEEE` Go uses for the FINGERPRINT attribute), computed
-/// bit-by-bit so no lookup table or dependency is pulled onto this leak-safe path. Reflected input/
-/// output, init `0xFFFFFFFF`, final XOR `0xFFFFFFFF`, polynomial `0xEDB88320` (the reflected
-/// `0x04C11DB7`) — the standard parameters `ChecksumIEEE` uses.
+/// with a 256-entry const lookup table (reflected input/output, init/final XOR `0xFFFFFFFF`,
+/// polynomial `0xEDB88320`).
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ (byte as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }

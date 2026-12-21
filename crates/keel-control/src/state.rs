@@ -31,14 +31,15 @@ use super::{
         bump_revision_for_node, check_dyn_active_quotas, check_dyn_active_quotas_excluding_stale,
         check_or_select_bk_retained_eviction, clear_ha_probe_state, commit_cand_onto_live,
         commit_map_fields_onto_live, disco_key_cofactor_conflicts, evict_stream_signal,
-        filter_advertised_routes_for_record, has_active_authorized_machine_for_tier_inner,
-        has_active_authorized_machine_inner, match_bootstrap_key_digest,
-        node_key_cofactor_conflicts, reap_and_sync_unstreamed_ephemerals, recompute_derived,
-        record_ha_pong_inner, remaining_dyn_route_budget, remaining_dyn_route_budget_excl2,
-        resolve_wire_user, restore_persisted_dynamic_nodes, select_expired_dyn_eviction,
-        sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
-        try_open_map_session_fast, try_register_existing_fast, unique_node_name,
-        update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
+        filter_advertised_routes_for_record, handle_node_online_transition,
+        has_active_authorized_machine_for_tier_inner, has_active_authorized_machine_inner,
+        match_bootstrap_key_digest, node_key_cofactor_conflicts,
+        reap_and_sync_unstreamed_ephemerals, recompute_derived, record_ha_pong_inner,
+        remaining_dyn_route_budget, remaining_dyn_route_budget_excl2, resolve_wire_user,
+        restore_persisted_dynamic_nodes, select_expired_dyn_eviction, sha256_auth_secret,
+        tick_ha_probes_inner, try_apply_map_update_fast, try_open_map_session_fast,
+        try_register_existing_fast, unique_node_name, update_record_from_map_req,
+        validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -260,7 +261,7 @@ impl ControlState {
             machine_durable_persist_buckets: HashMap::new(),
             register_machine_buckets: HashMap::new(),
             register_bk_buckets: HashMap::new(),
-            last_single_node_rev: None,
+            recent_single_node_revs: [(0, 0); 32],
             next_stream_id: 1,
             revision: 1,
         };
@@ -897,6 +898,11 @@ impl ControlState {
                 let durable_dyn = !cand.ephemeral;
                 cand.expired = true;
                 cand.disco_key = None;
+                if !cand.is_static {
+                    cand.advertised_routes.clear();
+                    cand.hostinfo.routable_ips.clear();
+                    cand.has_reported_hostinfo = false;
+                }
                 cand.last_seen = Some(now);
                 let need_persist = self.state_path.is_some()
                     && (bound_new_static_mk || (!was_expired && durable_dyn));
@@ -1759,7 +1765,11 @@ impl ControlState {
                 .disco_key
                 .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
             if disco_conflict_after_persist {
-                cand.disco_key = guard.nodes.get(&node_id).and_then(|live| live.disco_key);
+                cand.disco_key = guard
+                    .nodes
+                    .get(&node_id)
+                    .and_then(|live| live.disco_key)
+                    .filter(|&dk| !disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
                 post_mutated = true;
             }
             if !cand.is_static {
@@ -1975,7 +1985,11 @@ impl ControlState {
                 .disco_key
                 .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
             if disco_conflict_after_persist {
-                cand.disco_key = guard.nodes.get(&node_id).and_then(|live| live.disco_key);
+                cand.disco_key = guard
+                    .nodes
+                    .get(&node_id)
+                    .and_then(|live| live.disco_key)
+                    .filter(|&dk| !disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
                 post_mutated = true;
             }
             if !cand.is_static {
@@ -2048,7 +2062,9 @@ impl ControlState {
             .insert(stream_id, (node_id, ping_tx));
         guard.stream_cancels.insert(stream_id, (node_id, cancel_tx));
 
-        if !was_online || routes_changed {
+        if !was_online {
+            handle_node_online_transition(&mut guard, &self.rev_tx, node_id, routes_changed);
+        } else if routes_changed {
             drop(recompute_derived(&mut guard));
             bump_revision(&mut guard, &self.rev_tx);
         } else if map_changed {
@@ -2100,8 +2116,12 @@ impl ControlState {
         }
         if went_offline {
             clear_ha_probe_state(&mut guard, node_id, false);
-            drop(recompute_derived(&mut guard));
-            bump_revision(&mut guard, &self.rev_tx);
+            if removed_ephemeral {
+                drop(recompute_derived(&mut guard));
+                bump_revision(&mut guard, &self.rev_tx);
+            } else {
+                handle_node_online_transition(&mut guard, &self.rev_tx, node_id, false);
+            }
         }
         drop(guard);
         if removed_ephemeral {

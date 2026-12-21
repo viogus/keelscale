@@ -73,7 +73,7 @@ fn exit_peer(stable_id: &str, ipv4: &str, peerapi_port: u16) -> ts_control::Node
             ipv4: format!("{ipv4}/32").parse().unwrap(),
             ipv6: "fd7a:115c:a1e0::2/128".parse().unwrap(),
         },
-        node_key: [1u8; 32].into(),
+        node_key: ts_keys::NodePrivateKey::from([0x11u8; 32]).public_key(),
         node_key_expiry: None,
         expired: false,
         machine_key: None,
@@ -173,7 +173,12 @@ fn tailnet_peer(stable_id: &str, id: u32, ipv4: &str, subnets: &[&str]) -> ts_co
             ipv4: format!("{ipv4}/32").parse().unwrap(),
             ipv6: format!("fd7a:115c:a1e0::{id:x}/128").parse().unwrap(),
         },
-        node_key: [id as u8; 32].into(),
+        node_key: {
+            let mut sk = [0u8; 32];
+            sk[1..5].copy_from_slice(&id.to_le_bytes());
+            sk[31] = 0x42;
+            ts_keys::NodePrivateKey::from(sk).public_key()
+        },
         node_key_expiry: None,
         expired: false,
         machine_key: None,
@@ -230,7 +235,7 @@ fn fixture_node() -> ts_control::Node {
             ipv4: "100.64.0.1/32".parse().unwrap(),
             ipv6: "fd7a:115c:a1e0::1/128".parse().unwrap(),
         },
-        node_key: [0u8; 32].into(),
+        node_key: ts_keys::NodePrivateKey::from([0x22u8; 32]).public_key(),
         node_key_expiry: None,
         expired: false,
         machine_key: None,
@@ -2867,12 +2872,8 @@ fn tun_forward_plan_classifies_vpc_cgnat_underlay_and_peer_or_exit_overlay() {
         tun_forward_plan(&view, candidates, true),
         TunForwardPlan::Upstreams(vec![
             TunUpstreamHop::Overlay("100.100.2.136:53".parse().unwrap()),
-            TunUpstreamHop::Overlay("169.254.169.253:53".parse().unwrap()),
             TunUpstreamHop::Overlay("1.1.1.1:53".parse().unwrap()),
-            TunUpstreamHop::Overlay("192.168.99.1:53".parse().unwrap()),
-            TunUpstreamHop::Overlay("192.168.10.1:53".parse().unwrap()),
             TunUpstreamHop::Overlay("100.64.0.9:53".parse().unwrap()),
-            TunUpstreamHop::Overlay("192.168.20.53:53".parse().unwrap()),
         ])
     );
 
@@ -3017,4 +3018,52 @@ fn h08_unrouted_non_reserved_tailscale_cgnat_ip_is_blocked_after_peers_load() {
         TunForwardPlan::Upstreams(Vec::new()),
         "unrouted non-reserved Tailscale CGNAT IP must be blocked instead of hitting UnderlayHost"
     );
+}
+
+#[test]
+fn post_d1d7da5_service_vips_routed_self_and_peer_spoofing_rejected_and_v6_service_ip_absorbed() {
+    let self_n = fixture_node(); // 100.64.0.1/32
+    let mut victim = tailnet_peer("victim", 2, "100.64.0.2", &[]);
+    victim.accepted_routes = vec!["100.64.0.2/32".parse().unwrap()];
+    let mut attacker = tailnet_peer("attacker", 3, "100.64.0.3", &[]);
+    attacker
+        .service_vips
+        .insert("svc:ok".to_owned(), vec!["100.64.55.55".parse().unwrap()]);
+    attacker.accepted_routes = vec![
+        "100.64.0.3/32".parse().unwrap(),
+        "100.64.55.55/32".parse().unwrap(),
+        "100.64.0.1/32".parse().unwrap(), // self spoof attempt
+        "100.64.0.2/32".parse().unwrap(), // victim spoof attempt
+    ];
+    let db = peer_db_from(&[&victim, &attacker]);
+    let routes =
+        host_routes_from_node(&self_n, Some(&db), "keel0".into(), true, None, false, false);
+    assert!(
+        routes.routed.contains(&"100.64.55.55/32".parse().unwrap()),
+        "legitimate hosted service VIP must remain routed"
+    );
+    assert!(
+        !routes.routed.contains(&"100.64.0.1/32".parse().unwrap()),
+        "self IP spoofed by peer must not be routed"
+    );
+    assert!(
+        routes
+            .routed
+            .iter()
+            .filter(|r| **r == "100.64.0.2/32".parse::<Ipv4Net>().unwrap())
+            .count()
+            == 1,
+        "victim IP stays owned once"
+    );
+    // Verify IPv6 MagicDNS service IP fd7a:115c:a1e0::53 is absorbed without leaking.
+    let mut v6 = vec![0u8; 40];
+    v6[0] = 0x60;
+    v6[24..40].copy_from_slice(&[
+        0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ]);
+    assert!(crate::tun_actor::is_ipv6_service_ip(&v6));
+    assert!(matches!(
+        crate::tun_actor::classify_service_ip(&v6),
+        crate::tun_actor::ServiceIpPacket::Absorbed { reset: None }
+    ));
 }

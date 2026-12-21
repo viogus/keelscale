@@ -113,8 +113,10 @@ fn decode_with_policy(
         src.advance(header_len);
         let raw_body = src.split_to(body_len).freeze();
         *consecutive_unknown = 0;
-        *unknown_frame_debt = unknown_frame_debt.saturating_sub(1);
-        *unknown_byte_debt = unknown_byte_debt.saturating_sub(1024);
+        if matches!(header.typ, FrameType::RecvPacket | FrameType::SendPacket) {
+            *unknown_frame_debt = unknown_frame_debt.saturating_sub(1);
+            *unknown_byte_debt = unknown_byte_debt.saturating_sub(1024);
+        }
 
         return Ok(Some(OwnedFrame { header, raw_body }));
     }

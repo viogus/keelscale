@@ -270,7 +270,10 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     drop(listener);
 
     let _lifecycle = ctx.lifecycle_lock.lock().await;
-    let (pre_shutdown_prefs_val, _) = lock_state_recover_prefs(&ctx);
+    let (mut pre_shutdown_prefs_val, pre_shutdown_poisoned) = lock_state_recover_prefs(&ctx);
+    if pre_shutdown_poisoned {
+        pre_shutdown_prefs_val.accept_dns = true;
+    }
     let pre_shutdown_prefs = Some(pre_shutdown_prefs_val);
     let preserve_standby = if !ctx.auto_boot_cancelled.load(Ordering::Acquire) {
         pre_shutdown_prefs.as_ref().and_then(|prefs| {
@@ -426,27 +429,18 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
         },
         IpcRequest::Down => {
             let _lifecycle = ctx.lifecycle_lock.lock().await;
-            let pre_down_prefs = match ctx.state.lock() {
-                Ok(st) => Some(st.prefs.clone()),
-                Err(_) => {
-                    return IpcResponse::Error {
-                        message: "state lock poisoned; refusing teardown".to_string(),
-                    };
-                }
-            };
+            let (pre_down_prefs_val, _) = lock_state_recover_prefs(ctx);
+            let pre_down_prefs = Some(pre_down_prefs_val);
             {
                 let write_guard = Arc::clone(&ctx.state_write_lock).lock_owned().await;
-                let snapshot = match ctx.state.lock() {
-                    Ok(st) => {
-                        let mut next = st.clone();
-                        next.prefs.want_running = false;
-                        next
-                    }
-                    Err(_) => {
-                        return IpcResponse::Error {
-                            message: "state lock poisoned; refusing teardown".to_string(),
-                        };
-                    }
+                let snapshot = {
+                    let st = ctx
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut next = st.clone();
+                    next.prefs.want_running = false;
+                    next
                 };
                 {
                     let st = snapshot;
@@ -455,9 +449,11 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                     let write_res = tokio::task::spawn_blocking(move || {
                         let _guard = write_guard;
                         let res = save_state_atomic(&state_path, &st);
-                        if res.is_ok()
-                            && let Ok(mut st_guard) = ctx_for_write.state.lock()
-                        {
+                        if res.is_ok() {
+                            let mut st_guard = ctx_for_write
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st_guard.prefs.want_running = false;
                         }
                         res
@@ -1506,13 +1502,24 @@ async fn start_or_replace_device_with_prefs_inner(
         let prev_dns = running_guard
             .as_ref()
             .map(|r| r.accept_dns)
-            .unwrap_or_else(|| lock_state_recover_prefs(ctx).0.accept_dns);
+            .unwrap_or_else(|| {
+                let (p, poisoned) = lock_state_recover_prefs(ctx);
+                if poisoned
+                    && ctx
+                        .exit_guard
+                        .has_active_killswitch_for(ctx.args.tun_name.as_deref())
+                {
+                    true
+                } else {
+                    p.accept_dns
+                }
+            });
         let offline_prev_prefs = (running_guard.is_none()
             && ctx
                 .exit_guard
                 .has_active_killswitch_for(ctx.args.tun_name.as_deref()))
         .then(|| {
-            let (prefs, _) = lock_state_recover_prefs(ctx);
+            let (prefs, poisoned) = lock_state_recover_prefs(ctx);
             (!prefs.advertise_exit_node)
                 .then_some(prefs.exit_node.as_deref())
                 .flatten()
@@ -1520,7 +1527,7 @@ async fn start_or_replace_device_with_prefs_inner(
                     (
                         ex.to_owned(),
                         prefs.exit_node_allow_lan_access,
-                        prefs.accept_dns,
+                        if poisoned { true } else { prefs.accept_dns },
                         prefs.advertise_routes.clone(),
                     )
                 })
@@ -1620,7 +1627,10 @@ async fn start_or_replace_device_with_prefs_inner(
         }
         let auto_cancelled = ctx.auto_boot_cancelled.load(Ordering::Acquire);
         let shutting_down = *ctx.shutdown_rx.borrow() || auto_cancelled;
-        let (pre_abort_prefs_val, _) = lock_state_recover_prefs(ctx);
+        let (mut pre_abort_prefs_val, pre_abort_poisoned) = lock_state_recover_prefs(ctx);
+        if pre_abort_poisoned {
+            pre_abort_prefs_val.accept_dns = true;
+        }
         let standby_after_abort = crate::daemon_exit_guard::standby_prefs_after_abort(
             &ctx.args,
             &pre_abort_prefs_val,

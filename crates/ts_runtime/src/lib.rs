@@ -1121,26 +1121,27 @@ impl RuntimeQueryHandle {
         &self,
         addr: core::net::SocketAddr,
     ) -> Result<Option<(WhoIs, bool)>, Error> {
-        if let Some(peer_whois) = self.whois(addr).await? {
-            return Ok(Some((peer_whois, false)));
-        }
-        let Some(self_node) = self.self_node().await? else {
-            return Ok(None);
-        };
         let dst = addr.ip();
-        if !node_owns_single_ip(&self_node, dst) {
-            return Ok(None);
+        if let Some(self_node) = self.self_node().await?
+            && node_owns_single_ip(&self_node, dst)
+        {
+            if self_node.expired || self_node.unsigned_peer_api_only {
+                return Ok(None);
+            }
+            let user_profile = self
+                .peer_tracker
+                .upgrade()
+                .ok_or_else(actor_gone_err)?
+                .ask(peer_tracker::ResolveUserProfile {
+                    user_id: self_node.user_id,
+                })
+                .await?;
+            let grants = self.cap_grants_rx.borrow();
+            return Ok(
+                build_whois_for_self_node(self_node, user_profile, &grants, dst).map(|w| (w, true)),
+            );
         }
-        let user_profile = self
-            .peer_tracker
-            .upgrade()
-            .ok_or_else(actor_gone_err)?
-            .ask(peer_tracker::ResolveUserProfile {
-                user_id: self_node.user_id,
-            })
-            .await?;
-        let grants = self.cap_grants_rx.borrow();
-        Ok(build_whois_for_self_node(self_node, user_profile, &grants, dst).map(|w| (w, true)))
+        Ok(self.whois(addr).await?.map(|w| (w, false)))
     }
 
     pub async fn ping_disco(
@@ -1244,7 +1245,11 @@ impl Runtime {
     /// Preserve-on-shutdown standby exit-node kill-switch plan for `TunActor::HostGuard`.
     pub fn set_preserve_exit_killswitch_on_shutdown(&self, standby: Option<StandbyExitPlan>) {
         #[cfg(feature = "tun")]
-        if let Ok(mut guard) = self.tun_preserve_standby.lock() {
+        {
+            let mut guard = self
+                .tun_preserve_standby
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = standby.map(|p| {
                 (
                     ts_host_net::HostRoutes {

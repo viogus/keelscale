@@ -694,14 +694,24 @@ fn post_35f8b10_cleanup_state_dir_lock_refuses_while_daemon_holds_lock() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Absent lock file returns Ok(None) without creating `.keelscaled.lock`.
-    crate::state::validate_existing_or_absent_state_dir(&dir).unwrap();
+    // Absent state dir returns Ok(None) without creating it.
+    let missing = dir.join("missing");
     assert!(
-        crate::state::try_lock_existing_state_dir(&dir)
+        crate::state::try_lock_existing_state_dir(&missing)
             .unwrap()
             .is_none()
     );
-    assert!(!dir.join(".keelscaled.lock").exists());
+    assert!(!missing.exists());
+
+    // Existing state dir with absent lock file creates & holds `.keelscaled.lock` exclusively
+    // so a concurrent `keelscaled` startup cannot race `cleanup-net` (`post-d1d7da5`).
+    crate::state::validate_existing_or_absent_state_dir(&dir).unwrap();
+    let probe = crate::state::try_lock_existing_state_dir(&dir)
+        .unwrap()
+        .expect("existing state dir must acquire exclusive flock");
+    assert!(dir.join(".keelscaled.lock").exists());
+    assert!(crate::state::acquire_state_dir_lock(&dir).is_err());
+    drop(probe);
 
     // While daemon holds exclusive flock, `try_lock_existing_state_dir` refuses fail-closed.
     let guard = crate::state::acquire_state_dir_lock(&dir).unwrap();

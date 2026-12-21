@@ -2054,11 +2054,20 @@ impl DataPlane {
             to_local,
             to_peers,
             sessions_established,
+            authenticated_peers,
         } = self.wireguard.recv_from_origin(
             from.map(|p| ts_tunnel::PeerId(p.0)),
             authenticated_origin,
             packets,
         );
+        let authenticated_udp_peers = if authenticated_origin || authenticated_peers.is_empty() {
+            Vec::new()
+        } else {
+            authenticated_peers
+                .into_iter()
+                .map(|p| PeerId(p.0))
+                .collect()
+        };
 
         // Record peers we just answered a handshake for before `ur_out.route` runs: on the
         // hot transport-data RX path `to_peers` is empty (zero allocation), while on a cold-start
@@ -2240,7 +2249,24 @@ impl DataPlane {
         } else {
             HashMap::new()
         };
-        let to_peers = if to_peers.is_empty() {
+        let mut fb_responses: Vec<((UnderlayTransportId, PeerId), PacketMut)> = Vec::new();
+        if !self.fallback_ur_out.is_empty() && !to_peers.is_empty() {
+            for (&peer_id, pkts) in &to_peers {
+                let tp = ts_transport::PeerId(peer_id.0);
+                if let Some(&fb_tid) = self.fallback_ur_out.get(&tp)
+                    && self.ur_out.table.get(&tp) != Some(&fb_tid)
+                {
+                    for pkt in pkts {
+                        let is_resp = pkt.len() == 92 && pkt[..4] == [2, 0, 0, 0];
+                        let is_cookie = pkt.len() == 64 && pkt[..4] == [3, 0, 0, 0];
+                        if is_resp || is_cookie {
+                            fb_responses.push(((fb_tid, tp), pkt.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut to_peers = if to_peers.is_empty() {
             HashMap::new()
         } else {
             self.ur_out.route(
@@ -2249,6 +2275,9 @@ impl DataPlane {
                     .map(|(k, v)| (ts_transport::PeerId(k.0), v)),
             )
         };
+        for (key, pkt) in fb_responses {
+            to_peers.entry(key).or_default().push(pkt);
+        }
 
         self.sync_wg_next_event();
 
@@ -2258,6 +2287,7 @@ impl DataPlane {
             learned_disco_keys: harvest.learned_disco_keys,
             rejected_flows: harvest.rejected_flows,
             handshake_responded_peers,
+            authenticated_udp_peers,
         }
     }
 
@@ -2380,6 +2410,9 @@ pub struct InboundResult {
     /// routing drops unroutable peers (so cold-start discovery can probe the initiator even with no
     /// reachable DERP, mirroring [`OutboundResult::active_peers`]). Empty on transport data.
     pub handshake_responded_peers: Vec<PeerId>,
+    /// Peers for which at least one unauthenticated-underlay (UDP) WireGuard packet verified AEAD
+    /// in this batch (used to confirm silent-disco path trust post-AEAD).
+    pub authenticated_udp_peers: Vec<PeerId>,
 }
 
 /// The result of processing an event.

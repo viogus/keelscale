@@ -309,7 +309,7 @@ impl MagicSock {
                             && let Some((prev_peer, prev_from, prev_ip)) =
                                 deferred_activity.replace(activity)
                         {
-                            self.note_data_recv_activity_throttled(
+                            self.record_pending_udp_rx_throttled(
                                 last_activity,
                                 &prev_peer,
                                 prev_from,
@@ -340,7 +340,7 @@ impl MagicSock {
                 m.recv_data_bytes_udp.add(udp_bytes);
             }
             if let Some((peer, from, local_ip)) = deferred_activity {
-                self.note_data_recv_activity_throttled(last_activity, &peer, from, local_ip);
+                self.record_pending_udp_rx_throttled(last_activity, &peer, from, local_ip);
             }
             // If no control frame was hit, OR we already demuxed preceding WireGuard packets before
             // the control frame (now queued at the head of `pending`), return `out` immediately so
@@ -364,13 +364,13 @@ impl MagicSock {
         })
         .await;
         if let Some((peer, from, local_ip)) = cached.deferred_activity {
-            self.note_data_recv_activity_throttled(&mut state.last_activity, &peer, from, local_ip);
+            self.record_pending_udp_rx_throttled(&mut state.last_activity, &peer, from, local_ip);
         }
         result
     }
 
     #[inline]
-    pub(super) fn note_data_recv_activity_throttled(
+    pub(super) fn record_pending_udp_rx_throttled(
         &self,
         last_activity: &mut Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>, Instant)>,
         peer: &DiscoPublicKey,
@@ -390,7 +390,7 @@ impl MagicSock {
             return;
         }
         *last_activity = Some((*peer, from, local_ip, now));
-        self.note_data_recv_activity_with_local_ip(peer, from, local_ip);
+        self.record_pending_udp_rx_with_local_ip(peer, from, local_ip);
     }
 
     /// Burst-oriented fill used by [`recv_data_batch`](Self::recv_data_batch): drains up to
@@ -738,13 +738,13 @@ impl MagicSock {
                         if *slot != Some(activity)
                             && let Some((prev_peer, prev_from, prev_ip)) = slot.replace(activity)
                         {
-                            self.note_data_recv_activity_with_local_ip(
+                            self.record_pending_udp_rx_with_local_ip(
                                 &prev_peer, prev_from, prev_ip,
                             );
                         }
                     }
                     None => {
-                        self.note_data_recv_activity_with_local_ip(
+                        self.record_pending_udp_rx_with_local_ip(
                             &from_disco,
                             from,
                             canonical_rx_ip,

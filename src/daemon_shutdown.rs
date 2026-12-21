@@ -239,20 +239,23 @@ pub(super) fn spawn_boot_retry_loop(ctx: Arc<DaemonCtx>, auth: Option<SecretStri
                 {
                     return;
                 }
-                let should_boot = match ctx.state.lock() {
-                    Ok(st) => {
-                        (st.prefs.has_logged_in && st.prefs.want_running)
-                            || (!st.prefs.has_logged_in && auth.is_some())
-                    }
-                    Err(_) => false,
+                let (should_boot, attempt_auth) = {
+                    let st = ctx
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let boot = (st.prefs.has_logged_in && st.prefs.want_running)
+                        || (!st.prefs.has_logged_in && auth.is_some());
+                    let a = if st.prefs.has_logged_in {
+                        None
+                    } else {
+                        auth.clone()
+                    };
+                    (boot, a)
                 };
                 if !should_boot {
                     return;
                 }
-                let attempt_auth = match ctx.state.lock() {
-                    Ok(st) if st.prefs.has_logged_in => None,
-                    _ => auth.clone(),
-                };
                 start_or_replace_device(&ctx, attempt_auth).await
             };
 

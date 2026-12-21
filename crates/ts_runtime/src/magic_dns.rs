@@ -411,7 +411,10 @@ impl DnsView {
         if !self.cfg.resolvers.is_empty() {
             return Upstreams::Recursive(&self.cfg.resolvers);
         }
-        if use_host_fallbacks && !self.host_fallback_resolvers.is_empty() {
+        if use_host_fallbacks
+            && !self.exit_node_configured
+            && !self.host_fallback_resolvers.is_empty()
+        {
             return Upstreams::Recursive(&self.host_fallback_resolvers);
         }
         Upstreams::None
@@ -428,6 +431,13 @@ impl DnsView {
             return true;
         }
         if self.local_subnets_v4.iter().any(|net| net.contains(&ip)) {
+            return false;
+        }
+        if self
+            .self_node
+            .as_ref()
+            .is_some_and(|n| n.expired || n.unsigned_peer_api_only)
+        {
             return false;
         }
         let Some(peers) = self.peers.as_ref() else {
@@ -475,8 +485,11 @@ fn is_valid_peer_host_v4(net: &ipnet::IpNet, ip: Ipv4Addr) -> bool {
 fn live_overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
     peers
         .peers()
-        .values()
-        .filter(|peer| !peer.expired && !peer.unsigned_peer_api_only)
+        .iter()
+        .filter(|(id, peer)| {
+            !peer.expired && !peer.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**id)
+        })
+        .map(|(_, peer)| peer)
         .any(|peer| {
             let primary = ipnet::IpNet::V4(peer.tailnet_address.ipv4);
             if is_valid_peer_host_v4(&primary, ip)
@@ -1467,7 +1480,40 @@ pub(crate) fn recursive_plan(
         return RecursivePlan::Upstreams(Vec::new());
     }
     let Some(doh) = view.exit_doh else {
-        return RecursivePlan::Upstreams(default_upstreams);
+        if !view.exit_node_configured {
+            return RecursivePlan::Upstreams(default_upstreams);
+        }
+        let self_v4 = view
+            .self_node
+            .as_ref()
+            .map(|me| me.tailnet_address.ipv4.addr());
+        let kept: Vec<UpstreamTarget> = view
+            .cfg
+            .resolvers_with_exit_node()
+            .filter_map(|r| UpstreamTarget::from_resolver(r, self_v4))
+            .collect();
+        if !kept.is_empty() {
+            return RecursivePlan::Upstreams(kept);
+        }
+        let filtered = default_upstreams
+            .into_iter()
+            .filter(|target| match target {
+                UpstreamTarget::Doh(_) => true,
+                UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
+                    let ip = *v4.ip();
+                    !ip.is_private()
+                        && !ip.is_link_local()
+                        && !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_broadcast()
+                        && !ip.is_multicast()
+                        && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
+                        && view.is_overlay_routed_v4(ip, true)
+                }
+                UpstreamTarget::Udp(SocketAddr::V6(_)) => false,
+            })
+            .collect();
+        return RecursivePlan::Upstreams(filtered);
     };
     let self_v4 = view
         .self_node
@@ -1774,6 +1820,9 @@ pub(crate) fn tun_forward_plan(
 
 #[cfg(feature = "tun")]
 fn collect_tun_fallback_ns_v4(view: &DnsView, self_v4: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    if view.exit_node_configured {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for r in &view.host_fallback_resolvers {
         if let Some(addr) = r.udp_addr()

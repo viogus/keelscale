@@ -809,90 +809,111 @@ pub(crate) fn validate_existing_or_absent_state_dir(state_dir: &Path) -> Result<
     Ok(())
 }
 
-/// Non-creating exclusive `flock(2)` probe on `<state_dir>/.keelscaled.lock` for `cleanup-net`.
-/// Returns `Ok(None)` if the directory or lock file does not exist, and refuses cleanly if
-/// `keelscaled` currently holds the lock.
+/// Open `dir` without following symlinks and verify owner + mode via `fstat(2)` on the open fd.
+#[cfg(unix)]
+pub(crate) fn open_verified_private_dir_fd(
+    dir: &Path,
+    create_if_missing: bool,
+    forbidden_mode_mask: libc::mode_t,
+) -> Result<std::os::fd::OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = strip_trailing_slashes(dir);
+    if create_if_missing {
+        ensure_private_dir(dir)?;
+    }
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("refusing invalid directory path {}", dir.display()))?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is immediately validated.
+    let raw_dir = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir < 0 {
+        return Err(format!(
+            "cannot open directory {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw_dir` was just returned >= 0 by `open(2)`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+    // SAFETY: `libc::stat` is POD and zero-initialized before `fstat(2)`.
+    let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid open directory fd and `dir_stat` is valid storage.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } != 0 {
+        return Err(format!(
+            "cannot fstat directory {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!("path {} is not a directory", dir.display()));
+    }
+    if (dir_stat.st_mode & forbidden_mode_mask) != 0 {
+        return Err(format!(
+            "directory {} has unsafe permissions (mode {:o})",
+            dir.display(),
+            dir_stat.st_mode & 0o7777
+        ));
+    }
+    let euid = crate::ipc::current_euid();
+    if !crate::ipc::is_authorized_ipc_uid(dir_stat.st_uid, euid) {
+        return Err(format!(
+            "directory {} owned by untrusted uid {} (expected root or uid {euid})",
+            dir.display(),
+            dir_stat.st_uid
+        ));
+    }
+    Ok(dir_fd)
+}
+
+/// Non-creating directory check + exclusive `flock(2)` on `<state_dir>/.keelscaled.lock` for
+/// `cleanup-net`. Returns `Ok(None)` if the directory itself does not exist; when it exists,
+/// creates/opens `.keelscaled.lock` inside the verified dir fd and refuses if `keelscaled` holds
+/// the lock.
 pub(crate) fn try_lock_existing_state_dir(
     state_dir: &Path,
 ) -> Result<Option<StateDirLock>, String> {
     let dir = strip_trailing_slashes(state_dir);
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-            format!(
-                "refusing invalid state directory path {}",
-                state_dir.display()
-            )
-        })?;
-        // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is immediately checked.
-        let raw_dir = unsafe {
-            libc::open(
-                c_dir.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw_dir < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "refusing cleanup-net: cannot stat state directory {}: {e}",
+                    state_dir.display()
+                ));
             }
-            return Err(format!(
-                "refusing cleanup-net: cannot open state directory {}: {err}",
-                state_dir.display()
-            ));
         }
-        // SAFETY: `raw_dir` was just returned >= 0 by `open(2)`.
-        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
-        // SAFETY: `libc::stat` is a plain-old-data C struct valid when zero-initialized prior to `fstat`.
-        let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dir_fd` is a valid open directory fd and `dir_stat` is properly aligned storage.
-        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } != 0 {
-            return Err(format!(
-                "refusing cleanup-net: cannot fstat state directory {}: {}",
-                state_dir.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return Err(format!(
-                "refusing cleanup-net: state path {} is not a directory",
-                state_dir.display()
-            ));
-        }
-        if (dir_stat.st_mode & 0o022) != 0 {
-            return Err(format!(
-                "refusing cleanup-net: state directory {} is group/world writable (mode {:o})",
-                state_dir.display(),
-                dir_stat.st_mode & 0o7777
-            ));
-        }
+        let dir_fd = open_verified_private_dir_fd(dir, false, 0o077)
+            .map_err(|e| format!("refusing cleanup-net: {e}"))?;
         let euid = crate::ipc::current_euid();
-        if !crate::ipc::is_authorized_ipc_uid(dir_stat.st_uid, euid) {
-            return Err(format!(
-                "refusing cleanup-net: state directory {} owned by untrusted uid {} (expected root or uid {})",
-                state_dir.display(),
-                dir_stat.st_uid,
-                euid
-            ));
-        }
-        // SAFETY: static NUL-terminated ASCII filename; `O_NONBLOCK` prevents blocking on FIFOs.
+        // SAFETY: static NUL-terminated ASCII filename; `O_NOFOLLOW | O_NONBLOCK` prevent symlink/FIFO hangs.
         let raw_lock = unsafe {
             libc::openat(
                 dir_fd.as_raw_fd(),
                 c".keelscaled.lock".as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK,
+                0o600 as libc::c_uint,
             )
         };
         if raw_lock < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
             return Err(format!(
                 "refusing cleanup-net: cannot open state dir lock {}/.keelscaled.lock: {err}",
                 dir.display()
@@ -918,6 +939,7 @@ pub(crate) fn try_lock_existing_state_dir(
                 euid
             ));
         }
+        drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
         // SAFETY: `file` owns an open regular file descriptor; `LOCK_EX | LOCK_NB` never blocks.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -966,18 +988,35 @@ pub struct StateDirLock(#[allow(dead_code)] fs::File);
 /// initializing `state.json` so two `keelscaled` instances sharing a state dir (even on different
 /// sockets) cannot race initialization or overwrite each other's keys (`Red-Team 4 #4`).
 pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> {
-    ensure_private_dir(state_dir)?;
     let lock_path = state_dir.join(".keelscaled.lock");
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let file = opts
-            .open(&lock_path)
-            .map_err(|e| format!("open state dir lock {}: {e}", lock_path.display()))?;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir_fd = open_verified_private_dir_fd(state_dir, true, 0o077)?;
+        // SAFETY: static NUL-terminated ASCII filename; `O_NOFOLLOW | O_NONBLOCK` prevent symlink/FIFO hangs.
+        let raw_lock = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c".keelscaled.lock".as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_lock < 0 {
+            return Err(format!(
+                "open state dir lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `raw_lock` was just returned >= 0 by `openat(2)`.
+        let file = unsafe { fs::File::from_raw_fd(raw_lock) };
         let meta = file
             .metadata()
             .map_err(|e| format!("stat state dir lock {}: {e}", lock_path.display()))?;
@@ -997,7 +1036,6 @@ pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> 
             ));
         }
         drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
-        use std::os::fd::AsRawFd as _;
         // SAFETY: `file` owns an open regular file descriptor; `LOCK_EX | LOCK_NB` never blocks.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -1017,6 +1055,9 @@ pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> 
     }
     #[cfg(not(unix))]
     {
+        ensure_private_dir(state_dir)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
         let file = opts
             .open(&lock_path)
             .map_err(|e| format!("open state dir lock {}: {e}", lock_path.display()))?;
@@ -1039,36 +1080,79 @@ pub fn load_or_init_state(state_dir: &Path) -> Result<KeelState, String> {
 }
 
 pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("stat state file {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing symlinked state file {}", path.display()));
-    }
-    if !meta.is_file() {
-        return Err(format!(
-            "state path {} is not a regular file",
-            path.display()
-        ));
-    }
-
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("read state file {}: {e}", path.display()))?;
-    let fd_meta = file
-        .metadata()
-        .map_err(|e| format!("stat opened state file {}: {e}", path.display()))?;
-    if !fd_meta.is_file() {
-        return Err(format!(
-            "state path {} is not a regular file",
-            path.display()
-        ));
-    }
-    // Tighten permissions via the opened fd (`fchmod`) to avoid path-based TOCTOU races.
-    drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+    let file = {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| format!("state path {} missing file name", path.display()))?;
+        let c_name = CString::new(file_name.as_bytes())
+            .map_err(|_| format!("invalid state file name {}", path.display()))?;
+        let dir_fd = open_verified_private_dir_fd(parent, false, 0o022)?;
+        // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a valid NUL-terminated component.
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(format!(
+                "read state file {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+        let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("stat opened state file {}: {e}", path.display()))?;
+        if !fd_meta.is_file() {
+            return Err(format!(
+                "state path {} is not a regular file",
+                path.display()
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if !crate::ipc::is_authorized_ipc_uid(fd_meta.uid(), euid) {
+            return Err(format!(
+                "refusing state file {} owned by untrusted uid {} (expected root or uid {euid})",
+                path.display(),
+                fd_meta.uid()
+            ));
+        }
+        // Tighten permissions via the opened fd (`fchmod`) to avoid path-based TOCTOU races.
+        drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("stat state file {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked state file {}", path.display()));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "state path {} is not a regular file",
+                path.display()
+            ));
+        }
+        fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| format!("read state file {}: {e}", path.display()))?
+    };
 
     const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
     let mut raw_bytes = zeroize::Zeroizing::new(Vec::new());
@@ -1113,13 +1197,18 @@ pub fn save_state_atomic(path: &Path, state: &KeelState) -> Result<(), String> {
 
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
+        .map_err(|_| "CSPRNG failure generating temp state suffix".to_string())?;
+    let rand_u64 = u64::from_le_bytes(rand_bytes);
     let tmp_name = format!(
-        ".{}.tmp.{}.{}",
+        ".{}.tmp.{}.{}.{:016x}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("state.json"),
         std::process::id(),
-        seq
+        seq,
+        rand_u64
     );
     let tmp_path = path.with_file_name(tmp_name);
 

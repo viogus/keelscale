@@ -871,21 +871,27 @@ impl FreeBsdHostNet {
         if self.adopt_existing_blackhole_routes(&if_name).is_err() {
             return true;
         }
-        self.installed_routes_v4
+        let v4_blackhole = self
+            .installed_routes_v4
             .iter()
-            .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Blackhole)
-            || self
-                .installed_routes_v6
-                .iter()
-                .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Blackhole)
-            || self
-                .pending_rm_v4
-                .iter()
-                .any(|(_, r)| r.net.prefix_len() <= 1)
+            .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Blackhole);
+        let v6_blackhole = self
+            .installed_routes_v6
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Blackhole);
+        let pending_slash1 = self
+            .pending_rm_v4
+            .iter()
+            .any(|(_, r)| r.net.prefix_len() <= 1)
             || self
                 .pending_rm_v6
                 .iter()
-                .any(|(_, r)| r.net.prefix_len() <= 1)
+                .any(|(_, r)| r.net.prefix_len() <= 1);
+        let v4_live_exit = self
+            .installed_routes_v4
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1 && r.target != RouteTarget::Blackhole);
+        v4_blackhole || pending_slash1 || (v6_blackhole && !v4_live_exit)
     }
 
     fn restore_addresses_on_error(

@@ -30,7 +30,7 @@ fn test_node() -> Node {
             ipv4: "100.64.0.1/32".parse().unwrap(),
             ipv6: "fd7a::1/128".parse().unwrap(),
         },
-        node_key: [0u8; 32].into(),
+        node_key: ts_keys::NodePrivateKey::from([0x33u8; 32]).public_key(),
         node_key_expiry: None,
         expired: false,
         online: None,

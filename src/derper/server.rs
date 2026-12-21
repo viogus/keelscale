@@ -517,119 +517,6 @@ struct NodeClients {
     pending_handoffs: usize,
 }
 
-const DERP_DISCO_TX_BURST_MT: u64 = 16_000;
-const DERP_DISCO_TX_REFILL_PER_SEC: u64 = 16;
-const DERP_DISCO_S48_BURST_MT: u64 = 32_000;
-const DERP_DISCO_S48_REFILL_PER_SEC: u64 = 32;
-const DERP_DATA_TX_BURST_BYTES: u64 = 4 * 1024 * 1024;
-const DERP_DATA_TX_BYTES_PER_SEC: u64 = 2 * 1024 * 1024;
-const DERP_DATA_MIN_FRAME_BYTES: u64 = 64;
-const MAX_DISCO_INFLIGHT_PER_SENDER: u8 = 8;
-const MAX_DATA_INFLIGHT_PER_SENDER: u8 = 16;
-const MAX_OPEN_ORIGIN_DISCO_INFLIGHT: u8 = 8;
-const MAX_OPEN_ORIGIN_DATA_INFLIGHT: u8 = 8;
-const MAX_OPEN_SESSIONS_PER_IP: usize = 32;
-const MAX_OPEN_SESSIONS_PER_V6_SLASH48: usize = 64;
-const MAX_DISCO_WRITE_STREAK: u8 = 4;
-const MAX_DISCO_RATE_ENTRIES: usize = 4_096;
-const MAX_PRIORITY_DISCO_BYTES: usize = 1_536;
-
-fn refill_bucket(
-    state: &mut (u64, std::time::Instant),
-    burst: u64,
-    rate_per_sec: u64,
-    now: std::time::Instant,
-) {
-    let raw_ms = now.saturating_duration_since(state.1).as_millis();
-    let elapsed_ms = raw_ms.min(60_000) as u64;
-    if elapsed_ms > 0 {
-        let added = elapsed_ms
-            .saturating_mul(rate_per_sec)
-            .saturating_div(1_000);
-        if added > 0 {
-            state.0 = state.0.saturating_add(added).min(burst);
-            if state.0 >= burst || raw_ms >= 60_000 {
-                state.1 = now;
-            } else {
-                state.1 += Duration::from_millis(elapsed_ms);
-            }
-        } else if raw_ms >= 60_000 {
-            state.1 = now;
-        }
-    }
-}
-
-fn refill_and_take_disco_tx_rate(
-    state: &mut (u64, std::time::Instant),
-    burst_mt: u64,
-    refill_per_sec: u64,
-    now: std::time::Instant,
-) -> bool {
-    let raw_ms = now.saturating_duration_since(state.1).as_millis();
-    let elapsed_ms = raw_ms.min(60_000) as u64;
-    if elapsed_ms > 0 {
-        let added = elapsed_ms.saturating_mul(refill_per_sec);
-        state.0 = state.0.saturating_add(added).min(burst_mt);
-        if state.0 >= burst_mt || raw_ms >= 60_000 {
-            state.1 = now;
-        } else {
-            state.1 += Duration::from_millis(elapsed_ms);
-        }
-    }
-    if state.0 < 1_000 {
-        return false;
-    }
-    state.0 -= 1_000;
-    true
-}
-
-fn refill_disco_bucket_mt(
-    state: &mut (u64, std::time::Instant),
-    burst_mt: u64,
-    refill_per_sec: u64,
-    now: std::time::Instant,
-) {
-    let raw_ms = now.saturating_duration_since(state.1).as_millis();
-    let elapsed_ms = raw_ms.min(60_000) as u64;
-    if elapsed_ms > 0 {
-        let added = elapsed_ms.saturating_mul(refill_per_sec);
-        state.0 = state.0.saturating_add(added).min(burst_mt);
-        if state.0 >= burst_mt || raw_ms >= 60_000 {
-            state.1 = now;
-        } else {
-            state.1 += Duration::from_millis(elapsed_ms);
-        }
-    }
-}
-
-#[cfg(test)]
-fn refill_and_take_disco_tx(
-    state: &mut (u64, std::time::Instant),
-    now: std::time::Instant,
-) -> bool {
-    refill_and_take_disco_tx_rate(
-        state,
-        DERP_DISCO_TX_BURST_MT,
-        DERP_DISCO_TX_REFILL_PER_SEC,
-        now,
-    )
-}
-
-fn prune_rate_map<K: Copy + Eq + std::hash::Hash>(
-    map: &mut HashMap<K, (u64, std::time::Instant)>,
-    key: &K,
-) {
-    if !map.contains_key(key)
-        && map.len() >= MAX_DISCO_RATE_ENTRIES
-        && let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, (_, last))| *last)
-            .map(|(&k, _)| k)
-    {
-        map.remove(&oldest);
-    }
-}
-
 pub(super) struct PendingHandoffGuard {
     pub(super) state: Arc<DerpServerState>,
     pub(super) key: NodePublicKey,
@@ -875,9 +762,9 @@ impl ClientSet {
         src_ctrl_tx: &mpsc::Sender<ControlFrame>,
         dst: NodePublicKey,
         data: &[u8],
-    ) {
+    ) -> bool {
         if data.is_empty() {
-            return;
+            return false;
         }
         let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(data);
         let now = std::time::Instant::now();
@@ -900,7 +787,7 @@ impl ClientSet {
                             now,
                         );
                         if s48_st.0 < 1_000 {
-                            return;
+                            return true;
                         }
                     }
                     prune_rate_map(&mut self.disco_ip_rates, &ip_bucket);
@@ -915,7 +802,7 @@ impl ClientSet {
                         now,
                     );
                     if ip_st.0 < 1_000 {
-                        return;
+                        return true;
                     }
                 }
                 prune_rate_map(&mut self.disco_sender_rates, &src);
@@ -930,7 +817,7 @@ impl ClientSet {
                     now,
                 );
                 if src_st.0 < 1_000 {
-                    return;
+                    return true;
                 }
                 src_st.0 -= 1_000;
                 if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
@@ -961,7 +848,7 @@ impl ClientSet {
                             now,
                         );
                         if s48_st.0 < billed {
-                            return;
+                            return true;
                         }
                     }
                     prune_rate_map(&mut self.data_ip_rates, &ip_bucket);
@@ -976,7 +863,7 @@ impl ClientSet {
                         now,
                     );
                     if ip_st.0 < billed {
-                        return;
+                        return true;
                     }
                 }
                 prune_rate_map(&mut self.data_sender_rates, &src);
@@ -991,7 +878,7 @@ impl ClientSet {
                     now,
                 );
                 if src_st.0 < billed {
-                    return;
+                    return true;
                 }
                 src_st.0 -= billed;
                 if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
@@ -1005,56 +892,56 @@ impl ClientSet {
                     }
                 }
             }
-            if let Some(src_entry) = self.by_key.get_mut(&src)
-                && src_entry.sent_to.len() < MAX_SENT_TO_TRACKED
-            {
-                src_entry.sent_to.insert(dst);
-            }
-            self.by_key.get(&dst).and_then(|dst_entry| {
-                let chosen = dst_entry
+            let chosen = self.by_key.get(&dst).and_then(|dst_entry| {
+                let c = dst_entry
                     .conns
                     .iter()
                     .rev()
                     .find(|c| c.is_preferred)
-                    .or_else(|| dst_entry.conns.last());
-                chosen.map(|c| {
-                    if is_disco {
-                        (
-                            c.disco_tx.clone(),
-                            Arc::clone(&c.disco_inflight),
-                            MAX_DISCO_INFLIGHT_PER_SENDER,
-                            MAX_OPEN_ORIGIN_DISCO_INFLIGHT,
-                        )
-                    } else {
-                        (
-                            c.send_tx.clone(),
-                            Arc::clone(&c.data_inflight),
-                            MAX_DATA_INFLIGHT_PER_SENDER,
-                            MAX_OPEN_ORIGIN_DATA_INFLIGHT,
-                        )
-                    }
+                    .or_else(|| dst_entry.conns.last())?;
+                Some(if is_disco {
+                    (
+                        c.disco_tx.clone(),
+                        Arc::clone(&c.disco_inflight),
+                        MAX_DISCO_INFLIGHT_PER_SENDER,
+                        MAX_OPEN_ORIGIN_DISCO_INFLIGHT,
+                    )
+                } else {
+                    (
+                        c.send_tx.clone(),
+                        Arc::clone(&c.data_inflight),
+                        MAX_DATA_INFLIGHT_PER_SENDER,
+                        MAX_OPEN_ORIGIN_DATA_INFLIGHT,
+                    )
                 })
-            })
+            });
+            if chosen.is_some()
+                && let Some(src_entry) = self.by_key.get_mut(&src)
+                && src_entry.sent_to.len() < MAX_SENT_TO_TRACKED
+            {
+                src_entry.sent_to.insert(dst);
+            }
+            chosen
         };
 
         if let Some((tx, tracker, sender_cap, open_origin_cap)) = target {
             let mut slots = Vec::with_capacity(3);
             let Some(sender_slot) = tracker.try_acquire(InflightKey::Sender(src), sender_cap)
             else {
-                return;
+                return false;
             };
             slots.push(sender_slot);
             if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
                 let Some(ip_slot) = tracker.try_acquire(InflightKey::OpenIp(ip_b), open_origin_cap)
                 else {
-                    return;
+                    return false;
                 };
                 slots.push(ip_slot);
                 if let Some(s48) = opt_s48 {
                     let Some(s48_slot) =
                         tracker.try_acquire(InflightKey::OpenS48(s48), open_origin_cap)
                     else {
-                        return;
+                        return false;
                     };
                     slots.push(s48_slot);
                 }
@@ -1064,13 +951,14 @@ impl ClientSet {
                 data: Bytes::copy_from_slice(data),
                 _slots: slots,
             }));
-            return;
+            return false;
         }
 
         drop(src_ctrl_tx.try_send(ControlFrame::PeerGone {
             key: dst,
             reason: PeerGoneReason::NotHere,
         }));
+        false
     }
 
     pub(super) fn begin_pending_handoff(&mut self, key: NodePublicKey) -> (usize, usize) {
@@ -2222,6 +2110,8 @@ async fn run_derp_session(
     let mut ping_seq = 0u64;
     let mut last_preferred: Option<bool> = None;
     let mut ctrl_bucket = (64_000u64, std::time::Instant::now());
+    let mut conn_disco_rate = (DERP_DISCO_TX_BURST_MT, std::time::Instant::now());
+    let mut conn_pkt_rate = (DERP_CONN_PKT_BURST_MT, std::time::Instant::now());
     let mut conn_data_rate = (DERP_DATA_TX_BURST_BYTES, std::time::Instant::now());
 
     loop {
@@ -2318,9 +2208,22 @@ async fn run_derp_session(
                 }
                 if let Some((hdr, _)) = f.as_type::<SendPacket>() {
                     let raw_payload = &owned.raw_body[32..];
-                    if !(raw_payload.len() <= MAX_PRIORITY_DISCO_BYTES
-                        && is_disco_message(raw_payload))
-                    {
+                    let is_disco = raw_payload.len() <= MAX_PRIORITY_DISCO_BYTES
+                        && is_disco_message(raw_payload);
+                    let mut throttled = !refill_and_take_disco_tx_rate(
+                        &mut conn_pkt_rate,
+                        DERP_CONN_PKT_BURST_MT,
+                        DERP_CONN_PKT_REFILL_PER_SEC,
+                        now_ctrl,
+                    );
+                    if !throttled && is_disco {
+                        throttled = !refill_and_take_disco_tx_rate(
+                            &mut conn_disco_rate,
+                            DERP_DISCO_TX_BURST_MT,
+                            DERP_DISCO_TX_REFILL_PER_SEC,
+                            now_ctrl,
+                        );
+                    } else if !throttled {
                         let billed = (raw_payload.len() as u64)
                             .saturating_add(DERP_DATA_MIN_FRAME_BYTES)
                             .max(DERP_DATA_MIN_FRAME_BYTES);
@@ -2331,22 +2234,36 @@ async fn run_derp_session(
                             now_ctrl,
                         );
                         if conn_data_rate.0 < billed {
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                            continue;
+                            throttled = true;
+                        } else {
+                            conn_data_rate.0 -= billed;
                         }
-                        conn_data_rate.0 -= billed;
                     }
-                    let mut set = state
-                        .clients
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    set.route_packet_from_conn(
-                        client_key,
-                        open_ip_bucket,
-                        &ctrl_tx,
-                        hdr.dest,
-                        raw_payload,
-                    );
+                    if !throttled {
+                        let mut set = state
+                            .clients
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        throttled = set.route_packet_from_conn(
+                            client_key,
+                            open_ip_bucket,
+                            &ctrl_tx,
+                            hdr.dest,
+                            raw_payload,
+                        );
+                    }
+                    if throttled {
+                        let stop = tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+                            _ = evict_rx.changed() => true,
+                            _ = writer_done_rx.changed() => true,
+                            () = tokio::time::sleep(Duration::from_millis(10)) => false,
+                        };
+                        if stop {
+                            break;
+                        }
+                    }
                 }
             }
             FrameType::NotePreferred => {
@@ -2417,6 +2334,10 @@ async fn run_derp_session(
     drop(session_guard);
     tracing::debug!(%peer_addr, %client_key, conn_id, "DERP client disconnected");
 }
+
+#[path = "rate.rs"]
+mod rate;
+use rate::*;
 
 #[path = "handshake.rs"]
 mod handshake;

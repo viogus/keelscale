@@ -384,7 +384,7 @@ pub struct MagicSock {
     udp_pre_aead_confirmed_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_known_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_soft_agg_bucket: Mutex<(u64, Instant)>,
-    udp_pre_aead_soft_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
+    udp_pre_aead_soft_sender_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
@@ -549,7 +549,7 @@ impl MagicSock {
             udp_pre_aead_confirmed_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_aead_known_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_aead_soft_agg_bucket: Mutex::new((8_192_000, now_init)),
-            udp_pre_aead_soft_sender_buckets: Mutex::default(),
+            udp_pre_aead_soft_sender_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
@@ -1532,6 +1532,24 @@ impl MagicSock {
         }
     }
 
+    /// Whether control's `silent-disco` heartbeat suppression is currently active.
+    #[inline]
+    pub fn is_silent_disco(&self) -> bool {
+        self.silent_disco.load(Ordering::Relaxed)
+    }
+
+    /// Confirm a previously recorded pending UDP receive after WireGuard AEAD verifies (`Dual 2A H-02`).
+    pub fn confirm_authenticated_udp_rx(&self, peer: &DiscoPublicKey) {
+        if !self.silent_disco.load(Ordering::Relaxed) || self.only_tcp_443() {
+            return;
+        }
+        let now = Instant::now();
+        let mut paths = lock(&self.paths);
+        if let Some(pp) = paths.get_mut(peer) {
+            pp.confirm_pending_udp_rx(now);
+        }
+    }
+
     /// The [`PeerPaths`] entry for `peer` in an already-locked `paths` map, creating it if absent
     /// with the socket-wide silent-disco setting stamped on.
     ///
@@ -1787,7 +1805,7 @@ impl MagicSock {
         }
 
         let _owners = lock(&self.endpoint_owners);
-        let (removed, live_other_claims, inserted_path) = {
+        let (removed, inserted_path) = {
             let mut paths = lock(&self.paths);
             let removed = if eps.is_empty() && !paths.contains_key(&peer) {
                 Vec::new()
@@ -1796,21 +1814,31 @@ impl MagicSock {
                     .reconcile_netmap_candidates(eps.iter().copied())
             };
             let inserted = paths.contains_key(&peer);
-            // Snapshot which of `eps` are ALREADY claimed via an authoritative netmap entry or
-            // confirmed `best_addr` by a *different* live peer (`[H-02]`, `[M-13]`). Unconfirmed
-            // `CallMeMaybe` (`Learned`) claims never block an authoritative netmap assignment.
+            (removed, inserted)
+        };
+        let a2d_other_owners: Vec<(SocketAddr, DiscoPublicKey)> = {
+            let a2d = lock(&self.addr_to_disco);
+            eps.iter()
+                .filter_map(|&ep| a2d.get(&ep).filter(|&&o| o != peer).map(|&o| (ep, o)))
+                .collect()
+        };
+        let live_other_claims = if a2d_other_owners.is_empty() {
+            std::collections::HashSet::new()
+        } else {
             let now = Instant::now();
-            let mut other_claims = std::collections::HashSet::new();
-            for &ep in &eps {
-                if paths.iter().any(|(&other, pp)| {
-                    other != peer
-                        && (pp.has_verified_best_addr(ep, now)
-                            || pp.has_verified_or_netmap_candidate(ep))
-                }) {
-                    other_claims.insert(ep);
-                }
-            }
-            (removed, other_claims, inserted)
+            let paths = lock(&self.paths);
+            a2d_other_owners
+                .into_iter()
+                .filter_map(|(ep, other)| {
+                    paths
+                        .get(&other)
+                        .is_some_and(|pp| {
+                            pp.has_verified_best_addr(ep, now)
+                                || pp.has_verified_or_netmap_candidate(ep)
+                        })
+                        .then_some(ep)
+                })
+                .collect()
         };
         if inserted_path || eps.is_empty() {
             self.record_path_cofactor(peer);
@@ -1871,8 +1899,8 @@ impl MagicSock {
                 && !ts_keys::x25519_keys_share_cofactor(&k.to_bytes(), &peer.to_bytes())
         });
         let mut paths = lock(&self.paths);
-        self.peer_paths_entry(&mut paths, peer)
-            .set_inactive_disco(inactive);
+        let _ = self.peer_paths_entry(&mut paths, peer);
+        paths.set_inactive_for(peer, inactive);
         drop(paths);
         self.record_path_cofactor(peer);
         if let Some(inact) = inactive {
@@ -1931,7 +1959,7 @@ impl MagicSock {
         // Locked disjointly, never nested (as in `rebind`).
         let (moved, needs_probe) = {
             let mut paths = lock(&self.paths);
-            match paths.remove(previous) {
+            match paths.remove_active(previous) {
                 Some(mut state) if !paths.contains_key(current) => {
                     let keep_confirmed = state.confirmed_by() == Some(*current)
                         && state.best_addr(Instant::now()).is_some();
@@ -1939,7 +1967,7 @@ impl MagicSock {
                         state.invalidate_disco_path();
                     }
                     state.set_inactive_disco(None);
-                    paths.insert(*current, state);
+                    paths.insert_active(*current, state);
                     (true, !keep_confirmed)
                 }
                 Some(mut prev_state) => {
@@ -1950,11 +1978,11 @@ impl MagicSock {
                         .get(current)
                         .is_some_and(|pp| pp.best_addr(now).is_none());
                     if prev_confirmed_by_current && cur_unconfirmed {
-                        if let Some(stub) = paths.remove(current) {
+                        if let Some(stub) = paths.remove_active(current) {
                             prev_state.merge_candidates_preserving_source(&stub, now);
                         }
                         prev_state.set_inactive_disco(None);
-                        paths.insert(*current, prev_state);
+                        paths.insert_active(*current, prev_state);
                         (true, false)
                     } else {
                         tracing::debug!(

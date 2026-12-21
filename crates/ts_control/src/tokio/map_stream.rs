@@ -62,7 +62,7 @@ impl From<MapStreamError> for crate::Error {
 }
 
 /// An update to the peers recorded in the netmap.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PeerUpdate {
     /// Complete peer state.
     Full(Vec<crate::Node>),
@@ -90,7 +90,7 @@ pub type CapGrantsUpdate = (
 );
 
 /// An update to the netmap state produced from a mapresponse.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct StateUpdate {
     /// The opaque map-session handle, set only when control assigns one (the first
     /// [`MapResponse`] of a session). Carried so a reconnect can request stream resumption via

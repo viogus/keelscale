@@ -1371,3 +1371,113 @@ fn post_44e71b3_saturated_wire_expired_still_latches_local_key_and_compacts_occu
     }
     assert!(em2.non_wire_pristine_order.len() <= MAX_PREVIOUSLY_EXPIRED_PEERS * 2);
 }
+
+#[test]
+fn post_d1d7da5_non_wire_pristine_compaction_retains_new_entry_and_evicts_non_wire() {
+    use super::{MAX_PREVIOUSLY_EXPIRED_PEERS, PristinePeer};
+    let mut em = ExpiryManager::new();
+    let local_2026 = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+        .unwrap()
+        .to_utc();
+    let mono = std::time::Instant::now();
+    em.on_control_time_at(local_2026, local_2026, mono);
+
+    // Fill queue past compaction threshold with stale entries, leaving one live non-wire entry
+    // followed by enough wire_expired entries to hit MAX_PREVIOUSLY_EXPIRED_PEERS.
+    let mut first = test_node();
+    first.stable_id = StableId("evict-me".to_string());
+    first.node_key = ts_keys::NodePrivateKey::random().public_key();
+    first.expired = false;
+    first.node_key_expiry = Some(local_2026 - TimeDelta::seconds(10));
+    assert!(em.flag_expired_peer(&first, local_2026).is_some());
+
+    for i in 1..MAX_PREVIOUSLY_EXPIRED_PEERS {
+        let mut b = [(i as u8) | 1; 32];
+        b[1] = (i >> 8) as u8;
+        b[2] = (i >> 16) as u8;
+        b[31] &= 0x7f;
+        em.previously_expired.insert(
+            StableId(format!("w-{i}")),
+            PristinePeer {
+                node_key: NodePublicKey::from(b),
+                underlay_addresses: Vec::new(),
+                derp_region: None,
+                expired_at_expiry: None,
+                wire_expired: true,
+                key_cofactor_id: None,
+                pristine_gen: 0,
+            },
+        );
+    }
+    // Seed stale queue entries right at the compaction threshold (`2 * MAX_PREVIOUSLY_EXPIRED_PEERS`).
+    while em.non_wire_pristine_order.len() < MAX_PREVIOUSLY_EXPIRED_PEERS * 2 {
+        em.non_wire_pristine_order
+            .push_back((StableId("stale".to_string()), 999_999));
+    }
+    let mut fresh = test_node();
+    fresh.stable_id = StableId("fresh-non-wire".to_string());
+    fresh.node_key = ts_keys::NodePrivateKey::random().public_key();
+    fresh.expired = false;
+    fresh.node_key_expiry = Some(local_2026 - TimeDelta::seconds(5));
+    let flagged = em
+        .flag_expired_peer(&fresh, local_2026)
+        .expect("fresh non-wire must evict oldest non-wire");
+    assert!(flagged.first_transition);
+    assert!(!em.previously_expired.contains_key(&first.stable_id));
+    let memo = em
+        .previously_expired
+        .get(&fresh.stable_id)
+        .expect("fresh entry must be inserted");
+    assert!(
+        em.non_wire_pristine_order
+            .contains(&(fresh.stable_id.clone(), memo.pristine_gen)),
+        "compaction must run before push_back so newly inserted entry stays queued"
+    );
+}
+
+#[test]
+fn post_d1d7da5_saturated_wire_expired_map_does_not_repeat_first_transition() {
+    use super::{MAX_PREVIOUSLY_EXPIRED_PEERS, PristinePeer};
+    let mut em = ExpiryManager::new();
+    let local_2026 = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+        .unwrap()
+        .to_utc();
+    let mono = std::time::Instant::now();
+    em.on_control_time_at(local_2026, local_2026, mono);
+    for i in 0..MAX_PREVIOUSLY_EXPIRED_PEERS {
+        let mut b = [(i as u8) | 1; 32];
+        b[1] = (i >> 8) as u8;
+        b[2] = (i >> 16) as u8;
+        b[31] &= 0x7f;
+        em.previously_expired.insert(
+            StableId(format!("ws-{i}")),
+            PristinePeer {
+                node_key: NodePublicKey::from(b),
+                underlay_addresses: Vec::new(),
+                derp_region: None,
+                expired_at_expiry: None,
+                wire_expired: true,
+                key_cofactor_id: None,
+                pristine_gen: 0,
+            },
+        );
+    }
+    let mut victim = test_node();
+    victim.stable_id = StableId("repeat-victim".to_string());
+    victim.node_key = ts_keys::NodePrivateKey::random().public_key();
+    victim.expired = false;
+    victim.node_key_expiry = Some(local_2026 - TimeDelta::seconds(10));
+    assert!(
+        em.flag_expired_peer(&victim, local_2026)
+            .unwrap()
+            .first_transition
+    );
+    // Repeat with rotated StableId and same key: local_expired_keys still holds it so
+    // first_transition must be false even though previously_expired is saturated.
+    victim.stable_id = StableId("repeat-victim-rotated".to_string());
+    assert!(
+        !em.flag_expired_peer(&victim, local_2026)
+            .unwrap()
+            .first_transition
+    );
+}

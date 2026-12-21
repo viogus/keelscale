@@ -1522,8 +1522,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                                 publish_msg = Arc::new(owned);
                             }
                             Err(shared) => {
-                                publish_msg = shared;
-                                follow_up_self_node = Some(eff_node);
+                                let mut cloned = (*shared).clone();
+                                cloned.node = Some(eff_node);
+                                publish_msg = Arc::new(cloned);
                             }
                         }
                     }
@@ -1542,9 +1543,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             && self
                                 .reauth_cooldown_until
                                 .is_some_and(|until| mono_now >= until);
-                    let untrusted_latch_recoverable = self
+                    let untrusted_latch_recoverable = (self
                         .local_expired_self
                         .is_some_and(|(_, _, trusted)| !trusted)
+                        || (self.boot_expired_key.is_some()
+                            && self.control_clock.is_anchor_local_trusted()))
                         && self.control_clock.is_anchor_local_trusted()
                         && cached.as_ref().is_some_and(|n| {
                             !n.expired
@@ -1844,9 +1847,26 @@ impl Message<RetryExpiredReauthAfterCooldown> for ControlRunner {
             crate::DeviceState::Reauthenticating
         );
         if !in_reauth && let Some(node) = node {
+            let prev_eff_expired = self.self_node.borrow().as_ref().is_some_and(|n| n.expired);
             let key_expired = self
                 .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                 .await;
+            if key_expired != prev_eff_expired {
+                let mut eff_node = node.clone();
+                eff_node.expired = key_expired || node.expired;
+                self.self_node.send_replace(Some(eff_node.clone()));
+                if let Err(e) = self
+                    .params
+                    .env
+                    .publish(Arc::new(ts_control::StateUpdate {
+                        node: Some(eff_node),
+                        ..Default::default()
+                    }))
+                    .await
+                {
+                    tracing::error!(error = %e, "publishing cooldown-reauth self-node state");
+                }
+            }
             self.rearm_self_expiry_timer(mono_now, local_now, key_expired, ctx.actor_ref());
         }
     }

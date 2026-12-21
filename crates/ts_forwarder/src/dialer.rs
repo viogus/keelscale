@@ -739,6 +739,8 @@ pub(crate) fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
             let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
             // Benchmarking 198.18.0.0/15 (RFC 2544).
             let is_benchmark = o[0] == 198 && (o[1] & 0xfe) == 18;
+            // Deprecated 6to4 Relay Anycast 192.88.99.0/24 (RFC 7526).
+            let is_6to4_relay = o[0] == 192 && o[1] == 88 && o[2] == 99;
             // "This network" 0.0.0.0/8 (RFC 791); includes the unspecified address.
             let is_this_network = o[0] == 0;
             // Class-E reserved 240.0.0.0/4 (RFC 1112). `Ipv4Addr::is_reserved` is nightly-only, so
@@ -756,6 +758,7 @@ pub(crate) fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
                 || is_azure_wireserver
                 || is_ietf_protocol
                 || is_benchmark
+                || is_6to4_relay
                 || is_this_network
                 || is_class_e
         }

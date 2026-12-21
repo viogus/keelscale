@@ -457,7 +457,10 @@ impl Device {
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
         // Resolve our own name before peers so an external shared-in peer cannot shadow self.
         let me = self.self_node().await?;
-        if !me.expired && !me.unsigned_peer_api_only && me.matches_name(name) {
+        if me.matches_name(name) {
+            if me.expired || me.unsigned_peer_api_only {
+                return Ok(None);
+            }
             let ip = me.tailnet_address.ipv4;
             return Ok(ts_control::is_valid_self_v4_prefix(ip).then_some(ip.addr()));
         }
@@ -755,7 +758,10 @@ impl Device {
                     .await
                     .map_err(ts_runtime::Error::from)?
                     .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-                if !me.expired && !me.unsigned_peer_api_only && me.matches_name(&name) {
+                if me.matches_name(&name) {
+                    if me.expired || me.unsigned_peer_api_only {
+                        return Ok(None);
+                    }
                     let ip = me.tailnet_address.ipv4;
                     return Ok(ts_control::is_valid_self_v4_prefix(ip).then_some(ip.addr()));
                 }

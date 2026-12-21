@@ -60,26 +60,42 @@ pub async fn dial_region_tls<'c>(
     )>,
     Error,
 > {
-    let servers: Vec<&'c ServerConnInfo> = servers.into_iter().collect();
-    if servers
-        .iter()
-        .any(|s| !s.stun_only && matches!(s.tls_validation_config, TlsValidationConfig::InvalidPin))
-    {
-        return Err(Error::InvalidParam);
+    const MAX_REGION_SERVERS_TRIED: usize = 16;
+    const DERP_TLS_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+
+    let mut dialed: Option<(TcpStream, &'c ServerConnInfo)> = None;
+    for server in servers.into_iter().take(MAX_REGION_SERVERS_TRIED) {
+        if server.stun_only {
+            tracing::trace!(%server.hostname, "server is stun only, skip");
+            continue;
+        }
+        if matches!(
+            server.tls_validation_config,
+            TlsValidationConfig::InvalidPin
+        ) {
+            return Err(Error::InvalidParam);
+        }
+        match dial_server(server).await {
+            Ok(Some(conn)) => {
+                tracing::trace!(
+                    remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+                    %server.hostname,
+                    "derp tcp dial ok",
+                );
+                dialed = Some((conn, server));
+                break;
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::debug!(error = %e, %server.hostname, "failed tcp dialing server");
+                continue;
+            }
+        }
     }
-    let Some((conn, server)) = dial_region_tcp(servers).await else {
+    let Some((conn, server)) = dialed else {
         return Ok(None);
     };
     let remote_addr = conn.peer_addr()?;
-
-    const DERP_TLS_HANDSHAKE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
-
-    if matches!(
-        server.tls_validation_config,
-        TlsValidationConfig::InvalidPin
-    ) {
-        return Err(Error::InvalidParam);
-    }
 
     let tls_fut = async {
         match &server.tls_validation_config {
@@ -318,6 +334,7 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
             let is_bmwg_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
             let is_orchid_v6 = seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1]);
+            let is_doc_3fff = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0;
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
@@ -334,6 +351,7 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
                 || is_teredo
                 || is_bmwg_v6
                 || is_orchid_v6
+                || is_doc_3fff
                 || is_discard
                 || is_ts_ula
                 || is_aws_imds_v6)
@@ -445,5 +463,38 @@ mod tests {
             "derp.example.com",
             false
         ));
+        assert!(!is_permitted_derp_dial_ip_with_loopback(
+            "3fff::1".parse().unwrap(),
+            "derp.example.com",
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn post_d1d7da5_dial_region_tls_preserves_remaining_iterator_and_lazy_pin_check() {
+        let mut s1 =
+            ServerConnInfo::default_from_url(&"https://derp1.example.com".parse().unwrap())
+                .unwrap();
+        s1.ipv4 = IpUsage::Disable;
+        s1.ipv6 = IpUsage::Disable;
+        let mut s2 =
+            ServerConnInfo::default_from_url(&"https://derp2.example.com".parse().unwrap())
+                .unwrap();
+        s2.tls_validation_config = TlsValidationConfig::InvalidPin;
+        let mut s3 =
+            ServerConnInfo::default_from_url(&"https://derp3.example.com".parse().unwrap())
+                .unwrap();
+        s3.ipv4 = IpUsage::Disable;
+        s3.ipv6 = IpUsage::Disable;
+
+        let list = [&s1, &s2, &s3];
+        let mut it = list.into_iter();
+        let err = dial_region_tls(&mut it).await.unwrap_err();
+        assert_eq!(err, Error::InvalidParam);
+        // Trailing s3 must remain unconsumed in `&mut it` (not drained by `.collect()`).
+        assert_eq!(
+            it.next().map(|s| s.hostname.as_str()),
+            Some("derp3.example.com")
+        );
     }
 }

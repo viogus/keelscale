@@ -480,6 +480,7 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
                 || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99)
                 || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
                 || v4 == Ipv4Addr::new(168, 63, 129, 16)
         }
@@ -494,8 +495,7 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
             let is_doc = (seg[0] == 0x2001 && seg[1] == 0x0db8)
                 || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0);
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
-            let is_orchid = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010;
-            let is_orchid2 = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020;
+            let is_orchid = seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1]);
             let is_bench = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_non_global_non_ula = (seg[0] & 0xe000) != 0x2000 && !v6.is_unique_local();
@@ -513,7 +513,6 @@ fn is_forbidden_same_origin_rebind_ip(ip: IpAddr) -> bool {
                 || is_doc
                 || is_discard
                 || is_orchid
-                || is_orchid2
                 || is_bench
                 || is_site_local
                 || is_non_global_non_ula
@@ -547,6 +546,7 @@ fn is_forbidden_off_origin_ping_ip(ip: IpAddr) -> bool {
                 || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 (CGNAT / Tailscale / Alibaba IMDS)
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // 192.0.0.0/24
                 || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // 198.18.0.0/15 (benchmarking)
+                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99) // 192.88.99.0/24 (6to4 relay)
                 || (oct[0] & 0xf0) == 240 // 240.0.0.0/4 (Class E reserved)
                 || v4 == Ipv4Addr::new(168, 63, 129, 16) // Azure WireServer
         }
@@ -563,9 +563,7 @@ fn is_forbidden_off_origin_ping_ip(ip: IpAddr) -> bool {
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
                 || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
                 || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000) // 2001:2::/48 benchmarking
-                || (seg[0] == 0x2001
-                    && (seg[1] & 0xfff0) >= 0x0010
-                    && (seg[1] & 0xfff0) <= 0x0030) // ORCHID / ORCHIDv2 / Drone Remote ID
+                || (seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1])) // ORCHID / ORCHIDv2 / Drone Remote ID / 2001:10..=3f::/32
         }
     }
 }

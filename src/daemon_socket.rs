@@ -5,10 +5,7 @@ use std::{
     fs::File,
     io::ErrorKind,
     os::unix::{
-        fs::{
-            DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
-            PermissionsExt as _,
-        },
+        fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
         io::AsRawFd as _,
     },
     path::Path,
@@ -157,17 +154,34 @@ pub(crate) fn acquire_cleanup_socket_lock(socket_path: &Path) -> Result<DaemonSo
 /// Acquire the per-socket non-blocking exclusive `flock` (`<parent>/.<socket_name>.lock`) after
 /// validating `socket_path`'s parent directory.
 pub(crate) fn acquire_socket_lock(socket_path: &Path) -> Result<DaemonSocketLock, String> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+
     validate_or_create_socket_parent(socket_path)?;
     let (_socket_path, parent, file_name) = validate_socket_path(socket_path)?;
-    let lock_path = parent.join(format!(".{}.lock", file_name.to_string_lossy()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
-        .map_err(|e| format!("open socket lock {}: {e}", lock_path.display()))?;
+    let lock_name = format!(".{}.lock", file_name.to_string_lossy());
+    let lock_path = parent.join(&lock_name);
+    let c_lock = CString::new(lock_name.as_bytes())
+        .map_err(|_| format!("invalid socket lock name {}", lock_path.display()))?;
+    let dir_fd = crate::state::open_verified_private_dir_fd(parent, false, 0o022)?;
+    // SAFETY: `dir_fd` is a valid directory fd and `c_lock` is a valid NUL-terminated component.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_lock.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "open socket lock {}: {}",
+            lock_path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
     let meta = file
         .metadata()
         .map_err(|e| format!("stat socket lock {}: {e}", lock_path.display()))?;

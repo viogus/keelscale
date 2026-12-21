@@ -267,7 +267,7 @@ pub(crate) struct InnerState {
     pub(crate) machine_durable_persist_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_machine_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
-    pub(crate) last_single_node_rev: Option<(u64, i64)>,
+    pub(crate) recent_single_node_revs: [(u64, i64); 32],
     pub(crate) next_stream_id: u64,
     pub(crate) revision: u64,
 }
@@ -1050,6 +1050,7 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
             let is_bmwg_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
             let is_orchid_v6 = seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1]);
+            let is_doc_3fff = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0;
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
@@ -1070,6 +1071,7 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
                     || is_teredo
                     || is_bmwg_v6
                     || is_orchid_v6
+                    || is_doc_3fff
                     || is_discard
                     || is_site_local
                     || is_ts_ula
@@ -1578,7 +1580,9 @@ pub(crate) fn try_open_map_session_fast(
         .stream_ping_senders
         .insert(stream_id, (node_id, ping_tx));
     guard.stream_cancels.insert(stream_id, (node_id, cancel_tx));
-    if !was_online || routes_changed {
+    if !was_online {
+        handle_node_online_transition(guard, rev_tx, node_id, routes_changed);
+    } else if routes_changed {
         drop(recompute_derived(guard));
         bump_revision(guard, rev_tx);
     } else if map_changed {
@@ -2118,9 +2122,35 @@ pub(crate) fn bump_revision_for_node(
     rev_tx: &watch::Sender<u64>,
     single_node_id: Option<i64>,
 ) {
-    inner.revision = inner.revision.wrapping_add(1);
-    inner.last_single_node_rev = single_node_id.map(|nid| (inner.revision, nid));
+    inner.revision = inner.revision.wrapping_add(1).max(1);
+    if let Some(nid) = single_node_id {
+        let slot = (inner.revision as usize) & 31;
+        inner.recent_single_node_revs[slot] = (inner.revision, nid);
+    }
     rev_tx.send_replace(inner.revision);
+}
+
+pub(crate) fn handle_node_online_transition(
+    guard: &mut InnerState,
+    rev_tx: &watch::Sender<u64>,
+    node_id: i64,
+    routes_changed: bool,
+) {
+    if routes_changed {
+        drop(recompute_derived(guard));
+        bump_revision(guard, rev_tx);
+    } else {
+        // Pure online/offline flips never alter compiled ACL visibility (`PolicyNode` ignores
+        // `is_online()`). Only re-elect primary routes and avoid waking unrelated peers when no
+        // primary owner or exit-route node changed (`RT1 #3`).
+        let primary_shifted = elect_primary_routes(guard);
+        let has_exit = router_has_approved_exit_route(guard, node_id);
+        if primary_shifted || has_exit {
+            bump_revision(guard, rev_tx);
+        } else {
+            bump_revision_for_node(guard, rev_tx, Some(node_id));
+        }
+    }
 }
 
 fn push_persisted_record(
@@ -2145,7 +2175,11 @@ fn push_persisted_record(
             bootstrap_key_sha256: format_sha256_hex(&digest),
             ipv4: rec.ipv4,
             ipv6: rec.ipv6,
-            advertised_routes: rec.advertised_routes.clone(),
+            advertised_routes: if rec.expired {
+                Vec::new()
+            } else {
+                rec.advertised_routes.clone()
+            },
             home_derp: rec.home_derp,
             disco_key: if rec.expired { None } else { rec.disco_key },
             cap: rec.cap,
@@ -2271,20 +2305,21 @@ pub(crate) fn can_skip_single_node_rev_inner(
     node_id: i64,
     visible_peers: &BTreeSet<i64>,
 ) -> bool {
-    if cur_rev != prev_rev.wrapping_add(1) {
+    if prev_rev == 0 || cur_rev <= prev_rev || (cur_rev - prev_rev) > 32 {
         return false;
     }
-    let Some((rev, changed_nid)) = guard.last_single_node_rev else {
-        return false;
-    };
-    if rev != cur_rev || changed_nid == node_id || visible_peers.contains(&changed_nid) {
-        return false;
+    let per_node = guard.compiled_policy.per_node.get(&node_id);
+    for r in (prev_rev + 1)..=cur_rev {
+        let (slot_rev, changed_nid) = guard.recent_single_node_revs[(r as usize) & 31];
+        if slot_rev != r
+            || changed_nid == node_id
+            || visible_peers.contains(&changed_nid)
+            || per_node.is_some_and(|np| np.visible_peer_ids.contains(&changed_nid))
+        {
+            return false;
+        }
     }
-    guard
-        .compiled_policy
-        .per_node
-        .get(&node_id)
-        .is_none_or(|np| !np.visible_peer_ids.contains(&changed_nid))
+    true
 }
 
 pub(crate) fn can_accept_ha_pong_inner(

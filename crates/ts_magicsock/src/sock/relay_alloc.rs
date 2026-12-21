@@ -63,6 +63,7 @@ pub(super) struct PendingRelayAlloc {
 /// request with `0x09`, ready for `DirectManager` to send over DERP to `target_node`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViaAnnouncement {
+    pub target_peer_disco: DiscoPublicKey,
     pub target_node: NodePublicKey,
     pub target_region: Option<u32>,
     pub frame: Vec<u8>,
@@ -113,6 +114,14 @@ impl RelayAllocState {
         let attempt_ttl = PENDING_RELAY_ALLOC_TTL.max(RELAY_RESELECT_COOLDOWN);
         self.attempts_by_target
             .retain(|_, w| now.saturating_duration_since(w.window_start) < attempt_ttl);
+    }
+
+    pub(super) fn retain_targets(&mut self, live: &std::collections::HashSet<DiscoPublicKey>) {
+        self.pending_by_gen
+            .retain(|_, p| live.contains(&p.target_peer_disco));
+        self.attempts_by_target.retain(|k, _| live.contains(k));
+        self.ready_via
+            .retain(|v| live.contains(&v.target_peer_disco));
     }
 
     pub(super) fn clear(&mut self) {
@@ -829,6 +838,9 @@ impl MagicSock {
         let Some(pending) = pending else {
             return;
         };
+        if !self.disco_key_is_known_member(&pending.target_peer_disco) {
+            return;
+        }
 
         // Start our own 3-way Geneve bind handshake against the allocated relay endpoint first;
         // if local slot admission / tie-break rejected this endpoint, do not announce a phantom
@@ -871,6 +883,7 @@ impl MagicSock {
                 st.ready_via.pop_front();
             }
             st.ready_via.push_back(ViaAnnouncement {
+                target_peer_disco: pending.target_peer_disco,
                 target_node: pending.target_peer_node,
                 target_region: pending.target_peer_region,
                 frame,

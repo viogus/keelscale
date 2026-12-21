@@ -275,7 +275,13 @@ impl ExitNodeSelector {
                     node.matches_name(name)
                 }
             })
-            .min_by_key(|node| (!node.advertises_exit_node(), &node.stable_id))
+            .min_by_key(|node| {
+                (
+                    !node.advertises_exit_node(),
+                    !node.in_local_tailnet(local_tailnet),
+                    &node.stable_id,
+                )
+            })
             .map(|node| node.stable_id.clone())
     }
 }

@@ -105,7 +105,14 @@ fn peer_node(hostname: &str, v4: &str, v6: &str) -> ts_control::Node {
             ipv4: v4.parse().unwrap(),
             ipv6: v6.parse().unwrap(),
         },
-        node_key: [0u8; 32].into(),
+        node_key: {
+            let mut sk = [0u8; 32];
+            for (i, b) in hostname.bytes().chain(v4.bytes()).enumerate() {
+                sk[1 + (i % 30)] ^= b.wrapping_add(i as u8);
+            }
+            sk[31] = 0x42;
+            ts_keys::NodePrivateKey::from(sk).public_key()
+        },
         node_key_expiry: None,
         expired: false,
         online: None,

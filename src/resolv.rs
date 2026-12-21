@@ -285,13 +285,13 @@ fn apply_dns_at_inner(
             if tun_split_dns_active && is_systemd_resolved_stub_contents(&existing) {
                 return Ok(());
             }
-            write_atomic_mode(backup_path, existing.as_bytes(), 0o644)?;
+            write_atomic_mode(backup_path, existing.as_bytes(), 0o600)?;
             fallback_source = existing;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // Record an explicit sentinel so `restore_dns_at` unlinks the managed resolv.conf
             // instead of leaving `nameserver 100.100.100.100` behind when none existed beforehand (`[M-20]`).
-            write_atomic_mode(backup_path, ABSENT_BACKUP_SENTINEL, 0o644)?;
+            write_atomic_mode(backup_path, ABSENT_BACKUP_SENTINEL, 0o600)?;
         }
         Err(e) => return Err(e),
     }
@@ -343,6 +343,16 @@ pub fn restore_dns_at(resolv_path: &Path, backup_path: &Path) -> io::Result<()> 
         dnsmasq_err = Some(e);
     }
     if !is_managed_file(resolv_path)? {
+        if dnsmasq_err.is_none() {
+            #[cfg(unix)]
+            unlink_stale_trusted_backup(backup_path);
+            #[cfg(not(unix))]
+            if let Ok(meta) = fs::symlink_metadata(backup_path)
+                && meta.is_file()
+            {
+                drop(fs::remove_file(backup_path));
+            }
+        }
         return match dnsmasq_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -562,6 +572,50 @@ fn write_atomic_or_direct(target: &Path, contents: &[u8], mode: u32) -> io::Resu
     }
 }
 
+#[cfg(unix)]
+fn unlink_stale_trusted_backup(backup_path: &Path) {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Some(file_name) = backup_path.file_name() else {
+        return;
+    };
+    let parent = backup_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(c_name) = CString::new(file_name.as_bytes()) else {
+        return;
+    };
+    let Ok(dir_fd) = crate::state::open_verified_private_dir_fd(parent, false, 0o022) else {
+        return;
+    };
+    // SAFETY: `libc::stat` is POD and zero-initialized before `fstatat(2)`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a valid NUL-terminated component.
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return;
+    }
+    let euid = crate::ipc::current_euid();
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && crate::ipc::is_authorized_ipc_uid(st.st_uid, euid)
+    {
+        // SAFETY: `dir_fd` is a verified directory fd and `c_name` is a regular trusted file.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0);
+        }
+    }
+}
+
 fn write_atomic_mode(target: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write as _;
 
@@ -581,14 +635,19 @@ fn write_atomic_mode(target: &Path, contents: &[u8], mode: u32) -> io::Result<()
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
+        .map_err(|_| io::Error::other("CSPRNG failure generating temp file suffix"))?;
+    let rand_u64 = u64::from_le_bytes(rand_bytes);
     let tmp_name = format!(
-        ".{}.tmp.{}.{}",
+        ".{}.tmp.{}.{}.{:016x}",
         target
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("resolv"),
         std::process::id(),
-        seq
+        seq,
+        rand_u64
     );
     let tmp_path = target.with_file_name(tmp_name);
 

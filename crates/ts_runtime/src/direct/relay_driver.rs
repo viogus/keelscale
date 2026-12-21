@@ -60,9 +60,12 @@ pub(super) fn build_relay_alloc_authorizer(
             let Some(db) = db.as_ref() else {
                 return false;
             };
-            let Some((_, req)) = db.get(requester_node_key) else {
+            let Some((req_pid, req)) = db.get(requester_node_key) else {
                 return false;
             };
+            if !db.is_tunnel_peer_owner(req_pid) {
+                return false;
+            }
             let req = req.clone();
             let Some(req_disco) = req.disco_key else {
                 return false;
@@ -78,8 +81,11 @@ pub(super) fn build_relay_alloc_authorizer(
             } else {
                 return false;
             };
-            let other_ok = db.peers().values().any(|p| {
-                !p.expired && !p.unsigned_peer_api_only && p.disco_key == Some(other_disco)
+            let other_ok = db.peers().iter().any(|(pid, p)| {
+                !p.expired
+                    && !p.unsigned_peer_api_only
+                    && db.is_tunnel_peer_owner(*pid)
+                    && p.disco_key == Some(other_disco)
             });
             (req, other_ok)
         };
@@ -90,6 +96,9 @@ pub(super) fn build_relay_alloc_authorizer(
         let Some(me) = me else {
             return false;
         };
+        if me.expired || me.unsigned_peer_api_only {
+            return false;
+        }
         let grants = cap_grants_rx.borrow().clone();
         node_grants_cap(&grants, &requester, &me, PeerCapName::RELAY.as_ref())
     })
@@ -113,14 +122,18 @@ pub(super) fn revalidate_relay_server_sessions(
         sock.retain_relay_server_sessions(|_| false);
         return;
     };
+    if me.expired || me.unsigned_peer_api_only {
+        sock.retain_relay_server_sessions(|_| false);
+        return;
+    }
     sock.retain_relay_server_sessions(|[a, b]| {
         if a == b || ts_keys::x25519_keys_share_cofactor(&a.to_bytes(), &b.to_bytes()) {
             return false;
         }
         let mut node_a = None;
         let mut node_b = None;
-        for p in db.peers().values() {
-            if p.expired || p.unsigned_peer_api_only {
+        for (pid, p) in db.peers() {
+            if p.expired || p.unsigned_peer_api_only || !db.is_tunnel_peer_owner(*pid) {
                 continue;
             }
             if p.disco_key == Some(a) {
@@ -460,9 +473,10 @@ pub(crate) fn collect_relay_server_candidates(
                 || node_grants_cap(grants, me_node, node, PeerCapName::RELAY.as_ref())
         })
     };
-    let any_explicit_peer_relay = db.peers().values().any(|n| {
+    let any_explicit_peer_relay = db.peers().iter().any(|(pid, n)| {
         !n.expired
             && !n.unsigned_peer_api_only
+            && db.is_tunnel_peer_owner(*pid)
             && n.online != Some(false)
             && n.in_local_tailnet(local_tn)
             && n.cap.is_relay_capable()
@@ -474,10 +488,11 @@ pub(crate) fn collect_relay_server_candidates(
     let mut unscored = Vec::new();
     let servers = db
         .peers()
-        .values()
-        .filter_map(|node| {
+        .iter()
+        .filter_map(|(pid, node)| {
             if node.expired
                 || node.unsigned_peer_api_only
+                || !db.is_tunnel_peer_owner(*pid)
                 || node.online == Some(false)
                 || !node.in_local_tailnet(local_tn)
                 || !node.cap.is_relay_capable()
@@ -599,10 +614,11 @@ async fn drive_relay_alloc_round(
 
         let targets: Vec<(NodePublicKey, DiscoPublicKey, Option<ts_derp::RegionId>)> = db
             .peers()
-            .values()
-            .filter_map(|node| {
+            .iter()
+            .filter_map(|(pid, node)| {
                 if node.expired
                     || node.unsigned_peer_api_only
+                    || !db.is_tunnel_peer_owner(*pid)
                     || node.online == Some(false)
                     || !node.cap.is_relay_capable()
                 {
@@ -837,15 +853,22 @@ mod tests {
         me_node.node_key = me_key;
         me_node.derp_region = Some(reg_tw);
 
-        // Force `srv_sg` to have an alphabetically SMALLER `NodePublicKey` (`[0x01; 32]`) than
-        // `srv_tw` (`[0xfe; 32]`), matching the real-world `0262...` vs `cc81...` case.
+        // Force `srv_sg` to have an alphabetically SMALLER canonical contributory `NodePublicKey`
+        // than `srv_tw`, matching the real-world `0262...` vs `cc81...` case.
+        let k_a = NodePrivateKey::from([0x10; 32]).public_key();
+        let k_b = NodePrivateKey::from([0x20; 32]).public_key();
+        let (sg_key, tw_key) = if k_a.to_bytes() < k_b.to_bytes() {
+            (k_a, k_b)
+        } else {
+            (k_b, k_a)
+        };
         let mut srv_sg = mk_peer(
             18,
             "100.64.0.13",
             DiscoPrivateKey::random().public_key(),
             false,
         );
-        srv_sg.node_key = NodePublicKey::from([0x01; 32]);
+        srv_sg.node_key = sg_key;
         srv_sg.derp_region = Some(reg_sg);
         srv_sg.peer_relay = true;
 
@@ -855,7 +878,7 @@ mod tests {
             DiscoPrivateKey::random().public_key(),
             false,
         );
-        srv_tw.node_key = NodePublicKey::from([0xfe; 32]);
+        srv_tw.node_key = tw_key;
         srv_tw.derp_region = Some(reg_tw);
         srv_tw.peer_relay = true;
 

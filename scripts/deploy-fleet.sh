@@ -527,28 +527,158 @@ def gunzip_limited(buf, cap, label):
         raise SystemExit(f"APK truncated {label} gzip stream")
     return bytes(out), dec.unused_data + buf[pos:]
 
+def validate_raw_tar(buf, allow_apk_pax, require_eof, label):
+    if len(buf) == 0 or len(buf) % 512 != 0:
+        raise SystemExit(f"APK {label} tar must be non-empty 512B-aligned")
+    pos = 0
+    saw_eof = False
+    entries = []
+    pending_pax_sha1 = None
+
+    def read_ascii_field(raw_field, field_name):
+        if b"\x00" in raw_field:
+            nul = raw_field.index(b"\x00")
+            raw_field = raw_field[:nul]
+        if any(b < 0x20 or b >= 0x7f for b in raw_field):
+            raise SystemExit(f"APK {label} tar non-ASCII byte in {field_name}")
+        return raw_field.decode("ascii")
+
+    def read_octal(raw_field, field_name):
+        s = read_ascii_field(raw_field, field_name).strip()
+        if not s:
+            return 0
+        if not re.fullmatch(r"[0-7]+", s):
+            raise SystemExit(f"APK {label} tar invalid octal {field_name}: {s!r}")
+        return int(s, 8)
+
+    def parse_pax_block(pax_bytes):
+        idx = 0
+        parsed = {}
+        while idx < len(pax_bytes):
+            sp = pax_bytes.find(b" ", idx)
+            if sp <= idx:
+                raise SystemExit(f"APK {label} tar malformed PAX record length")
+            len_bytes = pax_bytes[idx:sp]
+            if not re.fullmatch(rb"[0-9]+", len_bytes):
+                raise SystemExit(f"APK {label} tar non-decimal PAX record length")
+            rec_len = int(len_bytes)
+            if rec_len < 5 or idx + rec_len > len(pax_bytes):
+                raise SystemExit(f"APK {label} tar truncated/invalid PAX record length {rec_len}")
+            rec = pax_bytes[idx:idx + rec_len]
+            if rec[-1:] != b"\n":
+                raise SystemExit(f"APK {label} tar PAX record missing newline")
+            body = rec[sp - idx + 1:-1]
+            if b"\x00" in body:
+                raise SystemExit(f"APK {label} tar NUL byte in PAX record")
+            eq = body.find(b"=")
+            if eq <= 0:
+                raise SystemExit(f"APK {label} tar PAX record missing '='")
+            k = body[:eq].decode("ascii", errors="strict")
+            v = body[eq + 1:].decode("ascii", errors="strict")
+            if k != "APK-TOOLS.checksum.SHA1":
+                raise SystemExit(f"APK {label} tar forbidden PAX key: {k!r}")
+            if k in parsed:
+                raise SystemExit(f"APK {label} tar duplicate PAX key: {k!r}")
+            if not re.fullmatch(r"[0-9a-f]{40}", v):
+                raise SystemExit(f"APK {label} tar invalid PAX SHA1 digest: {v!r}")
+            parsed[k] = v
+            idx += rec_len
+        if set(parsed.keys()) != {"APK-TOOLS.checksum.SHA1"}:
+            raise SystemExit(f"APK {label} tar PAX block missing checksum")
+        return parsed["APK-TOOLS.checksum.SHA1"]
+
+    while pos < len(buf):
+        hdr = buf[pos:pos + 512]
+        if hdr == b"\x00" * 512:
+            if not require_eof:
+                raise SystemExit(f"APK {label} tar contains embedded zero EOF block")
+            if pending_pax_sha1 is not None:
+                raise SystemExit(f"APK {label} tar trailing orphan PAX header")
+            if pos + 1024 > len(buf) or buf[pos + 512:pos + 1024] != b"\x00" * 512:
+                raise SystemExit(f"APK {label} tar missing >=1024B zero EOF trailer")
+            if any(buf[pos:]):
+                raise SystemExit(f"APK {label} tar has non-zero trailing data after EOF")
+            saw_eof = True
+            break
+        if hdr[257:263] != b"ustar\x00" or hdr[263:265] != b"00":
+            raise SystemExit(f"APK {label} tar invalid ustar magic/version at {pos}")
+        want_chk = read_octal(hdr[148:156], "chksum")
+        got_chk = sum(hdr[:148]) + 8 * 32 + sum(hdr[156:])
+        if want_chk != got_chk:
+            raise SystemExit(f"APK {label} tar header checksum mismatch at {pos}")
+        _mode = read_octal(hdr[100:108], "mode")
+        _uid = read_octal(hdr[108:116], "uid")
+        _gid = read_octal(hdr[116:124], "gid")
+        size = read_octal(hdr[124:136], "size")
+        typeflag = hdr[156:157]
+        raw_name = hdr[0:100]
+        raw_prefix = hdr[345:500]
+        name_part = read_ascii_field(raw_name, "name")
+        prefix_part = read_ascii_field(raw_prefix, "prefix")
+        if b"\x00" in raw_name and any(raw_name[raw_name.index(b"\x00"):]):
+            raise SystemExit(f"APK {label} tar non-zero bytes after NUL in name")
+        if b"\x00" in raw_prefix and any(raw_prefix[raw_prefix.index(b"\x00"):]):
+            raise SystemExit(f"APK {label} tar non-zero bytes after NUL in prefix")
+        full_name = f"{prefix_part}/{name_part}" if prefix_part else name_part
+        linkname = read_ascii_field(hdr[157:257], "linkname")
+        data_off = pos + 512
+        padded = ((size + 511) // 512) * 512
+        if data_off + padded > len(buf):
+            raise SystemExit(f"APK {label} tar truncated member payload at {pos}")
+        if any(buf[data_off + size:data_off + padded]):
+            raise SystemExit(f"APK {label} tar non-zero padding bytes in member {full_name!r}")
+        if typeflag == b"x":
+            if not allow_apk_pax:
+                raise SystemExit(f"APK {label} tar disallowed PAX header")
+            if pending_pax_sha1 is not None:
+                raise SystemExit(f"APK {label} tar chained PAX headers refused")
+            if size == 0 or size > 1024 or linkname:
+                raise SystemExit(f"APK {label} tar invalid PAX header size/linkname")
+            pending_pax_sha1 = parse_pax_block(buf[data_off:data_off + size])
+        elif typeflag in (b"0", b"2", b"5"):
+            if typeflag in (b"0", b"2") and full_name.endswith("/"):
+                raise SystemExit(f"APK {label} tar trailing '/' disallowed on non-dir {full_name!r}")
+            if typeflag in (b"2", b"5") and size != 0:
+                raise SystemExit(f"APK {label} tar non-zero size on dir/symlink {full_name!r}")
+            if typeflag == b"5" and pending_pax_sha1 is not None:
+                raise SystemExit(f"APK {label} tar unexpected PAX header on dir {full_name!r}")
+            norm = full_name.rstrip("/")
+            if not norm or norm.startswith("/") or "//" in norm or ".." in norm.split("/"):
+                raise SystemExit(f"APK {label} tar unsafe member path {full_name!r}")
+            entries.append((typeflag.decode("ascii"), norm, size, pending_pax_sha1))
+            pending_pax_sha1 = None
+        else:
+            raise SystemExit(f"APK {label} tar disallowed typeflag {typeflag!r} for {full_name!r}")
+        pos = data_off + padded
+    if pending_pax_sha1 is not None:
+        raise SystemExit(f"APK {label} tar trailing orphan PAX header")
+    if require_eof and not saw_eof:
+        raise SystemExit(f"APK {label} tar missing >=1024B zero EOF trailer")
+    return entries
+
 ctrl_bytes, rem = gunzip_limited(raw, 1024 * 1024, "control")
 if not rem:
     raise SystemExit("APK missing data.tar.gz stream")
-if len(ctrl_bytes) == 0 or len(ctrl_bytes) % 512 != 0 or ctrl_bytes[-512:] == b"\x00" * 512:
-    raise SystemExit("APK control tar must be non-empty 512B-aligned without trailing zero EOF blocks")
-if any(ctrl_bytes[i:i + 512] == b"\x00" * 512 for i in range(0, len(ctrl_bytes), 512)):
-    raise SystemExit("APK control tar contains embedded zero EOF block")
+raw_ctrl_entries = validate_raw_tar(ctrl_bytes, False, False, "control")
 
 data_bytes, trailing = gunzip_limited(rem, max_bytes + 4 * 1024 * 1024, "data")
 if trailing:
     raise SystemExit("APK has trailing garbage after data.tar.gz")
-if len(data_bytes) == 0 or len(data_bytes) % 512 != 0:
-    raise SystemExit("APK data tar must be non-empty 512B-aligned")
+raw_data_entries = validate_raw_tar(data_bytes, True, True, "data")
 
 pkgname = pkgver = arch = datahash = ""
 allowed_ctrl = {".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"}
 with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as ctf:
+    cmembers = ctf.getmembers()
     if ctf.pax_headers:
         raise SystemExit(f"APK control tar global PAX headers refused: {sorted(ctf.pax_headers.keys())}")
+    if len(cmembers) != len(raw_ctrl_entries):
+        raise SystemExit("APK control tar member count mismatch vs raw scan")
     cnames = set()
-    for cm in ctf.getmembers():
+    for cm, (rtf, rnorm, rsize, rpax) in zip(cmembers, raw_ctrl_entries):
         cnorm = cm.name.rstrip("/")
+        if rtf != "0" or rpax is not None or cnorm != rnorm or cm.size != rsize:
+            raise SystemExit(f"APK control tar member mismatch vs raw scan: {cm.name!r}")
         if not cnorm or cnorm.startswith("/") or ".." in cnorm.split("/") or "/" in cnorm:
             raise SystemExit(f"APK unsafe control member path: {cm.name}")
         if (
@@ -660,10 +790,16 @@ total_extracted = 0
 max_total_extracted = max_bytes + 4 * 1024 * 1024
 
 with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
+    dmembers = dtf.getmembers()
     if dtf.pax_headers:
         raise SystemExit(f"APK data tar global PAX headers refused: {sorted(dtf.pax_headers.keys())}")
-    for m in dtf.getmembers():
+    if len(dmembers) != len(raw_data_entries):
+        raise SystemExit("APK data tar member count mismatch vs raw scan")
+    for m, (rtf, rnorm, rsize, rpax) in zip(dmembers, raw_data_entries):
         norm = m.name.rstrip("/")
+        want_tf = "5" if m.isdir() else ("0" if m.isfile() else ("2" if m.issym() else "?"))
+        if want_tf != rtf or norm != rnorm or m.size != rsize or m.pax_headers.get("APK-TOOLS.checksum.SHA1") != rpax:
+            raise SystemExit(f"APK data tar member mismatch vs raw scan: {m.name!r}")
         if not norm or norm.startswith("/") or ".." in norm.split("/"):
             raise SystemExit(f"APK unsafe member path: {m.name}")
         if m.issparse():

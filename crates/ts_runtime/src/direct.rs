@@ -758,54 +758,10 @@ impl Message<PortmapClient> for DirectManager {
 /// path invalidation it triggers both happen there; see [`DiscoKeyObserved`].
 ///
 /// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
-fn verify_binding(
-    peer_db: &RwLock<Option<Arc<PeerDb>>>,
-    observed: &DiscoKeyObserver,
-    disco: &DiscoPublicKey,
-    claimed_node_key: Option<&NodePublicKey>,
-) -> bool {
-    // Resolve and copy out what the decision needs, so the read lock is released before the
-    // sighting is reported (the observer channel is unbounded and never blocks, but holding the
-    // peer-db lock across an unrelated send is a deadlock shape worth not having).
-    let resolved = {
-        let db = poisoned_read(peer_db);
-        db.as_ref().and_then(|db| {
-            let (peer, node, matched) = db.peer_by_known_disco_key(disco)?;
-            if node.expired || node.unsigned_peer_api_only {
-                return None;
-            }
-            Some((peer, node.node_key, matched, db.is_unverified_tsmp(peer)))
-        })
-    };
-    let Some((peer, node_key, matched, unverified_tsmp)) = resolved else {
-        return false;
-    };
-
-    let node_key_authenticated = claimed_node_key.is_some();
-    let bound = match claimed_node_key {
-        // Ping (claimed by the frame) or CallMeMaybe{Via} (the node key of the DERP connection it
-        // was delivered on): the node key must be exactly the one control bound to this disco key.
-        Some(claimed) => node_key == *claimed,
-        // Pong: no node key on the frame and no DERP sender to bind to, so membership is all there
-        // is — and the disco key resolving to a netmap peer above already proves it.
-        None => true,
-    };
-    if !bound {
-        return false;
-    }
-
-    if matched == DiscoKeyMatch::Inactive || (node_key_authenticated && unverified_tsmp) {
-        // Best effort: a closed channel means the runtime is shutting down. The frame is still
-        // accepted — attribution is correct either way, only the active-key switch is missed.
-        let _ = observed.send(DiscoKeyObserved {
-            peer,
-            key: *disco,
-            node_key_authenticated,
-        });
-    }
-
-    true
-}
+mod peer_sync;
+#[cfg(test)]
+use peer_sync::CachedDiscoToPeer;
+use peer_sync::{CachedPeerToDisco, reconcile_peer_db_to_sock, run_direct_rx, verify_binding};
 
 /// Resolve a peer's advertised capability version (`tailcfg.Node.Cap`) from its node key.
 ///
@@ -840,289 +796,6 @@ fn poisoned_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 fn poisoned_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Generation-guarded 1-entry `DiscoPublicKey -> PeerId` lookup cache for the direct RX hot path.
-///
-/// Because `peer_db_gen` is bumped while holding the `peer_db` write lock and captured while
-/// holding the `peer_db` read lock, a matching generation guarantees zero snapshot mutations since
-/// the cached entry was resolved (revocations and disco-key rotations take effect immediately).
-struct CachedDiscoToPeer {
-    peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
-    peer_db_gen: Arc<AtomicU64>,
-    cached: Option<(u64, DiscoPublicKey, PeerId)>,
-}
-
-impl CachedDiscoToPeer {
-    fn new(peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>, peer_db_gen: Arc<AtomicU64>) -> Self {
-        Self {
-            peer_db,
-            peer_db_gen,
-            cached: None,
-        }
-    }
-
-    /// Ingress attribution: accepts **either** of the peer's two known disco keys.
-    ///
-    /// A path opened by a disco ping under the peer's inactive key attributes its source address to
-    /// that key (`MagicSock::add_peer_endpoints` records the sender key of the frame that opened
-    /// it), so data arriving over that path resolves through the inactive slot until the active-key
-    /// switch lands. Resolving only the active key would drop it.
-    ///
-    /// No active-key switch is reported from here: this is data attributed by *source address*, not
-    /// a disco frame, so it is not the proof-of-possession upstream switches on. That signal comes
-    /// from [`verify_binding`] alone, matching Go, which drives `checkAndUpdateDiscoKey` from
-    /// `Conn.handleDiscoMessage` and `unambiguousNodeKeyOfPingLocked` only.
-    #[inline]
-    fn resolve(&mut self, key: DiscoPublicKey) -> Option<PeerId> {
-        let cur_gen = self.peer_db_gen.load(Ordering::Acquire);
-        if let Some((cached_gen, cached_key, peer_id)) = self.cached
-            && cached_gen == cur_gen
-            && cached_key == key
-        {
-            return Some(peer_id);
-        }
-        let db = poisoned_read(&self.peer_db);
-        let snap_gen = self.peer_db_gen.load(Ordering::Acquire);
-        let (peer_id, node, _) = db.as_ref()?.peer_by_known_disco_key(&key)?;
-        if node.expired || node.unsigned_peer_api_only {
-            return None;
-        }
-        self.cached = Some((snap_gen, key, peer_id));
-        Some(peer_id)
-    }
-}
-
-/// Generation-guarded 1-entry `PeerId -> DiscoPublicKey` lookup cache for the direct TX hot path.
-struct CachedPeerToDisco {
-    peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
-    peer_db_gen: Arc<AtomicU64>,
-    cached: Option<(u64, PeerId, DiscoPublicKey)>,
-}
-
-impl CachedPeerToDisco {
-    fn new(peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>, peer_db_gen: Arc<AtomicU64>) -> Self {
-        Self {
-            peer_db,
-            peer_db_gen,
-            cached: None,
-        }
-    }
-
-    #[inline]
-    fn resolve(&mut self, id: PeerId) -> Option<DiscoPublicKey> {
-        let cur_gen = self.peer_db_gen.load(Ordering::Acquire);
-        if let Some((cached_gen, cached_id, disco_key)) = self.cached
-            && cached_gen == cur_gen
-            && cached_id == id
-        {
-            return Some(disco_key);
-        }
-        let db = poisoned_read(&self.peer_db);
-        let snap_gen = self.peer_db_gen.load(Ordering::Acquire);
-        let (_, node) = db.as_ref()?.get(&id)?;
-        if node.expired || node.unsigned_peer_api_only {
-            return None;
-        }
-        let disco_key = node.disco_key?;
-        self.cached = Some((snap_gen, id, disco_key));
-        Some(disco_key)
-    }
-}
-
-/// Longest wait between receive attempts while the underlay keeps returning errors.
-const DIRECT_RX_MAX_BACKOFF: Duration = Duration::from_secs(1);
-
-fn direct_rx_backoff(consecutive: u32) -> Option<Duration> {
-    let doublings = consecutive.checked_sub(2)?.min(10);
-    Some(Duration::from_millis(1 << doublings).min(DIRECT_RX_MAX_BACKOFF))
-}
-
-/// Bridge packets received directly from [`MagicSock`] into the dataplane underlay queue.
-///
-/// Drives [`MagicSock::recv_data_batch`] / [`MagicSock::recv_data`] directly in a dedicated task
-/// (no intermediate `DirectTransport` inbox channel or `Vec` re-collection, and never serialized
-/// behind direct TX sends).
-async fn run_direct_rx(
-    sock: Arc<MagicSock>,
-    peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
-    peer_db_gen: Arc<AtomicU64>,
-    to_dataplane: UnderlayToDataplane,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let batching = receive_batching_enabled();
-    // On Linux, `recvmmsg` + `UDP_GRO` coalesces up to `128` packets per peer handoff
-    // (aligned with `DataPlane`'s `MAX_COALESCED_PKTS` and TUN `IDEAL_BATCH_SIZE`).
-    let handoff_limit = if cfg!(target_os = "linux") && batching {
-        128
-    } else {
-        usize::MAX
-    };
-    if *shutdown.borrow() {
-        return;
-    }
-
-    enum PeerBuckets {
-        Empty,
-        Single(PeerId, Vec<ts_packet::PacketMut>),
-        Many(HashMap<PeerId, Vec<ts_packet::PacketMut>>),
-    }
-    impl PeerBuckets {
-        #[inline]
-        fn push(&mut self, peer: PeerId, pkt: ts_packet::PacketMut, cap_hint: usize) {
-            match self {
-                Self::Empty => {
-                    let mut v = Vec::with_capacity(cap_hint.max(1));
-                    v.push(pkt);
-                    *self = Self::Single(peer, v);
-                }
-                Self::Single(existing, v) if *existing == peer => {
-                    v.push(pkt);
-                }
-                Self::Single(_, _) => {
-                    let Self::Single(existing, v) = core::mem::replace(self, Self::Empty) else {
-                        unreachable!()
-                    };
-                    let mut map = HashMap::with_capacity(4);
-                    map.insert(existing, v);
-                    map.entry(peer).or_default().push(pkt);
-                    *self = Self::Many(map);
-                }
-                Self::Many(map) => {
-                    map.entry(peer).or_default().push(pkt);
-                }
-            }
-        }
-    }
-
-    let mut lookup = CachedDiscoToPeer::new(peer_db, peer_db_gen);
-    let mut errors: u32 = 0;
-    let mut turns: u8 = 0;
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-        if batching {
-            let received = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                res = sock.recv_data_batch() => res,
-            };
-            match received {
-                Ok(batch) => {
-                    if errors > 0 {
-                        tracing::debug!(errors, "direct recv pump recovered");
-                        errors = 0;
-                    }
-                    if !batch.is_empty() {
-                        let cap_hint = batch.len();
-                        let mut buckets = PeerBuckets::Empty;
-                        for data in batch {
-                            if let Some(peer_id) = lookup.resolve(data.from_disco) {
-                                buckets.push(peer_id, data.data, cap_hint);
-                            } else {
-                                ts_packet::pool::recycle_packet(data.data);
-                            }
-                        }
-                        match buckets {
-                            PeerBuckets::Empty => {}
-                            PeerBuckets::Single(peer_id, pkts) => {
-                                if !handoff_received(&to_dataplane, peer_id, pkts, handoff_limit)
-                                    .await
-                                {
-                                    tracing::error!("underlay receive channel closed");
-                                    return;
-                                }
-                            }
-                            PeerBuckets::Many(groups) => {
-                                for (peer_id, pkts) in groups {
-                                    if !handoff_received(
-                                        &to_dataplane,
-                                        peer_id,
-                                        pkts,
-                                        handoff_limit,
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!("underlay receive channel closed");
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    turns = turns.saturating_add(1);
-                    if turns >= 16 {
-                        turns = 0;
-                        tokio::task::yield_now().await;
-                    }
-                }
-                Err(e) => {
-                    errors = errors.saturating_add(1);
-                    if errors.is_power_of_two() {
-                        tracing::warn!(error = %e, consecutive = errors, "direct recv pump error");
-                    }
-                    if to_dataplane.is_closed() {
-                        break;
-                    }
-                    if let Some(wait) = direct_rx_backoff(errors) {
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.changed() => break,
-                            () = tokio::time::sleep(wait) => {}
-                        }
-                    }
-                }
-            }
-        } else {
-            let received = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                res = sock.recv_data() => res,
-            };
-            match received {
-                Ok(Some(data)) => {
-                    if errors > 0 {
-                        tracing::debug!(errors, "direct recv pump recovered");
-                        errors = 0;
-                    }
-                    if let Some(peer_id) = lookup.resolve(data.from_disco) {
-                        if !handoff_received(&to_dataplane, peer_id, vec![data.data], handoff_limit)
-                            .await
-                        {
-                            tracing::error!("underlay receive channel closed");
-                            return;
-                        }
-                    } else {
-                        ts_packet::pool::recycle_packet(data.data);
-                    }
-                    turns = turns.saturating_add(1);
-                    if turns >= 16 {
-                        turns = 0;
-                        tokio::task::yield_now().await;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    errors = errors.saturating_add(1);
-                    if errors.is_power_of_two() {
-                        tracing::warn!(error = %e, consecutive = errors, "direct recv pump error");
-                    }
-                    if to_dataplane.is_closed() {
-                        break;
-                    }
-                    if let Some(wait) = direct_rx_backoff(errors) {
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.changed() => break,
-                            () = tokio::time::sleep(wait) => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Bridge outbound WireGuard packets from the dataplane directly to [`MagicSock`].
@@ -1777,7 +1450,10 @@ async fn run_call_me_maybe(
                     db.peers()
                         .iter()
                         .filter_map(|(peer_id, node)| {
-                            if node.expired || node.unsigned_peer_api_only {
+                            if node.expired
+                                || node.unsigned_peer_api_only
+                                || !db.is_tunnel_peer_owner(*peer_id)
+                            {
                                 return None;
                             }
                             let disco = node.disco_key?;
@@ -2008,9 +1684,14 @@ impl Actor for DirectManager {
                 return false;
             }
             let db = poisoned_read(&member_db);
-            db.as_ref()
-                .and_then(|db| db.peer_by_known_disco_key(disco))
-                .is_some_and(|(_, node, _)| !node.expired && !node.unsigned_peer_api_only)
+            db.as_ref().is_some_and(|db| {
+                db.peer_by_known_disco_key(disco)
+                    .is_some_and(|(pid, node, _)| {
+                        !node.expired
+                            && !node.unsigned_peer_api_only
+                            && db.is_tunnel_peer_owner(pid)
+                    })
+            })
         });
 
         // The one netmap fact the inbound `CallMeMaybeVia` gate needs: the sending peer's
@@ -2084,6 +1765,37 @@ impl Actor for DirectManager {
                 });
             }
         };
+
+        {
+            let hook_sock = sock.clone();
+            let hook_db = peer_db.clone();
+            let hook_live = live_self_node_seen.clone();
+            *env.auth_udp_rx_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::new(move |peers| {
+                    if !hook_live.load(Ordering::Acquire) || !hook_sock.is_silent_disco() {
+                        return;
+                    }
+                    let db = poisoned_read(&hook_db);
+                    let Some(db_ref) = db.as_ref() else {
+                        return;
+                    };
+                    for &peer_id in peers {
+                        if !db_ref.is_tunnel_peer_owner(peer_id) {
+                            continue;
+                        }
+                        if let Some((_, node)) = db_ref.get(&peer_id)
+                            && let Some(dk) = node.disco_key
+                        {
+                            hook_sock.confirm_authenticated_udp_rx(&dk);
+                        }
+                        if let Some(inact) = db_ref.inactive_disco_key(peer_id) {
+                            hook_sock.confirm_authenticated_udp_rx(&inact);
+                        }
+                    }
+                }));
+        }
 
         let (transport_id, from_dataplane, to_dataplane) =
             dataplane.ask(NewUnderlayTransport).await?;
@@ -2264,55 +1976,6 @@ impl Actor for DirectManager {
     }
 }
 
-async fn reconcile_peer_db_to_sock(
-    sock: &MagicSock,
-    silent_disco: bool,
-    previous: Option<&PeerDb>,
-    current: &PeerDb,
-) {
-    sock.set_silent_disco(silent_disco);
-
-    let rotations = disco_observer::disco_key_rotations(previous, current);
-    let mut needs_probe = Vec::new();
-    for rotation in rotations {
-        tracing::info!(
-            node_key = %rotation.node_key,
-            previous = %rotation.previous,
-            current = %rotation.current,
-            "peer disco key changed; dropping the direct path built under the old key",
-        );
-        if sock.changed_active_disco(&rotation.previous, &rotation.current) {
-            needs_probe.push(rotation.current);
-        }
-    }
-
-    let mut live = HashSet::new();
-    for (peer_id, node) in current.peers() {
-        if node.expired
-            || node.unsigned_peer_api_only
-            || current.has(&node.node_key) != Some(*peer_id)
-        {
-            continue;
-        }
-        let Some(disco) = node.disco_key else {
-            continue;
-        };
-        live.insert(disco);
-        sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied());
-        sock.set_peer_inactive_disco(disco, current.inactive_disco_key(*peer_id));
-    }
-    sock.retain_peers(&live);
-
-    let pings = disco_observer::reprobe_rotated_peers(sock, &needs_probe).await;
-    if pings > 0 {
-        tracing::debug!(
-            pings,
-            peers = needs_probe.len(),
-            "re-probing rotated peers now rather than on the next pinger tick",
-        );
-    }
-}
-
 impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
     type Reply = ();
 
@@ -2338,7 +2001,21 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         }
 
         if let Some(node) = msg.node.as_ref() {
+            let self_live = !node.expired && !node.unsigned_peer_api_only;
             *poisoned_write(&self.self_node) = Some(node.clone());
+            if !self_live {
+                self.live_self_node_seen.store(false, Ordering::Release);
+                if let Some(sock) = self.sock.as_deref() {
+                    sock.retain_peers(&HashSet::new());
+                    relay_driver::revalidate_relay_server_sessions(
+                        sock,
+                        &self.peer_db,
+                        &self.self_node,
+                        &self.cap_grants_rx,
+                    );
+                }
+                return;
+            }
         }
         apply_self_node_knobs(
             msg.node.as_ref(),

@@ -496,6 +496,12 @@ impl MagicSock {
         if !self.try_take_udp_disco_token_for(sender) {
             return;
         }
+        // Check replay read-only and resolve cofactor ID BEFORE locking `relay_paths` to preserve
+        // `relay_paths` lock disjointness (`Dual 2A L-01`).
+        if self.has_seen_disco_nonce(sender, rx_nonce) {
+            return;
+        }
+        let replay_cid = self.disco_replay_key(&sender);
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
         if self.only_tcp_443() {
@@ -516,7 +522,7 @@ impl MagicSock {
             );
             return;
         }
-        if self.record_disco_nonce(sender, rx_nonce) {
+        if self.record_disco_nonce_by_cid(replay_cid, rx_nonce) {
             return;
         }
         // Take the match and the usability separately. Whether the pong was *solicited* is
@@ -847,6 +853,7 @@ impl MagicSock {
     }
 
     pub(super) const MAX_DISCO_AUX_ENTRIES: usize = 4096;
+    pub(super) const MAX_KEY_COFACTORS: usize = 65_536;
     pub(super) const MAX_DISCO_FRAME_LEN: usize = 4096;
     pub(super) const MAX_UDP_DISCO_FRAME_LEN: usize = 512;
 
@@ -1839,6 +1846,29 @@ impl MagicSock {
         Ok(())
     }
 
+    pub(super) fn record_pending_udp_rx_with_local_ip(
+        &self,
+        peer: &DiscoPublicKey,
+        from: SocketAddr,
+        local_ip: Option<IpAddr>,
+    ) {
+        if !self.silent_disco.load(Ordering::Relaxed) || self.only_tcp_443() {
+            return;
+        }
+        let canonical_from = canonical_socket_addr(from);
+        let mut paths = lock(&self.paths);
+        if let Some(pp) = paths.get_mut(peer) {
+            let ip_matches = match (pp.candidate_local_ip(canonical_from), local_ip) {
+                (Some(pinned), Some(rx_ip)) => rx_ip.to_canonical() == pinned,
+                _ => true,
+            };
+            if ip_matches {
+                pp.record_pending_udp_rx(canonical_from, Instant::now());
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn note_data_recv_activity_with_local_ip(
         &self,
         peer: &DiscoPublicKey,
@@ -1919,7 +1949,7 @@ impl MagicSock {
     pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
         let _owners = lock(&self.endpoint_owners);
         let mut paths = lock(&self.paths);
-        paths.retain(|peer, _| live.contains(peer));
+        paths.retain_active(|peer, _| live.contains(peer));
         let live_inactive: std::collections::HashSet<DiscoPublicKey> = paths
             .values()
             .filter_map(|pp| pp.inactive_disco())
@@ -1996,11 +2026,15 @@ impl MagicSock {
             if let Some(cid) = cached {
                 keep_cids.insert(cid);
             } else if let Some(cid) = ts_keys::x25519_cofactor_id(&k.to_bytes()) {
-                lock(&self.key_cofactors).insert(k, cid);
+                let mut kc = lock(&self.key_cofactors);
+                if kc.len() < Self::MAX_KEY_COFACTORS {
+                    kc.insert(k, cid);
+                }
                 keep_cids.insert(cid);
             }
         }
         lock(&self.key_cofactors).retain(|k, _| keep_aux(k));
+        lock(&self.relay_alloc).retain_targets(live);
         {
             let mut boxes = lock(&self.disco_boxes);
             boxes.retain(|k, _| keep_aux(k));
@@ -2009,7 +2043,6 @@ impl MagicSock {
             }
         }
         lock(&self.pre_aead_disco_boxes).retain(|k, _| keep_aux(k));
-        lock(&self.udp_pre_aead_soft_sender_buckets).retain(|k, _| keep_aux(k));
         {
             let mut sb = lock(&self.udp_disco_sender_buckets);
             sb.retain(|cid, _| keep_cids.contains(cid));

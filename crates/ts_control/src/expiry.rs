@@ -337,15 +337,15 @@ impl ExpiryManager {
     }
 
     fn push_non_wire_pristine_order(&mut self, id: StableId) -> u64 {
-        self.next_pristine_gen = self.next_pristine_gen.wrapping_add(1).max(1);
-        let g = self.next_pristine_gen;
-        self.non_wire_pristine_order.push_back((id, g));
-        if self.non_wire_pristine_order.len() > MAX_PREVIOUSLY_EXPIRED_PEERS.saturating_mul(2) {
+        if self.non_wire_pristine_order.len() >= MAX_PREVIOUSLY_EXPIRED_PEERS.saturating_mul(2) {
             let prev_map = &self.previously_expired;
             self.non_wire_pristine_order.retain(|(oid, ogen)| {
                 matches!(prev_map.get(oid), Some(p) if !p.wire_expired && p.pristine_gen == *ogen)
             });
         }
+        self.next_pristine_gen = self.next_pristine_gen.wrapping_add(1).max(1);
+        let g = self.next_pristine_gen;
+        self.non_wire_pristine_order.push_back((id, g));
         g
     }
 
@@ -1660,6 +1660,8 @@ impl ExpiryManager {
             });
         }
 
+        let was_known_expired = self.previously_expired.contains_key(&peer.stable_id)
+            || peer_cofactor_id.is_some_and(|cid| self.local_expired_keys.contains_key(&cid));
         let first_transition = core::cell::Cell::new(false);
         let broken_out = core::cell::Cell::new(broken_peer);
         let latch_local = core::cell::Cell::new(None);
@@ -1712,7 +1714,7 @@ impl ExpiryManager {
                 if !key_wire_latched && let Some(cid) = peer_cofactor_id {
                     latch_local.set(Some((cid, peer_canon, peer.node_key_expiry)));
                 }
-                first_transition.set(!key_wire_latched);
+                first_transition.set(!key_wire_latched && !was_known_expired);
                 PristinePeer {
                     node_key: stored_peer_key,
                     underlay_addresses: peer.underlay_addresses.clone(),

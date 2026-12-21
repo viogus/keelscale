@@ -77,10 +77,22 @@ pub(super) fn is_ipv4_service_ip(pkt: &[u8]) -> bool {
     pkt.len() >= 20 && (pkt[0] >> 4) == 4 && pkt[16..20] == MAGIC_DNS_IP.octets()
 }
 
+/// Fast-path filter for IPv6 packets addressed to `fd7a:115c:a1e0::53`.
+#[inline]
+pub(super) fn is_ipv6_service_ip(pkt: &[u8]) -> bool {
+    const MAGIC_DNS_IP_V6: [u8; 16] = [
+        0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ];
+    pkt.len() >= 40 && (pkt[0] >> 4) == 6 && pkt[24..40] == MAGIC_DNS_IP_V6
+}
+
 pub(super) fn classify_service_ip_for<'a>(
     pkt: &'a [u8],
     allowed_src_v4: Option<&[Ipv4Addr]>,
 ) -> ServiceIpPacket<'a> {
+    if is_ipv6_service_ip(pkt) {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     if !is_ipv4_service_ip(pkt) {
         return ServiceIpPacket::Foreign;
     }
@@ -259,9 +271,17 @@ pub(super) fn build_dns_view(
     let exit_node_configured = env.exit_node().is_some();
     let (exit_doh, exit_node_unsatisfied) = if exit_node_configured {
         let resolved_peer = peers.as_ref().and_then(|peers| {
-            let id =
-                env.resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())?;
-            peers.peers().values().find(|peer| {
+            let owned_iter = || {
+                peers
+                    .peers()
+                    .iter()
+                    .filter(|(pid, p)| {
+                        !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                    })
+                    .map(|(_, p)| p)
+            };
+            let id = env.resolve_exit_node_in_tailnet(owned_iter(), peers.local_tailnet())?;
+            owned_iter().find(|peer| {
                 peer.stable_id == id
                     && crate::magic_dns::peer_satisfies_exit_v4(peer, accept_routes, &id)
             })
@@ -558,7 +578,10 @@ pub(super) async fn up_pump(
             for pkt in recv_iter {
                 match pkt {
                     Ok(p) => {
-                        if slow_batch.is_empty() && !is_ipv4_service_ip(p.as_ref()) {
+                        if slow_batch.is_empty()
+                            && !is_ipv4_service_ip(p.as_ref())
+                            && !is_ipv6_service_ip(p.as_ref())
+                        {
                             outbound.push(p);
                         } else {
                             slow_batch.push(p);
@@ -569,7 +592,7 @@ pub(super) async fn up_pump(
             }
         }
         for p in slow_batch {
-            if !is_ipv4_service_ip(p.as_ref()) {
+            if !is_ipv4_service_ip(p.as_ref()) && !is_ipv6_service_ip(p.as_ref()) {
                 outbound.push(p);
                 continue;
             }

@@ -244,7 +244,11 @@ impl Drop for HostGuard {
     fn drop(&mut self) {
         if let Some(mut host) = self.0.take() {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            if let Some((standby_routes, preserve_dns)) = self.1.lock().ok().and_then(|g| g.clone())
+            if let Some((standby_routes, preserve_dns)) = self
+                .1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
             {
                 #[cfg(target_os = "freebsd")]
                 if preserve_dns && ts_host_net::freebsd_resolvconf_available() {
@@ -654,14 +658,40 @@ pub(crate) fn host_routes_from_node(
     // `routes_to_install` the overlay route table + source filter use (anti-leak coupling). v4-only;
     // dedup via `push_v4`. The peer's `/0` (or `/1` split-default) lands ONLY when it is the
     // selected `exit_id`.
-    if let Some(peers) = peers {
-        for peer in peers.peers().values() {
-            if peer.expired || peer.unsigned_peer_api_only {
+    if let Some(peers) = peers
+        && !node.expired
+        && !node.unsigned_peer_api_only
+    {
+        for (id, peer) in peers.peers() {
+            if peer.expired || peer.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(*id) {
                 continue;
             }
             for route in peer.routes_to_install(accept_routes, exit_id) {
                 if let ipnet::IpNet::V4(v4) = route {
                     if is_forbidden_host_prefix(*route) {
+                        continue;
+                    }
+                    let is_host = v4.prefix_len() == 32;
+                    if node.is_self_address(route)
+                        || (is_host && v4.addr() == node.tailnet_address.ipv4.addr())
+                    {
+                        continue;
+                    }
+                    if is_host {
+                        let addr_owner = peers.has(&route.addr());
+                        if addr_owner.is_some_and(|owner| owner != *id) {
+                            continue;
+                        }
+                        let is_service_vip = peer
+                            .service_vips
+                            .values()
+                            .flatten()
+                            .any(|vip| *vip == route.addr());
+                        if peer.is_self_address(route) && !is_service_vip && addr_owner != Some(*id)
+                        {
+                            continue;
+                        }
+                    } else if peer.is_self_address(route) && peers.has(&route.addr()) != Some(*id) {
                         continue;
                     }
                     push_v4(&mut routed, *v4);
@@ -730,14 +760,40 @@ pub(crate) fn populate_v6_routes(
         }
     }
 
-    if let Some(peers) = peers {
-        for peer in peers.peers().values() {
-            if peer.expired || peer.unsigned_peer_api_only {
+    if let Some(peers) = peers
+        && !node.expired
+        && !node.unsigned_peer_api_only
+    {
+        for (id, peer) in peers.peers() {
+            if peer.expired || peer.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(*id) {
                 continue;
             }
             for route in peer.routes_to_install(accept_routes, exit_id) {
                 if let ipnet::IpNet::V6(v6) = route {
                     if is_forbidden_host_prefix(*route) {
+                        continue;
+                    }
+                    let is_host = v6.prefix_len() == 128;
+                    if node.is_self_address(route)
+                        || (is_host && v6.addr() == node.tailnet_address.ipv6.addr())
+                    {
+                        continue;
+                    }
+                    if is_host {
+                        let addr_owner = peers.has(&route.addr());
+                        if addr_owner.is_some_and(|owner| owner != *id) {
+                            continue;
+                        }
+                        let is_service_vip = peer
+                            .service_vips
+                            .values()
+                            .flatten()
+                            .any(|vip| *vip == route.addr());
+                        if peer.is_self_address(route) && !is_service_vip && addr_owner != Some(*id)
+                        {
+                            continue;
+                        }
+                    } else if peer.is_self_address(route) && peers.has(&route.addr()) != Some(*id) {
                         continue;
                     }
                     push_v6(&mut routes.routed_v6, *v6);
@@ -1048,8 +1104,15 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             }
             let accept_dns = self.env.accept_dns();
             let exit_id = self.peers.as_ref().and_then(|peers| {
+                let owned = peers
+                    .peers()
+                    .iter()
+                    .filter(|(pid, p)| {
+                        !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                    })
+                    .map(|(_, p)| p);
                 self.env
-                    .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+                    .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
             });
             drop(self.apply_host_routes_and_dns(
                 &effective_dns_cfg,
@@ -1667,29 +1730,6 @@ impl TunActor {
             );
             let disabling_dns = desired_dns.nameservers.is_empty()
                 || (!desired_dns.exit_global_dns && desired_dns.match_domains.is_empty());
-            let mut retry_disabling_dns = false;
-            if disabling_dns && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns)) {
-                match guard.apply_dns(&desired_dns) {
-                    Ok(()) => {
-                        let active = guard.dns_backend_active();
-                        Self::record_dns_apply_ok(
-                            &mut self.dns_may_point_at_quad100,
-                            &mut self.last_host_dns,
-                            &self.tun_dns_warning_tx,
-                            &self.tun_dns_handled_tx,
-                            desired_dns.clone(),
-                            true,
-                            active,
-                        );
-                    }
-                    Err(e) => {
-                        retry_disabling_dns = true;
-                        self.last_host_dns = None;
-                        self.tun_dns_handled_tx.send_replace(Some(true));
-                        tracing::warn!(error = %e, "host dns revert failed; retaining 100.100.100.100/32 absorb route");
-                    }
-                }
-            }
 
             let route_magic_dns = effective_dns_cfg.magic_dns
                 || (accept_dns && self.env.exit_node().is_some())
@@ -1722,7 +1762,7 @@ impl TunActor {
             routes.exit_node_allow_lan_access = self.env.exit_node_allow_lan_access();
             routes.exit_node_configured = self.env.exit_node().is_some();
 
-            let res = match guard.apply_routes(&routes) {
+            let mut res = match guard.apply_routes(&routes) {
                 Ok(()) => {
                     self.tun_error_tx.send_replace(None);
                     Ok(())
@@ -1739,34 +1779,11 @@ impl TunActor {
                     Err(msg)
                 }
             };
-            let active_v4s = guard.active_self_v4s();
 
-            if res.is_ok() && retry_disabling_dns {
-                match guard.apply_dns(&desired_dns) {
-                    Ok(()) => {
-                        let active = guard.dns_backend_active();
-                        Self::record_dns_apply_ok(
-                            &mut self.dns_may_point_at_quad100,
-                            &mut self.last_host_dns,
-                            &self.tun_dns_warning_tx,
-                            &self.tun_dns_handled_tx,
-                            desired_dns.clone(),
-                            true,
-                            active,
-                        );
-                    }
-                    Err(e) => {
-                        self.last_host_dns = None;
-                        self.tun_dns_handled_tx.send_replace(Some(true));
-                        tracing::warn!(error = %e, "host dns revert retry after apply_routes failed");
-                    }
+            if res.is_ok() && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns)) {
+                if !disabling_dns {
+                    self.dns_may_point_at_quad100 = true;
                 }
-            }
-            if res.is_ok()
-                && !disabling_dns
-                && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns))
-            {
-                self.dns_may_point_at_quad100 = true;
                 match guard.apply_dns(&desired_dns) {
                     Ok(()) => {
                         let active = guard.dns_backend_active();
@@ -1776,17 +1793,37 @@ impl TunActor {
                             &self.tun_dns_warning_tx,
                             &self.tun_dns_handled_tx,
                             desired_dns,
-                            false,
+                            disabling_dns,
                             active,
                         );
+                        if disabling_dns
+                            && !(effective_dns_cfg.magic_dns
+                                || (accept_dns && self.env.exit_node().is_some()))
+                        {
+                            let magic_dns_net = ipnet::Ipv4Net::new_assert(MAGIC_DNS_IP, 32);
+                            let before = routes.routed.len();
+                            routes.routed.retain(|r| *r != magic_dns_net);
+                            if routes.routed.len() != before
+                                && let Err(e) = guard.apply_routes(&routes)
+                            {
+                                let msg = format!("TUN post-DNS-disable route update failed: {e}");
+                                tracing::warn!(error = %e, "host route shrink after DNS disable failed");
+                                self.tun_error_tx.send_replace(Some(msg.clone()));
+                                res = Err(msg);
+                            }
+                        }
                     }
                     Err(e) => {
                         self.last_host_dns = None;
-                        self.tun_dns_handled_tx.send_replace(Some(false));
-                        tracing::warn!(error = %e, "host dns re-apply failed");
+                        self.dns_may_point_at_quad100 = true;
+                        self.tun_dns_warning_tx
+                            .send_replace(Some(format!("Host DNS update failed: {e}")));
+                        self.tun_dns_handled_tx.send_replace(Some(disabling_dns));
+                        tracing::warn!(error = %e, disabling_dns, "host dns apply failed; retaining 100.100.100.100/32 absorb route");
                     }
                 }
             }
+            let active_v4s = guard.active_self_v4s();
             (res, active_v4s)
         } else {
             return Ok(());
@@ -1802,8 +1839,15 @@ impl TunActor {
         // Resolve the configured exit node to a stable id ONCE against this peer set, reused for
         // both `exit_doh` (MagicDNS) and the host `/0` (route fold) so they cannot disagree.
         let exit_id = self.peers.as_ref().and_then(|peers| {
+            let owned = peers
+                .peers()
+                .iter()
+                .filter(|(pid, p)| {
+                    !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                })
+                .map(|(_, p)| p);
             self.env
-                .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+                .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
         });
 
         let accept_routes = self.env.accept_routes();
@@ -1812,9 +1856,13 @@ impl TunActor {
         let (exit_doh, exit_node_unsatisfied) = if exit_node_configured {
             let resolved_peer = self.peers.as_ref().and_then(|peers| {
                 exit_id.as_ref().and_then(|id| {
-                    peers.peers().values().find(|peer| {
-                        &peer.stable_id == id
-                            && crate::magic_dns::peer_satisfies_exit_v4(peer, accept_routes, id)
+                    peers.peers().iter().find_map(|(pid, peer)| {
+                        (!peer.expired
+                            && !peer.unsigned_peer_api_only
+                            && peers.is_tunnel_peer_owner(*pid)
+                            && &peer.stable_id == id
+                            && crate::magic_dns::peer_satisfies_exit_v4(peer, accept_routes, id))
+                        .then_some(peer)
                     })
                 })
             });
@@ -1865,8 +1913,15 @@ impl TunActor {
     fn reconcile_host_routes_only(&mut self) -> bool {
         ts_forwarder::invalidate_attached_subnets_cache();
         let exit_id = self.peers.as_ref().and_then(|peers| {
+            let owned = peers
+                .peers()
+                .iter()
+                .filter(|(pid, p)| {
+                    !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                })
+                .map(|(_, p)| p);
             self.env
-                .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+                .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
         });
         let accept_dns = self.env.accept_dns();
         let effective_dns_cfg = self.dns_view.borrow().cfg.clone();
