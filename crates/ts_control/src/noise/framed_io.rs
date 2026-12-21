@@ -24,6 +24,7 @@ pin_project_lite::pin_project! {
         inner: T,
         chunk: Option<B>,
         consecutive_empty_chunks: usize,
+        empty_chunk_debt: usize,
     }
 }
 
@@ -34,6 +35,7 @@ impl<T, B> FramedIo<T, B> {
             inner,
             chunk: None,
             consecutive_empty_chunks: 0,
+            empty_chunk_debt: 0,
         }
     }
 
@@ -96,6 +98,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<&[u8]>> {
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 32;
+        const MAX_EMPTY_CHUNK_DEBT: usize = 64;
         loop {
             if self.as_mut().has_chunk() {
                 let buf = self.project().chunk.as_ref().map_or(&[][..], |c| c.chunk());
@@ -107,7 +110,10 @@ where
                             let this = self.as_mut().project();
                             *this.consecutive_empty_chunks =
                                 this.consecutive_empty_chunks.saturating_add(1);
-                            if *this.consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                            *this.empty_chunk_debt = this.empty_chunk_debt.saturating_add(1);
+                            if *this.consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS
+                                || *this.empty_chunk_debt > MAX_EMPTY_CHUNK_DEBT
+                            {
                                 return Poll::Ready(Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     "excessive consecutive empty Noise records",
@@ -117,6 +123,7 @@ where
                         }
                         let this = self.as_mut().project();
                         *this.consecutive_empty_chunks = 0;
+                        *this.empty_chunk_debt = this.empty_chunk_debt.saturating_sub(1);
                         *this.chunk = Some(chunk);
                     }
                     Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err.into())),
@@ -242,6 +249,24 @@ mod tests {
             .read(&mut buf)
             .await
             .expect_err("32+ empty chunks interleaved with Pending must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn post_44e71b3_interleaved_empty_chunks_exceed_debt_cap() {
+        let mut chunks = VecDeque::new();
+        for _ in 0..4 {
+            for _ in 0..31 {
+                chunks.push_back(Ok(bytes::Bytes::new()));
+            }
+            chunks.push_back(Ok(bytes::Bytes::from_static(b"x")));
+        }
+        let mut io = FramedIo::new(EmptyChunkStream { chunks });
+        let mut out = Vec::new();
+        let err = io
+            .read_to_end(&mut out)
+            .await
+            .expect_err("interleaved empty chunks must exceed debt cap");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

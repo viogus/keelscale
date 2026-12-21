@@ -392,19 +392,32 @@ impl Netstack {
             return;
         };
         let mut reset = alloc::vec::Vec::new();
+        let mut closed = alloc::vec::Vec::new();
         for (h, seq) in queued {
             if !self.socket_matches::<tcp::Socket>(h) {
                 continue;
             }
-            if self.socket_set.get::<tcp::Socket>(h.slot).state() == tcp::State::Listen {
-                reset.push(h);
-            } else if let Some(l) = self.tcp_listeners.get_mut(&handle) {
-                l.half_open_queue.push_back((h, seq));
+            match self.socket_set.get::<tcp::Socket>(h.slot).state() {
+                tcp::State::Listen => reset.push(h),
+                tcp::State::Established | tcp::State::CloseWait => {
+                    if let Some(l) = self.tcp_listeners.get_mut(&handle) {
+                        l.accept_queue.push_back(h);
+                    }
+                }
+                tcp::State::Closed => closed.push(h),
+                _ => {
+                    if let Some(l) = self.tcp_listeners.get_mut(&handle) {
+                        l.half_open_queue.push_back((h, seq));
+                    }
+                }
             }
         }
         for h in reset {
             tracing::trace!(?h, "half-open socket reset back to LISTEN; removing");
             self.remove_socket(h);
+        }
+        for h in closed {
+            self.queue_pending_tcp_close(h);
         }
     }
 
@@ -469,15 +482,29 @@ impl Netstack {
             if total < global_cap {
                 return;
             }
-            // Prefer shedding the globally oldest half-open (`SYN-RECEIVED`) socket by sequence
-            // number; only if no half-open sockets exist anywhere fall back to the listener
-            // holding the most established-but-unaccepted sockets.
+            // Prefer shedding the oldest half-open socket among listeners exceeding their
+            // fair share so a high-volume listener cannot starve a quiet listener's handshake;
+            // fall back to the globally oldest half-open socket, then deepest accept queue.
+            let active_ho = self
+                .tcp_listeners
+                .values()
+                .filter(|l| !l.half_open_queue.is_empty())
+                .count();
+            let fair_share = (global_cap / active_ho.clamp(1, 64)).max(2);
             let target_lh = self
                 .tcp_listeners
                 .iter()
+                .filter(|(_, l)| l.half_open_queue.len() > fair_share)
                 .filter_map(|(&lh, l)| l.half_open_queue.front().map(|&(_, seq)| (lh, seq)))
                 .min_by_key(|&(_, seq)| seq)
                 .map(|(lh, _)| lh)
+                .or_else(|| {
+                    self.tcp_listeners
+                        .iter()
+                        .filter_map(|(&lh, l)| l.half_open_queue.front().map(|&(_, seq)| (lh, seq)))
+                        .min_by_key(|&(_, seq)| seq)
+                        .map(|(lh, _)| lh)
+                })
                 .or_else(|| {
                     self.tcp_listeners
                         .iter()
@@ -831,11 +858,15 @@ mod tests {
 
         fn move_to_accept_queue(&mut self) {
             let listener = self.stack.tcp_listeners.get_mut(&self.listener).unwrap();
-            assert_eq!(
-                listener.half_open_queue.pop_front().map(|(h, _)| h),
-                Some(self.handle)
-            );
-            listener.accept_queue.push_back(self.handle);
+            if let Some(h) = listener.half_open_queue.pop_front().map(|(h, _)| h) {
+                assert_eq!(h, self.handle);
+                listener.accept_queue.push_back(self.handle);
+            } else {
+                assert!(
+                    listener.accept_queue.contains(&self.handle),
+                    "completed handshake must already have been promoted to accept_queue"
+                );
+            }
         }
 
         fn accept(&mut self) -> Response {
@@ -1191,14 +1222,58 @@ mod tests {
         );
         let l_old = register_listener(&mut stack, 9100);
         let l_deep = register_listener(&mut stack, 9101);
-        let oldest = fill_half_open(&mut stack, l_old, 1);
-        let _newer = fill_half_open(&mut stack, l_deep, 3);
+        let oldest = fill_half_open(&mut stack, l_old, 2);
+        let _newer = fill_half_open(&mut stack, l_deep, 2);
         stack.enforce_global_unaccepted_backlog();
-        assert!(
-            stack.tcp_listeners[&l_old].half_open_queue.is_empty(),
-            "globally oldest half-open socket must be shed before newer deeper listener"
+        assert_eq!(
+            stack.tcp_listeners[&l_old].half_open_queue.len(),
+            1,
+            "when neither listener exceeds fair share, globally oldest half-open socket is shed"
         );
-        assert_eq!(stack.tcp_listeners[&l_deep].half_open_queue.len(), 3);
+        assert_eq!(stack.tcp_listeners[&l_deep].half_open_queue.len(), 2);
         assert!(stack.aborted_tcp_reap.contains(&oldest[0]));
+    }
+
+    #[test]
+    fn post_44e71b3_established_promoted_and_fair_share_protects_low_depth_listener() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 16,
+                max_unaccepted_tcp_sockets: 4,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let l_old = register_listener(&mut stack, 9110);
+        let l_deep = register_listener(&mut stack, 9111);
+        let _quiet = fill_half_open(&mut stack, l_old, 1);
+        let deep = fill_half_open(&mut stack, l_deep, 3);
+        stack.enforce_global_unaccepted_backlog();
+        assert_eq!(
+            stack.tcp_listeners[&l_old].half_open_queue.len(),
+            1,
+            "low-depth listener at or below fair share must be protected from deeper listener"
+        );
+        assert_eq!(stack.tcp_listeners[&l_deep].half_open_queue.len(), 2);
+        assert!(stack.aborted_tcp_reap.contains(&deep[0]));
+
+        let mut est_sock = stack.new_tcp_socket();
+        est_sock.abort();
+        let closed_h = stack.add_socket(est_sock);
+        stack
+            .tcp_listeners
+            .get_mut(&l_old)
+            .unwrap()
+            .half_open_queue
+            .push_back((closed_h, 99));
+        stack.prune_reset_half_open(l_old);
+        assert!(
+            stack.tcp_listeners[&l_old]
+                .half_open_queue
+                .iter()
+                .all(|&(h, _)| h != closed_h),
+            "closed socket in half_open_queue must be reaped by prune_reset_half_open"
+        );
+        assert!(stack.pending_tcp_closes.contains_key(&closed_h));
     }
 }

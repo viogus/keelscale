@@ -420,9 +420,9 @@ impl DirectManager {
     /// re-probe over the new socket and fail closed to DERP meanwhile. No-op (`Ok`) when the underlay
     /// bind failed at startup (DERP-only inert mode — there is no socket to rebind).
     pub async fn rebind(&self) -> Result<(), ts_magicsock::Error> {
+        ts_forwarder::invalidate_attached_subnets_cache();
         match self.sock.as_ref() {
             Some(sock) => {
-                ts_forwarder::invalidate_attached_subnets_cache();
                 let r = sock.rebind().await;
                 self.portmap_note_rebind(sock);
                 r
@@ -463,6 +463,7 @@ impl DirectManager {
     /// The bare [`rebind`](Self::rebind) message and the `Device::rebind` path are left UNCHANGED so
     /// a manual embedder's rebind stays a first-class, probe-free socket swap.
     pub async fn rebind_and_reprobe(&self) -> Result<(), ts_magicsock::Error> {
+        ts_forwarder::invalidate_attached_subnets_cache();
         let Some(sock) = self.sock.as_ref() else {
             // Inert / DERP-only: nothing to rebind or probe.
             return Ok(());
@@ -471,7 +472,6 @@ impl DirectManager {
         // 1. Swap the socket + reset stale local mapping (clears best paths, keeps candidates).
         //    The port mapping is invalidated (or, same network and port, re-installed) before
         //    anything else runs.
-        ts_forwarder::invalidate_attached_subnets_cache();
         let rebound = sock.rebind().await;
         self.portmap_note_rebind(sock);
         rebound?;
@@ -769,14 +769,19 @@ fn verify_binding(
     // peer-db lock across an unrelated send is a deadlock shape worth not having).
     let resolved = {
         let db = poisoned_read(peer_db);
-        let db = db.as_ref().and_then(|db| db.peer_by_known_disco_key(disco));
-        db.filter(|(_, node, _)| !node.expired && !node.unsigned_peer_api_only)
-            .map(|(peer, node, matched)| (peer, node.node_key, matched))
+        db.as_ref().and_then(|db| {
+            let (peer, node, matched) = db.peer_by_known_disco_key(disco)?;
+            if node.expired || node.unsigned_peer_api_only {
+                return None;
+            }
+            Some((peer, node.node_key, matched, db.is_unverified_tsmp(peer)))
+        })
     };
-    let Some((peer, node_key, matched)) = resolved else {
+    let Some((peer, node_key, matched, unverified_tsmp)) = resolved else {
         return false;
     };
 
+    let node_key_authenticated = claimed_node_key.is_some();
     let bound = match claimed_node_key {
         // Ping (claimed by the frame) or CallMeMaybe{Via} (the node key of the DERP connection it
         // was delivered on): the node key must be exactly the one control bound to this disco key.
@@ -789,10 +794,14 @@ fn verify_binding(
         return false;
     }
 
-    if matched == DiscoKeyMatch::Inactive {
+    if matched == DiscoKeyMatch::Inactive || (node_key_authenticated && unverified_tsmp) {
         // Best effort: a closed channel means the runtime is shutting down. The frame is still
         // accepted — attribution is correct either way, only the active-key switch is missed.
-        let _ = observed.send(DiscoKeyObserved { peer, key: *disco });
+        let _ = observed.send(DiscoKeyObserved {
+            peer,
+            key: *disco,
+            node_key_authenticated,
+        });
     }
 
     true
@@ -2279,7 +2288,10 @@ async fn reconcile_peer_db_to_sock(
 
     let mut live = HashSet::new();
     for (peer_id, node) in current.peers() {
-        if node.expired || node.unsigned_peer_api_only {
+        if node.expired
+            || node.unsigned_peer_api_only
+            || current.has(&node.node_key) != Some(*peer_id)
+        {
             continue;
         }
         let Some(disco) = node.disco_key else {

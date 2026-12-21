@@ -28,6 +28,8 @@ use crate::{
     relay::{HandshakeState, RelayBinding, RelayPaths, RelayServerEndpoint},
 };
 
+type DerpSignalBuckets = HashMap<([u8; 32], u8), (u32, Instant)>;
+
 mod bind;
 mod disco_crypto;
 mod io;
@@ -329,7 +331,7 @@ pub struct MagicSock {
     /// Bounded recent `(sender, tx_id)` ring for inbound DISCO Pings to drop spoofed/captured
     /// Ping replays before emitting a Pong.
     /// Two-generation time-windowed per-peer ping txid deduplication (`[H-06]`).
-    recent_ping_txids: Mutex<HashMap<DiscoPublicKey, relay_disco::TimedReplaySet<disco::TxId>>>,
+    recent_ping_txids: Mutex<HashMap<[u8; 32], relay_disco::TimedReplaySet<disco::TxId>>>,
     /// Two-generation time-windowed per-sender 24-byte Disco box-nonce deduplication for
     /// UDP/Geneve, keyed by X25519 cofactor ID so torsion variants share one set (`[H-06]`).
     recent_disco_nonces: Mutex<HashMap<[u8; 32], relay_disco::TimedReplaySet<[u8; 24]>>>,
@@ -338,7 +340,7 @@ pub struct MagicSock {
     recent_derp_disco_nonces: Mutex<HashMap<[u8; 32], relay_disco::TimedReplaySet<[u8; 24]>>>,
     /// Per-peer `(peer, signal_kind)` millitoken rate-limit buckets throttling inbound DERP
     /// `CallMeMaybe` forced ping sweeps and `CallMeMaybeVia` bind fan-out bursts.
-    derp_signal_buckets: Mutex<HashMap<(DiscoPublicKey, u8), (u32, Instant)>>,
+    derp_signal_buckets: Mutex<DerpSignalBuckets>,
     /// Monotonic source for the bind handshake's `generation` field. Upstream requires a new,
     /// non-zero value per handshake; [`next_handshake_generation`](Self::next_handshake_generation)
     /// skips zero on wrap.
@@ -365,8 +367,11 @@ pub struct MagicSock {
     /// Bounded LRU-cached X25519 `SalsaBox` map keyed by verified/known peer `DiscoPublicKey`,
     /// storing `(box, lru_stamp, cofactor_id)` (`[M-10]`, `[M-07]`).
     disco_boxes: Mutex<HashMap<DiscoPublicKey, CachedDiscoBox>>,
-    /// Cofactor-ID index maintained alongside `paths` (`active` and `inactive_disco`).
-    path_cofactors: Mutex<HashMap<[u8; 32], DiscoPublicKey>>,
+    /// Bounded pre-AEAD scratch LRU cache eliminating repeated uncached X25519 DH on known keys
+    /// without polluting authenticated `disco_boxes` (`post-44e71b3` Slice 2).
+    pre_aead_disco_boxes: Mutex<HashMap<DiscoPublicKey, CachedDiscoBox>>,
+    /// Per-key cofactor-ID cache maintained alongside `paths`, `relay_paths`, and replay retention.
+    key_cofactors: Mutex<HashMap<DiscoPublicKey, [u8; 32]>>,
     /// Bounded negative cache of non-contributory / self-equivalent disco keys so repeated bad keys
     /// never redo X25519 cofactor checks or drain uncached DH buckets (`Red-Team 2 #3`).
     invalid_disco_keys: Mutex<std::collections::HashSet<DiscoPublicKey>>,
@@ -376,6 +381,7 @@ pub struct MagicSock {
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_uncached_dh_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    udp_pre_aead_confirmed_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_known_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_soft_agg_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_soft_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
@@ -383,8 +389,8 @@ pub struct MagicSock {
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
-    /// Per-sender post-AEAD UDP/Geneve disco token buckets (`[D-H01]`).
-    udp_disco_sender_buckets: Mutex<HashMap<DiscoPublicKey, (u64, Instant)>>,
+    /// Per-sender (cofactor-keyed) post-AEAD UDP/Geneve disco token buckets (`[D-H01]`).
+    udp_disco_sender_buckets: Mutex<HashMap<[u8; 32], (u64, Instant)>>,
     /// Per-DERP-source uncached X25519 DH token buckets throttling bogus `claimed_sender` frames (`[D-L02]`).
     derp_uncached_dh_buckets: Mutex<HashMap<NodePublicKey, (u64, Instant)>>,
     /// Cached host interface IPs refreshed during `self_endpoints` to reject self-hairpin peer candidates (`[M-14]`).
@@ -532,13 +538,15 @@ impl MagicSock {
             allow_private_relay_addrs: AtomicBool::new(false),
             rebind_gap: tokio::sync::watch::Sender::new(false),
             disco_boxes: Mutex::default(),
-            path_cofactors: Mutex::default(),
+            pre_aead_disco_boxes: Mutex::default(),
+            key_cofactors: Mutex::default(),
             invalid_disco_keys: Mutex::default(),
             disco_box_clock: std::sync::atomic::AtomicU64::new(1),
             disco_src_hasher: std::collections::hash_map::RandomState::new(),
             udp_uncached_dh_bucket: Mutex::new((256_000, now_init)),
             udp_uncached_dh_src_buckets: Mutex::new(Box::new([(16_000, now_init); 1024])),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
+            udp_pre_aead_confirmed_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_aead_known_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_aead_soft_agg_bucket: Mutex::new((8_192_000, now_init)),
             udp_pre_aead_soft_sender_buckets: Mutex::default(),
@@ -1804,7 +1812,7 @@ impl MagicSock {
             }
             (removed, other_claims, inserted)
         };
-        if inserted_path {
+        if inserted_path || eps.is_empty() {
             self.record_path_cofactor(peer);
         }
         let fallback_owners = self.find_fallback_owners(&removed, Some(&peer));
@@ -1960,7 +1968,6 @@ impl MagicSock {
                 None => (false, false),
             }
         };
-        self.remove_path_cofactor_if_owner(previous);
         self.record_path_cofactor(*current);
         self.migrate_disco_relay_state(previous, current);
         if !moved {

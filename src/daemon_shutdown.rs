@@ -196,12 +196,8 @@ pub(super) async fn teardown_device_and_exit_guard_non_preserving(
         .teardown_and_probe_active(ctx.args.tun_name.as_deref())
         || (!clean && has_exit_fallback);
     if active {
-        let fallback_accept = ctx
-            .state
-            .lock()
-            .ok()
-            .map(|st| st.prefs.accept_dns)
-            .unwrap_or(false);
+        let (st_prefs, poisoned) = lock_state_recover_prefs(ctx);
+        let fallback_accept = if poisoned { true } else { st_prefs.accept_dns };
         crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
             &ctx.args,
             fallback_prefs,

@@ -229,11 +229,11 @@ fn post_33064f1_zero_byte_drop_64b_floor_open_origin_caps_and_pending_guard() {
 
     // 0-byte packet is dropped without debiting data_sender_rates.
     let (src_ctrl, _src_ctrl_rx) = mpsc::channel(4);
-    set.route_packet_from_conn(s1, None, &src_ctrl, dst, Bytes::new());
+    set.route_packet_from_conn(s1, None, &src_ctrl, dst, &[]);
     assert!(rx.try_recv().is_err());
 
     // 1-byte packet bills at least the 64B framing floor.
-    set.route_packet_from_conn(s1, None, &src_ctrl, dst, Bytes::from_static(b"x"));
+    set.route_packet_from_conn(s1, None, &src_ctrl, dst, b"x");
     assert!(set.data_sender_rates[&s1].0 <= DERP_DATA_TX_BURST_BYTES - 64);
     assert!(rx.try_recv().is_ok());
 
@@ -242,7 +242,7 @@ fn post_33064f1_zero_byte_drop_64b_floor_open_origin_caps_and_pending_guard() {
     let mut held_data = Vec::new();
     for sender in [s1, s2, s3] {
         for _ in 0..6 {
-            set.route_packet_from_conn(sender, open_ip, &src_ctrl, dst, Bytes::from_static(b"ab"));
+            set.route_packet_from_conn(sender, open_ip, &src_ctrl, dst, b"ab");
         }
     }
     while let Ok(p) = rx.try_recv() {
@@ -258,13 +258,7 @@ fn post_33064f1_zero_byte_drop_64b_floor_open_origin_caps_and_pending_guard() {
     for (idx, sender) in [s1, s2, s3].into_iter().enumerate() {
         let ip6 = format!("2001:db8:abcd:{idx}::").parse().unwrap();
         for _ in 0..6 {
-            set.route_packet_from_conn(
-                sender,
-                Some((ip6, Some(s48))),
-                &src_ctrl,
-                dst,
-                dpkt.clone(),
-            );
+            set.route_packet_from_conn(sender, Some((ip6, Some(s48))), &src_ctrl, dst, &dpkt);
         }
     }
     let mut held_disco = Vec::new();
@@ -334,13 +328,13 @@ fn post_7f7a06a_route_packet_two_phase_does_not_drain_shared_buckets() {
     let disco = Bytes::from(disco_bytes);
     // Exhaust `src_a` sender bucket while leaving shared IP/`/48` buckets intact.
     for _ in 0..24 {
-        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, disco.clone());
+        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, &disco);
     }
     let ip_after_first = set.disco_ip_rates[&ip6].0;
     let s48_after_first = set.disco_s48_rates[&s48].0;
     // Further drops from throttled `src_a` must NOT debit `ip` or `/48` buckets.
     for _ in 0..10 {
-        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, disco.clone());
+        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, &disco);
     }
     assert_eq!(set.disco_ip_rates[&ip6].0, ip_after_first);
     assert_eq!(set.disco_s48_rates[&s48].0, s48_after_first);

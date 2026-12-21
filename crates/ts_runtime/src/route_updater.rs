@@ -65,6 +65,7 @@ pub struct RouteUpdater {
     /// The underlay map we last published, so a periodic recompute that produces no change can
     /// skip republishing.
     last_underlay: HashMap<PeerId, UnderlayTransportId>,
+    last_fallback_underlay: HashMap<PeerId, UnderlayTransportId>,
     /// Sorted outbound overlay route entries last published (`[M-07]`), so periodic recomputes
     /// republish if overlay routes changed even when `underlay_out` stayed identical.
     last_overlay_routes: Vec<(ipnet::IpNet, PeerId)>,
@@ -174,6 +175,7 @@ impl Actor for RouteUpdater {
             last_peer_state: None,
             last_self_node: None,
             last_underlay: HashMap::default(),
+            last_fallback_underlay: HashMap::default(),
             last_overlay_routes: Vec::new(),
             last_exit_node_id: None,
             last_exit_doh: None,
@@ -213,6 +215,7 @@ pub struct PeerRouteUpdate {
 
 pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, UnderlayTransportId>,
+    pub fallback_underlay_routes: HashMap<PeerId, UnderlayTransportId>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
 }
 
@@ -304,10 +307,19 @@ impl RouteUpdater {
         // below so the black-hole is diagnosable in the field.
         let mut exit_node_satisfied = exit_node_selector.is_none();
 
-        for (id, peer) in state.peers.peers() {
-            if peer.expired || peer.unsigned_peer_api_only {
-                continue;
-            }
+        let local_tn = state.peers.local_tailnet();
+        let mut ordered_peers: Vec<(&PeerId, &ts_control::Node)> = state
+            .peers
+            .peers()
+            .iter()
+            .filter(|(id, p)| {
+                !p.expired
+                    && !p.unsigned_peer_api_only
+                    && state.peers.has(&p.node_key) == Some(**id)
+            })
+            .collect();
+        ordered_peers.sort_by_key(|(_, p)| (p.in_local_tailnet(local_tn), p.stable_id.0.as_str()));
+        for (id, peer) in ordered_peers {
             let span = tracing::trace_span!(
                 "peer_update",
                 peer_key = %peer.node_key,
@@ -339,6 +351,9 @@ impl RouteUpdater {
                     continue;
                 }
                 if ts_control::is_forbidden_non_exit_prefix(route) {
+                    continue;
+                }
+                if peer.is_self_address(route) && state.peers.has(&route.addr()) != Some(*id) {
                     continue;
                 }
                 if matches!(route, ipnet::IpNet::V4(_)) && route.prefix_len() <= 1 {
@@ -462,6 +477,7 @@ impl RouteUpdater {
             }
         }
 
+        let fallback_underlay_out = derp_underlay.clone();
         let underlay_out = match self.direct_tid {
             Some(direct_tid) if !direct_ready.is_empty() => {
                 overlay_direct(derp_underlay, &direct_ready, direct_tid)
@@ -483,6 +499,7 @@ impl RouteUpdater {
         });
         if !force
             && underlay_out == self.last_underlay
+            && fallback_underlay_out == self.last_fallback_underlay
             && overlay_entries == self.last_overlay_routes
         {
             tracing::trace!("routes unchanged, skipping republish");
@@ -490,6 +507,7 @@ impl RouteUpdater {
         }
 
         self.last_underlay = underlay_out.clone();
+        self.last_fallback_underlay = fallback_underlay_out.clone();
         self.last_overlay_routes = overlay_entries;
 
         if let Err(e) = self
@@ -497,6 +515,7 @@ impl RouteUpdater {
             .publish(PeerRouteUpdate {
                 inner: Arc::new(PeerRoutesInner {
                     underlay_routes: underlay_out,
+                    fallback_underlay_routes: fallback_underlay_out,
                     overlay_out_routes: overlay_out,
                 }),
             })

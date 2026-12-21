@@ -70,13 +70,21 @@ struct FlowState {
     _global_permit: Option<OwnedSemaphorePermit>,
     /// Owned per-source concurrent flow permit shared across TCP and UDP all-port forwarders.
     _src_guard: Option<crate::port_gate::SrcFlowGuard>,
-    /// The port's live-flow count, decremented when this flow ends.
-    live: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for FlowState {
     fn drop(&mut self) {
         self.pump.abort();
+    }
+}
+
+struct LiveFlowGuard {
+    replied: Arc<core::sync::atomic::AtomicBool>,
+    live: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for LiveFlowGuard {
+    fn drop(&mut self) {
         if self.replied.load(Ordering::Acquire)
             && let Some(live) = &self.live
         {
@@ -331,7 +339,6 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 replied,
                                 _global_permit: pending.global_permit.take(),
                                 _src_guard: pending.src_guard.take(),
-                                live: live.clone(),
                             },
                         );
                         for pkt in pending.pkts.drain(..) {
@@ -397,6 +404,10 @@ fn spawn_reply_pump(
     now_ms: impl Fn() -> u64 + Send + 'static,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
+        let live_guard = LiveFlowGuard {
+            replied: replied.clone(),
+            live,
+        };
         loop {
             if let Err(e) = real.readable().await {
                 tracing::debug!(%peer, error = %e, "udp reply recv failed");
@@ -430,8 +441,8 @@ fn spawn_reply_pump(
                     return;
                 }
             };
-            if !replied.swap(true, Ordering::AcqRel)
-                && let Some(ref l) = live
+            if !live_guard.replied.swap(true, Ordering::AcqRel)
+                && let Some(ref l) = live_guard.live
             {
                 l.fetch_add(1, Ordering::Relaxed);
             }
@@ -470,5 +481,36 @@ mod tests {
         drop(g1);
         let _g3 = lim.try_acquire(src).expect("slot freed after drop");
         drop(g2);
+    }
+
+    #[tokio::test]
+    async fn post_44e71b3_udp_live_flow_guard_balances_on_pump_abort() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let replied = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let g_live = live.clone();
+        let g_replied = replied.clone();
+        let handle = tokio::spawn(async move {
+            let guard = LiveFlowGuard {
+                replied: g_replied,
+                live: Some(g_live),
+            };
+            if !guard.replied.swap(true, Ordering::AcqRel)
+                && let Some(ref l) = guard.live
+            {
+                l.fetch_add(1, Ordering::Relaxed);
+            }
+            core::future::pending::<()>().await;
+        });
+        while !replied.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        handle.abort();
+        drop(handle.await);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "aborting reply pump must run LiveFlowGuard::drop and decrement live count once"
+        );
     }
 }

@@ -118,6 +118,9 @@ struct IndexState {
     name_idx: Index<PeerName>,
     /// Index on the node's tailnet IPv4 and IPv6.
     ip_idx: ts_bart::Table<PeerId>,
+    /// Peers whose active TSMP-learned disco key has not yet been proven by node-key-authenticated
+    /// inbound disco traffic (`verify_binding` triggers `DiscoKeyObserved` on these peers).
+    unverified_tsmp: std::collections::HashSet<PeerId>,
     /// Index on the node's accepted routes.
     ///
     /// These may overlap between nodes, hence this stores a vec of matching node ids for
@@ -131,15 +134,15 @@ impl PeerDb {
         self.local_tailnet.as_deref()
     }
 
-    /// Update the local node's tailnet domain, rebuilding `name_idx` when it changes so bare
-    /// hostnames only resolve peers from the local tailnet (or peers with no tailnet suffix).
+    /// Update the local node's tailnet domain, rebuilding unique indices when it changes so local
+    /// tailnet peers reclaim priority across control, node-key, disco, name, and IP indices.
     pub fn set_local_tailnet(&mut self, tailnet: Option<String>) -> bool {
         let norm = tailnet.map(|t| canon_name(&t)).filter(|t| !t.is_empty());
         if self.local_tailnet == norm {
             return false;
         }
         self.local_tailnet = norm;
-        self.rebuild_name_idx();
+        self.rebuild_unique_indices();
         true
     }
 
@@ -147,8 +150,13 @@ impl PeerDb {
         !node.hostname.contains('.') && node.in_local_tailnet(local_tailnet)
     }
 
-    fn rebuild_name_idx(&mut self) {
+    fn rebuild_unique_indices(&mut self) {
+        let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
+        self.index_state.control_idx.clear();
+        self.index_state.nk_idx.clear();
+        self.index_state.disco_idx.clear();
         self.index_state.name_idx.clear();
+        self.index_state.ip_idx = ts_bart::Table::default();
         let mut ordered: Vec<(PeerId, &Node)> = self.peers.iter().map(|(&id, n)| (id, n)).collect();
         ordered.sort_by(|a, b| {
             let ta = if a.1.unsigned_peer_api_only {
@@ -177,8 +185,21 @@ impl PeerDb {
                 ))
         });
         for (id, node) in ordered {
+            self.index_state.control_idx.entry(node.id).or_insert(id);
             if node.unsigned_peer_api_only {
                 continue;
+            }
+            self.index_state.nk_idx.entry(node.node_key).or_insert(id);
+            if let Some(dk) = node.disco_key
+                && (is_live(node)
+                    || !self
+                        .index_state
+                        .inactive_disco_idx
+                        .get(&dk)
+                        .and_then(|oid| self.peers.get(oid))
+                        .is_some_and(is_live))
+            {
+                self.index_state.disco_idx.entry(dk).or_insert(id);
             }
             if Self::bare_hostname_allowed(self.local_tailnet.as_deref(), node) {
                 let host_key = canon_name(&node.hostname);
@@ -187,6 +208,28 @@ impl PeerDb {
             if let Some(fqdn) = node.fqdn_opt(false) {
                 let fqdn_key = canon_name(&fqdn);
                 self.index_state.name_idx.entry(fqdn_key).or_insert(id);
+            }
+            if ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4) {
+                let v4_net: ipnet::IpNet = node.tailnet_address.ipv4.into();
+                if self
+                    .index_state
+                    .ip_idx
+                    .lookup_prefix_exact(v4_net)
+                    .is_none()
+                {
+                    self.index_state.ip_idx.insert(v4_net, id);
+                }
+            }
+            if ts_control::is_valid_self_v6_prefix(node.tailnet_address.ipv6) {
+                let v6_net: ipnet::IpNet = node.tailnet_address.ipv6.into();
+                if self
+                    .index_state
+                    .ip_idx
+                    .lookup_prefix_exact(v6_net)
+                    .is_none()
+                {
+                    self.index_state.ip_idx.insert(v6_net, id);
+                }
             }
         }
     }
@@ -620,6 +663,21 @@ impl PeerDb {
         self.index_state.inactive_disco.get(&id).copied()
     }
 
+    /// Record whether `id` holds an active TSMP-learned disco key not yet proven by
+    /// node-key-authenticated inbound disco traffic.
+    pub fn set_unverified_tsmp(&mut self, id: PeerId, unverified: bool) {
+        if unverified {
+            self.index_state.unverified_tsmp.insert(id);
+        } else {
+            self.index_state.unverified_tsmp.remove(&id);
+        }
+    }
+
+    /// Whether `id` currently holds an unverified TSMP-learned disco key.
+    pub fn is_unverified_tsmp(&self, id: PeerId) -> bool {
+        self.index_state.unverified_tsmp.contains(&id)
+    }
+
     /// Get a reference to the peer map.
     pub const fn peers(&self) -> &HashMap<PeerId, Node> {
         &self.peers
@@ -699,7 +757,13 @@ impl PeerDb {
                 .iter()
                 .filter(|(_, n)| n.id == departed.id)
                 .filter(|(_, n)| cur_ctl_tier.is_none_or(|t| peer_tier(n) > t))
-                .min_by_key(|(_, n)| (std::cmp::Reverse(peer_tier(n)), n.stable_id.0.as_str()))
+                .min_by_key(|(_, n)| {
+                    (
+                        std::cmp::Reverse(peer_tier(n)),
+                        !n.in_local_tailnet(local_tn),
+                        n.stable_id.0.as_str(),
+                    )
+                })
                 .map(|(&id, _)| id)
         {
             self.index_state.control_idx.insert(departed.id, cand);
@@ -822,6 +886,7 @@ impl IndexState {
         if let Some(key) = self.inactive_disco.remove(&id) {
             delete_if_owned(&mut self.inactive_disco_idx, &key, id);
         }
+        self.unverified_tsmp.remove(&id);
     }
 
     /// Remove `route` from the `route_idx` idempotently (`[H-07]`).
@@ -851,6 +916,7 @@ impl IndexState {
             && self.disco_idx.is_empty()
             && self.inactive_disco_idx.is_empty()
             && self.inactive_disco.is_empty()
+            && self.unverified_tsmp.is_empty()
     }
 }
 

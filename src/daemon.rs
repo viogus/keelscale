@@ -73,6 +73,16 @@ struct RunningDevice {
     exit_node_allow_lan_access: bool,
 }
 
+fn lock_state_recover_prefs(ctx: &DaemonCtx) -> (PersistedPrefs, bool) {
+    match ctx.state.lock() {
+        Ok(st) => (st.prefs.clone(), false),
+        Err(poisoned) => {
+            tracing::error!("daemon state mutex poisoned; recovering persisted prefs fail-closed");
+            (poisoned.into_inner().prefs.clone(), true)
+        }
+    }
+}
+
 struct DaemonCtx {
     args: DaemonArgs,
     started_at: Instant,
@@ -260,7 +270,8 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     drop(listener);
 
     let _lifecycle = ctx.lifecycle_lock.lock().await;
-    let pre_shutdown_prefs = ctx.state.lock().ok().map(|st| st.prefs.clone());
+    let (pre_shutdown_prefs_val, _) = lock_state_recover_prefs(&ctx);
+    let pre_shutdown_prefs = Some(pre_shutdown_prefs_val);
     let preserve_standby = if !ctx.auto_boot_cancelled.load(Ordering::Acquire) {
         pre_shutdown_prefs.as_ref().and_then(|prefs| {
             (prefs.has_logged_in
@@ -1495,25 +1506,24 @@ async fn start_or_replace_device_with_prefs_inner(
         let prev_dns = running_guard
             .as_ref()
             .map(|r| r.accept_dns)
-            .unwrap_or_else(|| ctx.state.lock().ok().is_some_and(|st| st.prefs.accept_dns));
+            .unwrap_or_else(|| lock_state_recover_prefs(ctx).0.accept_dns);
         let offline_prev_prefs = (running_guard.is_none()
             && ctx
                 .exit_guard
                 .has_active_killswitch_for(ctx.args.tun_name.as_deref()))
         .then(|| {
-            ctx.state.lock().ok().and_then(|st| {
-                (!st.prefs.advertise_exit_node)
-                    .then_some(st.prefs.exit_node.as_deref())
-                    .flatten()
-                    .map(|ex| {
-                        (
-                            ex.to_owned(),
-                            st.prefs.exit_node_allow_lan_access,
-                            st.prefs.accept_dns,
-                            st.prefs.advertise_routes.clone(),
-                        )
-                    })
-            })
+            let (prefs, _) = lock_state_recover_prefs(ctx);
+            (!prefs.advertise_exit_node)
+                .then_some(prefs.exit_node.as_deref())
+                .flatten()
+                .map(|ex| {
+                    (
+                        ex.to_owned(),
+                        prefs.exit_node_allow_lan_access,
+                        prefs.accept_dns,
+                        prefs.advertise_routes.clone(),
+                    )
+                })
         })
         .flatten();
         let prev_exit = running_guard
@@ -1610,23 +1620,15 @@ async fn start_or_replace_device_with_prefs_inner(
         }
         let auto_cancelled = ctx.auto_boot_cancelled.load(Ordering::Acquire);
         let shutting_down = *ctx.shutdown_rx.borrow() || auto_cancelled;
-        let (pre_abort_prefs, standby_after_abort) = ctx
-            .state
-            .lock()
-            .ok()
-            .map(|st| {
-                (
-                    Some(st.prefs.clone()),
-                    crate::daemon_exit_guard::standby_prefs_after_abort(
-                        &ctx.args,
-                        &st.prefs,
-                        shutting_down,
-                        auto_cancelled,
-                        ctx.env_auto_boot_active.load(Ordering::Acquire),
-                    ),
-                )
-            })
-            .unwrap_or((None, None));
+        let (pre_abort_prefs_val, _) = lock_state_recover_prefs(ctx);
+        let standby_after_abort = crate::daemon_exit_guard::standby_prefs_after_abort(
+            &ctx.args,
+            &pre_abort_prefs_val,
+            shutting_down,
+            auto_cancelled,
+            ctx.env_auto_boot_active.load(Ordering::Acquire),
+        );
+        let pre_abort_prefs = Some(pre_abort_prefs_val);
         let mut clean = true;
         if let Some(dev) = device {
             crate::daemon_exit_guard::configure_device_standby_on_shutdown(

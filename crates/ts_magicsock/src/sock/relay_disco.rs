@@ -58,6 +58,8 @@ impl MagicSock {
             return false;
         }
 
+        self.record_path_cofactor(peer);
+        self.record_path_cofactor(endpoint.server_disco);
         let mut refused: Vec<SocketAddr> = Vec::new();
         let mut addrs: Vec<SocketAddr> = Vec::new();
         for &addr in &endpoint.addr_ports {
@@ -170,8 +172,13 @@ impl MagicSock {
         rx_nonce.copy_from_slice(&frame[38..62]);
         // Pre-DH check (`[M-10]`): reject Geneve disco frames targeting a VNI/sender with no
         // matching active relay slot before running X25519 scalar multiplication.
-        let (expects, tier) =
-            lock(&self.relay_paths).expects_disco_sender_from(vni, control, &claimed_sender, from);
+        let (expects, tier) = lock(&self.relay_paths).expects_disco_sender_from(
+            vni,
+            control,
+            &claimed_sender,
+            from,
+            Instant::now(),
+        );
         if !expects {
             if !control {
                 crate::metrics::metrics().disco_ping_recv_rejected.inc();
@@ -181,10 +188,7 @@ impl MagicSock {
         if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, tier) {
             return;
         }
-        let Some(bx) = self.get_or_cache_disco_box(claimed_sender, true, Some(from.ip())) else {
-            return;
-        };
-        let msg = match disco::open_with_box(&bx, frame) {
+        let msg = match self.open_inbound_udp_disco_box(claimed_sender, from.ip(), tier, frame) {
             Ok(msg) => msg,
             Err(e) => {
                 tracing::trace!(error = %e, %from, "ignoring undecodable relayed disco datagram");
@@ -898,6 +902,7 @@ impl MagicSock {
         if eps.is_empty() {
             return;
         }
+        self.record_path_cofactor(peer);
         let _owners = lock(&self.endpoint_owners);
         let evicted = {
             let now = Instant::now();
@@ -1005,14 +1010,15 @@ impl MagicSock {
         const MAX_BUCKETS: usize = 512;
 
         let now = Instant::now();
+        let cid = self.disco_replay_key(&peer);
         let mut map = lock(&self.derp_signal_buckets);
-        if !map.contains_key(&(peer, kind))
+        if !map.contains_key(&(cid, kind))
             && map.len() >= MAX_BUCKETS
             && let Some(oldest_key) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k)
         {
             map.remove(&oldest_key);
         }
-        let (mt, last) = map.entry((peer, kind)).or_insert((BURST_MT, now));
+        let (mt, last) = map.entry((cid, kind)).or_insert((BURST_MT, now));
         let elapsed_ms = now.saturating_duration_since(*last).as_millis() as u64;
         if elapsed_ms > 0 {
             let added = (elapsed_ms.saturating_mul(REFILL_PER_SEC_MT) / 1_000)
@@ -1962,7 +1968,9 @@ impl MagicSock {
         for peer in dead_relay {
             relay.remove(&peer);
         }
+        let mut live_relay_peers = std::collections::HashSet::new();
         for peer in relay.peers() {
+            live_relay_peers.insert(peer);
             for slot in relay.slots(&peer) {
                 live_relay_servers.insert(slot.endpoint.server_disco);
             }
@@ -1970,19 +1978,29 @@ impl MagicSock {
         drop(relay);
 
         let keep_aux = |k: &DiscoPublicKey| {
-            live.contains(k) || live_inactive.contains(k) || live_relay_servers.contains(k)
+            live.contains(k)
+                || live_inactive.contains(k)
+                || live_relay_peers.contains(k)
+                || live_relay_servers.contains(k)
         };
-        let mut keep_cids: std::collections::HashSet<[u8; 32]> = {
-            let mut pc = lock(&self.path_cofactors);
-            pc.retain(|_, k| live.contains(k) || live_inactive.contains(k));
-            let mut cids: std::collections::HashSet<[u8; 32]> = pc.keys().copied().collect();
-            for k in &live_relay_servers {
-                if let Some(cid) = ts_keys::x25519_cofactor_id(&k.to_bytes()) {
-                    cids.insert(cid);
-                }
+        let mut keep_cids = std::collections::HashSet::new();
+        let all_keep_keys: Vec<DiscoPublicKey> = live
+            .iter()
+            .chain(live_inactive.iter())
+            .chain(live_relay_peers.iter())
+            .chain(live_relay_servers.iter())
+            .copied()
+            .collect();
+        for k in all_keep_keys {
+            let cached = lock(&self.key_cofactors).get(&k).copied();
+            if let Some(cid) = cached {
+                keep_cids.insert(cid);
+            } else if let Some(cid) = ts_keys::x25519_cofactor_id(&k.to_bytes()) {
+                lock(&self.key_cofactors).insert(k, cid);
+                keep_cids.insert(cid);
             }
-            cids
-        };
+        }
+        lock(&self.key_cofactors).retain(|k, _| keep_aux(k));
         {
             let mut boxes = lock(&self.disco_boxes);
             boxes.retain(|k, _| keep_aux(k));
@@ -1990,13 +2008,19 @@ impl MagicSock {
                 keep_cids.insert(cid);
             }
         }
+        lock(&self.pre_aead_disco_boxes).retain(|k, _| keep_aux(k));
+        lock(&self.udp_pre_aead_soft_sender_buckets).retain(|k, _| keep_aux(k));
         {
             let mut sb = lock(&self.udp_disco_sender_buckets);
-            sb.retain(|k, _| keep_aux(k));
+            sb.retain(|cid, _| keep_cids.contains(cid));
+        }
+        {
+            let mut dsb = lock(&self.derp_signal_buckets);
+            dsb.retain(|(cid, _), _| keep_cids.contains(cid));
         }
         {
             let mut rp = lock(&self.recent_ping_txids);
-            rp.retain(|k, _| keep_aux(k));
+            rp.retain(|cid, _| keep_cids.contains(cid));
         }
         {
             let mut rn = lock(&self.recent_disco_nonces);

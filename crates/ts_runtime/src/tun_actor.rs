@@ -1667,6 +1667,7 @@ impl TunActor {
             );
             let disabling_dns = desired_dns.nameservers.is_empty()
                 || (!desired_dns.exit_global_dns && desired_dns.match_domains.is_empty());
+            let mut retry_disabling_dns = false;
             if disabling_dns && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns)) {
                 match guard.apply_dns(&desired_dns) {
                     Ok(()) => {
@@ -1682,6 +1683,7 @@ impl TunActor {
                         );
                     }
                     Err(e) => {
+                        retry_disabling_dns = true;
                         self.last_host_dns = None;
                         self.tun_dns_handled_tx.send_replace(Some(true));
                         tracing::warn!(error = %e, "host dns revert failed; retaining 100.100.100.100/32 absorb route");
@@ -1739,6 +1741,27 @@ impl TunActor {
             };
             let active_v4s = guard.active_self_v4s();
 
+            if res.is_ok() && retry_disabling_dns {
+                match guard.apply_dns(&desired_dns) {
+                    Ok(()) => {
+                        let active = guard.dns_backend_active();
+                        Self::record_dns_apply_ok(
+                            &mut self.dns_may_point_at_quad100,
+                            &mut self.last_host_dns,
+                            &self.tun_dns_warning_tx,
+                            &self.tun_dns_handled_tx,
+                            desired_dns.clone(),
+                            true,
+                            active,
+                        );
+                    }
+                    Err(e) => {
+                        self.last_host_dns = None;
+                        self.tun_dns_handled_tx.send_replace(Some(true));
+                        tracing::warn!(error = %e, "host dns revert retry after apply_routes failed");
+                    }
+                }
+            }
             if res.is_ok()
                 && !disabling_dns
                 && (force_dns || self.last_host_dns.as_ref() != Some(&desired_dns))

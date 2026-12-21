@@ -8530,7 +8530,7 @@ async fn h08_replayed_udp_disco_ping_does_not_drain_sender_bucket() {
         .udp_disco_sender_buckets
         .lock()
         .unwrap()
-        .get(&peer_pub)
+        .get(&sock.disco_replay_key(&peer_pub))
         .map(|(mt, _)| *mt)
         .unwrap_or(32_000);
     assert!(
@@ -9075,4 +9075,70 @@ async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor
     assert!(sock.has_seen_disco_nonce(peer_alias, nonce));
     assert!(!sock.record_derp_disco_nonce(peer_pub, nonce));
     assert!(sock.has_seen_derp_disco_nonce(peer_alias, nonce));
+}
+
+#[tokio::test]
+async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor_retain() {
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let peer_sk = DiscoPrivateKey::random();
+    let peer_pub = peer_sk.public_key();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), our_node)
+        .await
+        .unwrap()
+        .with_member_verifier(Arc::new(|_| true));
+    let ip: IpAddr = "198.51.100.33".parse().unwrap();
+    // CandidateKnown flood cannot drain ConfirmedAddr's isolated bucket.
+    {
+        let mut kb = sock.udp_pre_aead_known_buckets.lock().unwrap();
+        kb[sock.disco_src_slot(ip)].0 = 0;
+    }
+    assert!(!sock.try_take_udp_pre_aead_disco_token(
+        ip,
+        peer_pub,
+        crate::relay::PreAeadAddrTier::CandidateKnown
+    ));
+    assert!(sock.try_take_udp_pre_aead_disco_token(
+        ip,
+        peer_pub,
+        crate::relay::PreAeadAddrTier::ConfirmedAddr
+    ));
+
+    // Repeated forged UDP frames hit `pre_aead_disco_boxes` without draining global DH further.
+    let mut forged =
+        disco::seal_ping(&peer_sk, peer_node, &sock.our_disco_pub, [0x44; 12]).unwrap();
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff;
+    let from: SocketAddr = "198.51.100.34:41641".parse().unwrap();
+    assert!(
+        sock.open_udp_disco_prechecked_with_nonce(&mut forged.clone(), from)
+            .is_none()
+    );
+    let dh_after_first = sock.udp_uncached_dh_bucket.lock().unwrap().0;
+    for _ in 0..10 {
+        assert!(
+            sock.open_udp_disco_prechecked_with_nonce(&mut forged.clone(), from)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        sock.udp_uncached_dh_bucket.lock().unwrap().0,
+        dh_after_first
+    );
+    assert!(sock.disco_boxes.lock().unwrap().get(&peer_pub).is_none());
+    assert!(
+        sock.pre_aead_disco_boxes
+            .lock()
+            .unwrap()
+            .get(&peer_pub)
+            .is_some()
+    );
+
+    // `retain_peers` keeps cofactor-keyed replay sets even when `disco_boxes` is empty.
+    let nonce = [0x77u8; 24];
+    assert!(!sock.record_disco_nonce(peer_pub, nonce));
+    let mut live = std::collections::HashSet::new();
+    live.insert(peer_pub);
+    sock.retain_peers(&live);
+    assert!(sock.has_seen_disco_nonce(peer_pub, nonce));
 }

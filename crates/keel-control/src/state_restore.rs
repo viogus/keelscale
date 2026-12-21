@@ -160,7 +160,9 @@ pub(crate) fn restore_persisted_dynamic_nodes(
         rec.has_reported_hostinfo = !clean_routes.is_empty();
         rec.advertised_routes = clean_routes.clone();
         rec.hostinfo.routable_ips = clean_routes;
-        total_dyn_routes += rec.candidate_approved_routes(manifest_arc).len();
+        if !rec.expired {
+            total_dyn_routes += rec.candidate_approved_routes(manifest_arc).len();
+        }
         used_v4.insert(rec.ipv4);
         if let Some(v6) = rec.ipv6 {
             used_v6.insert(v6);

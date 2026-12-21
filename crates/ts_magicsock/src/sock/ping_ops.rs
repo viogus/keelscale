@@ -9,17 +9,20 @@ impl MagicSock {
         *key != self.our_disco_pub && b != [0u8; 32] && ts_keys::is_canonical_x25519_public(&b)
     }
 
-    /// Return `true` iff `key` is canonical, contributory, and not equal or 8-torsion equivalent
-    /// to our own disco public key (with bounded negative caching for repeated invalid keys).
+    /// Return `Some(cofactor_id)` iff `key` is canonical, contributory, and not equal or 8-torsion
+    /// equivalent to our own disco public key (with bounded negative caching for repeated bad keys).
     #[inline]
-    pub fn is_valid_peer_disco_key(&self, key: &DiscoPublicKey) -> bool {
+    pub(super) fn validate_peer_disco_key_cofactor(
+        &self,
+        key: &DiscoPublicKey,
+    ) -> Option<[u8; 32]> {
         if !self.is_plausible_peer_disco_wire(key) {
-            return false;
+            return None;
         }
         if lock(&self.invalid_disco_keys).contains(key) {
-            return false;
+            return None;
         }
-        let valid = ts_keys::x25519_cofactor_id(&key.to_bytes()).is_some_and(|cid| {
+        let cid = ts_keys::x25519_cofactor_id(&key.to_bytes()).filter(|cid| {
             self.our_disco_cofactor_id.is_some_and(|my_cid| {
                 let mut diff = 0u8;
                 for (&a, &b) in cid.iter().zip(my_cid.iter()) {
@@ -28,7 +31,7 @@ impl MagicSock {
                 diff != 0
             })
         });
-        if !valid {
+        if cid.is_none() {
             const MAX_INVALID_DISCO_KEYS: usize = 256;
             let mut inv = lock(&self.invalid_disco_keys);
             if inv.len() >= MAX_INVALID_DISCO_KEYS {
@@ -36,7 +39,14 @@ impl MagicSock {
             }
             inv.insert(*key);
         }
-        valid
+        cid
+    }
+
+    /// Return `true` iff `key` is canonical, contributory, and not equal or 8-torsion equivalent
+    /// to our own disco public key (with bounded negative caching for repeated invalid keys).
+    #[inline]
+    pub fn is_valid_peer_disco_key(&self, key: &DiscoPublicKey) -> bool {
+        self.validate_peer_disco_key_cofactor(key).is_some()
     }
 
     /// Start discovery for one peer that has just become active — the

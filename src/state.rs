@@ -816,34 +816,91 @@ pub(crate) fn try_lock_existing_state_dir(
     state_dir: &Path,
 ) -> Result<Option<StateDirLock>, String> {
     let dir = strip_trailing_slashes(state_dir);
-    match fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+            format!(
+                "refusing invalid state directory path {}",
+                state_dir.display()
+            )
+        })?;
+        // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is immediately checked.
+        let raw_dir = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_dir < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
             return Err(format!(
-                "refusing cleanup-net: cannot stat state directory {}: {e}",
+                "refusing cleanup-net: cannot open state directory {}: {err}",
                 state_dir.display()
             ));
         }
-    }
-    let lock_path = dir.join(".keelscaled.lock");
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let file = match opts.open(&lock_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(format!(
-                    "refusing cleanup-net: cannot open state dir lock {}: {e}",
-                    lock_path.display()
-                ));
-            }
+        // SAFETY: `raw_dir` was just returned >= 0 by `open(2)`.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+        // SAFETY: `libc::stat` is a plain-old-data C struct valid when zero-initialized prior to `fstat`.
+        let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is a valid open directory fd and `dir_stat` is properly aligned storage.
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } != 0 {
+            return Err(format!(
+                "refusing cleanup-net: cannot fstat state directory {}: {}",
+                state_dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(format!(
+                "refusing cleanup-net: state path {} is not a directory",
+                state_dir.display()
+            ));
+        }
+        if (dir_stat.st_mode & 0o022) != 0 {
+            return Err(format!(
+                "refusing cleanup-net: state directory {} is group/world writable (mode {:o})",
+                state_dir.display(),
+                dir_stat.st_mode & 0o7777
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if !crate::ipc::is_authorized_ipc_uid(dir_stat.st_uid, euid) {
+            return Err(format!(
+                "refusing cleanup-net: state directory {} owned by untrusted uid {} (expected root or uid {})",
+                state_dir.display(),
+                dir_stat.st_uid,
+                euid
+            ));
+        }
+        // SAFETY: static NUL-terminated ASCII filename; `O_NONBLOCK` prevents blocking on FIFOs.
+        let raw_lock = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c".keelscaled.lock".as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
         };
+        if raw_lock < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(format!(
+                "refusing cleanup-net: cannot open state dir lock {}/.keelscaled.lock: {err}",
+                dir.display()
+            ));
+        }
+        // SAFETY: `raw_lock` was just returned >= 0 by `openat(2)`.
+        let file = unsafe { fs::File::from_raw_fd(raw_lock) };
+        let lock_path = dir.join(".keelscaled.lock");
         let meta = file
             .metadata()
             .map_err(|e| format!("stat state dir lock {}: {e}", lock_path.display()))?;
@@ -853,7 +910,6 @@ pub(crate) fn try_lock_existing_state_dir(
                 lock_path.display()
             ));
         }
-        let euid = crate::ipc::current_euid();
         if !crate::ipc::is_authorized_ipc_uid(meta.uid(), euid) {
             return Err(format!(
                 "refusing state dir lock {} owned by untrusted uid {} (expected root or uid {})",
@@ -881,7 +937,18 @@ pub(crate) fn try_lock_existing_state_dir(
     }
     #[cfg(not(unix))]
     {
-        match opts.open(&lock_path) {
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "refusing cleanup-net: cannot stat state directory {}: {e}",
+                    state_dir.display()
+                ));
+            }
+        }
+        let lock_path = dir.join(".keelscaled.lock");
+        match fs::OpenOptions::new().read(true).open(&lock_path) {
             Ok(f) => Ok(Some(StateDirLock(f))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!(

@@ -130,6 +130,8 @@ pub struct ControlRunner {
         Option<chrono::DateTime<chrono::Utc>>,
         bool,
     )>,
+    /// Last wire `Node` received for self from control (without local `expired = true` stamping).
+    wire_self_node: Option<Node>,
     /// Timer armed for `self_node`'s next future `node_key_expiry` (+ `EXPIRY_TIMER_SLACK_SECS`) so
     /// natural wall-clock expiry on an idle `/machine/map` stream triggers `evaluate_self_node_expiry`
     /// even when control only sends `KeepAlive` frames.
@@ -978,6 +980,7 @@ impl Actor for ControlRunner {
             control_time_tx,
             boot_expired_key,
             local_expired_self: None,
+            wire_self_node: None,
             self_expiry_timer: AbortOnDrop(None),
             reauth_cooldown_timer: AbortOnDrop(None),
             reauth_bridge,
@@ -1064,7 +1067,7 @@ impl ControlRunner {
         if already_expired {
             return;
         }
-        let Some(node) = self.self_node.borrow().clone() else {
+        let Some(node) = self.wire_self_node.clone() else {
             return;
         };
         let Some(delay) = self_expiry_delay(&node, &self.control_clock, mono_now, local_now) else {
@@ -1436,7 +1439,6 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 let mono_now = Instant::now();
                 let boot_now = ts_control::monotonic_boottime();
                 let local_now = local_now_utc();
-                let prev_anchor_trusted = self.control_clock.is_anchor_local_trusted();
                 let (control_time_accepted, control_time_changed) =
                     msg.control_time.map_or((false, false), |ct| {
                         self.control_clock
@@ -1490,25 +1492,44 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     }
                 }
 
-                if let Some(node) = msg.node.as_ref() {
+                let mut publish_msg = msg;
+                let mut follow_up_self_node: Option<Node> = None;
+                if let Some(node) = publish_msg.node.as_ref() {
                     // Reflect node-key expiry into the device state. Control delivering a self-node
                     // whose key is in the past means the node must re-authenticate; the arrival of a
                     // fresh (non-expired) self-node confirms we are Running (recovering the state if a
                     // prior update had flipped it to Expired/Reauthenticating).
                     let expiry_cleared = self
-                        .self_node
-                        .borrow()
+                        .wire_self_node
                         .as_ref()
                         .is_some_and(|prev| prev.expired || prev.node_key_expiry.is_some())
                         && !node.expired
                         && node.node_key_expiry.is_none();
-                    self.self_node.send_replace(Some(node.clone()));
+                    let wire_node = node.clone();
+                    self.wire_self_node = Some(wire_node.clone());
                     let key_expired = self
-                        .evaluate_self_node_expiry(node, mono_now, local_now, expiry_cleared)
+                        .evaluate_self_node_expiry(&wire_node, mono_now, local_now, expiry_cleared)
                         .await;
+                    let mut eff_node = wire_node.clone();
+                    if key_expired {
+                        eff_node.expired = true;
+                    }
+                    self.self_node.send_replace(Some(eff_node.clone()));
+                    if key_expired && !wire_node.expired {
+                        match Arc::try_unwrap(publish_msg) {
+                            Ok(mut owned) => {
+                                owned.node = Some(eff_node);
+                                publish_msg = Arc::new(owned);
+                            }
+                            Err(shared) => {
+                                publish_msg = shared;
+                                follow_up_self_node = Some(eff_node);
+                            }
+                        }
+                    }
                     self.rearm_self_expiry_timer(mono_now, local_now, key_expired, ctx.actor_ref());
                 } else {
-                    let cached = self.self_node.borrow().clone();
+                    let cached = self.wire_self_node.clone();
                     let in_reauth_or_expired = matches!(
                         *self.params.state_tx.borrow(),
                         crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
@@ -1521,7 +1542,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             && self
                                 .reauth_cooldown_until
                                 .is_some_and(|until| mono_now >= until);
-                    let untrusted_latch_recoverable = !prev_anchor_trusted
+                    let untrusted_latch_recoverable = self
+                        .local_expired_self
+                        .is_some_and(|(_, _, trusted)| !trusted)
                         && self.control_clock.is_anchor_local_trusted()
                         && cached.as_ref().is_some_and(|n| {
                             !n.expired
@@ -1536,9 +1559,19 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             || self.local_expired_self.is_some()
                             || self.boot_expired_key.is_some())
                     {
+                        let prev_eff_expired =
+                            self.self_node.borrow().as_ref().is_some_and(|n| n.expired);
                         let key_expired = self
                             .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                             .await;
+                        if key_expired != prev_eff_expired {
+                            let mut eff_node = node.clone();
+                            if key_expired {
+                                eff_node.expired = true;
+                            }
+                            self.self_node.send_replace(Some(eff_node.clone()));
+                            follow_up_self_node = Some(eff_node);
+                        }
                         self.rearm_self_expiry_timer(
                             mono_now,
                             local_now,
@@ -1554,18 +1587,33 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 retain_dns_config(
                     &self.dns_config,
                     &self.cert_domains,
-                    msg.dns_config.as_ref(),
+                    publish_msg.dns_config.as_ref(),
                 );
 
                 // Track the interactive-login URL for `Device::pop_browser_url` /
                 // `Runtime::watch_ipn_bus`. See `sticky_update_pop_browser_url` for the Go-faithful
                 // sticky semantics (update only on a new non-empty URL; never reset to `None`).
-                sticky_update_pop_browser_url(&self.pop_browser_url, msg.pop_browser_url.as_ref());
+                sticky_update_pop_browser_url(
+                    &self.pop_browser_url,
+                    publish_msg.pop_browser_url.as_ref(),
+                );
 
-                self.control_health.apply_state_update(&msg);
+                self.control_health.apply_state_update(&publish_msg);
 
-                if let Err(e) = self.params.env.publish(msg).await {
+                if let Err(e) = self.params.env.publish(publish_msg).await {
                     tracing::error!(error = %e, "publishing netmap update");
+                }
+                if let Some(eff_node) = follow_up_self_node
+                    && let Err(e) = self
+                        .params
+                        .env
+                        .publish(Arc::new(ts_control::StateUpdate {
+                            node: Some(eff_node),
+                            ..Default::default()
+                        }))
+                        .await
+                {
+                    tracing::error!(error = %e, "publishing locally-updated self-node state");
                 }
             }
 
@@ -1738,7 +1786,7 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
     async fn handle(&mut self, _msg: SelfExpiryTimerFired, ctx: &mut Context<Self, Self::Reply>) {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
-        let node = self.self_node.borrow().clone();
+        let node = self.wire_self_node.clone();
         let in_reauth_or_expired = matches!(
             *self.params.state_tx.borrow(),
             crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
@@ -1753,9 +1801,26 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
         if (!in_reauth_or_expired || retry_ready)
             && let Some(node) = node
         {
+            let prev_eff_expired = self.self_node.borrow().as_ref().is_some_and(|n| n.expired);
             let key_expired = self
                 .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                 .await;
+            if key_expired && !prev_eff_expired {
+                let mut eff_node = node.clone();
+                eff_node.expired = true;
+                self.self_node.send_replace(Some(eff_node.clone()));
+                if let Err(e) = self
+                    .params
+                    .env
+                    .publish(Arc::new(ts_control::StateUpdate {
+                        node: Some(eff_node),
+                        ..Default::default()
+                    }))
+                    .await
+                {
+                    tracing::error!(error = %e, "publishing locally-expired self-node state");
+                }
+            }
             self.rearm_self_expiry_timer(mono_now, local_now, key_expired, ctx.actor_ref());
         }
     }
@@ -1773,7 +1838,7 @@ impl Message<RetryExpiredReauthAfterCooldown> for ControlRunner {
     ) {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
-        let node = self.self_node.borrow().clone();
+        let node = self.wire_self_node.clone();
         let in_reauth = matches!(
             *self.params.state_tx.borrow(),
             crate::DeviceState::Reauthenticating

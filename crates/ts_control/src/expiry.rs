@@ -336,6 +336,19 @@ impl ExpiryManager {
         Some(old)
     }
 
+    fn push_non_wire_pristine_order(&mut self, id: StableId) -> u64 {
+        self.next_pristine_gen = self.next_pristine_gen.wrapping_add(1).max(1);
+        let g = self.next_pristine_gen;
+        self.non_wire_pristine_order.push_back((id, g));
+        if self.non_wire_pristine_order.len() > MAX_PREVIOUSLY_EXPIRED_PEERS.saturating_mul(2) {
+            let prev_map = &self.previously_expired;
+            self.non_wire_pristine_order.retain(|(oid, ogen)| {
+                matches!(prev_map.get(oid), Some(p) if !p.wire_expired && p.pristine_gen == *ogen)
+            });
+        }
+        g
+    }
+
     fn upsert_pristine(
         &mut self,
         id: StableId,
@@ -356,24 +369,30 @@ impl ExpiryManager {
                 );
                 let prev_wire = memo.wire_expired;
                 update(memo);
+                let new_gen = !memo.wire_expired && (prev_wire || memo.pristine_gen == 0);
                 if memo.wire_expired {
                     memo.pristine_gen = 0;
-                } else if prev_wire || memo.pristine_gen == 0 {
-                    self.next_pristine_gen = self.next_pristine_gen.wrapping_add(1).max(1);
-                    memo.pristine_gen = self.next_pristine_gen;
-                    self.non_wire_pristine_order
-                        .push_back((id_key, memo.pristine_gen));
                 }
+                let (cid, wire_exp, nk) = (memo.key_cofactor_id, memo.wire_expired, memo.node_key);
                 Self::inc_pin_fields(
                     &mut self.pinned_cofactor_counts,
                     &mut self.pinned_broken_counts,
-                    memo.key_cofactor_id,
-                    memo.wire_expired,
-                    memo.node_key,
+                    cid,
+                    wire_exp,
+                    nk,
                 );
+                if new_gen {
+                    let g = self.push_non_wire_pristine_order(id_key.clone());
+                    if let Some(m) = self.previously_expired.get_mut(&id_key) {
+                        m.pristine_gen = g;
+                    }
+                }
             }
             std::collections::btree_map::Entry::Vacant(vac) => {
                 let key = vac.into_key();
+                // Evaluate `insert()` unconditionally so `latch_local` and `first_transition`
+                // still fire even if `previously_expired` is saturated with `wire_expired` peers.
+                let mut memo = insert();
                 if prev_len >= MAX_PREVIOUSLY_EXPIRED_PEERS {
                     // Pop oldest valid non-`wire_expired` entry in O(1) amortized time. Never
                     // evict `wire_expired == true` entries or fall back to `.keys().next()`
@@ -394,22 +413,10 @@ impl ExpiryManager {
                         return;
                     }
                 }
-                let mut memo = insert();
                 if memo.wire_expired {
                     memo.pristine_gen = 0;
                 } else {
-                    self.next_pristine_gen = self.next_pristine_gen.wrapping_add(1).max(1);
-                    memo.pristine_gen = self.next_pristine_gen;
-                    self.non_wire_pristine_order
-                        .push_back((key.clone(), memo.pristine_gen));
-                    if self.non_wire_pristine_order.len()
-                        > MAX_PREVIOUSLY_EXPIRED_PEERS.saturating_mul(2)
-                    {
-                        let prev_map = &self.previously_expired;
-                        self.non_wire_pristine_order.retain(|(oid, ogen)| {
-                            matches!(prev_map.get(oid), Some(p) if !p.wire_expired && p.pristine_gen == *ogen)
-                        });
-                    }
+                    memo.pristine_gen = self.push_non_wire_pristine_order(key.clone());
                 }
                 Self::inc_pin_fields(
                     &mut self.pinned_cofactor_counts,
@@ -903,19 +910,42 @@ impl ExpiryManager {
     /// latched wire/local keys, `previously_expired`, or `node_key_expiry <= control_now`.
     #[must_use]
     pub fn is_effectively_expired(&self, peer: &Node, now: DateTime<Utc>) -> bool {
-        let peer_bytes = peer.node_key.to_bytes();
-        let is_already_broken = peer_bytes.starts_with(&ts_keys::BAD_OLD_PREFIX);
-        let peer_key_is_canonical = ts_keys::is_canonical_x25519_public(&peer_bytes);
-        let peer_canon = canonical_bytes(peer.node_key);
-        let peer_cofactor_id = (!is_already_broken)
-            .then(|| ts_keys::x25519_cofactor_id(&peer_bytes))
-            .flatten();
-        if (is_already_broken && self.wire_expired_broken.contains(&peer.node_key))
-            || peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid))
-        {
+        self.is_effectively_expired_with_control_now(peer, self.usable_control_now(now))
+    }
+
+    /// Variant of [`Self::is_effectively_expired`] taking a precomputed [`Self::usable_control_now`]
+    /// so large peer batches do not query monotonic clocks once per peer.
+    #[must_use]
+    pub fn is_effectively_expired_with_control_now(
+        &self,
+        peer: &Node,
+        control_now: Option<DateTime<Utc>>,
+    ) -> bool {
+        if peer.expired {
             return true;
         }
-        let Some(control_now) = self.usable_control_now(now) else {
+        let peer_bytes = peer.node_key.to_bytes();
+        let is_already_broken = peer_bytes.starts_with(&ts_keys::BAD_OLD_PREFIX);
+        if is_already_broken && self.wire_expired_broken.contains(&peer.node_key) {
+            return true;
+        }
+        let has_pristine = self.previously_expired.contains_key(&peer.stable_id);
+        let need_cofactor = !is_already_broken
+            && (!self.wire_expired_keys.is_empty()
+                || !self.local_expired_keys.is_empty()
+                || has_pristine);
+        let peer_cofactor_id = need_cofactor
+            .then(|| ts_keys::x25519_cofactor_id(&peer_bytes))
+            .flatten();
+        if peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid)) {
+            return true;
+        }
+        if !has_pristine && self.local_expired_keys.is_empty() {
+            return control_now.is_some_and(|cn| peer.node_key_expiry.is_some_and(|e| e <= cn));
+        }
+        let peer_key_is_canonical = ts_keys::is_canonical_x25519_public(&peer_bytes);
+        let peer_canon = canonical_bytes(peer.node_key);
+        let Some(control_now) = control_now else {
             if let Some(pristine) = self.previously_expired.get(&peer.stable_id) {
                 let same_key = Self::same_pristine_key(
                     true,
@@ -1075,7 +1105,7 @@ impl ExpiryManager {
     /// Control's estimated current time, or `None` when it overflows or lands before
     /// [`flag_expired_peers_epoch`] — the guard both `flagExpiredPeers` and `nextPeerExpiry` apply
     /// before doing anything at all.
-    fn usable_control_now(&self, local_now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn usable_control_now(&self, local_now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.usable_control_now_with_boottime(
             local_now,
             std::time::Instant::now(),

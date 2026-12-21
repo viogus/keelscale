@@ -603,6 +603,7 @@ impl RelayPaths {
         control: bool,
         sender: &DiscoPublicKey,
         from: SocketAddr,
+        now: Instant,
     ) -> (bool, PreAeadAddrTier) {
         let from_ip = from.ip().to_canonical();
         let from_canon = SocketAddr::new(from_ip, from.port());
@@ -618,7 +619,8 @@ impl RelayPaths {
         };
         let slot_confirmed_exact = |p: &RelayPath| {
             p.confirmed.is_some_and(|c| {
-                SocketAddr::new(c.addr.ip().to_canonical(), c.addr.port()) == from_canon
+                now <= c.trust_until
+                    && SocketAddr::new(c.addr.ip().to_canonical(), c.addr.port()) == from_canon
             })
         };
         let mut expects = false;

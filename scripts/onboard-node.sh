@@ -762,6 +762,8 @@ if len(data) == 0 or len(data) % 512 != 0:
 pkgname = pkgver = arch = datahash = ""
 allowed_ctrl = {".PKGINFO", ".post-install", ".post-upgrade", ".pre-deinstall"}
 with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
+    if ctf.pax_headers:
+        raise SystemExit(f"APK control tar global PAX headers refused: {sorted(ctf.pax_headers.keys())}")
     cnames = set()
     for cm in ctf.getmembers():
         cnorm = cm.name.rstrip("/")
@@ -770,7 +772,7 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
         if (
             not cm.isfile()
             or cm.issparse()
-            or any(k.startswith("GNU.sparse.") for k in cm.pax_headers)
+            or cm.pax_headers
             or cm.size < 0
             or cm.size > 262144
         ):
@@ -879,11 +881,13 @@ total_extracted = 0
 max_total_extracted = max_bytes + 4 * 1024 * 1024
 
 with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
+    if dtf.pax_headers:
+        raise SystemExit(f"APK data tar global PAX headers refused: {sorted(dtf.pax_headers.keys())}")
     for m in dtf.getmembers():
         norm = m.name.rstrip("/")
         if not norm or norm.startswith("/") or ".." in norm.split("/"):
             raise SystemExit(f"APK unsafe member path: {m.name}")
-        if m.issparse() or any(k.startswith("GNU.sparse.") for k in m.pax_headers):
+        if m.issparse():
             raise SystemExit(f"APK sparse tar member refused: {m.name}")
         if norm in seen_all:
             raise SystemExit(f"APK duplicate member: {norm}")
@@ -894,6 +898,8 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
         if m.uid != 0 or m.gid != 0 or m.uname not in ("", "root") or m.gname not in ("", "root"):
             raise SystemExit(f"APK non-root member owner: {m.name} ({m.uid}:{m.gid} {m.uname}:{m.gname})")
         if m.isdir():
+            if m.pax_headers:
+                raise SystemExit(f"APK unexpected dir PAX headers for {norm}: {sorted(m.pax_headers.keys())}")
             if norm not in allowed_dirs:
                 raise SystemExit(f"APK disallowed directory entry: {norm}")
             if (m.mode & 0o6022) != 0:
@@ -908,6 +914,8 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
                 raise SystemExit(f"APK unsafe file mode {oct(m.mode & 0o7777)}: {norm}")
             if m.size < 0 or m.size > max_bytes or (total_extracted + m.size) > max_total_extracted:
                 raise SystemExit(f"APK file exceeds size budget: {norm} ({m.size} B)")
+            if set(m.pax_headers.keys()) != {"APK-TOOLS.checksum.SHA1"}:
+                raise SystemExit(f"APK unexpected PAX headers for {norm}: {sorted(m.pax_headers.keys())}")
             body = dtf.extractfile(m).read(max_bytes + 1)
             if len(body) != m.size:
                 raise SystemExit(f"APK file size mismatch for {norm}")
@@ -933,6 +941,8 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
             if norm == "usr/local/bin/keelscaled":
                 bin_body = body
         elif m.issym():
+            if set(m.pax_headers.keys()) != {"APK-TOOLS.checksum.SHA1"}:
+                raise SystemExit(f"APK unexpected PAX headers for symlink {norm}: {sorted(m.pax_headers.keys())}")
             got_sha1 = m.pax_headers.get("APK-TOOLS.checksum.SHA1")
             if got_sha1 != hashlib.sha1(m.linkname.encode("utf-8")).hexdigest():
                 raise SystemExit(f"APK missing/mismatched PAX SHA1 for symlink {norm}")

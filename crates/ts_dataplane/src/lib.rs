@@ -1772,6 +1772,9 @@ pub struct DataPlane {
     pub or_out: or::outbound::Router,
     /// Outbound underlay router.
     pub ur_out: ur::outbound::Router,
+    /// Fallback underlay transport per peer (e.g. DERP) used to duplicate timer-retried WireGuard
+    /// handshake initiations when direct UDP is stalled/flooded (`post-44e71b3`).
+    pub fallback_ur_out: HashMap<PeerId, UnderlayTransportId>,
 
     /// Inbound source filter.
     pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
@@ -1853,6 +1856,7 @@ impl DataPlane {
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
             ur_out: Default::default(),
+            fallback_ur_out: HashMap::new(),
             src_filter_in: Default::default(),
             src_filter_out: None,
             or_in: Default::default(),
@@ -2288,7 +2292,24 @@ impl DataPlane {
                 }
             }
         }
-        let to_peers = self.ur_out.route(to_peers);
+        let mut fb_handshakes: Vec<((UnderlayTransportId, PeerId), PacketMut)> = Vec::new();
+        if !self.fallback_ur_out.is_empty() {
+            for (&peer_id, pkts) in &to_peers {
+                if let Some(&fb_tid) = self.fallback_ur_out.get(&peer_id)
+                    && self.ur_out.table.get(&peer_id) != Some(&fb_tid)
+                {
+                    for pkt in pkts {
+                        if pkt.len() == 148 && pkt[..4] == [1, 0, 0, 0] {
+                            fb_handshakes.push(((fb_tid, peer_id), pkt.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut to_peers = self.ur_out.route(to_peers);
+        for (key, pkt) in fb_handshakes {
+            to_peers.entry(key).or_default().push(pkt);
+        }
 
         self.sync_wg_next_event();
 

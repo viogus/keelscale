@@ -2362,3 +2362,68 @@ async fn post_35f8b10_commit_clears_disco_and_identity_checked_map_response() {
     super::state_helpers::commit_cand_onto_live(&mut live, cand);
     assert_eq!(live.disco_key, None);
 }
+
+#[test]
+fn post_44e71b3_dynamic_node_without_hostinfo_does_not_claim_auto_approve_routes() {
+    let tmp = TempControlDir::new("post-44e71b3-dyn-no-hi");
+    let bk_secret = "kctl-post44e71b3-dyn-no-hi-secret";
+    let manifest_json = format!(
+        r#"{{
+  "domain": "post44e71b3.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:rtr": ["ops@example.com"]}},
+  "bootstrap_keys": [{{
+    "key_sha256": "{}",
+    "tags": ["tag:rtr"],
+    "auto_approve_routes": ["10.77.0.0/24", "0.0.0.0/0"]
+  }}],
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        sha256_hex(bk_secret)
+    );
+    let state_path = tmp.path().join("state.json");
+    let manifest = TailnetManifest::parse_and_validate(&manifest_json).expect("valid manifest");
+    let state = super::state::ControlState::new_with_state_file(
+        manifest.clone(),
+        None,
+        Some(state_path.clone()),
+    )
+    .unwrap();
+    let node_a = NodeState::generate();
+    let (reg, _) = state.handle_register(
+        node_a.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_a.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: bk_secret.to_string(),
+            }),
+            hostinfo: None,
+            ..Default::default()
+        },
+    );
+    assert!(reg.machine_authorized);
+    {
+        let inner = state.lock_inner();
+        let nid = inner.key_to_id[&node_a.node_keys.public];
+        let rec = &inner.nodes[&nid];
+        assert!(!rec.is_static);
+        assert!(!rec.has_reported_hostinfo);
+        assert!(
+            rec.candidate_approved_routes(&inner.manifest).is_empty(),
+            "dynamic node with hostinfo=None must not fabricate auto_approve_routes"
+        );
+        assert!(inner.primary_owners.is_empty());
+    }
+    // Restart with empty persisted advertised_routes must keep routes empty.
+    let reloaded =
+        super::state::ControlState::new_with_state_file(manifest, None, Some(state_path)).unwrap();
+    let inner = reloaded.lock_inner();
+    let nid = inner.key_to_id[&node_a.node_keys.public];
+    assert!(
+        inner.nodes[&nid]
+            .candidate_approved_routes(&inner.manifest)
+            .is_empty()
+    );
+    assert!(inner.primary_owners.is_empty());
+}

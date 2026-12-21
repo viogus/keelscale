@@ -866,6 +866,28 @@ pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
 }
 
 impl FreeBsdHostNet {
+    fn has_blackhole_or_stuck_exit_killswitch(&mut self) -> bool {
+        let if_name = self.if_name.clone();
+        if self.adopt_existing_blackhole_routes(&if_name).is_err() {
+            return true;
+        }
+        self.installed_routes_v4
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Blackhole)
+            || self
+                .installed_routes_v6
+                .iter()
+                .any(|r| r.net.prefix_len() <= 1 && r.target == RouteTarget::Blackhole)
+            || self
+                .pending_rm_v4
+                .iter()
+                .any(|(_, r)| r.net.prefix_len() <= 1)
+            || self
+                .pending_rm_v6
+                .iter()
+                .any(|(_, r)| r.net.prefix_len() <= 1)
+    }
+
     fn restore_addresses_on_error(
         &mut self,
         if_name: &str,
@@ -1449,7 +1471,7 @@ impl HostNet for FreeBsdHostNet {
             !dns.nameservers.is_empty() && (dns.exit_global_dns || !search_domains.is_empty());
 
         if !wants_dns {
-            if self.has_active_exit_killswitch() {
+            if self.has_blackhole_or_stuck_exit_killswitch() {
                 return Err(HostNetError::Dns(
                     "refusing to clear openresolv DNS while exit-node kill-switch is active".into(),
                 ));
@@ -2256,6 +2278,33 @@ mod tests {
         assert!(
             err.to_string().contains("exit-node kill-switch"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn post_44e71b3_apply_dns_empty_allows_live_interface_exit_route_clear() {
+        let mut host = FreeBsdHostNet::new();
+        host.installed_routes_v4.push(TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Interface,
+        });
+        assert!(
+            !host.has_blackhole_or_stuck_exit_killswitch(),
+            "live interface-routed exit default must not block DNS clearing"
+        );
+        assert!(
+            host.has_active_exit_killswitch(),
+            "teardown still treats live interface-routed exit default as active"
+        );
+        assert!(
+            host.apply_dns(&HostDns {
+                if_name: "keel0".to_owned(),
+                nameservers: vec![],
+                match_domains: vec![],
+                route_only_domains: vec![],
+                exit_global_dns: false,
+            })
+            .is_ok()
         );
     }
 }

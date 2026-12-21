@@ -15,12 +15,22 @@ fn decode_with_policy(
     allow_unknown: bool,
     required_type: Option<FrameType>,
     consecutive_unknown: &mut usize,
+    unknown_frame_debt: &mut usize,
+    unknown_byte_debt: &mut usize,
+    max_unknown_byte_debt: usize,
+    pending_skipped: Option<(&mut usize, &mut usize)>,
 ) -> Result<Option<OwnedFrame>, std::io::Error> {
     // Loop so an UNKNOWN frame type is skipped (Go `derp_client.go` `recvTimeout` `default:
     // continue`) and the next frame is then attempted in the same call, rather than tearing down
     // the connection. DERP is forward-extensible — a newer peer may emit frame types this enum
     // does not list — so established sessions tolerate (skip) them within `max_body_len`.
     const MAX_CONSECUTIVE_UNKNOWN_FRAMES: usize = 16;
+    const MAX_UNKNOWN_FRAME_DEBT: usize = 64;
+    let (mut dummy_f, mut dummy_b) = (0usize, 0usize);
+    let (pend_frames, pend_bytes) = match pending_skipped {
+        Some(p) => p,
+        None => (&mut dummy_f, &mut dummy_b),
+    };
     loop {
         if src.len() < Header::LEN_BYTES {
             return Ok(None);
@@ -81,6 +91,17 @@ fn decode_with_policy(
                         "too many consecutive unknown DERP frames",
                     ));
                 }
+                *unknown_frame_debt = unknown_frame_debt.saturating_add(1);
+                *unknown_byte_debt = unknown_byte_debt.saturating_add(full_packet_len);
+                if *unknown_frame_debt > MAX_UNKNOWN_FRAME_DEBT
+                    || *unknown_byte_debt > max_unknown_byte_debt
+                {
+                    return Err(std::io::Error::other(
+                        "DERP unknown-frame session budget exceeded",
+                    ));
+                }
+                *pend_frames = pend_frames.saturating_add(1);
+                *pend_bytes = pend_bytes.saturating_add(full_packet_len);
                 tracing::trace!(frame_type = t, body_len, "skipping unknown DERP frame type");
                 src.advance(full_packet_len);
                 continue;
@@ -92,6 +113,8 @@ fn decode_with_policy(
         src.advance(header_len);
         let raw_body = src.split_to(body_len).freeze();
         *consecutive_unknown = 0;
+        *unknown_frame_debt = unknown_frame_debt.saturating_sub(1);
+        *unknown_byte_debt = unknown_byte_debt.saturating_sub(1024);
 
         return Ok(Some(OwnedFrame { header, raw_body }));
     }
@@ -102,12 +125,16 @@ fn decode_with_policy(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Codec {
     consecutive_unknown: usize,
+    unknown_frame_debt: usize,
+    unknown_byte_debt: usize,
 }
 
 /// Unit-style constructor constant preserving existing `let mut codec = Codec;` call sites.
 #[allow(non_upper_case_globals)]
 pub const Codec: Codec = Codec {
     consecutive_unknown: 0,
+    unknown_frame_debt: 0,
+    unknown_byte_debt: 0,
 };
 
 /// Server-side DERP frame codec with strict pre-auth and established-session bounds.
@@ -120,6 +147,10 @@ pub struct ServerCodec {
     max_body_len: usize,
     pre_auth: bool,
     consecutive_unknown: usize,
+    unknown_frame_debt: usize,
+    unknown_byte_debt: usize,
+    pending_skipped_frames: usize,
+    pending_skipped_bytes: usize,
 }
 
 impl ServerCodec {
@@ -134,6 +165,10 @@ impl ServerCodec {
             max_body_len: bounded,
             pre_auth: true,
             consecutive_unknown: 0,
+            unknown_frame_debt: 0,
+            unknown_byte_debt: 0,
+            pending_skipped_frames: 0,
+            pending_skipped_bytes: 0,
         }
     }
 
@@ -142,6 +177,18 @@ impl ServerCodec {
         self.pre_auth = false;
         self.max_body_len = crate::frame::MAX_PACKET_SIZE;
         self.consecutive_unknown = 0;
+        self.unknown_frame_debt = 0;
+        self.unknown_byte_debt = 0;
+        self.pending_skipped_frames = 0;
+        self.pending_skipped_bytes = 0;
+    }
+
+    /// Take skipped unknown-frame counts and wire bytes accumulated since the previous call.
+    pub fn take_skipped_unknown(&mut self) -> (usize, usize) {
+        (
+            std::mem::take(&mut self.pending_skipped_frames),
+            std::mem::take(&mut self.pending_skipped_bytes),
+        )
     }
 }
 
@@ -202,6 +249,10 @@ impl tokio_util::codec::Decoder for Codec {
             true,
             None,
             &mut self.consecutive_unknown,
+            &mut self.unknown_frame_debt,
+            &mut self.unknown_byte_debt,
+            2 * 1024 * 1024,
+            None,
         )
     }
 }
@@ -238,6 +289,13 @@ impl tokio_util::codec::Decoder for ServerCodec {
                 false,
                 Some(FrameType::ClientInfo),
                 &mut self.consecutive_unknown,
+                &mut self.unknown_frame_debt,
+                &mut self.unknown_byte_debt,
+                256 * 1024,
+                Some((
+                    &mut self.pending_skipped_frames,
+                    &mut self.pending_skipped_bytes,
+                )),
             )
         } else {
             decode_with_policy(
@@ -246,6 +304,13 @@ impl tokio_util::codec::Decoder for ServerCodec {
                 true,
                 None,
                 &mut self.consecutive_unknown,
+                &mut self.unknown_frame_debt,
+                &mut self.unknown_byte_debt,
+                256 * 1024,
+                Some((
+                    &mut self.pending_skipped_frames,
+                    &mut self.pending_skipped_bytes,
+                )),
             )
         }
     }
@@ -503,5 +568,32 @@ mod tests {
         let mut seventeenth = BytesMut::new();
         put_frame(&mut seventeenth, 0x7f, &[0x11; 4]);
         assert!(sc.decode(&mut seventeenth).is_err());
+    }
+
+    #[test]
+    fn post_44e71b3_interleaved_unknown_frames_exceed_session_debt() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut sc = super::ServerCodec::pre_auth(4152);
+        sc.enter_established();
+        let mut rejected = false;
+        for _ in 0..8 {
+            let mut batch = BytesMut::new();
+            for _ in 0..16 {
+                put_frame(&mut batch, 0x7f, &[0xaa; 4]);
+            }
+            put_frame(&mut batch, FrameType::Ping as u8, &[0x22; 8]);
+            if sc.decode(&mut batch).is_err() {
+                rejected = true;
+                break;
+            }
+            let (frames, bytes) = sc.take_skipped_unknown();
+            assert_eq!(frames, 16);
+            assert_eq!(bytes, 16 * 9);
+        }
+        assert!(
+            rejected,
+            "interleaved unknown frames must exceed session debt"
+        );
     }
 }

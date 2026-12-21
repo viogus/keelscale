@@ -376,6 +376,20 @@ impl ControlClock {
         self.anchor_local_trusted
     }
 
+    pub(crate) fn is_local_trusted_at(
+        &self,
+        local_now: chrono::DateTime<chrono::Utc>,
+        mono_now: Instant,
+        boot_now: Option<Duration>,
+    ) -> bool {
+        let eff_local = self.effective_local_now_with_boottime(local_now, mono_now, boot_now);
+        let epoch_plus_year = ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
+        eff_local >= epoch_plus_year
+            && self
+                .min_raw_floor
+                .is_none_or(|f| eff_local + chrono::TimeDelta::days(30) >= f)
+    }
+
     pub(crate) fn now_utc(
         &self,
         mono_now: Instant,
@@ -498,7 +512,12 @@ pub(crate) fn self_node_key_expired_latched(
     }
     let control_now = control_clock.now_utc(mono_now, fallback_local);
     let clock_usable = control_now >= ts_control::flag_expired_peers_epoch();
-    let trusted_now = control_clock.anchor_local_trusted;
+    let trusted_now = control_clock.anchor_local_trusted
+        || control_clock.is_local_trusted_at(
+            fallback_local,
+            mono_now,
+            ts_control::monotonic_boottime(),
+        );
     if clock_usable
         && let Some(exp) = node.node_key_expiry
         && exp <= control_now
@@ -510,7 +529,7 @@ pub(crate) fn self_node_key_expired_latched(
         && latched_key == node.node_key
     {
         let recovered_from_untrusted = !latched_trusted
-            && trusted_now
+            && control_clock.anchor_local_trusted
             && clock_usable
             && node.node_key_expiry.is_some_and(|exp| exp > control_now);
         let extended = recovered_from_untrusted
@@ -528,7 +547,9 @@ pub(crate) fn self_node_key_expired_latched(
         }
     }
     if *boot_expired_key == Some(node.node_key) {
-        if (clock_usable && node.node_key_expiry.is_some_and(|exp| exp > control_now))
+        if (trusted_now
+            && clock_usable
+            && node.node_key_expiry.is_some_and(|exp| exp > control_now))
             || expiry_cleared_by_control
         {
             *boot_expired_key = None;

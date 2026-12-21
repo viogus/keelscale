@@ -2237,6 +2237,10 @@ impl Endpoint {
         self.state.ids.get_by_nodekey(&key)
     }
 
+    pub fn peer_id_by_cofactor(&self, cid: &[u8; 32]) -> Option<PeerId> {
+        self.state.ids.get_by_cofactor(cid)
+    }
+
     /// Number of session ids currently allocated in the id map. Used by tests to assert there are
     /// no leaked or double-counted session ids after a handshake settles or a peer is torn down.
     #[cfg(test)]

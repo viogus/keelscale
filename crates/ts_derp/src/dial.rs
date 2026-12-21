@@ -281,6 +281,9 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+            let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+            let is_benchmarking = oct[0] == 198 && (oct[1] & 0xfe) == 18;
+            let is_6to4_relay = oct[0] == 192 && oct[1] == 88 && oct[2] == 99;
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
             let is_wireserver = oct == [168, 63, 129, 16];
             if v4.is_unspecified()
@@ -288,6 +291,9 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || is_this_or_reserved
+                || is_ietf_proto
+                || is_benchmarking
+                || is_6to4_relay
                 || is_cgnat
                 || is_wireserver
             {
@@ -299,18 +305,25 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
             true
         }
         IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return host_is_loopback;
+            }
             let seg = v6.segments();
+            let is_global_or_ula = (seg[0] & 0xe000) == 0x2000 || v6.is_unique_local();
             let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
             let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
             let is_6to4 = seg[0] == 0x2002;
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_bmwg_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
+            let is_orchid_v6 = seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1]);
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_aws_imds_v6 = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if v6.is_unspecified()
+            !(!is_global_or_ula
+                || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
                 || is_site_local
@@ -319,16 +332,11 @@ pub fn is_permitted_derp_dial_ip_with_loopback(
                 || is_siit
                 || is_6to4
                 || is_teredo
+                || is_bmwg_v6
+                || is_orchid_v6
                 || is_discard
                 || is_ts_ula
-                || is_aws_imds_v6
-            {
-                return false;
-            }
-            if v6.is_loopback() {
-                return host_is_loopback;
-            }
-            true
+                || is_aws_imds_v6)
         }
     }
 }

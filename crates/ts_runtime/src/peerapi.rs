@@ -447,8 +447,10 @@ fn is_self_address(view: &DnsView, addr: std::net::IpAddr) -> bool {
         return false;
     }
     view.self_node.as_ref().is_some_and(|n| {
-        std::net::IpAddr::from(n.tailnet_address.ipv4.addr()) == addr
-            || std::net::IpAddr::from(n.tailnet_address.ipv6.addr()) == addr
+        !n.expired
+            && !n.unsigned_peer_api_only
+            && (std::net::IpAddr::from(n.tailnet_address.ipv4.addr()) == addr
+                || std::net::IpAddr::from(n.tailnet_address.ipv6.addr()) == addr)
     })
 }
 

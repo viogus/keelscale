@@ -719,3 +719,32 @@ fn post_35f8b10_cleanup_state_dir_lock_refuses_while_daemon_holds_lock() {
     );
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[cfg(unix)]
+#[test]
+fn post_44e71b3_try_lock_existing_state_dir_rejects_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "keel-state-fifo-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fifo = dir.join(".keelscaled.lock");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: valid NUL-terminated path in our private temp dir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let err = crate::state::try_lock_existing_state_dir(&dir)
+        .err()
+        .expect("FIFO lock file must be rejected without blocking");
+    assert!(err.contains("non-regular"), "got: {err}");
+    drop(std::fs::remove_dir_all(&dir));
+}

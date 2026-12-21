@@ -1086,10 +1086,7 @@ impl ControlState {
                     .disco_key
                     .is_some_and(|dk| disco_key_cofactor_conflicts(&guard.nodes, dk, existing_id))
                 {
-                    cand.disco_key = guard
-                        .nodes
-                        .get(&existing_id)
-                        .and_then(|live| live.disco_key);
+                    cand.disco_key = None;
                     post_mutated = true;
                 }
                 if !cand.is_static {

@@ -531,6 +531,18 @@ impl DataPlane {
         overlay_out: ts_bart::Table<crate::or::outbound::RouteAction>,
         underlay_out: HashMap<PeerId, UnderlayTransportId>,
     ) {
+        self.apply_peer_routes_with_fallback(overlay_out, underlay_out, HashMap::new())
+            .await;
+    }
+
+    /// Variant of [`Self::apply_peer_routes`] also installing fallback underlay transports (e.g.
+    /// DERP) used to duplicate timer-retried WireGuard handshake initiations (`post-44e71b3`).
+    pub async fn apply_peer_routes_with_fallback(
+        &self,
+        overlay_out: ts_bart::Table<crate::or::outbound::RouteAction>,
+        underlay_out: HashMap<PeerId, UnderlayTransportId>,
+        fallback_underlay_out: HashMap<PeerId, UnderlayTransportId>,
+    ) {
         let mut core = self.core_state.lock().await;
         let changed_peers: Vec<PeerId> = underlay_out
             .iter()
@@ -542,6 +554,7 @@ impl DataPlane {
 
         core.sync.or_out.swap(overlay_out);
         core.sync.ur_out.table = underlay_out;
+        core.sync.fallback_ur_out = fallback_underlay_out;
 
         let mut notify_waiters = false;
         if !changed_peers.is_empty() {

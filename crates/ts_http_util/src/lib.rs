@@ -346,6 +346,7 @@ fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
                 }
                 core::net::IpAddr::V6(v6) => {
                     let segs = v6.segments();
+                    let is_global_or_ula = (segs[0] & 0xe000) == 0x2000 || v6.is_unique_local();
                     let is_nat64 = (segs[0] == 0x0064
                         && segs[1] == 0xff9b
                         && segs[2] == 0
@@ -360,11 +361,16 @@ fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
                     let is_discard =
                         segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
                     let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+                    let is_bmwg_v6 = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
+                    let is_orchid_v6 = segs[0] == 0x2001 && (0x0010..=0x003f).contains(&segs[1]);
+                    let is_doc_v6 = (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0);
                     let is_6to4 = segs[0] == 0x2002;
                     let is_ts_ula = segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
                     let is_ec2_dns =
                         v6 == core::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-                    !v6.is_unspecified()
+                    is_global_or_ula
+                        && !v6.is_unspecified()
                         && !v6.is_loopback()
                         && !v6.is_multicast()
                         && !v6.is_unicast_link_local()
@@ -374,6 +380,9 @@ fn parse_resolv_nameservers(raw: &str) -> Vec<core::net::IpAddr> {
                         && !is_site_local
                         && !is_discard
                         && !is_teredo
+                        && !is_bmwg_v6
+                        && !is_orchid_v6
+                        && !is_doc_v6
                         && !is_6to4
                         && !is_ts_ula
                         && !is_ec2_dns
@@ -1003,6 +1012,7 @@ pub(crate) fn is_usable_bootstrap_target_v4(ip: core::net::Ipv4Addr) -> bool {
     let oct = ip.octets();
     let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
     let is_benchmarking = oct[0] == 198 && (oct[1] & 0xfe) == 18;
+    let is_6to4_relay = oct[0] == 192 && oct[1] == 88 && oct[2] == 99;
     oct[0] != 0
         && oct[0] < 240
         && !ip.is_unspecified()
@@ -1012,6 +1022,7 @@ pub(crate) fn is_usable_bootstrap_target_v4(ip: core::net::Ipv4Addr) -> bool {
         && !ip.is_broadcast()
         && !is_ietf_proto
         && !is_benchmarking
+        && !is_6to4_relay
         && ip != core::net::Ipv4Addr::new(100, 100, 100, 100)
         && ip != core::net::Ipv4Addr::new(100, 100, 100, 200)
         && ip != core::net::Ipv4Addr::new(100, 100, 2, 136)
@@ -1030,6 +1041,7 @@ pub fn is_public_bootstrap_ns_v4(ip: core::net::Ipv4Addr) -> bool {
     let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
     let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
     let is_benchmarking = oct[0] == 198 && (oct[1] & 0xfe) == 18;
+    let is_6to4_relay = oct[0] == 192 && oct[1] == 88 && oct[2] == 99;
     !ip.is_unspecified()
         && !ip.is_loopback()
         && !ip.is_private()
@@ -1040,6 +1052,7 @@ pub fn is_public_bootstrap_ns_v4(ip: core::net::Ipv4Addr) -> bool {
         && !is_this_or_reserved
         && !is_ietf_proto
         && !is_benchmarking
+        && !is_6to4_relay
         && ip != core::net::Ipv4Addr::new(168, 63, 129, 16)
         && ip != core::net::Ipv4Addr::new(100, 100, 100, 200)
 }

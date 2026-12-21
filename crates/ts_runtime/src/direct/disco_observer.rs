@@ -30,22 +30,30 @@ use crate::{Env, peer_tracker::PeerDb};
 pub struct DiscoKeyObserved {
     /// The peer the frame was attributed to.
     pub peer: PeerId,
-    /// The sender disco key the frame was sealed under — the peer's currently-inactive key.
+    /// The sender disco key the frame was sealed under — the peer's currently-inactive or
+    /// previously-unverified TSMP key.
     pub key: DiscoPublicKey,
+    /// Whether the inbound disco frame was authenticated against the peer's `NodePublicKey`
+    /// (`Ping` or DERP `CallMeMaybe*`), rather than an unauthenticated `Pong`.
+    pub node_key_authenticated: bool,
 }
 
 const MAX_OBSERVED_DISCO_KEY_PEERS: usize = 1024;
 
 struct ObservedDiscoQueue {
     order: VecDeque<PeerId>,
-    latest: HashMap<PeerId, DiscoPublicKey>,
+    latest: HashMap<PeerId, (DiscoPublicKey, bool)>,
 }
 
 impl ObservedDiscoQueue {
     fn pop_next(&mut self) -> Option<DiscoKeyObserved> {
         let peer = self.order.pop_front()?;
-        let key = self.latest.remove(&peer)?;
-        Some(DiscoKeyObserved { peer, key })
+        let (key, node_key_authenticated) = self.latest.remove(&peer)?;
+        Some(DiscoKeyObserved {
+            peer,
+            key,
+            node_key_authenticated,
+        })
     }
 }
 
@@ -71,18 +79,24 @@ impl DiscoKeyObserver {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if st.latest.get(&msg.peer) == Some(&msg.key) {
-                false
-            } else {
-                if !st.latest.contains_key(&msg.peer) {
-                    if st.order.len() >= MAX_OBSERVED_DISCO_KEY_PEERS
-                        && let Some(evicted) = st.order.pop_front()
-                    {
-                        st.latest.remove(&evicted);
-                    }
-                    st.order.push_back(msg.peer);
+            if let Some(entry) = st.latest.get_mut(&msg.peer) {
+                if entry.0 == msg.key {
+                    let upgraded = !entry.1 && msg.node_key_authenticated;
+                    entry.1 |= msg.node_key_authenticated;
+                    upgraded
+                } else {
+                    *entry = (msg.key, msg.node_key_authenticated);
+                    true
                 }
-                st.latest.insert(msg.peer, msg.key);
+            } else {
+                if st.order.len() >= MAX_OBSERVED_DISCO_KEY_PEERS
+                    && let Some(evicted) = st.order.pop_front()
+                {
+                    st.latest.remove(&evicted);
+                }
+                st.order.push_back(msg.peer);
+                st.latest
+                    .insert(msg.peer, (msg.key, msg.node_key_authenticated));
                 true
             }
         };
@@ -183,8 +197,14 @@ pub(super) fn disco_key_rotations(
 
     current
         .peers()
-        .values()
-        .filter_map(|node| {
+        .iter()
+        .filter_map(|(peer_id, node)| {
+            if node.expired
+                || node.unsigned_peer_api_only
+                || current.has(&node.node_key) != Some(*peer_id)
+            {
+                return None;
+            }
             let current_key = node.disco_key?;
             let (_, was) = previous.get(&node.node_key)?;
             let previous_key = was.disco_key?;

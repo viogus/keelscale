@@ -465,6 +465,8 @@ pub(crate) fn collect_relay_server_candidates(
             && !n.unsigned_peer_api_only
             && n.online != Some(false)
             && n.in_local_tailnet(local_tn)
+            && n.cap.is_relay_capable()
+            && n.disco_key.is_some()
             && n.is_peer_relay()
             && has_relay_cap(n)
     });

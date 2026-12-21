@@ -1308,3 +1308,66 @@ fn post_35f8b10_expiry_never_evicts_wire_expired_and_is_effectively_expired_read
     );
     drop(em_unusable.flag_expired_peer(&p_tor, pre_epoch));
 }
+
+#[test]
+fn post_44e71b3_saturated_wire_expired_still_latches_local_key_and_compacts_occupied() {
+    use super::{MAX_PREVIOUSLY_EXPIRED_PEERS, PristinePeer};
+    let mut em = ExpiryManager::new();
+    let local_2026 = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+        .unwrap()
+        .to_utc();
+    let mono = std::time::Instant::now();
+    em.on_control_time_at(local_2026, local_2026, mono);
+    for i in 0..MAX_PREVIOUSLY_EXPIRED_PEERS {
+        let mut b = [(i as u8) | 1; 32];
+        b[1] = (i >> 8) as u8;
+        b[2] = (i >> 16) as u8;
+        b[31] &= 0x7f;
+        em.previously_expired.insert(
+            StableId(format!("wire-sat-{i}")),
+            PristinePeer {
+                node_key: NodePublicKey::from(b),
+                underlay_addresses: Vec::new(),
+                derp_region: None,
+                expired_at_expiry: None,
+                wire_expired: true,
+                key_cofactor_id: None,
+                pristine_gen: 0,
+            },
+        );
+    }
+    let mut victim = test_node();
+    victim.stable_id = StableId("victim-local".to_string());
+    victim.node_key = ts_keys::NodePrivateKey::random().public_key();
+    victim.expired = false;
+    victim.node_key_expiry = Some(local_2026 - TimeDelta::seconds(10));
+    let cid = ts_keys::x25519_cofactor_id(&victim.node_key.to_bytes()).unwrap();
+    let flagged = em
+        .flag_expired_peer(&victim, local_2026)
+        .expect("must flag victim");
+    assert!(flagged.first_transition);
+    assert!(
+        em.local_expired_keys.contains_key(&cid),
+        "local_expired_keys must latch even when previously_expired is saturated with wire_expired"
+    );
+    // Clearing expiry must still keep the victim expired via `local_expired_keys`.
+    victim.node_key_expiry = None;
+    assert!(em.flag_expired_peer(&victim, local_2026).is_some());
+
+    // Occupied rotations must compact `non_wire_pristine_order`.
+    let mut em2 = ExpiryManager::new();
+    em2.on_control_time_at(local_2026, local_2026, mono);
+    let mut p = test_node();
+    p.stable_id = StableId("rot".to_string());
+    p.expired = false;
+    p.node_key_expiry = Some(local_2026 - TimeDelta::seconds(10));
+    for i in 0..8usize {
+        let mut b = [0x21u8; 32];
+        b[0] = (i as u8) | 1;
+        b[1] = (i as u8).wrapping_mul(17);
+        b[31] &= 0x7f;
+        p.node_key = NodePublicKey::from(b);
+        drop(em2.flag_expired_peer(&p, local_2026));
+    }
+    assert!(em2.non_wire_pristine_order.len() <= MAX_PREVIOUSLY_EXPIRED_PEERS * 2);
+}

@@ -739,18 +739,25 @@ pub(super) fn is_valid_upstream_v4(addr: SocketAddr, self_v4: Option<Ipv4Addr>) 
     const AWS_VPC_DNS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 253);
     const AZURE_WIRESERVER_V4: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
     const ALIYUN_IMDS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+    const ALIYUN_DNS_1: Ipv4Addr = Ipv4Addr::new(100, 100, 2, 136);
+    const ALIYUN_DNS_2: Ipv4Addr = Ipv4Addr::new(100, 100, 2, 138);
     let SocketAddr::V4(v4) = addr else {
         return false;
     };
     let ip = *v4.ip();
     let oct = ip.octets();
     let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+    let is_disallowed_special = (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99)
+        || ((ip == ALIYUN_DNS_1 || ip == ALIYUN_DNS_2) && v4.port() != 53);
     let is_disallowed_link_local = ip.is_link_local() && !(ip == AWS_VPC_DNS_V4 && v4.port() == 53);
     ip != MAGIC_DNS_IP
         && v4.port() != 0
         && !ip.is_loopback()
         && !ip.is_unspecified()
         && !is_disallowed_link_local
+        && !is_disallowed_special
         && !ip.is_multicast()
         && !ip.is_broadcast()
         && !is_this_or_reserved

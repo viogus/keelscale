@@ -880,9 +880,10 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         tracing::trace!("applying peer route update");
 
         self.dataplane
-            .apply_peer_routes(
+            .apply_peer_routes_with_fallback(
                 msg.inner.overlay_out_routes.clone(),
                 msg.inner.underlay_routes.clone(),
+                msg.inner.fallback_underlay_routes.clone(),
             )
             .await;
     }
@@ -1132,8 +1133,15 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
 
+            let local_tn = msg.peers.local_tailnet();
             let mut sorted_upserts: Vec<PeerId> = msg.upserts.iter().copied().collect();
-            sorted_upserts.sort_by_key(|p| p.0);
+            sorted_upserts.sort_by_key(|p| {
+                let is_foreign = !msg
+                    .peers
+                    .get(p)
+                    .is_some_and(|(_, n)| n.in_local_tailnet(local_tn));
+                (is_foreign, p.0)
+            });
 
             // Pass 1: remove expired, unsigned, invalid, non-owner, or key-changed peers before
             // installing any live peers so swapped node keys never collide transiently.
@@ -1143,8 +1151,10 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     wg.remove_peer(ts_id);
                     continue;
                 };
+                let is_nk_owner = msg.peers.has(&node.node_key) == Some(upsert);
                 let key_bytes = node.node_key.to_bytes();
-                let invalid = node.expired
+                let invalid = !is_nk_owner
+                    || node.expired
                     || node.unsigned_peer_api_only
                     || !ts_keys::is_canonical_x25519_public(&key_bytes)
                     || !ts_keys::is_contributory_x25519_public(&key_bytes);
@@ -1163,6 +1173,31 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     );
                     continue;
                 };
+                if msg.peers.has(&node.node_key) != Some(upsert) {
+                    continue;
+                }
+                if let Some(cid) = ts_keys::x25519_cofactor_id(&node.node_key.to_bytes())
+                    && let Some(cof_owner) = wg.peer_id_by_cofactor(&cid)
+                    && cof_owner != ts_tunnel::PeerId(upsert.0)
+                {
+                    let owner_pid = PeerId(cof_owner.0);
+                    let evict_existing = match msg.peers.get(&owner_pid) {
+                        None => true,
+                        Some((_, onode)) => {
+                            onode.expired
+                                || onode.unsigned_peer_api_only
+                                || msg.peers.has(&onode.node_key) != Some(owner_pid)
+                                || (node.in_local_tailnet(local_tn)
+                                    && !onode.in_local_tailnet(local_tn))
+                        }
+                    };
+                    if evict_existing {
+                        wg.remove_peer(cof_owner);
+                    } else {
+                        wg.remove_peer(ts_tunnel::PeerId(upsert.0));
+                        continue;
+                    }
+                }
 
                 apply_tunnel_peer(wg, upsert, node, self.persistent_keepalive_interval);
             }

@@ -52,10 +52,20 @@ impl SourceFilterUpdater {
             state_update.peers.local_tailnet(),
         );
 
-        for (id, node) in state_update.peers.peers() {
-            if node.expired || node.unsigned_peer_api_only {
-                continue;
-            }
+        let local_tn = state_update.peers.local_tailnet();
+        let mut ordered_peers: Vec<(&PeerId, &ts_control::Node)> = state_update
+            .peers
+            .peers()
+            .iter()
+            .filter(|(id, n)| {
+                !n.expired
+                    && !n.unsigned_peer_api_only
+                    && state_update.peers.has(&n.node_key) == Some(**id)
+            })
+            .collect();
+        ordered_peers.sort_by_key(|(_, n)| (n.in_local_tailnet(local_tn), n.stable_id.0.as_str()));
+
+        for (id, node) in ordered_peers {
             if !node.cap_map.is_empty() {
                 let caps: Arc<[String]> = node.cap_map.keys().cloned().collect::<Vec<_>>().into();
                 for addr_net in &node.addresses {
@@ -105,6 +115,10 @@ impl SourceFilterUpdater {
                 }
                 // Same forbidden-prefix gate as the outbound table in `route_updater.rs`.
                 if ts_control::is_forbidden_non_exit_prefix(route) {
+                    continue;
+                }
+                if node.is_self_address(route) && state_update.peers.has(&route.addr()) != Some(*id)
+                {
                     continue;
                 }
                 src_filter.insert(route.to_owned(), *id);

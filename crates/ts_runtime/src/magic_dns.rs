@@ -363,22 +363,18 @@ impl DnsView {
         if ip.is_unspecified() {
             return None;
         }
-        if let Some(node) = self
-            .peers
+        if let Some(me) = self.self_node.as_ref().filter(|n| {
+            !n.expired
+                && !n.unsigned_peer_api_only
+                && (IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
+                    || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip)
+        }) {
+            return Some(me.clone());
+        }
+        self.peers
             .as_ref()
             .and_then(|p| p.get(&ip).map(|(_, n)| n.clone()))
             .filter(|n| !n.expired && !n.unsigned_peer_api_only)
-        {
-            return Some(node);
-        }
-
-        self.self_node
-            .as_ref()
-            .filter(|n| {
-                IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
-                    || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
-            })
-            .cloned()
     }
 
     /// Decide how to resolve a non-overlay `name` against the split-DNS routes and recursive

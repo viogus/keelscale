@@ -214,7 +214,7 @@ impl NodeRecord {
             &self.static_approved_routes,
             &self.advertised_routes,
         );
-        if self.has_reported_hostinfo {
+        if self.has_reported_hostinfo || !self.is_static {
             approved
                 .into_iter()
                 .filter(|r| self.advertised_routes.contains(r))
@@ -823,7 +823,9 @@ pub(crate) fn remaining_dyn_route_budget_excl2(
     let used_by_others: usize = inner
         .nodes
         .values()
-        .filter(|n| !n.is_static && Some(n.id) != exclude_a && Some(n.id) != exclude_b)
+        .filter(|n| {
+            !n.is_static && !n.expired && Some(n.id) != exclude_a && Some(n.id) != exclude_b
+        })
         .map(|n| n.candidate_approved_routes(&inner.manifest).len())
         .sum();
     MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES
@@ -1018,6 +1020,9 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
         std::net::IpAddr::V4(v4) => {
             let oct = v4.octets();
             let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+            let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+            let is_benchmarking = oct[0] == 198 && (oct[1] & 0xfe) == 18;
+            let is_6to4_relay = oct[0] == 192 && oct[1] == 88 && oct[2] == 99;
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
             let is_azure_wireserver = oct == [168, 63, 129, 16];
             let in_custom_pool = manifest.raw.ipv4_pool.trunc().contains(&v4);
@@ -1027,18 +1032,24 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || is_this_or_reserved
+                || is_ietf_proto
+                || is_benchmarking
+                || is_6to4_relay
                 || is_cgnat
                 || is_azure_wireserver
                 || in_custom_pool)
         }
         std::net::IpAddr::V6(v6) => {
             let seg = v6.segments();
+            let is_global_or_ula = (seg[0] & 0xe000) == 0x2000 || v6.is_unique_local();
             let is_nat64 = (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
             let is_v4_compat = seg[..6] == [0, 0, 0, 0, 0, 0];
             let is_siit = seg[..6] == [0, 0, 0, 0, 0xffff, 0];
             let is_6to4 = seg[0] == 0x2002;
             let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_bmwg_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
+            let is_orchid_v6 = seg[0] == 0x2001 && (0x0010..=0x003f).contains(&seg[1]);
             let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_ts_ula = seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0;
@@ -1047,20 +1058,23 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
                 .raw
                 .ipv6_pool
                 .is_some_and(|p6| p6.trunc().contains(&v6));
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unicast_link_local()
-                || is_nat64
-                || is_v4_compat
-                || is_siit
-                || is_6to4
-                || is_teredo
-                || is_discard
-                || is_site_local
-                || is_ts_ula
-                || is_aws_imds_v6
-                || in_custom_pool)
+            is_global_or_ula
+                && !(v6.is_unspecified()
+                    || v6.is_loopback()
+                    || v6.is_multicast()
+                    || v6.is_unicast_link_local()
+                    || is_nat64
+                    || is_v4_compat
+                    || is_siit
+                    || is_6to4
+                    || is_teredo
+                    || is_bmwg_v6
+                    || is_orchid_v6
+                    || is_discard
+                    || is_site_local
+                    || is_ts_ula
+                    || is_aws_imds_v6
+                    || in_custom_pool)
         }
     }
 }

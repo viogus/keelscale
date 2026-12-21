@@ -264,7 +264,9 @@ impl ControlState {
             );
             dyn_rec.advertised_routes = clean_routes.clone();
             dyn_rec.hostinfo.routable_ips = clean_routes;
-            total_dyn_routes += dyn_rec.candidate_approved_routes(&next_arc).len();
+            if !dyn_rec.expired {
+                total_dyn_routes += dyn_rec.candidate_approved_routes(&next_arc).len();
+            }
             if used_names.contains(&dyn_rec.name) {
                 dyn_rec.name = unique_node_name(&dyn_rec.name, &used_names, dyn_rec.id);
             }

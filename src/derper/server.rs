@@ -865,7 +865,7 @@ impl ClientSet {
                 let (tx, _rx) = mpsc::channel(1);
                 (None, tx)
             });
-        self.route_packet_from_conn(src, src_open_ip, &src_ctrl, dst, data);
+        self.route_packet_from_conn(src, src_open_ip, &src_ctrl, dst, &data);
     }
 
     fn route_packet_from_conn(
@@ -874,12 +874,12 @@ impl ClientSet {
         src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
         src_ctrl_tx: &mpsc::Sender<ControlFrame>,
         dst: NodePublicKey,
-        data: Bytes,
+        data: &[u8],
     ) {
         if data.is_empty() {
             return;
         }
-        let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(&data);
+        let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(data);
         let now = std::time::Instant::now();
 
         let target = {
@@ -1061,7 +1061,7 @@ impl ClientSet {
             }
             drop(tx.try_send(OutboundPacket {
                 src,
-                data,
+                data: Bytes::copy_from_slice(data),
                 _slots: slots,
             }));
             return;
@@ -2222,6 +2222,7 @@ async fn run_derp_session(
     let mut ping_seq = 0u64;
     let mut last_preferred: Option<bool> = None;
     let mut ctrl_bucket = (64_000u64, std::time::Instant::now());
+    let mut conn_data_rate = (DERP_DATA_TX_BURST_BYTES, std::time::Instant::now());
 
     loop {
         let read_wait = async {
@@ -2288,6 +2289,23 @@ async fn run_derp_session(
 
         let f = owned.get();
         let now_ctrl = std::time::Instant::now();
+        let (skipped_frames, skipped_bytes) = fr.decoder_mut().take_skipped_unknown();
+        if skipped_frames > 0 {
+            let cost = (skipped_frames as u64).saturating_mul(1_000);
+            refill_disco_bucket_mt(&mut ctrl_bucket, 64_000, 16, now_ctrl);
+            refill_bucket(
+                &mut conn_data_rate,
+                DERP_DATA_TX_BURST_BYTES,
+                DERP_DATA_TX_BYTES_PER_SEC,
+                now_ctrl,
+            );
+            if ctrl_bucket.0 < cost || conn_data_rate.0 < skipped_bytes as u64 {
+                tracing::debug!(%client_key, conn_id, skipped_frames, skipped_bytes, "closing DERP session: unknown-frame budget exceeded");
+                break;
+            }
+            ctrl_bucket.0 -= cost;
+            conn_data_rate.0 -= skipped_bytes as u64;
+        }
         #[allow(deprecated)]
         match f.header.typ {
             FrameType::SendPacket => {
@@ -2299,9 +2317,25 @@ async fn run_derp_session(
                     continue;
                 }
                 if let Some((hdr, _)) = f.as_type::<SendPacket>() {
-                    // Detached exact-sized copy avoids pinning an oversized `BytesMut` slab
-                    // inside stalled receivers' queues.
-                    let payload = Bytes::copy_from_slice(&owned.raw_body[32..]);
+                    let raw_payload = &owned.raw_body[32..];
+                    if !(raw_payload.len() <= MAX_PRIORITY_DISCO_BYTES
+                        && is_disco_message(raw_payload))
+                    {
+                        let billed = (raw_payload.len() as u64)
+                            .saturating_add(DERP_DATA_MIN_FRAME_BYTES)
+                            .max(DERP_DATA_MIN_FRAME_BYTES);
+                        refill_bucket(
+                            &mut conn_data_rate,
+                            DERP_DATA_TX_BURST_BYTES,
+                            DERP_DATA_TX_BYTES_PER_SEC,
+                            now_ctrl,
+                        );
+                        if conn_data_rate.0 < billed {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            continue;
+                        }
+                        conn_data_rate.0 -= billed;
+                    }
                     let mut set = state
                         .clients
                         .lock()
@@ -2311,7 +2345,7 @@ async fn run_derp_session(
                         open_ip_bucket,
                         &ctrl_tx,
                         hdr.dest,
-                        payload,
+                        raw_payload,
                     );
                 }
             }

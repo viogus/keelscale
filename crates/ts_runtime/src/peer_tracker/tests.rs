@@ -442,7 +442,7 @@ mod tsmp_disco_key_tests {
         // Get into the state: the peer advertises, then sends disco under control's key anyway, so
         // control's key is active again with the TSMP key demoted but retained.
         assert!(tracker.learn_disco_key(peer, advertised));
-        assert!(tracker.observe_disco_key(peer, from_control));
+        assert!(tracker.observe_disco_key(peer, from_control, true));
         assert_eq!(
             effective_key(&tracker, peer),
             Some(from_control),
@@ -584,7 +584,7 @@ mod tsmp_disco_key_tests {
 
         // Disco arrives under control's key: accepted, and it becomes the active one.
         assert!(
-            tracker.observe_disco_key(peer, from_control),
+            tracker.observe_disco_key(peer, from_control, true),
             "receiving under the inactive key switches the active key"
         );
         assert_eq!(
@@ -608,12 +608,12 @@ mod tsmp_disco_key_tests {
         );
 
         assert!(
-            !tracker.observe_disco_key(peer, from_control),
+            !tracker.observe_disco_key(peer, from_control, true),
             "a second frame under the now-active key changes nothing (and forces no republish)"
         );
 
         // And it switches back: the peer resumes sending under the key it advertised.
-        assert!(tracker.observe_disco_key(peer, advertised));
+        assert!(tracker.observe_disco_key(peer, advertised, true));
         assert_eq!(effective_key(&tracker, peer), Some(advertised));
         assert_eq!(
             ingress_match(&tracker, from_control),
@@ -634,7 +634,7 @@ mod tsmp_disco_key_tests {
         assert!(tracker.learn_disco_key(peer, advertised));
 
         assert!(
-            !tracker.observe_disco_key(peer, third),
+            !tracker.observe_disco_key(peer, third, true),
             "a third key is refused: a peer must not move itself onto a key nobody told us about"
         );
         assert_eq!(
@@ -654,14 +654,14 @@ mod tsmp_disco_key_tests {
         );
 
         // An unknown peer: like a TSMP advertisement, this never creates one.
-        assert!(!tracker.observe_disco_key(PeerId(4242), from_control));
+        assert!(!tracker.observe_disco_key(PeerId(4242), from_control, true));
         assert_eq!(tracker.peer_db.peers().len(), 1);
 
         // A peer with no disco key from either source — Go returns false on `epDisco == nil`.
         let (mut bare, bare_peer) = tracker_with_control_peer(None);
         assert_eq!(effective_key(&bare, bare_peer), None, "precondition");
         assert!(
-            !bare.observe_disco_key(bare_peer, from_control),
+            !bare.observe_disco_key(bare_peer, from_control, true),
             "a peer with no known disco key has no slot for this key to match"
         );
         assert_eq!(effective_key(&bare, bare_peer), None);
@@ -707,7 +707,7 @@ mod tsmp_disco_key_tests {
             Some((peer, peer_db::DiscoKeyMatch::Active))
         );
         assert!(
-            !tracker.observe_disco_key(peer, from_control),
+            !tracker.observe_disco_key(peer, from_control, true),
             "and receiving under it is a no-op, not a switch"
         );
     }
@@ -2802,7 +2802,7 @@ async fn post_7f7a06a_control_disco_cannot_steal_live_tsmp_disco_key() {
     // A TSMP key verified via `observe_disco_key` on peer-a cannot be stolen by peer-d.
     let verified_dk = ts_keys::DiscoPrivateKey::random().public_key();
     assert!(tracker.learn_disco_key(id_a, verified_dk));
-    let _ = tracker.observe_disco_key(id_a, verified_dk);
+    let _ = tracker.observe_disco_key(id_a, verified_dk, true);
     let mut d = peer_node("peer-d", [0x64u8; 32]);
     d.id = 4;
     d.disco_key = Some(verified_dk);
@@ -2845,5 +2845,81 @@ fn post_35f8b10_foreign_peer_cannot_overwrite_live_local_in_peer_db() {
         db.get(&"100.64.0.10".parse::<core::net::IpAddr>().unwrap())
             .map(|(id, _)| id),
         Some(id_local)
+    );
+}
+
+#[test]
+fn post_44e71b3_set_local_tailnet_rebuilds_all_unique_indices_and_clears_foreign_dup() {
+    let mut db = PeerDb::default();
+    let dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut local = peer_node("gw", [0x81u8; 32]);
+    local.id = 20;
+    local.stable_id = ts_control::StableNodeId("local-gw".to_owned());
+    local.tailnet = Some("home.ts.net".to_owned());
+    local.disco_key = Some(dk);
+    local.tailnet_address.ipv4 = "100.64.0.20/32".parse().unwrap();
+    let id_local = db.upsert(&local);
+
+    let mut foreign = peer_node("gw", [0x81u8; 32]);
+    foreign.id = 20;
+    foreign.stable_id = ts_control::StableNodeId("foreign-gw".to_owned());
+    foreign.tailnet = Some("other.ts.net".to_owned());
+    foreign.disco_key = Some(dk);
+    foreign.tailnet_address.ipv4 = "100.64.0.20/32".parse().unwrap();
+    let id_foreign = db.upsert(&foreign);
+    assert_eq!(db.has(&20i64), Some(id_foreign));
+
+    assert!(db.set_local_tailnet(Some("home.ts.net".to_owned())));
+    assert_eq!(db.has(&20i64), Some(id_local));
+    assert_eq!(db.has(&local.node_key), Some(id_local));
+    assert_eq!(db.has(&dk), Some(id_local));
+    assert_eq!(
+        db.has(&"100.64.0.20".parse::<core::net::IpAddr>().unwrap()),
+        Some(id_local)
+    );
+}
+
+#[tokio::test]
+async fn post_44e71b3_unauthenticated_pong_does_not_verify_tsmp_and_foreign_dup_clears_disco() {
+    let mut tracker = PeerTracker::for_test(test_env());
+    let now = local_now();
+    let mut peer_a = peer_node("peer-a", [0x80u8; 32]);
+    let from_control = DiscoPublicKey::from([0x40u8; 32]);
+    let tsmp_dk = DiscoPublicKey::from([0x25u8; 32]);
+    let readvertised = DiscoPublicKey::from([0x5au8; 32]);
+    peer_a.disco_key = Some(from_control);
+    let id_a = tracker.upsert_from_control(&peer_a, now);
+    assert!(tracker.learn_disco_key(id_a, tsmp_dk));
+    assert!(tracker.peer_db.is_unverified_tsmp(id_a));
+    assert!(
+        !tracker.observe_disco_key(id_a, tsmp_dk, false),
+        "unauthenticated Pong must not promote TSMP key to verified"
+    );
+    assert!(tracker.peer_db.is_unverified_tsmp(id_a));
+    assert!(
+        tracker.observe_disco_key(id_a, tsmp_dk, true),
+        "node-key-authenticated frame must verify active TSMP key"
+    );
+    assert!(!tracker.peer_db.is_unverified_tsmp(id_a));
+
+    tracker
+        .peer_db
+        .set_local_tailnet(Some("home.ts.net".to_owned()));
+    let mut local = peer_node("gw", [0x82u8; 32]);
+    local.tailnet = Some("home.ts.net".to_owned());
+    local.disco_key = Some(from_control);
+    let mut foreign = peer_node("gw", [0x82u8; 32]);
+    foreign.stable_id = ts_control::StableNodeId("foreign-dup".to_owned());
+    foreign.tailnet = Some("other.ts.net".to_owned());
+    foreign.disco_key = Some(readvertised);
+    let _id_local = tracker.upsert_from_control(&local, now);
+    let id_foreign = tracker.upsert_from_control(&foreign, now);
+    assert_eq!(
+        tracker
+            .peer_db
+            .get(&id_foreign)
+            .and_then(|(_, n)| n.disco_key),
+        None,
+        "foreign duplicate of live local peer must have disco_key cleared"
     );
 }

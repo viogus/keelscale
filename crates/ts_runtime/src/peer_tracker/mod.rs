@@ -117,7 +117,8 @@ impl EndpointDisco {
     fn update_from_control(&mut self, key: Option<DiscoPublicKey>) {
         self.control = key;
         self.tsmp_active = self.tsmp_active || key.is_none();
-        self.tsmp_verified = self.tsmp_verified && self.tsmp.is_some();
+        self.tsmp_verified =
+            (self.tsmp_verified || (key.is_some() && self.tsmp == key)) && self.tsmp.is_some();
     }
 
     /// Replace the TSMP-learned key, leaving the control-learned key in place — Go
@@ -125,7 +126,7 @@ impl EndpointDisco {
     fn update_from_tsmp(&mut self, key: Option<DiscoPublicKey>) {
         self.tsmp = key;
         self.tsmp_active = key.is_some();
-        self.tsmp_verified = false;
+        self.tsmp_verified = key.is_some() && self.control == key;
     }
 
     /// The peer's other known key: the slot that is not active, when it holds a key that differs
@@ -157,12 +158,23 @@ impl EndpointDisco {
     /// whether the direct path built under the old one has to be invalidated).
     ///
     /// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
-    fn check_and_update(&mut self, key: DiscoPublicKey) -> Option<bool> {
+    fn check_and_update(
+        &mut self,
+        key: DiscoPublicKey,
+        node_key_authenticated: bool,
+    ) -> Option<(bool, bool)> {
         if self.key() == Some(key) {
-            if self.tsmp_active && self.tsmp == Some(key) {
+            let verified_changed = if node_key_authenticated
+                && self.tsmp_active
+                && self.tsmp == Some(key)
+                && !self.tsmp_verified
+            {
                 self.tsmp_verified = true;
-            }
-            return Some(false);
+                true
+            } else {
+                false
+            };
+            return Some((false, verified_changed));
         }
 
         // Not the active key. Go's compare-and-swap on `tsmpActive`: whichever slot holds it
@@ -170,12 +182,17 @@ impl EndpointDisco {
         // holding the same key is already handled by the equality check above.
         if self.control == Some(key) {
             self.tsmp_active = false;
-            return Some(true);
+            return Some((true, false));
         }
         if self.tsmp == Some(key) {
             self.tsmp_active = true;
-            self.tsmp_verified = true;
-            return Some(true);
+            let verified_changed = if node_key_authenticated && !self.tsmp_verified {
+                self.tsmp_verified = true;
+                true
+            } else {
+                false
+            };
+            return Some((true, verified_changed));
         }
 
         None
@@ -214,6 +231,9 @@ pub struct PeerTracker {
     /// carried onto the new one. [`prune_endpoint_disco`](PeerTracker::prune_endpoint_disco) does
     /// the dropping.
     endpoint_disco: HashMap<NodePublicKey, EndpointDisco>,
+    /// Tracks which `StableNodeId` owns each `endpoint_disco` entry so a reused `NodePublicKey`
+    /// under a different `StableNodeId` cannot inherit a prior peer's disco state.
+    endpoint_disco_owners: HashMap<NodePublicKey, ts_control::StableNodeId>,
     /// Process-wide self disco key and its cofactor ID captured from `env.keys.disco_keys.public`
     /// so self-key checks work even before `self_node` arrives or omits `disco_key` (`Dual 3A #7`).
     self_disco_pub: DiscoPublicKey,
@@ -363,6 +383,7 @@ impl Actor for PeerTracker {
             peer_watch,
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
+            endpoint_disco_owners: HashMap::new(),
             self_disco_pub,
             self_disco_cofactor,
             disco_cofactors: HashMap::new(),
@@ -911,12 +932,16 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 || !cleared_cached_deletions.is_empty()
                 || became_live_peers
             {
+                let mut publish_upserts = clock_expired_upserts;
+                if tailnet_changed {
+                    publish_upserts.extend(self.peer_db.peers().keys().copied());
+                }
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 if let Err(e) = self
                     .env
                     .publish(Arc::new(PeerState {
-                        upserts: clock_expired_upserts,
+                        upserts: publish_upserts,
                         deletions: cleared_cached_deletions,
                         peers: Arc::new(self.peer_db.clone()),
                         from_cache: !self.has_live_peers,
@@ -972,6 +997,13 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         for id in clock_expired_upserts {
             if !deletions.contains(&id) {
                 upserts.insert(id);
+            }
+        }
+        if tailnet_changed {
+            for &id in self.peer_db.peers().keys() {
+                if !deletions.contains(&id) {
+                    upserts.insert(id);
+                }
             }
         }
 
@@ -1049,7 +1081,7 @@ impl Message<DiscoKeyObserved> for PeerTracker {
     type Reply = ();
 
     async fn handle(&mut self, msg: DiscoKeyObserved, _ctx: &mut Context<Self, Self::Reply>) {
-        if !self.observe_disco_key(msg.peer, msg.key) {
+        if !self.observe_disco_key(msg.peer, msg.key, msg.node_key_authenticated) {
             return;
         }
 
@@ -1364,6 +1396,16 @@ impl PeerTracker {
             );
             return false;
         }
+        if let Some(ctl_dk) = self.control_disco_key(&node_key)
+            && ctl_dk != key
+            && ts_keys::x25519_cofactor_id(&ctl_dk.to_bytes()) == Some(key_cid)
+        {
+            tracing::debug!(
+                ?peer,
+                "ignoring TSMP disco key sharing cofactor with peer's control key"
+            );
+            return false;
+        }
         if self.disco_cofactor_conflicts_other(key_cid, node_key) {
             tracing::warn!(
                 ?peer,
@@ -1375,6 +1417,8 @@ impl PeerTracker {
 
         let prev_disco = self.endpoint_disco.get(&node_key).copied();
         let disco = self.endpoint_disco.entry(node_key).or_default();
+        self.endpoint_disco_owners
+            .insert(node_key, node.stable_id.clone());
         disco.update_from_tsmp(Some(key));
         let disco = *disco;
         self.track_disco_cofactors(node_key, prev_disco, disco);
@@ -1412,6 +1456,8 @@ impl PeerTracker {
 
         self.peer_db
             .set_inactive_disco_key(id, disco.inactive_key());
+        self.peer_db
+            .set_unverified_tsmp(id, disco.key_from_tsmp().is_some() && !disco.tsmp_verified);
 
         id
     }
@@ -1439,7 +1485,12 @@ impl PeerTracker {
     ///    is refused even though the frame that carried it opened correctly.
     ///
     /// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
-    fn observe_disco_key(&mut self, peer: PeerId, key: DiscoPublicKey) -> bool {
+    fn observe_disco_key(
+        &mut self,
+        peer: PeerId,
+        key: DiscoPublicKey,
+        node_key_authenticated: bool,
+    ) -> bool {
         let Some((_id, existing)) = self.peer_db.get(&peer) else {
             tracing::debug!(?peer, "disco received for an unknown peer; ignoring");
             return false;
@@ -1460,7 +1511,9 @@ impl PeerTracker {
         };
 
         let prev_disco = *disco;
-        let Some(changed) = disco.check_and_update(key) else {
+        let Some((active_changed, verified_changed)) =
+            disco.check_and_update(key, node_key_authenticated)
+        else {
             tracing::debug!(
                 ?peer,
                 %key,
@@ -1469,12 +1522,12 @@ impl PeerTracker {
             return false;
         };
 
-        if !changed {
+        if !active_changed && !verified_changed {
             return false;
         }
         let next_disco = *disco;
 
-        if !self.try_take_disco_switch_token(peer) {
+        if active_changed && !self.try_take_disco_switch_token(peer) {
             if let Some(d) = self.endpoint_disco.get_mut(&node.node_key) {
                 *d = prev_disco;
             }
@@ -1488,7 +1541,9 @@ impl PeerTracker {
             ?peer,
             stable_id = ?node.stable_id,
             %key,
-            "peer is sending disco under its other known key; making that key active"
+            active_changed,
+            verified_changed,
+            "peer is sending disco under its other known key; updating disco provenance"
         );
 
         true
@@ -1558,6 +1613,7 @@ impl PeerTracker {
                 .is_some_and(|(_, n)| !n.expired && !n.unsigned_peer_api_only)
                 && let Some(prev) = self.endpoint_disco.remove(&node_key)
             {
+                self.endpoint_disco_owners.remove(&node_key);
                 self.track_disco_cofactors(node_key, Some(prev), EndpointDisco::default());
             }
             if let Some(old_nk) = prev_nk_opt
@@ -1565,6 +1621,7 @@ impl PeerTracker {
                 && self.peer_db.has(&old_nk).is_none()
                 && let Some(prev) = self.endpoint_disco.remove(&old_nk)
             {
+                self.endpoint_disco_owners.remove(&old_nk);
                 self.track_disco_cofactors(old_nk, Some(prev), EndpointDisco::default());
             }
             return id;
@@ -1572,12 +1629,14 @@ impl PeerTracker {
         if node.expired {
             let id = self.peer_db.upsert(node);
             self.peer_db.set_inactive_disco_key(id, None);
+            self.peer_db.set_unverified_tsmp(id, false);
             if !self
                 .peer_db
                 .get(&node_key)
                 .is_some_and(|(_, n)| !n.expired && !n.unsigned_peer_api_only)
                 && let Some(prev) = self.endpoint_disco.remove(&node_key)
             {
+                self.endpoint_disco_owners.remove(&node_key);
                 self.track_disco_cofactors(node_key, Some(prev), EndpointDisco::default());
             }
             if let Some(old_nk) = prev_nk_opt
@@ -1585,6 +1644,7 @@ impl PeerTracker {
                 && self.peer_db.has(&old_nk).is_none()
                 && let Some(prev) = self.endpoint_disco.remove(&old_nk)
             {
+                self.endpoint_disco_owners.remove(&old_nk);
                 self.track_disco_cofactors(old_nk, Some(prev), EndpointDisco::default());
             }
             return id;
@@ -1598,7 +1658,16 @@ impl PeerTracker {
                 && !node.in_local_tailnet(local_tn)
         });
         if foreign_dup_of_live_local {
-            return self.peer_db.upsert(node);
+            return self.store_disco(node, EndpointDisco::default());
+        }
+        if self
+            .endpoint_disco_owners
+            .get(&node_key)
+            .is_some_and(|sid| sid != &node.stable_id)
+            && let Some(prev) = self.endpoint_disco.remove(&node_key)
+        {
+            self.endpoint_disco_owners.remove(&node_key);
+            self.track_disco_cofactors(node_key, Some(prev), EndpointDisco::default());
         }
         let self_disco = self.effective_self_disco();
         let mut from_control = disco_key_from_control(node.disco_key, self_disco);
@@ -1665,6 +1734,7 @@ impl PeerTracker {
                         updated.update_from_tsmp(None);
                         if updated.is_empty() {
                             self.endpoint_disco.remove(&other_nk);
+                            self.endpoint_disco_owners.remove(&other_nk);
                         } else {
                             self.endpoint_disco.insert(other_nk, updated);
                         }
@@ -1687,6 +1757,10 @@ impl PeerTracker {
 
         if disco.is_empty() {
             self.endpoint_disco.remove(&node_key);
+            self.endpoint_disco_owners.remove(&node_key);
+        } else {
+            self.endpoint_disco_owners
+                .insert(node_key, node.stable_id.clone());
         }
         self.track_disco_cofactors(node_key, prev_disco, disco);
 
@@ -1716,9 +1790,34 @@ impl PeerTracker {
             return;
         }
 
-        self.endpoint_disco
-            .retain(|node_key, _| peers.has(node_key).is_some());
+        let owners = &self.endpoint_disco_owners;
+        self.endpoint_disco.retain(|node_key, _| {
+            peers
+                .get(node_key)
+                .is_some_and(|(_, n)| owners.get(node_key) == Some(&n.stable_id))
+        });
+        self.endpoint_disco_owners
+            .retain(|node_key, _| self.endpoint_disco.contains_key(node_key));
         self.rebuild_disco_cofactors();
+    }
+
+    fn displaced_foreign_nk_owner(&self, incoming: &Node) -> Option<PeerId> {
+        if incoming.expired || incoming.unsigned_peer_api_only {
+            return None;
+        }
+        let local_tn = self.peer_db.local_tailnet();
+        if !incoming.in_local_tailnet(local_tn) {
+            return None;
+        }
+        self.peer_db
+            .get(&incoming.node_key)
+            .filter(|(_, owner)| {
+                owner.stable_id != incoming.stable_id
+                    && !owner.expired
+                    && !owner.unsigned_peer_api_only
+                    && !owner.in_local_tailnet(local_tn)
+            })
+            .map(|(id, _)| id)
     }
 
     /// Apply a single [`PeerUpdate`](ts_control::PeerUpdate) to the peer db.
@@ -1746,17 +1845,21 @@ impl PeerTracker {
                 // signed peers over foreign live, effectively-expired, and unsigned entries.
                 let local_tn = self.peer_db.local_tailnet();
                 let mut ordered: Vec<&Node> = new_nodes.iter().collect();
-                ordered.sort_by_key(|n| {
-                    let tier = if n.unsigned_peer_api_only {
-                        2u8
-                    } else if self.expiry.is_effectively_expired(n, now) {
-                        1u8
-                    } else {
-                        0u8
-                    };
-                    (tier, !n.in_local_tailnet(local_tn), n.stable_id.0.as_str())
-                });
                 if ordered.len() > MAX_TRACKED_PEERS {
+                    let eff_cn = self.expiry.usable_control_now(now);
+                    ordered.sort_by_cached_key(|n| {
+                        let tier = if n.unsigned_peer_api_only {
+                            2u8
+                        } else if self
+                            .expiry
+                            .is_effectively_expired_with_control_now(n, eff_cn)
+                        {
+                            1u8
+                        } else {
+                            0u8
+                        };
+                        (tier, !n.in_local_tailnet(local_tn), n.stable_id.0.as_str())
+                    });
                     tracing::warn!(
                         count = ordered.len(),
                         cap = MAX_TRACKED_PEERS,
@@ -1786,8 +1889,15 @@ impl PeerTracker {
                     .retain_peers(|stable_id| peers_ref.has(stable_id).is_some());
 
                 for node in ordered {
+                    let displaced = self.displaced_foreign_nk_owner(node);
                     let peer_id = self.upsert_from_control(node, now);
                     upserts.insert(peer_id);
+                    if let Some(prev_id) = displaced
+                        && prev_id != peer_id
+                        && self.peer_db.has(&node.node_key) == Some(peer_id)
+                    {
+                        upserts.insert(prev_id);
+                    }
                 }
             }
 
@@ -1814,52 +1924,80 @@ impl PeerTracker {
 
                 let local_tn = self.peer_db.local_tailnet().map(str::to_owned);
                 let local_tn_ref = local_tn.as_deref();
+                let eff_cn = self.expiry.usable_control_now(now);
+                let mut victim_stacks: Option<(Vec<PeerId>, Vec<PeerId>)> = None;
                 for peer in upsert {
                     if self.peer_db.has(&peer.stable_id).is_none()
                         && self.peer_db.peers().len() >= MAX_TRACKED_PEERS
                     {
                         let incoming_live = !peer.unsigned_peer_api_only
-                            && !self.expiry.is_effectively_expired(peer, now);
+                            && !self
+                                .expiry
+                                .is_effectively_expired_with_control_now(peer, eff_cn);
                         let incoming_local = peer.in_local_tailnet(local_tn_ref);
-                        let evict_id = incoming_live
-                            .then(|| {
-                                self.peer_db
-                                    .peers()
-                                    .iter()
-                                    .filter(|(_, n)| {
-                                        n.unsigned_peer_api_only
-                                            || self.expiry.is_effectively_expired(n, now)
-                                    })
-                                    .max_by_key(|(_, n)| {
-                                        (
-                                            n.unsigned_peer_api_only as u8,
-                                            !n.in_local_tailnet(local_tn_ref),
-                                            n.stable_id.0.as_str(),
-                                        )
-                                    })
-                                    .map(|(&id, _)| id)
-                                    .or_else(|| {
-                                        incoming_local
-                                            .then(|| {
-                                                self.peer_db
-                                                    .peers()
-                                                    .iter()
-                                                    .filter(|(_, n)| {
-                                                        !n.in_local_tailnet(local_tn_ref)
-                                                    })
-                                                    .max_by_key(|(_, n)| n.stable_id.0.as_str())
-                                                    .map(|(&id, _)| id)
-                                            })
-                                            .flatten()
-                                    })
-                            })
-                            .flatten();
+                        let evict_id = if incoming_live {
+                            let (expired_or_unsigned_victims, foreign_live_victims) = victim_stacks
+                                .get_or_insert_with(|| {
+                                    let mut exp_u: Vec<(PeerId, u8, bool, &str)> = Vec::new();
+                                    let mut for_l: Vec<(PeerId, &str)> = Vec::new();
+                                    for (&id, n) in self.peer_db.peers() {
+                                        if n.unsigned_peer_api_only
+                                            || self
+                                                .expiry
+                                                .is_effectively_expired_with_control_now(n, eff_cn)
+                                        {
+                                            exp_u.push((
+                                                id,
+                                                u8::from(n.unsigned_peer_api_only),
+                                                !n.in_local_tailnet(local_tn_ref),
+                                                n.stable_id.0.as_str(),
+                                            ));
+                                        } else if !n.in_local_tailnet(local_tn_ref) {
+                                            for_l.push((id, n.stable_id.0.as_str()));
+                                        }
+                                    }
+                                    exp_u.sort_unstable_by_key(|&(_, u, f, s)| (u, f, s));
+                                    for_l.sort_unstable_by_key(|&(_, s)| s);
+                                    (
+                                        exp_u.into_iter().map(|(id, _, _, _)| id).collect(),
+                                        for_l.into_iter().map(|(id, _)| id).collect(),
+                                    )
+                                });
+                            let mut picked = None;
+                            while let Some(cand) = expired_or_unsigned_victims.pop() {
+                                if self.peer_db.get(&cand).is_some_and(|(_, n)| {
+                                    n.unsigned_peer_api_only
+                                        || self
+                                            .expiry
+                                            .is_effectively_expired_with_control_now(n, eff_cn)
+                                }) {
+                                    picked = Some(cand);
+                                    break;
+                                }
+                            }
+                            if picked.is_none() && incoming_local {
+                                while let Some(cand) = foreign_live_victims.pop() {
+                                    if self
+                                        .peer_db
+                                        .get(&cand)
+                                        .is_some_and(|(_, n)| !n.in_local_tailnet(local_tn_ref))
+                                    {
+                                        picked = Some(cand);
+                                        break;
+                                    }
+                                }
+                            }
+                            picked
+                        } else {
+                            None
+                        };
                         if let Some(eid) = evict_id {
                             if let Some((_, rnode)) = self.peer_db.remove(&eid) {
                                 self.expiry.remove_peer(&rnode.stable_id);
                                 if self.peer_db.has(&rnode.node_key).is_none()
                                     && let Some(prev) = self.endpoint_disco.remove(&rnode.node_key)
                                 {
+                                    self.endpoint_disco_owners.remove(&rnode.node_key);
                                     self.track_disco_cofactors(
                                         rnode.node_key,
                                         Some(prev),
@@ -1877,8 +2015,15 @@ impl PeerTracker {
                             continue;
                         }
                     }
+                    let displaced = self.displaced_foreign_nk_owner(peer);
                     let id = self.upsert_from_control(peer, now);
                     upserts.insert(id);
+                    if let Some(prev_id) = displaced
+                        && prev_id != id
+                        && self.peer_db.has(&peer.node_key) == Some(id)
+                    {
+                        upserts.insert(prev_id);
+                    }
                 }
             }
         }
@@ -2245,6 +2390,7 @@ impl PeerTracker {
             peer_watch,
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
+            endpoint_disco_owners: HashMap::new(),
             self_disco_pub,
             self_disco_cofactor,
             disco_cofactors: HashMap::new(),
