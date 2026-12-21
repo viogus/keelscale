@@ -2717,3 +2717,35 @@ async fn post_e7ead44_tailnet_scoped_names_live_gate_reset_and_expired_disco() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn post_33064f1_fqdn_tie_break_and_tsmp_alternation_cooldown() {
+    let mut db = PeerDb::default();
+    let mut z = peer_node("z-id", [0x51u8; 32]);
+    z.hostname = "dup".to_owned();
+    z.tailnet = Some("ts.net".to_owned());
+    let mut a = peer_node("a-id", [0x52u8; 32]);
+    a.hostname = "dup".to_owned();
+    a.tailnet = Some("ts.net".to_owned());
+    let id_a = db.upsert(&a);
+    let _id_z = db.upsert(&z);
+    assert_eq!(
+        db.get(&"dup.ts.net").unwrap().0,
+        id_a,
+        "live-vs-live fqdn_key must keep smaller stable_id"
+    );
+
+    // Alternating TSMP disco-key advertisements hit the per-peer cooldown after burst (4).
+    let mut tracker = PeerTracker::for_test(test_env());
+    let p = peer_node("flap", [0x53u8; 32]);
+    let pid = tracker.peer_db.upsert(&p);
+    let k1 = ts_keys::DiscoPrivateKey::random().public_key();
+    let k2 = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut accepted = 0usize;
+    for i in 0..8 {
+        if tracker.learn_disco_key(pid, if i % 2 == 0 { k1 } else { k2 }) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 4, "TSMP burst must cap rapid alternations at 4");
+}

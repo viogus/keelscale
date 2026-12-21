@@ -4281,3 +4281,41 @@ fn h12_m08_unsatisfied_exit_fails_closed_and_unspecified_ip_returns_nodata() {
     assert_eq!(resp[3] & 0x0F, 0); // NoError
     assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0); // ANCOUNT == 0
 }
+
+#[test]
+fn post_33064f1_bare_self_node_priority_and_vpc_dns_not_blocked() {
+    let mut v = DnsView {
+        accept_dns: true,
+        ..Default::default()
+    };
+    v.cfg.magic_dns = true;
+    v.cfg.search_domains = vec!["other.ts.net".to_owned(), "home.ts.net".to_owned()];
+    let mut self_n = test_node();
+    self_n.hostname = "router".to_owned();
+    self_n.tailnet = Some("home.ts.net".to_owned());
+    self_n.tailnet_address.ipv4 = "100.64.0.1/32".parse().unwrap();
+    v.self_node = Some(self_n);
+
+    let mut foreign = test_node();
+    foreign.hostname = "router".to_owned();
+    foreign.tailnet = Some("other.ts.net".to_owned());
+    foreign.tailnet_address.ipv4 = "100.64.0.99/32".parse().unwrap();
+    let mut db = crate::peer_tracker::PeerDb::default();
+    db.upsert(&foreign);
+    v.peers = Some(Arc::new(db));
+
+    assert_eq!(
+        v.resolve_addr("router", true),
+        Some("100.64.0.1".parse().unwrap())
+    );
+
+    #[cfg(feature = "tun")]
+    {
+        let snap = OverlayRouteSnapshot {
+            accept_routes: true,
+            peers_loaded: false,
+            ..Default::default()
+        };
+        assert!(!snap.is_blocked_v4(AWS_VPC_DNS_V4));
+    }
+}

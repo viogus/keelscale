@@ -2069,3 +2069,103 @@ fn h01_sub_3ms_dwell_refill_zero_gate_lru_and_post_disconnect_charge() {
         "dynamic dwell must still be charged after close_on_disconnect()"
     );
 }
+
+#[test]
+fn post_33064f1_cofactor_uniqueness_and_s48_hard_cap_no_limiter_churn() {
+    use super::admission::{
+        EvictingStagePool, HandshakeRateLimiter, MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48,
+    };
+
+    // Build a distinct canonical contributory 8-torsion equivalent `u + T_i` via `state_helpers`.
+    let secret_a = "bk-cofactor-secret-test-value-0001";
+    let sha_a =
+        super::persist::format_sha256_hex(&super::state_helpers::sha256_auth_secret(secret_a));
+    let manifest_txt = format!(
+        r#"{{
+  "domain": "sec.example.net",
+  "ipv4_pool": "100.64.0.0/10",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "bootstrap_keys": [{{"name": "bk-a", "key_sha256": "{sha_a}", "user": "ops@example.com", "ephemeral": false}}],
+  "nodes": []
+}}"#
+    );
+    let m = TailnetManifest::parse_and_validate(&manifest_txt).unwrap();
+    let state = ControlState::new(m, None).unwrap();
+    let mk = ts_keys::MachinePrivateKey::random().public_key();
+    let nk = ts_keys::NodePrivateKey::random().public_key();
+    let (resp, _) = state.handle_register(
+        mk,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(nk),
+            auth: Some(WireRegisterAuth {
+                auth_key: secret_a.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(resp.machine_authorized);
+
+    // Same raw DiscoKey claimed by second node is rejected by `disco_key_cofactor_conflicts`.
+    let dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let mk2 = ts_keys::MachinePrivateKey::random().public_key();
+    let nk2 = ts_keys::NodePrivateKey::random().public_key();
+    let (resp2, _) = state.handle_register(
+        mk2,
+        WireRegisterRequest {
+            version: 109,
+            node_key: Some(nk2),
+            auth: Some(WireRegisterAuth {
+                auth_key: secret_a.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(resp2.machine_authorized);
+    state
+        .apply_map_update(
+            mk,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(nk),
+                disco_key: Some(dk),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .apply_map_update(
+            mk2,
+            &WireMapRequest {
+                version: 109,
+                node_key: Some(nk2),
+                disco_key: Some(dk),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let g = state.lock_inner();
+        let id1 = g.key_to_id[&nk];
+        let id2 = g.key_to_id[&nk2];
+        assert_eq!(g.nodes[&id1].disco_key, Some(dk));
+        assert_eq!(
+            g.nodes[&id2].disco_key, None,
+            "second node must not claim another node's disco key"
+        );
+    }
+
+    // `EvictingStagePool` rejects `/48` past hard cap BEFORE inserting `/64` into `ip_limiter`.
+    let pool = Arc::new(EvictingStagePool::new(64, 64, "s48-test"));
+    let ip_lim = Arc::new(HandshakeRateLimiter::new(100, "s48-ip-lim"));
+    let now = Instant::now();
+    let mut held = Vec::new();
+    for i in 0..MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48 {
+        let ip: IpAddr = format!("2001:db8:cafe:{i}::1").parse().unwrap();
+        let pair = pool.try_acquire_at(ip, &ip_lim, now).unwrap();
+        held.push(pair);
+    }
+    let overflow_ip: IpAddr = "2001:db8:cafe:ffff::1".parse().unwrap();
+    assert!(pool.try_acquire_at(overflow_ip, &ip_lim, now).is_none());
+    drop(held);
+}

@@ -1056,12 +1056,40 @@ pub(crate) fn is_usable_node_endpoint(ep: SocketAddr, manifest: &ValidatedManife
     }
 }
 
+pub(crate) fn node_key_cofactor_conflicts(
+    nodes: &BTreeMap<i64, NodeRecord>,
+    candidate: NodePublicKey,
+    allow_node_id: Option<i64>,
+    ignore_evict_id: Option<i64>,
+) -> bool {
+    let cb = candidate.to_bytes();
+    nodes.values().any(|n| {
+        Some(n.id) != allow_node_id
+            && Some(n.id) != ignore_evict_id
+            && ts_keys::x25519_keys_share_cofactor(&n.node_key.to_bytes(), &cb)
+    })
+}
+
+pub(crate) fn disco_key_cofactor_conflicts(
+    nodes: &BTreeMap<i64, NodeRecord>,
+    candidate: DiscoPublicKey,
+    owner_node_id: i64,
+) -> bool {
+    let cb = candidate.to_bytes();
+    nodes.values().any(|n| {
+        n.id != owner_node_id
+            && n.disco_key
+                .is_some_and(|other| ts_keys::x25519_keys_share_cofactor(&other.to_bytes(), &cb))
+    })
+}
+
 pub(crate) fn update_record_from_map_req(
     rec: &mut NodeRecord,
     req: &WireMapRequest,
     is_streaming: bool,
     manifest: &ValidatedManifest,
     dynamic_route_budget: usize,
+    disco_allowed: bool,
     routes_changed: &mut bool,
 ) -> bool {
     let mut changed = false;
@@ -1069,7 +1097,8 @@ pub(crate) fn update_record_from_map_req(
         rec.cap = req.version;
         changed = true;
     }
-    if let Some(dk) = req.disco_key
+    if disco_allowed
+        && let Some(dk) = req.disco_key
         && dk.to_bytes().iter().any(|&b| b != 0)
         && ts_keys::is_contributory_x25519_public(&dk.to_bytes())
         && rec.disco_key != Some(dk)
@@ -1341,12 +1370,16 @@ pub(crate) fn try_apply_map_update_fast(
         let prev_derp = cand.home_derp;
         let prev_cap = cand.cap;
         let prev_adv_routes = cand.advertised_routes.clone();
+        let disco_allowed = req
+            .disco_key
+            .is_none_or(|dk| !disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
         changed |= update_record_from_map_req(
             &mut cand,
             req,
             false,
             &manifest,
             route_budget,
+            disco_allowed,
             &mut routes_changed,
         );
         if !cand.is_static
@@ -1449,12 +1482,16 @@ pub(crate) fn try_open_map_session_fast(
         let prev_derp = cand.home_derp;
         let prev_cap = cand.cap;
         let prev_adv_routes = cand.advertised_routes.clone();
+        let disco_allowed = req
+            .disco_key
+            .is_none_or(|dk| !disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
         map_changed |= update_record_from_map_req(
             &mut cand,
             req,
             true,
             &manifest,
             route_budget,
+            disco_allowed,
             &mut routes_changed,
         );
         if !cand.is_static
@@ -2283,168 +2320,4 @@ pub(crate) fn has_active_authorized_machine_for_tier_inner(
     }
 }
 
-/// Restore persisted dynamic nodes into `nodes`/`key_to_id`, keeping `state.rs` below 2,500 lines.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn restore_persisted_dynamic_nodes(
-    ps: &PersistedControlState,
-    manifest_arc: &Arc<ValidatedManifest>,
-    nodes: &mut BTreeMap<i64, NodeRecord>,
-    key_to_id: &mut HashMap<NodePublicKey, i64>,
-    used_v4: &mut HashSet<Ipv4Addr>,
-    used_v6: &mut HashSet<Ipv6Addr>,
-    used_names: &mut HashSet<String>,
-    max_dynamic_nodes: usize,
-    default_node_cap: u16,
-) {
-    let active_bk_by_digest: HashMap<[u8; 32], &ResolvedBootstrapKey> = manifest_arc
-        .bootstrap_keys
-        .iter()
-        .map(|bk| (bk.digest, bk))
-        .collect();
-    let mut next_id = nodes
-        .keys()
-        .next_back()
-        .copied()
-        .unwrap_or(0)
-        .saturating_add(1);
-    let mut restored_dynamic = 0usize;
-    let mut total_dyn_routes = 0usize;
-
-    let mut ordered_pd: Vec<&PersistedDynamicNode> = ps
-        .dynamic_nodes
-        .iter()
-        .filter(|pd| !pd.expired)
-        .chain(ps.dynamic_nodes.iter().filter(|pd| pd.expired))
-        .collect();
-    ordered_pd.sort_by_key(|pd| (pd.expired, pd.id));
-
-    for pd in ordered_pd {
-        if restored_dynamic >= max_dynamic_nodes {
-            break;
-        }
-        if !ts_keys::is_contributory_x25519_public(&pd.node_key.to_bytes())
-            || !ts_keys::is_contributory_x25519_public(&pd.machine_key.to_bytes())
-        {
-            continue;
-        }
-        let Ok(digest) = super::manifest::parse_sha256_hex(&pd.bootstrap_key_sha256) else {
-            continue;
-        };
-        let Some(bk) = active_bk_by_digest.get(&digest) else {
-            continue;
-        };
-        if bk.ephemeral || !bootstrap_key_allows_node_key(bk, pd.node_key) {
-            continue;
-        }
-        if key_to_id.contains_key(&pd.node_key)
-            || is_reserved_tailnet_v4(pd.ipv4)
-            || used_v4.contains(&pd.ipv4)
-            || !manifest_arc.raw.ipv4_pool.trunc().contains(&pd.ipv4)
-            || pd.ipv6.is_some_and(|v6| {
-                is_invalid_tailnet_v6(v6)
-                    || used_v6.contains(&v6)
-                    || manifest_arc
-                        .raw
-                        .ipv6_pool
-                        .is_some_and(|pool6| !pool6.trunc().contains(&v6))
-            })
-        {
-            continue;
-        }
-
-        let id = if (1..=MAX_SAFE_ENTITY_ID).contains(&pd.id) && !nodes.contains_key(&pd.id) {
-            next_id = next_id.max(pd.id.saturating_add(1));
-            pd.id
-        } else {
-            while nodes.contains_key(&next_id) {
-                let Some(bumped) = next_id.checked_add(1).filter(|&v| v <= MAX_SAFE_ENTITY_ID)
-                else {
-                    break;
-                };
-                next_id = bumped;
-            }
-            if !(1..=MAX_SAFE_ENTITY_ID).contains(&next_id) || nodes.contains_key(&next_id) {
-                continue;
-            }
-            let assigned = next_id;
-            next_id = next_id.saturating_add(1);
-            assigned
-        };
-        let name = unique_node_name(&pd.name, used_names, id);
-        let disco_key = pd
-            .disco_key
-            .filter(|dk| ts_keys::is_contributory_x25519_public(&dk.to_bytes()));
-        let home_derp = pd.home_derp.filter(|&r| r > 0);
-        let mut rec = NodeRecord {
-            id,
-            is_static: false,
-            allow_tofu: false,
-            ephemeral: false,
-            bootstrap_key_digest: Some(digest),
-            name: name.clone(),
-            user_id: bk.user_id,
-            node_key: pd.node_key,
-            pinned_machine_key: None,
-            bound_machine_key: Some(pd.machine_key),
-            disco_key,
-            ipv4: pd.ipv4,
-            ipv6: pd.ipv6,
-            tags: bk.tags.clone(),
-            static_approved_routes: bk.auto_approve_routes.clone(),
-            advertised_routes: Vec::new(),
-            has_reported_hostinfo: false,
-            hostinfo: WireHostInfo::default(),
-            endpoints: Vec::new(),
-            home_derp,
-            cap: if pd.cap > 0 { pd.cap } else { default_node_cap },
-            created: pd.created,
-            last_seen: pd.last_seen,
-            active_stream_ids: BTreeSet::new(),
-            persist_in_flight: false,
-            expired: pd.expired,
-        };
-        let rem_approved = MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
-        let clean_routes = filter_advertised_routes_for_record(
-            &rec,
-            pd.advertised_routes.iter().copied(),
-            manifest_arc,
-            rem_approved,
-        );
-        rec.has_reported_hostinfo = !clean_routes.is_empty();
-        rec.advertised_routes = clean_routes.clone();
-        rec.hostinfo.routable_ips = clean_routes;
-        total_dyn_routes += rec.candidate_approved_routes(manifest_arc).len();
-        used_v4.insert(rec.ipv4);
-        if let Some(v6) = rec.ipv6 {
-            used_v6.insert(v6);
-        }
-        used_names.insert(name);
-        key_to_id.insert(rec.node_key, rec.id);
-        nodes.insert(rec.id, rec);
-        restored_dynamic += 1;
-    }
-}
-
-pub(crate) fn assert_invariants_inner(guard: &InnerState) {
-    assert_eq!(
-        guard.nodes.len(),
-        guard.key_to_id.len(),
-        "nodes ({}) and key_to_id ({}) counts diverged",
-        guard.nodes.len(),
-        guard.key_to_id.len()
-    );
-    let mut seen_ips = std::collections::BTreeSet::new();
-    for (&nid, rec) in &guard.nodes {
-        assert_eq!(rec.id, nid, "NodeRecord.id must match BTreeMap key");
-        assert_eq!(
-            guard.key_to_id.get(&rec.node_key).copied(),
-            Some(nid),
-            "key_to_id bijection broken for node {nid}"
-        );
-        assert!(
-            seen_ips.insert(rec.ipv4),
-            "duplicate node IPv4 {} detected in ControlState",
-            rec.ipv4
-        );
-    }
-}
+pub(crate) use super::state_restore::{assert_invariants_inner, restore_persisted_dynamic_nodes};

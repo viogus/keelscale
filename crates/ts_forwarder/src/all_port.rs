@@ -63,10 +63,10 @@ pub(crate) const MAX_PORTS: usize = 1024;
 /// Maximum active all-port listeners attributed to a single source IP (`[M-10]`).
 const MAX_PORTS_PER_SRC: usize = 256;
 /// Stricter caps for UDP all-port listeners (each smoltcp UDP socket pins RX+TX buffers).
-const MAX_UDP_PORTS: usize = 256;
-const MAX_UDP_PORTS_PER_SRC: usize = 64;
-const UDP_UNVALIDATED_PORT_IDLE: Duration = Duration::from_secs(15);
-const UDP_PORT_REAP_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const MAX_UDP_PORTS: usize = 256;
+pub(crate) const MAX_UDP_PORTS_PER_SRC: usize = 64;
+pub(crate) const UDP_UNVALIDATED_PORT_IDLE: Duration = Duration::from_secs(15);
+pub(crate) const UDP_PORT_REAP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it
 /// is reaped (its task aborted and the port freed so a later packet can re-trigger it). Bounds
@@ -238,12 +238,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         e.last = now;
                         return true;
                     }
-                    let idle_limit = if cur_act == 0 {
-                        UDP_UNVALIDATED_PORT_IDLE
-                    } else {
-                        PORT_IDLE
-                    };
-                    let keep = e.last.elapsed() < idle_limit;
+                    let keep = e.last.elapsed() < PORT_IDLE;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -369,12 +364,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         e.last = now;
                         return true;
                     }
-                    let idle_limit = if cur_act == 0 {
-                        UDP_UNVALIDATED_PORT_IDLE
-                    } else {
-                        PORT_IDLE
-                    };
-                    let keep = e.last.elapsed() < idle_limit;
+                    let keep = e.last.elapsed() < PORT_IDLE;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -525,7 +515,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
         debug_assert!(old.is_none(), "port {port} opened twice");
     };
 
-    let mut reap = tokio::time::interval(PORT_REAP_INTERVAL.min(PORT_OPEN_TIMEOUT));
+    let mut reap = tokio::time::interval(UDP_PORT_REAP_INTERVAL.min(PORT_OPEN_TIMEOUT));
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -568,19 +558,24 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                 }
             }
             _ = reap.tick() => {
-                let busy = |proto, port| {
-                    listeners.get(&(proto, port)).is_some_and(|l| {
+                let status = |proto, port| {
+                    listeners.get(&(proto, port)).map_or((false, false), |l| {
                         let cur_act = l.activity_count.load(Ordering::Relaxed);
                         let prev_act = l.last_activity_count.swap(cur_act, Ordering::Relaxed);
-                        l.live_flows
+                        let busy = l
+                            .live_flows
                             .as_ref()
                             .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
-                            || cur_act != prev_act
+                            || cur_act != prev_act;
+                        (busy, cur_act > 0)
                     })
                 };
-                for port_ref @ (proto, port, generation) in
-                    gate.claim_for_teardown(PORT_IDLE, PORT_OPEN_TIMEOUT, busy)
-                {
+                for port_ref @ (proto, port, generation) in gate.claim_for_teardown_by_activity(
+                    PORT_IDLE,
+                    UDP_UNVALIDATED_PORT_IDLE,
+                    PORT_OPEN_TIMEOUT,
+                    status,
+                ) {
                     // Completion is reported through `join_next_with_id` above when a task was
                     // already spawned; if the open request timed out while still queued in
                     // `requests`, finish teardown directly so the slot never sticks in `Closing`.

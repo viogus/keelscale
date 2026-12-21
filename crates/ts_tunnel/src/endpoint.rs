@@ -1343,7 +1343,8 @@ impl Endpoint {
             self.remove_peer(id);
             return None;
         }
-        // Check before touching the old peer so a collision cannot leave its indexes inconsistent.
+        // Check before touching the old peer so an exact collision panics per `# Panics`
+        // without leaving indexes inconsistent.
         assert!(
             self.state
                 .ids
@@ -1351,6 +1352,21 @@ impl Endpoint {
                 .is_none_or(|owner| owner == id),
             "nodekey collision"
         );
+        // Reject pairwise 8-torsion colliding NodePublicKeys across distinct PeerIds (`Dual 2B #2`).
+        if self.peers.iter().any(|(&other_id, other)| {
+            other_id != id
+                && other.config.key != cfg.key
+                && ts_keys::x25519_keys_share_cofactor(
+                    &other.config.key.to_bytes(),
+                    &cfg.key.to_bytes(),
+                )
+        }) {
+            tracing::warn!(
+                ?id,
+                "ignoring peer upsert whose node key shares a Curve25519 cofactor with another peer"
+            );
+            return None;
+        }
         match self.peers.get_mut(&id) {
             Some(peer) => {
                 if peer.config.key != cfg.key || peer.config.psk.as_ref() != cfg.psk.as_ref() {

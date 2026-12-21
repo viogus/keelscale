@@ -3740,3 +3740,48 @@ fn post_e7ead44_tunnel_cross_peer_auth_drop_torsion_evict_and_resp_budget() {
     assert!(ep_b.state.unattributed_init_mt >= 1_000);
     let _ = now;
 }
+
+#[test]
+fn post_33064f1_upsert_peer_rejects_cofactor_colliding_node_key() {
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let p1 = PeerId(1);
+    let p2 = PeerId(2);
+    let mut k1_raw = [0u8; 32];
+    k1_raw[0] = 9;
+    let k1 = NodePublicKey::from(k1_raw);
+    let k2 = NodePublicKey::from([
+        0x12, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0x47,
+    ]);
+    assert_ne!(k1, k2);
+    assert!(ts_keys::x25519_keys_share_cofactor(
+        &k1.to_bytes(),
+        &k2.to_bytes()
+    ));
+    assert!(
+        ep.upsert_peer(
+            p1,
+            PeerConfig {
+                key: k1,
+                psk: crate::Psk::from([0u8; 32]),
+                persistent_keepalive_interval: None,
+            }
+        )
+        .is_none()
+    );
+    // Inserting a distinct 2-torsion equivalent key under another PeerId warns and returns None.
+    assert!(
+        ep.upsert_peer(
+            p2,
+            PeerConfig {
+                key: k2,
+                psk: crate::Psk::from([0u8; 32]),
+                persistent_keepalive_interval: None,
+            }
+        )
+        .is_none()
+    );
+    assert!(ep.peers.contains_key(&p1));
+    assert!(!ep.peers.contains_key(&p2));
+}

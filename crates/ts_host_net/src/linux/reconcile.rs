@@ -1582,6 +1582,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
     pub(crate) fn teardown_routes(&mut self) {
         let del_oif = self.if_index;
         let v4_active = self.rules_v4_installed
+            || self.exit_killswitch_armed
             || !self.installed_routes.is_empty()
             || !self.pending_del_routes.is_empty()
             || !self.installed_throws.is_empty()
@@ -1592,6 +1593,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             || self.apply_committed;
         let v6_table_active = !self.v6_rules_unsupported
             && (self.rules_v6_installed
+                || self.exit_killswitch_armed
                 || !self.installed_v6_blackholes.is_empty()
                 || !self.pending_del_v6_blackholes.is_empty()
                 || !self.installed_routes_v6.is_empty()
@@ -2279,7 +2281,6 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 }
                 Err(_) => {
                     active = true;
-                    self.table_initialized = true;
                     self.exit_killswitch_armed = true;
                     match family {
                         IpFamily::V4 => self.rules_v4_installed = true,
@@ -2307,7 +2308,6 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             };
             if family_active {
                 active = true;
-                self.table_initialized = true;
                 self.exit_killswitch_armed = true;
                 match family {
                     IpFamily::V4 => self.rules_v4_installed = true,

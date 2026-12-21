@@ -1321,16 +1321,13 @@ impl Runtime {
         // Every known peer (Go reads the netmap peers via `AppendMatchingPeers`); the domain `Node`
         // retains the cap map, home DERP region, online state, and accepted routes the predicate
         // needs.
-        let peers = self
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error {
-                kind: ErrorKind::ActorGone,
-                target_actor: None,
-                message_ty: None,
-            })?
-            .ask(peer_tracker::AllPeers)
-            .await?;
+        let pt = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        let local_tailnet = pt.ask(peer_tracker::LocalTailnet).await?;
+        let peers = pt.ask(peer_tracker::AllPeers).await?;
 
         // Project each peer into the algorithm's candidate inputs. The eligibility predicate runs
         // inside the pure function, so every peer is passed (self is naturally absent from the peer
@@ -1339,7 +1336,11 @@ impl Runtime {
         // see `exit_node_suggest::suggest_exit_node`).
         let candidates: Vec<exit_node_suggest::ExitNodeCandidate> = peers
             .iter()
-            .filter(|peer| !peer.expired && !peer.unsigned_peer_api_only)
+            .filter(|peer| {
+                !peer.expired
+                    && !peer.unsigned_peer_api_only
+                    && peer.in_local_tailnet(local_tailnet.as_deref())
+            })
             .map(|peer| exit_node_suggest::ExitNodeCandidate {
                 stable_id: peer.stable_id.clone(),
                 name: peer

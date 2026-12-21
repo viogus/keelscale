@@ -6330,7 +6330,7 @@ fn post_93fc38e_linux_fresh_handle_adopts_and_tears_down_killswitch() {
     assert!(core.has_active_exit_killswitch());
     assert!(core.exit_killswitch_armed);
     assert!(core.rules_v4_installed);
-    assert!(core.table_initialized);
+    assert!(!core.table_initialized);
     core.teardown_routes();
     assert!(!core.has_active_exit_killswitch());
 }
@@ -6363,7 +6363,7 @@ fn post_e7ead44_linux_has_active_exit_killswitch_v6_unsupported_and_list_rules_e
         },
     );
     assert!(core2.has_active_exit_killswitch());
-    assert!(core2.table_initialized);
+    assert!(!core2.table_initialized);
     assert!(core2.exit_killswitch_armed);
     assert!(core2.rules_v4_installed);
 }

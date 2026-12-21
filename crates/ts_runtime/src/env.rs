@@ -476,12 +476,15 @@ impl Env {
                 let all: Vec<&'a ts_control::Node> = peers.collect();
                 if let Some(chosen) = self.auto_exit_rx.borrow().clone()
                     && all.iter().any(|n| {
-                        n.stable_id == chosen && crate::auto_exit::is_eligible_exit_peer(n)
+                        n.stable_id == chosen
+                            && crate::auto_exit::is_eligible_exit_peer(n)
+                            && n.in_local_tailnet(local_tailnet)
                     })
                 {
                     return Some(chosen);
                 }
-                ts_control::ExitNodeSelector::Auto.resolve(all.into_iter())
+                ts_control::ExitNodeSelector::Auto
+                    .resolve_in_tailnet(all.into_iter(), local_tailnet)
             }
             sel => sel.resolve_in_tailnet(peers, local_tailnet),
         }

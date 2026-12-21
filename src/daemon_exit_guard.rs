@@ -226,31 +226,6 @@ pub(crate) fn reconcile_dns_after_ensure_error(
     }
 }
 
-/// Roll back offline standby exit guard + DNS to `prev_prefs`, keeping standby DNS pinned if a
-/// stuck kernel kill-switch from `next_prefs` remains active (`[H-12]`).
-pub(crate) fn rollback_offline_standby(
-    exit_guard: &DaemonExitGuard,
-    args: &DaemonArgs,
-    prev_prefs: &PersistedPrefs,
-    next_prefs: &PersistedPrefs,
-) {
-    drop(exit_guard.ensure_standby(args, prev_prefs));
-    let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
-    let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
-        Some(prev_prefs)
-    } else if stuck {
-        Some(next_prefs)
-    } else {
-        None
-    };
-    reconcile_standby_dns_fail_closed(
-        args,
-        dns_prefs,
-        stuck,
-        prev_prefs.accept_dns || next_prefs.accept_dns,
-    );
-}
-
 /// Compute the standby exit-guard preferences to keep armed after a startup abort (`[H-12]`).
 pub(crate) fn standby_prefs_after_abort(
     args: &DaemonArgs,
@@ -285,20 +260,67 @@ pub(crate) fn arm_standby_and_reconcile_dns(
     args: &DaemonArgs,
     prefs: &PersistedPrefs,
 ) -> Result<(), String> {
+    arm_standby_and_reconcile_dns_with_fallback(exit_guard, args, prefs, false, false)
+}
+
+/// Variant of [`arm_standby_and_reconcile_dns`] honoring `accept_dns_fallback` and any
+/// externally known stuck kill-switch (such as an unclean device shutdown during abort or a failed
+/// offline rebuild that attempted to enable DNS/exit isolation).
+pub(crate) fn arm_standby_and_reconcile_dns_with_fallback(
+    exit_guard: &DaemonExitGuard,
+    args: &DaemonArgs,
+    prefs: &PersistedPrefs,
+    accept_dns_fallback: bool,
+    extra_stuck_killswitch: bool,
+) -> Result<(), String> {
+    let accept_dns = prefs.accept_dns || accept_dns_fallback;
     match exit_guard.ensure_standby(args, prefs) {
         Ok(()) => {
-            reconcile_standby_dns(args, Some(prefs));
+            if standby_exit_host_routes(args, prefs).is_none() && extra_stuck_killswitch {
+                reconcile_standby_dns_fail_closed(args, Some(prefs), true, accept_dns);
+            } else {
+                reconcile_standby_dns(args, Some(prefs));
+            }
             Ok(())
         }
         Err(err) => {
-            if exit_guard.has_active_killswitch_for(args.tun_name.as_deref()) {
-                reconcile_standby_dns_fail_closed(args, Some(prefs), true, prefs.accept_dns);
+            if extra_stuck_killswitch
+                || exit_guard.has_active_killswitch_for(args.tun_name.as_deref())
+            {
+                reconcile_standby_dns_fail_closed(args, Some(prefs), true, accept_dns);
             } else {
                 reconcile_standby_dns(args, None);
             }
             Err(err)
         }
     }
+}
+
+/// Roll back standby exit/DNS isolation after a failed offline rebuild or `set` update while
+/// preserving `attempted_prefs.accept_dns` whenever a kill-switch remains active (`Dual 4A #2`,
+/// `RT4 #1`).
+pub(crate) fn rollback_offline_standby(
+    exit_guard: &DaemonExitGuard,
+    args: &DaemonArgs,
+    prev_prefs: &PersistedPrefs,
+    attempted_prefs: &PersistedPrefs,
+) -> Result<(), String> {
+    let res = exit_guard.ensure_standby(args, prev_prefs);
+    let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
+    let dns_prefs = if standby_exit_host_routes(args, prev_prefs).is_some() {
+        Some(prev_prefs)
+    } else if stuck {
+        Some(attempted_prefs)
+    } else {
+        None
+    };
+    reconcile_standby_dns_fail_closed(
+        args,
+        dns_prefs,
+        stuck,
+        prev_prefs.accept_dns || attempted_prefs.accept_dns,
+    );
+    res
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -143,6 +143,7 @@ async fn run<A>(
         A: Actor + Message<RebindAndReprobe, Reply = Result<(), ts_magicsock::Error>>,
     {
         tracing::debug!("link change: rebinding + re-probing connectivity");
+        ts_forwarder::invalidate_attached_subnets_cache();
         // (1) Rebind + re-ping + immediate STUN, atomically in DirectManager.
         if let Err(e) = direct.ask(RebindAndReprobe).await {
             tracing::warn!(error = %e, "rebind-and-reprobe on link change");

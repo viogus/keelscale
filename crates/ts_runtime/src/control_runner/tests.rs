@@ -2169,4 +2169,42 @@ mod h01_m04_control_clock_tests {
             false,
         ));
     }
+
+    #[test]
+    fn post_33064f1_control_clock_slow_ntp_step_and_anchor_refresh() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let slow_local = t0 - chrono::TimeDelta::hours(2);
+        let mono0 = Instant::now();
+        let mut cc = ControlClock::default();
+
+        // Non-boottime anchor started slow (`slow_local = t0 - 2h`); NTP jumping local clock forward
+        // to `t0 + 10s` after 10s mono must NOT double-count the 2h offset.
+        assert_eq!(
+            cc.observe_with_local_and_boottime(t0, slow_local, mono0, None),
+            (true, true)
+        );
+        let synced = cc.now_utc_with_boottime(
+            mono0 + Duration::from_secs(10),
+            None,
+            t0 + chrono::TimeDelta::seconds(10),
+        );
+        assert!(
+            synced <= t0 + chrono::TimeDelta::seconds(20),
+            "slow-clock NTP step must not double-count offset, got {synced}"
+        );
+
+        // When `!advance_anchor` and `is_correction_to_local`, stale `anchor.1` refreshes to NTP time.
+        assert!(
+            cc.observe_with_local_and_boottime(
+                t0 + chrono::TimeDelta::seconds(1),
+                t0 + chrono::TimeDelta::seconds(1),
+                mono0 + Duration::from_secs(1),
+                None,
+            )
+            .0
+        );
+        assert_eq!(cc.anchor_local(), Some(t0 + chrono::TimeDelta::seconds(1)));
+    }
 }

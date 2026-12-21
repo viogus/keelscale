@@ -49,6 +49,9 @@ pub const MAX_RELAY_SESSIONS_PER_PAIR: usize = 2;
 ///   AND replay/generation/challenge validation (`[M-05]`).
 const GLOBAL_PRE_AEAD_BURST: u32 = 65_536;
 const GLOBAL_PRE_AEAD_REFILL_PER_SEC: u32 = 32_768;
+const GLOBAL_BOUND_PRE_AEAD_RESERVE: u32 = 4_096;
+const BOUND_SRC_PRE_AEAD_BURST: u32 = 1_024;
+const BOUND_SRC_PRE_AEAD_REFILL_PER_SEC: u32 = 512;
 const SLOT_PRE_AEAD_BURST: u32 = 512;
 const SLOT_PRE_AEAD_REFILL_PER_SEC: u32 = 256;
 const SRC_PRE_AEAD_SLOTS: usize = 1024;
@@ -107,7 +110,6 @@ struct ClientSlot {
     ctrl_bucket: TokenBucket,
     answer_ctrl_bucket: TokenBucket,
     pre_aead_bucket: TokenBucket,
-    unbound_pre_aead_bucket: TokenBucket,
     recent_bind_nonces: VecDeque<([u8; 24], SocketAddr)>,
 }
 
@@ -130,7 +132,6 @@ impl ClientSlot {
                 SLOT_PRE_AEAD_REFILL_PER_SEC,
                 now,
             ),
-            unbound_pre_aead_bucket: TokenBucket::new(1_024, 512, now),
             recent_bind_nonces: VecDeque::with_capacity(MAX_RECENT_BIND_NONCES_PER_SLOT),
         }
     }
@@ -172,6 +173,10 @@ impl TokenBucket {
     }
 
     fn try_take(&mut self, now: Instant) -> bool {
+        self.try_take_with_reserve(now, 0)
+    }
+
+    fn try_take_with_reserve(&mut self, now: Instant, reserve_tokens: u32) -> bool {
         let raw_elapsed = now.saturating_duration_since(self.last_refill);
         let raw_ms = raw_elapsed.as_millis();
         let elapsed_ms = raw_ms.min(60_000) as u64;
@@ -187,7 +192,10 @@ impl TokenBucket {
                 self.last_refill += Duration::from_millis(elapsed_ms);
             }
         }
-        if self.millitokens < 1000 {
+        let min_mt = u64::from(reserve_tokens)
+            .saturating_mul(1000)
+            .saturating_add(1000);
+        if self.millitokens < min_mt {
             return false;
         }
         self.millitokens -= 1000;
@@ -269,6 +277,7 @@ struct RelayServerState {
     client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
     src_pre_aead_buckets: Vec<TokenBucket>,
+    bound_src_pre_aead_buckets: Vec<TokenBucket>,
     global_pre_aead_bucket: TokenBucket,
     global_ctrl_bucket: TokenBucket,
 }
@@ -291,6 +300,14 @@ impl RelayServerState {
                 TokenBucket::new(
                     SRC_PRE_AEAD_BURST,
                     SRC_PRE_AEAD_REFILL_PER_SEC,
+                    now
+                );
+                SRC_PRE_AEAD_SLOTS
+            ],
+            bound_src_pre_aead_buckets: vec![
+                TokenBucket::new(
+                    BOUND_SRC_PRE_AEAD_BURST,
+                    BOUND_SRC_PRE_AEAD_REFILL_PER_SEC,
                     now
                 );
                 SRC_PRE_AEAD_SLOTS
@@ -613,6 +630,7 @@ impl UdpRelayServerInner {
         let [a, b] = client_disco;
         if self.only_tcp_443.load(Ordering::Acquire)
             || a == b
+            || ts_keys::x25519_keys_share_cofactor(&a.to_bytes(), &b.to_bytes())
             || !self.is_valid_client_disco(&a)
             || !self.is_valid_client_disco(&b)
         {
@@ -971,27 +989,26 @@ impl UdpRelayServerInner {
             let bound_slot_ip = sess.slots[slot_idx]
                 .bound
                 .is_some_and(|b| b.addr.ip().to_canonical() == from_ip);
+            let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
             if bound_slot_ip {
-                // Dedicated per-slot pre-AEAD ceiling keeps one bound slot (or spoofed bound IP)
-                // from exhausting the global `32,768/s` pre-AEAD bucket (`[H-07]`).
-                if !sess.slots[slot_idx].pre_aead_bucket.try_take(now) {
-                    return;
-                }
-            } else {
-                let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
-                if !st.src_pre_aead_buckets[src_idx].try_take(now) {
-                    return;
-                }
-                if !st
-                    .sessions_by_vni
-                    .get_mut(&vni)
-                    .is_some_and(|s| s.slots[slot_idx].unbound_pre_aead_bucket.try_take(now))
+                // Bound source IPs use dedicated per-slot + per-source buckets and can spend the
+                // reserved global headroom so unbound floods cannot starve renewals (`Red-Team 2 #1`).
+                if !sess.slots[slot_idx].pre_aead_bucket.try_take(now)
+                    || !st.bound_src_pre_aead_buckets[src_idx].try_take(now)
+                    || !st.global_pre_aead_bucket.try_take(now)
                 {
                     return;
                 }
-            }
-            if !st.global_pre_aead_bucket.try_take(now) {
-                return;
+            } else {
+                // Never debit per-slot `unbound_pre_aead_bucket` before AEAD so multi-IP spoofing
+                // cannot starve slot binding or roaming (`Red-Team 2 #1`).
+                if !st.src_pre_aead_buckets[src_idx].try_take(now)
+                    || !st
+                        .global_pre_aead_bucket
+                        .try_take_with_reserve(now, GLOBAL_BOUND_PRE_AEAD_RESERVE)
+                {
+                    return;
+                }
             }
             st.disco_boxes.get(&claimed_sender).cloned()
         };

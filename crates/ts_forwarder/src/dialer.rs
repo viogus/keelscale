@@ -505,27 +505,54 @@ struct AttachedSubnets {
     all_self_ips: Vec<Ipv4Addr>,
 }
 
+type AttachedSubnetsCache = std::sync::Mutex<(
+    u64,
+    Option<(std::time::Instant, std::sync::Arc<AttachedSubnets>)>,
+)>;
+
+fn attached_subnets_cache() -> &'static AttachedSubnetsCache {
+    static CACHE: std::sync::OnceLock<AttachedSubnetsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new((0, None)))
+}
+
+/// Drop the cached host interface snapshot so the next exit dial or DoH screening call observes
+/// link/address changes immediately (`Red-Team 3 #7`).
+pub fn invalidate_attached_subnets_cache() {
+    if let Ok(mut guard) = attached_subnets_cache().lock() {
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
+    }
+}
+
 impl AttachedSubnets {
     /// Read this host's interfaces with a short 2s TTL cache so concurrent exit dials and DoH
     /// candidate screening do not issue synchronous `getifaddrs()` dumps on every packet/hop.
     fn current() -> std::io::Result<std::sync::Arc<Self>> {
-        use std::sync::{Arc, Mutex, OnceLock};
+        use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        type AttachedCache = Mutex<Option<(Instant, Arc<AttachedSubnets>)>>;
         const CACHE_TTL: Duration = Duration::from_secs(2);
-        static CACHE: OnceLock<AttachedCache> = OnceLock::new();
-        let now = Instant::now();
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock()
-            && let Some((ts, ref snap)) = *guard
-            && now.saturating_duration_since(ts) < CACHE_TTL
-        {
-            return Ok(Arc::clone(snap));
-        }
+        let cache = attached_subnets_cache();
+        let gen_before = {
+            let now = Instant::now();
+            match cache.lock() {
+                Ok(guard) => {
+                    if let Some((ts, ref snap)) = guard.1
+                        && now.saturating_duration_since(ts) < CACHE_TTL
+                    {
+                        return Ok(Arc::clone(snap));
+                    }
+                    guard.0
+                }
+                Err(_) => 0,
+            }
+        };
         let fresh = Arc::new(Self::from_interfaces(&if_addrs::get_if_addrs()?));
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((now, Arc::clone(&fresh)));
+        let done_at = Instant::now();
+        if let Ok(mut guard) = cache.lock()
+            && guard.0 == gen_before
+        {
+            guard.1 = Some((done_at, Arc::clone(&fresh)));
         }
         Ok(fresh)
     }

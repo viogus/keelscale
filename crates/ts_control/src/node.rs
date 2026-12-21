@@ -214,9 +214,10 @@ impl ExitNodeSelector {
         self.resolve_in_tailnet(peers, None)
     }
 
-    /// Resolve this selector against `peers`, restricting bare [`ExitNodeSelector::Name`] matches
-    /// to peers in `local_tailnet` (or peers with no tailnet suffix) when `local_tailnet` is known
-    /// so an external shared-in peer cannot hijack short-name exit-node selection.
+    /// Resolve this selector against `peers`, restricting [`ExitNodeSelector::Auto`] and bare
+    /// [`ExitNodeSelector::Name`] matches to peers in `local_tailnet` (failing closed when
+    /// `local_tailnet` is known and a peer's tailnet is `None` or mismatches) so an external
+    /// shared-in peer cannot hijack exit-node selection.
     pub fn resolve_in_tailnet<'a>(
         &self,
         peers: impl Iterator<Item = &'a Node>,
@@ -229,6 +230,7 @@ impl ExitNodeSelector {
                         && !node.unsigned_peer_api_only
                         && node.online != Some(false)
                         && node.advertises_exit_v4()
+                        && node.in_local_tailnet(local_tailnet)
                 })
                 .collect();
             let any_explicit_online = eligible.iter().any(|n| n.online == Some(true));
@@ -260,21 +262,14 @@ impl ExitNodeSelector {
                 ExitNodeSelector::StableId(id) => &node.stable_id == id,
                 ExitNodeSelector::Ip(ip) => node.tailnet_address.contains(*ip),
                 ExitNodeSelector::Name(name) => {
-                    if bare_name_query
-                        && let Some(tn) = local_tailnet
-                        && node
-                            .tailnet
-                            .as_deref()
-                            .is_some_and(|pt| !pt.eq_ignore_ascii_case(tn))
-                    {
+                    if bare_name_query && !node.in_local_tailnet(local_tailnet) {
                         return false;
                     }
                     node.matches_name(name)
                 }
             })
-            .map(|node| &node.stable_id)
-            .min()
-            .cloned()
+            .min_by_key(|node| (!node.advertises_exit_node(), &node.stable_id))
+            .map(|node| node.stable_id.clone())
     }
 }
 
@@ -437,6 +432,23 @@ pub struct Node {
 }
 
 impl Node {
+    /// Return `true` iff this node belongs to `local_tailnet` (case-insensitive, ignoring trailing
+    /// dots and surrounding ASCII whitespace). Returns `true` when `local_tailnet` is `None` or
+    /// empty, and fails closed (`false`) when `local_tailnet` is known and `self.tailnet` is
+    /// `None` or mismatches.
+    pub fn in_local_tailnet(&self, local_tailnet: Option<&str>) -> bool {
+        let Some(tn) = local_tailnet
+            .map(|s| s.trim_end_matches('.').trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        self.tailnet
+            .as_deref()
+            .map(|s| s.trim_end_matches('.').trim())
+            .is_some_and(|pt| pt.eq_ignore_ascii_case(tn))
+    }
+
     /// The fully-qualified domain name of the node.
     ///
     /// This is a string of the form `$HOST.$TAILNET_DOMAIN.`. For tailnets controlled by
@@ -1114,6 +1126,9 @@ fn service_vips_from_cap_map(
             continue;
         };
         for (name, addrs) in &mappings.0 {
+            if validate_service_name(name).is_none() {
+                continue;
+            }
             let key = (*name).to_string();
             let seen = seen_by_svc.entry(key.clone()).or_default();
             let entry = out.entry(key).or_default();
@@ -1213,7 +1228,11 @@ impl From<&ts_control_serde::Node<'_>> for Node {
         let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
 
         let (raw_hostname, tailnet) = match fqdn_without_trailing_dot.split_once('.') {
-            Some((hostname, tailnet)) => (hostname, sanitize_tailnet_domain(tailnet)),
+            Some((hostname, raw_tailnet)) => match sanitize_tailnet_domain(raw_tailnet) {
+                Some(clean) => (hostname, Some(clean)),
+                None if !raw_tailnet.trim().is_empty() => (fqdn_without_trailing_dot, None),
+                None => (hostname, None),
+            },
             None => (fqdn_without_trailing_dot, None),
         };
         let hostname: String = raw_hostname.chars().filter(|c| !c.is_control()).collect();

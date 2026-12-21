@@ -851,6 +851,7 @@ impl TailnetManifest {
         let mut next_auto_id: i64 = 1;
         let mut seen_names = HashSet::new();
         let mut seen_keys = HashSet::new();
+        let mut seen_key_cofactors = HashSet::new();
         let mut seen_v4 = HashSet::new();
         let mut seen_v6 = HashSet::new();
         let mut resolved_nodes = Vec::with_capacity(manifest.nodes.len());
@@ -869,6 +870,14 @@ impl TailnetManifest {
             }
             if !seen_keys.insert(n.node_key) {
                 return Err(format!("duplicate node_key on node '{name}'"));
+            }
+            let Some(nk_cid) = ts_keys::x25519_cofactor_id(&n.node_key.to_bytes()) else {
+                return Err(format!("node '{name}' has low-order Curve25519 node_key"));
+            };
+            if !seen_key_cofactors.insert(nk_cid) {
+                return Err(format!(
+                    "node '{name}' shares a Curve25519 cofactor with another static node_key"
+                ));
             }
             if let Some(mk) = n.machine_key {
                 if mk.to_bytes().iter().all(|&b| b == 0) {

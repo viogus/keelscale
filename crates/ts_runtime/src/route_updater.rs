@@ -269,11 +269,12 @@ impl RouteUpdater {
         let exit_node_id = match exit_node_selector.as_ref() {
             Some(ts_control::ExitNodeSelector::Auto) => {
                 let home_region = *self.home_region_rx.borrow();
-                let picked = crate::auto_exit::pick_auto_exit_node(
+                let picked = crate::auto_exit::pick_auto_exit_node_in_tailnet(
                     state.peers.peers().iter(),
                     &udp_paths,
                     home_region,
                     self.last_exit_node_id.as_ref(),
+                    state.peers.local_tailnet(),
                 );
                 if *self.auto_exit_tx.borrow() != picked {
                     self.auto_exit_tx.send_replace(picked.clone());

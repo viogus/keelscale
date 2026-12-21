@@ -782,19 +782,34 @@ async fn resolve(
                 ts_forwarder::refuse_direct_host_exit_dst(ts_forwarder::FlowClass::ExitNode, sa)
                     .is_ok()
             };
+            let allow_public_exit_sa = |sa: SocketAddr| {
+                if !allow_exit_sa(sa) {
+                    return false;
+                }
+                if let std::net::IpAddr::V4(v4) = sa.ip().to_canonical()
+                    && (view.is_overlay_routed_v4(v4, true)
+                        || view.is_blocked_unrouted_overlay_v4(v4, true))
+                {
+                    return false;
+                }
+                true
+            };
             let eff_upstreams: Vec<UpstreamTarget> = upstreams
                 .into_iter()
                 .filter_map(|u| match u {
-                    UpstreamTarget::Udp(sa) => allow_exit_sa(sa).then_some(UpstreamTarget::Udp(sa)),
+                    UpstreamTarget::Udp(sa) => {
+                        allow_public_exit_sa(sa).then_some(UpstreamTarget::Udp(sa))
+                    }
                     UpstreamTarget::Doh(mut doh) => {
                         if !doh.bootstrap_v4.is_empty() {
-                            doh.bootstrap_v4
-                                .retain(|ip| allow_exit_sa(SocketAddr::from((*ip, doh.port))));
+                            doh.bootstrap_v4.retain(|ip| {
+                                allow_public_exit_sa(SocketAddr::from((*ip, doh.port)))
+                            });
                             if doh.bootstrap_v4.is_empty() {
                                 return None;
                             }
                         } else if let Ok(ip) = doh.host.parse::<std::net::Ipv4Addr>()
-                            && !allow_exit_sa(SocketAddr::from((ip, doh.port)))
+                            && !allow_public_exit_sa(SocketAddr::from((ip, doh.port)))
                         {
                             return None;
                         }

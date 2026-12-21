@@ -84,6 +84,25 @@ pub fn seal_ping(
     Ok(buf)
 }
 
+/// Serialize and seal a disco [`Ping`] using a precomputed [`SalsaBox`] and cached public key.
+pub fn seal_ping_with_box(
+    our_pub: DiscoPublicKey,
+    our_node_key: NodePublicKey,
+    bx: &SalsaBox,
+    tx_id: TxId,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; Packet::size_for_message(Ping::size_with_padding(0))];
+
+    let pkt = Packet::init_from_bytes::<Ping>(&mut buf, |ping| {
+        ping.tx_id = tx_id;
+        ping.node_key = our_node_key;
+    })?;
+
+    pkt.encrypt_in_place_with_box(our_pub, bx, random_nonce())?;
+
+    Ok(buf)
+}
+
 /// Serialize and seal a disco [`Pong`] addressed to `receiver`.
 ///
 /// `src` is the address we observed the corresponding ping arriving from; echoing it back
@@ -172,6 +191,66 @@ where
     })?;
     pkt.encrypt_in_place(our_disco, receiver, random_nonce())?;
     Ok(buf)
+}
+
+/// Seal a [`CallMeMaybe`] using a precomputed [`SalsaBox`] and cached public key.
+pub fn seal_call_me_maybe_with_box(
+    our_pub: DiscoPublicKey,
+    bx: &SalsaBox,
+    endpoints: &[SocketAddr],
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf =
+        vec![0u8; Packet::size_for_message(CallMeMaybe::size_for_endpoint_count(endpoints.len()))];
+
+    let pkt = Packet::init_from_bytes::<CallMeMaybe>(&mut buf, |cmm| {
+        for (i, ep) in endpoints.iter().enumerate() {
+            cmm.endpoints[i] = Endpoint::from(*ep);
+        }
+    })?;
+
+    pkt.encrypt_in_place_with_box(our_pub, bx, random_nonce())?;
+
+    Ok(buf)
+}
+
+fn seal_bind_message_with_box<M>(
+    our_pub: DiscoPublicKey,
+    bx: &SalsaBox,
+    common: RelayHandshakeCommon,
+) -> Result<Vec<u8>, DiscoError>
+where
+    M: Message
+        + Sized
+        + From<BindUdpRelayEndpointCommon>
+        + zerocopy::Immutable
+        + zerocopy::TryFromBytes
+        + zerocopy::IntoBytes
+        + zerocopy::KnownLayout,
+{
+    let mut buf = vec![0u8; Packet::size_for_message(size_of::<M>())];
+    let pkt = Packet::init_from_bytes::<M>(&mut buf, |msg| {
+        *msg = M::from(common.to_wire());
+    })?;
+    pkt.encrypt_in_place_with_box(our_pub, bx, random_nonce())?;
+    Ok(buf)
+}
+
+/// Seal a [`BindUdpRelayEndpoint`] (disco `0x04`) using a precomputed [`SalsaBox`].
+pub fn seal_relay_bind_with_box(
+    our_pub: DiscoPublicKey,
+    bx: &SalsaBox,
+    common: RelayHandshakeCommon,
+) -> Result<Vec<u8>, DiscoError> {
+    seal_bind_message_with_box::<BindUdpRelayEndpoint>(our_pub, bx, common)
+}
+
+/// Seal a [`BindUdpRelayEndpointAnswer`] (disco `0x06`) using a precomputed [`SalsaBox`].
+pub fn seal_relay_bind_answer_with_box(
+    our_pub: DiscoPublicKey,
+    bx: &SalsaBox,
+    common: RelayHandshakeCommon,
+) -> Result<Vec<u8>, DiscoError> {
+    seal_bind_message_with_box::<BindUdpRelayEndpointAnswer>(our_pub, bx, common)
 }
 
 /// Seal a [`BindUdpRelayEndpoint`] (disco `0x04`) — the first message of the bind handshake,

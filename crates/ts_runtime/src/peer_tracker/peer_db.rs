@@ -133,21 +133,18 @@ impl PeerDb {
 
     /// Update the local node's tailnet domain, rebuilding `name_idx` when it changes so bare
     /// hostnames only resolve peers from the local tailnet (or peers with no tailnet suffix).
-    pub fn set_local_tailnet(&mut self, tailnet: Option<String>) {
+    pub fn set_local_tailnet(&mut self, tailnet: Option<String>) -> bool {
         let norm = tailnet.map(|t| canon_name(&t)).filter(|t| !t.is_empty());
         if self.local_tailnet == norm {
-            return;
+            return false;
         }
         self.local_tailnet = norm;
         self.rebuild_name_idx();
+        true
     }
 
     fn bare_hostname_allowed(local_tailnet: Option<&str>, node: &Node) -> bool {
-        local_tailnet.is_none_or(|tn| {
-            node.tailnet
-                .as_deref()
-                .is_none_or(|pt| pt.eq_ignore_ascii_case(tn))
-        })
+        node.in_local_tailnet(local_tailnet)
     }
 
     fn rebuild_name_idx(&mut self) {
@@ -344,11 +341,18 @@ impl PeerDb {
             }
             if let Some(fqdn) = new.fqdn_opt(false) {
                 let fqdn_key = canon_name(&fqdn);
-                if can_claim_unique(
-                    self.index_state.name_idx.get(&fqdn_key).copied(),
-                    &self.peers,
-                    new,
-                ) {
+                let allow_fqdn_claim = match self.index_state.name_idx.get(&fqdn_key).copied() {
+                    None => true,
+                    Some(owner) if owner == id => true,
+                    Some(owner) => match self.peers.get(&owner) {
+                        None => true,
+                        Some(owner_node) if is_live(new) && is_live(owner_node) => {
+                            new.stable_id < owner_node.stable_id
+                        }
+                        Some(owner_node) => is_live(new) || !is_live(owner_node),
+                    },
+                };
+                if allow_fqdn_claim {
                     self.index_state.name_idx.insert(fqdn_key, id);
                 }
             }

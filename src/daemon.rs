@@ -965,10 +965,11 @@ async fn rebuild_device_with_rollback(
             }
         } else if !has_running
             && !err.starts_with("daemon shutting down")
-            && let Err(re) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+            && let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
                 prev_prefs,
+                next_prefs,
             )
         {
             tracing::error!(error = %re, "restoring standby exit guard after failed offline rebuild failed");
@@ -1133,21 +1134,25 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         if let Err(err) =
             crate::daemon_exit_guard::try_reconcile_standby_dns(&ctx.args, Some(&next_prefs))
         {
-            crate::daemon_exit_guard::rollback_offline_standby(
+            if let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
                 &prev_prefs,
                 &next_prefs,
-            );
+            ) {
+                tracing::error!(error = %re, "rolling back offline standby after DNS pin failure failed");
+            }
             return Err(format!("standby exit DNS pinning failed: {err}"));
         }
         if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
-            crate::daemon_exit_guard::rollback_offline_standby(
+            if let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
                 &prev_prefs,
                 &next_prefs,
-            );
+            ) {
+                tracing::error!(error = %re, "rolling back offline standby after prefs commit failure failed");
+            }
             return Err(err);
         }
     } else if need_rebuild {
@@ -1605,11 +1610,20 @@ async fn start_or_replace_device_with_prefs(
                     .await
             };
         }
+        let has_exit_fallback =
+            crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, target_prefs).is_some()
+                || pre_abort_prefs.as_ref().is_some_and(|p| {
+                    crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
+                });
+        let accept_dns =
+            target_prefs.accept_dns || pre_abort_prefs.as_ref().is_some_and(|p| p.accept_dns);
         if let Some(persisted) = standby_after_abort {
-            if let Err(e) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns(
+            if let Err(e) = crate::daemon_exit_guard::arm_standby_and_reconcile_dns_with_fallback(
                 &ctx.exit_guard,
                 &ctx.args,
                 &persisted,
+                accept_dns,
+                !clean && has_exit_fallback,
             ) {
                 tracing::error!(error = %e, "reconciling standby exit kill-switch after startup abort failed");
             }
@@ -1617,18 +1631,10 @@ async fn start_or_replace_device_with_prefs(
                 ctx.exit_guard.disarm_handoff_to_running_device();
             }
         } else {
-            let has_exit_fallback =
-                crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, target_prefs)
-                    .is_some()
-                    || pre_abort_prefs.as_ref().is_some_and(|p| {
-                        crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
-                    });
             let active = ctx
                 .exit_guard
                 .teardown_and_probe_active(ctx.args.tun_name.as_deref())
                 || (!clean && has_exit_fallback);
-            let accept_dns =
-                target_prefs.accept_dns || pre_abort_prefs.as_ref().is_some_and(|p| p.accept_dns);
             crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
                 &ctx.args,
                 if active {

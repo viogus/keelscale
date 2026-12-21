@@ -38,6 +38,8 @@ pub mod server;
 pub mod state;
 #[forbid(unsafe_code)]
 mod state_helpers;
+#[forbid(unsafe_code)]
+mod state_restore;
 pub mod sys;
 #[forbid(unsafe_code)]
 pub mod tls;

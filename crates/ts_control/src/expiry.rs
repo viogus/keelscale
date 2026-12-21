@@ -262,6 +262,7 @@ pub struct ExpiryManager {
 }
 
 const MAX_LATCHED_EXPIRED_KEYS: usize = 65_536;
+const MAX_PREVIOUSLY_EXPIRED_PEERS: usize = MAX_LATCHED_EXPIRED_KEYS / 2;
 
 fn canonical_bytes(key: NodePublicKey) -> [u8; 32] {
     ts_keys::canonicalize_x25519_public(key.to_bytes())
@@ -334,6 +335,7 @@ impl ExpiryManager {
         update: impl FnOnce(&mut PristinePeer),
         insert: impl FnOnce() -> PristinePeer,
     ) {
+        let prev_len = self.previously_expired.len();
         match self.previously_expired.entry(id) {
             std::collections::btree_map::Entry::Occupied(mut occ) => {
                 let memo = occ.get_mut();
@@ -354,6 +356,12 @@ impl ExpiryManager {
                 );
             }
             std::collections::btree_map::Entry::Vacant(vac) => {
+                // Keep `previously_expired` bounded to at most half of `MAX_LATCHED_EXPIRED_KEYS`
+                // so pinned entries can never saturate any latch queue or force `O(N^2)` scans /
+                // pinned victim eviction (`Red-Team 1 #2`).
+                if prev_len >= MAX_PREVIOUSLY_EXPIRED_PEERS {
+                    return;
+                }
                 let memo = insert();
                 Self::inc_pin_fields(
                     &mut self.pinned_cofactor_counts,
@@ -386,11 +394,6 @@ impl ExpiryManager {
                         }
                     }
                 }
-                while self.wire_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
-                    if let Some(evicted) = self.wire_expired_order.pop_front() {
-                        self.wire_expired_keys.remove(&evicted);
-                    }
-                }
             }
         }
         if self.wire_expired_broken.insert(broken) {
@@ -409,11 +412,6 @@ impl ExpiryManager {
                             self.wire_expired_broken.remove(&cand);
                             break;
                         }
-                    }
-                }
-                while self.wire_expired_broken_order.len() > MAX_LATCHED_EXPIRED_KEYS {
-                    if let Some(evicted) = self.wire_expired_broken_order.pop_front() {
-                        self.wire_expired_broken.remove(&evicted);
                     }
                 }
             }
@@ -439,7 +437,6 @@ impl ExpiryManager {
             if self.local_expired_keys.len() >= MAX_LATCHED_EXPIRED_KEYS {
                 let mut attempts = 0usize;
                 let max_attempts = self.local_expired_order.len();
-                let mut evicted_one = false;
                 while attempts < max_attempts {
                     let Some((cand, cand_gen)) = self.local_expired_order.pop_front() else {
                         break;
@@ -457,20 +454,7 @@ impl ExpiryManager {
                         attempts += 1;
                     } else {
                         self.local_expired_keys.remove(&cand);
-                        evicted_one = true;
                         break;
-                    }
-                }
-                if !evicted_one {
-                    while let Some((cand, cand_gen)) = self.local_expired_order.pop_front() {
-                        if self
-                            .local_expired_keys
-                            .get(&cand)
-                            .is_some_and(|&(_, _, cur_gen)| cur_gen == cand_gen)
-                        {
-                            self.local_expired_keys.remove(&cand);
-                            break;
-                        }
                     }
                 }
             }
@@ -671,7 +655,7 @@ impl ExpiryManager {
         let local_trusted = eff_local >= epoch_plus_year
             && self
                 .min_control_time_raw_floor
-                .is_none_or(|f| eff_local + TimeDelta::days(1) >= f);
+                .is_none_or(|f| eff_local + TimeDelta::days(30) >= f);
         if local_trusted {
             if control_time > eff_local + TimeDelta::days(30) {
                 tracing::warn!(
@@ -695,7 +679,7 @@ impl ExpiryManager {
                 tracing::warn!(
                     %control_time,
                     floor = %f,
-                    "ignoring excessive pre-NTP jump beyond persisted watermark floor"
+                    "ignoring excessive jump beyond persisted watermark floor"
                 );
                 return self.clock_delta;
             }
@@ -1154,17 +1138,17 @@ impl ExpiryManager {
                     );
                     if !same_key && peer_canon_contributory {
                         self.remove_pristine(&peer.stable_id);
-                        return None;
+                    } else {
+                        let mut sanitized = peer.clone();
+                        sanitized.expired = true;
+                        sanitized.underlay_addresses.clear();
+                        sanitized.derp_region = None;
+                        sanitized.node_key = broken_pristine;
+                        return Some(FlaggedPeer {
+                            peer: sanitized,
+                            first_transition: false,
+                        });
                     }
-                    let mut sanitized = peer.clone();
-                    sanitized.expired = true;
-                    sanitized.underlay_addresses.clear();
-                    sanitized.derp_region = None;
-                    sanitized.node_key = broken_pristine;
-                    return Some(FlaggedPeer {
-                        peer: sanitized,
-                        first_transition: false,
-                    });
                 }
                 if peer_cofactor_id.is_some_and(|cid| self.local_expired_keys.contains_key(&cid)) {
                     let mut sanitized = peer.clone();

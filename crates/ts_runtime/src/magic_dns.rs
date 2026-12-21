@@ -307,6 +307,19 @@ impl DnsView {
             }
         };
 
+        if !canon.contains('.')
+            && let Some(me) = self.self_node.as_ref()
+            && !me.expired
+            && !me.unsigned_peer_api_only
+            && me
+                .hostname
+                .strip_suffix('.')
+                .unwrap_or(&me.hostname)
+                .to_ascii_lowercase()
+                == canon
+        {
+            return Some(addr_of(me.clone()));
+        }
         if !canon.contains('.') && !self.cfg.search_domains.is_empty() {
             for suffix in &self.cfg.search_domains {
                 if let Some(node) = self.node_by_name(&format!("{canon}.{suffix}")) {
@@ -554,9 +567,12 @@ fn is_blocked_unrouted_overlay_v4(
         })
 }
 
+#[cfg(feature = "tun")]
+pub(crate) const AWS_VPC_DNS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 253);
+
 /// Owned snapshot of overlay IPv4 routing policy for deferred TUN-mode DoH runtime bootstrap.
 #[cfg(feature = "tun")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OverlayRouteSnapshot {
     pub(crate) recursive: bool,
     pub(crate) accept_routes: bool,
@@ -646,6 +662,9 @@ impl OverlayRouteSnapshot {
     }
 
     pub(crate) fn is_blocked_v4(&self, ip: Ipv4Addr) -> bool {
+        if ip == AWS_VPC_DNS_V4 {
+            return false;
+        }
         if !self.recursive && self.local_subnets_v4.iter().any(|net| net.contains(&ip)) {
             return false;
         }

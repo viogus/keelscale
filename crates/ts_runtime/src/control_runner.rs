@@ -1449,7 +1449,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     let local_trusted = eff_local >= epoch_plus_year
                         && self
                             .boot_persisted_control_time
-                            .is_none_or(|(bf, _, _)| eff_local + chrono::TimeDelta::days(1) >= bf);
+                            .is_none_or(|(bf, _, _)| eff_local + chrono::TimeDelta::days(30) >= bf);
                     let capped_ct = if local_trusted {
                         Some(ct.min(eff_local + chrono::TimeDelta::minutes(10)))
                     } else {
@@ -1506,7 +1506,12 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     self.rearm_self_expiry_timer(mono_now, local_now, key_expired, ctx.actor_ref());
                 } else {
                     let cached = self.self_node.borrow().clone();
-                    if let Some(node) = cached
+                    let in_reauth_or_expired = matches!(
+                        *self.params.state_tx.borrow(),
+                        crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
+                    );
+                    if !in_reauth_or_expired
+                        && let Some(node) = cached
                         && (control_time_changed
                             || node.node_key_expiry.is_some()
                             || self.local_expired_self.is_some()
@@ -1715,7 +1720,11 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
         let node = self.self_node.borrow().clone();
-        if let Some(node) = node {
+        let in_reauth_or_expired = matches!(
+            *self.params.state_tx.borrow(),
+            crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
+        );
+        if !in_reauth_or_expired && let Some(node) = node {
             let key_expired = self
                 .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                 .await;
@@ -1737,7 +1746,11 @@ impl Message<RetryExpiredReauthAfterCooldown> for ControlRunner {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
         let node = self.self_node.borrow().clone();
-        if let Some(node) = node {
+        let in_reauth_or_expired = matches!(
+            *self.params.state_tx.borrow(),
+            crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
+        );
+        if !in_reauth_or_expired && let Some(node) = node {
             let key_expired = self
                 .evaluate_self_node_expiry(&node, mono_now, local_now, false)
                 .await;

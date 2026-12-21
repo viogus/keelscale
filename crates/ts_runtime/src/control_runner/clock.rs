@@ -32,6 +32,13 @@ pub(crate) struct ControlClock {
     min_floor_mono: Option<ClockStamp>,
 }
 
+#[cfg(test)]
+impl ControlClock {
+    pub(super) fn anchor_local(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.anchor.and_then(|(_, al, _, _)| al)
+    }
+}
+
 pub(crate) fn elapsed_with_boottime(
     mono_now: Instant,
     mono_then: Instant,
@@ -215,7 +222,7 @@ impl ControlClock {
         let local_trusted = eff_local >= epoch_plus_year
             && self
                 .min_raw_floor
-                .is_none_or(|f| eff_local + chrono::TimeDelta::days(1) >= f);
+                .is_none_or(|f| eff_local + chrono::TimeDelta::days(30) >= f);
         if local_trusted {
             if control_time > eff_local + chrono::TimeDelta::days(30) {
                 tracing::warn!(%control_time, %eff_local, "ignoring far-future MapResponse.ControlTime");
@@ -232,7 +239,7 @@ impl ControlClock {
                 tracing::warn!(
                     %control_time,
                     floor = %f,
-                    "ignoring excessive pre-NTP jump beyond persisted watermark floor"
+                    "ignoring excessive jump beyond persisted watermark floor"
                 );
                 return (false, false);
             }
@@ -334,6 +341,18 @@ impl ControlClock {
                 boot_now,
             ));
             self.anchor_local_trusted = local_trusted;
+        } else if is_correction_to_local
+            && local_usable
+            && (!self.anchor_local_trusted
+                || self.anchor.is_some_and(|(_, al_opt, _, _)| {
+                    al_opt.is_none_or(|al| {
+                        (eff_local - al).abs()
+                            > chrono::TimeDelta::seconds(ts_control::MIN_CLOCK_DELTA_SECS)
+                    })
+                }))
+        {
+            self.anchor = Some((control_time, Some(eff_local), mono_now, boot_now));
+            self.anchor_local_trusted = local_trusted;
         }
         (true, advance_anchor)
     }
@@ -359,11 +378,15 @@ impl ControlClock {
                     (Some(_), Some(_)) => elapsed_with_boottime(mono_now, at, boot_now, ab),
                     _ => {
                         let mono_el = mono_now.saturating_duration_since(at);
-                        if let Some(al) = al_opt
-                            && eff_local >= al
-                        {
-                            let wall_el = (eff_local - al).to_std().unwrap_or(Duration::ZERO);
-                            mono_el.max(wall_el)
+                        if let Some(al) = al_opt {
+                            let baseline = al.max(ct);
+                            if eff_local >= baseline {
+                                let wall_el =
+                                    (eff_local - baseline).to_std().unwrap_or(Duration::ZERO);
+                                mono_el.max(wall_el)
+                            } else {
+                                mono_el
+                            }
                         } else {
                             mono_el
                         }

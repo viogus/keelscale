@@ -432,40 +432,78 @@ else
       echo \"ERROR: missing remote artifact noise-\${stamp}.key\" >&2
       exit 1
     fi
-  ' _ '$OFFSITE_BK_DIR' '$WANT_STAMP' '$ALLOW_LEGACY_NO_NOISE_KEY'" > "$TMPD/bundle.tar"
-  python3 - "$TMPD/bundle.tar" "$TMPD/raw" "$ALLOW_LEGACY_NO_NOISE_KEY" <<'PY'
-import os, pathlib, re, shutil, sys, tarfile
+  ' _ '$OFFSITE_BK_DIR' '$WANT_STAMP' '$ALLOW_LEGACY_NO_NOISE_KEY'" | head -c 268435457 > "$TMPD/bundle.tar"
+  _bundle_bytes=$(wc -c < "$TMPD/bundle.tar" | tr -d ' ')
+  if [ "$_bundle_bytes" -eq 0 ] || [ "$_bundle_bytes" -gt 268435456 ]; then
+    echo "ERROR: Remote snapshot bundle empty or exceeds 268435456 byte limit (${_bundle_bytes}B)" >&2
+    exit 1
+  fi
+  python3 - "$TMPD/bundle.tar" "$TMPD/raw" "$ALLOW_LEGACY_NO_NOISE_KEY" "$WANT_STAMP" <<'PY'
+import os, pathlib, re, sys, tarfile
 
 tar_path = pathlib.Path(sys.argv[1])
 dest_root = pathlib.Path(sys.argv[2]).resolve()
 allow_legacy = sys.argv[3] == "1"
+want_stamp = sys.argv[4]
 
 name_re = re.compile(r"^(sha256|db|cfg|noise)-([0-9]{8}-[0-9]{6})\.(txt|sqlite|tgz|key)$")
 expected_ext = {"sha256": "txt", "db": "sqlite", "cfg": "tgz", "noise": "key"}
 max_total_bytes = 256 * 1024 * 1024
+max_members = 8
 
 with tarfile.open(tar_path, "r:") as tf:
-    members = tf.getmembers()
-    if not members:
-        raise SystemExit("ERROR: empty remote snapshot bundle")
     seen = set()
     stamps = set()
     total_bytes = 0
-    for m in members:
+    count = 0
+    for m in tf:
+        count += 1
+        if count > max_members:
+            raise SystemExit(f"ERROR: snapshot bundle exceeds {max_members} member limit")
         if "/" in m.name or m.name in ("", ".", ".."):
             raise SystemExit(f"ERROR: unsafe member name in snapshot bundle: {m.name!r}")
         if not m.isfile():
             raise SystemExit(f"ERROR: disallowed non-regular entry in snapshot bundle: {m.name!r}")
+        if m.issparse() or any(k.startswith("GNU.sparse.") for k in m.pax_headers):
+            raise SystemExit(f"ERROR: sparse member disallowed in snapshot bundle: {m.name!r}")
         match = name_re.match(m.name)
         if not match or expected_ext[match.group(1)] != match.group(3):
             raise SystemExit(f"ERROR: unexpected file in snapshot bundle: {m.name!r}")
+        if want_stamp and match.group(2) != want_stamp:
+            raise SystemExit(f"ERROR: bundle stamp {match.group(2)} != requested {want_stamp}")
         if m.name in seen:
             raise SystemExit(f"ERROR: duplicate member in snapshot bundle: {m.name!r}")
         seen.add(m.name)
         stamps.add(match.group(2))
         if m.size < 0 or total_bytes + m.size > max_total_bytes:
             raise SystemExit(f"ERROR: snapshot bundle exceeds {max_total_bytes} byte limit")
-        total_bytes += m.size
+        src = tf.extractfile(m)
+        if src is None:
+            raise SystemExit(f"ERROR: unreadable bundle member {m.name!r}")
+        out_path = (dest_root / m.name).resolve()
+        if out_path.parent != dest_root:
+            raise SystemExit(f"ERROR: escaped raw directory for {m.name!r}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(out_path, flags, 0o600)
+        written = 0
+        try:
+            with os.fdopen(fd, "wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > m.size or total_bytes + written > max_total_bytes:
+                        raise SystemExit(f"ERROR: bundle member {m.name!r} exceeded declared byte limit")
+                    dst.write(chunk)
+        finally:
+            src.close()
+        if written != m.size:
+            raise SystemExit(f"ERROR: truncated bundle member {m.name!r}")
+        total_bytes += written
+        os.chmod(out_path, 0o600)
+    if not seen:
+        raise SystemExit("ERROR: empty remote snapshot bundle")
     if len(stamps) != 1:
         raise SystemExit(f"ERROR: inconsistent snapshot timestamps in bundle: {sorted(stamps)}")
     stamp = next(iter(stamps))
@@ -474,16 +512,6 @@ with tarfile.open(tar_path, "r:") as tf:
             raise SystemExit(f"ERROR: missing required file {req} in snapshot bundle")
     if not allow_legacy and f"noise-{stamp}.key" not in seen:
         raise SystemExit(f"ERROR: missing noise-{stamp}.key in snapshot bundle")
-    for m in members:
-        src = tf.extractfile(m)
-        if src is None:
-            raise SystemExit(f"ERROR: unreadable bundle member {m.name!r}")
-        out_path = (dest_root / m.name).resolve()
-        if out_path.parent != dest_root:
-            raise SystemExit(f"ERROR: escaped raw directory for {m.name!r}")
-        with src, open(out_path, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        os.chmod(out_path, 0o600)
 PY
   rm -f "$TMPD/bundle.tar"
 
@@ -496,6 +524,10 @@ PY
   STAMP="${_base#sha256-}"
   STAMP="${STAMP%.txt}"
   validate_stamp "$STAMP"
+  if [ -n "$WANT_STAMP" ] && [ "$STAMP" != "$WANT_STAMP" ]; then
+    echo "ERROR: Downloaded snapshot stamp '$STAMP' != requested '$WANT_STAMP'" >&2
+    exit 1
+  fi
 fi
 
 NOISE_SRC="$TMPD/raw/noise-${STAMP}.key"

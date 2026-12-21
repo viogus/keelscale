@@ -71,8 +71,20 @@ pub fn pick_auto_exit_node<'a>(
     home_region: Option<RegionId>,
     current: Option<&StableNodeId>,
 ) -> Option<StableNodeId> {
+    pick_auto_exit_node_in_tailnet(peers, udp_paths, home_region, current, None)
+}
+
+/// Tailnet-scoped variant of [`pick_auto_exit_node`] restricting automatic exit-node candidates
+/// to `local_tailnet` when known (failing closed on `node.tailnet == None` or mismatches).
+pub fn pick_auto_exit_node_in_tailnet<'a>(
+    peers: impl Iterator<Item = (&'a PeerId, &'a Node)>,
+    udp_paths: &HashMap<PeerId, PeerUdpPathSummary>,
+    home_region: Option<RegionId>,
+    current: Option<&StableNodeId>,
+    local_tailnet: Option<&str>,
+) -> Option<StableNodeId> {
     let raw_eligible: Vec<(PeerId, &'a Node)> = peers
-        .filter(|(_, node)| is_eligible_exit_peer(node))
+        .filter(|(_, node)| is_eligible_exit_peer(node) && node.in_local_tailnet(local_tailnet))
         .map(|(id, node)| (*id, node))
         .collect();
     if raw_eligible.is_empty() {

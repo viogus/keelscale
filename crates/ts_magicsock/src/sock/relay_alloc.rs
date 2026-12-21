@@ -101,7 +101,7 @@ struct TargetAllocWindow {
 
 #[derive(Default)]
 pub(super) struct RelayAllocState {
-    pending_by_gen: HashMap<u32, PendingRelayAlloc>,
+    pub(super) pending_by_gen: HashMap<u32, PendingRelayAlloc>,
     attempts_by_target: HashMap<DiscoPublicKey, TargetAllocWindow>,
     ready_via: VecDeque<ViaAnnouncement>,
 }
@@ -730,7 +730,10 @@ impl MagicSock {
             return RelayedDisco::Consumed;
         }
         let [a, b] = client_disco;
-        if a == b || (a != sender && b != sender) {
+        if a == b
+            || (a != sender && b != sender)
+            || ts_keys::x25519_keys_share_cofactor(&a.to_bytes(), &b.to_bytes())
+        {
             return RelayedDisco::Consumed;
         }
         let other = if a == sender { b } else { a };

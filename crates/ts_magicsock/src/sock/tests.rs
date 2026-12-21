@@ -8874,3 +8874,77 @@ async fn post_e7ead44_magicsock_torsion_self_key_rejected_and_ping_sweep_survive
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn post_33064f1_pre_aead_no_sender_starvation_invalid_cache_and_post_aead_derp_box() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_pub = our_disco.public_key();
+    let peer_sk = DiscoPrivateKey::random();
+    let peer_pub = peer_sk.public_key();
+    let peer_node = NodePublicKey::from([0x22u8; 32]);
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco.clone(),
+        NodePublicKey::from([0x11u8; 32]),
+    )
+    .await
+    .unwrap();
+
+    // `note_peer_activity` rejects self/invalid disco keys.
+    assert!(!sock.note_peer_activity(&our_pub, Instant::now()));
+    assert!(sock.paths.lock().unwrap().is_empty());
+
+    // Low-order / non-contributory key populates `invalid_disco_keys` and never drains `udp_uncached_dh_bucket`.
+    let mut low_order = [0u8; 32];
+    low_order[0] = 1;
+    let low_dk = DiscoPublicKey::from(low_order);
+    let dh_before = sock.udp_uncached_dh_bucket.lock().unwrap().0;
+    assert!(sock.get_or_cache_disco_box(low_dk, true).is_none());
+    assert!(sock.get_or_cache_disco_box(low_dk, true).is_none());
+    assert!(sock.invalid_disco_keys.lock().unwrap().contains(&low_dk));
+    assert_eq!(sock.udp_uncached_dh_bucket.lock().unwrap().0, dh_before);
+
+    // Unbound spoofed packets from many IPs naming `peer_pub` cannot starve `peer_pub` (no sender bucket).
+    let mut spoof_ok = false;
+    for i in 0..20u8 {
+        let src: IpAddr = format!("198.51.100.{}", i + 10).parse().unwrap();
+        for _ in 0..100 {
+            spoof_ok = sock.try_take_udp_pre_aead_disco_token(src, peer_pub, false);
+        }
+    }
+    assert!(spoof_ok);
+    assert!(sock.try_take_udp_pre_aead_disco_token(
+        "198.51.100.250".parse().unwrap(),
+        peer_pub,
+        false
+    ));
+
+    // `open_derp_disco_cached` refuses to insert `SalsaBox` on bad AEAD tag.
+    let mut forged = disco::seal_ping(&peer_sk, peer_node, &our_pub, [3u8; 12]).unwrap();
+    let end = forged.len() - 1;
+    forged[end] ^= 0xAA;
+    assert!(
+        sock.open_derp_disco_cached(&mut forged, &peer_node)
+            .is_err()
+    );
+    assert!(!sock.disco_boxes.lock().unwrap().contains_key(&peer_pub));
+
+    // When `member_verifier` rejects an unknown disco key, `open_derp_disco_cached` refuses it
+    // before touching `disco_boxes` or `derp_uncached_dh_buckets`.
+    let sock_mv = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([0x12u8; 32]),
+    )
+    .await
+    .unwrap()
+    .with_member_verifier(Arc::new(|_| false));
+    let mut valid_unknown = disco::seal_ping(&peer_sk, peer_node, &our_pub, [4u8; 12]).unwrap();
+    assert!(
+        sock_mv
+            .open_derp_disco_cached(&mut valid_unknown, &peer_node)
+            .is_err()
+    );
+    assert!(!sock_mv.disco_boxes.lock().unwrap().contains_key(&peer_pub));
+    assert!(sock_mv.derp_uncached_dh_buckets.lock().unwrap().is_empty());
+}

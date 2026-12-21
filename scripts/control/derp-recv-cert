@@ -145,6 +145,11 @@ for _f in fullchain.pem privkey.pem SHA256SUMS; do
         echo "Missing or invalid unpacked file: $_f" >&2
         exit 1
     }
+    _fbytes=$(wc -c < "$STAGE_DIR/unpack/$_f" | tr -d ' ')
+    if [ "$_fbytes" -eq 0 ] || [ "$_fbytes" -gt 524288 ]; then
+        echo "Unpacked certificate artifact $_f exceeds 524288 byte limit (${_fbytes}B)" >&2
+        exit 1
+    fi
 done
 [ -z "$(find "$STAGE_DIR/unpack" -mindepth 1 -links +1)" ] || {
     echo "Hardlinked file detected in unpacked certificate stage" >&2
@@ -156,6 +161,12 @@ LC_ALL=C grep -Eqv '^[0-9a-f]{64}  (fullchain\.pem|privkey\.pem)$' "$STAGE_DIR/u
 [ "$_rc" -eq 1 ] || { echo "Malformed SHA256SUMS entry in certificate archive" >&2; exit 1; }
 [ "$(wc -l < "$STAGE_DIR/unpack/SHA256SUMS" | tr -d ' ')" -eq 2 ] || {
     echo "Unexpected SHA256SUMS line count" >&2
+    exit 1
+}
+awk '{print $2}' "$STAGE_DIR/unpack/SHA256SUMS" | LC_ALL=C sort > "$STAGE_DIR/sums.names"
+printf 'fullchain.pem\nprivkey.pem\n' > "$STAGE_DIR/sums.expected"
+cmp -s "$STAGE_DIR/sums.names" "$STAGE_DIR/sums.expected" || {
+    echo "SHA256SUMS must list fullchain.pem and privkey.pem distinctly" >&2
     exit 1
 }
 (cd "$STAGE_DIR/unpack" && sha256sum -c SHA256SUMS >/dev/null) || {

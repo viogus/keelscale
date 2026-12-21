@@ -553,8 +553,10 @@ with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as
             or cm.size > 262144
         ):
             raise SystemExit(f"APK disallowed/oversized control member: {cm.name}")
-        if (cm.mode & 0o6002) != 0:
+        if (cm.mode & 0o6022) != 0:
             raise SystemExit(f"APK unsafe control member mode {oct(cm.mode & 0o7777)}: {cm.name}")
+        if cm.uid != 0 or cm.gid != 0 or cm.uname not in ("", "root") or cm.gname not in ("", "root"):
+            raise SystemExit(f"APK non-root control member owner: {cm.name} ({cm.uid}:{cm.gid} {cm.uname}:{cm.gname})")
         if cnorm in cnames:
             raise SystemExit(f"APK duplicate control member: {cm.name}")
         cnames.add(cnorm)
@@ -563,11 +565,12 @@ with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as
     info = ctf.extractfile(".PKGINFO").read().decode("utf-8")
     seen_info_keys = set()
     for line in info.splitlines():
-        for key in ("pkgname", "pkgver", "arch", "datahash"):
-            if line.startswith(f"{key} = "):
-                if key in seen_info_keys:
-                    raise SystemExit(f"APK duplicate .PKGINFO key: {key}")
-                seen_info_keys.add(key)
+        if "=" in line and not line.lstrip().startswith("#"):
+            k = line.split("=", 1)[0].strip()
+            if k in ("pkgname", "pkgver", "arch", "datahash"):
+                if k in seen_info_keys:
+                    raise SystemExit(f"APK duplicate .PKGINFO key: {k}")
+                seen_info_keys.add(k)
         if line.startswith("pkgname = "):
             pkgname = line.split(" = ", 1)[1].strip()
         elif line.startswith("pkgver = "):
@@ -634,10 +637,12 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
         parent = os.path.dirname(norm)
         if parent and parent not in seen_dirs:
             raise SystemExit(f"APK missing parent dir '{parent}' before '{m.name}'")
+        if m.uid != 0 or m.gid != 0 or m.uname not in ("", "root") or m.gname not in ("", "root"):
+            raise SystemExit(f"APK non-root member owner: {m.name} ({m.uid}:{m.gid} {m.uname}:{m.gname})")
         if m.isdir():
             if norm not in allowed_dirs:
                 raise SystemExit(f"APK disallowed directory entry: {norm}")
-            if (m.mode & 0o6002) != 0:
+            if (m.mode & 0o6022) != 0:
                 raise SystemExit(f"APK unsafe dir mode {oct(m.mode & 0o7777)}: {norm}")
             if norm == "etc/keelscale" and (m.mode & 0o7777) != 0o700:
                 raise SystemExit(f"APK etc/keelscale mode {oct(m.mode & 0o7777)} != 0o700")
@@ -645,7 +650,7 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
         elif m.isfile():
             if norm not in allowed_files:
                 raise SystemExit(f"APK disallowed file entry: {norm}")
-            if (m.mode & 0o6002) != 0:
+            if (m.mode & 0o6022) != 0:
                 raise SystemExit(f"APK unsafe file mode {oct(m.mode & 0o7777)}: {norm}")
             if m.size < 0 or m.size > max_bytes or (total_extracted + m.size) > max_total_extracted:
                 raise SystemExit(f"APK file exceeds size budget: {norm} ({m.size} B)")

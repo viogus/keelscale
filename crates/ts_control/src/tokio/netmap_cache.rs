@@ -103,9 +103,20 @@ pub fn netmap_caching_enabled(cap_map: &NodeCapMap) -> bool {
 /// Constructed from [`Config::netmap_cache_dir`](crate::Config::netmap_cache_dir). Cheap to clone
 /// (it is a path); all I/O errors are logged and swallowed — a cache is an optimization, and losing
 /// it must never take the netmap stream or the node's start-up down with it.
+type PreNtpOrigin = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            chrono::DateTime<chrono::Utc>,
+            std::time::Instant,
+            Option<std::time::Duration>,
+        )>,
+    >,
+>;
+
 #[derive(Debug, Clone)]
 pub struct NetmapCache {
     dir: PathBuf,
+    pre_ntp_origin: PreNtpOrigin,
 }
 
 impl NetmapCache {
@@ -113,7 +124,10 @@ impl NetmapCache {
     /// not here, so constructing a cache for a node control never grants the attribute to touches
     /// the filesystem exactly zero times.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            pre_ntp_origin: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     /// The file the cached netmap frame lives in.
@@ -335,12 +349,25 @@ impl NetmapCache {
         let text = core::str::from_utf8(&bytes).ok()?.trim();
         let unix = text.parse::<i64>().ok()?;
         let dt = chrono::DateTime::from_timestamp(unix, 0)?;
-        is_sane_loaded_watermark(dt).then_some(dt)
+        let local_now = current_utc_now();
+        if !is_sane_loaded_watermark_at(dt, local_now) {
+            return None;
+        }
+        let epoch_plus_year = crate::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
+        if local_now < epoch_plus_year || dt > local_now + chrono::TimeDelta::days(30) {
+            let mut origin = self
+                .pre_ntp_origin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            origin.get_or_insert((dt, std::time::Instant::now(), crate::monotonic_boottime()));
+        }
+        Some(dt)
     }
 
     /// Persist a monotonically advancing `ControlTime` watermark (`[H-02]`, `[M-01]`).
     pub async fn store_max_control_time(&self, ct: chrono::DateTime<chrono::Utc>) {
-        if !is_sane_loaded_watermark(ct) {
+        let local_now = current_utc_now();
+        if !is_sane_loaded_watermark_at(ct, local_now) {
             return;
         }
         static WATERMARK_STORE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
@@ -374,7 +401,34 @@ impl NetmapCache {
         {
             return;
         }
-        if !is_sane_stored_watermark(ct, prev) {
+        let local_now = current_utc_now();
+        let mono_now = std::time::Instant::now();
+        let boot_now = crate::monotonic_boottime();
+        let epoch_plus_year = crate::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
+        let pre_ntp_anchor = if local_now < epoch_plus_year
+            || prev.is_some_and(|p| p > local_now + chrono::TimeDelta::days(30))
+        {
+            let mut origin = self
+                .pre_ntp_origin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if origin.is_none()
+                && let Some(p) = prev
+            {
+                *origin = Some((p, mono_now, boot_now));
+            }
+            *origin
+        } else {
+            None
+        };
+        if !is_sane_stored_watermark_with_anchor(
+            ct,
+            prev,
+            local_now,
+            pre_ntp_anchor,
+            mono_now,
+            boot_now,
+        ) {
             return;
         }
         let body = format!("{}\n", ct.timestamp());
@@ -555,28 +609,70 @@ fn is_sane_loaded_watermark_at(
     true
 }
 
+#[cfg(test)]
 fn is_sane_loaded_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
     is_sane_loaded_watermark_at(dt, current_utc_now())
 }
 
-fn is_sane_stored_watermark_at(
+fn is_sane_stored_watermark_with_anchor(
     dt: chrono::DateTime<chrono::Utc>,
     prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
     local_now: chrono::DateTime<chrono::Utc>,
+    pre_ntp_anchor: Option<(
+        chrono::DateTime<chrono::Utc>,
+        std::time::Instant,
+        Option<std::time::Duration>,
+    )>,
+    mono_now: std::time::Instant,
+    boot_now: Option<std::time::Duration>,
 ) -> bool {
     if !is_sane_loaded_watermark_at(dt, local_now) {
         return false;
     }
     let epoch = crate::flag_expired_peers_epoch();
-    let local_trusted = local_now >= epoch + chrono::TimeDelta::days(365)
-        && prev_on_disk.is_none_or(|p| local_now + chrono::TimeDelta::days(1) >= p);
-    if local_trusted {
-        dt <= local_now + chrono::TimeDelta::days(30)
-    } else {
-        prev_on_disk.is_some_and(|p| dt <= p + chrono::TimeDelta::days(30))
+    if local_now >= epoch + chrono::TimeDelta::days(365)
+        && prev_on_disk.is_none_or(|p| p <= local_now + chrono::TimeDelta::days(30))
+    {
+        // Post-epoch host with consistent watermark: always bound stored watermark strictly to
+        // `local_now + 30d` so repeated writes can never ratchet forward.
+        return dt <= local_now + chrono::TimeDelta::days(30);
     }
+    // Pre-NTP host (or stale-RTC host with `prev_on_disk > local_now + 30d`): require an existing
+    // watermark and bound advancement against the immutable in-process `pre_ntp_anchor` (+30d
+    // offline gap margin) rather than mutating `prev_on_disk`.
+    if let Some((orig_ct, orig_mono, orig_boot)) = pre_ntp_anchor {
+        let elapsed = match (boot_now, orig_boot) {
+            (Some(b_now), Some(b0)) if b_now >= b0 => b_now - b0,
+            _ => mono_now.saturating_duration_since(orig_mono),
+        };
+        let expected = orig_ct
+            .checked_add_signed(
+                chrono::TimeDelta::from_std(elapsed).unwrap_or(chrono::TimeDelta::zero()),
+            )
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        return prev_on_disk.is_some() && dt <= expected + chrono::TimeDelta::days(30);
+    }
+    prev_on_disk.is_some_and(|p| dt <= p + chrono::TimeDelta::days(30))
 }
 
+#[cfg(test)]
+fn is_sane_stored_watermark_at(
+    dt: chrono::DateTime<chrono::Utc>,
+    prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
+    local_now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let mono_now = std::time::Instant::now();
+    is_sane_stored_watermark_with_anchor(
+        dt,
+        prev_on_disk,
+        local_now,
+        prev_on_disk.map(|p| (p, mono_now, None)),
+        mono_now,
+        None,
+    )
+}
+
+#[cfg(test)]
 fn is_sane_stored_watermark(
     dt: chrono::DateTime<chrono::Utc>,
     prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
@@ -1364,6 +1460,43 @@ mod tests {
             prev + chrono::TimeDelta::days(31),
             Some(prev),
             pre_epoch
+        ));
+    }
+
+    #[test]
+    fn post_33064f1_watermark_no_ratchet_post_epoch_or_pre_ntp() {
+        let local_2026 = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pre_epoch = crate::flag_expired_peers_epoch() - chrono::TimeDelta::days(30);
+        // Post-epoch host rejects loaded `+366d` watermark and never ratchets `local+29d` past `local+30d`.
+        assert!(!is_sane_loaded_watermark_at(
+            local_2026 + chrono::TimeDelta::days(366),
+            local_2026
+        ));
+        assert!(!is_sane_stored_watermark_at(
+            local_2026 + chrono::TimeDelta::days(31),
+            Some(local_2026 + chrono::TimeDelta::days(29)),
+            local_2026
+        ));
+        // Pre-NTP host allows an initial +20d offline gap, but cannot ratchet a second write to +35d
+        // against the immutable `orig_ct` anchor.
+        let mono0 = std::time::Instant::now();
+        assert!(is_sane_stored_watermark_with_anchor(
+            local_2026 + chrono::TimeDelta::days(20),
+            Some(local_2026),
+            pre_epoch,
+            Some((local_2026, mono0, None)),
+            mono0,
+            None,
+        ));
+        assert!(!is_sane_stored_watermark_with_anchor(
+            local_2026 + chrono::TimeDelta::days(35),
+            Some(local_2026 + chrono::TimeDelta::days(20)),
+            pre_epoch,
+            Some((local_2026, mono0, None)),
+            mono0,
+            None,
         ));
     }
 }

@@ -32,8 +32,17 @@ fn disco_key_is_zero(key: &DiscoPublicKey) -> bool {
 
 /// Normalize a disco key as it arrives from control: the all-zero or non-canonical/low-order
 /// key means "absent" (`[H-05]`).
-fn disco_key_from_control(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey> {
-    key.filter(|k| !disco_key_is_zero(k) && ts_keys::is_contributory_x25519_public(&k.to_bytes()))
+fn disco_key_from_control(
+    key: Option<DiscoPublicKey>,
+    self_disco: Option<DiscoPublicKey>,
+) -> Option<DiscoPublicKey> {
+    key.filter(|k| {
+        !disco_key_is_zero(k)
+            && ts_keys::is_contributory_x25519_public(&k.to_bytes())
+            && self_disco.is_none_or(|me| {
+                !ts_keys::x25519_keys_share_cofactor(&k.to_bytes(), &me.to_bytes())
+            })
+    })
 }
 
 /// The local wall clock as a UTC timestamp.
@@ -207,6 +216,9 @@ pub struct PeerTracker {
     /// carried onto the new one. [`prune_endpoint_disco`](PeerTracker::prune_endpoint_disco) does
     /// the dropping.
     endpoint_disco: HashMap<NodePublicKey, EndpointDisco>,
+    /// Per-peer TSMP `DiscoKeyAdvertisement` token bucket (`burst = 4`, `refill = 1 / 5s`) so
+    /// alternating pre-ACL key advertisements cannot churn `PeerDb` or host routes (`RT3 #6`).
+    tsmp_disco_rates: HashMap<PeerId, (u64, std::time::Instant)>,
     /// Node-key expiry enforcement — Go `ipnlocal.expiryManager` (`ipn/ipnlocal/expiry.go`).
     ///
     /// Holds the local-to-control clock delta (fed from `MapResponse.ControlTime`) and the set of
@@ -344,6 +356,7 @@ impl Actor for PeerTracker {
             peer_watch,
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
+            tsmp_disco_rates: HashMap::new(),
             expiry: ExpiryManager::new(),
             self_node: None,
             expiry_timer: None,
@@ -391,6 +404,9 @@ mod msg_impl {
 
     #[derive(Debug, Clone, Copy)]
     pub struct AllPeers;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct LocalTailnet;
 
     #[derive(Debug, Clone)]
     pub struct PeerByStableId {
@@ -732,6 +748,18 @@ mod msg_impl {
             self.watch_netmap()
         }
     }
+
+    impl Message<LocalTailnet> for PeerTracker {
+        type Reply = Option<String>;
+
+        async fn handle(
+            &mut self,
+            _: LocalTailnet,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.peer_db.local_tailnet().map(str::to_owned)
+        }
+    }
 }
 
 pub use msg_impl::*;
@@ -784,9 +812,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 
         // Update local tailnet domain BEFORE applying peer updates/resets so bare-hostname
         // indexing in `PeerDb::name_idx` immediately scopes against `self_node.tailnet`.
+        let mut tailnet_changed = false;
         if let Some(self_node) = msg.node.as_ref() {
             self.self_node = Some(self_node.clone());
-            self.peer_db.set_local_tailnet(self_node.tailnet.clone());
+            tailnet_changed = self.peer_db.set_local_tailnet(self_node.tailnet.clone());
         }
 
         // Track whether peers came strictly from cached netmap replay so `DirectManager` never
@@ -867,6 +896,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 self.prune_user_profiles(&msg.user_profiles);
             }
             if liveness_changed
+                || tailnet_changed
                 || !clock_expired_upserts.is_empty()
                 || !cleared_cached_deletions.is_empty()
                 || became_live_peers
@@ -1238,6 +1268,44 @@ impl PeerTracker {
             tracing::trace!(?peer, "TSMP-advertised disco key is unchanged");
             return false;
         }
+        {
+            const TSMP_BURST_MT: u64 = 4_000;
+            const TSMP_REFILL_MT_PER_SEC: u64 = 200;
+            const MAX_TSMP_RATE_ENTRIES: usize = 4_096;
+            let now = std::time::Instant::now();
+            if !self.tsmp_disco_rates.contains_key(&peer)
+                && self.tsmp_disco_rates.len() >= MAX_TSMP_RATE_ENTRIES
+                && let Some(oldest) = self
+                    .tsmp_disco_rates
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&k, _)| k)
+            {
+                self.tsmp_disco_rates.remove(&oldest);
+            }
+            let entry = self
+                .tsmp_disco_rates
+                .entry(peer)
+                .or_insert((TSMP_BURST_MT, now));
+            let elapsed_ms = now
+                .saturating_duration_since(entry.1)
+                .as_millis()
+                .min(60_000) as u64;
+            if elapsed_ms > 0 {
+                let added = elapsed_ms
+                    .saturating_mul(TSMP_REFILL_MT_PER_SEC)
+                    .saturating_div(1_000);
+                if added > 0 {
+                    entry.0 = entry.0.saturating_add(added).min(TSMP_BURST_MT);
+                    entry.1 = now;
+                }
+            }
+            if entry.0 < 1_000 {
+                tracing::debug!(?peer, "rate-limiting rapid TSMP disco-key rotation");
+                return false;
+            }
+            entry.0 -= 1_000;
+        }
 
         let node = existing.clone();
         let disco = self.endpoint_disco.entry(node_key).or_default();
@@ -1412,13 +1480,21 @@ impl PeerTracker {
             self.peer_db.set_inactive_disco_key(id, None);
             return id;
         }
-        let from_control = disco_key_from_control(node.disco_key);
+        let self_disco = self.self_node.as_ref().and_then(|me| me.disco_key);
+        let from_control = disco_key_from_control(node.disco_key, self_disco);
         if let Some(dk) = from_control {
-            // Control's assignment supersedes any competing peer's TSMP pre-claim on `dk`.
+            // Control's assignment supersedes any competing peer's TSMP pre-claim on `dk`
+            // (including 8-torsion cofactor equivalents, `Dual 3A #3`).
+            let dk_bytes = dk.to_bytes();
             let stale_holders: Vec<NodePublicKey> = self
                 .endpoint_disco
                 .iter()
-                .filter(|(other_nk, ep)| **other_nk != node_key && ep.key_from_tsmp() == Some(dk))
+                .filter(|(other_nk, ep)| {
+                    **other_nk != node_key
+                        && ep.key_from_tsmp().is_some_and(|tk| {
+                            ts_keys::x25519_keys_share_cofactor(&tk.to_bytes(), &dk_bytes)
+                        })
+                })
                 .map(|(&other_nk, _)| other_nk)
                 .collect();
             for other_nk in stale_holders {
@@ -1466,6 +1542,8 @@ impl PeerTracker {
         let peers = &self.peer_db;
         self.expiry
             .retain_peers(|stable_id| peers.has(stable_id).is_some());
+        self.tsmp_disco_rates
+            .retain(|peer_id, _| peers.get(peer_id).is_some());
         if self.endpoint_disco.is_empty() {
             return;
         }
@@ -1538,7 +1616,17 @@ impl PeerTracker {
                     deletions.insert(id);
                 }
 
+                const MAX_TRACKED_PEERS: usize = 32_768;
                 for peer in upsert {
+                    if self.peer_db.has(&peer.stable_id).is_none()
+                        && self.peer_db.peers().len() >= MAX_TRACKED_PEERS
+                    {
+                        tracing::warn!(
+                            stable_id = ?peer.stable_id,
+                            "ignoring delta peer upsert beyond global peer cap ({MAX_TRACKED_PEERS})"
+                        );
+                        continue;
+                    }
                     let id = self.upsert_from_control(peer, now);
                     upserts.insert(id);
                 }
@@ -1904,6 +1992,7 @@ impl PeerTracker {
             peer_watch,
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
+            tsmp_disco_rates: HashMap::new(),
             expiry: ExpiryManager::new(),
             self_node: None,
             expiry_timer: None,

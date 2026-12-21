@@ -68,7 +68,7 @@ pub(super) fn build_relay_alloc_authorizer(
                 return false;
             };
             let [a, b] = *client_disco;
-            if a == b {
+            if a == b || ts_keys::x25519_keys_share_cofactor(&a.to_bytes(), &b.to_bytes()) {
                 return false;
             }
             let other_disco = if a == req_disco {
@@ -114,7 +114,7 @@ pub(super) fn revalidate_relay_server_sessions(
         return;
     };
     sock.retain_relay_server_sessions(|[a, b]| {
-        if a == b {
+        if a == b || ts_keys::x25519_keys_share_cofactor(&a.to_bytes(), &b.to_bytes()) {
             return false;
         }
         let mut node_a = None;

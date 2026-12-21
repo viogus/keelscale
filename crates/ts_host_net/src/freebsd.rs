@@ -1030,40 +1030,37 @@ impl FreeBsdHostNet {
         // disconnect/reconnect transitions never open a transient default-route leak window and a
         // failed `add`/`change` leaves existing routes intact.
         let mut added_v4: Vec<TrackedRouteV4> = Vec::new();
-        let mut changed_v4: Vec<(TrackedRouteV4, TrackedRouteV4)> = Vec::new();
+        let mut changed_v4: Vec<(String, TrackedRouteV4, TrackedRouteV4)> = Vec::new();
         let mut added_v6: Vec<TrackedRouteV6> = Vec::new();
-        let mut changed_v6: Vec<(TrackedRouteV6, TrackedRouteV6)> = Vec::new();
+        let mut changed_v6: Vec<(String, TrackedRouteV6, TrackedRouteV6)> = Vec::new();
 
         let rollback = |added4: &[TrackedRouteV4],
-                        changed4: &[(TrackedRouteV4, TrackedRouteV4)],
+                        changed4: &[(String, TrackedRouteV4, TrackedRouteV4)],
                         added6: &[TrackedRouteV6],
-                        changed6: &[(TrackedRouteV6, TrackedRouteV6)],
+                        changed6: &[(String, TrackedRouteV6, TrackedRouteV6)],
                         run4: &mut F4,
                         run6: &mut F6| {
             for &done6 in added6.iter().rev() {
                 drop(run6("delete", if_name, done6));
             }
-            for &(old6, _) in changed6.iter().rev() {
-                drop(run6("change", if_name, old6));
+            for (old_if6, old6, _) in changed6.iter().rev() {
+                drop(run6("change", old_if6, *old6));
             }
             for &done4 in added4.iter().rev() {
                 drop(run4("delete", if_name, done4));
             }
-            for &(old4, _) in changed4.iter().rev() {
-                drop(run4("change", if_name, old4));
+            for (old_if4, old4, _) in changed4.iter().rev() {
+                drop(run4("change", old_if4, *old4));
             }
         };
 
         for &entry in desired_v4 {
-            if same_if && self.installed_routes_v4.contains(&entry) {
+            if self.installed_routes_v4.contains(&entry)
+                && (same_if || entry.target == RouteTarget::Blackhole)
+            {
                 continue;
             }
-            if same_if
-                && let Some(&old) = self
-                    .installed_routes_v4
-                    .iter()
-                    .find(|r| r.net == entry.net && r.target != entry.target)
-            {
+            if let Some(&old) = self.installed_routes_v4.iter().find(|r| r.net == entry.net) {
                 if let Err(e) = run_v4("change", if_name, entry) {
                     rollback(
                         &added_v4,
@@ -1075,7 +1072,7 @@ impl FreeBsdHostNet {
                     );
                     return Err(e);
                 }
-                changed_v4.push((old, entry));
+                changed_v4.push((rm_if.clone(), old, entry));
             } else {
                 if let Err(e) = run_v4("add", if_name, entry) {
                     rollback(
@@ -1093,15 +1090,12 @@ impl FreeBsdHostNet {
         }
 
         for &entry in desired_v6 {
-            if same_if && self.installed_routes_v6.contains(&entry) {
+            if self.installed_routes_v6.contains(&entry)
+                && (same_if || entry.target == RouteTarget::Blackhole)
+            {
                 continue;
             }
-            if same_if
-                && let Some(&old) = self
-                    .installed_routes_v6
-                    .iter()
-                    .find(|r| r.net == entry.net && r.target != entry.target)
-            {
+            if let Some(&old) = self.installed_routes_v6.iter().find(|r| r.net == entry.net) {
                 if let Err(e) = run_v6("change", if_name, entry) {
                     rollback(
                         &added_v4,
@@ -1113,7 +1107,7 @@ impl FreeBsdHostNet {
                     );
                     return Err(e);
                 }
-                changed_v6.push((old, entry));
+                changed_v6.push((rm_if.clone(), old, entry));
             } else {
                 if let Err(e) = run_v6("add", if_name, entry) {
                     rollback(
@@ -1133,7 +1127,7 @@ impl FreeBsdHostNet {
         let mut first_del_err: Option<HostNetError> = None;
         let mut next_pending_v4 = Vec::new();
         for (old_if, entry) in self.pending_rm_v4.drain(..) {
-            if old_if == if_name && desired_v4.iter().any(|d| d.net == entry.net) {
+            if desired_v4.iter().any(|d| d.net == entry.net) {
                 continue;
             }
             let res = run_v4("delete", &old_if, entry);
@@ -1155,7 +1149,7 @@ impl FreeBsdHostNet {
         }
         let mut next_pending_v6 = Vec::new();
         for (old_if, entry) in self.pending_rm_v6.drain(..) {
-            if old_if == if_name && desired_v6.iter().any(|d| d.net == entry.net) {
+            if desired_v6.iter().any(|d| d.net == entry.net) {
                 continue;
             }
             let res = run_v6("delete", &old_if, entry);
@@ -1178,7 +1172,7 @@ impl FreeBsdHostNet {
 
         let mut next_v4 = desired_v4.to_vec();
         for &entry in &self.installed_routes_v4 {
-            let keep_or_upgraded = same_if && desired_v4.iter().any(|d| d.net == entry.net);
+            let keep_or_upgraded = desired_v4.iter().any(|d| d.net == entry.net);
             if !keep_or_upgraded {
                 let res = run_v4("delete", &rm_if, entry);
                 if !route_delete_succeeded_or_absent(
@@ -1204,7 +1198,7 @@ impl FreeBsdHostNet {
         }
         let mut next_v6 = desired_v6.to_vec();
         for &entry in &self.installed_routes_v6 {
-            let keep_or_upgraded = same_if && desired_v6.iter().any(|d| d.net == entry.net);
+            let keep_or_upgraded = desired_v6.iter().any(|d| d.net == entry.net);
             if !keep_or_upgraded {
                 let res = run_v6("delete", &rm_if, entry);
                 if !route_delete_succeeded_or_absent(
@@ -1483,8 +1477,11 @@ impl HostNet for FreeBsdHostNet {
     }
 
     fn has_active_exit_killswitch(&mut self) -> bool {
-        if self
-            .installed_routes_v4
+        let if_name = self.if_name.clone();
+        if self.adopt_existing_blackhole_routes(&if_name).is_err() {
+            return true;
+        }
+        self.installed_routes_v4
             .iter()
             .any(|r| r.net.prefix_len() <= 1)
             || self
@@ -1499,20 +1496,6 @@ impl HostNet for FreeBsdHostNet {
                 .pending_rm_v6
                 .iter()
                 .any(|(_, r)| r.net.prefix_len() <= 1)
-        {
-            return true;
-        }
-        let if_name = self.if_name.clone();
-        if self.adopt_existing_blackhole_routes(&if_name).is_err() {
-            return true;
-        }
-        self.installed_routes_v4
-            .iter()
-            .any(|r| r.net.prefix_len() <= 1)
-            || self
-                .installed_routes_v6
-                .iter()
-                .any(|r| r.net.prefix_len() <= 1)
     }
 
     fn teardown(&mut self) {
@@ -2086,7 +2069,7 @@ mod tests {
     fn post_e7ead44_freebsd_post_commit_delete_error_tracks_pending_rm_and_commits_if_name() {
         let mut host = FreeBsdHostNet::new();
         let old_if_route = TrackedRouteV4 {
-            net: IPV4_LOW_HALF,
+            net: IPV4_HIGH_HALF,
             target: RouteTarget::Blackhole,
         };
         host.if_name = "keel_old0".to_owned();
@@ -2145,5 +2128,61 @@ mod tests {
             vec![("delete".to_owned(), "keel_old0".to_owned(), old_if_route)]
         );
         assert!(host.pending_rm_v4.is_empty());
+    }
+
+    #[test]
+    fn post_33064f1_blackhole_preserved_across_if_rename_and_upgraded_via_change() {
+        let mut host = FreeBsdHostNet::new();
+        let bh = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        };
+        let iface_route = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Interface,
+        };
+        host.installed_routes_v4 = vec![bh];
+        host.if_name = "keel_old0".to_owned();
+
+        // Keeping Blackhole across interface rename emits zero add/delete calls.
+        let mut ops = Vec::new();
+        assert!(
+            host.reconcile_routes_with(
+                "keel_new0",
+                &[bh],
+                &[],
+                |op, ifn, r| {
+                    ops.push((op.to_owned(), ifn.to_owned(), r));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(ops.is_empty());
+        assert_eq!(host.installed_routes_v4, vec![bh]);
+
+        // Transitioning Blackhole -> Interface across interface rename uses `change` (never `add` / `delete`).
+        let mut ops2 = Vec::new();
+        assert!(
+            host.reconcile_routes_with(
+                "keel_final0",
+                &[iface_route],
+                &[],
+                |op, ifn, r| {
+                    ops2.push((op.to_owned(), ifn.to_owned(), r));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            ops2,
+            vec![("change".to_owned(), "keel_final0".to_owned(), iface_route)]
+        );
+        assert_eq!(host.installed_routes_v4, vec![iface_route]);
     }
 }

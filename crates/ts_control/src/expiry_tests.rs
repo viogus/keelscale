@@ -1049,3 +1049,94 @@ fn post_e7ead44_torsion_peer_key_latched_and_post_ntp_recovery_and_4h_cap() {
         "trusted downward jump > 4h must be rejected, got {after_bad_down}"
     );
 }
+
+#[test]
+fn post_33064f1_local_trusted_30d_pin_cap_and_unusable_clock_rotation() {
+    use std::time::Duration;
+
+    // Post-epoch host with persisted floor `real_t + 30d` stays `local_trusted` and rejects `+365d`.
+    let mut em = ExpiryManager::new();
+    let real_t = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mono0 = std::time::Instant::now();
+    em.set_min_control_time_floor_at(real_t + TimeDelta::days(30), mono0);
+    em.on_control_time_with_boottime(
+        real_t + TimeDelta::days(395),
+        real_t,
+        mono0 + Duration::from_secs(1),
+        Some(Duration::from_secs(1)),
+    );
+    assert!(em.control_time_anchor.is_none());
+
+    // `usable_now == None` key rotation onto an already `local_expired_keys`-latched key stays expired.
+    let mut em2 = ExpiryManager::new();
+    let k1 = ts_keys::NodePrivateKey::random().public_key();
+    let k2 = ts_keys::NodePrivateKey::random().public_key();
+    let cid2 = ts_keys::x25519_cofactor_id(&k2.to_bytes()).unwrap();
+    let canon2 = ts_keys::canonicalize_x25519_public(k2.to_bytes());
+    em2.latch_local_expired_key(cid2, canon2, Some(real_t - TimeDelta::hours(1)));
+    let mut p1 = peer("rot-unusable", 90, None);
+    p1.node_key = k1;
+    p1.expired = true;
+    em2.upsert_pristine(
+        p1.stable_id.clone(),
+        |_| {},
+        || super::PristinePeer {
+            node_key: k1,
+            underlay_addresses: Vec::new(),
+            derp_region: None,
+            expired_at_expiry: Some(real_t - TimeDelta::hours(1)),
+            wire_expired: false,
+            key_cofactor_id: ts_keys::x25519_cofactor_id(&k1.to_bytes()),
+        },
+    );
+    let mut p_rot = peer("rot-unusable", 90, None);
+    p_rot.node_key = k2;
+    p_rot.expired = false;
+    let flagged = em2
+        .flag_expired_peer(&p_rot, real_t)
+        .expect("rotating onto locally-expired key under unusable clock must remain expired");
+    assert!(flagged.peer.expired);
+
+    // Pin cap keeps `previously_expired` <= `MAX_LATCHED_EXPIRED_KEYS / 2` so victim latch survives.
+    let victim_k = ts_keys::NodePrivateKey::random().public_key();
+    let victim_cid = ts_keys::x25519_cofactor_id(&victim_k.to_bytes()).unwrap();
+    let victim_broken = super::canonical_broken(victim_k);
+    em2.latch_wire_expired_key(victim_cid, victim_broken);
+    em2.previously_expired.clear();
+    em2.pinned_cofactor_counts.clear();
+    em2.pinned_broken_counts.clear();
+    em2.upsert_pristine(
+        StableId("victim".to_owned()),
+        |_| {},
+        || super::PristinePeer {
+            node_key: victim_broken,
+            underlay_addresses: Vec::new(),
+            derp_region: None,
+            expired_at_expiry: None,
+            wire_expired: true,
+            key_cofactor_id: Some(victim_cid),
+        },
+    );
+    for i in 0..500u32 {
+        let mut raw = [0x11u8; 32];
+        raw[..4].copy_from_slice(&i.to_le_bytes());
+        let k = NodePublicKey::from(ts_keys::canonicalize_x25519_public(raw));
+        let cid = ts_keys::x25519_cofactor_id(&k.to_bytes());
+        em2.upsert_pristine(
+            StableId(format!("dummy-{i}")),
+            |_| {},
+            || super::PristinePeer {
+                node_key: k,
+                underlay_addresses: Vec::new(),
+                derp_region: None,
+                expired_at_expiry: None,
+                wire_expired: true,
+                key_cofactor_id: cid,
+            },
+        );
+    }
+    assert!(em2.previously_expired.len() <= super::MAX_PREVIOUSLY_EXPIRED_PEERS);
+    assert!(em2.wire_expired_keys.contains(&victim_cid));
+}

@@ -952,13 +952,21 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
 }
 
 /// Return `true` if `ip` is a usable DNS/DoH target even when private underlay addresses are
-/// allowed (rejects unspecified, loopback, multicast, broadcast, and MagicDNS `100.100.100.100`).
+/// allowed (rejects `0.0.0.0/8`, loopback, link-local / cloud IMDS, multicast, `240.0.0.0/4`
+/// incl. broadcast, MagicDNS `100.100.100.100`, Alibaba IMDS `100.100.100.200`, and Azure
+/// WireServer `168.63.129.16`).
 pub(crate) fn is_usable_bootstrap_target_v4(ip: core::net::Ipv4Addr) -> bool {
-    !ip.is_unspecified()
+    let oct = ip.octets();
+    oct[0] != 0
+        && oct[0] < 240
+        && !ip.is_unspecified()
         && !ip.is_loopback()
+        && !ip.is_link_local()
         && !ip.is_multicast()
         && !ip.is_broadcast()
         && ip != core::net::Ipv4Addr::new(100, 100, 100, 100)
+        && ip != core::net::Ipv4Addr::new(100, 100, 100, 200)
+        && ip != core::net::Ipv4Addr::new(168, 63, 129, 16)
 }
 
 /// Whether `ip` is a public unicast IPv4 DNS bootstrap target (excludes private/RFC1918,
@@ -1013,14 +1021,11 @@ pub(crate) async fn lookup_marked_v4_no_system_with_resolv(
     allow_private_underlay: bool,
     use_system_resolv: bool,
 ) -> Vec<core::net::Ipv4Addr> {
+    let aws_vpc_dns = core::net::Ipv4Addr::new(169, 254, 169, 253);
     let mut servers = Vec::new();
     for &ns in extra_servers_v4 {
         let allowed = if allow_private_underlay {
-            !ns.is_unspecified()
-                && !ns.is_loopback()
-                && !ns.is_multicast()
-                && !ns.is_broadcast()
-                && ns != core::net::Ipv4Addr::new(100, 100, 100, 100)
+            is_usable_bootstrap_target_v4(ns) || ns == aws_vpc_dns
         } else {
             is_public_bootstrap_ns_v4(ns)
         };
@@ -1031,6 +1036,7 @@ pub(crate) async fn lookup_marked_v4_no_system_with_resolv(
     if allow_private_underlay && use_system_resolv {
         for ip in trusted_resolv_servers() {
             if let core::net::IpAddr::V4(v4) = ip
+                && (is_usable_bootstrap_target_v4(v4) || v4 == aws_vpc_dns)
                 && !servers.contains(&v4)
             {
                 servers.push(v4);
@@ -1559,5 +1565,32 @@ mod tests {
             req.headers().get(HOST).and_then(|v| v.to_str().ok()),
             Some("derp.example.com:8443")
         );
+    }
+
+    #[test]
+    fn post_33064f1_usable_bootstrap_target_rejects_imds_and_zero_net() {
+        for bad in [
+            "0.0.0.1",
+            "169.254.169.254",
+            "169.254.169.253",
+            "168.63.129.16",
+            "100.100.100.100",
+            "100.100.100.200",
+            "240.0.0.1",
+            "127.0.0.1",
+        ] {
+            let ip: core::net::Ipv4Addr = bad.parse().unwrap();
+            assert!(
+                !is_usable_bootstrap_target_v4(ip),
+                "{bad} must be rejected as bootstrap target"
+            );
+        }
+        for ok in ["10.0.0.53", "192.168.1.1", "198.51.100.42", "1.1.1.1"] {
+            let ip: core::net::Ipv4Addr = ok.parse().unwrap();
+            assert!(
+                is_usable_bootstrap_target_v4(ip),
+                "{ok} must remain permitted as bootstrap target"
+            );
+        }
     }
 }

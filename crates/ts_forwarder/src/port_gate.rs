@@ -165,7 +165,10 @@ struct Inner {
     /// Ports that are opening, open or closing, across both protocols.
     active: usize,
     max_active: usize,
+    active_udp: usize,
+    max_active_udp: usize,
     active_by_src: HashMap<core::net::Ipv4Addr, usize>,
+    active_udp_by_src: HashMap<core::net::Ipv4Addr, usize>,
     refuses_exit_dsts: bool,
     redirects_exit_dns: bool,
     refuses_exit_udp: bool,
@@ -222,7 +225,10 @@ impl PortGate {
             next_generation: 1,
             active: 0,
             max_active,
+            active_udp: 0,
+            max_active_udp: max_active.min(crate::all_port::MAX_UDP_PORTS),
             active_by_src: HashMap::new(),
+            active_udp_by_src: HashMap::new(),
             refuses_exit_dsts: false,
             redirects_exit_dns: false,
             refuses_exit_udp: false,
@@ -382,6 +388,9 @@ impl PortGate {
         };
         const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
         let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
+        let udp_per_src_cap = inner
+            .max_active_udp
+            .min(crate::all_port::MAX_UDP_PORTS_PER_SRC);
         let src_key = src_quota_key(src_ip);
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
@@ -390,6 +399,12 @@ impl PortGate {
             State::Opening if initiating => inner.hold(proto, port, src_key, packet),
             State::Closing if initiating => {
                 if inner.active_by_src.get(&src_key).copied().unwrap_or(0) >= per_src_cap {
+                    return Admit::Dropped;
+                }
+                if proto == Proto::Udp
+                    && inner.active_udp_by_src.get(&src_key).copied().unwrap_or(0)
+                        >= udp_per_src_cap
+                {
                     return Admit::Dropped;
                 }
                 inner.hold(proto, port, src_key, packet)
@@ -405,6 +420,18 @@ impl PortGate {
                     tracing::debug!(?proto, %port, %src_ip, "port gate: at per-src port cap; dropping");
                     return Admit::Dropped;
                 }
+                if proto == Proto::Udp {
+                    if inner.active_udp >= inner.max_active_udp {
+                        tracing::debug!(%port, "port gate: at max active udp ports; dropping");
+                        return Admit::Dropped;
+                    }
+                    if inner.active_udp_by_src.get(&src_key).copied().unwrap_or(0)
+                        >= udp_per_src_cap
+                    {
+                        tracing::debug!(%port, %src_ip, "port gate: at per-src udp port cap; dropping");
+                        return Admit::Dropped;
+                    }
+                }
                 if packet.len() > 16 * 1024 || inner.held_bytes + packet.len() > MAX_HELD_BYTES {
                     return Admit::Dropped;
                 }
@@ -413,6 +440,10 @@ impl PortGate {
                 };
                 inner.active += 1;
                 *inner.active_by_src.entry(src_key).or_insert(0) += 1;
+                if proto == Proto::Udp {
+                    inner.active_udp += 1;
+                    *inner.active_udp_by_src.entry(src_key).or_insert(0) += 1;
+                }
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
                 inner.hold(proto, port, src_key, packet)
             }
@@ -476,19 +507,35 @@ impl PortGate {
         if slot.state == State::Closing && has_held {
             const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
             let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
+            let udp_per_src_cap = inner
+                .max_active_udp
+                .min(crate::all_port::MAX_UDP_PORTS_PER_SRC);
             let old_owner = inner.slots(proto)[port as usize].owner_src.take();
-            if let Some(src) = old_owner
-                && let Some(cnt) = inner.active_by_src.get_mut(&src)
-            {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    inner.active_by_src.remove(&src);
+            if let Some(src) = old_owner {
+                if let Some(cnt) = inner.active_by_src.get_mut(&src) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        inner.active_by_src.remove(&src);
+                    }
+                }
+                if proto == Proto::Udp
+                    && let Some(cnt) = inner.active_udp_by_src.get_mut(&src)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        inner.active_udp_by_src.remove(&src);
+                    }
                 }
             }
             let held = inner.take_held(proto, port);
             let kept: Vec<(core::net::Ipv4Addr, Vec<u8>)> = held
                 .into_iter()
-                .filter(|(src, _)| inner.active_by_src.get(src).copied().unwrap_or(0) < per_src_cap)
+                .filter(|(src, _)| {
+                    inner.active_by_src.get(src).copied().unwrap_or(0) < per_src_cap
+                        && (proto != Proto::Udp
+                            || inner.active_udp_by_src.get(src).copied().unwrap_or(0)
+                                < udp_per_src_cap)
+                })
                 .collect();
             if let Some(&(new_owner, _)) = kept.first() {
                 let now = inner.now();
@@ -496,6 +543,9 @@ impl PortGate {
                 inner.held_bytes += kept.iter().map(|(_, p)| p.len()).sum::<usize>();
                 inner.held.insert((proto, port), kept);
                 *inner.active_by_src.entry(new_owner).or_insert(0) += 1;
+                if proto == Proto::Udp {
+                    *inner.active_udp_by_src.entry(new_owner).or_insert(0) += 1;
+                }
                 let slot = &mut inner.slots(proto)[port as usize];
                 slot.state = State::Opening;
                 slot.generation = new_generation;
@@ -506,6 +556,9 @@ impl PortGate {
             let slot = &mut inner.slots(proto)[port as usize];
             slot.state = State::Closed;
             inner.active = inner.active.saturating_sub(1);
+            if proto == Proto::Udp {
+                inner.active_udp = inner.active_udp.saturating_sub(1);
+            }
             return None;
         }
         inner.take_held(proto, port);
@@ -515,12 +568,23 @@ impl PortGate {
             slot.owner_src.take()
         };
         inner.active = inner.active.saturating_sub(1);
-        if let Some(src) = owner_src
-            && let Some(cnt) = inner.active_by_src.get_mut(&src)
-        {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                inner.active_by_src.remove(&src);
+        if proto == Proto::Udp {
+            inner.active_udp = inner.active_udp.saturating_sub(1);
+        }
+        if let Some(src) = owner_src {
+            if let Some(cnt) = inner.active_by_src.get_mut(&src) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    inner.active_by_src.remove(&src);
+                }
+            }
+            if proto == Proto::Udp
+                && let Some(cnt) = inner.active_udp_by_src.get_mut(&src)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    inner.active_udp_by_src.remove(&src);
+                }
             }
         }
         None
@@ -530,16 +594,30 @@ impl PortGate {
     /// ports idle for at least `idle` (and not `busy`), and ports stuck opening for at least
     /// `open_timeout`, whose held packets are dropped. The manager aborts each returned
     /// generation and reports it back through [`listener_ended`](Self::listener_ended).
+    #[cfg(test)]
     pub(crate) fn claim_for_teardown(
         &self,
         idle: Duration,
         open_timeout: Duration,
         busy: impl Fn(Proto, u16) -> bool,
     ) -> Vec<PortRef> {
+        self.claim_for_teardown_by_activity(idle, idle, open_timeout, |proto, port| {
+            (busy(proto, port), true)
+        })
+    }
+
+    pub(crate) fn claim_for_teardown_by_activity(
+        &self,
+        idle: Duration,
+        udp_unvalidated_idle: Duration,
+        open_timeout: Duration,
+        status: impl Fn(Proto, u16) -> (bool, bool),
+    ) -> Vec<PortRef> {
         let mut inner = self.lock();
         let now = inner.now();
         let secs = |d: Duration| u32::try_from(d.as_secs()).unwrap_or(u32::MAX);
-        let (idle, open_timeout) = (secs(idle), secs(open_timeout));
+        let (idle, udp_unvalidated_idle, open_timeout) =
+            (secs(idle), secs(udp_unvalidated_idle), secs(open_timeout));
         let mut claimed = Vec::new();
         let mut stale_opening = Vec::new();
         for proto in [Proto::Tcp, Proto::Udp] {
@@ -547,13 +625,23 @@ impl PortGate {
                 let port = port as u16;
                 let age = now.saturating_sub(slot.last);
                 match slot.state {
-                    State::Open if busy(proto, port) => {
-                        // Refresh idle timestamp whenever a flow or accepted/forwarded counter
-                        // proved genuine activity since the last sweep (`[M-11]`).
-                        slot.last = now;
-                        continue;
+                    State::Open => {
+                        let (is_busy, has_activity) = status(proto, port);
+                        if is_busy {
+                            // Refresh idle timestamp whenever a flow or accepted/forwarded counter
+                            // proved genuine activity since the last sweep (`[M-11]`).
+                            slot.last = now;
+                            continue;
+                        }
+                        let limit = if proto == Proto::Udp && !has_activity {
+                            udp_unvalidated_idle
+                        } else {
+                            idle
+                        };
+                        if age < limit {
+                            continue;
+                        }
                     }
-                    State::Open if age >= idle => {}
                     State::Opening if age >= open_timeout => stale_opening.push((proto, port)),
                     _ => continue,
                 }
@@ -1152,5 +1240,63 @@ mod tests {
             .is_some()
         );
         drop(g2);
+    }
+
+    #[test]
+    fn post_33064f1_port_gate_udp_caps_and_unvalidated_udp_reap() {
+        let (gate_a, _reqs, _ns) = gate(1024);
+        // Single source hits `MAX_UDP_PORTS_PER_SRC` (64) while TCP remains open.
+        for port in 1..=crate::all_port::MAX_UDP_PORTS_PER_SRC {
+            assert_eq!(gate_a.ingress(&udp(port as u16)), Admit::Held);
+        }
+        assert_eq!(
+            gate_a.ingress(&udp((crate::all_port::MAX_UDP_PORTS_PER_SRC + 1) as u16)),
+            Admit::Dropped
+        );
+        assert_eq!(gate_a.ingress(&tcp(80, true, false)), Admit::Held);
+
+        // Global UDP cap (`MAX_UDP_PORTS` = 256) rejects port 257 across distinct sources.
+        let mut g2_count = crate::all_port::MAX_UDP_PORTS_PER_SRC;
+        let mut src_idx = 2u8;
+        while g2_count < crate::all_port::MAX_UDP_PORTS {
+            let mut pkt = udp((g2_count + 1) as u16);
+            {
+                let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+                ip.set_src_addr(core::net::Ipv4Addr::new(100, 64, 1, src_idx));
+            }
+            if g2_count.is_multiple_of(crate::all_port::MAX_UDP_PORTS_PER_SRC) {
+                src_idx = src_idx.wrapping_add(1);
+            }
+            assert_eq!(gate_a.ingress(&pkt), Admit::Held);
+            g2_count += 1;
+        }
+        let mut overflow = udp(5000);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut overflow);
+            ip.set_src_addr(core::net::Ipv4Addr::new(100, 64, 9, 9));
+        }
+        assert_eq!(gate_a.ingress(&overflow), Admit::Dropped);
+
+        // Unvalidated UDP port reaps at `udp_unvalidated_idle` while TCP port waits for `idle`.
+        let (g3, mut reqs3, _ns3) = gate(64);
+        assert_eq!(g3.ingress(&udp(5353)), Admit::Held);
+        assert_eq!(g3.ingress(&tcp(443, true, false)), Admit::Held);
+        let r1 = reqs3.0.try_recv().unwrap();
+        let r2 = reqs3.0.try_recv().unwrap();
+        g3.mark_open(r1);
+        g3.mark_open(r2);
+        {
+            let mut inner = g3.lock();
+            inner.slots(Proto::Udp)[5353].last = 0;
+            inner.slots(Proto::Tcp)[443].last = 0;
+            // Fake elapsed >= 20s by shifting epoch backwards isn't possible; simulate via age 0 vs idle 0/60.
+        }
+        let claimed = g3.claim_for_teardown_by_activity(
+            Duration::from_secs(120),
+            Duration::from_secs(0),
+            Duration::from_secs(10),
+            |_, _| (false, false),
+        );
+        assert_eq!(claimed, vec![r1]);
     }
 }

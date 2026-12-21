@@ -528,10 +528,24 @@ impl EvictingStagePool {
         // Acquire `hard_sem` BEFORE `ip_limiter` so hitting the FD backstop never consumes
         // legitimate clients' per-IP token-bucket allowance.
         let hard_permit = Arc::clone(&self.hard_sem).try_acquire_owned().ok()?;
-        let ip_guard = ip_limiter.try_acquire_at(peer_ip, now)?;
         let is_loopback = peer_ip.to_canonical().is_loopback();
         let bucket = IpBucket::from_ip(peer_ip);
         let incoming_s48 = bucket.v6_slash48();
+        if !is_loopback
+            && let Some(s48) = incoming_s48
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .slash48_hard_counts
+                .get(&s48)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48
+        {
+            return None;
+        }
+        let ip_guard = ip_limiter.try_acquire_at(peer_ip, now)?;
         let (slot_id, cancel_rx, evicted_tx) = {
             let mut g = self
                 .inner
@@ -542,8 +556,6 @@ impl EvictingStagePool {
                 && g.slash48_hard_counts.get(&s48).copied().unwrap_or(0)
                     >= MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48
             {
-                drop(g);
-                ip_guard.refund();
                 return None;
             }
             let mut victim_cancel = None;

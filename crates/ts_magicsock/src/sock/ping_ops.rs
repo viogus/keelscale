@@ -1,0 +1,417 @@
+//! Key validation helpers, discovery ping sweeps, and on-demand ping operations for [`MagicSock`].
+
+use super::*;
+
+impl MagicSock {
+    #[inline]
+    pub(super) fn is_plausible_peer_disco_wire(&self, key: &DiscoPublicKey) -> bool {
+        let b = key.to_bytes();
+        *key != self.our_disco_pub && b != [0u8; 32] && ts_keys::is_canonical_x25519_public(&b)
+    }
+
+    /// Return `true` iff `key` is canonical, contributory, and not equal or 8-torsion equivalent
+    /// to our own disco public key (with bounded negative caching for repeated invalid keys).
+    #[inline]
+    pub fn is_valid_peer_disco_key(&self, key: &DiscoPublicKey) -> bool {
+        if !self.is_plausible_peer_disco_wire(key) {
+            return false;
+        }
+        if lock(&self.invalid_disco_keys).contains(key) {
+            return false;
+        }
+        let valid = ts_keys::x25519_cofactor_id(&key.to_bytes()).is_some_and(|cid| {
+            self.our_disco_cofactor_id.is_some_and(|my_cid| {
+                let mut diff = 0u8;
+                for (&a, &b) in cid.iter().zip(my_cid.iter()) {
+                    diff |= a ^ b;
+                }
+                diff != 0
+            })
+        });
+        if !valid {
+            const MAX_INVALID_DISCO_KEYS: usize = 256;
+            let mut inv = lock(&self.invalid_disco_keys);
+            if inv.len() >= MAX_INVALID_DISCO_KEYS {
+                inv.clear();
+            }
+            inv.insert(*key);
+        }
+        valid
+    }
+
+    /// Start discovery for one peer that has just become active — the
+    /// `sendDiscoPingsLocked(now, true)` Go's `endpoint.send` runs when it has no trusted direct
+    /// path. Pings every candidate not pinged within the 5s discovery floor and returns the number
+    /// sent; sends nothing when the peer already has a trusted direct path or is unknown.
+    pub async fn send_discovery_pings(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Result<usize, Error> {
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+            return Ok(0);
+        }
+        let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
+            Vec::new();
+        {
+            let mut paths = lock(&self.paths);
+            let Some(pp) = paths.get_mut(peer) else {
+                return Ok(0);
+            };
+            if pp.best_addr(now).is_some() {
+                return Ok(0);
+            }
+            let addrs = pp.candidates_to_ping(now);
+            Self::queue_candidate_pings(*peer, pp, addrs, now, &mut to_ping);
+        }
+
+        self.emit_disco_pings(to_ping).await
+    }
+
+    /// Force an immediate disco ping to **every** candidate endpoint of one peer, bypassing the
+    /// per-candidate `DISCO_PING_INTERVAL` discovery floor. Returns the number of pings sent.
+    ///
+    /// This is the event-driven hole-punch trigger: it is called on receipt of a `CallMeMaybe`
+    /// relayed over DERP from `peer` (the only way upstream accepts one), mirroring Go magicsock
+    /// `endpoint.handleCallMeMaybe`, which zeroes every endpoint's `lastPing` and immediately calls
+    /// `sendDiscoPingsLocked`. A `CallMeMaybe` means the peer just opened its firewall and wants us
+    /// to ping *now*, so waiting up to the next periodic 2s tick — or being silenced by the 5s
+    /// per-candidate floor — would needlessly delay (or stall) the direct path coming up. The 5s
+    /// floor exists only to rate-limit the *unsolicited* periodic prober; an explicit solicitation
+    /// is exactly the case it must yield to.
+    ///
+    /// The candidate set has already been updated from the `CallMeMaybe`'s endpoints (via
+    /// [`add_peer_endpoints`](Self::add_peer_endpoints)) before this is called, so this pings the
+    /// freshly-learned addresses too. Each ping is stamped via [`PeerPaths::note_ping_sent`] under
+    /// the same lock, so a periodic [`send_pings`](Self::send_pings) in the same window will floor
+    /// them rather than double-probe. Pinging an unknown peer (no path entry) is a no-op.
+    pub async fn send_pings_to_peer_now(&self, peer: &DiscoPublicKey) -> Result<usize, Error> {
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+            return Ok(0);
+        }
+        let now = Instant::now();
+
+        let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
+            Vec::new();
+        {
+            let mut paths = lock(&self.paths);
+            let Some(pp) = paths.get_mut(peer) else {
+                return Ok(0);
+            };
+            let addrs = pp.force_ping_sweep(now);
+            Self::queue_candidate_pings(*peer, pp, addrs, now, &mut to_ping);
+        }
+
+        self.emit_disco_pings(to_ping).await
+    }
+
+    /// Seal and send one disco ping per `(peer, addr, local_ip, tx_id)` entry from the bound underlay socket,
+    /// returning the count sent. Shared by the periodic [`send_pings`](Self::send_pings) and the
+    /// event-driven [`send_pings_to_peer_now`](Self::send_pings_to_peer_now): both snapshot the work
+    /// to do under the `paths` lock (stamping each via [`PeerPaths::note_ping_sent`]), then release
+    /// the lock and emit here so no lock is held across the socket `await`.
+    ///
+    /// A send that fails does not abort the sweep (Go starts each discovery ping independently,
+    /// `startDiscoPingLocked`): the remaining candidates and peers are still probed, and the failure
+    /// is logged at debug. If *every* send in a sweep fails, the socket itself is the problem (a
+    /// link that went down, a bind that died), and that is logged once per sweep at warn, with the
+    /// count and the last error, so a dead socket is visible without a line per ping.
+    pub(super) async fn emit_disco_pings(
+        &self,
+        to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
+    ) -> Result<usize, Error> {
+        let mut sent = 0;
+        let mut failed = 0;
+        let mut last_error = None;
+        let m = crate::metrics::metrics();
+        let our_node_key = self.node_key();
+        for (peer, addr, local_ip, tx_id) in to_ping {
+            let Some(bx) = self.get_or_cache_disco_box(peer, false) else {
+                tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
+                continue;
+            };
+            let Ok(wire) = disco::seal_ping_with_box(self.our_disco_pub, our_node_key, &bx, tx_id)
+            else {
+                tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
+                continue;
+            };
+            // A refusal by the TCP-443-only gate is not a send: it must not move `disco_ping_sent`
+            // and must not be reported to the caller as one. The ping stays stamped in the path's
+            // in-flight set, which is upstream's ordering too (`startDiscoPingLocked` records the
+            // attempt before `sendDiscoMessage` decides); with no pong it simply expires.
+            match self.send_udp_for_peer(&peer, &wire, addr, local_ip).await {
+                Ok(true) => {
+                    tracing::trace!(%peer, %addr, ?local_ip, ?tx_id, "magicsock: disco ping sent");
+                    m.disco_ping_sent.inc();
+                    sent += 1;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    // The candidate's `last_ping` was already stamped by the caller; aborting here
+                    // would starve the rest of the sweep again on every subsequent round.
+                    tracing::debug!(error = %e, %peer, %addr, "sending disco ping; continuing discovery");
+                    failed += 1;
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        if let Some(error) = last_error
+            && sent == 0
+        {
+            tracing::warn!(
+                failed,
+                error = %error,
+                "every disco ping in this sweep failed to send; the underlay socket is not \
+                 carrying UDP (peers stay on DERP until it does)"
+            );
+        }
+
+        Ok(sent)
+    }
+
+    /// Send a disco ping to `peer` **now** and await the first matching pong, returning the fresh
+    /// round-trip latency and the answering endpoint — a true on-demand `PingType::Disco` (Go
+    /// `tailscale ping`), as opposed to [`best_addr_and_latency`](Self::best_addr_and_latency) which
+    /// reports the last periodic probe's RTT.
+    ///
+    /// Returns `Ok(None)` if the peer has no candidate endpoint to ping or no pong arrives within
+    /// `timeout`. Pings the confirmed best path when one exists, otherwise fans out concurrently
+    /// across all known candidate endpoints so a single blackholed family/address (e.g. blocked
+    /// IPv4 when IPv6 is reachable) cannot shadow working candidates. Every minted waiter entry is
+    /// removed before returning (on pong, send refusal/failure, or timeout).
+    async fn ping_now_planned(
+        &self,
+        planned: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
+        timeout: Duration,
+    ) -> Result<Option<(SocketAddr, Duration)>, Error> {
+        if planned.is_empty() {
+            return Ok(None);
+        }
+        struct PingWaiterGuard<'a> {
+            waiters: &'a Mutex<PingWaiterMap>,
+            tx_ids: Vec<disco::TxId>,
+        }
+        impl Drop for PingWaiterGuard<'_> {
+            fn drop(&mut self) {
+                let mut waiters = lock(self.waiters);
+                for tx_id in &self.tx_ids {
+                    waiters.remove(tx_id);
+                }
+            }
+        }
+
+        // Register all waiters BEFORE sending, so a fast pong can't arrive before its entry exists,
+        // and clean them up via `Drop` even if the awaiting task is cancelled (`[L-06]`).
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tx_ids = Vec::with_capacity(planned.len());
+        {
+            let mut waiters = lock(&self.ping_waiters);
+            for &(_, addr, _, tx_id) in &planned {
+                waiters.insert(tx_id, (addr, tx.clone()));
+                tx_ids.push(tx_id);
+            }
+        }
+        drop(tx);
+        let _waiter_guard = PingWaiterGuard {
+            waiters: &self.ping_waiters,
+            tx_ids,
+        };
+
+        let mut sent_any = false;
+        let mut last_error = None;
+        let our_node_key = self.node_key();
+        for &(target, addr, local_ip, tx_id) in &planned {
+            let Some(bx) = self.get_or_cache_disco_box(target, false) else {
+                tracing::debug!(%target, %addr, "skipping on-demand disco ping with unsealable peer key");
+                continue;
+            };
+            let Ok(wire) = disco::seal_ping_with_box(self.our_disco_pub, our_node_key, &bx, tx_id)
+            else {
+                tracing::debug!(%target, %addr, "skipping on-demand disco ping with unsealable peer key");
+                continue;
+            };
+            match self.send_udp_for_peer(&target, &wire, addr, local_ip).await {
+                Ok(true) => {
+                    crate::metrics::metrics().disco_ping_sent.inc();
+                    sent_any = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, %target, %addr, "sending on-demand disco ping");
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        if !sent_any {
+            return match last_error {
+                Some(e) => Err(e),
+                // TCP-443-only mode: no ping left the socket, so return None immediately.
+                None => Ok(None),
+            };
+        }
+
+        let answer = match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some((addr, latency))) => Some((addr, latency)),
+            _ => None,
+        };
+        Ok(answer)
+    }
+
+    pub async fn ping_now(
+        &self,
+        peer: &DiscoPublicKey,
+        timeout: Duration,
+    ) -> Result<Option<(SocketAddr, Duration)>, Error> {
+        if !self.is_valid_peer_disco_key(peer) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if !self.path_policy().allows_direct() || self.only_tcp_443() {
+            self.note_peer_activity(peer, now);
+            return Ok(None);
+        }
+
+        enum PingPlan {
+            Unconfirmed(Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>),
+            ConfirmedOnly(Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>),
+            ConfirmedWithFallback {
+                primary: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
+                alt: DiscoPublicKey,
+                cands: Vec<SocketAddr>,
+            },
+        }
+
+        let plan = {
+            let mut paths = lock(&self.paths);
+            let Some(pp) = paths.get_mut(peer) else {
+                return Ok(None);
+            };
+            // An explicit ping counts as activity, so the peer's paths are discovered and kept
+            // alive for the next `SESSION_ACTIVE_TIMEOUT` (Go `startDiscoPingLocked` calls
+            // `noteTxActivityExtTriggerLocked` for a `pingCLI`).
+            pp.note_active(now);
+            let best = pp.best_addr(now);
+            let inactive = pp.inactive_disco();
+            let cands = pp.candidate_addrs();
+            if best.is_none() && cands.is_empty() {
+                return Ok(None);
+            }
+            match best {
+                None => {
+                    let mut planned =
+                        Vec::with_capacity(cands.len() * if inactive.is_some() { 2 } else { 1 });
+                    for &addr in &cands {
+                        // Unconfirmed peer: let the kernel pick the active egress WAN route instead
+                        // of pinning an outdated candidate source IP across failovers.
+                        let local_ip = None;
+                        let tx_id = disco::random_tx_id();
+                        pp.note_ping_sent(tx_id, addr, now);
+                        planned.push((*peer, addr, local_ip, tx_id));
+                        if let Some(alt) = inactive {
+                            let alt_tx = disco::random_tx_id();
+                            pp.note_ping_sent_tracked(alt_tx, addr, now, false);
+                            planned.push((alt, addr, local_ip, alt_tx));
+                        }
+                    }
+                    PingPlan::Unconfirmed(planned)
+                }
+                Some(best_addr) => {
+                    let local_ip = pp.candidate_local_ip(best_addr);
+                    let tx_id = disco::random_tx_id();
+                    pp.note_ping_sent(tx_id, best_addr, now);
+                    let primary = vec![(*peer, best_addr, local_ip, tx_id)];
+                    match inactive {
+                        Some(alt) => PingPlan::ConfirmedWithFallback {
+                            primary,
+                            alt,
+                            cands,
+                        },
+                        None => PingPlan::ConfirmedOnly(primary),
+                    }
+                }
+            }
+        };
+
+        match plan {
+            PingPlan::Unconfirmed(planned) | PingPlan::ConfirmedOnly(planned) => {
+                self.ping_now_planned(planned, timeout).await
+            }
+            PingPlan::ConfirmedWithFallback {
+                primary,
+                alt,
+                cands,
+            } => {
+                let primary_wait = (timeout / 2).max(Duration::from_millis(250)).min(timeout);
+                let t0 = Instant::now();
+                if let Some(ans) = self.ping_now_planned(primary, primary_wait).await? {
+                    return Ok(Some(ans));
+                }
+                let Some(rem) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else {
+                    return Ok(None);
+                };
+                if cands.is_empty() {
+                    return Ok(None);
+                }
+                let now_fb = Instant::now();
+                let fallback: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> = {
+                    let mut paths = lock(&self.paths);
+                    let Some(pp) = paths.get_mut(peer) else {
+                        return Ok(None);
+                    };
+                    // Re-read live candidates after `primary_wait` so evicted `CallMeMaybe` or
+                    // revoked `Netmap` candidates cannot be resurrected (`[M-03]`).
+                    let live_cands = pp.candidate_addrs();
+                    if live_cands.is_empty() {
+                        return Ok(None);
+                    }
+                    live_cands
+                        .into_iter()
+                        .map(|addr| {
+                            // Primary path already timed out: let the kernel pick the active WAN route.
+                            let local_ip = None;
+                            let tx_id = disco::random_tx_id();
+                            pp.note_ping_sent_tracked(tx_id, addr, now_fb, false);
+                            (alt, addr, local_ip, tx_id)
+                        })
+                        .collect()
+                };
+                self.ping_now_planned(fallback, rem).await
+            }
+        }
+    }
+
+    /// Notifier signalled whenever a solicited disco pong transitions a peer's confirmed direct
+    /// path from `None` to `Some`.
+    pub fn path_confirmed_notify(&self) -> Arc<Notify> {
+        self.path_confirmed_notify.clone()
+    }
+
+    /// The candidate endpoint addresses currently known for a peer (learned and/or
+    /// control-advertised), regardless of whether any is confirmed.
+    ///
+    /// Unlike [`MagicSock::best_addr`] this does not require a pong; it reports what
+    /// [`MagicSock::add_peer_endpoints`]/[`MagicSock::set_netmap_endpoints`] have recorded.
+    ///
+    /// Test-observability only: this exists so cross-crate tests (e.g. the multiderp relayed
+    /// `CallMeMaybe` demux test) can assert an endpoint was learned before any direct path is
+    /// confirmed. It is not used on any production path. It cannot be `#[cfg(test)]` because the
+    /// asserting test lives in another crate, where this crate's test cfg is not active.
+    #[doc(hidden)]
+    pub fn candidate_addrs(&self, peer: &DiscoPublicKey) -> Vec<SocketAddr> {
+        let paths = lock(&self.paths);
+        paths
+            .get(peer)
+            .map(|pp| pp.candidate_addrs())
+            .unwrap_or_default()
+    }
+
+    /// Whether the on-demand-ping waiter registry is empty. Test-observability only: pins that
+    /// [`ping_now`](Self::ping_now) consumes its waiter on both the pong and the timeout path (no
+    /// registry leak).
+    #[doc(hidden)]
+    pub fn ping_waiters_is_empty(&self) -> bool {
+        lock(&self.ping_waiters).is_empty()
+    }
+}

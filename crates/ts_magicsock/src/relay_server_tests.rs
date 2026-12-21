@@ -1038,9 +1038,9 @@ fn post_93fc38e_relay_server_per_slot_bucket_and_rx_local_ip_sanitization() {
     let b = DiscoPrivateKey::random().public_key();
     let mut s1 = ClientSlot::new(a, b, now);
     let mut s2 = ClientSlot::new(b, a, now);
-    while s1.unbound_pre_aead_bucket.try_take(now) {}
-    assert!(!s1.unbound_pre_aead_bucket.try_take(now));
-    assert!(s2.unbound_pre_aead_bucket.try_take(now));
+    while s1.pre_aead_bucket.try_take(now) {}
+    assert!(!s1.pre_aead_bucket.try_take(now));
+    assert!(s2.pre_aead_bucket.try_take(now));
 
     let public_bind: IpAddr = "198.51.100.1".parse().unwrap();
     let loop_bind: IpAddr = "127.0.0.1".parse().unwrap();
@@ -1122,6 +1122,92 @@ async fn post_e7ead44_relay_server_cached_box_0x05_and_torsion_rejection() {
             assert_eq!(got.challenge, [0x55u8; 32]);
         }
         other => panic!("unexpected disco message: {other:?}"),
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_33064f1_pre_aead_unbound_flood_cannot_starve_slot_and_torsion_pair_rejected() {
+    let srv_key = DiscoPrivateKey::random();
+    let a_key = DiscoPrivateKey::random();
+    let b_key = DiscoPrivateKey::random();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_key.clone(),
+        vec!["127.0.0.1:41642".parse().unwrap()],
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+
+    // Pairwise torsion check rejects exact same key pair `[a, a]`.
+    assert!(
+        srv.allocate_endpoint([a_key.public_key(), a_key.public_key()])
+            .is_none()
+    );
+
+    let ep = srv
+        .allocate_endpoint([a_key.public_key(), b_key.public_key()])
+        .unwrap();
+    let mut bogus_bind = disco::seal_relay_bind(
+        &a_key,
+        &srv_key.public_key(),
+        RelayHandshakeCommon {
+            vni: ep.vni,
+            generation: 1,
+            remote_key: b_key.public_key(),
+            challenge: [0u8; 32],
+        },
+    )
+    .unwrap();
+    let last = bogus_bind.len() - 1;
+    bogus_bind[last] ^= 0xff;
+    let now = Instant::now();
+    // Unbound spoofed packets from 10 distinct IPs must never drain `global_pre_aead_bucket`.
+    for i in 0..10u8 {
+        let src: SocketAddr = format!("198.51.100.{}:41641", i + 1).parse().unwrap();
+        for _ in 0..100 {
+            srv.inner
+                .handle_control_disco(&mut bogus_bind.clone(), src, None, ep.vni, now)
+                .await;
+        }
+    }
+    let mut real_bind = disco::seal_relay_bind(
+        &a_key,
+        &srv_key.public_key(),
+        RelayHandshakeCommon {
+            vni: ep.vni,
+            generation: 2,
+            remote_key: b_key.public_key(),
+            challenge: [0u8; 32],
+        },
+    )
+    .unwrap();
+    {
+        let st = lock_state(&srv.inner.state);
+        assert!(
+            st.global_pre_aead_bucket.millitokens > 0,
+            "spoofed unbound flood must not exhaust global pre-AEAD bucket"
+        );
+    }
+    srv.inner
+        .handle_control_disco(
+            &mut real_bind,
+            "198.51.100.250:41641".parse().unwrap(),
+            None,
+            ep.vni,
+            now,
+        )
+        .await;
+    {
+        let st = lock_state(&srv.inner.state);
+        assert!(
+            st.sessions_by_vni[&ep.vni].slots[0]
+                .pending
+                .iter()
+                .any(Option::is_some)
+        );
     }
     srv.shutdown().await;
 }

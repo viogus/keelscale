@@ -31,9 +31,10 @@ use super::{
         build_persisted_state_with_override, bump_revision, bump_revision_for_node,
         check_dyn_active_quotas, check_dyn_active_quotas_excluding_stale,
         check_or_select_bk_retained_eviction, clear_ha_probe_state, commit_cand_onto_live,
-        commit_map_fields_onto_live, elect_primary_routes, evict_stream_signal,
-        filter_advertised_routes_for_record, has_active_authorized_machine_for_tier_inner,
-        has_active_authorized_machine_inner, match_bootstrap_key_digest,
+        commit_map_fields_onto_live, disco_key_cofactor_conflicts, elect_primary_routes,
+        evict_stream_signal, filter_advertised_routes_for_record,
+        has_active_authorized_machine_for_tier_inner, has_active_authorized_machine_inner,
+        match_bootstrap_key_digest, node_key_cofactor_conflicts,
         reap_and_sync_unstreamed_ephemerals, recompute_derived, record_ha_pong_inner,
         remaining_dyn_route_budget, resolve_wire_user, restore_persisted_dynamic_nodes,
         select_expired_dyn_eviction, sha256_auth_secret, tick_ha_probes_inner,
@@ -842,9 +843,9 @@ impl ControlState {
 
         if let Some(old_key) = req.old_node_key
             && old_key != node_key
-            && guard.key_to_id.contains_key(&old_key)
+            && let Some(&old_id) = guard.key_to_id.get(&old_key)
             && (guard.key_to_id.contains_key(&node_key)
-                || guard.nodes.values().any(|n| n.node_key == node_key))
+                || node_key_cofactor_conflicts(&guard.nodes, node_key, Some(old_id), None))
         {
             return Err(WireRegisterResponse::rejected(
                 "target NodeKey for OldNodeKey rotation is already registered to another node",
@@ -987,6 +988,11 @@ impl ControlState {
         if !bootstrap_key_allows_node_key(bk, node_key) {
             return Err(WireRegisterResponse::rejected(
                 "bootstrap auth key allowed_node_keys does not permit this node_key",
+            ));
+        }
+        if node_key_cofactor_conflicts(&guard.nodes, node_key, None, None) {
+            return Err(WireRegisterResponse::rejected(
+                "NodeKey shares a Curve25519 cofactor with an already registered node",
             ));
         }
         check_dyn_active_quotas_excluding_stale(
@@ -1162,9 +1168,9 @@ impl ControlState {
         // duplicate `node_key` records in `guard.nodes`.
         if let Some(old_key) = req.old_node_key
             && old_key != node_key
-            && guard.key_to_id.contains_key(&old_key)
+            && let Some(&old_id) = guard.key_to_id.get(&old_key)
             && (guard.key_to_id.contains_key(&node_key)
-                || guard.nodes.values().any(|n| n.node_key == node_key))
+                || node_key_cofactor_conflicts(&guard.nodes, node_key, Some(old_id), None))
         {
             return (
                 WireRegisterResponse::rejected(
@@ -1506,10 +1512,7 @@ impl ControlState {
                 );
             }
             if guard.key_to_id.contains_key(&node_key)
-                || guard
-                    .nodes
-                    .values()
-                    .any(|n| n.id != existing_id && n.node_key == node_key)
+                || node_key_cofactor_conflicts(&guard.nodes, node_key, Some(existing_id), None)
             {
                 return (
                     WireRegisterResponse::rejected(
@@ -1602,10 +1605,7 @@ impl ControlState {
 
             let collision_after_persist = guard.key_to_id.get(&old_key) != Some(&existing_id)
                 || guard.key_to_id.contains_key(&node_key)
-                || guard
-                    .nodes
-                    .values()
-                    .any(|n| n.id != existing_id && n.node_key == node_key)
+                || node_key_cofactor_conflicts(&guard.nodes, node_key, Some(existing_id), None)
                 || guard
                     .nodes
                     .get(&existing_id)
@@ -1698,6 +1698,14 @@ impl ControlState {
             }
         };
         let evict_id = evict_expired.map(|(id, _, _)| id);
+        if node_key_cofactor_conflicts(&guard.nodes, node_key, None, evict_id) {
+            return (
+                WireRegisterResponse::rejected(
+                    "NodeKey shares a Curve25519 cofactor with an already registered node",
+                ),
+                false,
+            );
+        }
         let ipv6 = allocate_dynamic_ipv6(&guard, evict_id);
         let Some(new_id) = allocate_next_node_id(&guard.nodes, evict_id) else {
             return (
@@ -1933,12 +1941,16 @@ impl ControlState {
             let prev_derp = cand.home_derp;
             let prev_cap = cand.cap;
             let prev_adv_routes = cand.advertised_routes.clone();
+            let disco_allowed = req
+                .disco_key
+                .is_none_or(|dk| !disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
             changed |= update_record_from_map_req(
                 &mut cand,
                 req,
                 false,
                 &manifest,
                 route_budget,
+                disco_allowed,
                 &mut routes_changed,
             );
             if !cand.is_static
@@ -2103,12 +2115,16 @@ impl ControlState {
             let prev_derp = cand.home_derp;
             let prev_cap = cand.cap;
             let prev_adv_routes = cand.advertised_routes.clone();
+            let disco_allowed = req
+                .disco_key
+                .is_none_or(|dk| !disco_key_cofactor_conflicts(&guard.nodes, dk, node_id));
             map_changed |= update_record_from_map_req(
                 &mut cand,
                 req,
                 true,
                 &manifest,
                 route_budget,
+                disco_allowed,
                 &mut routes_changed,
             );
             if !cand.is_static

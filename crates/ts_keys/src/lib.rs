@@ -156,6 +156,25 @@ pub fn x25519_cofactor_id(bytes: &[u8; 32]) -> Option<[u8; 32]> {
     shared.was_contributory().then(|| *shared.as_bytes())
 }
 
+/// Return `true` iff `a` and `b` are byte-identical or share the same contributory Curve25519
+/// cofactor equivalence class (constant-time comparison).
+///
+/// Returns `false` if either key is non-contributory / all-zero (unless `a == b`).
+#[must_use]
+pub fn x25519_keys_share_cofactor(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(ca), Some(cb)) = (x25519_cofactor_id(a), x25519_cofactor_id(b)) else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (&x, &y) in ca.iter().zip(cb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Validate `peer_public` against `our_secret` in constant time, rejecting non-canonical,
 /// all-zero, low-order, exact self-key, and all 7 non-zero 8-torsion variants of
 /// `public(our_secret)`, returning `Some(public(our_secret))` on success.

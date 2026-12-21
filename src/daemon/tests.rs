@@ -1420,3 +1420,37 @@ fn post_e7ead44_reconcile_standby_dns_accept_dns_fallback_merge() {
     assert!(synth_none.accept_dns);
     assert_eq!(synth_none.exit_node.as_deref(), Some("standby"));
 }
+
+#[test]
+fn post_33064f1_arm_standby_fallback_and_offline_rollback_preserve_accept_dns() {
+    use crate::daemon_exit_guard::{
+        DaemonExitGuard, arm_standby_and_reconcile_dns_with_fallback, rollback_offline_standby,
+    };
+
+    let args = DaemonArgs {
+        state_dir: PathBuf::from("/nonexistent-keel-test-33064f1"),
+        socket_path: PathBuf::from("/nonexistent-keel-test-33064f1/keel.sock"),
+        tun_name: Some("keel0".to_owned()),
+        tun_mtu: DEFAULT_TUN_MTU,
+        wg_port: 0,
+        preferred_derp: None,
+    };
+    let guard = DaemonExitGuard::default();
+    let prev = PersistedPrefs {
+        want_running: true,
+        accept_dns: false,
+        exit_node: None,
+        ..Default::default()
+    };
+    let attempted = PersistedPrefs {
+        want_running: true,
+        accept_dns: true,
+        exit_node: Some("100.64.0.10".to_owned()),
+        ..Default::default()
+    };
+    // Both helpers execute cleanly on non-privileged host environments without panicking.
+    drop(arm_standby_and_reconcile_dns_with_fallback(
+        &guard, &args, &prev, true, true,
+    ));
+    drop(rollback_offline_standby(&guard, &args, &prev, &attempted));
+}

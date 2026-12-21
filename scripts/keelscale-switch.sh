@@ -88,16 +88,36 @@ detect_platform() {
 
 cleanup_keel_net() {
   local iface="$1"
+  local strict="${2:-0}"
   local default_state="/var/lib/keelscale"
   if [ -f /etc/rc.common ] && [ -x /sbin/procd ]; then
     default_state="/etc/keelscale"
   fi
   local state_dir="${KEEL_STATE_DIR:-$default_state}"
   local sock_path="${KEEL_SOCKET:-/var/run/keelscale/keelscaled.sock}"
-  if [ -x /usr/local/bin/keelscaled ] && /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
+  local kbin="${KEEL_BIN:-/usr/local/bin/keelscaled}"
+  if [ ! -x "$kbin" ] && [ -x /usr/local/bin/keelscaled ]; then
+    kbin="/usr/local/bin/keelscaled"
+  fi
+  if [ -x "$kbin" ] && "$kbin" cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
     # Never fall through to raw `ip rule del` when `cleanup-net` refuses fail-closed.
-    /usr/local/bin/keelscaled cleanup-net --socket "$sock_path" --tun "$iface" --state-dir "$state_dir" || true
+    if ! "$kbin" cleanup-net --socket "$sock_path" --tun "$iface" --state-dir "$state_dir"; then
+      if [ "$strict" = "1" ]; then
+        return 1
+      fi
+      return 0
+    fi
   elif command -v ip >/dev/null 2>&1; then
+    if pidof keelscaled >/dev/null 2>&1 || pgrep -x keelscaled >/dev/null 2>&1; then
+      echo "Refusing raw ip cleanup while keelscaled is still running" >&2
+      [ "$strict" = "1" ] && return 1 || return 0
+    fi
+    if [ -f "$state_dir/state.json" ] && [ ! -L "$state_dir/state.json" ] \
+      && grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+      && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
+      echo "Refusing raw ip cleanup with standby exit-node state active in $state_dir/state.json" >&2
+      [ "$strict" = "1" ] && return 1 || return 0
+    fi
     for p in 5267 5266 5265 5260 5245 5240; do
       while ip -4 rule del pref "$p" 2>/dev/null; do :; done
       while ip -6 rule del pref "$p" 2>/dev/null; do :; done
@@ -125,7 +145,7 @@ wait_proc_gone() {
 wait_keel_running() {
   local i=0
   while [ "$i" -lt "$TIMEOUT" ]; do
-    if "$KEEL_BIN" status --json 2>/dev/null | grep -q '"backend_state": "Running"'; then
+    if "$KEEL_BIN" --socket "$KEEL_SOCKET" status --json 2>/dev/null | grep -q '"backend_state": "Running"'; then
       echo "keelscaled Running after ${i}s"
       return 0
     fi
@@ -253,7 +273,10 @@ case "$ACTION" in
 
   rollback)
     stop_keel_service
-    cleanup_keel_net "$IFACE"
+    if ! cleanup_keel_net "$IFACE" 1; then
+      echo "Refusing rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
+      exit 1
+    fi
     start_go_service
     wait_go_running
     ;;

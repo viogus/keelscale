@@ -1496,3 +1496,59 @@ fn post_e7ead44_service_vips_drops_empty_and_resolve_in_tailnet() {
         "bare selector must not match a foreign tailnet peer"
     );
 }
+
+#[test]
+fn post_33064f1_service_vips_name_validation_and_strict_tailnet_scoping() {
+    let mut n = test_node();
+    n.cap_map.insert(
+        ts_control_serde::NODE_ATTR_SERVICE_HOST.to_owned(),
+        vec![
+            r#"{"":["100.64.200.1"],"not-a-svc":["100.64.200.2"],"svc:good":["100.64.200.3"]}"#
+                .to_owned(),
+        ],
+    );
+    n.refresh_service_vips();
+    assert!(!n.service_vips.contains_key(""));
+    assert!(!n.service_vips.contains_key("not-a-svc"));
+    assert_eq!(
+        n.service_vips.get("svc:good").map(Vec::as_slice),
+        Some(["100.64.200.3".parse().unwrap()].as_slice())
+    );
+
+    // Foreign single-label or invalid-domain suffix stays in hostname rather than collapsing to `exit`.
+    let raw_foreign: ts_control_serde::Node = serde_json::from_str(
+        r#"{
+            "ID": 7,
+            "StableID": "foreign-raw",
+            "Name": "exit.ext_org.ts.net.",
+            "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
+            "Addresses": ["100.64.0.70/32"],
+            "AllowedIPs": ["100.64.0.70/32", "0.0.0.0/0"]
+        }"#,
+    )
+    .unwrap();
+    let parsed = Node::from(&raw_foreign);
+    assert_eq!(parsed.tailnet, None);
+    assert_eq!(parsed.hostname, "exit.ext_org.ts.net");
+    assert!(!parsed.in_local_tailnet(Some("home.ts.net")));
+
+    // Bare selector fails closed on `tailnet: None` and prefers exit-advertising peer on tie.
+    let mut no_tn = exit_node_with("a-none", "100.64.0.40", "gw", None);
+    no_tn.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
+    let mut non_exit = exit_node_with("a-plain", "100.64.0.41", "gw", Some("home.ts.net"));
+    non_exit.accepted_routes = vec!["100.64.0.41/32".parse().unwrap()];
+    let mut real_exit = exit_node_with("z-exit", "100.64.0.42", "gw", Some("home.ts.net"));
+    real_exit.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
+    let sel = ExitNodeSelector::Name("gw".to_owned());
+    assert_eq!(
+        sel.resolve_in_tailnet(
+            [&no_tn, &non_exit, &real_exit].into_iter(),
+            Some("home.ts.net.")
+        ),
+        Some(StableId("z-exit".to_owned()))
+    );
+    assert_eq!(
+        sel.resolve_in_tailnet([&no_tn].into_iter(), Some("home.ts.net")),
+        None
+    );
+}
