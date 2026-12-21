@@ -331,7 +331,8 @@ impl DaemonExitGuard {
         let mut guard = self
             .host
             .lock()
-            .map_err(|_| "exit guard lock poisoned".to_string())?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.host.clear_poison();
         if let Some(existing) = guard.as_mut() {
             return existing
                 .install_pre_tun_exit_killswitch(&routes)
@@ -357,9 +358,11 @@ impl DaemonExitGuard {
     /// Whether exit-node kill-switch rules are active, probing a fresh `HostNet` with `tun_name`
     /// hint when no guard handle is held (failing closed `true` on error).
     pub(crate) fn has_active_killswitch_for(&self, tun_name: Option<&str>) -> bool {
-        let Ok(mut guard) = self.host.lock() else {
-            return tun_name.is_some();
-        };
+        let mut guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.host.clear_poison();
         if let Some(host) = guard.as_mut() {
             return host.has_active_exit_killswitch();
         }
@@ -385,9 +388,11 @@ impl DaemonExitGuard {
     /// Tear down any daemon-held standby guard (or adopt and tear down surviving kernel rules when
     /// `tun_name` is `Some` and no handle is held), retaining the handle if rules remain active.
     pub(crate) fn teardown_and_probe_active(&self, tun_name: Option<&str>) -> bool {
-        let Ok(mut guard) = self.host.lock() else {
-            return tun_name.is_some();
-        };
+        let mut guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.host.clear_poison();
         if let Some(mut host) = guard.take() {
             if let Some(if_name) = tun_name {
                 host.adopt_exit_killswitch_hint(if_name);
@@ -431,9 +436,12 @@ impl DaemonExitGuard {
     /// Hand off ownership of `table 5280` + RPDB rules `5240..5267` to a live `RunningDevice`
     /// without invoking `teardown()`.
     pub(crate) fn disarm_handoff_to_running_device(&self) {
-        if let Ok(mut guard) = self.host.lock() {
-            drop(guard.take());
-        }
+        let mut guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(guard.take());
+        self.host.clear_poison();
     }
 
     /// Tear down any daemon-held standby kill-switch rules and `table 5280` routes, retaining the
@@ -446,9 +454,11 @@ impl DaemonExitGuard {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl Drop for DaemonExitGuard {
     fn drop(&mut self) {
-        if let Ok(guard) = self.host.get_mut()
-            && let Some(mut host) = guard.take()
-        {
+        let guard = self
+            .host
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut host) = guard.take() {
             host.teardown();
         }
     }

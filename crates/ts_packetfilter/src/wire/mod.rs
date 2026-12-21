@@ -18,22 +18,6 @@ pub type Ruleset<'a> = alloc::vec::Vec<FilterRule<'a>>;
 /// A map of named rulesets, typically transmitted in a `MapResponse`.
 pub type Map<'a> = alloc::collections::BTreeMap<&'a str, Option<Ruleset<'a>>>;
 
-/// Deserialize a field as `T`, treating a wire `null` as `T::default()`.
-///
-/// Go marshals empty slices/maps as JSON `null` (not `[]`/`{}`) for `omitempty`-tagged fields, so a
-/// control plane (notably an IPv6-off Headscale) sends `null` for `SrcIPs`/`Dsts` — fields modeled
-/// here as required sequences. A plain `#[serde(default)]` covers an *omitted* field but NOT an
-/// explicit `null`. This mirrors `ts_control_serde::util::null_to_default`, duplicated locally so
-/// this crate keeps its minimal dependency set (no `ts_control_serde` / `serde_with`).
-pub(crate) fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de> + Default,
-{
-    use serde::Deserialize as _;
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 pub(crate) const MAX_FILTER_SRC_IPS: usize = 4_096;
 pub(crate) const MAX_FILTER_IP_PROTOS: usize = 256;
 pub(crate) const MAX_FILTER_DST_PORTS: usize = 4_096;
@@ -188,6 +172,22 @@ where
     T: serde::Deserialize<'de>,
 {
     bounded_opt_vec::<D, T, MAX_FILTER_CAP_GRANTS>(d)
+}
+
+pub(crate) fn bounded_filter_dst_ports<'de, D, T>(d: D) -> Result<alloc::vec::Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_FILTER_DST_PORTS>(d)
+}
+
+pub(crate) fn bounded_filter_cap_grants<'de, D, T>(d: D) -> Result<alloc::vec::Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    bounded_vec_null_to_default::<D, T, MAX_FILTER_CAP_GRANTS>(d)
 }
 
 pub(crate) fn bounded_cap_grant_dsts<'de, D, T>(d: D) -> Result<alloc::vec::Vec<T>, D::Error>

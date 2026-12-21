@@ -594,6 +594,12 @@ impl Actor for ControlRunner {
                     return Err(ce.into());
                 }
             };
+        if boot_key_expired
+            || rotated_for_boot_expiry
+            || init_keys.node_keys.public != pre_boot_keys.node_keys.public
+        {
+            revoke_cached_netmap(&params, &mut cached_self_node, init_keys.node_keys.public).await;
+        }
 
         // The interactive AuthURL, captured on the first unauthorized reply and reused as the
         // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
@@ -611,6 +617,14 @@ impl Actor for ControlRunner {
                 .await
                 {
                     Ok(expired) => {
+                        if expired {
+                            revoke_cached_netmap(
+                                &params,
+                                &mut cached_self_node,
+                                init_keys.node_keys.public,
+                            )
+                            .await;
+                        }
                         if expired
                             && check_auth_key.is_some()
                             && params.config.reauth_on_expiry
@@ -1559,7 +1573,7 @@ async fn replay_cached_netmap(
         && ts_keys::is_canonical_x25519_public(&n_bytes)
         && ts_keys::x25519_keys_share_cofactor(&n_bytes, &active_bytes)
         && !n.node_key_expiry.is_some_and(|exp| {
-            check_now >= ts_control::flag_expired_peers_epoch() && exp <= check_now
+            check_now < ts_control::flag_expired_peers_epoch() || exp <= check_now
         });
     if !valid {
         tracing::warn!(
@@ -1661,16 +1675,20 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     let node_bytes = node.node_key.to_bytes();
                     let wire_matches_active = ts_keys::is_canonical_x25519_public(&node_bytes)
                         && ts_keys::x25519_keys_share_cofactor(&node_bytes, &active_nk.to_bytes());
+                    let boot_matches_active = self.boot_expired_key.is_some_and(|bk| {
+                        ts_keys::x25519_keys_share_cofactor(&bk.to_bytes(), &active_nk.to_bytes())
+                    });
                     let expiry_cleared = wire_matches_active
-                        && self
-                            .wire_self_node
-                            .as_ref()
-                            .is_some_and(|prev| prev.expired || prev.node_key_expiry.is_some())
+                        && self.wire_self_node.as_ref().is_some_and(|prev| {
+                            prev.expired || prev.node_key_expiry.is_some() || boot_matches_active
+                        })
                         && !node.expired
                         && node.node_key_expiry.is_none();
                     let wire_node = node.clone();
                     if wire_matches_active {
                         self.wire_self_node = Some(wire_node.clone());
+                    } else {
+                        self.wire_self_node = None;
                     }
                     let key_expired = self
                         .evaluate_self_node_expiry(&wire_node, mono_now, local_now, expiry_cleared)
@@ -1698,7 +1716,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     let cached = self.wire_self_node.clone();
                     let in_reauth_or_expired = matches!(
                         *self.params.state_tx.borrow(),
-                        crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
+                        crate::DeviceState::Reauthenticating
+                            | crate::DeviceState::Expired
+                            | crate::DeviceState::NeedsLogin(_)
                     );
                     let retry_ready =
                         matches!(*self.params.state_tx.borrow(), crate::DeviceState::Expired)
@@ -1963,7 +1983,9 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
         let node = self.wire_self_node.clone();
         let in_reauth_or_expired = matches!(
             *self.params.state_tx.borrow(),
-            crate::DeviceState::Reauthenticating | crate::DeviceState::Expired
+            crate::DeviceState::Reauthenticating
+                | crate::DeviceState::Expired
+                | crate::DeviceState::NeedsLogin(_)
         );
         let retry_ready = matches!(*self.params.state_tx.borrow(), crate::DeviceState::Expired)
             && self.has_reauth_key

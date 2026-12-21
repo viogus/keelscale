@@ -731,8 +731,8 @@ with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as
         elif k == "datahash":
             datahash = v
     expected_ctrl_shas = {
-        ".post-install": {"09f700a47cf12b0bce20daad681a4b92da623c21c851a4e5b358f2ddc3ede19d"},
-        ".post-upgrade": {"e2f0078aff6b61fdd953a0fb0536debac26cb6105032b8ed526a255f4c95e14f"},
+        ".post-install": {"c68c9b85c41aaa86b931f8f2e417e141ed2e114c2827a5eccb575478fbfa03b8"},
+        ".post-upgrade": {"2aff1831ff36cfdd4f77c846be3c041ca9ed9a954d46effff66c6e22898fcf79"},
         ".pre-deinstall": {"11a473224b2811ca43d8c249743521656d8ef6399f7cc54377351b1f3438f291"},
     }
     for cname, ok_shas in expected_ctrl_shas.items():
@@ -837,7 +837,7 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
                 raise SystemExit(f"APK missing/mismatched PAX SHA1 for {norm}")
             if norm == "etc/uci-defaults/99-keelscale":
                 uci_sha = hashlib.sha256(body).hexdigest()
-                if uci_sha != "4103c78c2613f532bb7f2aabc2e803001196bb344f1a1e08e7d373255bcd23db":
+                if uci_sha != "fa97a04349aed912fd37443d74d32d901bf6d7a09adb1c59db20c8bf4f06f409":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
             if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
                 raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")
@@ -1245,6 +1245,7 @@ deploy_one() {
       /etc/init.d/keelscaled enable
       OLD_PID=\"\"
       for p in \$(pidof keelscaled 2>/dev/null || true); do
+        awk '/^Uid:/{exit (\$2 == 0 ? 0 : 1)}' \"/proc/\$p/status\" 2>/dev/null || continue
         cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
         case \"\$cmdline\" in
           /usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
@@ -1430,6 +1431,7 @@ deploy_one() {
     $procd_extra
     OLD_PID=\"\"
     for p in \$(pidof keelscaled 2>/dev/null || true); do
+      awk '/^Uid:/{exit (\$2 == 0 ? 0 : 1)}' \"/proc/\$p/status\" 2>/dev/null || continue
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
         /usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
@@ -1564,6 +1566,7 @@ deploy_derp_one() {
     esac
     DPID=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
+      awk '/^Uid:/{exit (\$2 == 0 ? 0 : 1)}' \"/proc/\$p/status\" 2>/dev/null || continue
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
         /usr/local/bin/keel-derper\\ *|keel-derper\\ *) DPID=\"\$p\"; break ;;
@@ -1652,6 +1655,7 @@ deploy_derp_one() {
     TMP_BIN=\"\"
     OLD_PID=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
+      awk '/^Uid:/{exit (\$2 == 0 ? 0 : 1)}' \"/proc/\$p/status\" 2>/dev/null || continue
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
         /usr/local/bin/keel-derper\\ *|keel-derper\\ *) OLD_PID=\"\$p\"; break ;;
@@ -1662,6 +1666,7 @@ deploy_derp_one() {
     while [ \"\$i\" -lt 20 ]; do
       NEW_PID=\"\"
       for p in \$(pidof keel-derper 2>/dev/null || true); do
+        awk '/^Uid:/{exit (\$2 == 0 ? 0 : 1)}' \"/proc/\$p/status\" 2>/dev/null || continue
         cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
         case \"\$cmdline\" in
           /usr/local/bin/keel-derper\\ *|keel-derper\\ *)

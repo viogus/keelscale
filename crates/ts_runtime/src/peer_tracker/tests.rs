@@ -3023,3 +3023,44 @@ async fn post_d1d7da5_foreign_then_local_cofactor_displacement() {
         "displaced foreign peer must no longer be tunnel peer owner"
     );
 }
+
+#[test]
+fn post_dc9425c_retain_sibling_promotion_tailnet_downgrade_and_cached_vip_owners() {
+    let mut db = PeerDb::default();
+    db.set_local_tailnet(Some("home.ts.net".to_owned()));
+    let k = ts_keys::NodePrivateKey::from([0x15u8; 32])
+        .public_key()
+        .to_bytes();
+    let mut owner = peer_node("local", k);
+    owner.tailnet = Some("home.ts.net".to_owned());
+    owner.stable_id = ts_control::StableNodeId("a-local".to_owned());
+    let mut sibling = peer_node("foreign", k);
+    sibling.tailnet = Some("other.ts.net".to_owned());
+    sibling.stable_id = ts_control::StableNodeId("b-foreign".to_owned());
+    let id_owner = db.upsert(&owner);
+    let id_sib = db.upsert(&sibling);
+    assert!(db.is_tunnel_peer_owner(id_owner));
+    assert!(!db.is_tunnel_peer_owner(id_sib));
+
+    // Removing the owner via `retain` promotes the surviving canonical sibling.
+    db.retain(|id, _| id != id_owner);
+    assert!(db.is_tunnel_peer_owner(id_sib));
+    assert!(db.vip_owners().is_empty());
+
+    // Downgrading a local owner to foreign promotes another live local sibling.
+    let mut local2 = peer_node("local2", k);
+    local2.tailnet = Some("home.ts.net".to_owned());
+    local2.stable_id = ts_control::StableNodeId("c-local".to_owned());
+    let id_l2 = db.upsert(&local2);
+    assert!(db.is_tunnel_peer_owner(id_l2));
+    let mut local3 = peer_node("local3", k);
+    local3.tailnet = Some("home.ts.net".to_owned());
+    local3.stable_id = ts_control::StableNodeId("d-local".to_owned());
+    let id_l3 = db.upsert(&local3);
+    assert!(db.is_tunnel_peer_owner(id_l2));
+    local2.tailnet = Some("other.ts.net".to_owned());
+    assert!(!db.would_win_node_key(&local2));
+    let _ = db.upsert(&local2);
+    assert!(db.is_tunnel_peer_owner(id_l3));
+    assert!(!db.is_tunnel_peer_owner(id_l2));
+}

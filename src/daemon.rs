@@ -114,10 +114,8 @@ impl Drop for StartingGuard<'_> {
 }
 
 pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
-    crate::state::validate_no_dot_components(&args.state_dir, "state directory")?;
-    crate::state::validate_no_dot_components(&args.socket_path, "socket path")?;
-    args.state_dir = crate::state::strip_trailing_slashes(&args.state_dir).to_path_buf();
-    args.socket_path = crate::state::strip_trailing_slashes(&args.socket_path).to_path_buf();
+    args.state_dir = crate::state::absolutize_checked_path(&args.state_dir, "state directory")?;
+    args.socket_path = crate::state::absolutize_checked_path(&args.socket_path, "socket path")?;
     let _state_lock = crate::state::acquire_state_dir_lock(&args.state_dir)?;
     let mut initial_state = load_or_init_state(&args.state_dir)?;
     initial_state.prefs.wg_port = args.wg_port;
@@ -455,8 +453,8 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st_guard.prefs.want_running = false;
-                            drop(st_guard);
                             ctx_for_write.state.clear_poison();
+                            drop(st_guard);
                         }
                         res
                     })
@@ -841,8 +839,8 @@ async fn commit_prefs_to_state(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st_guard.prefs = next_prefs_for_commit;
-            drop(st_guard);
             ctx_for_write.state.clear_poison();
+            drop(st_guard);
         }
         res
     })
@@ -1449,7 +1447,6 @@ fn is_permanent_boot_error(err: &str) -> bool {
             "device failed to reach Running state: authentication rejected by control:",
         )
         || err.starts_with("device failed to reach Running state: node key expired")
-        || err == "state lock poisoned"
 }
 
 async fn start_or_replace_device(
@@ -1853,8 +1850,8 @@ async fn start_or_replace_device_with_prefs_inner(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         st.keys = candidate.keys;
                         st.prefs = candidate.prefs;
-                        drop(st);
                         ctx_for_write.state.clear_poison();
+                        drop(st);
                         committed_flag.store(true, Ordering::Release);
                     }
                     Err(_) => {
@@ -2202,8 +2199,8 @@ async fn sync_persist_state_if_changed(
                 {
                     guard.prefs.control_url = url;
                 }
-                drop(guard);
                 ctx_for_write.state.clear_poison();
+                drop(guard);
             }
             res
         })

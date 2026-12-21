@@ -107,7 +107,7 @@ impl SourceFilterUpdater {
         for pfx in ts_control::overlay_notch_out_prefixes(allow_v6_notch) {
             src_filter.insert(pfx, None);
         }
-        let vip_owners = crate::route_updater::compute_vip_owners(&state_update.peers, local_tn);
+        let vip_owners = state_update.peers.vip_owners();
 
         for (id, node) in ordered_peers {
             if !node.cap_map.is_empty() {
@@ -186,7 +186,7 @@ impl SourceFilterUpdater {
                 }
                 if !crate::route_updater::peer_route_allowed(
                     &state_update.peers,
-                    &vip_owners,
+                    vip_owners,
                     *id,
                     node,
                     *route,

@@ -331,15 +331,23 @@ pub(super) async fn reconcile_peer_db_to_sock(
             {
                 continue;
             }
-            let Some(disco) = node.disco_key else {
-                continue;
-            };
-            let prev_owner = prev.peer_by_known_disco_key(&disco).map(|(oid, _, _)| oid);
-            if prev_owner.is_some_and(|oid| oid != *peer_id) {
+            if let Some(disco) = node.disco_key
+                && prev
+                    .peer_by_known_disco_key(&disco)
+                    .is_some_and(|(oid, _, _)| oid != *peer_id)
+            {
                 transferred.insert(disco);
+            }
+            if let Some(inact) = current.inactive_disco_key(*peer_id)
+                && prev
+                    .peer_by_known_disco_key(&inact)
+                    .is_some_and(|(oid, _, _)| oid != *peer_id)
+            {
+                transferred.insert(inact);
             }
         }
         if !transferred.is_empty() {
+            sock.detach_transferred_inactive_disco(&transferred);
             let mut keep = HashSet::new();
             for (oid, n) in prev.peers() {
                 if n.expired || n.unsigned_peer_api_only || !prev.is_tunnel_peer_owner(*oid) {
@@ -349,11 +357,6 @@ pub(super) async fn reconcile_peer_db_to_sock(
                     && !transferred.contains(&dk)
                 {
                     keep.insert(dk);
-                }
-                if let Some(inact) = prev.inactive_disco_key(*oid)
-                    && !transferred.contains(&inact)
-                {
-                    keep.insert(inact);
                 }
             }
             sock.retain_peers(&keep);

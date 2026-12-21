@@ -3577,22 +3577,24 @@ fn recursive_plan_delegates_to_doh_with_exit_node() {
 
 #[test]
 fn recursive_plan_keeps_use_with_exit_node_resolvers_local() {
-    // Even with an exit node active, resolvers flagged `use_with_exit_node` stay local (Go keeps
-    // UseWithExitNode resolvers). The plan forwards to those over UDP, never delegating to DoH.
+    // Public resolvers flagged `use_with_exit_node` stay usable while private/RFC1918 resolvers
+    // are filtered out so recursive queries cannot leak onto the local LAN (`RT3 H-2`).
     let mut view = view_with_routes(
         std::collections::BTreeMap::new(),
-        vec![udp_exit("10.0.0.53:53"), udp("8.8.8.8:53")],
+        vec![
+            udp_exit("10.0.0.53:53"),
+            udp_exit("9.9.9.9:53"),
+            udp("8.8.8.8:53"),
+        ],
         vec![],
     );
     view.exit_doh = Some("100.64.0.5:8080".parse().unwrap());
-    // The default upstreams the caller computed are irrelevant when kept-local resolvers exist;
-    // the plan must use the kept-local ones.
     assert_eq!(
         recursive_plan(
             &view,
             vec![UpstreamTarget::Udp("8.8.8.8:53".parse().unwrap())]
         ),
-        RecursivePlan::Upstreams(vec![UpstreamTarget::Udp("10.0.0.53:53".parse().unwrap())])
+        RecursivePlan::Upstreams(vec![UpstreamTarget::Udp("9.9.9.9:53".parse().unwrap())])
     );
 }
 

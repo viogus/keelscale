@@ -9,10 +9,10 @@ STOP=20
 
 start_service() {
   for d in /etc/keelscale /var/run/keelscale; do
-    [ ! -L "$d" ] || { echo "Refusing symlinked directory $d" >&2; return 1; }
+    [ -L "$d" ] && { echo "Refusing symlinked directory $d" >&2; return 1; }
+    mkdir -p -m 0700 "$d" || return 1
+    [ -d "$d" ] && [ ! -L "$d" ] && chmod 0700 "$d" || return 1
   done
-  mkdir -p /etc/keelscale /var/run/keelscale
-  chmod 0700 /etc/keelscale /var/run/keelscale
   procd_open_instance
   procd_set_param command /usr/local/bin/keelscaled \
     --state-dir /etc/keelscale \
@@ -33,13 +33,20 @@ stop_service() {
 }
 
 keelscaled_daemon_running() {
+  [ -d "/proc/$$" ] && [ -r "/proc/$$/status" ] && [ -r "/proc/$$/cmdline" ] || return 0
   for pdir in /proc/[0-9]*; do
     [ -d "$pdir" ] || continue
     p="${pdir##*/}"
     [ "$p" = "$$" ] && continue
+    [ ! -e "$pdir/status" ] && continue
+    [ -r "$pdir/status" ] || return 0
     uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null || true)
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
+    if [ -z "$exe" ]; then
+      [ ! -e "$pdir/exe" ] && continue
+      return 0
+    fi
     case "$exe" in
       */keelscaled|*/keelscaled\ \(deleted\)) ;;
       *) continue ;;
@@ -124,6 +131,8 @@ service_stopped() {
   if [ -f "$_sd/state.json" ]; then
     [ -r "$_sd/state.json" ] || return 0
     grep -q '"prefs"' "$_sd/state.json" 2>/dev/null || return 0
+    grep -q '"wg_port"' "$_sd/state.json" 2>/dev/null || return 0
+    grep -Eq '\}[[:space:]]*$' "$_sd/state.json" 2>/dev/null || return 0
     if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
         && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
       return 0

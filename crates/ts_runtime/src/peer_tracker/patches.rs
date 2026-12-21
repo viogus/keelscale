@@ -197,6 +197,9 @@ impl PeerTracker {
                 self.scrub_displaced_peer_disco(prev_id);
                 upserts.insert(prev_id);
             }
+            if !self.peer_db.is_node_owner(id) {
+                self.scrub_displaced_peer_disco(id);
+            }
         }
 
         self.prune_endpoint_disco();

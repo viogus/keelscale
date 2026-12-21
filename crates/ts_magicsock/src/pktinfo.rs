@@ -480,6 +480,64 @@ pub(crate) async fn recv_from(
     Ok((n, from, info.local_ip))
 }
 
+/// Async single-datagram receive on a `connect()`ed socket extracting `(len, local_ip)` without
+/// requiring the kernel to populate `msg_name`, falling back to `local_addr()` when no cmsg
+/// truncation occurred.
+pub(crate) async fn recv_connected(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<IpAddr>)> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+    {
+        use std::os::fd::AsRawFd;
+        let (n, info, truncated) = sock
+            .async_io(tokio::io::Interest::READABLE, || {
+                let mut iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr().cast(),
+                    iov_len: buf.len(),
+                };
+                let mut cmsg_buf = AlignedCmsgBuf::default();
+                // SAFETY: zeroed `msghdr` avoids platform private padding fields.
+                let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
+                hdr.msg_iov = &raw mut iov;
+                hdr.msg_iovlen = 1 as _;
+                hdr.msg_control = cmsg_buf.buf.as_mut_ptr().cast();
+                hdr.msg_controllen = core::mem::size_of_val(&cmsg_buf.buf) as _;
+                // SAFETY: all pointers inside `hdr` refer to live buffers for this syscall.
+                let n =
+                    unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut hdr, libc::MSG_DONTWAIT) };
+                if n < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let truncated = (hdr.msg_flags & libc::MSG_CTRUNC) != 0;
+                // SAFETY: `hdr` was just filled by `recvmsg` using `cmsg_buf`.
+                let info = unsafe { parse_cmsg_info(&hdr) };
+                Ok(((n as usize).min(buf.len()), info, truncated))
+            })
+            .await?;
+        let local_ip = info.local_ip.or_else(|| {
+            if truncated {
+                return None;
+            }
+            sock.local_addr()
+                .ok()
+                .map(|a| a.ip().to_canonical())
+                .filter(|&ip| usable_local_ip(ip))
+        });
+        Ok((n, local_ip))
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
+    {
+        let n = sock.recv(buf).await?;
+        let local_ip = sock
+            .local_addr()
+            .ok()
+            .map(|a| a.ip().to_canonical())
+            .filter(|&ip| usable_local_ip(ip));
+        Ok((n, local_ip))
+    }
+}
+
 /// Map `dst` onto `::ffff:a.b.c.d` when targeting an IPv6 dual-stack socket with an IPv4 address.
 pub(crate) fn map_dst_for_socket(dst: SocketAddr, v6_socket: bool) -> SocketAddr {
     if v6_socket {

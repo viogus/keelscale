@@ -6573,10 +6573,12 @@ async fn changed_active_disco_keeps_state_already_confirmed_under_the_new_key() 
          is nothing to re-probe"
     );
 
+    let cands_new: std::collections::HashSet<SocketAddr> =
+        sock.candidate_addrs(&new).into_iter().collect();
     assert_eq!(
-        sock.candidate_addrs(&new),
-        vec![fresh],
-        "the entry the peer built under its current key is left untouched"
+        cands_new,
+        [fresh, stale].into_iter().collect(),
+        "post-dc9425c: merging invalidated old-key candidates preserves both fresh and stale endpoints under the new key"
     );
     assert_eq!(
         sock.best_addr(&new),
@@ -6620,22 +6622,23 @@ async fn changed_active_disco_reprobes_an_unconfirmed_entry_under_the_new_key() 
          periodic tick"
     );
 
+    let cands_new: std::collections::HashSet<SocketAddr> =
+        sock.candidate_addrs(&new).into_iter().collect();
     assert_eq!(
-        sock.candidate_addrs(&new),
-        vec![pinged_from],
-        "the entry the peer built under its current key is still the one kept"
+        cands_new,
+        [pinged_from, stale].into_iter().collect(),
+        "post-dc9425c: merging invalidated old-key candidates preserves both endpoints under the new key"
     );
     assert!(
         sock.candidate_addrs(&old).is_empty(),
-        "the pre-rotation entry is dropped, not merged"
+        "the pre-rotation entry is dropped, not left behind"
     );
     {
         let a2d = lock(&sock.addr_to_disco);
         assert_eq!(
             a2d.get(&stale),
-            None,
-            "`[M-04]`: on `!moved`, stale attribution for the old key must be cleared immediately \
-             when the new key does not hold that candidate"
+            Some(&new),
+            "post-dc9425c: on `!moved`, stale attribution moves from old key to new key once merged"
         );
     }
 }
@@ -8430,13 +8433,22 @@ async fn h05_add_peer_endpoints_blocks_squatting_and_changed_active_disco_rekeys
     .unwrap();
     let ep: SocketAddr = "198.51.100.90:41641".parse().unwrap();
 
-    // Victim advertises `ep` in netmap, then attacker tries to claim it after `a2d` entry is gone.
+    // Victim advertises and return-verifies `ep` via Pong, then attacker tries to claim it after `a2d` entry is gone.
+    // (Unverified Netmap squatters are intentionally not protected under post-dc9425c `RT2 H-1`.)
     sock.set_netmap_endpoints(victim_disco, [ep]);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&victim_disco).unwrap();
+        let tx = disco::random_tx_id();
+        let now = Instant::now();
+        pp.note_ping_sent(tx, ep, now);
+        assert!(pp.note_pong(tx, ep, now).is_some());
+    }
     sock.addr_to_disco.lock().unwrap().remove(&ep);
     sock.add_peer_endpoints(attacker_disco, [ep]);
     assert!(
         !sock.addr_to_disco.lock().unwrap().contains_key(&ep),
-        "attacker must not squat unclaimed addr_to_disco owned by victim's live netmap candidate"
+        "attacker must not squat unclaimed addr_to_disco owned by victim's return-verified candidate"
     );
 
     // Seed an active relay path under `victim_disco`, then rotate to `new_victim_disco`.
@@ -9381,4 +9393,63 @@ async fn post_2ab1ce6_netmap_inbound_ping_protection_and_silent_disco_local_ip()
     assert!(sock.best_addr(&peer_pub).is_none());
     sock.confirm_authenticated_udp_rx(&peer_pub, addr, Some(wan1));
     assert_eq!(sock.best_addr(&peer_pub), Some(addr));
+}
+
+#[tokio::test]
+async fn post_dc9425c_source_verified_squatter_inactive_ping_and_multislot_pending_rx() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = NodePublicKey::from([11u8; 32]);
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+
+    // 1) Unverified `Netmap` squatter cannot block an authenticated `InboundPing` or solicited `Pong`.
+    let squatter = DiscoPrivateKey::random().public_key();
+    let victim = DiscoPrivateKey::random();
+    let victim_pub = victim.public_key();
+    let shared_ep: SocketAddr = "198.51.100.130:41641".parse().unwrap();
+    sock.set_netmap_endpoints(squatter, [shared_ep]);
+    sock.add_peer_endpoints(victim_pub, [shared_ep]);
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&shared_ep),
+        Some(&victim_pub)
+    );
+
+    // 2) Exact-Pong-verified idle `Netmap` owner resists cross-source Pong hijack.
+    let idle_owner = DiscoPrivateKey::random();
+    let idle_pub = idle_owner.public_key();
+    let ep_idle: SocketAddr = "198.51.100.131:41641".parse().unwrap();
+    sock.set_netmap_endpoints(idle_pub, [ep_idle]);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&idle_pub).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep_idle, Instant::now());
+        assert!(pp.note_pong(tx, ep_idle, Instant::now()).is_some());
+        assert!(pp.has_return_verified_candidate(ep_idle));
+        pp.invalidate_disco_path();
+        assert!(!pp.has_return_verified_candidate(ep_idle));
+    }
+
+    // 3) Multi-slot `pending_udp_rx` preserves valid slot against other `local_ip`, and pinned
+    // candidate `local_ip` rejects `None`.
+    let p2 = DiscoPrivateKey::random();
+    let p2_pub = p2.public_key();
+    let addr: SocketAddr = "127.0.0.1:51860".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &p2, addr).await;
+    sock.set_silent_disco(true);
+    let lip1: IpAddr = "203.0.113.10".parse().unwrap();
+    let lip2: IpAddr = "203.0.113.11".parse().unwrap();
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&p2_pub).unwrap();
+        pp.invalidate_disco_path();
+        assert!(pp.record_pending_udp_rx_with_local_ip(addr, Some(lip1), Instant::now()));
+        assert!(pp.record_pending_udp_rx_with_local_ip(addr, Some(lip2), Instant::now()));
+        assert!(pp.confirm_pending_udp_rx_with_local_ip(addr, Some(lip1), Instant::now()));
+        pp.invalidate_disco_path();
+        pp.set_candidate_local_ip(addr, Some(lip1));
+        assert!(!pp.record_pending_udp_rx_with_local_ip(addr, None, Instant::now()));
+    }
 }

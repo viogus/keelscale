@@ -66,10 +66,20 @@ const MAX_PORTS_PER_SRC: usize = 256;
 /// How long an on-demand per-port listener may go without any observed inbound packet before it is
 /// reaped (its task aborted and the port freed so a later packet can re-trigger it).
 const PORT_IDLE: Duration = Duration::from_secs(120);
+/// Shorter idle timeout for listeners that have never completed a TCP accept (`RT3 M-4`).
+const UNVALIDATED_PORT_IDLE: Duration = Duration::from_secs(15);
 
-/// How often the idle-port reaper runs (half [`PORT_IDLE`] to keep worst-case dormant lifetime
-/// near `PORT_IDLE` rather than double it).
-const PORT_REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the idle-port reaper runs.
+const PORT_REAP_INTERVAL: Duration = Duration::from_secs(10);
+
+fn fallback_src_bucket(ip: Ipv4Addr) -> Ipv4Addr {
+    let o = ip.octets();
+    if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        ip
+    } else {
+        Ipv4Addr::new(o[0], o[1], o[2], 0)
+    }
+}
 
 /// Max concurrent in-flight handled flows per fallback port listener. Bounds the per-flow spawn
 /// fan-out so a flood of accepts cannot grow tasks without limit; saturated => drop (fail-closed).
@@ -254,6 +264,7 @@ async fn run_observer(
                 let Some((src_ip, port)) = syn_src_and_dst_port(&packet) else {
                     continue;
                 };
+                let src_bucket = fallback_src_bucket(src_ip);
                 if ports.contains_key(&port) {
                     // Do NOT refresh idle timer on bare SYNs so one peer cannot pin ports (`[M-10]`).
                     continue;
@@ -262,7 +273,7 @@ async fn run_observer(
                     tracing::warn!(%port, "fallback-tcp: at max active ports ({MAX_PORTS}); dropping new port");
                     continue;
                 }
-                if src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
+                if src_counts.get(&src_bucket).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
                     tracing::warn!(%port, %src_ip, "fallback-tcp: per-source port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
@@ -278,7 +289,7 @@ async fn run_observer(
                 }
                 if ports.contains_key(&port)
                     || ports.len() >= MAX_PORTS
-                    || src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC
+                    || src_counts.get(&src_bucket).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC
                 {
                     continue;
                 }
@@ -306,12 +317,12 @@ async fn run_observer(
                     let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                *src_counts.entry(src_ip).or_insert(0) += 1;
+                *src_counts.entry(src_bucket).or_insert(0) += 1;
                 ports.insert(
                     port,
                     PortEntry {
                         generation,
-                        owner_src: src_ip,
+                        owner_src: src_bucket,
                         live_flows,
                         accepted_flows,
                         last_accepted_flows: 0,
@@ -342,7 +353,12 @@ async fn run_observer(
                         e.last = now;
                         return true;
                     }
-                    let keep = e.last.elapsed() < PORT_IDLE;
+                    let idle_limit = if e.last_accepted_flows == 0 {
+                        UNVALIDATED_PORT_IDLE
+                    } else {
+                        PORT_IDLE
+                    };
+                    let keep = e.last.elapsed() < idle_limit;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {

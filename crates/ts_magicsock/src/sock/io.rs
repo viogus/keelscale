@@ -303,14 +303,14 @@ impl MagicSock {
                     let bytes_len = bytes.len();
                     let is_wg = looks_like_wireguard_datagram(bytes);
                     if is_wg {
-                        let canonical_rx_ip = dgram.local_ip.as_ref().map(IpAddr::to_canonical);
+                        let canon_from = canonical_socket_addr(from);
+                        let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
                         if self.silent_disco.load(Ordering::Relaxed) {
-                            dgram.data.set_direct_udp_src(Some((
-                                canonical_socket_addr(from),
-                                canonical_rx_ip,
-                            )));
+                            dgram
+                                .data
+                                .set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
                         }
-                        let activity = (from_disco, from, canonical_rx_ip);
+                        let activity = (from_disco, canon_from, canonical_rx_ip);
                         if deferred_activity != Some(activity)
                             && let Some((prev_peer, prev_from, prev_ip)) =
                                 deferred_activity.replace(activity)
@@ -691,6 +691,19 @@ impl MagicSock {
             match kind {
                 GeneveKind::Disco { control } => {
                     *last_peer = None;
+                    if let Some(slot) = deferred_activity
+                        && let Some((prev_peer, prev_from, prev_ip)) = slot.take()
+                    {
+                        if let Some(la) = last_activity {
+                            self.record_pending_udp_rx_throttled(
+                                la, &prev_peer, prev_from, prev_ip,
+                            );
+                        } else {
+                            self.record_pending_udp_rx_with_local_ip(
+                                &prev_peer, prev_from, prev_ip,
+                            );
+                        }
+                    }
                     self.handle_relay_disco(&mut datagram[offset..], from, vni, control)
                         .await;
                     return Ok(None);
@@ -765,11 +778,14 @@ impl MagicSock {
             // short/malformed UDP datagrams and wrong-WAN packets cannot pin a dead path.
             let datagram_len = datagram.len();
             let is_wg = looks_like_wireguard_datagram(datagram);
-            let canonical_rx_ip = is_wg
-                .then(|| local_ip.as_ref().map(IpAddr::to_canonical))
-                .flatten();
+            let canon_from = canonical_socket_addr(from);
+            let canonical_rx_ip = if is_wg {
+                self.sanitize_local_ip(local_ip)
+            } else {
+                None
+            };
             if is_wg {
-                let activity = (from_disco, from, canonical_rx_ip);
+                let activity = (from_disco, canon_from, canonical_rx_ip);
                 match deferred_activity {
                     Some(slot) => {
                         if *slot != Some(activity)
@@ -791,13 +807,13 @@ impl MagicSock {
                             self.record_pending_udp_rx_throttled(
                                 la,
                                 &from_disco,
-                                from,
+                                canon_from,
                                 canonical_rx_ip,
                             );
                         } else {
                             self.record_pending_udp_rx_with_local_ip(
                                 &from_disco,
-                                from,
+                                canon_from,
                                 canonical_rx_ip,
                             );
                         }
@@ -806,7 +822,7 @@ impl MagicSock {
             }
 
             if self.silent_disco.load(Ordering::Relaxed) && is_wg {
-                buf.set_direct_udp_src(Some((canonical_socket_addr(from), canonical_rx_ip)));
+                buf.set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
             }
             let m = crate::metrics::metrics();
             m.recv_data_udp.inc();
@@ -822,6 +838,15 @@ impl MagicSock {
         // Disco control traffic: verify cleartext `sender_pub` membership + pre-DH token bucket
         // and reuse cached `SalsaBox` (`[M-10]`) BEFORE running X25519 scalar multiplication.
         *last_peer = None;
+        if let Some(slot) = deferred_activity
+            && let Some((prev_peer, prev_from, prev_ip)) = slot.take()
+        {
+            if let Some(la) = last_activity {
+                self.record_pending_udp_rx_throttled(la, &prev_peer, prev_from, prev_ip);
+            } else {
+                self.record_pending_udp_rx_with_local_ip(&prev_peer, prev_from, prev_ip);
+            }
+        }
         if let Some((msg, rx_nonce)) = self.open_udp_disco_prechecked_with_nonce(datagram, from) {
             self.handle_disco_with_nonce(msg, from, local_ip, Some(rx_nonce))
                 .await?;

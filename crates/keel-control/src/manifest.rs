@@ -16,6 +16,7 @@ use super::wire::{
 };
 
 const MAGIC_DNS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+pub const MAGIC_DNS_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x0053);
 const DEFAULT_DOMAIN: &str = "keel.internal";
 const DEFAULT_HA_PROBE_INTERVAL_SECS: u64 = 10;
 const DEFAULT_HA_PROBE_TIMEOUT_SECS: u64 = 3;
@@ -63,6 +64,7 @@ pub fn is_invalid_tailnet_v6(ip: Ipv6Addr) -> bool {
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
+        || ip == MAGIC_DNS_V6
         || (seg[0] & 0xffc0) == 0xfe80
         || is_site_local
         || is_nat64

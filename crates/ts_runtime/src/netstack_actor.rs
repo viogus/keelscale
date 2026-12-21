@@ -333,6 +333,12 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
             return;
         };
         if !ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4) {
+            if msg.from_cache
+                && self_node.expired
+                && self_node.tailnet_address.ipv4.addr().is_unspecified()
+            {
+                return;
+            }
             tracing::error!(
                 prefix = %self_node.tailnet_address.ipv4,
                 "control assigned invalid self IPv4 prefix on netstack StateUpdate; retaining prior IPs"

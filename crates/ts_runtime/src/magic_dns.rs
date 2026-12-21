@@ -442,7 +442,7 @@ impl DnsView {
         let Some(peers) = self.peers.as_ref() else {
             return false;
         };
-        live_overlay_routed_by_peers_v4(peers, self.accept_routes, ip)
+        live_overlay_routed_by_peers_v4(peers, self.accept_routes, self.self_node.as_ref(), ip)
     }
 
     pub(crate) fn is_blocked_unrouted_overlay_v4(&self, ip: Ipv4Addr, recursive: bool) -> bool {
@@ -456,6 +456,7 @@ impl DnsView {
             &self.local_subnets_v4,
             recursive,
             self_expired_or_unsigned,
+            self.self_node.as_ref(),
             ip,
         )
     }
@@ -486,8 +487,16 @@ fn is_valid_peer_host_v4(net: &ipnet::IpNet, ip: Ipv4Addr) -> bool {
     matches!(net, ipnet::IpNet::V4(v4) if v4.addr() == ip && ts_control::is_valid_self_v4_prefix(*v4))
 }
 
-fn live_overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4Addr) -> bool {
-    let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
+fn live_overlay_routed_by_peers_v4(
+    peers: &PeerDb,
+    accept_routes: bool,
+    self_node: Option<&ts_control::Node>,
+    ip: Ipv4Addr,
+) -> bool {
+    if self_node.is_some_and(|me| crate::node_owns_single_ip(me, IpAddr::V4(ip))) {
+        return false;
+    }
+    let vip_owners = peers.vip_owners();
     peers
         .peers()
         .iter()
@@ -517,11 +526,7 @@ fn live_overlay_routed_by_peers_v4(peers: &PeerDb, accept_routes: bool, ip: Ipv4
                             if v4.prefix_len() >= 2
                                 && v4.contains(&ip)
                                 && crate::route_updater::peer_route_allowed(
-                                    peers,
-                                    &vip_owners,
-                                    *id,
-                                    peer,
-                                    *route,
+                                    peers, vip_owners, *id, peer, *route,
                                 )
                     )
                 })
@@ -537,6 +542,7 @@ fn is_blocked_unrouted_overlay_v4(
     local_subnets_v4: &[ipnet::Ipv4Net],
     recursive: bool,
     self_expired_or_unsigned: bool,
+    self_node: Option<&ts_control::Node>,
     ip: Ipv4Addr,
 ) -> bool {
     if !recursive && local_subnets_v4.iter().any(|net| net.contains(&ip)) {
@@ -554,7 +560,9 @@ fn is_blocked_unrouted_overlay_v4(
         }
         return !recursive && !local_subnets_v4.iter().any(|net| net.contains(&ip));
     };
-    if !self_expired_or_unsigned && live_overlay_routed_by_peers_v4(peers, accept_routes, ip) {
+    if !self_expired_or_unsigned
+        && live_overlay_routed_by_peers_v4(peers, accept_routes, self_node, ip)
+    {
         return false;
     }
     if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
@@ -632,7 +640,7 @@ impl OverlayRouteSnapshot {
             })
         };
         if let Some(peers) = view.peers.as_ref() {
-            let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
+            let vip_owners = peers.vip_owners();
             for (&pid, peer) in peers.peers() {
                 let is_owner = peers.is_tunnel_peer_owner(pid);
                 let to_blocked = self_expired_or_unsigned
@@ -672,11 +680,7 @@ impl OverlayRouteSnapshot {
                             && v4.prefix_len() >= 2
                             && (v4.prefix_len() < 32 || !self_owns_v4(v4.addr()))
                             && crate::route_updater::peer_route_allowed(
-                                peers,
-                                &vip_owners,
-                                pid,
-                                peer,
-                                *route,
+                                peers, vip_owners, pid, peer, *route,
                             )
                             && !overlay_prefixes_v4.contains(v4)
                         {
@@ -1526,6 +1530,47 @@ pub(crate) enum RecursivePlan {
 /// - Exit node active, no kept-local resolvers => delegate to the exit node's DoH. Recursive DNS
 ///   then egresses from the exit node, not this host (the whole point of routing through an exit
 ///   node: this node's real IP is never used to resolve the peer's public names).
+fn is_safe_exit_recursive_ip_v4(view: &DnsView, ip: Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
+        && view
+            .self_node
+            .as_ref()
+            .is_none_or(|me| !crate::node_owns_single_ip(me, IpAddr::V4(ip)))
+}
+
+fn filter_exit_recursive_targets(
+    view: &DnsView,
+    targets: Vec<UpstreamTarget>,
+    check_overlay: bool,
+) -> Vec<UpstreamTarget> {
+    targets
+        .into_iter()
+        .filter_map(|target| match target {
+            UpstreamTarget::Doh(mut doh) if !doh.bootstrap_v4.is_empty() => {
+                doh.bootstrap_v4.retain(|&ip| {
+                    is_safe_exit_recursive_ip_v4(view, ip)
+                        && (!check_overlay || view.is_overlay_routed_v4(ip, true))
+                });
+                (!doh.bootstrap_v4.is_empty()).then_some(UpstreamTarget::Doh(doh))
+            }
+            UpstreamTarget::Doh(doh) => Some(UpstreamTarget::Doh(doh)),
+            UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
+                let ip = *v4.ip();
+                (is_safe_exit_recursive_ip_v4(view, ip)
+                    && (!check_overlay || view.is_overlay_routed_v4(ip, true)))
+                .then_some(UpstreamTarget::Udp(SocketAddr::V4(v4)))
+            }
+            UpstreamTarget::Udp(SocketAddr::V6(_)) => None,
+        })
+        .collect()
+}
+
 pub(crate) fn recursive_plan(
     view: &DnsView,
     default_upstreams: Vec<UpstreamTarget>,
@@ -1535,69 +1580,36 @@ pub(crate) fn recursive_plan(
     if view.exit_node_configured && view.exit_node_unsatisfied {
         return RecursivePlan::Upstreams(Vec::new());
     }
-    let Some(doh) = view.exit_doh else {
-        if !view.exit_node_configured {
-            return RecursivePlan::Upstreams(default_upstreams);
-        }
-        let self_v4 = view
-            .self_node
-            .as_ref()
-            .map(|me| me.tailnet_address.ipv4.addr());
-        let kept: Vec<UpstreamTarget> = view
-            .cfg
-            .resolvers_with_exit_node()
-            .filter_map(|r| UpstreamTarget::from_resolver(r, self_v4))
-            .collect();
-        if !kept.is_empty() {
-            return RecursivePlan::Upstreams(kept);
-        }
-        let filtered = default_upstreams
-            .into_iter()
-            .filter_map(|target| match target {
-                UpstreamTarget::Doh(mut doh) if !doh.bootstrap_v4.is_empty() => {
-                    doh.bootstrap_v4.retain(|&ip| {
-                        !ip.is_private()
-                            && !ip.is_link_local()
-                            && !ip.is_loopback()
-                            && !ip.is_unspecified()
-                            && !ip.is_broadcast()
-                            && !ip.is_multicast()
-                            && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
-                            && view.is_overlay_routed_v4(ip, true)
-                    });
-                    (!doh.bootstrap_v4.is_empty()).then_some(UpstreamTarget::Doh(doh))
-                }
-                UpstreamTarget::Doh(doh) => Some(UpstreamTarget::Doh(doh)),
-                UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
-                    let ip = *v4.ip();
-                    (!ip.is_private()
-                        && !ip.is_link_local()
-                        && !ip.is_loopback()
-                        && !ip.is_unspecified()
-                        && !ip.is_broadcast()
-                        && !ip.is_multicast()
-                        && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
-                        && view.is_overlay_routed_v4(ip, true))
-                    .then_some(UpstreamTarget::Udp(SocketAddr::V4(v4)))
-                }
-                UpstreamTarget::Udp(SocketAddr::V6(_)) => None,
-            })
-            .collect();
-        return RecursivePlan::Upstreams(filtered);
-    };
     let self_v4 = view
         .self_node
         .as_ref()
         .map(|me| me.tailnet_address.ipv4.addr());
-    let kept: Vec<UpstreamTarget> = view
-        .cfg
-        .resolvers_with_exit_node()
-        .filter_map(|r| UpstreamTarget::from_resolver(r, self_v4))
-        .collect();
-    if kept.is_empty() {
+    let kept = || {
+        filter_exit_recursive_targets(
+            view,
+            view.cfg
+                .resolvers_with_exit_node()
+                .filter_map(|r| UpstreamTarget::from_resolver(r, self_v4))
+                .collect(),
+            false,
+        )
+    };
+    let Some(doh) = view.exit_doh else {
+        if !view.exit_node_configured {
+            return RecursivePlan::Upstreams(default_upstreams);
+        }
+        let k = kept();
+        return if !k.is_empty() {
+            RecursivePlan::Upstreams(k)
+        } else {
+            RecursivePlan::Upstreams(filter_exit_recursive_targets(view, default_upstreams, true))
+        };
+    };
+    let k = kept();
+    if k.is_empty() {
         RecursivePlan::Doh(doh)
     } else {
-        RecursivePlan::Upstreams(kept)
+        RecursivePlan::Upstreams(k)
     }
 }
 
@@ -1653,6 +1665,7 @@ pub(crate) fn forward_plan(
                         &view.local_subnets_v4,
                         recursive,
                         self_exp,
+                        view.self_node.as_ref(),
                         *v4.ip(),
                     ) {
                         None
@@ -1668,6 +1681,7 @@ pub(crate) fn forward_plan(
                             &view.local_subnets_v4,
                             recursive,
                             self_exp,
+                            view.self_node.as_ref(),
                             ip,
                         )
                     });
@@ -1694,9 +1708,15 @@ pub(crate) fn forward_plan(
                 UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
                     let ip = *v4.ip();
                     view.local_subnets_v4.iter().any(|net| net.contains(&ip))
-                        || view.peers.as_ref().is_some_and(|peers| {
-                            live_overlay_routed_by_peers_v4(peers, view.accept_routes, ip)
-                        })
+                        || (!self_exp
+                            && view.peers.as_ref().is_some_and(|peers| {
+                                live_overlay_routed_by_peers_v4(
+                                    peers,
+                                    view.accept_routes,
+                                    view.self_node.as_ref(),
+                                    ip,
+                                )
+                            }))
                 }
                 _ => false,
             })
@@ -1831,6 +1851,12 @@ pub(crate) fn tun_forward_plan(
                         let SocketAddr::V4(v4) = addr else {
                             return None;
                         };
+                        if recursive
+                            && view.exit_node_configured
+                            && !is_safe_exit_recursive_ip_v4(view, *v4.ip())
+                        {
+                            return None;
+                        }
                         if view.is_blocked_unrouted_overlay_v4(*v4.ip(), recursive) {
                             return None;
                         }
@@ -1866,6 +1892,9 @@ pub(crate) fn tun_forward_plan(
                                 .filter_map(|&ip| {
                                     let addr = SocketAddr::from((ip, doh.port));
                                     if !is_valid_upstream_v4(addr, self_v4)
+                                        || (recursive
+                                            && view.exit_node_configured
+                                            && !is_safe_exit_recursive_ip_v4(view, ip))
                                         || view.is_blocked_unrouted_overlay_v4(ip, recursive)
                                     {
                                         return None;

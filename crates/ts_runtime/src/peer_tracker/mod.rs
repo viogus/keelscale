@@ -443,6 +443,9 @@ mod msg_impl {
     pub struct AllPeers;
 
     #[derive(Debug, Clone, Copy)]
+    pub struct TunnelOwnerPeers;
+
+    #[derive(Debug, Clone, Copy)]
     pub struct LocalTailnet;
 
     #[derive(Debug, Clone)]
@@ -595,6 +598,15 @@ mod msg_impl {
             self.peer_db.peers().values().cloned().collect()
         }
 
+        pub fn tunnel_owner_peers(&self) -> Vec<Node> {
+            self.peer_db
+                .peers()
+                .iter()
+                .filter(|(id, _)| self.peer_db.is_tunnel_peer_owner(**id))
+                .map(|(_, n)| n.clone())
+                .collect()
+        }
+
         /// Look up a peer by its control-assigned stable node id ([`Node::stable_id`]).
         ///
         /// The lookup a caller holding an older [`Node`] snapshot uses to refresh it before acting
@@ -726,6 +738,18 @@ mod msg_impl {
             _ctx: &mut Context<Self, Self::Reply>,
         ) -> Self::Reply {
             self.all_peers()
+        }
+    }
+
+    impl Message<TunnelOwnerPeers> for PeerTracker {
+        type Reply = Vec<Node>;
+
+        async fn handle(
+            &mut self,
+            _: TunnelOwnerPeers,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.tunnel_owner_peers()
         }
     }
 
@@ -1885,11 +1909,6 @@ impl PeerTracker {
         if incoming.expired || incoming.unsigned_peer_api_only {
             return None;
         }
-        let local_tn_owned = self.peer_db.local_tailnet().map(str::to_owned);
-        let local_tn = local_tn_owned.as_deref();
-        if !incoming.in_local_tailnet(local_tn) {
-            return None;
-        }
         self.peer_db
             .get(&incoming.node_key)
             .or_else(|| {
@@ -1897,12 +1916,7 @@ impl PeerTracker {
                     .and_then(|cid| self.peer_db.cofactor_owner(&cid))
                     .and_then(|oid| self.peer_db.get(&oid))
             })
-            .filter(|(_, owner)| {
-                owner.stable_id != incoming.stable_id
-                    && !owner.expired
-                    && !owner.unsigned_peer_api_only
-                    && !owner.in_local_tailnet(local_tn)
-            })
+            .filter(|(_, owner)| owner.stable_id != incoming.stable_id)
             .map(|(id, _)| id)
     }
 
@@ -1983,6 +1997,9 @@ impl PeerTracker {
                     {
                         self.scrub_displaced_peer_disco(prev_id);
                         upserts.insert(prev_id);
+                    }
+                    if !self.peer_db.is_node_owner(peer_id) {
+                        self.scrub_displaced_peer_disco(peer_id);
                     }
                 }
             }
@@ -2123,6 +2140,9 @@ impl PeerTracker {
                     {
                         self.scrub_displaced_peer_disco(prev_id);
                         upserts.insert(prev_id);
+                    }
+                    if !self.peer_db.is_node_owner(id) {
+                        self.scrub_displaced_peer_disco(id);
                     }
                 }
             }

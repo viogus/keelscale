@@ -120,7 +120,7 @@ pub struct NetworkRule<'a> {
         rename = "SrcIPs",
         borrow,
         default,
-        deserialize_with = "crate::wire::null_to_default"
+        deserialize_with = "crate::wire::bounded_filter_src_ips"
     )]
     pub src_ips: Vec<SrcIp<'a>>,
 
@@ -134,6 +134,7 @@ pub struct NetworkRule<'a> {
     pub ip_proto: Vec<IpProto>,
 
     /// IP ranges and ports that match for this rule.
+    #[serde(default, deserialize_with = "crate::wire::bounded_filter_dst_ports")]
     pub dst_ports: Vec<DstPort>,
 }
 
@@ -160,12 +161,16 @@ pub struct AppRule<'a> {
         rename = "SrcIPs",
         borrow,
         default,
-        deserialize_with = "crate::wire::null_to_default"
+        deserialize_with = "crate::wire::bounded_filter_src_ips"
     )]
     pub src_ips: Vec<SrcIp<'a>>,
 
     /// Capability names and values
-    #[serde(borrow, default, deserialize_with = "crate::wire::null_to_default")]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::wire::bounded_filter_cap_grants"
+    )]
     pub cap_grant: Vec<CapGrant<'a>>,
 }
 

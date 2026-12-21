@@ -13,14 +13,14 @@ use tokio::sync::Notify;
 use ts_keys::NodePublicKey;
 
 use super::{
-    manifest::{MAX_SAFE_ENTITY_ID, ValidatedManifest},
+    manifest::{MAX_SAFE_ENTITY_ID, ValidatedManifest, is_invalid_tailnet_v6},
     policy::{PolicyNode, compile_policy},
     state::{ControlState, DEFAULT_NODE_CAP, MAX_DYNAMIC_NODES},
     state_helpers::{
         MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, UNSTREAMED_EPHEMERAL_TTL_SECS,
-        bootstrap_key_allows_node_key, build_persisted_state, build_persisted_state_from_nodes,
-        bump_revision, elect_primary_routes, filter_advertised_routes_for_record,
-        recompute_derived, unique_node_name,
+        allocate_next_node_id, bootstrap_key_allows_node_key, build_persisted_state,
+        build_persisted_state_from_nodes, bump_revision, elect_primary_routes,
+        filter_advertised_routes_for_record, recompute_derived, unique_node_name,
     },
 };
 
@@ -203,7 +203,8 @@ impl ControlState {
                 || used_v4.contains(&dyn_rec.ipv4)
                 || !next_arc.raw.ipv4_pool.trunc().contains(&dyn_rec.ipv4)
                 || dyn_rec.ipv6.is_some_and(|v6| {
-                    used_v6.contains(&v6)
+                    is_invalid_tailnet_v6(v6)
+                        || used_v6.contains(&v6)
                         || next_arc
                             .raw
                             .ipv6_pool
@@ -216,17 +217,23 @@ impl ControlState {
             if !(1..=MAX_SAFE_ENTITY_ID).contains(&dyn_rec.id)
                 || new_nodes.contains_key(&dyn_rec.id)
             {
-                while new_nodes.contains_key(&next_id) {
-                    next_id = next_id
-                        .checked_add(1)
-                        .filter(|&v| v <= MAX_SAFE_ENTITY_ID)
-                        .ok_or_else(|| "exhausted dynamic node id space on reload".to_string())?;
+                while next_id <= MAX_SAFE_ENTITY_ID && new_nodes.contains_key(&next_id) {
+                    let Some(bumped) = next_id.checked_add(1) else {
+                        next_id = MAX_SAFE_ENTITY_ID + 1;
+                        break;
+                    };
+                    next_id = bumped;
                 }
-                if !(1..=MAX_SAFE_ENTITY_ID).contains(&next_id) {
-                    return Err("exhausted dynamic node id space on reload".to_string());
-                }
-                dyn_rec.id = next_id;
-                next_id = next_id.saturating_add(1);
+                let assigned = if (1..=MAX_SAFE_ENTITY_ID).contains(&next_id)
+                    && !new_nodes.contains_key(&next_id)
+                {
+                    next_id = next_id.saturating_add(1);
+                    next_id - 1
+                } else {
+                    allocate_next_node_id(&new_nodes, None)
+                        .ok_or_else(|| "exhausted dynamic node id space on reload".to_string())?
+                };
+                dyn_rec.id = assigned;
                 // Force the displaced dynamic node's old `/machine/map` stream to reconnect cleanly
                 // with its updated NodeId instead of cross-wiring streams.
                 dyn_rec.active_stream_ids.clear();

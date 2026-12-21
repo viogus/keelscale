@@ -2339,3 +2339,81 @@ fn post_2ab1ce6_quota_isolation_atomic_bk_debit_and_multi_ephemeral_reap() {
         g.revision
     );
 }
+
+#[test]
+fn post_dc9425c_two_phase_register_bk_magic_dns_v6_and_ephemeral_rev() {
+    let secret = "postdc9425c-test-secret";
+    let sha = sha256_hex(secret);
+    let raw = format!(
+        r#"{{
+  "domain": "corp.ts.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "ipv6_pool": "fd7a:115c:a1e0::/120",
+  "users": [{{"id": 1, "login_name": "a@corp.ts.net"}}],
+  "nodes": [
+    {{"id": 1, "name": "router", "user": "a@corp.ts.net", "node_key": "{nk_r}", "machine_key": "{mk_r}", "ipv4": "100.64.0.1", "approved_routes": ["192.168.10.0/24"]}}
+  ],
+  "bootstrap_keys": [{{"name": "eph", "key_sha256": "{sha}", "tags": ["tag:ci"], "ephemeral": true}}],
+  "tagOwners": {{"tag:ci": ["a@corp.ts.net"]}},
+  "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        nk_r = ts_keys::NodeKeyPair::new().public,
+        mk_r = ts_keys::MachineKeyPair::new().public,
+    );
+    let manifest = crate::manifest::TailnetManifest::parse_and_validate(&raw).unwrap();
+    let bk_digest = manifest.bootstrap_keys[0].digest;
+    assert!(crate::manifest::is_invalid_tailnet_v6(
+        crate::manifest::MAGIC_DNS_V6
+    ));
+    let state = ControlState::new(manifest, None).unwrap();
+
+    // Two-phase `allow_register_rpc`: exhausted machine bucket never debits BK bucket.
+    let mk_bad = ts_keys::MachineKeyPair::new().public;
+    let now = Instant::now();
+    {
+        let mut g = state.lock_inner();
+        g.register_machine_buckets.insert(
+            mk_bad,
+            crate::state_helpers::SimpleRateBucket::new(0, 0, now),
+        );
+        g.register_bk_buckets.insert(
+            bk_digest,
+            crate::state_helpers::SimpleRateBucket::new(10_000, 0, now),
+        );
+        assert!(!g.allow_register_rpc(mk_bad, Some(bk_digest), true, now));
+        assert_eq!(
+            g.register_bk_buckets.get(&bk_digest).unwrap().millitokens(),
+            10_000
+        );
+    }
+
+    // Reaping route-less ephemeral emits per-node rev even when an unrelated static router exists.
+    let (resp, _) = state.handle_register(
+        ts_keys::MachineKeyPair::new().public,
+        WireRegisterRequest {
+            node_key: Some(ts_keys::NodeKeyPair::new().public),
+            auth: Some(crate::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ephemeral: true,
+            ..Default::default()
+        },
+    );
+    assert!(resp.machine_authorized);
+    let mut g = state.lock_inner();
+    let eph_id = g.nodes.values().find(|n| n.ephemeral).unwrap().id;
+    let prev_rev = g.revision;
+    g.nodes.get_mut(&eph_id).unwrap().created = chrono::Utc::now() - chrono::Duration::seconds(120);
+    g.nodes.get_mut(&eph_id).unwrap().last_seen = None;
+    assert!(crate::state_helpers::sync_reaped_ephemerals(
+        &mut g,
+        &state.rev_tx,
+        chrono::Utc::now(),
+        None
+    ));
+    assert_eq!(g.revision, prev_rev + 1);
+    assert_eq!(
+        g.recent_single_node_revs[(g.revision as usize) & 31],
+        (g.revision, eph_id)
+    );
+}

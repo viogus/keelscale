@@ -216,7 +216,7 @@ pub(super) fn disco_key_rotations(
                 return None;
             }
             let (prev_id, was) = previous.get(&node.node_key)?;
-            if !previous.is_tunnel_peer_owner(prev_id) {
+            if prev_id != *peer_id || !previous.is_tunnel_peer_owner(prev_id) {
                 return None;
             }
             let previous_key = was.disco_key?;

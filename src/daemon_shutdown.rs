@@ -101,8 +101,8 @@ pub(super) fn spawn_key_persist_watcher(
                                     {
                                         guard.prefs.control_url = url;
                                     }
-                                    drop(guard);
                                     ctx_for_write.state.clear_poison();
+                                    drop(guard);
                                 }
                                 res
                             })

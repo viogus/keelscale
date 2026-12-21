@@ -6,6 +6,8 @@ use super::*;
 
 type DiscoBoxLookup = (Arc<ts_disco_protocol::SalsaBox>, Option<(u64, [u8; 32])>);
 
+pub(super) const SOFT_SENDER_BURST_MT: u64 = 64_000;
+
 impl MagicSock {
     pub(super) fn record_path_cofactor(&self, key: DiscoPublicKey) {
         if lock(&self.key_cofactors).contains_key(&key) {
@@ -392,14 +394,15 @@ impl MagicSock {
         refill_per_sec: u64,
         min_mt: u64,
     ) -> bool {
-        let (mut mt, last) = *entry;
+        let (mt, last) = *entry;
+        let mut eff = mt.min(burst_mt);
         let elapsed_ms = now.saturating_duration_since(last).as_millis().min(60_000) as u64;
         if elapsed_ms > 0 {
-            mt = mt
+            eff = eff
                 .saturating_add(elapsed_ms.saturating_mul(refill_per_sec))
                 .min(burst_mt);
         }
-        mt >= min_mt
+        eff >= min_mt
     }
 
     pub(super) fn try_take_udp_pre_aead_disco_token(
@@ -413,7 +416,6 @@ impl MagicSock {
         const SRC_REFILL_PER_SEC: u64 = 128;
         const SOFT_AGG_BURST_MT: u64 = 8_192_000;
         const SOFT_AGG_REFILL_PER_SEC: u64 = 8_192;
-        const SOFT_SENDER_BURST_MT: u64 = 64_000;
         const SOFT_SENDER_REFILL_PER_SEC: u64 = 32;
         const KNOWN_BURST_MT: u64 = 1_024_000;
         const KNOWN_REFILL_PER_SEC: u64 = 512;
@@ -565,6 +567,7 @@ impl MagicSock {
         reserve_mt: u64,
     ) -> bool {
         let (ref mut mt, ref mut last) = *entry;
+        *mt = (*mt).min(burst_mt);
         let raw_ms = now.saturating_duration_since(*last).as_millis();
         let elapsed_ms = raw_ms.min(60_000) as u64;
         if elapsed_ms > 0 {

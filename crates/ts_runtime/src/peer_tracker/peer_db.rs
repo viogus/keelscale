@@ -75,6 +75,8 @@ pub struct PeerDb {
     /// Normalized tailnet domain of `self_node`, scoping bare-hostname indexing so external
     /// shared-in peers cannot hijack short-name lookups.
     local_tailnet: Option<String>,
+    /// Memoized `compute_vip_owners_uncached` map invalidated on every mutating DB operation (`Dual 3A H-2`).
+    vip_owners_cache: std::sync::OnceLock<HashMap<IpAddr, PeerId>>,
 }
 
 impl Debug for PeerDb {
@@ -134,6 +136,13 @@ impl PeerDb {
     /// Normalized tailnet domain of the local node, if known.
     pub fn local_tailnet(&self) -> Option<&str> {
         self.local_tailnet.as_deref()
+    }
+
+    /// Cached deterministic `service_vips` owner map for `self.local_tailnet` (`Dual 3A H-2`).
+    pub(crate) fn vip_owners(&self) -> &HashMap<IpAddr, PeerId> {
+        self.vip_owners_cache.get_or_init(|| {
+            crate::route_updater::compute_vip_owners_uncached(self, self.local_tailnet.as_deref())
+        })
     }
 
     /// Update the local node's tailnet domain, rebuilding unique indices when it changes so local
@@ -243,7 +252,23 @@ impl PeerDb {
             let Some(owner) = existing else {
                 return true;
             };
-            if incoming_id == Some(owner) || !self.is_node_owner(owner) {
+            if incoming_id == Some(owner) {
+                if !incoming.in_local_tailnet(local_tn) {
+                    let t_in = peer_tier(incoming);
+                    let has_better_local = self.peers.iter().any(|(&sid, sn)| {
+                        Some(sid) != incoming_id
+                            && !sn.unsigned_peer_api_only
+                            && sn.in_local_tailnet(local_tn)
+                            && ts_keys::is_canonical_x25519_public(&sn.node_key.to_bytes())
+                            && (sn.node_key == incoming.node_key
+                                || Self::node_cofactor(sn) == Some(cid))
+                            && peer_tier(sn) >= t_in
+                    });
+                    return !has_better_local;
+                }
+                return true;
+            }
+            if !self.is_node_owner(owner) {
                 return true;
             }
             let Some(owner_node) = self.peers.get(&owner) else {
@@ -267,6 +292,7 @@ impl PeerDb {
     }
 
     fn rebuild_unique_indices(&mut self) {
+        self.vip_owners_cache.take();
         let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
         self.index_state.control_idx.clear();
         self.index_state.nk_idx.clear();
@@ -411,6 +437,7 @@ impl PeerDb {
         if old.is_some_and(|x| x == new) {
             return id;
         }
+        self.vip_owners_cache.take();
 
         let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
         let peer_tier = |n: &Node| -> u8 {
@@ -554,7 +581,9 @@ impl PeerDb {
             || (old_owned_nk
                 && (!won_nk
                     || old.is_some_and(|o| {
-                        o.node_key != new.node_key || (is_live(o) && !is_live(new))
+                        o.node_key != new.node_key
+                            || (is_live(o) && !is_live(new))
+                            || (o.in_local_tailnet(local_tn) && !new.in_local_tailnet(local_tn))
                     })));
         for loser in displaced_nk_owners {
             if let Some(ln) = self.peers.get(&loser) {
@@ -808,6 +837,7 @@ impl PeerDb {
                         || (dep_cid.is_some() && Self::node_cofactor(cand) == dep_cid))
             })
         };
+        self.vip_owners_cache.take();
         if has_sibling {
             self.rebuild_unique_indices();
         } else {
@@ -895,6 +925,26 @@ impl PeerDb {
 
     pub fn set_inactive_disco_key(&mut self, id: PeerId, key: Option<DiscoPublicKey>) {
         let is_owner = self.is_node_owner(id);
+        let is_live = |n: &Node| !n.unsigned_peer_api_only && !n.expired;
+        let local_tn = self.local_tailnet.as_deref();
+        let inactive_local_conflict = key.is_some_and(|key| {
+            self.peers
+                .get(&id)
+                .is_some_and(|n| is_live(n) && !n.in_local_tailnet(local_tn))
+                && self
+                    .index_state
+                    .inactive_disco_idx
+                    .get(&key)
+                    .copied()
+                    .is_some_and(|other| {
+                        other != id
+                            && self.is_node_owner(other)
+                            && self
+                                .peers
+                                .get(&other)
+                                .is_some_and(|n| is_live(n) && n.in_local_tailnet(local_tn))
+                    })
+        });
         let idx = &mut self.index_state;
 
         // Guarded remove, as everywhere else: only retract a mapping that is still ours.
@@ -907,8 +957,6 @@ impl PeerDb {
             idx.inactive_disco_idx.remove(&previous);
         }
 
-        let is_live = |n: &Node| !n.unsigned_peer_api_only && !n.expired;
-        let local_tn = self.local_tailnet.as_deref();
         if let Some(key) = key
             && self.peers.get(&id).is_some_and(is_live)
             && is_owner
@@ -917,23 +965,7 @@ impl PeerDb {
                 idx.disco_idx.get(&key).copied().is_some_and(|other| {
                     other != id && self.peers.get(&other).is_some_and(is_live)
                 });
-            if active_conflict {
-                return;
-            }
-            let incoming_local = self.peers[&id].in_local_tailnet(local_tn);
-            let inactive_local_conflict = !incoming_local
-                && idx
-                    .inactive_disco_idx
-                    .get(&key)
-                    .copied()
-                    .is_some_and(|other| {
-                        other != id
-                            && self
-                                .peers
-                                .get(&other)
-                                .is_some_and(|n| is_live(n) && n.in_local_tailnet(local_tn))
-                    });
-            if inactive_local_conflict {
+            if active_conflict || inactive_local_conflict {
                 return;
             }
             idx.inactive_disco.insert(id, key);
@@ -973,19 +1005,42 @@ impl PeerDb {
 
     /// Remove the nodes in the db that don't satisfy the predicate function.
     pub fn retain(&mut self, mut predicate: impl FnMut(PeerId, &Node) -> bool) {
-        let mut removed = Vec::new();
+        let mut removed: Vec<(bool, Node)> = Vec::new();
         self.peers.retain(|&id, node| {
             let retain = predicate(id, node);
 
             if !retain {
+                let vacated_nk = self.index_state.nk_idx.get(&node.node_key) == Some(&id)
+                    || Self::node_cofactor(node)
+                        .is_some_and(|c| self.index_state.nk_cofactor_idx.get(&c) == Some(&id));
                 self.index_state.remove(id, node);
-                removed.push(node.clone());
+                removed.push((vacated_nk, node.clone()));
             }
 
             retain
         });
-        for node in removed {
-            self.rehome_unique_indices(&node);
+        if removed.is_empty() {
+            return;
+        }
+        self.vip_owners_cache.take();
+        let needs_rebuild = removed.iter().any(|(vacated_nk, dep)| {
+            if !*vacated_nk {
+                return false;
+            }
+            let dep_cid = Self::node_cofactor(dep);
+            self.peers.values().any(|cand| {
+                !cand.unsigned_peer_api_only
+                    && ts_keys::is_canonical_x25519_public(&cand.node_key.to_bytes())
+                    && (cand.node_key == dep.node_key
+                        || (dep_cid.is_some() && Self::node_cofactor(cand) == dep_cid))
+            })
+        });
+        if needs_rebuild {
+            self.rebuild_unique_indices();
+        } else {
+            for (_, node) in removed {
+                self.rehome_unique_indices(&node);
+            }
         }
     }
 

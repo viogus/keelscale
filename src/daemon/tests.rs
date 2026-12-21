@@ -1212,12 +1212,34 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         .strip_prefix("ExecStopPost=/bin/sh -c '")
         .and_then(|s| s.strip_suffix('\''))
         .expect("unexpected ExecStopPost format");
-    // Simulate systemd EXTRACT_CUNESCAPE (`\" -> "`, `$$ -> $`).
-    let unescaped = raw.replace("\\\"", "\"").replace("$$", "$");
-    assert!(
-        !unescaped.contains("\\\""),
-        "ExecStopPost must not contain escaped quotes that systemd strips"
-    );
+    // Real systemd EXTRACT_CUNESCAPE validation (`a,b,f,n,r,t,v,\,",',s`) + `$$ -> $`.
+    let mut unescaped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let next = chars.next().expect("dangling backslash in ExecStopPost");
+            let mapped = match next {
+                'a' => '\x07',
+                'b' => '\x08',
+                'f' => '\x0c',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'v' => '\x0b',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                's' => ' ',
+                other => panic!("invalid systemd C-escape '\\{other}' in ExecStopPost"),
+            };
+            unescaped.push(mapped);
+        } else if c == '$' && chars.peek() == Some(&'$') {
+            chars.next();
+            unescaped.push('$');
+        } else {
+            unescaped.push(c);
+        }
+    }
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1227,17 +1249,27 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         std::env::temp_dir().join(format!("ks_h01_{}_{}", std::process::id(), nanos % 10_000));
     std::fs::create_dir_all(&dir).unwrap();
     let state_path = dir.join("state.json");
-    let patched = unescaped
-        .replace(
-            "/var/lib/keelscale/state.json",
-            &state_path.display().to_string(),
-        )
-        .replace("/usr/local/bin/keelscaled", "/usr/bin/false");
+    let marker = dir.join("called_cleanup");
+    let fake_bin = dir.join("fake_keelscaled");
+    std::fs::write(
+        &fake_bin,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = cleanup-net ] && [ \"$2\" = --help ]; then echo cleanup-net; exit 0; fi\n: > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Case (a): exit-node standby JSON exits 0 without calling cleanup-net or ip.
+    let patched = unescaped
+        .replace("SD=/var/lib/keelscale", &format!("SD={}", dir.display()))
+        .replace("/usr/local/bin/keelscaled", &fake_bin.display().to_string());
+
+    // Case (a): exit-node standby JSON exits 0 without calling cleanup-net.
     std::fs::write(
         &state_path,
-        r#"{"want_running":true,"exit_node":"100.64.0.2"}"#,
+        r#"{"prefs":{"want_running":true,"exit_node":"100.64.0.2","wg_port":41641}}"#,
     )
     .unwrap();
     let out_standby = std::process::Command::new("/bin/sh")
@@ -1249,9 +1281,29 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         "standby ExecStopPost failed: {}",
         String::from_utf8_lossy(&out_standby.stderr)
     );
+    assert!(
+        !marker.exists(),
+        "standby JSON must not trigger cleanup-net"
+    );
 
-    // Case (b): non-exit JSON runs through cleanly without syntax errors.
-    std::fs::write(&state_path, r#"{"want_running":false,"exit_node":null}"#).unwrap();
+    // Case (b): truncated JSON without wg_port / trailing '}' fails closed without cleanup-net.
+    std::fs::write(&state_path, r#"{"prefs":{"want_running":false,"#).unwrap();
+    let out_trunc = std::process::Command::new("/bin/sh")
+        .args(["-c", &patched])
+        .output()
+        .unwrap();
+    assert!(out_trunc.status.success());
+    assert!(
+        !marker.exists(),
+        "truncated JSON must not trigger cleanup-net"
+    );
+
+    // Case (c): complete non-exit JSON invokes cleanup-net cleanly.
+    std::fs::write(
+        &state_path,
+        r#"{"prefs":{"want_running":false,"exit_node":null,"wg_port":41641}}"#,
+    )
+    .unwrap();
     let out_down = std::process::Command::new("/bin/sh")
         .args(["-c", &patched])
         .output()
@@ -1261,6 +1313,10 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
         "non-exit ExecStopPost failed: {}",
         String::from_utf8_lossy(&out_down.stderr)
     );
+    assert!(
+        marker.exists(),
+        "complete non-exit JSON must trigger cleanup-net"
+    );
 
     drop(std::fs::remove_dir_all(&dir));
 }
@@ -1269,13 +1325,12 @@ fn h01_systemd_exec_stop_post_survives_c_unescape_and_preserves_exit_guard() {
 async fn m08_l02_h13_socket_lock_inode_unlink_liveness_empty_parent_and_sip_var_run() {
     use crate::daemon_socket::{
         SocketLiveness, acquire_socket_lock, bind_unix_socket_with_inode,
-        probe_unix_socket_liveness, unlink_socket_if_inode_matches,
+        probe_unix_socket_liveness, unlink_socket_if_inode_matches, validate_socket_path,
     };
 
-    // `[L-02]`: bare relative socket name without parent directory must be rejected.
-    let err = ensure_socket_available(Path::new("keelscaled.sock"))
-        .await
-        .unwrap_err();
+    // `[L-02]`: bare relative socket name without parent directory is rejected by low-level
+    // `validate_socket_path`, while `ensure_socket_available` absolutizes it against `cwd`.
+    let err = validate_socket_path(Path::new("keelscaled.sock")).unwrap_err();
     assert!(err.contains("parent directory"), "got: {err}");
 
     let nanos = std::time::SystemTime::now()

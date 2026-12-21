@@ -1518,6 +1518,8 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             state_dir,
             force,
         } => {
+            let state_dir = crate::state::absolutize_checked_path(&state_dir, "state directory")?;
+            let socket = crate::state::absolutize_checked_path(&socket, "socket path")?;
             crate::state::validate_existing_or_absent_state_dir(&state_dir)?;
             let _state_lock = crate::state::try_lock_existing_state_dir(&state_dir)?;
             crate::daemon_socket::validate_socket_path(&socket)?;

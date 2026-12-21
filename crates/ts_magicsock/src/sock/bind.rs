@@ -304,14 +304,34 @@ impl PathTable {
         }
     }
 
-    pub(super) fn has_other_netmap_owner(
-        &self,
-        addr: &SocketAddr,
-        exclude: &DiscoPublicKey,
-    ) -> bool {
-        self.netmap_owners
-            .get(addr)
-            .is_some_and(|owners| owners.iter().any(|k| k != exclude))
+    pub(super) fn detach_transferred_inactive_disco(
+        &mut self,
+        transferred: &std::collections::HashSet<DiscoPublicKey>,
+    ) {
+        let mut delta_removed = 0usize;
+        for (active, pp) in &mut self.by_active {
+            if let Some(inact) = pp.inactive_disco()
+                && transferred.contains(&inact)
+            {
+                pp.set_inactive_disco(None);
+                if self.inactive_to_active.get(&inact) == Some(active) {
+                    self.inactive_to_active.remove(&inact);
+                }
+            }
+            if pp
+                .confirmed_by()
+                .is_some_and(|cb| transferred.contains(&cb))
+            {
+                let had_before = pp.has_pending_udp_rx();
+                pp.invalidate_disco_path();
+                if had_before && !pp.has_pending_udp_rx() {
+                    delta_removed = delta_removed.saturating_add(1);
+                }
+            }
+        }
+        self.pending_udp_rx_count = self.pending_udp_rx_count.saturating_sub(delta_removed);
+        self.inactive_to_active
+            .retain(|inact, _| !transferred.contains(inact));
     }
 
     fn remove_netmap_owners_for(&mut self, active: &DiscoPublicKey, pp: &PeerPaths) {

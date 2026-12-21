@@ -1574,16 +1574,21 @@ impl MagicSock {
                 if self.only_tcp_443() {
                     return Ok(());
                 }
-                // Learn this source as a candidate path for the sender and answer the ping.
-                self.add_peer_endpoints(sender, [from]);
+                // Learn this source under the peer's active path owner (when `sender` is registered
+                // as an `inactive_disco` slot) so Inbound::Ping never spawns a duplicate `by_active`
+                // entry (`RT2 M-2`).
+                let path_owner = lock(&self.paths)
+                    .inactive_owner_key(&sender)
+                    .unwrap_or(sender);
+                self.add_peer_endpoints(path_owner, [from]);
                 let canon_from = canonical_socket_addr(from);
                 let contested = matches!(
                     lock(&self.addr_to_disco).get(&canon_from).copied(),
-                    Some(other) if other != sender
+                    Some(other) if other != path_owner
                 );
                 if let Some(ip) = local_ip {
                     let mut paths = lock(&self.paths);
-                    if let Some(pp) = paths.get_mut(&sender) {
+                    if let Some(pp) = paths.get_mut(&path_owner) {
                         // Do not let an unbest/cross-interface Ping clobber a trusted best path's
                         // validated `local_ip` (prevents sticky RFC1918 LAN IP poisoning on WAN).
                         let protect_best = pp.best_addr(Instant::now()) == Some(canon_from)
@@ -1600,7 +1605,7 @@ impl MagicSock {
                     let probe_now = Instant::now();
                     let armed = {
                         let mut paths = lock(&self.paths);
-                        if let Some(pp) = paths.get_mut(&sender)
+                        if let Some(pp) = paths.get_mut(&path_owner)
                             && pp.has_candidate(canon_from)
                         {
                             pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
@@ -1771,18 +1776,13 @@ impl MagicSock {
                                 });
                             owner_and_best.filter(|&(owner, best)| {
                                 let from_matches = canonical_socket_addr(from) == best;
-                                let owner_has_netmap = paths
-                                    .get(&owner)
-                                    .is_some_and(|opp| opp.has_netmap_candidate(best));
                                 !paths.candidate_owners_for(&best).is_some_and(|owners| {
                                     owners.iter().any(|&other| {
                                         other != owner
                                             && paths.get(&other).is_some_and(|pp| {
                                                 pp.has_verified_best_addr(best, now)
                                                     || (!from_matches
-                                                        && (pp.has_learned_candidate(best)
-                                                            || (!owner_has_netmap
-                                                                && pp.has_netmap_candidate(best))))
+                                                        && pp.has_return_verified_candidate(best))
                                             })
                                     })
                                 })
@@ -1797,9 +1797,6 @@ impl MagicSock {
                         {
                             let from_matches = canonical_socket_addr(from) == confirmed_ep;
                             let paths = lock(&self.paths);
-                            let owner_has_netmap = paths
-                                .get(&owner)
-                                .is_some_and(|opp| opp.has_netmap_candidate(confirmed_ep));
                             let owner_verified = paths.get(&owner).is_some_and(|pp| {
                                 pp.has_verified_or_netmap_candidate(confirmed_ep)
                             });
@@ -1811,11 +1808,9 @@ impl MagicSock {
                                             && paths.get(&other).is_some_and(|pp| {
                                                 pp.has_verified_best_addr(confirmed_ep, now)
                                                     || (!from_matches
-                                                        && (pp.has_learned_candidate(confirmed_ep)
-                                                            || (!owner_has_netmap
-                                                                && pp.has_netmap_candidate(
-                                                                    confirmed_ep,
-                                                                ))))
+                                                        && pp.has_return_verified_candidate(
+                                                            confirmed_ep,
+                                                        ))
                                             })
                                     })
                                 });
@@ -1979,6 +1974,22 @@ impl MagicSock {
     ///
     /// Called after a netmap update so peers removed from the tailnet stop being ping targets and
     /// release their `addr -> disco` attributions, bounding the growth of both maps.
+    /// Detach any `inactive_disco` or `confirmed_by` reference pointing at a transferred disco key
+    /// so `retain_peers` cannot keep a transferred key alive under its old owner (`Dual 2A M-1`).
+    pub fn detach_transferred_inactive_disco(
+        &self,
+        transferred: &std::collections::HashSet<DiscoPublicKey>,
+    ) {
+        if transferred.is_empty() {
+            return;
+        }
+        let mut paths = lock(&self.paths);
+        paths.detach_transferred_inactive_disco(transferred);
+        if !paths.has_any_pending_udp_rx() {
+            self.has_pending_udp_rx.store(false, Ordering::Release);
+        }
+    }
+
     pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
         let _owners = lock(&self.endpoint_owners);
         let mut paths = lock(&self.paths);

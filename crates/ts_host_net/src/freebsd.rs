@@ -909,11 +909,25 @@ impl FreeBsdHostNet {
                     target: RouteTarget::Interface,
                 })
             });
+        let has_full_v4_blackhole_pair = [IPV4_LOW_HALF, IPV4_HIGH_HALF].into_iter().all(|half| {
+            self.installed_routes_v4.contains(&TrackedRouteV4 {
+                net: half,
+                target: RouteTarget::Blackhole,
+            })
+        });
+        let has_full_v6_blackhole_pair = [IPV6_LOW_HALF, IPV6_HIGH_HALF].into_iter().all(|half| {
+            self.installed_routes_v6.contains(&TrackedRouteV6 {
+                net: half,
+                target: RouteTarget::Blackhole,
+            })
+        });
         pending_slash1
             || (v4_blackhole && v4_any_live_slash1)
             || (v6_blackhole && v6_any_live_slash1)
             || (v4_blackhole && !has_live_v6_pair)
             || (v6_blackhole && !has_live_v4_pair)
+            || (v4_blackhole && !has_full_v4_blackhole_pair)
+            || (v6_blackhole && !has_full_v6_blackhole_pair)
     }
 
     fn restore_addresses_on_error(
@@ -2399,6 +2413,14 @@ mod tests {
         assert!(
             !host.has_blackhole_or_stuck_exit_killswitch(),
             "live IPv4 exit pair allows DNS clear while IPv6 is blackholed"
+        );
+        host.installed_routes_v6 = vec![TrackedRouteV6 {
+            net: IPV6_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        }];
+        assert!(
+            host.has_blackhole_or_stuck_exit_killswitch(),
+            "single-half IPv6 blackhole must block DNS clear"
         );
     }
 }

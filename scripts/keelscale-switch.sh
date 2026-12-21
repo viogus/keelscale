@@ -137,13 +137,20 @@ check_no_symlink_path() {
 
 keelscaled_daemon_running() {
   local pdir p exe uid_line is_daemon
+  [ -d "/proc/$$" ] && [ -r "/proc/$$/status" ] && [ -r "/proc/$$/cmdline" ] || return 0
   for pdir in /proc/[0-9]*; do
     [ -d "$pdir" ] || continue
     p="${pdir##*/}"
     [ "$p" = "$$" ] && continue
+    [ ! -e "$pdir/status" ] && continue
+    [ -r "$pdir/status" ] || return 0
     uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null || true)
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
+    if [ -z "$exe" ]; then
+      [ ! -e "$pdir/exe" ] && continue
+      return 0
+    fi
     case "$exe" in
       */keelscaled|*/keelscaled\ \(deleted\)) ;;
       *) continue ;;
@@ -247,7 +254,9 @@ cleanup_keel_net() {
         [ "$strict" = "1" ] && return 1 || return 0
       fi
     else
-      if ! grep -q '"prefs"' "$state_dir/state.json" 2>/dev/null; then
+      if ! grep -q '"prefs"' "$state_dir/state.json" 2>/dev/null \
+        || ! grep -q '"wg_port"' "$state_dir/state.json" 2>/dev/null \
+        || ! grep -Eq '\}[[:space:]]*$' "$state_dir/state.json" 2>/dev/null; then
         echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
         [ "$strict" = "1" ] && return 1 || return 0
       fi

@@ -662,7 +662,7 @@ pub(crate) fn host_routes_from_node(
         && !node.expired
         && !node.unsigned_peer_api_only
     {
-        let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
+        let vip_owners = peers.vip_owners();
         for (id, peer) in peers.peers() {
             if peer.expired || peer.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(*id) {
                 continue;
@@ -679,11 +679,7 @@ pub(crate) fn host_routes_from_node(
                         continue;
                     }
                     if !crate::route_updater::peer_route_allowed(
-                        peers,
-                        &vip_owners,
-                        *id,
-                        peer,
-                        *route,
+                        peers, vip_owners, *id, peer, *route,
                     ) {
                         continue;
                     }
@@ -757,7 +753,7 @@ pub(crate) fn populate_v6_routes(
         && !node.expired
         && !node.unsigned_peer_api_only
     {
-        let vip_owners = crate::route_updater::compute_vip_owners(peers, peers.local_tailnet());
+        let vip_owners = peers.vip_owners();
         for (id, peer) in peers.peers() {
             if peer.expired || peer.unsigned_peer_api_only || !peers.is_tunnel_peer_owner(*id) {
                 continue;
@@ -774,11 +770,7 @@ pub(crate) fn populate_v6_routes(
                         continue;
                     }
                     if !crate::route_updater::peer_route_allowed(
-                        peers,
-                        &vip_owners,
-                        *id,
-                        peer,
-                        *route,
+                        peers, vip_owners, *id, peer, *route,
                     ) {
                         continue;
                     }
@@ -1047,6 +1039,13 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         if let Some(node) = &msg.node
             && !is_valid_self_v4_prefix(node.tailnet_address.ipv4)
         {
+            if msg.from_cache && node.expired && node.tailnet_address.ipv4.addr().is_unspecified() {
+                let env = &self.env;
+                self.dns_view.send_modify(|view| {
+                    *view = Arc::new(rebuild_dns_view(env, &msg, view));
+                });
+                return;
+            }
             let prefix = node.tailnet_address.ipv4;
             tracing::error!(
                 %prefix,

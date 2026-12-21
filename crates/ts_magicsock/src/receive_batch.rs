@@ -734,33 +734,36 @@ mod sys {
             if metrics && flags & libc::MSG_TRUNC != 0 {
                 TRUNCATED.fetch_add(1, Ordering::Relaxed);
             }
-            let (from, local_ip, gro_stride) = match remote {
-                Some(r) => (r, None, None),
-                None => {
-                    // SAFETY: `recvmmsg` initialized `namelen` bytes of `addrs_ptr[i]`.
-                    let addr_storage = unsafe { *addrs_ptr.add(i) };
-                    let from = match crate::pktinfo::sockaddr_to_socket_addr(addr_storage, namelen)
-                    {
-                        Ok(addr) => addr,
-                        Err(err) => {
-                            tracing::debug!(slot = i, error = %err, "magicsock: skipping batch datagram with invalid source address");
-                            continue;
-                        }
-                    };
-                    let (local_ip, gro_stride) = if flags & libc::MSG_CTRUNC != 0 {
-                        tracing::debug!(
-                            slot = i,
-                            "magicsock: ancillary cmsg truncated (MSG_CTRUNC); skipping cmsgs"
-                        );
-                        (None, None)
-                    } else {
-                        // SAFETY: `recvmmsg` populated `headers_ptr[i].msg_hdr` and `cmsgs_ptr[i]`.
-                        let info = unsafe {
-                            crate::pktinfo::parse_cmsg_info(&(*headers_ptr.add(i)).msg_hdr)
+            let (from, local_ip, gro_stride) = {
+                let (local_ip, gro_stride) = if flags & libc::MSG_CTRUNC != 0 {
+                    tracing::debug!(
+                        slot = i,
+                        "magicsock: ancillary cmsg truncated (MSG_CTRUNC); skipping cmsgs"
+                    );
+                    (None, None)
+                } else {
+                    // SAFETY: `recvmmsg` populated `headers_ptr[i].msg_hdr` and `cmsgs_ptr[i]`.
+                    let info =
+                        unsafe { crate::pktinfo::parse_cmsg_info(&(*headers_ptr.add(i)).msg_hdr) };
+                    (info.local_ip, info.gro_stride)
+                };
+                match remote {
+                    Some(r) => (r, local_ip, gro_stride),
+                    None => {
+                        // SAFETY: `recvmmsg` initialized `namelen` bytes of `addrs_ptr[i]`.
+                        let addr_storage = unsafe { *addrs_ptr.add(i) };
+                        let from = match crate::pktinfo::sockaddr_to_socket_addr(
+                            addr_storage,
+                            namelen,
+                        ) {
+                            Ok(addr) => addr,
+                            Err(err) => {
+                                tracing::debug!(slot = i, error = %err, "magicsock: skipping batch datagram with invalid source address");
+                                continue;
+                            }
                         };
-                        (info.local_ip, info.gro_stride)
-                    };
-                    (from, local_ip, gro_stride)
+                        (from, local_ip, gro_stride)
+                    }
                 }
             };
             // SAFETY: kernel initialized the first `len` bytes of `buffers[i]`'s spare capacity.
@@ -825,17 +828,19 @@ mod sys {
             iov.iov_base = spare.as_mut_ptr().cast();
             iov.iov_len = slot_len;
         }
+        let mut cmsgs: [crate::pktinfo::AlignedCmsgBuf; CAP] =
+            [crate::pktinfo::AlignedCmsgBuf::default(); CAP];
         let mut headers: [Header; CAP] = core::array::from_fn(|i| Header {
             name: (&raw mut addresses[i]).cast(),
             namelen: core::mem::size_of::<libc::sockaddr_storage>() as _,
             iov: &raw mut iovs[i],
             iovlen: 1,
-            control: core::ptr::null_mut(),
-            controllen: 0,
+            control: cmsgs[i].buf.as_mut_ptr().cast(),
+            controllen: crate::pktinfo::CMSG_BUF_LEN as _,
             flags: 0,
             datalen: 0,
         });
-        // SAFETY: headers[..batch_cap], iovs[..batch_cap], addresses and buffers outlive syscall.
+        // SAFETY: headers[..batch_cap], iovs[..batch_cap], addresses, cmsgs and buffers outlive syscall.
         let n = unsafe {
             recvmsg_x(
                 socket.as_raw_fd(),
@@ -872,12 +877,23 @@ mod sys {
                     }
                 },
             };
+            let local_ip = if flags & libc::MSG_CTRUNC != 0 {
+                None
+            } else {
+                // SAFETY: zeroed `msghdr` avoids platform private padding fields.
+                let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
+                hdr.msg_control = headers[i].control;
+                hdr.msg_controllen = headers[i].controllen as _;
+                hdr.msg_flags = flags;
+                // SAFETY: `recvmsg_x` populated `cmsgs[i]` up to `headers[i].controllen`.
+                unsafe { crate::pktinfo::parse_cmsg_info(&hdr) }.local_ip
+            };
             // SAFETY: kernel initialized the first `len` bytes of `buffers[i]`'s spare capacity.
             unsafe { buffers[i].set_len(len) };
             metas[i] = Some(ParsedMeta {
                 len,
                 from,
-                local_ip: None,
+                local_ip,
                 gro_stride: None,
             });
         }

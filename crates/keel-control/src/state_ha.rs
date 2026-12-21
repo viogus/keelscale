@@ -17,13 +17,6 @@ use super::state_helpers::{
     reap_stale_unstreamed_ephemerals_info, recompute_derived, router_has_approved_exit_route,
 };
 
-fn has_any_approved_routes(guard: &InnerState) -> bool {
-    guard
-        .nodes
-        .values()
-        .any(|n| !n.candidate_approved_routes(&guard.manifest).is_empty())
-}
-
 /// Reap stale unstreamed ephemeral nodes and emit per-node revisions when all removed nodes are
 /// route-less and global primary ownership is unchanged (fitting within the 32-slot single-node
 /// ring buffer), otherwise bump the global revision (`Dual 1A M-2`, `RT1 #4`).
@@ -33,16 +26,13 @@ pub(crate) fn sync_reaped_ephemerals(
     utc_now: DateTime<Utc>,
     exclude_id: Option<i64>,
 ) -> bool {
-    let had_routes_before = has_any_approved_routes(guard);
-    let prev_primary = guard.primary_owners.clone();
     let removed = reap_stale_unstreamed_ephemerals_info(guard, utc_now, exclude_id);
     if removed.is_empty() {
         return false;
     }
+    let prev_primary = guard.primary_owners.clone();
     drop(recompute_derived(guard));
     if removed.len() <= 32
-        && !had_routes_before
-        && !has_any_approved_routes(guard)
         && removed.iter().all(|(_, had_routes)| !*had_routes)
         && guard.primary_owners == prev_primary
     {

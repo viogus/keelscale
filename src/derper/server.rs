@@ -149,6 +149,8 @@ pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<(), String> {
+    let abs_path = crate::state::absolutize_checked_path(path, "server key path")?;
+    let path = abs_path.as_path();
     if path.file_name().is_none() {
         return Err(format!(
             "refusing directory or root path {} as server key file",
@@ -157,7 +159,7 @@ pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Re
     }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+        _ => Path::new("/"),
     };
     #[cfg(unix)]
     validate_ancestor_chain(parent)?;
@@ -211,20 +213,18 @@ pub(crate) fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Re
                     parent.display()
                 ));
             }
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            builder
-                .create(parent)
-                .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
-            #[cfg(unix)]
-            {
+                crate::state::create_dirs_private_stepwise(parent)?;
                 crate::state::fchmod_private_dir(parent)?;
                 validate_ancestor_chain(parent)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .create(parent)
+                    .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
             }
         }
         Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),

@@ -8,7 +8,7 @@
 use std::{
     fs, io,
     net::{IpAddr, Ipv4Addr},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -567,6 +567,8 @@ fn write_atomic_or_direct(target: &Path, contents: &[u8], mode: u32) -> io::Resu
             opts.custom_flags(libc::O_NOFOLLOW);
             let mut f = opts.open(target)?;
             f.write_all(contents)?;
+            #[cfg(unix)]
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
             f.sync_all()
         }
     }
@@ -578,6 +580,11 @@ fn unlink_stale_trusted_backup(backup_path: &Path) {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
+    if backup_path.as_os_str().is_empty()
+        || crate::state::validate_no_dot_components(backup_path, "backup").is_err()
+    {
+        return;
+    }
     let abs_backup = if backup_path.is_relative() {
         let Ok(cwd) = std::env::current_dir() else {
             return;
@@ -637,7 +644,9 @@ fn write_atomic_mode(target: &Path, contents: &[u8], mode: u32) -> io::Result<()
         ));
     }
 
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
 

@@ -383,6 +383,7 @@ fn open(local: SocketAddr, remote: SocketAddr, dont_fragment: bool) -> std::io::
         set_dont_fragment(&s)?;
     }
     let sock = UdpSocket::from_std(s.into())?;
+    crate::pktinfo::enable_pktinfo(&sock, local.is_ipv6());
     crate::sock::tune_socket_buffers(&sock);
     Ok(sock)
 }
@@ -477,12 +478,17 @@ fn spawn_pump(
                     .await
                     .map(crate::receive_batch::Received::Batch)
             } else {
-                sock.recv(&mut buf).await.map(|n| {
-                    crate::receive_batch::Received::One(crate::receive_batch::Datagram::plain(
-                        ts_packet::PacketMut::from(&buf[..n.min(crate::receive_batch::BUFFER_LEN)]),
-                        remote,
-                    ))
-                })
+                crate::pktinfo::recv_connected(&sock, &mut buf)
+                    .await
+                    .map(|(n, local_ip)| {
+                        crate::receive_batch::Received::One(crate::receive_batch::Datagram::new(
+                            ts_packet::PacketMut::from(
+                                &buf[..n.min(crate::receive_batch::BUFFER_LEN)],
+                            ),
+                            remote,
+                            local_ip,
+                        ))
+                    })
             };
             match received {
                 Ok(batch) => {

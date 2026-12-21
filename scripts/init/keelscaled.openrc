@@ -42,13 +42,20 @@ start_pre() {
 }
 
 keelscaled_daemon_running() {
+    [ -d "/proc/$$" ] && [ -r "/proc/$$/status" ] && [ -r "/proc/$$/cmdline" ] || return 0
     for pdir in /proc/[0-9]*; do
         [ -d "$pdir" ] || continue
         p="${pdir##*/}"
         [ "$p" = "$$" ] && continue
+        [ ! -e "$pdir/status" ] && continue
+        [ -r "$pdir/status" ] || return 0
         uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null || true)
         [ "$uid_line" = "0" ] || continue
         exe=$(readlink "$pdir/exe" 2>/dev/null || true)
+        if [ -z "$exe" ]; then
+            [ ! -e "$pdir/exe" ] && continue
+            return 0
+        fi
         case "$exe" in
             */keelscaled|*/keelscaled\ \(deleted\)) ;;
             *) continue ;;
@@ -89,6 +96,8 @@ stop_post() {
     if [ -f "$_sd/state.json" ]; then
         [ -r "$_sd/state.json" ] || return 0
         grep -q '"prefs"' "$_sd/state.json" 2>/dev/null || return 0
+        grep -q '"wg_port"' "$_sd/state.json" 2>/dev/null || return 0
+        grep -Eq '\}[[:space:]]*$' "$_sd/state.json" 2>/dev/null || return 0
         if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
             && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
             return 0

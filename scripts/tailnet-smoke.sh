@@ -1090,6 +1090,7 @@ if [ "$QUICK" = "0" ]; then
     }
     PID=""
     for p in $(pidof keelscaled 2>/dev/null || true); do
+      awk '/^Uid:/{exit ($2 == 0 ? 0 : 1)}' "/proc/$p/status" 2>/dev/null || continue
       cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
       case "$cmdline" in
         (/usr/local/bin/keelscaled\ --*|/usr/local/bin/keelscaled\ |/usr/local/bin/keelscaled)
@@ -1535,6 +1536,7 @@ EOF
       DPID=""
       DCOUNT=0
       for p in $(pidof keel-derper 2>/dev/null || true); do
+        awk '/^Uid:/{exit ($2 == 0 ? 0 : 1)}' "/proc/$p/status" 2>/dev/null || continue
         cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
         case "$cmdline" in
           (/usr/local/bin/keel-derper\ *|keel-derper\ *)

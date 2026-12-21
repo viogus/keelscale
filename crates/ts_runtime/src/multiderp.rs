@@ -1060,17 +1060,11 @@ async fn run_derp_once(
                     // installed, and nothing is sent back.
                     let derp_node_src = node_key_for_peer(peer_db, peer_id);
 
-                    // Observed-route learning (Go `derpRoute` parity): a frame reached us from
-                    // this peer on region `id`, so the peer is listening there. Record it (any
-                    // frame counts — disco or WG data) so [`Multiderp::region_for_peer`] can
-                    // relay back to a peer whose netmap home region we never learned. The helper
-                    // writes only on an actual change, to avoid churning the lock on every batch.
-                    if record_observed_route(observed_routes, peer_id, id) {
-                        tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
-                    }
-
                     let RelayedDemux { data, replies } = match derp_node_src {
                         Some(node_key) => {
+                            if record_observed_route(observed_routes, peer_id, id) {
+                                tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
+                            }
                             let src = DerpSource { node_key, region_id: id.0.get() };
                             demux_relayed_disco(pkts, sock.as_deref(), src).await
                         }

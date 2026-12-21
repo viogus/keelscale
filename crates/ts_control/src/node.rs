@@ -57,7 +57,7 @@ pub const RESERVED_INFRA_V4: [Ipv4Addr; 4] = [
 pub const RESERVED_INFRA_V6: [Ipv6Addr; 1] =
     [Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53)];
 
-/// Whether `addr` is one of [`RESERVED_INFRA_V4`] or `RESERVED_INFRA_V6` (`fd7a:115c:a1e0::53`).
+/// Whether `addr` is one of [`RESERVED_INFRA_V4`] or [`RESERVED_INFRA_V6`] (`fd7a:115c:a1e0::53`).
 pub fn is_reserved_infra_ip(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => RESERVED_INFRA_V4.contains(&v4),

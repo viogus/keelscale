@@ -1339,7 +1339,7 @@ impl Runtime {
             message_ty: None,
         })?;
         let local_tailnet = pt.ask(peer_tracker::LocalTailnet).await?;
-        let peers = pt.ask(peer_tracker::AllPeers).await?;
+        let peers = pt.ask(peer_tracker::TunnelOwnerPeers).await?;
 
         // Project each peer into the algorithm's candidate inputs. The eligibility predicate runs
         // inside the pure function, so every peer is passed (self is naturally absent from the peer
@@ -2199,8 +2199,14 @@ fn peer_whois_caps(
         return std::collections::BTreeMap::new();
     }
     let self_ip: core::net::IpAddr = if peer_ip.is_ipv6() {
+        if !ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6) {
+            return std::collections::BTreeMap::new();
+        }
         self_node.tailnet_address.ipv6.addr().into()
     } else {
+        if !ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4) {
+            return std::collections::BTreeMap::new();
+        }
         self_node.tailnet_address.ipv4.addr().into()
     };
     ts_packetfilter::serde_state::caps_for(grants, peer_ip, self_ip, |cap| {
@@ -2208,7 +2214,7 @@ fn peer_whois_caps(
     })
 }
 
-fn node_owns_single_ip(node: &ts_control::Node, dst: core::net::IpAddr) -> bool {
+pub(crate) fn node_owns_single_ip(node: &ts_control::Node, dst: core::net::IpAddr) -> bool {
     if dst.is_unspecified() {
         return false;
     }
@@ -2222,15 +2228,19 @@ fn node_owns_single_ip(node: &ts_control::Node, dst: core::net::IpAddr) -> bool 
     {
         return true;
     }
-    if !ts_control::is_reserved_infra_ip(dst) && node.service_addresses().contains(&dst) {
+    if ts_control::is_tailscale_ip(dst)
+        && !ts_control::is_reserved_infra_ip(dst)
+        && node.service_addresses().contains(&dst)
+    {
         return true;
     }
-    node.addresses.iter().any(|prefix| {
-        let single = match prefix {
-            ipnet::IpNet::V4(_) => prefix.prefix_len() == 32,
-            ipnet::IpNet::V6(_) => prefix.prefix_len() == 128,
-        };
-        single && prefix.addr() == dst
+    node.addresses.iter().any(|prefix| match prefix {
+        ipnet::IpNet::V4(v4) => {
+            ts_control::is_valid_self_v4_prefix(*v4) && core::net::IpAddr::V4(v4.addr()) == dst
+        }
+        ipnet::IpNet::V6(v6) => {
+            ts_control::is_valid_self_v6_prefix(*v6) && core::net::IpAddr::V6(v6.addr()) == dst
+        }
     })
 }
 
@@ -2244,9 +2254,15 @@ fn build_whois_for_self_node(
         return None;
     }
     let src: core::net::IpAddr = if dst.is_ipv6() {
-        self_node.tailnet_address.ipv6.addr().into()
-    } else {
+        if ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6) {
+            self_node.tailnet_address.ipv6.addr().into()
+        } else {
+            dst
+        }
+    } else if ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4) {
         self_node.tailnet_address.ipv4.addr().into()
+    } else {
+        dst
     };
     let cap_map = ts_packetfilter::serde_state::caps_for(grants, src, dst, |cap| {
         self_node.has_node_attr(cap)

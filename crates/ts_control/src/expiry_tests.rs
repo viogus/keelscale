@@ -1075,7 +1075,7 @@ fn post_33064f1_local_trusted_30d_pin_cap_and_unusable_clock_rotation() {
     let k2 = ts_keys::NodePrivateKey::random().public_key();
     let cid2 = ts_keys::x25519_cofactor_id(&k2.to_bytes()).unwrap();
     let canon2 = ts_keys::canonicalize_x25519_public(k2.to_bytes());
-    em2.latch_local_expired_key(cid2, canon2, Some(real_t - TimeDelta::hours(1)));
+    em2.latch_local_expired_key(cid2, canon2, Some(real_t - TimeDelta::hours(1)), 0);
     let mut p1 = peer("rot-unusable", 90, None);
     p1.node_key = k1;
     p1.expired = true;
@@ -1204,6 +1204,7 @@ fn post_7f7a06a_expiry_cap_eviction_unusable_pin_and_trusted_floor_upper_bound()
         fresh_cid,
         ts_keys::canonicalize_x25519_public(fresh_key.to_bytes()),
         Some(local_2026),
+        0,
     );
     let res = em_unusable
         .flag_expired_peer(&p_rot, pre_epoch)
@@ -1286,7 +1287,7 @@ fn post_35f8b10_expiry_never_evicts_wire_expired_and_is_effectively_expired_read
         0x1c, 0x47,
     ];
     let cid = ts_keys::x25519_cofactor_id(&base_k).unwrap();
-    em_unusable.latch_local_expired_key(cid, base_k, Some(local_2026));
+    em_unusable.latch_local_expired_key(cid, base_k, Some(local_2026), 0);
     let mut p_tor = test_node();
     p_tor.stable_id = StableId("tor-unusable".to_string());
     p_tor.node_key = NodePublicKey::from(torsion_k);
@@ -1554,12 +1555,13 @@ fn post_b9dc61e_revoked_live_key_survives_removal_and_fifo_churn_and_occupied_fl
 #[test]
 fn post_2ab1ce6_previously_live_lru_and_protected_priority_eviction() {
     let mut em = ExpiryManager::new();
+    let now = std::time::Instant::now();
     let cap = super::MAX_PREVIOUSLY_EXPIRED_PEERS;
     for i in 0..(cap + 4) {
         let mut raw = [0x21u8; 32];
         raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         let cid = ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public(raw)).unwrap();
-        em.record_previously_live(cid);
+        em.record_previously_live(cid, now);
     }
     assert_eq!(em.previously_live_seq.len(), cap);
     assert_eq!(em.previously_live_lru.len(), cap);
@@ -1570,7 +1572,7 @@ fn post_2ab1ce6_previously_live_lru_and_protected_priority_eviction() {
         let mut raw = [0x33u8; 32];
         raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         let cid = ts_keys::x25519_cofactor_id(&ts_keys::canonicalize_x25519_public(raw)).unwrap();
-        em2.record_previously_live(cid);
+        em2.record_previously_live(cid, now);
         em2.protect_expired_cofactor(cid);
     }
     let churn_cid =
@@ -1578,4 +1580,42 @@ fn post_2ab1ce6_previously_live_lru_and_protected_priority_eviction() {
     em2.protect_expired_cofactor(churn_cid);
     assert!(!em2.protected_expired_cofactors.contains_key(&churn_cid));
     assert_eq!(em2.protected_expired_cofactors.len(), cap);
+}
+
+#[test]
+fn post_dc9425c_dedup_evict_queues_and_three_tier_dwell_broken_propagation() {
+    let mut em = ExpiryManager::new();
+    let now = std::time::Instant::now();
+    let k = ts_keys::NodePrivateKey::from([0x88; 32]).public_key();
+    let cid = ts_keys::x25519_cofactor_id(&k.to_bytes()).unwrap();
+    let broken = super::canonical_broken(k);
+
+    // Repeat pin/unpin re-enqueues must stay deduplicated (`len <= 1`).
+    em.latch_wire_expired_key(cid, broken);
+    for _ in 0..10 {
+        em.reenqueue_cofactor_if_evictable(cid);
+        em.reenqueue_broken_if_evictable(broken);
+    }
+    assert!(em.wire_expired_order.len() <= 1);
+    assert!(em.wire_expired_broken_order.len() <= 1);
+    em.latch_local_expired_key(cid, k.to_bytes(), None, 0);
+    em.latch_local_expired_key(cid, k.to_bytes(), None, 0);
+    assert!(em.local_expired_evict.len() <= 1);
+
+    // Dwelt active peer gets Tier 2 and propagates that tier to `protected_expired_broken` even
+    // after `previously_live_seq` is evicted by churn.
+    let mut em2 = ExpiryManager::new();
+    let sid = StableId("dwelt".to_string());
+    let old = now.checked_sub(super::LIVE_DWELL_PROTECT).unwrap_or(now);
+    em2.note_active_live_peer(&sid, cid, old);
+    em2.latch_wire_expired_key(cid, broken);
+    let expected_tier = if old < now { 2 } else { 1 };
+    assert_eq!(
+        em2.protected_expired_cofactors.get(&cid).unwrap().0,
+        expected_tier
+    );
+    assert_eq!(
+        em2.protected_expired_broken.get(&broken).unwrap().0,
+        expected_tier
+    );
 }

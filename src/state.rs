@@ -318,6 +318,22 @@ pub(crate) fn validate_no_dot_components(path: &Path, label: &str) -> Result<(),
     Ok(())
 }
 
+/// Reject empty paths and `.` / `..` components, joining relative paths onto `current_dir()`.
+pub(crate) fn absolutize_checked_path(path: &Path, label: &str) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("refusing empty {label}"));
+    }
+    validate_no_dot_components(path, label)?;
+    let trimmed = strip_trailing_slashes(path);
+    if trimmed.is_relative() {
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("resolve current dir for {}: {e}", path.display()))?
+            .join(trimmed))
+    } else {
+        Ok(trimmed.to_path_buf())
+    }
+}
+
 pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
     validate_no_dot_components(dir, "directory")?;
     let dir = strip_trailing_slashes(dir);
@@ -867,13 +883,7 @@ pub(crate) fn open_verified_private_dir_fd(
 pub(crate) fn try_lock_existing_state_dir(
     state_dir: &Path,
 ) -> Result<Option<StateDirLock>, String> {
-    let abs_dir = if state_dir.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir for {}: {e}", state_dir.display()))?
-            .join(state_dir)
-    } else {
-        state_dir.to_path_buf()
-    };
+    let abs_dir = absolutize_checked_path(state_dir, "state directory")?;
     let dir = strip_trailing_slashes(&abs_dir);
     #[cfg(unix)]
     {
@@ -982,13 +992,7 @@ pub struct StateDirLock(#[allow(dead_code)] fs::File);
 /// initializing `state.json` so two `keelscaled` instances sharing a state dir (even on different
 /// sockets) cannot race initialization or overwrite each other's keys (`Red-Team 4 #4`).
 pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> {
-    let abs_dir = if state_dir.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir for {}: {e}", state_dir.display()))?
-            .join(state_dir)
-    } else {
-        state_dir.to_path_buf()
-    };
+    let abs_dir = absolutize_checked_path(state_dir, "state directory")?;
     let state_dir = abs_dir.as_path();
     let lock_path = state_dir.join(".keelscaled.lock");
     #[cfg(unix)]
@@ -1082,13 +1086,7 @@ pub fn load_or_init_state(state_dir: &Path) -> Result<KeelState, String> {
 }
 
 pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
-    let abs_path = if path.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir for {}: {e}", path.display()))?
-            .join(path)
-    } else {
-        path.to_path_buf()
-    };
+    let abs_path = absolutize_checked_path(path, "state file")?;
     let path = abs_path.as_path();
     #[cfg(unix)]
     let file = {
@@ -1100,7 +1098,7 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+            .unwrap_or_else(|| Path::new("/"));
         let file_name = path
             .file_name()
             .ok_or_else(|| format!("state path {} missing file name", path.display()))?;
@@ -1181,6 +1179,8 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
 }
 
 pub fn save_state_atomic(path: &Path, state: &KeelState) -> Result<(), String> {
+    let abs_path = absolutize_checked_path(path, "state file")?;
+    let path = abs_path.as_path();
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1923,6 +1923,13 @@ mod tests {
             try_lock_existing_state_dir(Path::new("nonexistent-rel-keel-state-dir"))
                 .unwrap()
                 .is_none()
+        );
+        assert!(save_state_atomic(Path::new(""), &KeelState::default()).is_err());
+        assert!(save_state_atomic(Path::new("."), &KeelState::default()).is_err());
+        assert!(
+            absolutize_checked_path(Path::new("rel.json"), "state")
+                .unwrap()
+                .is_absolute()
         );
         drop(fs::remove_dir_all(&dir));
     }

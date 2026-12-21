@@ -1389,6 +1389,24 @@ fn disco_key_rotations_reports_only_the_peer_that_rotated() {
     );
 }
 
+#[test]
+fn post_dc9425c_disco_key_rotations_ignores_different_peer_id() {
+    let nk = NodePrivateKey::random().public_key();
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+    let other_nk = NodePrivateKey::random().public_key();
+    let other_disco = DiscoPrivateKey::random().public_key();
+
+    // `before` assigns PeerId(0) to `nk`; `after` assigns PeerId(0) to `other_nk` and PeerId(1)
+    // to `nk`, so `prev_id != *peer_id` must suppress reporting a cross-PeerId rotation.
+    let before = db_of([node_with_keys(old, nk, "n1")]);
+    let after = db_of([
+        node_with_keys(other_disco, other_nk, "n0"),
+        node_with_keys(new, nk, "n1"),
+    ]);
+    assert!(disco_key_rotations(Some(&before), &after).is_empty());
+}
+
 /// A rotated peer is re-probed the moment its path is invalidated, not on the next pinger tick.
 ///
 /// `PeerPaths::invalidate_disco_path` keeps the best address but drops its trust, so the peer

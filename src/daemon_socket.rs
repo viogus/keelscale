@@ -157,13 +157,7 @@ pub(crate) fn acquire_socket_lock(socket_path: &Path) -> Result<DaemonSocketLock
     use std::ffi::CString;
     use std::os::fd::FromRawFd as _;
 
-    let abs_socket = if socket_path.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir for {}: {e}", socket_path.display()))?
-            .join(socket_path)
-    } else {
-        socket_path.to_path_buf()
-    };
+    let abs_socket = crate::state::absolutize_checked_path(socket_path, "socket path")?;
     let socket_path = abs_socket.as_path();
     validate_or_create_socket_parent(socket_path)?;
     let (_socket_path, parent, file_name) = validate_socket_path(socket_path)?;
@@ -264,6 +258,8 @@ pub(crate) fn probe_unix_socket_liveness(socket_path: &Path) -> SocketLiveness {
 /// Validate `socket_path` and its parent directory, refusing live or unverifiable sockets and
 /// removing only confirmed-stale trusted `S_IFSOCK` files.
 pub(crate) async fn ensure_socket_available(socket_path: &Path) -> Result<(), String> {
+    let abs_socket = crate::state::absolutize_checked_path(socket_path, "socket path")?;
+    let socket_path = abs_socket.as_path();
     validate_or_create_socket_parent(socket_path)?;
     let (socket_path, _parent, _file_name) = validate_socket_path(socket_path)?;
 
@@ -315,6 +311,8 @@ pub(crate) async fn ensure_socket_available(socket_path: &Path) -> Result<(), St
 pub(crate) fn bind_unix_socket_with_inode(
     socket_path: &Path,
 ) -> Result<(UnixListener, (u64, u64)), String> {
+    let abs_socket = crate::state::absolutize_checked_path(socket_path, "socket path")?;
+    let socket_path = abs_socket.as_path();
     let (socket_path, parent, _file_name) = validate_socket_path(socket_path)?;
     let rng = ring::rand::SystemRandom::new();
     let (stage_dir, stage_sock) = {
@@ -384,6 +382,10 @@ pub(crate) fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, Strin
 
 /// Remove `socket_path` only if it is still a Unix socket matching our bound `(dev, ino)` (`[M-08]`).
 pub(crate) fn unlink_socket_if_inode_matches(socket_path: &Path, expected: (u64, u64)) {
+    let Ok(abs_socket) = crate::state::absolutize_checked_path(socket_path, "socket path") else {
+        return;
+    };
+    let socket_path = abs_socket.as_path();
     if let Ok(meta) = std::fs::symlink_metadata(socket_path)
         && meta.file_type().is_socket()
         && (meta.dev(), meta.ino()) == expected

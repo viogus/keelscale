@@ -367,7 +367,7 @@ impl DirectManager {
             let Some((_, node)) = db.get(&id) else {
                 continue;
             };
-            if node.expired || node.unsigned_peer_api_only {
+            if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
                 continue;
             }
             let Some(disco) = node.disco_key else {
@@ -2115,9 +2115,9 @@ impl Message<Arc<PeerState>> for DirectManager {
 
         // Forget the traffic record of peers that left the netmap.
         self.peer_activity.retain(|peer| {
-            msg.peers
-                .get(&peer)
-                .is_some_and(|(_, n)| !n.expired && !n.unsigned_peer_api_only)
+            msg.peers.get(&peer).is_some_and(|(_, n)| {
+                !n.expired && !n.unsigned_peer_api_only && msg.peers.is_tunnel_peer_owner(peer)
+            })
         });
 
         let had_peers = stun_probe_should_run(&self.peer_db);

@@ -15,8 +15,8 @@ use super::{
     },
     persist::{PersistedControlState, PersistedDynamicNode},
     state_helpers::{
-        InnerState, MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, bootstrap_key_allows_node_key,
-        filter_advertised_routes_for_record, unique_node_name,
+        InnerState, MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES, NodeRecord, allocate_next_node_id,
+        bootstrap_key_allows_node_key, filter_advertised_routes_for_record, unique_node_name,
     },
     wire::WireHostInfo,
 };
@@ -98,19 +98,23 @@ pub(crate) fn restore_persisted_dynamic_nodes(
             next_id = next_id.max(pd.id.saturating_add(1));
             pd.id
         } else {
-            while nodes.contains_key(&next_id) {
-                let Some(bumped) = next_id.checked_add(1).filter(|&v| v <= MAX_SAFE_ENTITY_ID)
-                else {
+            while next_id <= MAX_SAFE_ENTITY_ID && nodes.contains_key(&next_id) {
+                let Some(bumped) = next_id.checked_add(1) else {
+                    next_id = MAX_SAFE_ENTITY_ID + 1;
                     break;
                 };
                 next_id = bumped;
             }
-            if !(1..=MAX_SAFE_ENTITY_ID).contains(&next_id) || nodes.contains_key(&next_id) {
-                continue;
+            if (1..=MAX_SAFE_ENTITY_ID).contains(&next_id) && !nodes.contains_key(&next_id) {
+                let assigned = next_id;
+                next_id = next_id.saturating_add(1);
+                assigned
+            } else {
+                let Some(assigned) = allocate_next_node_id(nodes, None) else {
+                    continue;
+                };
+                assigned
             }
-            let assigned = next_id;
-            next_id = next_id.saturating_add(1);
-            assigned
         };
         let name = unique_node_name(&pd.name, used_names, id);
         let disco_key = if pd.expired {

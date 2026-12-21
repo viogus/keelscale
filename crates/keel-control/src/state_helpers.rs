@@ -110,14 +110,6 @@ impl SimpleRateBucket {
         self.refill(now);
         self.millitokens >= 1_000
     }
-
-    pub(crate) fn try_acquire(&mut self, now: Instant) -> bool {
-        if !self.can_acquire(now) {
-            return false;
-        }
-        self.millitokens -= 1_000;
-        true
-    }
 }
 
 pub(crate) struct NodeMapRateBucket {
@@ -309,23 +301,6 @@ impl InnerState {
         bk_digest: Option<[u8; 32]>,
         now: Instant,
     ) -> bool {
-        if !self
-            .machine_durable_persist_buckets
-            .contains_key(&client_mk)
-            && self.machine_durable_persist_buckets.len() >= MAX_MACHINE_DURABLE_PERSIST_BUCKETS
-        {
-            self.machine_durable_persist_buckets
-                .retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
-            if self.machine_durable_persist_buckets.len() >= MAX_MACHINE_DURABLE_PERSIST_BUCKETS
-                && let Some(oldest_k) = self
-                    .machine_durable_persist_buckets
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_refill)
-                    .map(|(k, _)| *k)
-            {
-                self.machine_durable_persist_buckets.remove(&oldest_k);
-            }
-        }
         if let Some(digest) = bk_digest
             && !self
                 .durable_bk_buckets
@@ -342,20 +317,6 @@ impl InnerState {
             return false;
         }
         if !self
-            .machine_durable_persist_buckets
-            .entry(client_mk)
-            .or_insert_with(|| {
-                SimpleRateBucket::new(
-                    MACHINE_DURABLE_PERSIST_BURST_MILLITOKENS,
-                    MACHINE_DURABLE_PERSIST_REFILL_PER_SEC,
-                    now,
-                )
-            })
-            .can_acquire(now)
-        {
-            return false;
-        }
-        if !self
             .durable_map_persist_bucket
             .get_or_insert_with(|| {
                 SimpleRateBucket::new(
@@ -367,6 +328,39 @@ impl InnerState {
             .can_acquire(now)
         {
             return false;
+        }
+        if let Some(mb) = self.machine_durable_persist_buckets.get_mut(&client_mk) {
+            if !mb.can_acquire(now) {
+                return false;
+            }
+        } else {
+            if self.machine_durable_persist_buckets.len() >= MAX_MACHINE_DURABLE_PERSIST_BUCKETS {
+                self.machine_durable_persist_buckets
+                    .retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
+                if self.machine_durable_persist_buckets.len() >= MAX_MACHINE_DURABLE_PERSIST_BUCKETS
+                    && let Some(oldest_k) = self
+                        .machine_durable_persist_buckets
+                        .iter()
+                        .min_by_key(|(_, b)| b.last_refill)
+                        .map(|(k, _)| *k)
+                {
+                    self.machine_durable_persist_buckets.remove(&oldest_k);
+                }
+            }
+            if !self
+                .machine_durable_persist_buckets
+                .entry(client_mk)
+                .or_insert_with(|| {
+                    SimpleRateBucket::new(
+                        MACHINE_DURABLE_PERSIST_BURST_MILLITOKENS,
+                        MACHINE_DURABLE_PERSIST_REFILL_PER_SEC,
+                        now,
+                    )
+                })
+                .can_acquire(now)
+            {
+                return false;
+            }
         }
         if let Some(digest) = bk_digest
             && let Some(b) = self.durable_bk_buckets.get_mut(&digest)
@@ -398,9 +392,9 @@ impl InnerState {
         known_machine_key: bool,
         now: Instant,
     ) -> bool {
-        // Check `register_bk_buckets` BEFORE inserting or evicting `register_machine_buckets`
-        // (`[M-09]`), so rotating random `MachinePublicKey`s under one bootstrap key gets stopped
-        // by the per-key bucket without evicting legitimate machines' rate-limit state.
+        // Two-phase `can_acquire`-then-debit across `register_bk_buckets` and
+        // `register_machine_buckets` so a throttled machine never drains the shared bootstrap key
+        // bucket, and an exhausted bootstrap key never evicts legitimate machine buckets (`RT1 H-1`).
         if let Some(digest) = bk_digest {
             let bk_ok = self
                 .register_bk_buckets
@@ -412,7 +406,7 @@ impl InnerState {
                         now,
                     )
                 })
-                .try_acquire(now);
+                .can_acquire(now);
             if !bk_ok {
                 return false;
             }
@@ -422,31 +416,48 @@ impl InnerState {
             // machines' rate-limit buckets or thrashing `retain()`/`min_by_key()` under the lock.
             return true;
         }
-        if !self.register_machine_buckets.contains_key(&client_mk)
-            && self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS
-        {
-            self.register_machine_buckets
-                .retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
-            if self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS
-                && let Some(oldest_k) = self
-                    .register_machine_buckets
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_refill)
-                    .map(|(k, _)| *k)
+        if let Some(mb) = self.register_machine_buckets.get_mut(&client_mk) {
+            if !mb.can_acquire(now) {
+                return false;
+            }
+        } else {
+            if self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS {
+                self.register_machine_buckets
+                    .retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
+                if self.register_machine_buckets.len() >= MAX_REGISTER_MACHINE_BUCKETS
+                    && let Some(oldest_k) = self
+                        .register_machine_buckets
+                        .iter()
+                        .min_by_key(|(_, b)| b.last_refill)
+                        .map(|(k, _)| *k)
+                {
+                    self.register_machine_buckets.remove(&oldest_k);
+                }
+            }
+            if !self
+                .register_machine_buckets
+                .entry(client_mk)
+                .or_insert_with(|| {
+                    SimpleRateBucket::new(
+                        REGISTER_MACHINE_BURST_MILLITOKENS,
+                        REGISTER_MACHINE_REFILL_PER_SEC,
+                        now,
+                    )
+                })
+                .can_acquire(now)
             {
-                self.register_machine_buckets.remove(&oldest_k);
+                return false;
             }
         }
-        self.register_machine_buckets
-            .entry(client_mk)
-            .or_insert_with(|| {
-                SimpleRateBucket::new(
-                    REGISTER_MACHINE_BURST_MILLITOKENS,
-                    REGISTER_MACHINE_REFILL_PER_SEC,
-                    now,
-                )
-            })
-            .try_acquire(now)
+        if let Some(digest) = bk_digest
+            && let Some(b) = self.register_bk_buckets.get_mut(&digest)
+        {
+            b.millitokens -= 1_000;
+        }
+        if let Some(b) = self.register_machine_buckets.get_mut(&client_mk) {
+            b.millitokens -= 1_000;
+        }
+        true
     }
 }
 

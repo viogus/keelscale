@@ -75,8 +75,8 @@ define Package/keelscale/postinst
 [ -n "$${IPKG_INSTROOT:-}" ] && exit 0
 for _d in /etc/keelscale /var/run/keelscale; do
   [ -L "$$_d" ] && exit 1
-  mkdir -p -m 0700 "$$_d"
-  [ -d "$$_d" ] && [ ! -L "$$_d" ] && chmod 0700 "$$_d"
+  mkdir -p -m 0700 "$$_d" || exit 1
+  [ -d "$$_d" ] && [ ! -L "$$_d" ] && chmod 0700 "$$_d" || exit 1
 done
 if pidof tailscaled >/dev/null 2>&1; then
   exit 0

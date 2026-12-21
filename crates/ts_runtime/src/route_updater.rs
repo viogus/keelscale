@@ -188,18 +188,40 @@ impl Actor for RouteUpdater {
 
 /// Deterministic first-writer-wins ownership of hosted `service_vips` across live tunnel-eligible
 /// peers, never claiming reserved infrastructure IPs or any signed peer's primary address (`RT3 #1`).
-pub(crate) fn compute_vip_owners(
+pub(crate) fn compute_vip_owners_uncached(
     peers: &crate::peer_tracker::PeerDb,
     local_tn: Option<&str>,
 ) -> HashMap<core::net::IpAddr, PeerId> {
-    let mut live: Vec<(PeerId, &ts_control::Node)> = peers
-        .peers()
-        .iter()
-        .filter(|(id, p)| {
-            !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**id)
-        })
-        .map(|(&id, p)| (id, p))
-        .collect();
+    let mut primary_holders: HashMap<core::net::IpAddr, Option<PeerId>> = HashMap::new();
+    let mut record_holder = |ip: core::net::IpAddr, oid: PeerId| {
+        primary_holders
+            .entry(ip)
+            .and_modify(|h| {
+                if *h != Some(oid) {
+                    *h = None;
+                }
+            })
+            .or_insert(Some(oid));
+    };
+    let mut live: Vec<(PeerId, &ts_control::Node)> = Vec::new();
+    for (&id, p) in peers.peers() {
+        if !p.unsigned_peer_api_only {
+            if ts_control::is_valid_self_v4_prefix(p.tailnet_address.ipv4) {
+                record_holder(core::net::IpAddr::V4(p.tailnet_address.ipv4.addr()), id);
+            }
+            if ts_control::is_valid_self_v6_prefix(p.tailnet_address.ipv6) {
+                record_holder(core::net::IpAddr::V6(p.tailnet_address.ipv6.addr()), id);
+            }
+            for a in &p.addresses {
+                if a.prefix_len() == (if a.addr().is_ipv4() { 32 } else { 128 }) {
+                    record_holder(a.addr(), id);
+                }
+            }
+        }
+        if !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(id) {
+            live.push((id, p));
+        }
+    }
     live.sort_by_key(|(_, p)| (!p.in_local_tailnet(local_tn), p.stable_id.0.as_str()));
     let mut out = HashMap::new();
     for (id, p) in live {
@@ -207,24 +229,25 @@ pub(crate) fn compute_vip_owners(
             if ts_control::is_reserved_infra_ip(vip) {
                 continue;
             }
-            let conflicts_primary = peers.peers().iter().any(|(&oid, o)| {
-                oid != id
-                    && !o.unsigned_peer_api_only
-                    && ((ts_control::is_valid_self_v4_prefix(o.tailnet_address.ipv4)
-                        && core::net::IpAddr::V4(o.tailnet_address.ipv4.addr()) == vip)
-                        || (ts_control::is_valid_self_v6_prefix(o.tailnet_address.ipv6)
-                            && core::net::IpAddr::V6(o.tailnet_address.ipv6.addr()) == vip)
-                        || o.addresses.iter().any(|a| {
-                            a.prefix_len() == (if vip.is_ipv4() { 32 } else { 128 })
-                                && a.addr() == vip
-                        }))
-            });
+            let conflicts_primary = primary_holders.get(&vip).is_some_and(|h| *h != Some(id));
             if !conflicts_primary {
                 out.entry(vip).or_insert(id);
             }
         }
     }
     out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compute_vip_owners(
+    peers: &crate::peer_tracker::PeerDb,
+    local_tn: Option<&str>,
+) -> HashMap<core::net::IpAddr, PeerId> {
+    if local_tn == peers.local_tailnet() {
+        peers.vip_owners().clone()
+    } else {
+        compute_vip_owners_uncached(peers, local_tn)
+    }
 }
 
 /// Shared anti-hijacking admission gate for outbound routes, inbound source filter, host TUN
@@ -442,7 +465,7 @@ impl RouteUpdater {
         // which is fail-closed (internet-bound traffic is dropped) but otherwise silent — we warn
         // below so the black-hole is diagnosable in the field.
         let mut exit_node_satisfied = exit_node_selector.is_none() || self_expired_or_unsigned;
-        let vip_owners = compute_vip_owners(&state.peers, local_tn);
+        let vip_owners = state.peers.vip_owners();
 
         for (id, peer) in &owned_peers {
             let span = tracing::trace_span!(
@@ -485,7 +508,7 @@ impl RouteUpdater {
                 if route_is_self {
                     continue;
                 }
-                if !peer_route_allowed(&state.peers, &vip_owners, **id, peer, *route) {
+                if !peer_route_allowed(&state.peers, vip_owners, **id, peer, *route) {
                     continue;
                 }
                 if matches!(route, ipnet::IpNet::V4(_)) && route.prefix_len() <= 1 {
