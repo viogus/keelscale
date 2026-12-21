@@ -303,11 +303,72 @@ impl DaemonExitGuard {
 
     /// Whether the daemon-held `HostNet` currently has active exit-node kill-switch rules.
     pub(crate) fn has_active_killswitch(&self) -> bool {
-        self.host
-            .lock()
-            .ok()
-            .and_then(|mut g| g.as_mut().map(|h| h.has_active_exit_killswitch()))
-            .unwrap_or(false)
+        self.has_active_killswitch_for(false)
+    }
+
+    /// Whether exit-node kill-switch rules are active, probing a fresh `HostNet` when `tun_mode`
+    /// is enabled and the daemon currently holds no guard handle (failing closed `true` on error).
+    pub(crate) fn has_active_killswitch_for(&self, tun_mode: bool) -> bool {
+        let Ok(mut guard) = self.host.lock() else {
+            return tun_mode;
+        };
+        if let Some(host) = guard.as_mut() {
+            return host.has_active_exit_killswitch();
+        }
+        if !tun_mode {
+            return false;
+        }
+        match ts_host_net::host_net() {
+            Ok(mut fresh) => {
+                let active = fresh.has_active_exit_killswitch();
+                if active {
+                    *guard = Some(fresh);
+                }
+                active
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "probing exit-node kill-switch failed; assuming active fail-closed");
+                true
+            }
+        }
+    }
+
+    /// Tear down any daemon-held standby guard and probe kernel state when `tun_mode` is enabled
+    /// and no handle is held (retaining a handle if fail-closed rules survive, returning `true`).
+    pub(crate) fn teardown_and_probe_active(&self, tun_mode: bool) -> bool {
+        let Ok(mut guard) = self.host.lock() else {
+            return tun_mode;
+        };
+        if let Some(mut host) = guard.take() {
+            host.teardown();
+            let active = host.has_active_exit_killswitch();
+            if active {
+                tracing::error!(
+                    "exit-node kill-switch rules remained active after teardown; retaining guard fail-closed"
+                );
+                *guard = Some(host);
+            }
+            return active;
+        }
+        if !tun_mode {
+            return false;
+        }
+        match ts_host_net::host_net() {
+            Ok(mut fresh) => {
+                let active = fresh.has_active_exit_killswitch();
+                if active {
+                    tracing::error!(
+                        "exit-node kill-switch rules remained active after device shutdown; retaining fresh guard fail-closed"
+                    );
+                    *guard = Some(fresh);
+                }
+                active
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "probing exit-node kill-switch after teardown failed; assuming active fail-closed");
+                true
+            }
+        }
     }
 
     /// Hand off ownership of `table 5280` + RPDB rules `5240..5267` to a live `RunningDevice`
@@ -321,17 +382,7 @@ impl DaemonExitGuard {
     /// Tear down any daemon-held standby kill-switch rules and `table 5280` routes, retaining the
     /// handle under lock if fail-closed kernel rules remain active (`[H-14]`).
     pub(crate) fn teardown(&self) {
-        if let Ok(mut guard) = self.host.lock()
-            && let Some(mut host) = guard.take()
-        {
-            host.teardown();
-            if host.has_active_exit_killswitch() {
-                tracing::error!(
-                    "exit-node kill-switch rules remained active after teardown; retaining guard fail-closed"
-                );
-                *guard = Some(host);
-            }
-        }
+        let _ = self.teardown_and_probe_active(false);
     }
 }
 
@@ -364,6 +415,15 @@ impl DaemonExitGuard {
     }
 
     pub(crate) fn has_active_killswitch(&self) -> bool {
+        false
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_active_killswitch_for(&self, _tun_mode: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn teardown_and_probe_active(&self, _tun_mode: bool) -> bool {
         false
     }
 

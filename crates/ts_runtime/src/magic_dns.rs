@@ -552,6 +552,7 @@ fn is_blocked_unrouted_overlay_v4(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OverlayRouteSnapshot {
     pub(crate) recursive: bool,
+    pub(crate) accept_routes: bool,
     pub(crate) exit_node_configured: bool,
     pub(crate) peers_loaded: bool,
     pub(crate) local_subnets_v4: Vec<ipnet::Ipv4Net>,
@@ -615,6 +616,7 @@ impl OverlayRouteSnapshot {
         }
         Self {
             recursive,
+            accept_routes: view.accept_routes,
             exit_node_configured: view.exit_node_configured,
             peers_loaded,
             local_subnets_v4: view.local_subnets_v4.clone(),
@@ -643,6 +645,12 @@ impl OverlayRouteSnapshot {
         if !self.peers_loaded {
             if ts_control::is_tailscale_ip(ip.into())
                 && !ts_control::is_reserved_infra_ip(ip.into())
+            {
+                return true;
+            }
+            if self.accept_routes
+                && (ip.is_private() || ip.is_link_local())
+                && !self.local_subnets_v4.iter().any(|net| net.contains(&ip))
             {
                 return true;
             }
@@ -1729,6 +1737,8 @@ fn collect_tun_fallback_ns_v4(view: &DnsView, self_v4: Option<Ipv4Addr>) -> Vec<
         if let Some(addr) = r.udp_addr()
             && is_valid_upstream_v4(addr, self_v4)
             && let SocketAddr::V4(v4) = addr
+            && !view.is_blocked_unrouted_overlay_v4(*v4.ip(), true)
+            && !view.is_overlay_routed_v4(*v4.ip(), true)
             && !out.contains(v4.ip())
         {
             out.push(*v4.ip());

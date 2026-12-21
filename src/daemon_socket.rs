@@ -65,6 +65,12 @@ pub(crate) fn validate_socket_path(
                 socket_path.display()
             )
         })?;
+    if socket_path.as_os_str().len() >= 98 {
+        return Err(format!(
+            "socket path too long (must be < 98 bytes): {}",
+            socket_path.display()
+        ));
+    }
     Ok((socket_path, parent, file_name))
 }
 
@@ -142,106 +148,10 @@ pub(crate) fn validate_or_create_socket_parent(socket_path: &Path) -> Result<(),
     Ok(())
 }
 
-/// Acquire the per-socket non-blocking exclusive `flock` for `cleanup-net` without ever creating
-/// the socket parent directory (`[H-12]`). Returns `Ok(None)` when the parent directory does not
-/// exist yet.
-pub(crate) fn acquire_cleanup_socket_lock(
-    socket_path: &Path,
-) -> Result<Option<DaemonSocketLock>, String> {
-    let (_socket_path, parent, file_name) = validate_socket_path(socket_path)?;
-    match std::fs::symlink_metadata(parent) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat socket parent {}: {e}", parent.display())),
-        Ok(meta) => {
-            crate::state::check_no_symlink_ancestors(parent)?;
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing symlinked socket parent {}",
-                    parent.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!(
-                    "socket parent {} is not a directory",
-                    parent.display()
-                ));
-            }
-            if crate::state::is_forbidden_shared_state_dir(parent) {
-                return Err(format!(
-                    "refusing shared system directory {} as socket parent",
-                    parent.display()
-                ));
-            }
-            let mode = meta.permissions().mode();
-            if mode & 0o002 != 0 {
-                return Err(format!(
-                    "refusing world-writable socket parent {} (mode {:o})",
-                    parent.display(),
-                    mode & 0o7777
-                ));
-            }
-            // SAFETY: `getegid` has no preconditions and never fails.
-            let egid = unsafe { libc::getegid() };
-            if (mode & 0o020) != 0 && meta.gid() != 0 && meta.gid() != egid {
-                return Err(format!(
-                    "refusing group-writable socket parent {} (mode {:o}, gid {})",
-                    parent.display(),
-                    mode & 0o7777,
-                    meta.gid()
-                ));
-            }
-            let euid = current_euid();
-            if !is_authorized_ipc_uid(meta.uid(), euid) {
-                return Err(format!(
-                    "refusing untrusted socket parent {} owned by uid {} (expected root or uid {})",
-                    parent.display(),
-                    meta.uid(),
-                    euid
-                ));
-            }
-        }
-    }
-    let lock_path = parent.join(format!(".{}.lock", file_name.to_string_lossy()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
-        .map_err(|e| format!("open socket lock {}: {e}", lock_path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("stat socket lock {}: {e}", lock_path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing non-regular socket lock {}",
-            lock_path.display()
-        ));
-    }
-    let euid = current_euid();
-    if !is_authorized_ipc_uid(meta.uid(), euid) {
-        return Err(format!(
-            "refusing socket lock {} owned by untrusted uid {} (expected root or uid {})",
-            lock_path.display(),
-            meta.uid(),
-            euid
-        ));
-    }
-    drop(file.set_permissions(std::fs::Permissions::from_mode(0o600)));
-    // SAFETY: `file` owns an open regular file descriptor; `LOCK_EX | LOCK_NB` never blocks.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == ErrorKind::WouldBlock {
-            return Err(format!(
-                "refusing cleanup-net while keelscaled is active on {}",
-                socket_path.display()
-            ));
-        }
-        return Err(format!("lock socket guard {}: {err}", lock_path.display()));
-    }
-    Ok(Some(DaemonSocketLock(file)))
+/// Acquire the per-socket non-blocking exclusive `flock` for `cleanup-net` by delegating to
+/// [`acquire_socket_lock`] (`[H-12]`).
+pub(crate) fn acquire_cleanup_socket_lock(socket_path: &Path) -> Result<DaemonSocketLock, String> {
+    acquire_socket_lock(socket_path)
 }
 
 /// Acquire the per-socket non-blocking exclusive `flock` (`<parent>/.<socket_name>.lock`) after
@@ -292,9 +202,31 @@ pub(crate) fn acquire_socket_lock(socket_path: &Path) -> Result<DaemonSocketLock
     Ok(DaemonSocketLock(file))
 }
 
-/// Probe Unix socket liveness via `connect(2)`. Only `ConnectionRefused` and `NotFound` prove
-/// the socket is stale or absent; permission/timeout/busy errors return `Unknown` fail-closed.
+/// Probe Unix socket liveness via `symlink_metadata` + `connect(2)`. Refuses symlinks, non-sockets,
+/// and untrusted owners fail-closed before calling `connect`. Only `ConnectionRefused` and
+/// `NotFound` prove the socket is stale or absent; all other errors return `Unknown`.
 pub(crate) fn probe_unix_socket_liveness(socket_path: &Path) -> SocketLiveness {
+    let meta = match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return SocketLiveness::StaleOrAbsent,
+        Err(e) => return SocketLiveness::Unknown(e),
+    };
+    if !meta.file_type().is_socket() {
+        return SocketLiveness::Unknown(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "path is not a Unix domain socket",
+        ));
+    }
+    let euid = current_euid();
+    if !is_authorized_ipc_uid(meta.uid(), euid) {
+        return SocketLiveness::Unknown(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "socket owned by untrusted uid {} (expected root or uid {euid})",
+                meta.uid()
+            ),
+        ));
+    }
     match std::os::unix::net::UnixStream::connect(socket_path) {
         Ok(stream) => {
             drop(stream);

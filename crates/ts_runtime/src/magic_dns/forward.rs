@@ -503,10 +503,11 @@ async fn ask_doh_tun(
         let ip_hops: Vec<TunIpHop> = match &hop.bootstrap {
             DohBootstrap::Ready(hops) => hops.clone(),
             DohBootstrap::Lookup(rt) => {
-                let ips = ts_http_util::doh::lookup_doh_bootstrap_v4(
+                let ips = ts_http_util::doh::lookup_doh_bootstrap_v4_opts(
                     &hop.doh.host,
                     &rt.fallback_ns_v4,
                     !rt.routes.exit_node_configured,
+                    !rt.refuse_private_underlay,
                 )
                 .await;
                 ips.into_iter()

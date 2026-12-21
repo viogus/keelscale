@@ -37,12 +37,15 @@ pub(crate) const MAX_INFLIGHT_SPLICES: usize = 512;
 /// explicit-port path, whose port set is operator-bounded) only the per-port cap applies.
 ///
 /// Loops until the netstack channel closes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tcp_port<D: RealDialer>(
     channel: Channel,
     port: u16,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     global_inflight: Option<Arc<Semaphore>>,
+    port_inflight: Option<Arc<Semaphore>>,
+    per_src_flows: Option<Arc<crate::port_gate::PerSrcFlowLimiter>>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live_flows: Option<Arc<std::sync::atomic::AtomicUsize>>,
     accepted_flows: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -55,7 +58,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
     }
 
     // Bounds concurrent spliced flows on this listener; saturated => drop new flows.
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_SPLICES));
+    let inflight = port_inflight.unwrap_or_else(|| Arc::new(Semaphore::new(MAX_INFLIGHT_SPLICES)));
 
     loop {
         let overlay = listener.accept().await?;
@@ -88,6 +91,20 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
             }
             None => None,
         };
+        let src_guard = match &per_src_flows {
+            Some(lim) => match lim.try_acquire(overlay.remote_addr().ip()) {
+                Some(g) => Some(g),
+                None => {
+                    tracing::warn!(
+                        %port,
+                        peer = %overlay.remote_addr(),
+                        "drop: at max per-source concurrent flows"
+                    );
+                    continue;
+                }
+            },
+            None => None,
+        };
         let routes = routes.borrow().clone();
         let dialer = dialer.clone();
         let accepted_flows = accepted_flows.clone();
@@ -97,6 +114,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
             // `dial_tcp` succeeds (`[M-07]`).
             let _permit = permit;
             let _global = global_permit;
+            let _src_guard = src_guard;
             splice_one(overlay, routes, dialer, accepted_flows, live_flows).await;
         });
     }
@@ -263,7 +281,7 @@ mod tests {
             let d = dialer.clone();
             let g = global.clone();
             tokio::spawn(async move {
-                let _ = run_tcp_port(ch, port, rx, d, Some(g), None, None, None).await;
+                let _ = run_tcp_port(ch, port, rx, d, Some(g), None, None, None, None, None).await;
             });
         }
 

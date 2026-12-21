@@ -12,6 +12,7 @@ use crate::{RouteModification, RoutingTable, iptrie, node};
 pub struct SimpleTable<Node> {
     root: Node,
     size: usize,
+    single_stack: bool,
 }
 
 impl<Node> SimpleTable<Node> {
@@ -30,7 +31,25 @@ where
     pub const EMPTY: Self = SimpleTable {
         root: crate::Node::EMPTY,
         size: 0,
+        single_stack: false,
     };
+
+    /// The empty single-stack table (used internally by `SplitStackTable`).
+    pub(super) const EMPTY_SINGLE_STACK: Self = SimpleTable {
+        root: crate::Node::EMPTY,
+        size: 0,
+        single_stack: true,
+    };
+}
+
+impl<Node: Default> SimpleTable<Node> {
+    pub(super) fn empty_single_stack() -> Self {
+        Self {
+            root: Node::default(),
+            size: 0,
+            single_stack: true,
+        }
+    }
 }
 
 impl<Node> RoutingTable for SimpleTable<Node>
@@ -57,7 +76,12 @@ where
 
     #[inline]
     fn remove(&mut self, prefix: ipnet::IpNet) -> Option<Node::T> {
-        iptrie::remove(&mut self.root, prefix).inspect(|_| {
+        let ret = if self.single_stack {
+            iptrie::remove_single_stack(&mut self.root, prefix)
+        } else {
+            iptrie::remove(&mut self.root, prefix)
+        };
+        ret.inspect(|_| {
             self.size -= 1;
         })
     }
@@ -75,8 +99,8 @@ where
         }
 
         let mut op = Op::Noop;
-
-        let ret = iptrie::modify(&mut self.root, prefix, |val| {
+        let single_stack = self.single_stack;
+        let mut closure = |val: Option<&mut Node::T>| {
             let ret = modify(val);
             op = match &ret {
                 RouteModification::Noop => Op::Noop,
@@ -85,7 +109,13 @@ where
             };
 
             ret
-        });
+        };
+
+        let ret = if single_stack {
+            iptrie::modify_single_stack(&mut self.root, prefix, &mut closure)
+        } else {
+            iptrie::modify(&mut self.root, prefix, &mut closure)
+        };
 
         match (&ret, op) {
             (None, Op::Insert) => {

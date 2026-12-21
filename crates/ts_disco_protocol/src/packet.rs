@@ -212,7 +212,9 @@ impl Packet<Plaintext> {
         receiver: &DiscoPublicKey,
         nonce: [u8; Header::NONCE_LEN],
     ) -> Result<&mut Packet<Encrypted>, Error> {
-        if !ts_keys::is_contributory_x25519_public(&receiver.to_bytes()) {
+        if *receiver == secret.public_key()
+            || !ts_keys::is_contributory_x25519_public(&receiver.to_bytes())
+        {
             return Err(Error::CryptoFailed);
         }
         let bx = crypto_box::SalsaBox::new(&receiver.into(), &secret.into());
@@ -536,7 +538,9 @@ impl Packet<Encrypted> {
         &mut self,
         secret: &DiscoPrivateKey,
     ) -> Result<&mut Packet<Plaintext>, Error> {
-        if !ts_keys::is_contributory_x25519_public(&self.header.sender_pub.to_bytes()) {
+        if self.header.sender_pub == secret.public_key()
+            || !ts_keys::is_contributory_x25519_public(&self.header.sender_pub.to_bytes())
+        {
             return Err(Error::CryptoFailed);
         }
         let bx = crypto_box::SalsaBox::new(&self.header.sender_pub.into(), &secret.into());

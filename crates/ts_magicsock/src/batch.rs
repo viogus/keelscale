@@ -112,6 +112,7 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     local_ip: Option<IpAddr>,
     bound_addr: SocketAddr,
     allow_gso: bool,
+    abort: &std::sync::atomic::AtomicBool,
 ) -> (usize, bool, bool) {
     let dst = crate::sock::canonical_socket_addr(dst);
     let src_ip = crate::pktinfo::can_use_pktinfo(dst, local_ip, bound_addr);
@@ -123,6 +124,9 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     let mut batch_use_gso = true;
     let mut path_gso_disabled = false;
     while sent < pkts.len() {
+        if abort.load(Ordering::Acquire) {
+            return (sent, false, path_gso_disabled);
+        }
         let rest = &pkts[sent..];
         let use_gso = gso_allowed
             && batch_use_gso
@@ -132,6 +136,12 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
             let chunk = &rest[..run_len];
             match sock
                 .async_io(Interest::WRITABLE, || {
+                    if abort.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "only_tcp_443 active",
+                        ));
+                    }
                     sys_linux::send_gso_chunk(sock, chunk, wire_dst, src_ip, gso_size)
                 })
                 .await
@@ -139,6 +149,9 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 Ok(()) => {
                     sent += run_len;
                     continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                    return (sent, false, path_gso_disabled);
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
                     // Disambiguate stale PKTINFO / path-specific EINVAL vs global kernel lack of
@@ -193,6 +206,12 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
         let chunk = &rest[..plain_len];
         match sock
             .async_io(Interest::WRITABLE, || {
+                if abort.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "only_tcp_443 active",
+                    ));
+                }
                 sys_linux::send_to_from_chunk(sock, chunk, wire_dst, src_ip)
             })
             .await
@@ -210,6 +229,9 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 sent += n;
             }
             Ok(_) => return (sent, false, path_gso_disabled),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                return (sent, false, path_gso_disabled);
+            }
             Err(e)
                 if src_ip.is_some() && crate::pktinfo::should_fallback_from_pktinfo_error(&e) =>
             {
@@ -247,6 +269,7 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     _local_ip: Option<IpAddr>,
     _bound_addr: SocketAddr,
     _allow_gso: bool,
+    _abort: &std::sync::atomic::AtomicBool,
 ) -> (usize, bool, bool) {
     (0, false, false)
 }
@@ -382,9 +405,13 @@ pub(crate) async fn send<P: AsRef<[u8]>>(
     sock: &UdpSocket,
     pkts: &[P],
     max_payload: usize,
+    abort: &std::sync::atomic::AtomicBool,
 ) -> usize {
     let mut sent = 0;
     while sent < pkts.len() {
+        if abort.load(Ordering::Acquire) {
+            return sent;
+        }
         let rest = &pkts[sent..pkts.len().min(sent + MAX_BATCH)];
         let valid_len = rest
             .iter()
@@ -395,12 +422,21 @@ pub(crate) async fn send<P: AsRef<[u8]>>(
         }
         let chunk = &rest[..valid_len];
         match sock
-            .async_io(Interest::WRITABLE, || sys::send_batch(sock, chunk))
+            .async_io(Interest::WRITABLE, || {
+                if abort.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "only_tcp_443 active",
+                    ));
+                }
+                sys::send_batch(sock, chunk)
+            })
             .await
         {
             // The kernel may take fewer than offered; continue with the rest.
             Ok(n) if n > 0 => sent += n,
             Ok(_) => return sent,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => return sent,
             Err(e) => {
                 if matches!(
                     e.raw_os_error(),
@@ -559,7 +595,13 @@ mod tests {
         assert_eq!(rx.recv(&mut prime_buf).await.unwrap(), 5);
         let pkts: Vec<Vec<u8>> = (0..150u32).map(|i| i.to_le_bytes().repeat(300)).collect();
         assert_eq!(
-            send(&tx, &pkts, crate::pktinfo::MAX_UDP_PAYLOAD_IPV4).await,
+            send(
+                &tx,
+                &pkts,
+                crate::pktinfo::MAX_UDP_PAYLOAD_IPV4,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await,
             pkts.len()
         );
         let mut buf = [0u8; 2048];
@@ -576,7 +618,13 @@ mod tests {
             b"after".to_vec(),
         ];
         assert_eq!(
-            send(&tx, &mixed, crate::pktinfo::MAX_UDP_PAYLOAD_IPV4).await,
+            send(
+                &tx,
+                &mixed,
+                crate::pktinfo::MAX_UDP_PAYLOAD_IPV4,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await,
             2
         );
         for want in [&b"ok-1"[..], &b"ok-2"[..]] {
@@ -620,6 +668,7 @@ mod linux_tests {
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             bound_addr,
             true,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
         assert_eq!(sent, pkts.len());
@@ -634,8 +683,16 @@ mod linux_tests {
 
         // Unowned source IP defers invalidation to per-packet fallback without killing GSO globally.
         let unowned: IpAddr = "198.51.100.99".parse().unwrap();
-        let (sent2, invalidated2, gso_disabled2) =
-            send_to_from_batch(&tx, &pkts[..4], dst, Some(unowned), bound_addr, true).await;
+        let (sent2, invalidated2, gso_disabled2) = send_to_from_batch(
+            &tx,
+            &pkts[..4],
+            dst,
+            Some(unowned),
+            bound_addr,
+            true,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await;
         assert_eq!(sent2, 0);
         assert!(
             !invalidated2,
@@ -685,6 +742,7 @@ mod linux_tests {
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             bound_addr,
             true,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
         assert_eq!(sent, 41);

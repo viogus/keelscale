@@ -6259,3 +6259,49 @@ fn h12_has_active_exit_killswitch_fails_closed_on_list_rules_error_and_skips_dis
         "has_active_exit_killswitch must fail closed (true) on Netlink list_rules error"
     );
 }
+
+#[test]
+fn post_b654850_has_active_exit_killswitch_ignores_non_exit_subnets_and_detects_slash1_unicast() {
+    let b = FakeBackend::with_iface("keel0", 5);
+    let mut core = LinuxHostNetCore::new(
+        b.clone(),
+        StaticProbe {
+            kernel_v6: false,
+            iface_v6: false,
+        },
+    );
+    // Non-exit subnet route session sets `rules_v4_installed` but must NOT report an exit kill-switch.
+    let subnet_routes = HostRoutes {
+        if_name: "keel0".to_owned(),
+        self_v4: "100.64.0.10/32".parse().unwrap(),
+        routed: vec!["10.20.0.0/24".parse().unwrap()],
+        ..Default::default()
+    };
+    core.apply_routes(&subnet_routes).unwrap();
+    assert!(core.rules_v4_installed);
+    assert!(!core.has_active_exit_killswitch());
+    core.teardown_routes();
+    assert!(!core.has_active_exit_killswitch());
+
+    // Simulate a surviving `/1` unicast route under `5265` with `exit_killswitch_armed == false`.
+    let b2 = FakeBackend::with_iface("keel0", 5);
+    let mut core2 = LinuxHostNetCore::new(
+        b2.clone(),
+        StaticProbe {
+            kernel_v6: false,
+            iface_v6: false,
+        },
+    );
+    {
+        let mut bk = b2.clone();
+        let [_, _, s5265, _, _, _] = ordered_rule_specs(IpFamily::V4);
+        bk.rule_add(&s5265).unwrap();
+        bk.route_replace(
+            KEEL_ROUTE_TABLE_ID,
+            IpPrefix::V4(crate::IPV4_LOW_HALF),
+            RouteAction::Unicast { oif: 5 },
+        )
+        .unwrap();
+    }
+    assert!(core2.has_active_exit_killswitch());
+}

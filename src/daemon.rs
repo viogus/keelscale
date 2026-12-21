@@ -183,8 +183,10 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         match crate::daemon_socket::bind_unix_socket_with_inode(&ctx.args.socket_path) {
             Ok(pair) => pair,
             Err(err) => {
-                ctx.exit_guard.teardown();
-                if !ctx.exit_guard.has_active_killswitch() {
+                if !ctx
+                    .exit_guard
+                    .teardown_and_probe_active(ctx.args.tun_name.is_some())
+                {
                     crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
                 }
                 return Err(err);
@@ -1580,8 +1582,10 @@ async fn start_or_replace_device_with_prefs(
                 ctx.exit_guard.disarm_handoff_to_running_device();
             }
         } else {
-            ctx.exit_guard.teardown();
-            if ctx.exit_guard.has_active_killswitch() {
+            if ctx
+                .exit_guard
+                .teardown_and_probe_active(ctx.args.tun_name.is_some())
+            {
                 if pre_abort_prefs.as_ref().is_some_and(|p| {
                     p.accept_dns
                         && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p)
@@ -2226,7 +2230,7 @@ fn spawn_key_persist_watcher(
 async fn shutdown_device_without_dns_reconcile(
     ctx: &Arc<DaemonCtx>,
     preserve_standby: Option<&PersistedPrefs>,
-) {
+) -> bool {
     let old = {
         let mut guard = ctx.device.write().await;
         guard.take()
@@ -2257,6 +2261,9 @@ async fn shutdown_device_without_dns_reconcile(
         if !clean {
             tracing::warn!("engine shutdown timed out after 5s");
         }
+        clean
+    } else {
+        true
     }
 }
 
@@ -2264,7 +2271,7 @@ async fn shutdown_device_preserving(
     ctx: &Arc<DaemonCtx>,
     preserve_standby: Option<&PersistedPrefs>,
 ) {
-    shutdown_device_without_dns_reconcile(ctx, preserve_standby).await;
+    let _ = shutdown_device_without_dns_reconcile(ctx, preserve_standby).await;
     crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, preserve_standby);
 }
 
@@ -2272,9 +2279,15 @@ async fn teardown_device_and_exit_guard_non_preserving(
     ctx: &Arc<DaemonCtx>,
     fallback_prefs: Option<&PersistedPrefs>,
 ) -> bool {
-    shutdown_device_without_dns_reconcile(ctx, None).await;
-    ctx.exit_guard.teardown();
-    if ctx.exit_guard.has_active_killswitch() {
+    let clean = shutdown_device_without_dns_reconcile(ctx, None).await;
+    let has_exit_fallback = fallback_prefs.is_some_and(|p| {
+        crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()
+    });
+    let active = ctx
+        .exit_guard
+        .teardown_and_probe_active(ctx.args.tun_name.is_some())
+        || (!clean && has_exit_fallback);
+    if active {
         if fallback_prefs.is_some_and(|p| {
             p.accept_dns
                 && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, p).is_some()

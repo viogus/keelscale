@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::{
     BaseIndex,
     iptrie::{insert, util},
@@ -9,11 +11,26 @@ pub fn remove<N>(node: &mut N, prefix: ipnet::IpNet) -> Option<N::T>
 where
     N: StrideOps,
 {
+    remove_with_stack(node, prefix, false)
+}
+
+/// Remove the given `prefix` from a single-stack (pure IPv4 or pure IPv6) trie rooted at `node`.
+pub fn remove_single_stack<N>(node: &mut N, prefix: ipnet::IpNet) -> Option<N::T>
+where
+    N: StrideOps,
+{
+    remove_with_stack(node, prefix, true)
+}
+
+fn remove_with_stack<N>(node: &mut N, prefix: ipnet::IpNet, single_stack: bool) -> Option<N::T>
+where
+    N: StrideOps,
+{
     let prefix = prefix.trunc();
 
     let addr = prefix.addr();
     let octets = util::ip_octets(&addr);
-    let (ret, removal) = remove_inner(node, octets, &prefix);
+    let (ret, removal) = remove_inner(node, octets, &prefix, single_stack);
 
     if let Some(removal) = removal {
         compress_removal_path(node, removal);
@@ -26,6 +43,7 @@ fn remove_inner<Node>(
     mut node: &mut Node,
     octets: &[u8],
     prefix: &ipnet::IpNet,
+    single_stack: bool,
 ) -> (Option<Node::T>, Option<RemovalInfo<Node::T>>)
 where
     Node: StrideOps,
@@ -41,6 +59,7 @@ where
                 octets,
                 depth,
                 prefix.addr().is_ipv4(),
+                single_stack,
                 compression_root_depth,
             );
 
@@ -73,6 +92,7 @@ where
                 octets,
                 depth,
                 prefix.addr().is_ipv4(),
+                single_stack,
                 compression_root_depth,
             );
 
@@ -98,6 +118,7 @@ where
             octets,
             octets.len(),
             prefix.addr().is_ipv4() && octets.len() < 4,
+            single_stack,
             compression_root_depth,
         )
     } else {
@@ -107,10 +128,14 @@ where
     (ret, removal_info)
 }
 
+pub enum RemovalAction<T> {
+    Reinsert { node_prefix: ipnet::IpNet, value: T },
+    PruneEmpty { octets: Vec<u8> },
+}
+
 pub struct RemovalInfo<T> {
-    value: T,
     compression_root_depth: usize,
-    node_prefix: ipnet::IpNet,
+    action: RemovalAction<T>,
 }
 
 pub fn try_remove_last_child<Node>(
@@ -118,6 +143,7 @@ pub fn try_remove_last_child<Node>(
     octets: &[u8],
     depth: usize,
     ipv4: bool,
+    single_stack: bool,
     compression_root_depth: usize,
 ) -> Option<RemovalInfo<Node::T>>
 where
@@ -129,25 +155,35 @@ where
     }
 
     match (node.child_count(), node.prefix_count()) {
+        (0, 0) => Some(RemovalInfo {
+            compression_root_depth,
+            action: RemovalAction::PruneEmpty {
+                octets: octets[..depth].to_vec(),
+            },
+        }),
         (0, 1) => {
             let idx = node.prefix_bitset().first_set().expect("prefix_count == 1");
             let idx = BaseIndex::new(idx as _);
-            if depth == 4 && idx == BaseIndex::new(1) && !ipv4 {
+            if !single_stack && depth <= 4 && idx == BaseIndex::new(1) && !ipv4 {
                 return None;
             }
             let value = node.remove_prefix(idx).expect("first_set prefix exists");
 
             Some(RemovalInfo {
-                value,
-                node_prefix: util::prefix_from_path(octets, depth, ipv4, idx),
                 compression_root_depth,
+                action: RemovalAction::Reinsert {
+                    node_prefix: util::prefix_from_path(octets, depth, ipv4, idx),
+                    value,
+                },
             })
         }
         (1, 0) => {
             let addr = node.child_bitset().first_set().expect("child_count == 1") as u8;
 
-            if let Child::Path(..) = node.get_child(addr).expect("first_set child exists") {
-                return None;
+            match node.get_child(addr).expect("first_set child exists") {
+                Child::Path(..) => return None,
+                Child::Fringe(..) if !single_stack && depth < 4 && !ipv4 => return None,
+                _ => {}
             }
 
             let (prefix, value) = match node.remove_child(addr).expect("first_set child exists") {
@@ -160,9 +196,11 @@ where
             };
 
             Some(RemovalInfo {
-                value,
-                node_prefix: prefix,
                 compression_root_depth,
+                action: RemovalAction::Reinsert {
+                    node_prefix: prefix,
+                    value,
+                },
             })
         }
         _ => None,
@@ -173,34 +211,15 @@ pub fn compress_removal_path<Node>(root: &mut Node, info: RemovalInfo<Node::T>)
 where
     Node: StrideOps,
 {
-    // a compression event triggered by a deletion always occurs when the
-    // tree has the following form (post-deletion):
-    //
-    //    ROOT -- .. -- COMPRESSION_ROOT -- DELETE -- .. -- DELETE -> IMMEDIATE
-    //
-    // where all the nodes shown other than IMMEDIATE are path nodes. on
-    // deletion, IMMEDIATE will move up to be an immediate child (leaf, fringe,
-    // or prefix) at COMPRESSION_ROOT:
-    //
-    //    ROOT -- .. -- COMPRESSION_ROOT -> IMMEDIATE
-    //
-    // to be compressed, the >0 DELETE nodes must all have exactly one child and
-    // zero prefixes. the COMPRESSION_ROOT must have any number more than this:
-    // any node where $NCHILD + $NPREFIX > 1 is a candidate compression root
-    // (and NOT a DELETE node).
-    //
-    // we can observe these properties as we're descending the tree in remove() and
-    // simply track the depth at which the most recent COMPRESSION_ROOT we've
-    // seen occurred. after we remove the target prefix, if the current node has
-    // exactly one immediate child (and no prefixes), we also delete that child and
-    // return it as part of the RemovalInfo. now the whole DELETE node-string can be
-    // deleted from COMPRESSION_ROOT in one shot and the value we returned
-    // reinserted there as a leaf.
-
     let mut compression_root = root;
-    let addr = info.node_prefix.addr();
-
-    let octets = util::ip_octets(&addr);
+    let octets_owned;
+    let octets: &[u8] = match &info.action {
+        RemovalAction::Reinsert { node_prefix, .. } => {
+            octets_owned = util::ip_octets(&node_prefix.addr()).to_vec();
+            &octets_owned
+        }
+        RemovalAction::PruneEmpty { octets } => octets.as_slice(),
+    };
 
     for &octet in &octets[..info.compression_root_depth] {
         let root = compression_root
@@ -215,10 +234,12 @@ where
     let removed = compression_root.remove_child(addr);
     assert!(removed.is_some());
 
-    insert::insert_inner(
-        compression_root,
-        info.node_prefix,
-        info.value,
-        info.compression_root_depth,
-    );
+    if let RemovalAction::Reinsert { node_prefix, value } = info.action {
+        insert::insert_inner(
+            compression_root,
+            node_prefix,
+            value,
+            info.compression_root_depth,
+        );
+    }
 }

@@ -195,10 +195,16 @@ impl NetmapCache {
     /// The one write path both cache entries take, so the netmap and the Tailnet-Lock chain get the
     /// same directory vetting, the same freshly-created `0600` file, and the same torn-write-proof
     /// rename. Anything the vetting refuses is an error the caller logs and carries on without.
-    async fn store_entry(&self, name: &str, tmp_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    async fn store_entry(&self, name: &str, _tmp_name: &str, bytes: &[u8]) -> std::io::Result<()> {
         create_dir_private(&self.dir).await?;
 
-        let tmp = self.dir.join(tmp_name);
+        let unique_id = {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        };
+        let unique_tmp = format!(".{name}.tmp.{}.{unique_id}", std::process::id());
+        let tmp = self.dir.join(unique_tmp);
         if let Err(e) = write_private(&tmp, bytes).await {
             drop(tokio::fs::remove_file(&tmp).await);
             return Err(e);
@@ -209,7 +215,10 @@ impl NetmapCache {
         }
         #[cfg(unix)]
         {
-            if let Ok(dir_file) = tokio::fs::File::open(&self.dir).await {
+            let mut dir_opts = tokio::fs::OpenOptions::new();
+            dir_opts.read(true);
+            dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            if let Ok(dir_file) = dir_opts.open(&self.dir).await {
                 drop(dir_file.sync_all().await);
             }
         }
@@ -243,8 +252,13 @@ impl NetmapCache {
 
     /// Read the cache entry `name`, or `None` when it is absent or fails the vetting below.
     async fn load_entry(&self, name: &str) -> Option<Vec<u8>> {
+        let max_bytes = if name == MAX_CONTROL_TIME_FILE {
+            MAX_WATERMARK_FILE_BYTES
+        } else {
+            MAX_CACHE_FILE_BYTES
+        };
         let path = self.dir.join(name);
-        match self.read_cached(&path).await {
+        match self.read_cached(&path, max_bytes).await {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -261,10 +275,10 @@ impl NetmapCache {
     /// and a replayed netmap installs peers, a DERP map, a DNS configuration and a packet filter.
     /// That is the whole cold-start state of the node, so this path fails closed on anything it
     /// cannot vouch for.
-    async fn read_cached(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+    async fn read_cached(&self, path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
         let dir = tokio::fs::symlink_metadata(&self.dir).await?;
         ensure_private(&self.dir, &dir, Entry::Dir)?;
-        read_private(path).await
+        read_private(path, max_bytes).await
     }
 
     /// Remove the cached netmap, if any. Errors are logged, never propagated: the cache is being
@@ -321,14 +335,12 @@ impl NetmapCache {
         let text = core::str::from_utf8(&bytes).ok()?.trim();
         let unix = text.parse::<i64>().ok()?;
         let dt = chrono::DateTime::from_timestamp(unix, 0)?;
-        let year = chrono::Datelike::year(&dt);
-        ((1970..=9999).contains(&year) && dt >= crate::flag_expired_peers_epoch()).then_some(dt)
+        is_sane_watermark(dt).then_some(dt)
     }
 
     /// Persist a monotonically advancing `ControlTime` watermark (`[H-02]`, `[M-01]`).
     pub async fn store_max_control_time(&self, ct: chrono::DateTime<chrono::Utc>) {
-        let year = chrono::Datelike::year(&ct);
-        if !(1970..=9999).contains(&year) || ct < crate::flag_expired_peers_epoch() {
+        if !is_sane_watermark(ct) {
             return;
         }
         static WATERMARK_STORE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
@@ -337,23 +349,37 @@ impl NetmapCache {
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
             .await;
+        if let Err(e) = create_dir_private(&self.dir).await {
+            tracing::warn!(error = %e, "creating netmap cache dir for ControlTime watermark");
+            return;
+        }
+        #[cfg(unix)]
+        let _flock_guard = {
+            let lock_path = self.dir.join(".max_control_time.lock");
+            match tokio::task::spawn_blocking(move || acquire_watermark_flock(&lock_path)).await {
+                Ok(Ok(f)) => Some(f),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "locking monotonic ControlTime watermark");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "joining monotonic ControlTime watermark lock task");
+                    return;
+                }
+            }
+        };
         if let Some(prev) = self.load_max_control_time().await
             && ct <= prev
         {
             return;
         }
         let body = format!("{}\n", ct.timestamp());
-        let unique_id = {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
-            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-        };
-        let unique_tmp = format!(
-            "{MAX_CONTROL_TIME_TMP_FILE}.{}.{unique_id}",
-            std::process::id()
-        );
         if let Err(e) = self
-            .store_entry(MAX_CONTROL_TIME_FILE, &unique_tmp, body.as_bytes())
+            .store_entry(
+                MAX_CONTROL_TIME_FILE,
+                MAX_CONTROL_TIME_TMP_FILE,
+                body.as_bytes(),
+            )
             .await
         {
             tracing::warn!(error = %e, "persisting monotonic ControlTime watermark");
@@ -494,21 +520,71 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `O_NOFOLLOW` so a symlink at the cache path is an error rather than a redirect, and the vetting
 /// runs on the *open handle* (`fstat`) rather than on the path, so what is checked is exactly what
 /// is then read.
-async fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
+const MAX_CACHE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WATERMARK_FILE_BYTES: usize = 128;
+
+fn is_sane_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
+    let year = chrono::Datelike::year(&dt);
+    let epoch = crate::flag_expired_peers_epoch();
+    if !(1970..=9999).contains(&year) || dt < epoch {
+        return false;
+    }
+    let local_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| {
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            chrono::DateTime::<chrono::Utc>::from_timestamp(secs, d.subsec_nanos())
+        })
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+    if local_now >= epoch + chrono::TimeDelta::days(365) {
+        dt <= local_now + chrono::TimeDelta::days(30)
+    } else {
+        year <= 2100
+    }
+}
+
+#[cfg(unix)]
+fn acquire_watermark_flock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure_private(path, &file.metadata()?, Entry::File)?;
+    // SAFETY: `file.as_raw_fd()` is a valid open descriptor held alive for the lock lifetime.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+async fn read_private(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
 
     let mut opts = tokio::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
 
-    let mut file = opts.open(path).await?;
+    let file = opts.open(path).await?;
     ensure_private(path, &file.metadata().await?, Entry::File)?;
 
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).await?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > max_bytes {
+        return Err(refused(path, "exceeds size limit"));
+    }
     Ok(bytes)
 }
 
@@ -546,8 +622,14 @@ fn ensure_private(path: &Path, meta: &std::fs::Metadata, kind: Entry) -> std::io
         if meta.uid() != euid {
             return Err(refused(path, "owned by another user"));
         }
-        if meta.mode() & 0o077 != 0 {
-            return Err(refused(path, "readable or writable by other users"));
+        if meta.mode() & 0o7077 != 0 {
+            return Err(refused(
+                path,
+                "readable, writable, or special-mode by other users",
+            ));
+        }
+        if matches!(kind, Entry::File) && meta.nlink() > 1 {
+            return Err(refused(path, "has multiple hard links"));
         }
     }
 
@@ -1152,5 +1234,48 @@ mod tests {
             NODE_ATTR_CACHE_NETWORK_MAPS,
             NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS
         ])));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_b654850_watermark_sanity_size_cap_and_concurrent_flock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch_dir("wm-flock");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let cache = cache_at(&dir);
+        let t1 = now + chrono::TimeDelta::seconds(10);
+        let t2 = now + chrono::TimeDelta::seconds(30);
+        let ((), ()) = tokio::join!(
+            cache.store_max_control_time(t2),
+            cache.store_max_control_time(t1),
+        );
+        assert!(cache.load_max_control_time().await.unwrap() >= t2);
+
+        // Oversized cache file (> 16 MiB) is ignored safely by `read_private`.
+        let big = dir.join(NETMAP_CACHE_FILE);
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&big)
+            .unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        f.set_len((MAX_CACHE_FILE_BYTES + 1) as u64).unwrap();
+        drop(f);
+        assert!(cache.load_state_update().await.is_none());
+
+        // Far-future post-epoch watermark (> local + 30d) is rejected on store.
+        let bogus = chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(!is_sane_watermark(bogus));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

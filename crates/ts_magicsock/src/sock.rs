@@ -33,6 +33,7 @@ mod io;
 mod path_diag;
 mod relay_alloc;
 mod relay_disco;
+mod replay;
 
 pub(crate) use self::bind::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers};
 pub use self::{
@@ -355,6 +356,7 @@ pub struct MagicSock {
     udp_pre_aead_known_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
+    udp_pre_aead_sender_buckets: Mutex<Box<[(u64, Instant); 256]>>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
     /// Per-sender post-AEAD UDP/Geneve disco token buckets (`[D-H01]`).
@@ -508,6 +510,7 @@ impl MagicSock {
             udp_pre_aead_known_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
+            udp_pre_aead_sender_buckets: Mutex::new(Box::new([(2_048_000, now_init); 256])),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),
             derp_uncached_dh_buckets: Mutex::default(),
@@ -793,7 +796,16 @@ impl MagicSock {
     /// Idempotent; a real change is logged once at `info` because it takes the whole node off the
     /// direct datapath and onto DERP, which an operator reading latency numbers needs to see.
     pub fn set_only_tcp_443(&self, on: bool) {
-        if self.only_tcp_443.swap(on, Ordering::Release) != on {
+        let changed = {
+            let guard = lock(&self.relay_server);
+            let changed = self.only_tcp_443.swap(on, Ordering::Release) != on;
+            let cur = self.only_tcp_443();
+            if let Some(srv) = guard.as_ref() {
+                srv.set_only_tcp_443(cur);
+            }
+            changed
+        };
+        if changed {
             tracing::info!(
                 only_tcp_443 = on,
                 "control changed TCP-443-only mode; UDP sends from the underlay socket are \
@@ -801,14 +813,8 @@ impl MagicSock {
             );
             self.path_confirmed_notify.notify_one();
         }
-        if on {
+        if self.only_tcp_443() {
             self.clear_udp_state_for_only_tcp_443();
-        }
-        {
-            let guard = lock(&self.relay_server);
-            if let Some(srv) = guard.as_ref() {
-                srv.set_only_tcp_443(on);
-            }
         }
     }
 
@@ -1539,27 +1545,9 @@ impl MagicSock {
             crate::path::LearnedCandidates { accepted, evicted },
             live_other_claims,
             other_holders,
-            peer_had_cmm,
-            other_cmm_claims,
         ) = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
-            let mut peer_had_cmm = std::collections::HashSet::new();
-            let mut other_cmm_claims = std::collections::HashSet::new();
-            for &ep in &eps {
-                let canon = canonical_socket_addr(ep);
-                if paths
-                    .get(&peer)
-                    .is_some_and(|pp| pp.has_call_me_maybe_candidate(canon))
-                {
-                    peer_had_cmm.insert(canon);
-                }
-                for (&other, pp) in paths.iter() {
-                    if other != peer && pp.has_call_me_maybe_candidate(canon) {
-                        other_cmm_claims.insert(canon);
-                    }
-                }
-            }
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
                 .add_inbound_ping_candidates_at(eps, now);
@@ -1579,13 +1567,7 @@ impl MagicSock {
                     }
                 }
             }
-            (
-                learned,
-                other_claims,
-                holders,
-                peer_had_cmm,
-                other_cmm_claims,
-            )
+            (learned, other_claims, holders)
         };
 
         tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
@@ -1614,20 +1596,11 @@ impl MagicSock {
                         "ignoring learned candidate claimed by another peer"
                     );
                 }
-                Some(existing)
-                    if other_holders.contains(&(*ep, *existing))
-                        && !(peer_had_cmm.contains(ep) && !other_cmm_claims.contains(ep)) =>
-                {
+                Some(existing) if other_holders.contains(&(*ep, *existing)) => {
                     tracing::debug!(
                         %ep,
                         existing = %existing,
                         "refusing unconfirmed InboundPing overwrite of live peer attribution"
-                    );
-                }
-                None if other_cmm_claims.contains(ep) && !peer_had_cmm.contains(ep) => {
-                    tracing::debug!(
-                        %ep,
-                        "refusing unconfirmed InboundPing claim over another peer's CallMeMaybe address"
                     );
                 }
                 _ => {
@@ -1929,7 +1902,7 @@ impl MagicSock {
                             stale_addrs
                                 .iter()
                                 .copied()
-                                .filter(|&a| pp.has_candidate(a))
+                                .filter(|&a| pp.has_verified_or_netmap_candidate(a))
                                 .collect()
                         })
                         .unwrap_or_default()
@@ -2284,7 +2257,7 @@ impl MagicSock {
         timeout: Duration,
     ) -> Result<Option<(SocketAddr, Duration)>, Error> {
         let now = Instant::now();
-        if !self.path_policy().allows_direct() {
+        if !self.path_policy().allows_direct() || self.only_tcp_443() {
             self.note_peer_activity(peer, now);
             return Ok(None);
         }

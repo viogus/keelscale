@@ -23,14 +23,72 @@
 //! Note that a peer with no expiry at all — `node_key_expiry` is `None`, Go's zero `KeyExpiry`,
 //! which is what a tagged node carries — is never expired, however far the clock moves.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use core::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use ts_derp::RegionId;
 use ts_keys::NodePublicKey;
 
 use crate::{Node, node::StableId};
+
+/// Read a continuous monotonic boot clock that includes OS suspend/sleep time when supported by
+/// the kernel (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on Darwin/FreeBSD) so expiry tracking
+/// advances across sleep without double-counting NTP wall-clock steps (`[M-07]`).
+#[must_use]
+pub fn monotonic_boottime() -> Option<std::time::Duration> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    {
+        #[cfg(target_os = "linux")]
+        let clock_id = libc::CLOCK_BOOTTIME;
+        #[cfg(not(target_os = "linux"))]
+        let clock_id = libc::CLOCK_MONOTONIC;
+
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid writable `timespec` pointer for `clock_gettime`.
+        let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            let secs = u64::try_from(ts.tv_sec).ok()?;
+            let nanos = u32::try_from(ts.tv_nsec).ok()?;
+            return Some(std::time::Duration::new(secs, nanos));
+        }
+        None
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        None
+    }
+}
+
+fn elapsed_with_boottime(
+    mono_now: std::time::Instant,
+    sample_mono: std::time::Instant,
+    boot_now: Option<std::time::Duration>,
+    sample_boot: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let mono_d = mono_now.saturating_duration_since(sample_mono);
+    match (boot_now, sample_boot) {
+        (Some(bn), Some(sb)) => mono_d.max(bn.saturating_sub(sb)),
+        _ => mono_d,
+    }
+}
 
 /// The hardcoded epoch a delta-adjusted "now" must not precede — Go `flagExpiredPeersEpoch`
 /// (`ipn/ipnlocal/expiry.go`), the approximate time upstream wrote that code (2023-01-10).
@@ -101,7 +159,22 @@ struct PristinePeer {
     expired_at_expiry: Option<DateTime<Utc>>,
     /// Whether control explicitly asserted `expired == true` for this memoized key (`[H-01]`).
     wire_expired: bool,
+    /// Original 32-byte canonical X25519 key when latched as wire-expired so eviction pinning
+    /// works even though `node_key` stores the `bad01...` broken form (`[H-02]`).
+    wire_key_canon: Option<[u8; 32]>,
 }
+
+type ControlTimeSample = (
+    DateTime<Utc>,
+    DateTime<Utc>,
+    std::time::Instant,
+    Option<std::time::Duration>,
+);
+type ControlTimeOrigin = (
+    DateTime<Utc>,
+    std::time::Instant,
+    Option<std::time::Duration>,
+);
 
 /// Tracks expired peers and the local-to-control clock delta, and mutates peers to reflect expiry.
 ///
@@ -126,10 +199,14 @@ pub struct ExpiryManager {
     /// that differs by more than [`MIN_CLOCK_DELTA_SECS`].
     clock_delta: TimeDelta,
 
-    /// Highest accepted `(control_time, local_now, mono_now)` anchor used to reject large backward
-    /// jumps (`[H-02]`, `[H-03]`) using monotonic elapsed time so wall-clock NTP jumps cannot skew
-    /// or rewind expiry checks.
-    control_time_anchor: Option<(DateTime<Utc>, DateTime<Utc>, std::time::Instant)>,
+    /// Highest accepted `(control_time, local_now, mono_now, boot_now)` anchor used to reject large
+    /// backward jumps (`[H-02]`, `[H-03]`, `[M-07]`) using monotonic/boottime elapsed time so
+    /// wall-clock NTP jumps cannot skew or rewind expiry checks while suspend still advances.
+    control_time_anchor: Option<ControlTimeSample>,
+
+    /// First accepted pre-NTP `(control_time, mono_now, boot_now)` origin so repeated `+24h`
+    /// frames cannot ratchet `control_time_anchor` forward (`[H-01]`).
+    pre_ntp_origin: Option<ControlTimeOrigin>,
 
     /// Most recently accepted `(local_now, mono_now)` pair used to floor `local_now` monotonically
     /// regardless of uptime or whether `control_time_anchor` advanced (`[M-01]`).
@@ -137,32 +214,46 @@ pub struct ExpiryManager {
 
     /// Optional minimum `control_time` watermark (e.g., persisted from prior runs) below which
     /// `ControlTime` updates are rejected and `control_now` cannot fall (`[M-02]`, `[H-01]`, `[H-03]`).
-    min_control_time_floor: Option<(DateTime<Utc>, std::time::Instant)>,
+    min_control_time_floor: Option<ControlTimeOrigin>,
 
     /// Static raw lower bound of persisted/configured `ControlTime` watermarks (never decremented
     /// by `MAX_BACKWARD_SKEW_SECS`, `[H-03]`).
     min_control_time_raw_floor: Option<DateTime<Utc>>,
 
-    /// Bounded key-level latch of canonical broken keys observed with wire `expired == true`,
-    /// preventing resurrection across `StableId` rotation or `previously_expired` pruning (`[H-02]`).
-    wire_expired_keys: std::collections::BTreeSet<NodePublicKey>,
-    wire_expired_order: std::collections::VecDeque<NodePublicKey>,
+    /// Full 32-byte canonical X25519 keys latched as wire-expired (`[H-02]`), avoiding the
+    /// 48-bit truncation collision of `canonical_broken` and exceeding `MAX_NETMAP_PEERS`.
+    wire_expired_keys: HashSet<[u8; 32]>,
+    wire_expired_order: VecDeque<[u8; 32]>,
+
+    /// Broken (`bad01...`) representations matched strictly on non-wire (`!is_wire_node`)
+    /// re-evaluations of already-sanitized peers (`[H-02]`).
+    wire_expired_broken: HashSet<NodePublicKey>,
+    wire_expired_broken_order: VecDeque<NodePublicKey>,
+
+    /// Full 32-byte canonical X25519 keys latched as locally expired with their highest
+    /// `expired_at_expiry` floor, surviving `StableId` rotation, key-bounce, and `retain_peers`
+    /// (`[H-02]`).
+    local_expired_keys: HashMap<[u8; 32], Option<DateTime<Utc>>>,
+    local_expired_order: VecDeque<[u8; 32]>,
 
     /// Highest accepted `ControlTime` observed by `on_control_time_at`, kept separate from
     /// `min_control_time_floor` so forward skew corrections still work (`[H-01]`).
     max_accepted_ct: Option<DateTime<Utc>>,
 
-    /// Most recently accepted `(control_time, sample_local, sample_mono)` sample so forward NTP
-    /// wall-clock jumps never double-count positive `clock_delta` (`[H-03]`).
-    last_accepted_sample: Option<(DateTime<Utc>, DateTime<Utc>, std::time::Instant)>,
+    /// Most recently accepted `(control_time, sample_local, sample_mono, sample_boot)` sample so
+    /// forward NTP wall-clock jumps never double-count positive `clock_delta` while suspend still
+    /// advances via boottime (`[H-03]`, `[M-07]`).
+    last_accepted_sample: Option<ControlTimeSample>,
 }
 
-const MAX_WIRE_EXPIRED_KEYS: usize = 4_096;
+const MAX_LATCHED_EXPIRED_KEYS: usize = 36_864;
+
+fn canonical_bytes(key: NodePublicKey) -> [u8; 32] {
+    ts_keys::canonicalize_x25519_public(key.to_bytes())
+}
 
 fn canonical_broken(key: NodePublicKey) -> NodePublicKey {
-    ts_keys::node_public_with_bad_old_prefix(NodePublicKey::from(
-        ts_keys::canonicalize_x25519_public(key.to_bytes()),
-    ))
+    ts_keys::node_public_with_bad_old_prefix(NodePublicKey::from(canonical_bytes(key)))
 }
 
 impl ExpiryManager {
@@ -172,20 +263,103 @@ impl ExpiryManager {
         Self::default()
     }
 
-    fn latch_wire_expired_broken_key(&mut self, broken_key: NodePublicKey) {
-        if self.wire_expired_keys.insert(broken_key) {
-            self.wire_expired_order.push_back(broken_key);
-            while self.wire_expired_order.len() > MAX_WIRE_EXPIRED_KEYS {
-                if let Some(evicted) = self.wire_expired_order.pop_front() {
-                    self.wire_expired_keys.remove(&evicted);
+    fn latch_wire_expired_key(&mut self, key: NodePublicKey) {
+        let canon = canonical_bytes(key);
+        if self.wire_expired_keys.insert(canon) {
+            self.wire_expired_order.push_back(canon);
+            if self.wire_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                let pinned: HashSet<[u8; 32]> = self
+                    .previously_expired
+                    .values()
+                    .map(|m| {
+                        m.wire_key_canon
+                            .unwrap_or_else(|| canonical_bytes(m.node_key))
+                    })
+                    .collect();
+                let mut attempts = 0usize;
+                let max_attempts = self.wire_expired_order.len();
+                while self.wire_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS
+                    && attempts < max_attempts
+                {
+                    if let Some(cand) = self.wire_expired_order.pop_front() {
+                        if pinned.contains(&cand) {
+                            self.wire_expired_order.push_back(cand);
+                            attempts += 1;
+                        } else {
+                            self.wire_expired_keys.remove(&cand);
+                            break;
+                        }
+                    }
+                }
+                while self.wire_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                    if let Some(evicted) = self.wire_expired_order.pop_front() {
+                        self.wire_expired_keys.remove(&evicted);
+                    }
+                }
+            }
+        }
+        let broken = canonical_broken(key);
+        if self.wire_expired_broken.insert(broken) {
+            self.wire_expired_broken_order.push_back(broken);
+            while self.wire_expired_broken_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                if let Some(evicted) = self.wire_expired_broken_order.pop_front() {
+                    self.wire_expired_broken.remove(&evicted);
                 }
             }
         }
     }
 
-    fn floored_watermark_at(&self, mono_now: std::time::Instant) -> Option<DateTime<Utc>> {
-        let (floor, floor_mono) = self.min_control_time_floor?;
-        let elapsed_secs = mono_now.saturating_duration_since(floor_mono).as_secs();
+    fn latch_local_expired_key(&mut self, canon: [u8; 32], expiry: Option<DateTime<Utc>>) {
+        match self.local_expired_keys.entry(canon) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let merged = match (*occ.get(), expiry) {
+                    (Some(old_exp), Some(new_exp)) => Some(old_exp.max(new_exp)),
+                    (old_exp, new_exp) => old_exp.or(new_exp),
+                };
+                occ.insert(merged);
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(expiry);
+                self.local_expired_order.push_back(canon);
+                if self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                    let pinned: HashSet<[u8; 32]> = self
+                        .previously_expired
+                        .values()
+                        .map(|m| canonical_bytes(m.node_key))
+                        .collect();
+                    let mut attempts = 0usize;
+                    let max_attempts = self.local_expired_order.len();
+                    while self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS
+                        && attempts < max_attempts
+                    {
+                        if let Some(cand) = self.local_expired_order.pop_front() {
+                            if pinned.contains(&cand) {
+                                self.local_expired_order.push_back(cand);
+                                attempts += 1;
+                            } else {
+                                self.local_expired_keys.remove(&cand);
+                                break;
+                            }
+                        }
+                    }
+                    while self.local_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
+                        if let Some(evicted) = self.local_expired_order.pop_front() {
+                            self.local_expired_keys.remove(&evicted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn floored_watermark_at(
+        &self,
+        mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
+    ) -> Option<DateTime<Utc>> {
+        let (floor, floor_mono, floor_boot) = self.min_control_time_floor?;
+        let elapsed_secs =
+            elapsed_with_boottime(mono_now, floor_mono, boot_now, floor_boot).as_secs();
         Some(
             floor
                 .checked_add_signed(TimeDelta::seconds(
@@ -195,12 +369,22 @@ impl ExpiryManager {
         )
     }
 
+    #[cfg(test)]
     fn effective_min_floor_at(
         &self,
         mono_now: std::time::Instant,
         anchored: bool,
     ) -> Option<DateTime<Utc>> {
-        let wm = self.floored_watermark_at(mono_now);
+        self.effective_min_floor_with_boottime(mono_now, None, anchored)
+    }
+
+    fn effective_min_floor_with_boottime(
+        &self,
+        mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
+        anchored: bool,
+    ) -> Option<DateTime<Utc>> {
+        let wm = self.floored_watermark_at(mono_now, boot_now);
         if !anchored {
             return match (wm, self.min_control_time_raw_floor) {
                 (Some(a), Some(b)) => Some(a.max(b)),
@@ -220,7 +404,11 @@ impl ExpiryManager {
     /// Install a monotonic lower-bound watermark below which `ControlTime` cannot rewind
     /// (`[M-02]`, `[H-01]`, `[H-02]`, `[H-03]`).
     pub fn set_min_control_time_floor(&mut self, floor: DateTime<Utc>) {
-        self.set_min_control_time_floor_at(floor, std::time::Instant::now());
+        self.set_min_control_time_floor_with_boottime(
+            floor,
+            std::time::Instant::now(),
+            monotonic_boottime(),
+        );
     }
 
     /// Time-injectable variant of [`set_min_control_time_floor`](Self::set_min_control_time_floor).
@@ -228,6 +416,16 @@ impl ExpiryManager {
         &mut self,
         floor: DateTime<Utc>,
         mono_now: std::time::Instant,
+    ) {
+        self.set_min_control_time_floor_with_boottime(floor, mono_now, None);
+    }
+
+    /// Boottime-injectable variant of [`set_min_control_time_floor`](Self::set_min_control_time_floor).
+    pub fn set_min_control_time_floor_with_boottime(
+        &mut self,
+        floor: DateTime<Utc>,
+        mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
     ) {
         let year = chrono::Datelike::year(&floor);
         if !(1970..=9999).contains(&year) || floor < flag_expired_peers_epoch() {
@@ -238,10 +436,10 @@ impl ExpiryManager {
                 .map_or(floor, |prev| prev.max(floor)),
         );
         if self
-            .floored_watermark_at(mono_now)
+            .floored_watermark_at(mono_now, boot_now)
             .is_none_or(|cur| floor > cur)
         {
-            self.min_control_time_floor = Some((floor, mono_now));
+            self.min_control_time_floor = Some((floor, mono_now, boot_now));
         }
     }
 
@@ -250,7 +448,11 @@ impl ExpiryManager {
     pub fn max_accepted_control_time(&self) -> Option<DateTime<Utc>> {
         match (
             self.max_accepted_ct,
-            self.effective_min_floor_at(std::time::Instant::now(), false),
+            self.effective_min_floor_with_boottime(
+                std::time::Instant::now(),
+                monotonic_boottime(),
+                false,
+            ),
         ) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -285,7 +487,12 @@ impl ExpiryManager {
         control_time: DateTime<Utc>,
         local_now: DateTime<Utc>,
     ) -> TimeDelta {
-        self.on_control_time_at(control_time, local_now, std::time::Instant::now())
+        self.on_control_time_with_boottime(
+            control_time,
+            local_now,
+            std::time::Instant::now(),
+            monotonic_boottime(),
+        )
     }
 
     /// Time-injectable variant of [`on_control_time`](Self::on_control_time) (`[H-02]`).
@@ -295,9 +502,17 @@ impl ExpiryManager {
         local_now: DateTime<Utc>,
         mono_now: std::time::Instant,
     ) -> TimeDelta {
-        // Reject pathological / attacker-crafted out-of-RFC3339-range timestamps (e.g.
-        // `+262142-12-31`, `DateTime::MAX_UTC`) so a subsequent `local_now + clock_delta` can
-        // never overflow `DateTime<Utc>`.
+        self.on_control_time_with_boottime(control_time, local_now, mono_now, None)
+    }
+
+    /// Boottime-injectable variant of [`on_control_time`](Self::on_control_time) (`[H-01]`, `[M-07]`).
+    pub fn on_control_time_with_boottime(
+        &mut self,
+        control_time: DateTime<Utc>,
+        local_now: DateTime<Utc>,
+        mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
+    ) -> TimeDelta {
         let year = chrono::Datelike::year(&control_time);
         if !(1970..=9999).contains(&year) || control_time < flag_expired_peers_epoch() {
             tracing::warn!(
@@ -306,10 +521,7 @@ impl ExpiryManager {
             );
             return self.clock_delta;
         }
-        // Unconditionally enforce `min_control_time_floor` on EVERY update (not only when
-        // `control_time_anchor.is_none()`) so a two-packet sequence cannot bypass the persisted
-        // watermark via `is_correction_to_local` (`[H-02]`).
-        if let Some(floor) = self.effective_min_floor_at(mono_now, true)
+        if let Some(floor) = self.effective_min_floor_with_boottime(mono_now, boot_now, true)
             && control_time < floor
         {
             tracing::warn!(
@@ -320,8 +532,57 @@ impl ExpiryManager {
             return self.clock_delta;
         }
         let eff_local = self.effective_local_now_at(local_now, mono_now);
+        let epoch_plus_year = flag_expired_peers_epoch() + TimeDelta::days(365);
+        if eff_local >= epoch_plus_year {
+            self.pre_ntp_origin = None;
+            if control_time > eff_local + TimeDelta::days(30) {
+                tracing::warn!(
+                    %control_time,
+                    %eff_local,
+                    "ignoring far-future MapResponse.ControlTime"
+                );
+                return self.clock_delta;
+            }
+        } else {
+            if year > 2100 {
+                tracing::warn!(
+                    %control_time,
+                    "ignoring far-future pre-NTP MapResponse.ControlTime"
+                );
+                return self.clock_delta;
+            }
+            if self.control_time_anchor.is_none()
+                && let Some(floor) =
+                    self.effective_min_floor_with_boottime(mono_now, boot_now, false)
+                && control_time > floor + TimeDelta::days(30)
+            {
+                tracing::warn!(
+                    %control_time,
+                    %floor,
+                    "ignoring extreme forward initial pre-NTP MapResponse.ControlTime"
+                );
+                return self.clock_delta;
+            }
+            if let Some((orig_ct, orig_mono, orig_boot)) = self.pre_ntp_origin {
+                let orig_elapsed = TimeDelta::from_std(elapsed_with_boottime(
+                    mono_now, orig_mono, boot_now, orig_boot,
+                ))
+                .unwrap_or(TimeDelta::zero());
+                let orig_expected = orig_ct
+                    .checked_add_signed(orig_elapsed)
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                if control_time > orig_expected + TimeDelta::hours(24) {
+                    tracing::warn!(
+                        %control_time,
+                        %orig_expected,
+                        "ignoring pre-NTP forward jump in MapResponse.ControlTime"
+                    );
+                    return self.clock_delta;
+                }
+            }
+        }
         if self.control_time_anchor.is_none()
-            && eff_local >= flag_expired_peers_epoch() + TimeDelta::days(365)
+            && eff_local >= epoch_plus_year
             && control_time < eff_local - TimeDelta::days(30)
         {
             tracing::warn!(
@@ -336,9 +597,12 @@ impl ExpiryManager {
         let is_correction_to_local = eff_local >= flag_expired_peers_epoch()
             && (control_time - eff_local).abs() <= TimeDelta::seconds(MIN_CLOCK_DELTA_SECS);
         let mut advance_anchor = self.control_time_anchor.is_none();
-        if let Some((prev_ct, prev_local, prev_mono)) = self.control_time_anchor {
-            let elapsed = TimeDelta::from_std(mono_now.saturating_duration_since(prev_mono))
-                .unwrap_or(TimeDelta::zero());
+        let mut was_downward_local_correction = false;
+        if let Some((prev_ct, prev_local, prev_mono, prev_boot)) = self.control_time_anchor {
+            let elapsed = TimeDelta::from_std(elapsed_with_boottime(
+                mono_now, prev_mono, boot_now, prev_boot,
+            ))
+            .unwrap_or(TimeDelta::zero());
             let expected_now = prev_ct
                 .checked_add_signed(elapsed)
                 .unwrap_or(DateTime::<Utc>::MAX_UTC);
@@ -354,9 +618,6 @@ impl ExpiryManager {
                 return self.clock_delta;
             }
             if is_correction_to_local && control_time < expected_min {
-                // Only permit `is_correction_to_local` to lower the anchor if control agreed with
-                // `eff_local` and we previously held a *forward* skewed `clock_delta` (not when
-                // local time itself was pushed backwards relative to monotonic elapsed time).
                 let expected_local_min = prev_local
                     .checked_add_signed(elapsed)
                     .unwrap_or(DateTime::<Utc>::MAX_UTC)
@@ -373,17 +634,29 @@ impl ExpiryManager {
                     return self.clock_delta;
                 }
                 advance_anchor = true;
+                was_downward_local_correction = true;
             } else if control_time > expected_now {
                 advance_anchor = true;
             }
         }
-        if advance_anchor {
-            self.control_time_anchor = Some((control_time, eff_local, mono_now));
+        if eff_local < epoch_plus_year && self.pre_ntp_origin.is_none() {
+            self.pre_ntp_origin = Some((control_time, mono_now, boot_now));
         }
-        self.max_accepted_ct = Some(
-            self.max_accepted_ct
-                .map_or(control_time, |prev| prev.max(control_time)),
-        );
+        if advance_anchor {
+            self.control_time_anchor = Some((control_time, eff_local, mono_now, boot_now));
+        }
+        if was_downward_local_correction {
+            let floored = match self.effective_min_floor_with_boottime(mono_now, boot_now, false) {
+                Some(f) => control_time.max(f),
+                None => control_time,
+            };
+            self.max_accepted_ct = Some(floored);
+        } else {
+            self.max_accepted_ct = Some(
+                self.max_accepted_ct
+                    .map_or(control_time, |prev| prev.max(control_time)),
+            );
+        }
         if eff_local >= flag_expired_peers_epoch() {
             let prev_mono_local = self.local_mono_anchor.map(|(al, am)| {
                 let elapsed_secs = mono_now.saturating_duration_since(am).as_secs();
@@ -402,9 +675,7 @@ impl ExpiryManager {
                 self.local_mono_anchor = Some((anchor_local, mono_now));
             }
         }
-        self.last_accepted_sample = Some((control_time, eff_local, mono_now));
-        // Compute `clock_delta` against monotonic-floored `eff_local` (never raw `local_now`) so
-        // backward-then-forward wall-clock jumps cannot double-count `clock_delta` (`[H-02]`).
+        self.last_accepted_sample = Some((control_time, eff_local, mono_now, boot_now));
         let delta = control_time - eff_local;
         self.clock_delta = if delta.abs() > TimeDelta::seconds(MIN_CLOCK_DELTA_SECS) {
             delta
@@ -432,10 +703,11 @@ impl ExpiryManager {
     /// when `local_now` jumps backward (`[M-01]`), saturating safely instead of panicking on
     /// arithmetic overflow. Every expiry comparison is made against this, not against the raw local
     /// clock.
-    fn shifted_control_now_at(
+    fn shifted_control_now_with_boottime(
         &self,
         local_now: DateTime<Utc>,
         mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
     ) -> Option<DateTime<Utc>> {
         let eff_local = self.effective_local_now_at(local_now, mono_now);
         let wall_shifted = if self.clock_delta > TimeDelta::zero() {
@@ -443,8 +715,9 @@ impl ExpiryManager {
         } else {
             eff_local.checked_add_signed(self.clock_delta)
         };
-        if let Some((_, sample_local, sample_mono)) = self.last_accepted_sample {
-            let elapsed_secs = mono_now.saturating_duration_since(sample_mono).as_secs();
+        if let Some((_, sample_local, sample_mono, sample_boot)) = self.last_accepted_sample {
+            let elapsed_secs =
+                elapsed_with_boottime(mono_now, sample_mono, boot_now, sample_boot).as_secs();
             let mono_local = sample_local
                 .checked_add_signed(TimeDelta::seconds(
                     i64::try_from(elapsed_secs).unwrap_or(i64::MAX),
@@ -459,13 +732,24 @@ impl ExpiryManager {
         wall_shifted
     }
 
+    #[cfg(test)]
     fn control_now_at(
         &self,
         local_now: DateTime<Utc>,
         mono_now: std::time::Instant,
     ) -> DateTime<Utc> {
+        self.control_now_with_boottime(local_now, mono_now, None)
+    }
+
+    /// Boottime-injectable variant of [`control_now`](Self::control_now) (`[M-07]`).
+    pub fn control_now_with_boottime(
+        &self,
+        local_now: DateTime<Utc>,
+        mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
+    ) -> DateTime<Utc> {
         let shifted = self
-            .shifted_control_now_at(local_now, mono_now)
+            .shifted_control_now_with_boottime(local_now, mono_now, boot_now)
             .unwrap_or_else(|| {
                 if self.clock_delta >= TimeDelta::zero() {
                     DateTime::<Utc>::MAX_UTC
@@ -473,14 +757,13 @@ impl ExpiryManager {
                     DateTime::<Utc>::MIN_UTC
                 }
             });
-        // Floor against `control_time_anchor + elapsed - 600s` when `local_mono_anchor` is absent
-        // (pre-epoch RTC-less host boot) AND against monotonic `effective_min_floor_at` (`[H-01]`,
-        // `[H-02]`, `[H-03]`).
         let mut out = if self.local_mono_anchor.is_none()
-            && let Some((prev_ct, _, prev_mono)) = self.control_time_anchor
+            && let Some((prev_ct, _, prev_mono, prev_boot)) = self.control_time_anchor
         {
-            let elapsed = TimeDelta::from_std(mono_now.saturating_duration_since(prev_mono))
-                .unwrap_or(TimeDelta::zero());
+            let elapsed = TimeDelta::from_std(elapsed_with_boottime(
+                mono_now, prev_mono, boot_now, prev_boot,
+            ))
+            .unwrap_or(TimeDelta::zero());
             let ct_floor = prev_ct
                 .checked_add_signed(elapsed)
                 .unwrap_or(DateTime::<Utc>::MAX_UTC)
@@ -490,9 +773,11 @@ impl ExpiryManager {
         } else {
             shifted
         };
-        if let Some(floor) =
-            self.effective_min_floor_at(mono_now, self.control_time_anchor.is_some())
-        {
+        if let Some(floor) = self.effective_min_floor_with_boottime(
+            mono_now,
+            boot_now,
+            self.control_time_anchor.is_some(),
+        ) {
             out = out.max(floor);
         }
         out
@@ -500,32 +785,52 @@ impl ExpiryManager {
 
     #[must_use]
     pub fn control_now(&self, local_now: DateTime<Utc>) -> DateTime<Utc> {
-        self.control_now_at(local_now, std::time::Instant::now())
+        self.control_now_with_boottime(local_now, std::time::Instant::now(), monotonic_boottime())
     }
 
     /// Control's estimated current time, or `None` when it overflows or lands before
     /// [`flag_expired_peers_epoch`] — the guard both `flagExpiredPeers` and `nextPeerExpiry` apply
     /// before doing anything at all.
     fn usable_control_now(&self, local_now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.usable_control_now_at(local_now, std::time::Instant::now())
+        self.usable_control_now_with_boottime(
+            local_now,
+            std::time::Instant::now(),
+            monotonic_boottime(),
+        )
     }
 
+    #[cfg(test)]
     fn usable_control_now_at(
         &self,
         local_now: DateTime<Utc>,
         mono_now: std::time::Instant,
     ) -> Option<DateTime<Utc>> {
-        let shifted = match self.shifted_control_now_at(local_now, mono_now) {
+        self.usable_control_now_with_boottime(local_now, mono_now, None)
+    }
+
+    fn usable_control_now_with_boottime(
+        &self,
+        local_now: DateTime<Utc>,
+        mono_now: std::time::Instant,
+        boot_now: Option<std::time::Duration>,
+    ) -> Option<DateTime<Utc>> {
+        let shifted = match self.shifted_control_now_with_boottime(local_now, mono_now, boot_now) {
             Some(dt) => dt,
             None => {
-                return self.effective_min_floor_at(mono_now, self.control_time_anchor.is_some());
+                return self.effective_min_floor_with_boottime(
+                    mono_now,
+                    boot_now,
+                    self.control_time_anchor.is_some(),
+                );
             }
         };
         let mut control_now = if self.local_mono_anchor.is_none()
-            && let Some((prev_ct, _, prev_mono)) = self.control_time_anchor
+            && let Some((prev_ct, _, prev_mono, prev_boot)) = self.control_time_anchor
         {
-            let elapsed = TimeDelta::from_std(mono_now.saturating_duration_since(prev_mono))
-                .unwrap_or(TimeDelta::zero());
+            let elapsed = TimeDelta::from_std(elapsed_with_boottime(
+                mono_now, prev_mono, boot_now, prev_boot,
+            ))
+            .unwrap_or(TimeDelta::zero());
             let ct_floor = prev_ct
                 .checked_add_signed(elapsed)
                 .unwrap_or(DateTime::<Utc>::MAX_UTC)
@@ -535,9 +840,11 @@ impl ExpiryManager {
         } else {
             shifted
         };
-        if let Some(floor) =
-            self.effective_min_floor_at(mono_now, self.control_time_anchor.is_some())
-        {
+        if let Some(floor) = self.effective_min_floor_with_boottime(
+            mono_now,
+            boot_now,
+            self.control_time_anchor.is_some(),
+        ) {
             control_now = control_now.max(floor);
         }
         (control_now >= flag_expired_peers_epoch()).then_some(control_now)
@@ -594,15 +901,19 @@ impl ExpiryManager {
         let peer_bytes = peer.node_key.to_bytes();
         let peer_key_is_canonical = ts_keys::is_canonical_x25519_public(&peer_bytes);
         let peer_key_is_contributory = ts_keys::is_contributory_x25519_public(&peer_bytes);
+        let peer_canon = canonical_bytes(peer.node_key);
         let broken_peer = canonical_broken(peer.node_key);
-        if is_wire_node && peer.expired {
-            self.latch_wire_expired_broken_key(broken_peer);
+        if is_wire_node && peer.expired && peer_key_is_contributory {
+            self.latch_wire_expired_key(peer.node_key);
         }
-        let key_wire_latched = self.wire_expired_keys.contains(&broken_peer);
+        let key_wire_latched = if is_wire_node {
+            peer_key_is_contributory && self.wire_expired_keys.contains(&peer_canon)
+        } else {
+            self.wire_expired_broken.contains(&broken_peer)
+                || (peer_key_is_contributory && self.wire_expired_keys.contains(&peer_canon))
+        };
         let usable_now = self.usable_control_now(local_now);
         let Some(control_now) = usable_now else {
-            // Even when control time is unusable (e.g., pre-NTP boot without `ControlTime`),
-            // keep previously expired peers and key-latched wire-expired keys sanitized (`[H-01]`, `[H-02]`).
             if key_wire_latched {
                 let is_sanitized_input = peer.expired
                     && peer.underlay_addresses.is_empty()
@@ -615,6 +926,9 @@ impl ExpiryManager {
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.node_key = broken_peer;
+                        if is_wire_node && peer_key_is_contributory {
+                            memo.wire_key_canon = Some(peer_canon);
+                        }
                     })
                     .or_insert_with(|| PristinePeer {
                         node_key: broken_peer,
@@ -622,6 +936,8 @@ impl ExpiryManager {
                         derp_region: None,
                         expired_at_expiry: peer.node_key_expiry,
                         wire_expired: true,
+                        wire_key_canon: (is_wire_node && peer_key_is_contributory)
+                            .then_some(peer_canon),
                     });
                 if is_sanitized_input {
                     return None;
@@ -639,7 +955,13 @@ impl ExpiryManager {
             if !peer.expired {
                 if let Some(pristine) = self.previously_expired.get(&peer.stable_id) {
                     let broken_pristine = canonical_broken(pristine.node_key);
-                    if broken_peer != broken_pristine && peer_key_is_contributory {
+                    let same_key = if is_wire_node {
+                        peer_canon == canonical_bytes(pristine.node_key)
+                    } else {
+                        peer.node_key == broken_pristine
+                            || peer_canon == canonical_bytes(pristine.node_key)
+                    };
+                    if !same_key && peer_key_is_contributory {
                         self.previously_expired.remove(&peer.stable_id);
                         return None;
                     }
@@ -653,6 +975,20 @@ impl ExpiryManager {
                         first_transition: false,
                     });
                 }
+                if is_wire_node
+                    && peer_key_is_contributory
+                    && self.local_expired_keys.contains_key(&peer_canon)
+                {
+                    let mut sanitized = peer.clone();
+                    sanitized.expired = true;
+                    sanitized.underlay_addresses.clear();
+                    sanitized.derp_region = None;
+                    sanitized.node_key = broken_peer;
+                    return Some(FlaggedPeer {
+                        peer: sanitized,
+                        first_transition: false,
+                    });
+                }
                 return None;
             }
             let is_sanitized_input = peer.underlay_addresses.is_empty()
@@ -661,14 +997,23 @@ impl ExpiryManager {
             self.previously_expired
                 .entry(peer.stable_id.clone())
                 .and_modify(|memo| {
-                    let memo_broken = canonical_broken(memo.node_key);
-                    if broken_peer != memo_broken && peer_key_is_contributory {
+                    let memo_canon = canonical_bytes(memo.node_key);
+                    let same_key = if is_wire_node {
+                        peer_canon == memo_canon
+                    } else {
+                        peer.node_key == canonical_broken(memo.node_key) || peer_canon == memo_canon
+                    };
+                    if !same_key && peer_key_is_contributory {
                         memo.node_key = peer.node_key;
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.wire_expired = is_wire_node;
+                        memo.wire_key_canon = is_wire_node.then_some(peer_canon);
                     } else if is_wire_node {
                         memo.wire_expired = true;
+                        if peer_key_is_contributory {
+                            memo.wire_key_canon = Some(peer_canon);
+                        }
                     }
                 })
                 .or_insert_with(|| PristinePeer {
@@ -677,6 +1022,8 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry,
                     wire_expired: is_wire_node,
+                    wire_key_canon: (is_wire_node && peer_key_is_contributory)
+                        .then_some(peer_canon),
                 });
             if is_sanitized_input {
                 return None;
@@ -705,6 +1052,9 @@ impl ExpiryManager {
                     memo.underlay_addresses.clear();
                     memo.derp_region = None;
                     memo.node_key = broken_peer;
+                    if is_wire_node && peer_key_is_contributory {
+                        memo.wire_key_canon = Some(peer_canon);
+                    }
                     memo.expired_at_expiry = match (memo.expired_at_expiry, peer.node_key_expiry) {
                         (Some(old_exp), Some(new_exp)) => Some(old_exp.max(new_exp)),
                         (old_exp, new_exp) => old_exp.or(new_exp).or(Some(control_now)),
@@ -716,6 +1066,8 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                     wire_expired: true,
+                    wire_key_canon: (is_wire_node && peer_key_is_contributory)
+                        .then_some(peer_canon),
                 });
             if is_sanitized_input {
                 return None;
@@ -742,15 +1094,20 @@ impl ExpiryManager {
         {
             if let Some(pristine) = self.previously_expired.get(&peer.stable_id) {
                 let broken_pristine = canonical_broken(pristine.node_key);
-                if broken_peer != broken_pristine && peer_key_is_contributory {
-                    // Peer rotated to a genuinely new canonical, contributory NodePublicKey.
+                let pristine_canon = canonical_bytes(pristine.node_key);
+                let same_key = if is_wire_node {
+                    peer_canon == pristine_canon
+                } else {
+                    peer.node_key == broken_pristine || peer_canon == pristine_canon
+                };
+                if !same_key && peer_key_is_contributory {
                     self.previously_expired.remove(&peer.stable_id);
                 } else {
                     let key_ok = peer_key_is_canonical
                         || (!is_wire_node && peer.node_key == broken_pristine);
                     let extended = !pristine.wire_expired
                         && key_ok
-                        && broken_peer == broken_pristine
+                        && same_key
                         && match (peer.node_key_expiry, pristine.expired_at_expiry) {
                             (Some(exp), Some(old_exp)) => {
                                 exp > old_exp
@@ -762,6 +1119,7 @@ impl ExpiryManager {
                             (None, _) => false,
                         };
                     if extended {
+                        self.local_expired_keys.remove(&pristine_canon);
                         let pristine = self
                             .previously_expired
                             .remove(&peer.stable_id)
@@ -784,8 +1142,6 @@ impl ExpiryManager {
                         && peer.underlay_addresses.is_empty()
                         && peer.derp_region.is_none()
                         && peer.node_key == broken_pristine;
-                    // Every real wire `Node` carrying `peer.expired == true` unconditionally
-                    // latches `wire_expired = true` (`[H-01]`, `[H-02]`).
                     if is_wire_node
                         && peer.expired
                         && let Some(memo) = self.previously_expired.get_mut(&peer.stable_id)
@@ -811,13 +1167,53 @@ impl ExpiryManager {
                     });
                 }
             }
+            if is_wire_node
+                && peer_key_is_contributory
+                && let Some(&latched_exp) = self.local_expired_keys.get(&peer_canon)
+            {
+                let extended = !peer.expired
+                    && peer_key_is_canonical
+                    && match (peer.node_key_expiry, latched_exp) {
+                        (Some(exp), Some(old_exp)) => exp > old_exp && exp > control_now,
+                        (Some(exp), None) => exp > control_now,
+                        (None, _) => false,
+                    };
+                if extended {
+                    self.local_expired_keys.remove(&peer_canon);
+                } else {
+                    self.previously_expired
+                        .entry(peer.stable_id.clone())
+                        .or_insert_with(|| PristinePeer {
+                            node_key: peer.node_key,
+                            underlay_addresses: Vec::new(),
+                            derp_region: None,
+                            expired_at_expiry: latched_exp,
+                            wire_expired: false,
+                            wire_key_canon: None,
+                        });
+                    if peer.expired
+                        && peer.underlay_addresses.is_empty()
+                        && peer.derp_region.is_none()
+                        && peer.node_key == broken_peer
+                    {
+                        return None;
+                    }
+                    let mut sanitized = peer.clone();
+                    sanitized.expired = true;
+                    sanitized.underlay_addresses.clear();
+                    sanitized.derp_region = None;
+                    sanitized.node_key = broken_peer;
+                    return Some(FlaggedPeer {
+                        peer: sanitized,
+                        first_transition: false,
+                    });
+                }
+            }
             if !peer.expired {
                 return None;
             }
         }
 
-        // Already expired (control said so, or we flagged it on an earlier pass). Record/update
-        // `previously_expired` with `wire_expired = true` ONLY for wire nodes (`[H-01]`, `[H-02]`).
         if peer.expired {
             let is_sanitized_input = peer.underlay_addresses.is_empty()
                 && peer.derp_region.is_none()
@@ -825,14 +1221,23 @@ impl ExpiryManager {
             self.previously_expired
                 .entry(peer.stable_id.clone())
                 .and_modify(|memo| {
-                    let memo_broken = canonical_broken(memo.node_key);
-                    if broken_peer != memo_broken && peer_key_is_contributory {
+                    let memo_canon = canonical_bytes(memo.node_key);
+                    let same_key = if is_wire_node {
+                        peer_canon == memo_canon
+                    } else {
+                        peer.node_key == canonical_broken(memo.node_key) || peer_canon == memo_canon
+                    };
+                    if !same_key && peer_key_is_contributory {
                         memo.node_key = peer.node_key;
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.wire_expired = is_wire_node;
+                        memo.wire_key_canon = is_wire_node.then_some(peer_canon);
                     } else if is_wire_node {
                         memo.wire_expired = true;
+                        if peer_key_is_contributory {
+                            memo.wire_key_canon = Some(peer_canon);
+                        }
                     }
                     if memo.wire_expired {
                         memo.expired_at_expiry =
@@ -848,6 +1253,8 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                     wire_expired: is_wire_node,
+                    wire_key_canon: (is_wire_node && peer_key_is_contributory)
+                        .then_some(peer_canon),
                 });
             if is_sanitized_input {
                 return None;
@@ -862,16 +1269,20 @@ impl ExpiryManager {
             });
         }
 
-        // Go's `previouslyExpired` bookkeeping: preserve any prior `wire_expired` latch / broken
-        // key unless the peer rotated to a genuinely new contributory key (`[H-02]`), and emit the
-        // canonical broken key on the initial transition (`[L-01]`).
         let mut first_transition = false;
         let mut broken_out = broken_peer;
+        let mut latch_local: Option<([u8; 32], Option<DateTime<Utc>>)> = None;
         match self.previously_expired.entry(peer.stable_id.clone()) {
             std::collections::btree_map::Entry::Occupied(mut occ) => {
                 let memo = occ.get_mut();
+                let memo_canon = canonical_bytes(memo.node_key);
                 let memo_broken = canonical_broken(memo.node_key);
-                if !(broken_peer != memo_broken && peer_key_is_contributory) {
+                let same_key = if is_wire_node {
+                    peer_canon == memo_canon
+                } else {
+                    peer.node_key == memo_broken || peer_canon == memo_canon
+                };
+                if same_key || !peer_key_is_contributory {
                     memo.expired_at_expiry = match (memo.expired_at_expiry, peer.node_key_expiry) {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
@@ -883,6 +1294,9 @@ impl ExpiryManager {
                         if peer.derp_region.is_some() {
                             memo.derp_region = peer.derp_region;
                         }
+                        if ts_keys::is_contributory_x25519_public(&memo_canon) {
+                            latch_local = Some((memo_canon, memo.expired_at_expiry));
+                        }
                     }
                     broken_out = memo_broken;
                 } else {
@@ -892,7 +1306,12 @@ impl ExpiryManager {
                         derp_region: peer.derp_region,
                         expired_at_expiry: peer.node_key_expiry,
                         wire_expired: key_wire_latched,
+                        wire_key_canon: (key_wire_latched && peer_key_is_contributory)
+                            .then_some(peer_canon),
                     };
+                    if !key_wire_latched && peer_key_is_contributory {
+                        latch_local = Some((peer_canon, peer.node_key_expiry));
+                    }
                     first_transition = !key_wire_latched;
                 }
             }
@@ -903,9 +1322,17 @@ impl ExpiryManager {
                     derp_region: peer.derp_region,
                     expired_at_expiry: peer.node_key_expiry,
                     wire_expired: key_wire_latched,
+                    wire_key_canon: (key_wire_latched && peer_key_is_contributory)
+                        .then_some(peer_canon),
                 });
+                if !key_wire_latched && peer_key_is_contributory {
+                    latch_local = Some((peer_canon, peer.node_key_expiry));
+                }
                 first_transition = !key_wire_latched;
             }
+        }
+        if let Some((canon, exp)) = latch_local {
+            self.latch_local_expired_key(canon, exp);
         }
 
         let mut peer = peer.clone();
@@ -1723,5 +2150,96 @@ mod tests {
         em_sleep.on_control_time_at(t0 + TimeDelta::seconds(100), t0, mono0);
         let woken_wall = t0 + TimeDelta::hours(2);
         assert!(em_sleep.control_now_at(woken_wall, mono0 + Duration::from_secs(5)) >= woken_wall);
+    }
+
+    #[test]
+    fn post_b654850_full32_latch_local_latch_cap_forward_bounds_and_boottime() {
+        use super::{MAX_LATCHED_EXPIRED_KEYS, canonical_broken};
+        use std::time::{Duration, Instant};
+
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let pre_epoch = chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mono0 = Instant::now();
+
+        // Full 32-byte wire_expired_keys: two keys sharing the same broken prefix do not collide.
+        let mut em = ExpiryManager::new();
+        let mut k1 = ts_keys::NodePrivateKey::random().public_key().to_bytes();
+        let mut k2 = k1;
+        k2[0] ^= 0x01;
+        k1[31] &= 0x7f;
+        k2[31] &= 0x7f;
+        let k1 = NodePublicKey::from(k1);
+        let k2 = NodePublicKey::from(k2);
+        assert_eq!(canonical_broken(k1), canonical_broken(k2));
+        let mut p1 = peer("c1", 60, Some(t0 - TimeDelta::minutes(5)));
+        p1.node_key = k1;
+        p1.expired = true;
+        drop(em.flag_expired_peer(&p1, t0));
+        let mut p2 = peer("c2", 61, Some(t0 + TimeDelta::hours(24)));
+        p2.node_key = k2;
+        assert!(
+            em.flag_expired_peer(&p2, t0).is_none(),
+            "unrelated key sharing broken 48-bit prefix must not inherit wire-expired latch"
+        );
+
+        // Local-expired key latch survives StableId rotation and retain_peers.
+        let lk = ts_keys::NodePrivateKey::random().public_key();
+        let mut lp = peer("loc-old", 62, Some(t0 - TimeDelta::minutes(2)));
+        lp.node_key = lk;
+        assert!(em.flag_expired_peer(&lp, t0).is_some());
+        em.retain_peers(|_| false);
+        let mut lp_rot = peer("loc-new", 63, Some(t0 - TimeDelta::minutes(2)));
+        lp_rot.node_key = lk;
+        let re_flagged = em.flag_expired_peer(&lp_rot, t0).unwrap();
+        assert!(re_flagged.peer.expired);
+
+        // Cap pins keys present in `previously_expired`.
+        let mut p_pin = peer("pinned", 64, Some(t0 - TimeDelta::minutes(1)));
+        let k_pin = ts_keys::NodePrivateKey::random().public_key();
+        p_pin.node_key = k_pin;
+        p_pin.expired = true;
+        drop(em.flag_expired_peer(&p_pin, t0));
+        for i in 0..(MAX_LATCHED_EXPIRED_KEYS + 32) {
+            let mut raw = [0x11u8; 32];
+            raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            raw[31] &= 0x7f;
+            em.latch_wire_expired_key(NodePublicKey::from(raw));
+        }
+        assert_eq!(em.wire_expired_keys.len(), MAX_LATCHED_EXPIRED_KEYS);
+        assert!(
+            em.wire_expired_keys
+                .contains(&super::canonical_bytes(k_pin))
+        );
+
+        // Pre-NTP non-rolling +24h cap rejects ratcheting forward frames; boottime advances across suspend.
+        let mut em_bt = ExpiryManager::new();
+        em_bt.on_control_time_with_boottime(t0, pre_epoch, mono0, Some(Duration::from_secs(10)));
+        em_bt.on_control_time_with_boottime(
+            t0 + TimeDelta::hours(20),
+            pre_epoch,
+            mono0 + Duration::from_secs(1),
+            Some(Duration::from_secs(11)),
+        );
+        // Second +20h jump from new anchor exceeds origin + 24h (+40h > +24h) and must be ignored.
+        em_bt.on_control_time_with_boottime(
+            t0 + TimeDelta::hours(40),
+            pre_epoch,
+            mono0 + Duration::from_secs(2),
+            Some(Duration::from_secs(12)),
+        );
+        let after_suspend = em_bt.control_now_with_boottime(
+            pre_epoch,
+            mono0 + Duration::from_secs(5),
+            Some(Duration::from_secs(10 + 7200)),
+        );
+        assert!(
+            after_suspend >= t0 + TimeDelta::hours(20) + TimeDelta::seconds(7190)
+                && after_suspend < t0 + TimeDelta::hours(30),
+            "unexpected boottime-adjusted time: {after_suspend}"
+        );
     }
 }

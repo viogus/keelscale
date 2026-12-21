@@ -54,7 +54,7 @@ fn bare_endpoint_state() -> EndpointState {
     EndpointState {
         my_cookie: MACReceiver::new(&my_key.public),
         cookies: CookieGenerator::new(&my_key.public),
-        load: Default::default(),
+        loads: Default::default(),
         unattributed_under_load_mt: 16_000,
         unattributed_under_load_refill: None,
         unattributed_init_mt: 32_000,
@@ -2424,7 +2424,7 @@ fn recv_from_ignores_malformed_and_zero_session_packets_without_load_accounting(
     assert!(out.to_peers.is_empty());
     assert!(out.sessions_established.is_empty());
     assert!(
-        ep.state.load.window.is_none(),
+        ep.state.loads[0].window.is_none(),
         "malformed and receiver_id=0 packets must not enter initiation load accounting"
     );
 }
@@ -2924,7 +2924,7 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
         );
     }
     assert!(
-        !a_ep.state.load.under_load(Instant::now()),
+        !a_ep.state.loads[0].under_load(Instant::now()),
         "single peer's forged HandshakeResponse flood must not trip global HandshakeLoad::under_load"
     );
 
@@ -2960,7 +2960,7 @@ fn m13_handshake_response_flood_trips_under_load_and_demands_cookie_reply() {
         drop(a_ep.recv_from(Some(pid), p_batch));
     }
     assert!(
-        a_ep.state.load.under_load(Instant::now()),
+        a_ep.state.loads[0].under_load(Instant::now()),
         "multi-peer admitted HandshakeResponse DH flood must trip HandshakeLoad::under_load"
     );
     let under_load_res = a_ep.recv_from(Some(PeerId(10)), genuine_resp);
@@ -2998,7 +2998,7 @@ fn m12_invalid_mac1_flood_neither_trips_under_load_nor_starves_valid_initiation(
         ),
         "invalid-mac1 junk flood must neither drop nor cookie-challenge a valid initiation"
     );
-    assert!(!b_ep.state.load.under_load(Instant::now()));
+    assert!(!b_ep.state.loads[0].under_load(Instant::now()));
 }
 
 /// `[H-02]`: When an under-load initiator answers a responder's `HandshakeResponse` with a
@@ -3045,7 +3045,7 @@ fn h02_responder_consumes_cookie_reply_for_challenged_handshake_response() {
             .collect();
         drop(a_ep.recv_from(Some(pid), p_flood));
     }
-    assert!(a_ep.state.load.under_load(Instant::now()));
+    assert!(a_ep.state.loads[0].under_load(Instant::now()));
 
     // A challenges B's HandshakeResponse with a CookieReply bound to B's response mac1.
     let challenged = a_ep.recv_from(Some(a_peer), resp);
@@ -3505,6 +3505,42 @@ fn h06_authenticated_origin_isolated_from_unauthenticated_udp_flood() {
     assert_eq!(auth_replies.len(), 1);
     assert!(matches!(
         Message::try_from(auth_replies[0].as_ref()),
+        Ok(Message::HandshakeResponse(_))
+    ));
+}
+
+#[test]
+fn post_b654850_per_origin_mac2_and_load_buckets_isolate_udp_from_authenticated_relay() {
+    let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+    let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+    let now = Instant::now();
+
+    // Exhaust unauthenticated origin (`false`) bad_init / mac2_bad_init and load buckets.
+    let b_p = b_ep.peers.get_mut(&b_peer).unwrap();
+    for _ in 0..64 {
+        b_p.origins[0].take_bad_init_token(false);
+        b_p.origins[0].take_bad_init_token(true);
+    }
+    assert!(!b_p.origins[0].has_bad_init_token(false, now));
+    assert!(!b_p.origins[0].has_bad_init_token(true, now));
+    // Authenticated origin (`true`) retains full independent token budgets.
+    assert!(b_p.origins[1].has_bad_init_token(false, now));
+    assert!(b_p.origins[1].has_bad_init_token(true, now));
+
+    // Saturate unauthenticated `loads[0]`; authenticated `loads[1]` stays unloaded.
+    for _ in 0..128 {
+        b_ep.state.loads[0].record_initiation(now);
+    }
+    assert!(b_ep.state.loads[0].under_load(now));
+    assert!(!b_ep.state.loads[1].under_load(now));
+
+    // Authenticated handshake initiation still succeeds without CookieReply challenge.
+    let auth_init = first_initiation(&mut a_ep, a_peer);
+    let out = b_ep.recv_from_origin(Some(b_peer), true, auth_init);
+    let replies = out.to_peers.get(&b_peer).expect("authenticated reply");
+    assert!(matches!(
+        Message::try_from(replies[0].as_ref()),
         Ok(Message::HandshakeResponse(_))
     ));
 }

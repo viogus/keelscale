@@ -2440,3 +2440,103 @@ async fn m06_h10_live_to_live_rehome_and_from_cache_flag() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert_eq!(*seen.lock().unwrap(), vec![true, false]);
 }
+
+#[tokio::test]
+async fn post_b654850_from_cache_survives_non_full_delta_and_new_session_clears_cached() {
+    use crate::actor::Spawn as _;
+
+    struct Tap(Arc<std::sync::Mutex<Vec<(bool, usize)>>>);
+    impl Actor for Tap {
+        type Args = Arc<std::sync::Mutex<Vec<(bool, usize)>>>;
+        type Error = Error;
+        async fn on_start(a: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(a))
+        }
+    }
+    impl Message<Arc<PeerState>> for Tap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _c: &mut Context<Self, Self::Reply>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((m.from_cache, m.peers.peers().len()));
+        }
+    }
+
+    let env = test_env();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tap = Tap::spawn(seen.clone());
+    let tracker = PeerTracker::spawn(env.clone());
+    env.subscribe::<Arc<PeerState>>(&tap).await.unwrap();
+    drop(tracker.ask(AllPeers).await.unwrap());
+
+    let cached_peer = peer_node("cached", [9u8; 32]);
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![cached_peer.clone()])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 1).await;
+
+    // A live non-Full delta must NOT promote cached peers to `from_cache = false`.
+    let delta_peer = peer_node("delta", [10u8; 32]);
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        peer_update: Some(ts_control::PeerUpdate::Delta {
+            remove: Vec::new(),
+            upsert: vec![delta_peer],
+        }),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 2).await;
+
+    // A live `new_map_session` without `Full` clears stale cached peers and marks live.
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        new_map_session: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 0).await;
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(events, vec![(true, 1), (true, 2), (false, 0)]);
+}
+
+#[test]
+fn post_b654850_peer_db_cross_field_name_rehome_and_control_idx_tiers() {
+    let mut db = PeerDb::default();
+    let mut a = peer_node("host-a", [1u8; 32]);
+    a.id = 77;
+    a.tailnet = Some("ts.net".to_owned());
+    let mut b = peer_node("host-a.ts.net", [2u8; 32]);
+    b.id = 77;
+    b.tailnet = None;
+    let mut c_exp = peer_node("exp", [3u8; 32]);
+    c_exp.id = 88;
+    c_exp.expired = true;
+    let mut d_uns = peer_node("uns", [4u8; 32]);
+    d_uns.id = 88;
+    d_uns.unsigned_peer_api_only = true;
+
+    let id_a = db.upsert(&a);
+    let _id_b = db.upsert(&b);
+    // Changing A's hostname while keeping A live must cross-field rehome `host-a.ts.net` to B.
+    let mut a_renamed = a.clone();
+    a_renamed.hostname = "host-a-new".to_owned();
+    assert_eq!(db.upsert(&a_renamed), id_a);
+    assert_eq!(
+        db.get(&"host-a.ts.net").unwrap().1.stable_id,
+        b.stable_id,
+        "vacated fqdn must rehome across fields to sibling hostname"
+    );
+
+    // `control_idx` tier priority: unsigned (0) cannot shadow expired (1), which cannot shadow live (2).
+    let id_exp = db.upsert(&c_exp);
+    db.upsert(&d_uns);
+    assert_eq!(db.get(&88i64).unwrap().0, id_exp);
+}

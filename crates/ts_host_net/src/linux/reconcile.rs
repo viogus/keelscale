@@ -1010,6 +1010,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         };
         self.apply_committed = true;
         self.rules_v4_installed = true;
+        self.exit_killswitch_armed =
+            self.exit_killswitch_armed || has_exit_v4 || need_v6_exit_rules;
         self.rules_v4_suppress_main = Some(want_v4_suppress);
         self.v4_teardown_fallback = Some(Self::compute_teardown_fallback_from_committed(
             IpFamily::V4,
@@ -1573,6 +1575,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         if let Some(e) = post_del_err {
             return Err(e);
         }
+        self.exit_killswitch_armed = has_exit_v4 || need_v6_exit_rules;
         Ok(())
     }
 
@@ -1761,6 +1764,9 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         self.blocked_foreign_v6.clear();
         self.blocked_foreign_v6_overflow = false;
         self.if_name.clear();
+        if !v4_stuck && !v6_stuck {
+            self.exit_killswitch_armed = false;
+        }
         if !v4_stuck
             && !v6_stuck
             && self.installed_self_v4.is_none()
@@ -2203,6 +2209,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         self.apply_committed = true;
         self.v4_table_dirty = true;
         self.rules_v4_installed = true;
+        self.exit_killswitch_armed = true;
         self.rules_v4_suppress_main = Some(want_v4_suppress);
         self.v4_teardown_fallback = Some(Self::compute_teardown_fallback_from_committed(
             IpFamily::V4,
@@ -2255,7 +2262,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
     }
 
     pub(crate) fn has_active_exit_killswitch(&mut self) -> bool {
-        if self.rules_v4_installed || self.rules_v6_installed {
+        if self.exit_killswitch_armed {
             return true;
         }
         for family in [IpFamily::V4, IpFamily::V6] {
@@ -2272,15 +2279,18 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 return true;
             }
             if rules.iter().any(|r| r.matches(&s5265)) {
-                let has_blackholes =
+                let has_exit_slash1 =
                     match self.backend.list_table_routes(family, KEEL_ROUTE_TABLE_ID) {
                         Ok(routes) => routes.iter().any(|r| {
                             r.dst_len == 1
-                                && matches!(dumped_route_action(r), Some(RouteAction::Blackhole))
+                                && matches!(
+                                    dumped_route_action(r),
+                                    Some(RouteAction::Blackhole | RouteAction::Unicast { .. })
+                                )
                         }),
                         Err(_) => true,
                     };
-                if has_blackholes {
+                if has_exit_slash1 {
                     return true;
                 }
             }

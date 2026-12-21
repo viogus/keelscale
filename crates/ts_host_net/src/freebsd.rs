@@ -474,7 +474,56 @@ fn wait_child_with_timeout(
     }
 }
 
-fn run_cmd_stdout(bin: &str, argv: &[String]) -> Result<String, String> {
+fn run_route_get_stdout(argv: &[String]) -> Result<Option<String>, HostNetError> {
+    use std::io::Read as _;
+
+    let label = format!("{ROUTE_BIN} {}", argv.join(" "));
+    let mut child = Command::new(ROUTE_BIN)
+        .args(argv)
+        .env_clear()
+        .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HostNetError::Route(format!("{label}: {e}")))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let status =
+        wait_child_with_timeout(child, &label, FREEBSD_CMD_TIMEOUT).map_err(HostNetError::Route)?;
+    let mut out_buf = Vec::new();
+    if let Some(ref mut pipe) = stdout_pipe {
+        pipe.take(8192)
+            .read_to_end(&mut out_buf)
+            .map_err(|e| HostNetError::Route(format!("{label} read stdout: {e}")))?;
+    }
+    let mut err_buf = Vec::new();
+    if let Some(ref mut pipe) = stderr_pipe {
+        pipe.take(4096)
+            .read_to_end(&mut err_buf)
+            .map_err(|e| HostNetError::Route(format!("{label} read stderr: {e}")))?;
+    }
+    let stdout = String::from_utf8_lossy(&out_buf).into_owned();
+    if status.success() {
+        return Ok(Some(stdout));
+    }
+    let stderr = String::from_utf8_lossy(&err_buf);
+    let combined = format!("{stdout} {stderr}").to_ascii_lowercase();
+    if combined.contains("not in table")
+        || combined.contains("network is unreachable")
+        || combined.contains("no route to host")
+        || combined.contains("address family not supported")
+    {
+        Ok(None)
+    } else {
+        Err(HostNetError::Route(format!(
+            "{label} exited with {status}: {}",
+            combined.trim()
+        )))
+    }
+}
+
+fn run_cmd_capture_err(bin: &str, argv: &[String]) -> Result<(), String> {
     use std::io::Read as _;
 
     let label = format!("{bin} {}", argv.join(" "));
@@ -483,22 +532,32 @@ fn run_cmd_stdout(bin: &str, argv: &[String]) -> Result<String, String> {
         .env_clear()
         .env("PATH", "/sbin:/bin:/usr/sbin:/usr/bin")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{label}: {e}"))?;
-    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
     let status = wait_child_with_timeout(child, &label, FREEBSD_CMD_TIMEOUT)?;
-    if !status.success() {
-        return Err(format!("{label} exited with {status}"));
+    if status.success() {
+        Ok(())
+    } else {
+        let mut err_buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            drop(pipe.take(4096).read_to_end(&mut err_buf));
+        }
+        let stderr = String::from_utf8_lossy(&err_buf);
+        Err(format!("{label} exited with {status}: {}", stderr.trim()))
     }
-    let mut buf = Vec::new();
-    if let Some(ref mut pipe) = stdout_pipe {
-        pipe.take(8192)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("{label} read stdout: {e}"))?;
+}
+
+fn route_delete_succeeded_or_absent(res: Result<(), HostNetError>) -> bool {
+    match res {
+        Ok(()) => true,
+        Err(err) => err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("not in table"),
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn run_cmd(bin: &str, argv: &[String]) -> Result<(), String> {
@@ -533,23 +592,13 @@ fn run_ifconfig_ignore(argv: &[String]) {
 fn run_route_verb_v4(verb: &str, if_name: &str, route: TrackedRouteV4) -> Result<(), HostNetError> {
     // Only `"change"` prefixes already tracked as installed by this `FreeBsdHostNet` instance
     // (never issue `route change` on `EEXIST` for untracked host/WAN/LAN prefixes).
-    run_cmd(ROUTE_BIN, &route_v4_target_argv(verb, if_name, route)).map_err(HostNetError::Route)
+    run_cmd_capture_err(ROUTE_BIN, &route_v4_target_argv(verb, if_name, route))
+        .map_err(HostNetError::Route)
 }
 
 fn run_route_verb_v6(verb: &str, if_name: &str, route: TrackedRouteV6) -> Result<(), HostNetError> {
-    run_cmd(ROUTE_BIN, &route_v6_target_argv(verb, if_name, route)).map_err(HostNetError::Route)
-}
-
-fn run_route_del_v4_ignore(if_name: &str, route: TrackedRouteV4) {
-    if let Err(e) = run_route_verb_v4("delete", if_name, route) {
-        tracing::debug!(error = %e, "ignoring FreeBSD IPv4 route delete failure");
-    }
-}
-
-fn run_route_del_v6_ignore(if_name: &str, route: TrackedRouteV6) {
-    if let Err(e) = run_route_verb_v6("delete", if_name, route) {
-        tracing::debug!(error = %e, "ignoring FreeBSD IPv6 route delete failure");
-    }
+    run_cmd_capture_err(ROUTE_BIN, &route_v6_target_argv(verb, if_name, route))
+        .map_err(HostNetError::Route)
 }
 
 fn resolvconf_available() -> bool {
@@ -649,6 +698,49 @@ pub(crate) fn is_keel_freebsd_blackhole_route_get_output(
     has_blackhole_flag && gw_matches && is_slash1_mask
 }
 
+/// Detect a surviving `/1` interface route pointing at a keel/tailscale tunnel interface in
+/// `route -n get` output, returning the matched interface name.
+pub(crate) fn is_keel_freebsd_slash1_interface_route_get_output(
+    stdout: &str,
+    expected_if: &str,
+    is_v6: bool,
+) -> Option<String> {
+    let mut is_slash1_mask = false;
+    let mut iface: Option<&str> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("flags:") {
+            if rest.trim().contains("BLACKHOLE") {
+                return None;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("interface:") {
+            iface = Some(rest.trim());
+        } else if let Some(rest) = trimmed.strip_prefix("mask:") {
+            let mask = rest.trim();
+            if (!is_v6 && mask == "128.0.0.0")
+                || (is_v6 && (mask.starts_with("8000:") || mask == "8000::"))
+            {
+                is_slash1_mask = true;
+            }
+        } else if is_v6
+            && let Some(rest) = trimmed.strip_prefix("destination:")
+            && rest.trim().ends_with("/1")
+        {
+            is_slash1_mask = true;
+        }
+    }
+    let iface = iface?;
+    if !is_slash1_mask {
+        return None;
+    }
+    let matched = if expected_if.is_empty() {
+        crate::valid_tun_cleanup_name(iface)
+    } else {
+        iface == expected_if
+    };
+    matched.then(|| iface.to_owned())
+}
+
 /// Dedicated `openresolv` interface key used to keep FreeBSD DNS pinned fail-closed across
 /// exit-node shutdown/rebuild windows without tearing down `keel0` first (`[H-15]`).
 pub(crate) const STANDBY_RESOLVCONF_IF: &str = "keelstandby0";
@@ -679,26 +771,44 @@ pub fn set_freebsd_standby_resolvconf(enable: bool) -> Result<(), HostNetError> 
 /// fragment, prune orphaned `/1` loopback `-blackhole` exit kill-switch routes (`[H-06]`), and
 /// destroy the orphaned `if_tun` clone (caller already validated `valid_tun_cleanup_name`).
 pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
-    if resolvconf_available() {
-        run_resolvconf_del_ignore(if_name);
-        run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
-    }
     if Path::new(ROUTE_BIN).is_file() {
         for half in [IPV4_LOW_HALF, IPV4_HIGH_HALF] {
             let get_args = ["-n", "get", "-inet", &half.to_string()]
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            if let Ok(out) = run_cmd_stdout(ROUTE_BIN, &get_args)
-                && is_keel_freebsd_blackhole_route_get_output(&out, "127.0.0.1", false)
-            {
-                run_route_del_v4_ignore(
-                    if_name,
-                    TrackedRouteV4 {
-                        net: half,
-                        target: RouteTarget::Blackhole,
-                    },
-                );
+            if let Some(out) = run_route_get_stdout(&get_args)? {
+                if is_keel_freebsd_blackhole_route_get_output(&out, "127.0.0.1", false) {
+                    let res = run_route_verb_v4(
+                        "delete",
+                        if_name,
+                        TrackedRouteV4 {
+                            net: half,
+                            target: RouteTarget::Blackhole,
+                        },
+                    );
+                    if !route_delete_succeeded_or_absent(res) {
+                        return Err(HostNetError::Route(format!(
+                            "failed to delete FreeBSD IPv4 blackhole route {half}"
+                        )));
+                    }
+                } else if let Some(iface) =
+                    is_keel_freebsd_slash1_interface_route_get_output(&out, if_name, false)
+                {
+                    let res = run_route_verb_v4(
+                        "delete",
+                        &iface,
+                        TrackedRouteV4 {
+                            net: half,
+                            target: RouteTarget::Interface,
+                        },
+                    );
+                    if !route_delete_succeeded_or_absent(res) {
+                        return Err(HostNetError::Route(format!(
+                            "failed to delete FreeBSD IPv4 exit route {half} on {iface}"
+                        )));
+                    }
+                }
             }
         }
         for half6 in [IPV6_LOW_HALF, IPV6_HIGH_HALF] {
@@ -706,21 +816,47 @@ pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            if let Ok(out) = run_cmd_stdout(ROUTE_BIN, &get_args)
-                && is_keel_freebsd_blackhole_route_get_output(&out, "::1", true)
-            {
-                run_route_del_v6_ignore(
-                    if_name,
-                    TrackedRouteV6 {
-                        net: half6,
-                        target: RouteTarget::Blackhole,
-                    },
-                );
+            if let Some(out) = run_route_get_stdout(&get_args)? {
+                if is_keel_freebsd_blackhole_route_get_output(&out, "::1", true) {
+                    let res = run_route_verb_v6(
+                        "delete",
+                        if_name,
+                        TrackedRouteV6 {
+                            net: half6,
+                            target: RouteTarget::Blackhole,
+                        },
+                    );
+                    if !route_delete_succeeded_or_absent(res) {
+                        return Err(HostNetError::Route(format!(
+                            "failed to delete FreeBSD IPv6 blackhole route {half6}"
+                        )));
+                    }
+                } else if let Some(iface) =
+                    is_keel_freebsd_slash1_interface_route_get_output(&out, if_name, true)
+                {
+                    let res = run_route_verb_v6(
+                        "delete",
+                        &iface,
+                        TrackedRouteV6 {
+                            net: half6,
+                            target: RouteTarget::Interface,
+                        },
+                    );
+                    if !route_delete_succeeded_or_absent(res) {
+                        return Err(HostNetError::Route(format!(
+                            "failed to delete FreeBSD IPv6 exit route {half6} on {iface}"
+                        )));
+                    }
+                }
             }
         }
     }
     if Path::new(IFCONFIG_BIN).is_file() {
         run_ifconfig_ignore(&ifconfig_destroy_argv(if_name));
+    }
+    if resolvconf_available() {
+        run_resolvconf_del_ignore(if_name);
+        run_resolvconf_del_ignore(STANDBY_RESOLVCONF_IF);
     }
     Ok(())
 }
@@ -779,49 +915,69 @@ impl FreeBsdHostNet {
         if_name: &str,
         mut get_v4: G4,
         mut get_v6: G6,
-    ) where
-        G4: FnMut(Ipv4Net) -> Option<String>,
-        G6: FnMut(Ipv6Net) -> Option<String>,
+    ) -> Result<(), HostNetError>
+    where
+        G4: FnMut(Ipv4Net) -> Result<Option<String>, HostNetError>,
+        G6: FnMut(Ipv6Net) -> Result<Option<String>, HostNetError>,
     {
         for half in [IPV4_LOW_HALF, IPV4_HIGH_HALF] {
-            let entry = TrackedRouteV4 {
-                net: half,
-                target: RouteTarget::Blackhole,
-            };
             if self.installed_routes_v4.iter().any(|r| r.net == half) {
                 continue;
             }
-            if let Some(out) = get_v4(half)
-                && is_keel_freebsd_blackhole_route_get_output(&out, "127.0.0.1", false)
-            {
-                self.installed_routes_v4.push(entry);
-                if self.if_name.is_empty() {
-                    self.if_name.push_str(if_name);
+            if let Some(out) = get_v4(half)? {
+                if is_keel_freebsd_blackhole_route_get_output(&out, "127.0.0.1", false) {
+                    self.installed_routes_v4.push(TrackedRouteV4 {
+                        net: half,
+                        target: RouteTarget::Blackhole,
+                    });
+                    if self.if_name.is_empty() {
+                        self.if_name.push_str(if_name);
+                    }
+                } else if let Some(iface) =
+                    is_keel_freebsd_slash1_interface_route_get_output(&out, if_name, false)
+                {
+                    self.installed_routes_v4.push(TrackedRouteV4 {
+                        net: half,
+                        target: RouteTarget::Interface,
+                    });
+                    if self.if_name.is_empty() {
+                        self.if_name.push_str(&iface);
+                    }
                 }
             }
         }
         for half in [IPV6_LOW_HALF, IPV6_HIGH_HALF] {
-            let entry = TrackedRouteV6 {
-                net: half,
-                target: RouteTarget::Blackhole,
-            };
             if self.installed_routes_v6.iter().any(|r| r.net == half) {
                 continue;
             }
-            if let Some(out) = get_v6(half)
-                && is_keel_freebsd_blackhole_route_get_output(&out, "::1", true)
-            {
-                self.installed_routes_v6.push(entry);
-                if self.if_name.is_empty() {
-                    self.if_name.push_str(if_name);
+            if let Some(out) = get_v6(half)? {
+                if is_keel_freebsd_blackhole_route_get_output(&out, "::1", true) {
+                    self.installed_routes_v6.push(TrackedRouteV6 {
+                        net: half,
+                        target: RouteTarget::Blackhole,
+                    });
+                    if self.if_name.is_empty() {
+                        self.if_name.push_str(if_name);
+                    }
+                } else if let Some(iface) =
+                    is_keel_freebsd_slash1_interface_route_get_output(&out, if_name, true)
+                {
+                    self.installed_routes_v6.push(TrackedRouteV6 {
+                        net: half,
+                        target: RouteTarget::Interface,
+                    });
+                    if self.if_name.is_empty() {
+                        self.if_name.push_str(&iface);
+                    }
                 }
             }
         }
+        Ok(())
     }
 
-    fn adopt_existing_blackhole_routes(&mut self, if_name: &str) {
+    fn adopt_existing_blackhole_routes(&mut self, if_name: &str) -> Result<(), HostNetError> {
         if !Path::new(ROUTE_BIN).is_file() {
-            return;
+            return Ok(());
         }
         self.adopt_existing_blackhole_routes_with(
             if_name,
@@ -830,16 +986,16 @@ impl FreeBsdHostNet {
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                run_cmd_stdout(ROUTE_BIN, &args).ok()
+                run_route_get_stdout(&args)
             },
             |half| {
                 let args = ["-n", "get", "-inet6", &half.to_string()]
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                run_cmd_stdout(ROUTE_BIN, &args).ok()
+                run_route_get_stdout(&args)
             },
-        );
+        )
     }
 
     fn reconcile_routes_with<F4, F6>(
@@ -966,21 +1122,27 @@ impl FreeBsdHostNet {
             }
         }
 
+        let mut next_v4 = desired_v4.to_vec();
         for &entry in &self.installed_routes_v4 {
             let keep_or_upgraded = same_if && desired_v4.iter().any(|d| d.net == entry.net);
-            if !keep_or_upgraded {
-                drop(run_v4("delete", &rm_if, entry));
+            if !keep_or_upgraded
+                && !route_delete_succeeded_or_absent(run_v4("delete", &rm_if, entry))
+            {
+                next_v4.push(entry);
             }
         }
+        let mut next_v6 = desired_v6.to_vec();
         for &entry in &self.installed_routes_v6 {
             let keep_or_upgraded = same_if && desired_v6.iter().any(|d| d.net == entry.net);
-            if !keep_or_upgraded {
-                drop(run_v6("delete", &rm_if, entry));
+            if !keep_or_upgraded
+                && !route_delete_succeeded_or_absent(run_v6("delete", &rm_if, entry))
+            {
+                next_v6.push(entry);
             }
         }
 
-        self.installed_routes_v4 = desired_v4.to_vec();
-        self.installed_routes_v6 = desired_v6.to_vec();
+        self.installed_routes_v4 = next_v4;
+        self.installed_routes_v6 = next_v6;
         self.if_name.clear();
         self.if_name.push_str(if_name);
         Ok(())
@@ -1053,7 +1215,16 @@ impl HostNet for FreeBsdHostNet {
             changed_v6 = true;
         }
 
-        self.adopt_existing_blackhole_routes(&routes.if_name);
+        if let Err(e) = self.adopt_existing_blackhole_routes(&routes.if_name) {
+            self.restore_addresses_on_error(
+                &routes.if_name,
+                prev_self_v4,
+                changed_v4,
+                prev_self_v6,
+                changed_v6,
+            );
+            return Err(e);
+        }
         if let Err(e) = self.reconcile_routes_with(
             &routes.if_name,
             &desired_v4,
@@ -1091,7 +1262,7 @@ impl HostNet for FreeBsdHostNet {
         };
         // Adopt any surviving kernel FIB-0 `/1` blackhole routes BEFORE planning/FIB checks so
         // an early error never leaves `has_active_exit_killswitch` reporting `false` (`[H-12]`).
-        self.adopt_existing_blackhole_routes(&pre_routes.if_name);
+        self.adopt_existing_blackhole_routes(&pre_routes.if_name)?;
         let (desired_v4, desired_v6) = plan_freebsd_routes(&pre_routes, underlay_fib)?;
         if let Some(fib) = underlay_fib {
             verify_freebsd_underlay_fib_usable(fib)?;
@@ -1210,28 +1381,61 @@ impl HostNet for FreeBsdHostNet {
     }
 
     fn has_active_exit_killswitch(&mut self) -> bool {
-        if !self.installed_routes_v4.is_empty() || !self.installed_routes_v6.is_empty() {
+        if self
+            .installed_routes_v4
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1)
+            || self
+                .installed_routes_v6
+                .iter()
+                .any(|r| r.net.prefix_len() <= 1)
+        {
             return true;
         }
         let if_name = self.if_name.clone();
-        self.adopt_existing_blackhole_routes(&if_name);
-        !self.installed_routes_v4.is_empty() || !self.installed_routes_v6.is_empty()
+        if self.adopt_existing_blackhole_routes(&if_name).is_err() {
+            return true;
+        }
+        self.installed_routes_v4
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1)
+            || self
+                .installed_routes_v6
+                .iter()
+                .any(|r| r.net.prefix_len() <= 1)
     }
 
     fn teardown(&mut self) {
         self.resolvconf_handled = false;
-        for &entry in &self.installed_routes_v6 {
-            run_route_del_v6_ignore(&self.if_name, entry);
+        let had_exit_routes = self
+            .installed_routes_v4
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1)
+            || self
+                .installed_routes_v6
+                .iter()
+                .any(|r| r.net.prefix_len() <= 1);
+        if !had_exit_routes && let Some(prev_if) = self.resolvconf_if.take() {
+            run_resolvconf_del_ignore(&prev_if);
         }
-        self.installed_routes_v6.clear();
-        for &entry in &self.installed_routes_v4 {
-            run_route_del_v4_ignore(&self.if_name, entry);
-        }
-        self.installed_routes_v4.clear();
+        let if_name = self.if_name.clone();
+        self.installed_routes_v6.retain(|&entry| {
+            !route_delete_succeeded_or_absent(run_route_verb_v6("delete", &if_name, entry))
+        });
+        self.installed_routes_v4.retain(|&entry| {
+            !route_delete_succeeded_or_absent(run_route_verb_v4("delete", &if_name, entry))
+        });
         let killswitch_stuck = self.has_active_exit_killswitch();
         if let Some(prev_if) = self.resolvconf_if.take() {
-            if !killswitch_stuck || prev_if != STANDBY_RESOLVCONF_IF {
+            if !killswitch_stuck {
                 run_resolvconf_del_ignore(&prev_if);
+            } else if prev_if != STANDBY_RESOLVCONF_IF {
+                if resolvconf_available() && set_freebsd_standby_resolvconf(true).is_ok() {
+                    run_resolvconf_del_ignore(&prev_if);
+                    self.resolvconf_if = Some(STANDBY_RESOLVCONF_IF.to_owned());
+                } else {
+                    self.resolvconf_if = Some(prev_if);
+                }
             } else {
                 self.resolvconf_if = Some(prev_if);
             }
@@ -1615,25 +1819,26 @@ mod tests {
             "keel0",
             |net| {
                 if net == IPV4_LOW_HALF || net == IPV4_HIGH_HALF {
-                    Some(
+                    Ok(Some(
                         "mask: 128.0.0.0\ngateway: 127.0.0.1\nflags: <UP,GATEWAY,STATIC,BLACKHOLE>\n"
                             .to_owned(),
-                    )
+                    ))
                 } else {
-                    None
+                    Ok(None)
                 }
             },
             |net| {
                 if net == IPV6_LOW_HALF || net == IPV6_HIGH_HALF {
-                    Some(
+                    Ok(Some(
                         "mask: 8000::\ngateway: ::1\nflags: <UP,GATEWAY,STATIC,BLACKHOLE>\n"
                             .to_owned(),
-                    )
+                    ))
                 } else {
-                    None
+                    Ok(None)
                 }
             },
-        );
+        )
+        .unwrap();
         assert_eq!(host.if_name, "keel0");
         assert_eq!(host.installed_routes_v4.len(), 2);
         assert_eq!(host.installed_routes_v6.len(), 2);
@@ -1652,5 +1857,53 @@ mod tests {
     #[test]
     fn h15_standby_resolvconf_if_is_valid() {
         assert!(valid_if_name(STANDBY_RESOLVCONF_IF));
+    }
+
+    #[test]
+    fn post_b654850_freebsd_adopts_slash1_interface_and_ignores_non_exit_routes() {
+        let mut host = FreeBsdHostNet::new();
+        host.installed_routes_v4.push(TrackedRouteV4 {
+            net: "10.20.0.0/24".parse().unwrap(),
+            target: RouteTarget::Interface,
+        });
+        host.if_name = "keel0".to_owned();
+        // Wait: on Linux/macOS `/sbin/route` is absent, so `adopt_existing_blackhole_routes` returns `Ok(())`.
+        assert!(
+            !host.has_active_exit_killswitch(),
+            "non-exit /24 route must not trigger active exit kill-switch"
+        );
+        host.installed_routes_v4.clear();
+        host.if_name.clear();
+        host.adopt_existing_blackhole_routes_with(
+            "",
+            |net| {
+                if net == IPV4_LOW_HALF {
+                    Ok(Some(
+                        "mask: 128.0.0.0\ninterface: keel0\nflags: <UP,STATIC>\n".to_owned(),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(host.if_name, "keel0");
+        assert_eq!(
+            host.installed_routes_v4,
+            vec![TrackedRouteV4 {
+                net: IPV4_LOW_HALF,
+                target: RouteTarget::Interface,
+            }]
+        );
+        assert!(host.has_active_exit_killswitch());
+        assert!(
+            host.adopt_existing_blackhole_routes_with(
+                "keel0",
+                |_| Err(HostNetError::Route("boom".to_owned())),
+                |_| Ok(None),
+            )
+            .is_err()
+        );
     }
 }

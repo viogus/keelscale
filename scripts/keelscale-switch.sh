@@ -88,8 +88,9 @@ detect_platform() {
 
 cleanup_keel_net() {
   local iface="$1"
+  local state_dir="${KEEL_STATE_DIR:-/var/lib/keelscale}"
   if [ -x /usr/local/bin/keelscaled ] && /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
-    /usr/local/bin/keelscaled cleanup-net --tun "$iface" || true
+    /usr/local/bin/keelscaled cleanup-net --tun "$iface" --state-dir "$state_dir" || true
     return 0
   fi
   if command -v ip >/dev/null 2>&1; then

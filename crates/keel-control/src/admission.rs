@@ -63,7 +63,6 @@ pub const MAX_STAGE_SLOTS_PER_IPV6_SLASH48: usize = 32;
 /// self-eviction cannot drain `hard_sem` headroom (`[M-03]`).
 pub const MAX_HARD_STAGE_SLOTS_PER_IPV6_SLASH48: usize = MAX_STAGE_SLOTS_PER_IPV6_SLASH48 + 8;
 pub const MAX_AUTHED_BODY_DWELL_BUDGET_MS: u64 = 4_000;
-const AUTHED_BODY_DWELL_REFILL_MS_PER_SEC: u64 = 400;
 pub const MAX_UNAUTH_FAILURES_PER_CONN: u8 = 2;
 
 const MAX_TRACKED_IP_BUCKETS: usize = 4096;
@@ -658,10 +657,15 @@ impl EvictingStagePool {
 
 const MAX_DWELL_BUDGET_US: i64 = (MAX_AUTHED_BODY_DWELL_BUDGET_MS * 1_000) as i64;
 const MIN_DWELL_DEBT_US: i64 = -2 * MAX_DWELL_BUDGET_US;
+const DYNAMIC_BODY_PREDEBIT_US: i64 = 2_000_000;
+const MAX_DYNAMIC_BODY_INFLIGHT_PER_PREFIX: usize = 16;
+const PREFIX_MAX_DWELL_BUDGET_US: i64 = 16_000_000;
+const PREFIX_MIN_DWELL_DEBT_US: i64 = -2 * PREFIX_MAX_DWELL_BUDGET_US;
 
 struct MachineSlotState {
     inflight_total: usize,
     dynamic_body_inflight: usize,
+    predebited_slots: usize,
     dwell_budget_us: i64,
     dwell_last: Instant,
     idle_since: Instant,
@@ -676,6 +680,10 @@ impl MachineSlotState {
     }
 
     fn refill_dwell(&mut self, now: Instant) {
+        if self.dynamic_body_inflight > 0 {
+            self.dwell_last = now;
+            return;
+        }
         if self.dwell_budget_us >= MAX_DWELL_BUDGET_US {
             self.dwell_budget_us = MAX_DWELL_BUDGET_US;
             self.dwell_last = now;
@@ -684,10 +692,12 @@ impl MachineSlotState {
         let since_us = u64::try_from(now.saturating_duration_since(self.dwell_last).as_micros())
             .unwrap_or(60_000_000)
             .min(60_000_000);
-        let refill_us = since_us.saturating_mul(AUTHED_BODY_DWELL_REFILL_MS_PER_SEC) / 1_000;
-        if refill_us == 0 {
+        // Exact 400 ms/s == 2 us / 5 us so frequent polling cannot overshoot the refill rate.
+        let steps = since_us / 5;
+        if steps == 0 {
             return;
         }
+        let refill_us = steps.saturating_mul(2);
         let next = self
             .dwell_budget_us
             .saturating_add(i64::try_from(refill_us).unwrap_or(MAX_DWELL_BUDGET_US))
@@ -695,9 +705,7 @@ impl MachineSlotState {
         if next >= MAX_DWELL_BUDGET_US {
             self.dwell_last = now;
         } else {
-            let consumed_us =
-                (refill_us.saturating_mul(1_000)) / AUTHED_BODY_DWELL_REFILL_MS_PER_SEC;
-            self.dwell_last += Duration::from_micros(consumed_us);
+            self.dwell_last += Duration::from_micros(steps.saturating_mul(5));
         }
         self.dwell_budget_us = next;
     }
@@ -713,11 +721,13 @@ impl MachineSlotState {
 
 fn prune_idle_dwell_entries(
     by_machine: &mut HashMap<MachinePublicKey, MachineSlotState>,
+    idle_count_out: &mut usize,
     now: Instant,
 ) {
     by_machine.retain(|_, st| !st.should_prune_when_idle(now));
     let idle_count = by_machine.values().filter(|st| st.is_idle()).count();
     if idle_count <= MAX_IDLE_DWELL_ENTRIES {
+        *idle_count_out = idle_count;
         return;
     }
     let to_drop = idle_count - MAX_IDLE_DWELL_ENTRIES;
@@ -730,10 +740,263 @@ fn prune_idle_dwell_entries(
     for (_, _, mk) in victims.into_iter().take(to_drop) {
         by_machine.remove(&mk);
     }
+    *idle_count_out = MAX_IDLE_DWELL_ENTRIES;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PrefixRateKey {
+    V4([u8; 4]),
+    V6Prefix48([u8; 6]),
+}
+
+fn prefix_rate_key(ip: IpAddr) -> PrefixRateKey {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => PrefixRateKey::V4(v4.octets()),
+        IpAddr::V6(v6) => {
+            let mut s48 = [0u8; 6];
+            s48.copy_from_slice(&v6.octets()[..6]);
+            PrefixRateKey::V6Prefix48(s48)
+        }
+    }
+}
+
+struct PrefixBodyState {
+    inflight: usize,
+    predebited_slots: usize,
+    dwell_budget_us: i64,
+    dwell_last: Instant,
+    idle_since: Instant,
+}
+
+impl PrefixBodyState {
+    fn is_idle(&self) -> bool {
+        self.inflight == 0
+    }
+
+    fn refill_dwell(&mut self, now: Instant) {
+        if self.inflight > 0 {
+            self.dwell_last = now;
+            return;
+        }
+        if self.dwell_budget_us >= PREFIX_MAX_DWELL_BUDGET_US {
+            self.dwell_budget_us = PREFIX_MAX_DWELL_BUDGET_US;
+            self.dwell_last = now;
+            return;
+        }
+        let since_us = u64::try_from(now.saturating_duration_since(self.dwell_last).as_micros())
+            .unwrap_or(60_000_000)
+            .min(60_000_000);
+        // Exact 1600 ms/s == 8 us / 5 us.
+        let steps = since_us / 5;
+        if steps == 0 {
+            return;
+        }
+        let refill_us = steps.saturating_mul(8);
+        let next = self
+            .dwell_budget_us
+            .saturating_add(i64::try_from(refill_us).unwrap_or(PREFIX_MAX_DWELL_BUDGET_US))
+            .min(PREFIX_MAX_DWELL_BUDGET_US);
+        if next >= PREFIX_MAX_DWELL_BUDGET_US {
+            self.dwell_last = now;
+        } else {
+            self.dwell_last += Duration::from_micros(steps.saturating_mul(5));
+        }
+        self.dwell_budget_us = next;
+    }
+
+    fn should_prune_when_idle(&mut self, now: Instant) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        self.refill_dwell(now);
+        self.dwell_budget_us >= PREFIX_MAX_DWELL_BUDGET_US
+    }
+}
+
+struct DynamicPrefixBodyInner {
+    idle_count: usize,
+    last_idle_prune: Instant,
+    by_prefix: HashMap<PrefixRateKey, PrefixBodyState>,
+}
+
+/// Per-source-prefix (IPv4 `/32`, IPv6 `/48`) dynamic body-read concurrency and dwell budget so a
+/// single caller rotating ephemeral `MachinePublicKey`s under a reusable bootstrap key cannot
+/// starve `dynamic_authed_body_sem` (`[H-03]`).
+pub(crate) struct DynamicPrefixBodyLimiter {
+    inner: Mutex<DynamicPrefixBodyInner>,
+}
+
+impl DynamicPrefixBodyLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(DynamicPrefixBodyInner {
+                idle_count: 0,
+                last_idle_prune: Instant::now(),
+                by_prefix: HashMap::new(),
+            }),
+        }
+    }
+
+    fn prune_idle(inner: &mut DynamicPrefixBodyInner, now: Instant) {
+        inner
+            .by_prefix
+            .retain(|_, st| !st.should_prune_when_idle(now));
+        let idle_count = inner.by_prefix.values().filter(|st| st.is_idle()).count();
+        if idle_count <= MAX_IDLE_DWELL_ENTRIES {
+            inner.idle_count = idle_count;
+            return;
+        }
+        let to_drop = idle_count - MAX_IDLE_DWELL_ENTRIES;
+        let mut victims: Vec<(std::cmp::Reverse<i64>, Instant, PrefixRateKey)> = inner
+            .by_prefix
+            .iter()
+            .filter(|(_, st)| st.is_idle())
+            .map(|(k, st)| (std::cmp::Reverse(st.dwell_budget_us), st.idle_since, *k))
+            .collect();
+        victims.sort_by_key(|(budget, idle_since, _)| (*budget, *idle_since));
+        for (_, _, k) in victims.into_iter().take(to_drop) {
+            inner.by_prefix.remove(&k);
+        }
+        inner.idle_count = MAX_IDLE_DWELL_ENTRIES;
+    }
+
+    pub(crate) fn has_budget(&self, peer_ip: IpAddr) -> bool {
+        let key = prefix_rate_key(peer_ip);
+        let now = Instant::now();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(st) = g.by_prefix.get_mut(&key) else {
+            return true;
+        };
+        st.refill_dwell(now);
+        st.dwell_budget_us > 0
+    }
+
+    pub(crate) fn try_take_slot(&self, peer_ip: IpAddr) -> bool {
+        let key = prefix_rate_key(peer_ip);
+        let now = Instant::now();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_present = g.by_prefix.contains_key(&key);
+        let (remove_new, dec_idle) = {
+            let st = g.by_prefix.entry(key).or_insert(PrefixBodyState {
+                inflight: 0,
+                predebited_slots: 0,
+                dwell_budget_us: PREFIX_MAX_DWELL_BUDGET_US,
+                dwell_last: now,
+                idle_since: now,
+            });
+            let was_idle = was_present && st.is_idle();
+            st.refill_dwell(now);
+            if st.dwell_budget_us <= 0 || st.inflight >= MAX_DYNAMIC_BODY_INFLIGHT_PER_PREFIX {
+                (true, false)
+            } else {
+                st.inflight += 1;
+                st.predebited_slots += 1;
+                st.dwell_budget_us =
+                    (st.dwell_budget_us - DYNAMIC_BODY_PREDEBIT_US).max(PREFIX_MIN_DWELL_DEBT_US);
+                (false, was_idle)
+            }
+        };
+        if remove_new {
+            if !was_present {
+                g.by_prefix.remove(&key);
+            }
+            return false;
+        }
+        if dec_idle {
+            g.idle_count = g.idle_count.saturating_sub(1);
+        }
+        true
+    }
+
+    pub(crate) fn release_slot(&self, peer_ip: IpAddr) {
+        let key = prefix_rate_key(peer_ip);
+        let now = Instant::now();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (remove, became_idle) = if let Some(st) = g.by_prefix.get_mut(&key) {
+            let was_idle = st.is_idle();
+            st.inflight = st.inflight.saturating_sub(1);
+            if st.predebited_slots > st.inflight {
+                st.predebited_slots -= 1;
+                st.dwell_budget_us =
+                    (st.dwell_budget_us + DYNAMIC_BODY_PREDEBIT_US).min(PREFIX_MAX_DWELL_BUDGET_US);
+            }
+            let idle = st.is_idle();
+            let became = idle && !was_idle;
+            if became {
+                st.idle_since = now;
+            }
+            (st.should_prune_when_idle(now), became)
+        } else {
+            (false, false)
+        };
+        if became_idle {
+            g.idle_count += 1;
+        }
+        if remove {
+            g.by_prefix.remove(&key);
+            g.idle_count = g.idle_count.saturating_sub(1);
+        } else if g.idle_count > MAX_IDLE_DWELL_ENTRIES
+            || (became_idle
+                && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
+        {
+            g.last_idle_prune = now;
+            Self::prune_idle(&mut g, now);
+        }
+    }
+
+    pub(crate) fn record_dwell(&self, peer_ip: IpAddr, elapsed: Duration) {
+        let key = prefix_rate_key(peer_ip);
+        let charge_us =
+            i64::try_from(elapsed.as_micros().max(1_000)).unwrap_or(PREFIX_MAX_DWELL_BUDGET_US * 2);
+        let now = Instant::now();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_present = g.by_prefix.contains_key(&key);
+        {
+            let st = g.by_prefix.entry(key).or_insert(PrefixBodyState {
+                inflight: 0,
+                predebited_slots: 0,
+                dwell_budget_us: PREFIX_MAX_DWELL_BUDGET_US,
+                dwell_last: now,
+                idle_since: now,
+            });
+            st.refill_dwell(now);
+            if st.predebited_slots > 0 {
+                st.predebited_slots -= 1;
+                let restored =
+                    (st.dwell_budget_us + DYNAMIC_BODY_PREDEBIT_US).min(PREFIX_MAX_DWELL_BUDGET_US);
+                st.dwell_budget_us = (restored - charge_us).max(PREFIX_MIN_DWELL_DEBT_US);
+            } else {
+                st.dwell_budget_us = (st.dwell_budget_us - charge_us).max(PREFIX_MIN_DWELL_DEBT_US);
+            }
+            if st.is_idle() {
+                st.idle_since = now;
+            }
+        }
+        if !was_present {
+            g.idle_count += 1;
+        }
+        if g.idle_count > MAX_IDLE_DWELL_ENTRIES {
+            g.last_idle_prune = now;
+            Self::prune_idle(&mut g, now);
+        }
+    }
 }
 
 struct MachineLimiterInner {
     next_id: u64,
+    idle_count: usize,
     last_idle_prune: Instant,
     by_machine: HashMap<MachinePublicKey, MachineSlotState>,
 }
@@ -764,23 +1027,34 @@ impl Drop for MachineReservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (remove, became_idle) = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+            let was_idle = st.is_idle();
             st.inflight_total = st.inflight_total.saturating_sub(1);
             let idle = st.is_idle();
-            if idle {
+            let became = idle && !was_idle;
+            if became {
                 st.idle_since = now;
             }
-            (st.should_prune_when_idle(now), idle)
+            (st.should_prune_when_idle(now), became)
         } else {
             (false, false)
         };
+        if became_idle {
+            g.idle_count += 1;
+        }
         if remove {
             g.by_machine.remove(&self.machine_key);
-        } else if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES
+            g.idle_count = g.idle_count.saturating_sub(1);
+        } else if g.idle_count > MAX_IDLE_DWELL_ENTRIES
             || (became_idle
                 && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
         {
             g.last_idle_prune = now;
-            prune_idle_dwell_entries(&mut g.by_machine, now);
+            let MachineLimiterInner {
+                by_machine,
+                idle_count,
+                ..
+            } = &mut *g;
+            prune_idle_dwell_entries(by_machine, idle_count, now);
         }
     }
 }
@@ -800,24 +1074,35 @@ impl Drop for MachineSessionGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (remove, became_idle) = if let Some(st) = g.by_machine.get_mut(&self.machine_key) {
+            let was_idle = st.is_idle();
             st.active_slots.remove(&self.slot_id);
             st.inflight_total = st.inflight_total.saturating_sub(1);
             let idle = st.is_idle();
-            if idle {
+            let became = idle && !was_idle;
+            if became {
                 st.idle_since = now;
             }
-            (st.should_prune_when_idle(now), idle)
+            (st.should_prune_when_idle(now), became)
         } else {
             (false, false)
         };
+        if became_idle {
+            g.idle_count += 1;
+        }
         if remove {
             g.by_machine.remove(&self.machine_key);
-        } else if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES
+            g.idle_count = g.idle_count.saturating_sub(1);
+        } else if g.idle_count > MAX_IDLE_DWELL_ENTRIES
             || (became_idle
                 && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
         {
             g.last_idle_prune = now;
-            prune_idle_dwell_entries(&mut g.by_machine, now);
+            let MachineLimiterInner {
+                by_machine,
+                idle_count,
+                ..
+            } = &mut *g;
+            prune_idle_dwell_entries(by_machine, idle_count, now);
         }
     }
 }
@@ -829,6 +1114,7 @@ impl MachineSessionLimiter {
             hard_max_inflight: hard_max_inflight.max(max_active).max(1),
             inner: Mutex::new(MachineLimiterInner {
                 next_id: 1,
+                idle_count: 0,
                 last_idle_prune: Instant::now(),
                 by_machine: HashMap::new(),
             }),
@@ -863,16 +1149,26 @@ impl MachineSessionLimiter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(st) = g.by_machine.get_mut(machine_key) else {
-            return false;
+        let dec_idle = {
+            let Some(st) = g.by_machine.get_mut(machine_key) else {
+                return false;
+            };
+            let was_idle = st.is_idle();
+            st.refill_dwell(now);
+            if st.dwell_budget_us <= 0
+                || st.dynamic_body_inflight >= MAX_AUTHED_BODY_INFLIGHT_PER_DYNAMIC_MACHINE
+            {
+                return false;
+            }
+            st.dynamic_body_inflight += 1;
+            st.predebited_slots += 1;
+            st.dwell_budget_us =
+                (st.dwell_budget_us - DYNAMIC_BODY_PREDEBIT_US).max(MIN_DWELL_DEBT_US);
+            was_idle
         };
-        st.refill_dwell(now);
-        if st.dwell_budget_us <= 0
-            || st.dynamic_body_inflight >= MAX_AUTHED_BODY_INFLIGHT_PER_DYNAMIC_MACHINE
-        {
-            return false;
+        if dec_idle {
+            g.idle_count = g.idle_count.saturating_sub(1);
         }
-        st.dynamic_body_inflight += 1;
         true
     }
 
@@ -883,23 +1179,39 @@ impl MachineSessionLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (remove, became_idle) = if let Some(st) = g.by_machine.get_mut(machine_key) {
+            let was_idle = st.is_idle();
             st.dynamic_body_inflight = st.dynamic_body_inflight.saturating_sub(1);
+            if st.predebited_slots > st.dynamic_body_inflight {
+                st.predebited_slots -= 1;
+                st.dwell_budget_us =
+                    (st.dwell_budget_us + DYNAMIC_BODY_PREDEBIT_US).min(MAX_DWELL_BUDGET_US);
+            }
             let idle = st.is_idle();
-            if idle {
+            let became = idle && !was_idle;
+            if became {
                 st.idle_since = now;
             }
-            (st.should_prune_when_idle(now), idle)
+            (st.should_prune_when_idle(now), became)
         } else {
             (false, false)
         };
+        if became_idle {
+            g.idle_count += 1;
+        }
         if remove {
             g.by_machine.remove(machine_key);
-        } else if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES
+            g.idle_count = g.idle_count.saturating_sub(1);
+        } else if g.idle_count > MAX_IDLE_DWELL_ENTRIES
             || (became_idle
                 && now.saturating_duration_since(g.last_idle_prune) >= Duration::from_secs(1))
         {
             g.last_idle_prune = now;
-            prune_idle_dwell_entries(&mut g.by_machine, now);
+            let MachineLimiterInner {
+                by_machine,
+                idle_count,
+                ..
+            } = &mut *g;
+            prune_idle_dwell_entries(by_machine, idle_count, now);
         }
     }
 
@@ -919,31 +1231,51 @@ impl MachineSessionLimiter {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let st = g
-                .by_machine
-                .entry(*machine_key)
-                .or_insert_with(|| MachineSlotState {
-                    inflight_total: 0,
-                    dynamic_body_inflight: 0,
-                    dwell_budget_us: MAX_DWELL_BUDGET_US,
-                    dwell_last: now,
-                    idle_since: now,
-                    active_slots: BTreeMap::new(),
-                });
-            st.refill_dwell(now);
-            st.dwell_budget_us = (st.dwell_budget_us - charge_us).max(MIN_DWELL_DEBT_US);
-            if st.is_idle() {
-                st.idle_since = now;
-            }
-            let exceeded = st.dwell_budget_us < 0;
-            let active_cancels = if exceeded {
-                st.active_slots.values().map(|(_, tx)| tx.clone()).collect()
-            } else {
-                Vec::new()
+            let was_present = g.by_machine.contains_key(machine_key);
+            let (exceeded, active_cancels) = {
+                let st = g
+                    .by_machine
+                    .entry(*machine_key)
+                    .or_insert_with(|| MachineSlotState {
+                        inflight_total: 0,
+                        dynamic_body_inflight: 0,
+                        predebited_slots: 0,
+                        dwell_budget_us: MAX_DWELL_BUDGET_US,
+                        dwell_last: now,
+                        idle_since: now,
+                        active_slots: BTreeMap::new(),
+                    });
+                st.refill_dwell(now);
+                if st.predebited_slots > 0 {
+                    st.predebited_slots -= 1;
+                    let restored =
+                        (st.dwell_budget_us + DYNAMIC_BODY_PREDEBIT_US).min(MAX_DWELL_BUDGET_US);
+                    st.dwell_budget_us = (restored - charge_us).max(MIN_DWELL_DEBT_US);
+                } else {
+                    st.dwell_budget_us = (st.dwell_budget_us - charge_us).max(MIN_DWELL_DEBT_US);
+                }
+                if st.is_idle() {
+                    st.idle_since = now;
+                }
+                let exceeded = st.dwell_budget_us < 0;
+                let active_cancels = if exceeded {
+                    st.active_slots.values().map(|(_, tx)| tx.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                (exceeded, active_cancels)
             };
-            if g.by_machine.len() > MAX_IDLE_DWELL_ENTRIES {
+            if !was_present {
+                g.idle_count += 1;
+            }
+            if g.idle_count > MAX_IDLE_DWELL_ENTRIES {
                 g.last_idle_prune = now;
-                prune_idle_dwell_entries(&mut g.by_machine, now);
+                let MachineLimiterInner {
+                    by_machine,
+                    idle_count,
+                    ..
+                } = &mut *g;
+                prune_idle_dwell_entries(by_machine, idle_count, now);
             }
             if !exceeded {
                 return false;
@@ -993,26 +1325,35 @@ impl MachineSessionLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
-        let st = g
-            .by_machine
-            .entry(machine_key)
-            .or_insert_with(|| MachineSlotState {
-                inflight_total: 0,
-                dynamic_body_inflight: 0,
-                dwell_budget_us: MAX_DWELL_BUDGET_US,
-                dwell_last: now,
-                idle_since: now,
-                active_slots: BTreeMap::new(),
-            });
-        if st.inflight_total >= self.hard_max_inflight {
-            tracing::warn!(
-                %machine_key,
-                hard_max = self.hard_max_inflight,
-                "per-machine authenticated Noise HTTP/2 hard in-flight session cap reached"
-            );
-            return None;
+        let was_present = g.by_machine.contains_key(&machine_key);
+        let dec_idle = {
+            let st = g
+                .by_machine
+                .entry(machine_key)
+                .or_insert_with(|| MachineSlotState {
+                    inflight_total: 0,
+                    dynamic_body_inflight: 0,
+                    predebited_slots: 0,
+                    dwell_budget_us: MAX_DWELL_BUDGET_US,
+                    dwell_last: now,
+                    idle_since: now,
+                    active_slots: BTreeMap::new(),
+                });
+            let was_idle = was_present && st.is_idle();
+            if st.inflight_total >= self.hard_max_inflight {
+                tracing::warn!(
+                    %machine_key,
+                    hard_max = self.hard_max_inflight,
+                    "per-machine authenticated Noise HTTP/2 hard in-flight session cap reached"
+                );
+                return None;
+            }
+            st.inflight_total += 1;
+            was_idle
+        };
+        if dec_idle {
+            g.idle_count = g.idle_count.saturating_sub(1);
         }
-        st.inflight_total += 1;
         Some(MachineReservation {
             limiter: Arc::clone(self),
             machine_key,
@@ -1075,6 +1416,7 @@ pub(crate) struct ConnectionPools {
     pub(crate) dynamic_session_sem: Arc<Semaphore>,
     pub(crate) session_ip_limiter: Arc<HandshakeRateLimiter>,
     pub(crate) machine_limiter: Arc<MachineSessionLimiter>,
+    pub(crate) prefix_body_limiter: Arc<DynamicPrefixBodyLimiter>,
 }
 
 impl ConnectionPools {
@@ -1115,6 +1457,7 @@ impl ConnectionPools {
                 MAX_SESSIONS_PER_MACHINE,
                 HARD_MAX_SESSIONS_PER_MACHINE,
             )),
+            prefix_body_limiter: Arc::new(DynamicPrefixBodyLimiter::new()),
         }
     }
 }
@@ -1188,6 +1531,7 @@ pub(crate) struct ConnAuthTracker {
     dynamic_session_sem: Arc<Semaphore>,
     session_ip_limiter: Arc<HandshakeRateLimiter>,
     machine_limiter: Arc<MachineSessionLimiter>,
+    prefix_body_limiter: Arc<DynamicPrefixBodyLimiter>,
 }
 
 pub(crate) enum RpcFlightTicket {
@@ -1197,6 +1541,7 @@ pub(crate) enum RpcFlightTicket {
         dynamic_body_permit: Option<OwnedSemaphorePermit>,
         body_slot_held: bool,
         machine_body_slot_held: bool,
+        prefix_body_slot_held: bool,
     },
     Unauthed {
         tracker: Arc<ConnAuthTracker>,
@@ -1214,9 +1559,14 @@ impl RpcFlightTicket {
                 dynamic_body_permit,
                 body_slot_held,
                 machine_body_slot_held,
+                prefix_body_slot_held,
             } => {
                 drop(body_permit.take());
                 drop(dynamic_body_permit.take());
+                if *prefix_body_slot_held {
+                    *prefix_body_slot_held = false;
+                    tracker.prefix_body_limiter.release_slot(tracker.peer_ip);
+                }
                 if *machine_body_slot_held {
                     *machine_body_slot_held = false;
                     tracker
@@ -1254,8 +1604,13 @@ impl Drop for RpcFlightTicket {
                 tracker,
                 body_slot_held,
                 machine_body_slot_held,
+                prefix_body_slot_held,
                 ..
             } => {
+                if *prefix_body_slot_held {
+                    *prefix_body_slot_held = false;
+                    tracker.prefix_body_limiter.release_slot(tracker.peer_ip);
+                }
                 if *machine_body_slot_held {
                     *machine_body_slot_held = false;
                     tracker
@@ -1317,6 +1672,7 @@ impl ConnAuthTracker {
             dynamic_session_sem: Arc::clone(&pools.dynamic_session_sem),
             session_ip_limiter: Arc::clone(&pools.session_ip_limiter),
             machine_limiter: Arc::clone(&pools.machine_limiter),
+            prefix_body_limiter: Arc::clone(&pools.prefix_body_limiter),
         })
     }
 
@@ -1359,12 +1715,14 @@ impl ConnAuthTracker {
         if !self.is_authed() {
             return;
         }
-        if self.committed_tier.load(Ordering::Acquire) == 2
-            && self
+        if self.committed_tier.load(Ordering::Acquire) == 2 {
+            self.prefix_body_limiter.record_dwell(self.peer_ip, elapsed);
+            if self
                 .machine_limiter
                 .record_dynamic_body_dwell(&self.client_machine_key, elapsed)
-        {
-            self.force_close_conn();
+            {
+                self.force_close_conn();
+            }
         }
     }
 
@@ -1455,13 +1813,20 @@ impl ConnAuthTracker {
     fn acquire_authed_body_permits(
         &self,
         tier: PreflightAuth,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>, bool), UnauthFlightReject>
-    {
+    ) -> Result<
+        (
+            OwnedSemaphorePermit,
+            Option<OwnedSemaphorePermit>,
+            bool,
+            bool,
+        ),
+        UnauthFlightReject,
+    > {
         if !self.try_take_authed_body_slot() {
             return Err(UnauthFlightReject::BusyOrClosed);
         }
-        let (dynamic_permit, machine_slot_held) = match tier {
-            PreflightAuth::Static => (None, false),
+        let (dynamic_permit, machine_slot_held, prefix_slot_held) = match tier {
+            PreflightAuth::Static => (None, false, false),
             PreflightAuth::Dynamic => {
                 if !self
                     .machine_limiter
@@ -1470,9 +1835,16 @@ impl ConnAuthTracker {
                     self.release_authed_body_slot();
                     return Err(UnauthFlightReject::BusyOrClosed);
                 }
+                if !self.prefix_body_limiter.try_take_slot(self.peer_ip) {
+                    self.machine_limiter
+                        .release_dynamic_body_slot(&self.client_machine_key);
+                    self.release_authed_body_slot();
+                    return Err(UnauthFlightReject::BusyOrClosed);
+                }
                 match Arc::clone(&self.dynamic_authed_body_sem).try_acquire_owned() {
-                    Ok(p) => (Some(p), true),
+                    Ok(p) => (Some(p), true, true),
                     Err(_) => {
+                        self.prefix_body_limiter.release_slot(self.peer_ip);
                         self.machine_limiter
                             .release_dynamic_body_slot(&self.client_machine_key);
                         self.release_authed_body_slot();
@@ -1483,6 +1855,9 @@ impl ConnAuthTracker {
         };
         let Ok(body_permit) = Arc::clone(&self.authed_body_sem).try_acquire_owned() else {
             drop(dynamic_permit);
+            if prefix_slot_held {
+                self.prefix_body_limiter.release_slot(self.peer_ip);
+            }
             if machine_slot_held {
                 self.machine_limiter
                     .release_dynamic_body_slot(&self.client_machine_key);
@@ -1490,7 +1865,12 @@ impl ConnAuthTracker {
             self.release_authed_body_slot();
             return Err(UnauthFlightReject::BodyBudgetExhausted);
         };
-        Ok((body_permit, dynamic_permit, machine_slot_held))
+        Ok((
+            body_permit,
+            dynamic_permit,
+            machine_slot_held,
+            prefix_slot_held,
+        ))
     }
 
     /// Acquire the single-flight unauthenticated RPC ticket (and optional `32 KiB` body memory
@@ -1507,19 +1887,25 @@ impl ConnAuthTracker {
             let ConnPermitStage::Authed { tier, .. } = g.stage else {
                 return Err(UnauthFlightReject::BusyOrClosed);
             };
-            let (body_permit, dynamic_body_permit, body_slot_held, machine_body_slot_held) =
-                if needs_body_budget {
-                    let (bp, dp, mh) = self.acquire_authed_body_permits(tier)?;
-                    (Some(bp), dp, true, mh)
-                } else {
-                    (None, None, false, false)
-                };
+            let (
+                body_permit,
+                dynamic_body_permit,
+                body_slot_held,
+                machine_body_slot_held,
+                prefix_body_slot_held,
+            ) = if needs_body_budget {
+                let (bp, dp, mh, ph) = self.acquire_authed_body_permits(tier)?;
+                (Some(bp), dp, true, mh, ph)
+            } else {
+                (None, None, false, false, false)
+            };
             return Ok(RpcFlightTicket::AlreadyAuthed {
                 tracker: Arc::clone(self),
                 body_permit,
                 dynamic_body_permit,
                 body_slot_held,
                 machine_body_slot_held,
+                prefix_body_slot_held,
             });
         }
 
@@ -1539,19 +1925,25 @@ impl ConnAuthTracker {
         match g.stage {
             ConnPermitStage::Authed { tier, .. } => {
                 drop(body_permit);
-                let (authed_permit, dynamic_body_permit, body_slot_held, machine_body_slot_held) =
-                    if needs_body_budget {
-                        let (bp, dp, mh) = self.acquire_authed_body_permits(tier)?;
-                        (Some(bp), dp, true, mh)
-                    } else {
-                        (None, None, false, false)
-                    };
+                let (
+                    authed_permit,
+                    dynamic_body_permit,
+                    body_slot_held,
+                    machine_body_slot_held,
+                    prefix_body_slot_held,
+                ) = if needs_body_budget {
+                    let (bp, dp, mh, ph) = self.acquire_authed_body_permits(tier)?;
+                    (Some(bp), dp, true, mh, ph)
+                } else {
+                    (None, None, false, false, false)
+                };
                 Ok(RpcFlightTicket::AlreadyAuthed {
                     tracker: Arc::clone(self),
                     body_permit: authed_permit,
                     dynamic_body_permit,
                     body_slot_held,
                     machine_body_slot_held,
+                    prefix_body_slot_held,
                 })
             }
             ConnPermitStage::Closed => Err(UnauthFlightReject::BusyOrClosed),
@@ -1607,10 +1999,9 @@ impl ConnAuthTracker {
                 if !self
                     .machine_limiter
                     .has_dynamic_dwell_budget(&self.client_machine_key)
+                    || !self.prefix_body_limiter.has_budget(self.peer_ip)
                 {
-                    tracing::warn!(
-                        "dynamic authenticated Noise HTTP/2 machine dwell budget exhausted"
-                    );
+                    tracing::warn!("dynamic authenticated Noise HTTP/2 dwell budget exhausted");
                     return None;
                 }
                 let Ok(p) = Arc::clone(&self.dynamic_session_sem).try_acquire_owned() else {
@@ -1745,5 +2136,59 @@ mod tests {
             v6_rxs.iter().any(|rx| *rx.0.borrow()),
             "an over_s48_non_loop slot must be evicted first"
         );
+    }
+
+    #[test]
+    fn h04_overlap_predebit_paused_refill_idle_count_and_prefix_limiter() {
+        let m_lim = Arc::new(MachineSessionLimiter::new(2, 4));
+        let mk = MachinePublicKey::from([0x42u8; 32]);
+        let _res = m_lim.try_reserve(mk).expect("reserve");
+        assert!(m_lim.try_take_dynamic_body_slot(&mk));
+        assert!(m_lim.try_take_dynamic_body_slot(&mk));
+        // Both overlapping slots pre-debited 2_000_000us each out of 4_000_000us budget -> 0 left.
+        assert!(!m_lim.has_dynamic_dwell_budget(&mk));
+        // Wait briefly: refill must stay PAUSED while `dynamic_body_inflight > 0`!
+        let before = m_lim.inner.lock().unwrap().by_machine[&mk].dwell_budget_us;
+        assert_eq!(before, 0);
+        {
+            let mut g = m_lim.inner.lock().unwrap();
+            let st = g.by_machine.get_mut(&mk).unwrap();
+            st.dwell_last = Instant::now() - Duration::from_secs(5);
+            st.refill_dwell(Instant::now());
+            assert_eq!(
+                st.dwell_budget_us, 0,
+                "refill must pause while inflight > 0"
+            );
+        }
+        // Release one slot without dwell charge restores its 2_000_000us pre-debit.
+        m_lim.release_dynamic_body_slot(&mk);
+        assert!(m_lim.has_dynamic_dwell_budget(&mk));
+        m_lim.release_dynamic_body_slot(&mk);
+
+        // Exact 5us quanta refill when idle.
+        {
+            let mut g = m_lim.inner.lock().unwrap();
+            let st = g.by_machine.get_mut(&mk).unwrap();
+            let t0 = Instant::now();
+            st.dwell_budget_us = 0;
+            st.dwell_last = t0;
+            st.refill_dwell(t0 + Duration::from_micros(10_000));
+            assert_eq!(st.dwell_budget_us, 4_000);
+        }
+
+        // `/48` prefix body limiter enforces aggregate 16_000_000us pre-debit budget (8 slots * 2s).
+        let p_lim = DynamicPrefixBodyLimiter::new();
+        let mut taken = 0usize;
+        for i in 0..10u16 {
+            let ip: IpAddr = format!("2001:db8:abcd:{i:x}::1").parse().unwrap();
+            if p_lim.try_take_slot(ip) {
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, 8);
+        for i in 0..8u16 {
+            let ip: IpAddr = format!("2001:db8:abcd:{i:x}::1").parse().unwrap();
+            p_lim.release_slot(ip);
+        }
     }
 }

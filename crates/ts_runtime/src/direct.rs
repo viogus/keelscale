@@ -511,7 +511,10 @@ impl DirectManager {
         self.stun_sweep_once(sock).await;
         // Go's `ReSTUN` re-runs endpoint determination, which asks the port mapper too.
         #[cfg(feature = "portmapper")]
-        if let Some(pm) = &self.portmap {
+        if self.live_self_node_seen.load(Ordering::Acquire)
+            && !sock.only_tcp_443()
+            && let Some(pm) = &self.portmap
+        {
             pm.kick();
         }
         Ok(())

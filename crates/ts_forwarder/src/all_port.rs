@@ -135,6 +135,10 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     // `run_tcp_port` gets a clone; a flow holds a global permit for its lifetime (in addition to
     // the per-port cap). Bounds the per-port × MAX_PORTS multiplier (see [`MAX_GLOBAL_TCP_SPLICES`]).
     let global_inflight = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
+    let per_src_flows = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
+        crate::port_gate::MAX_FLOWS_PER_SRC,
+    ));
+    let mut port_semaphores: HashMap<u16, Arc<Semaphore>> = HashMap::new();
 
     // (port, generation) channel: a per-port listener task sends its `(port, generation)` back when
     // it exits so the manager removes it from the active set without ever evicting a newer
@@ -161,7 +165,8 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     tracing::warn!(%port, "all-port: at max active tcp ports ({MAX_PORTS}); dropping new port");
                     continue;
                 }
-                if src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
+                let src_key = crate::port_gate::src_quota_key(src_ip);
+                if src_counts.get(&src_key).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
                     tracing::warn!(%port, %src_ip, "all-port: per-source tcp port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
@@ -173,13 +178,18 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
                 let global_inflight = global_inflight.clone();
+                let port_inflight = port_semaphores
+                    .entry(port)
+                    .or_insert_with(|| Arc::new(Semaphore::new(crate::tcp::MAX_INFLIGHT_SPLICES)))
+                    .clone();
+                let per_src = per_src_flows.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
                 let task_live = Arc::clone(&live_flows);
                 let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
                 let task_activity = Arc::clone(&activity_count);
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), None, Some(task_live), Some(task_activity)).await
+                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), Some(port_inflight), Some(per_src), None, Some(task_live), Some(task_activity)).await
                     {
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
@@ -187,12 +197,12 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                *src_counts.entry(src_ip).or_insert(0) += 1;
+                *src_counts.entry(src_key).or_insert(0) += 1;
                 ports.insert(
                     port,
                     PortEntry {
                         generation,
-                        owner_src: src_ip,
+                        owner_src: src_key,
                         live_flows,
                         activity_count,
                         last_activity_count: 0,
@@ -234,6 +244,10 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     }
                     keep
                 });
+                port_semaphores.retain(|port, sem| {
+                    ports.contains_key(port)
+                        || sem.available_permits() < crate::tcp::MAX_INFLIGHT_SPLICES
+                });
                 let reaped = before - ports.len();
                 if reaped > 0 {
                     tracing::debug!(reaped, "all-port: reaped idle tcp listeners");
@@ -259,6 +273,9 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     // analogue of the TCP manager's `global_inflight`); caps aggregate concurrent UDP flows across
     // all ports. See [`MAX_GLOBAL_UDP_FLOWS`].
     let global_flows = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
+    let per_src_flows = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
+        crate::port_gate::MAX_FLOWS_PER_SRC,
+    ));
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
@@ -282,7 +299,8 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     tracing::warn!(%port, "all-port: at max active udp ports ({MAX_PORTS}); dropping new port");
                     continue;
                 }
-                if src_counts.get(&src_ip).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
+                let src_key = crate::port_gate::src_quota_key(src_ip);
+                if src_counts.get(&src_key).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
                     tracing::warn!(%port, %src_ip, "all-port: per-source udp port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
@@ -294,13 +312,14 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
                 let global_flows = global_flows.clone();
+                let per_src = per_src_flows.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
                 let task_live = Arc::clone(&live_flows);
                 let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
                 let task_activity = Arc::clone(&activity_count);
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_udp_port(channel, port, routes, dialer, Some(global_flows), None, Some(task_live), Some(task_activity)).await
+                        run_udp_port(channel, port, routes, dialer, Some(global_flows), Some(per_src), None, Some(task_live), Some(task_activity)).await
                     {
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
@@ -308,12 +327,12 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     let _ = exit_tx.try_send((port, generation));
                 })
                 .abort_handle();
-                *src_counts.entry(src_ip).or_insert(0) += 1;
+                *src_counts.entry(src_key).or_insert(0) += 1;
                 ports.insert(
                     port,
                     PortEntry {
                         generation,
-                        owner_src: src_ip,
+                        owner_src: src_key,
                         live_flows,
                         activity_count,
                         last_activity_count: 0,
@@ -389,6 +408,10 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
 
     let global_tcp = Arc::new(Semaphore::new(MAX_GLOBAL_TCP_SPLICES));
     let global_udp = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
+    let per_src_flows = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
+        crate::port_gate::MAX_FLOWS_PER_SRC,
+    ));
+    let mut tcp_port_semaphores: HashMap<u16, Arc<Semaphore>> = HashMap::new();
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<PortRef>();
 
     // The current listener per port: its generation, abort handle and (UDP) live-flow count. A UDP
@@ -408,13 +431,24 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
     let start = |port_ref: PortRef,
                  tasks: &mut tokio::task::JoinSet<Result<(), Error>>,
                  task_ports: &mut HashMap<tokio::task::Id, PortRef>,
-                 listeners: &mut HashMap<(Proto, u16), Listener>| {
+                 listeners: &mut HashMap<(Proto, u16), Listener>,
+                 tcp_port_semaphores: &mut HashMap<u16, Arc<Semaphore>>| {
         let (proto, port, generation) = port_ref;
         tracing::debug!(?proto, %port, generation, "all-port: opening listener for gated port");
         let live_flows = Some(Arc::new(AtomicUsize::new(0)));
         let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let (channel, routes, dialer) = (channel.clone(), routes.clone(), dialer.clone());
-        let (global_tcp, global_udp) = (global_tcp.clone(), global_udp.clone());
+        let (global_tcp, global_udp, per_src) = (
+            global_tcp.clone(),
+            global_udp.clone(),
+            per_src_flows.clone(),
+        );
+        let port_inflight = (proto == Proto::Tcp).then(|| {
+            tcp_port_semaphores
+                .entry(port)
+                .or_insert_with(|| Arc::new(Semaphore::new(crate::tcp::MAX_INFLIGHT_SPLICES)))
+                .clone()
+        });
         let (port_live, port_act, ready_tx) = (
             live_flows.clone(),
             Arc::clone(&activity_count),
@@ -431,6 +465,8 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             routes,
                             dialer,
                             Some(global_tcp),
+                            port_inflight,
+                            Some(per_src),
                             Some(registered_tx),
                             port_live,
                             Some(port_act),
@@ -444,6 +480,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             routes,
                             dialer,
                             Some(global_udp),
+                            Some(per_src),
                             Some(registered_tx),
                             port_live,
                             Some(port_act),
@@ -488,7 +525,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                 // The gate keeps a sender while it exists, and we hold the gate.
                 let Some(port_ref) = req else { return Ok(()) };
                 if gate.is_opening(port_ref) {
-                    start(port_ref, &mut tasks, &mut task_ports, &mut listeners);
+                    start(port_ref, &mut tasks, &mut task_ports, &mut listeners, &mut tcp_port_semaphores);
                 }
             }
             Some(port_ref) = ready_rx.recv() => {
@@ -518,7 +555,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                 if let Some(reopen) = gate.listener_ended(port_ref)
                     && gate.is_opening(reopen)
                 {
-                    start(reopen, &mut tasks, &mut task_ports, &mut listeners);
+                    start(reopen, &mut tasks, &mut task_ports, &mut listeners, &mut tcp_port_semaphores);
                 }
             }
             _ = reap.tick() => {
@@ -549,10 +586,14 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                         if let Some(reopen) = gate.listener_ended(port_ref)
                             && gate.is_opening(reopen)
                         {
-                            start(reopen, &mut tasks, &mut task_ports, &mut listeners);
+                            start(reopen, &mut tasks, &mut task_ports, &mut listeners, &mut tcp_port_semaphores);
                         }
                     }
                 }
+                tcp_port_semaphores.retain(|port, sem| {
+                    listeners.contains_key(&(Proto::Tcp, *port))
+                        || sem.available_permits() < crate::tcp::MAX_INFLIGHT_SPLICES
+                });
             }
         }
     }

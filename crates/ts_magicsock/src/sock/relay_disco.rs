@@ -91,6 +91,9 @@ impl MagicSock {
         };
         {
             let mut relay = lock(&self.relay_paths);
+            if self.only_tcp_443() {
+                return false;
+            }
             if !relay.insert_at(peer, endpoint, generation, Instant::now()) {
                 tracing::trace!(%peer, "ignoring superseded relay endpoint allocation");
                 m.disco_call_me_maybe_via_recv_rejected.inc();
@@ -309,6 +312,9 @@ impl MagicSock {
         let wire = disco::geneve_encap_disco(vni, true, &frame);
         {
             let mut relay = lock(&self.relay_paths);
+            if self.only_tcp_443() {
+                return Ok(());
+            }
             let Some(path) = relay.get_slot_mut(&owner_peer, &server, vni) else {
                 return Ok(());
             };
@@ -482,6 +488,9 @@ impl MagicSock {
         }
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
+        if self.only_tcp_443() {
+            return;
+        }
         let Some(path) = relay.get_for_inbound_pong_mut(&sender, &tx_id, from, vni) else {
             return;
         };
@@ -826,6 +835,7 @@ impl MagicSock {
 
     const MAX_DISCO_AUX_ENTRIES: usize = 4096;
     const MAX_DISCO_FRAME_LEN: usize = 4096;
+    const MAX_UDP_DISCO_FRAME_LEN: usize = 512;
 
     /// Populate `cached_self_ips` from ALL up host interface IPs (unfiltered) plus any advertised
     /// endpoints so wildcard-bound `is_own_bound_endpoint` blocks self-hairpinning immediately at
@@ -1040,6 +1050,7 @@ impl MagicSock {
         lock(&self.stun_in_flight).clear();
         lock(&self.relay_paths).clear();
         lock(&self.active_udp_legs).clear();
+        lock(&self.connected).clear();
     }
 
     pub(super) fn has_seen_ping(&self, sender: DiscoPublicKey, tx_id: disco::TxId) -> bool {
@@ -1132,20 +1143,20 @@ impl MagicSock {
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,
         from_ip: IpAddr,
-        _claimed_sender: DiscoPublicKey,
+        claimed_sender: DiscoPublicKey,
         known_ip_for_sender: bool,
     ) -> bool {
         const SRC_BURST_MT: u64 = 256_000;
         const SRC_REFILL_PER_SEC: u64 = 128;
         const KNOWN_BURST_MT: u64 = 1_024_000;
         const KNOWN_REFILL_PER_SEC: u64 = 512;
+        const SENDER_BURST_MT: u64 = 2_048_000;
+        const SENDER_REFILL_PER_SEC: u64 = 1_024;
         const PRE_AEAD_BURST_MT: u64 = 65_536_000;
         const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
         let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
         if known_ip_for_sender {
-            // Bounded per-source pre-AEAD cap even for known peers/relays so one IP cannot drain
-            // the global `32,768/s` pre-AEAD bucket (`[H-07]`).
             let mut known_buckets = lock(&self.udp_pre_aead_known_buckets);
             if !Self::refill_and_take_mt(
                 &mut known_buckets[slot],
@@ -1162,6 +1173,21 @@ impl MagicSock {
                 now,
                 SRC_BURST_MT,
                 SRC_REFILL_PER_SEC,
+            ) {
+                return false;
+            }
+        }
+        let sender_slot = {
+            use std::hash::BuildHasher as _;
+            (self.disco_src_hasher.hash_one(claimed_sender.to_bytes()) as usize) % 256
+        };
+        {
+            let mut sender_buckets = lock(&self.udp_pre_aead_sender_buckets);
+            if !Self::refill_and_take_mt(
+                &mut sender_buckets[sender_slot],
+                now,
+                SENDER_BURST_MT,
+                SENDER_REFILL_PER_SEC,
             ) {
                 return false;
             }
@@ -1243,10 +1269,15 @@ impl MagicSock {
         datagram: &mut [u8],
         from_ip: IpAddr,
     ) -> Option<(Inbound, [u8; 24])> {
-        if datagram.len() > Self::MAX_DISCO_FRAME_LEN || datagram.len() < 62 {
+        if datagram.len() > Self::MAX_UDP_DISCO_FRAME_LEN || datagram.len() < 62 {
             return None;
         }
         let claimed_sender = disco::peek_sender_pub(datagram)?;
+        if claimed_sender == self.our_disco.public_key()
+            || !ts_keys::is_contributory_x25519_public(&claimed_sender.to_bytes())
+        {
+            return None;
+        }
         let mut rx_nonce = [0u8; 24];
         rx_nonce.copy_from_slice(&datagram[38..62]);
         let (known_in_paths, known_ip) = {
@@ -1319,6 +1350,11 @@ impl MagicSock {
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
             return Err(crate::error::DiscoError::Malformed);
         };
+        if claimed_sender == self.our_disco.public_key()
+            || !ts_keys::is_contributory_x25519_public(&claimed_sender.to_bytes())
+        {
+            return Err(crate::error::DiscoError::Malformed);
+        }
         let mut rx_nonce = [0u8; 24];
         rx_nonce.copy_from_slice(&frame[38..62]);
         let existing = {
@@ -1960,23 +1996,48 @@ impl MagicSock {
                 }
 
                 let local_ip = self.sanitize_local_ip(local_ip);
-                // The ping passed the binding, target, and replay checks; learn its source and pong it.
+                // The ping passed the binding, target, and replay checks; account for it, then
+                // skip candidate learning, probing, and pong emission under only-tcp-443 (matching
+                // `Inbound::Pong` below).
                 m.disco_ping_recv.inc();
+                if self.only_tcp_443() {
+                    return Ok(());
+                }
                 // Learn this source as a candidate path for the sender and answer the ping.
                 self.add_peer_endpoints(sender, [from]);
+                let canon_from = canonical_socket_addr(from);
+                let contested = matches!(
+                    lock(&self.addr_to_disco).get(&canon_from).copied(),
+                    Some(other) if other != sender
+                );
                 if let Some(ip) = local_ip {
-                    let canonical_from = canonical_socket_addr(from);
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&sender) {
                         // Do not let an unbest/cross-interface Ping clobber a trusted best path's
                         // validated `local_ip` (prevents sticky RFC1918 LAN IP poisoning on WAN).
-                        let protect_best = pp.best_addr(Instant::now()) == Some(canonical_from)
+                        let protect_best = pp.best_addr(Instant::now()) == Some(canon_from)
                             && pp
-                                .candidate_local_ip(canonical_from)
+                                .candidate_local_ip(canon_from)
                                 .is_some_and(|cur| cur != ip.to_canonical());
                         if !protect_best {
-                            pp.set_candidate_local_ip(canonical_from, Some(ip));
+                            pp.set_candidate_local_ip(canon_from, Some(ip));
                         }
+                    }
+                }
+                if contested && self.allow_derp_peer_signal(sender, 5) {
+                    let probe_tx: disco::TxId = rand::random();
+                    let probe_now = Instant::now();
+                    lock(&self.paths)
+                        .entry(sender)
+                        .or_default()
+                        .note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
+                    let probe =
+                        disco::seal_ping(&self.our_disco, self.node_key(), &sender, probe_tx);
+                    if let Ok(probe_wire) = probe {
+                        drop(
+                            self.send_udp_for_peer(&sender, &probe_wire, canon_from, local_ip)
+                                .await,
+                        );
                     }
                 }
                 let pong = match self.get_or_cache_disco_box(sender, false) {
@@ -2369,55 +2430,4 @@ impl MagicSock {
     }
 }
 
-/// Two-generation time-windowed deduplication set sized strictly above `32/s * 60s = 1920` so
-/// 65-packet cyclic replays cannot evict live entries within the window (`[H-06]`).
-pub(super) struct TimedReplaySet<T> {
-    prev: std::collections::HashSet<T>,
-    curr: std::collections::HashSet<T>,
-    curr_started: Instant,
-    pub(super) last_seen: Instant,
-}
-
-impl<T: Eq + core::hash::Hash + Copy> TimedReplaySet<T> {
-    const GEN_WINDOW: Duration = Duration::from_secs(60);
-    const MAX_PER_GEN: usize = 2_048;
-
-    pub(super) fn new(now: Instant) -> Self {
-        Self {
-            prev: std::collections::HashSet::new(),
-            curr: std::collections::HashSet::new(),
-            curr_started: now,
-            last_seen: now,
-        }
-    }
-
-    fn advance(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.curr_started);
-        if elapsed >= Self::GEN_WINDOW * 2 {
-            self.prev.clear();
-            self.curr.clear();
-            self.curr_started = now;
-        } else if elapsed >= Self::GEN_WINDOW {
-            self.prev = core::mem::take(&mut self.curr);
-            self.curr_started = now;
-        }
-    }
-
-    pub(super) fn contains(&mut self, item: &T, now: Instant) -> bool {
-        self.advance(now);
-        self.curr.contains(item) || self.prev.contains(item) || self.curr.len() >= Self::MAX_PER_GEN
-    }
-
-    pub(super) fn insert(&mut self, item: T, now: Instant) -> bool {
-        self.advance(now);
-        self.last_seen = now;
-        if self.curr.contains(&item)
-            || self.prev.contains(&item)
-            || self.curr.len() >= Self::MAX_PER_GEN
-        {
-            return true;
-        }
-        self.curr.insert(item);
-        false
-    }
-}
+pub(super) use super::replay::TimedReplaySet;

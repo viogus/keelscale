@@ -1955,4 +1955,56 @@ mod h01_m04_control_clock_tests {
             (false, false)
         );
     }
+
+    #[test]
+    fn post_b654850_control_clock_non_rolling_origin_and_boottime_suspend() {
+        let floor = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pre_epoch = chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:10Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mono0 = Instant::now();
+
+        let mut cc = ControlClock::default();
+        assert_eq!(
+            cc.observe_with_local_and_boottime(
+                floor,
+                pre_epoch,
+                mono0,
+                Some(Duration::from_secs(5))
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            cc.observe_with_local_and_boottime(
+                floor + chrono::TimeDelta::hours(20),
+                pre_epoch,
+                mono0 + Duration::from_secs(1),
+                Some(Duration::from_secs(6)),
+            ),
+            (true, true)
+        );
+        // Ratcheting +20h again exceeds non-rolling origin + 24h cap (+40h > +24h).
+        assert_eq!(
+            cc.observe_with_local_and_boottime(
+                floor + chrono::TimeDelta::hours(40),
+                pre_epoch,
+                mono0 + Duration::from_secs(2),
+                Some(Duration::from_secs(7)),
+            ),
+            (false, false)
+        );
+        // Boottime suspend advances `now_utc_with_boottime`.
+        let woken = cc.now_utc_with_boottime(
+            mono0 + Duration::from_secs(3),
+            Some(Duration::from_secs(5 + 3600)),
+            pre_epoch,
+        );
+        assert!(
+            woken >= floor + chrono::TimeDelta::hours(20) + chrono::TimeDelta::seconds(3590)
+                && woken < floor + chrono::TimeDelta::hours(25),
+            "unexpected woken clock: {woken}"
+        );
+    }
 }

@@ -46,6 +46,11 @@ const MAX_DATAGRAM: usize = 65_535;
 /// `pub(crate)` so the all-port manager's global-cap sizing invariant can be asserted in tests.
 pub(crate) const MAX_UDP_FLOWS: usize = 512;
 
+/// Max concurrent asynchronous `dial_udp` attempts in flight per UDP port.
+const MAX_PENDING_DIALS: usize = 64;
+/// Max datagrams buffered per pending UDP flow while `dial_udp` completes.
+const MAX_PENDING_PKTS_PER_FLOW: usize = 4;
+
 /// State for one active UDP flow, keyed by `(peer, dst)`.
 struct FlowState {
     real: Arc<tokio::net::UdpSocket>,
@@ -59,6 +64,8 @@ struct FlowState {
     /// reaped for idleness or removed on a send error), freeing a slot in the global budget.
     /// `None` when no global cap is configured (the explicit-port path).
     _global_permit: Option<OwnedSemaphorePermit>,
+    /// Owned per-source concurrent flow permit shared across TCP and UDP all-port forwarders.
+    _src_guard: Option<crate::port_gate::SrcFlowGuard>,
     /// The port's live-flow count, decremented when this flow ends.
     live: Option<Arc<AtomicUsize>>,
 }
@@ -70,6 +77,29 @@ impl Drop for FlowState {
             live.fetch_sub(1, Ordering::Relaxed);
         }
     }
+}
+
+struct PendingDial {
+    pkts: Vec<Vec<u8>>,
+    global_permit: Option<OwnedSemaphorePermit>,
+    src_guard: Option<crate::port_gate::SrcFlowGuard>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for PendingDial {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+enum DialOutcome {
+    Ok {
+        key: (SocketAddr, SocketAddr),
+        dialed: crate::dialer::DialedUdp,
+    },
+    Failed {
+        key: (SocketAddr, SocketAddr),
+    },
 }
 
 /// Run a UDP forwarder for a single port.
@@ -90,12 +120,14 @@ impl Drop for FlowState {
 /// so an owner can tell a quiet port from one that is still relaying replies.
 ///
 /// Loops until the netstack channel closes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_udp_port<D: RealDialer>(
     channel: Channel,
     port: u16,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     global_flows: Option<Arc<Semaphore>>,
+    per_src_flows: Option<Arc<crate::port_gate::PerSrcFlowLimiter>>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live: Option<Arc<AtomicUsize>>,
     forwarded_packets: Option<Arc<AtomicU64>>,
@@ -111,6 +143,8 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     let epoch = Instant::now();
     let now_ms = move || u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut flows: HashMap<(SocketAddr, SocketAddr), FlowState> = HashMap::new();
+    let mut pending_dials: HashMap<(SocketAddr, SocketAddr), PendingDial> = HashMap::new();
+    let (dial_tx, mut dial_rx) = tokio::sync::mpsc::channel::<DialOutcome>(MAX_PENDING_DIALS);
     // Reap at half the idle window so a flow lives at most ~1.5x `idle` after its last datagram.
     let mut reap = tokio::time::interval(idle / 2);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -119,64 +153,114 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
         tokio::select! {
             recv = overlay.recv_from_with_dst_bytes() => {
                 let (peer, dst, payload) = recv?;
+                let key = (peer, dst);
 
-                let real = match flows.get_mut(&(peer, dst)) {
-                    Some(flow) => {
-                        flow.last.store(now_ms(), Ordering::Relaxed);
-                        flow.real.clone()
+                if let Some(flow) = flows.get_mut(&key) {
+                    flow.last.store(now_ms(), Ordering::Relaxed);
+                    let real = flow.real.clone();
+                    if let Err(e) = real.send(&payload).await {
+                        tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
+                        flows.remove(&key);
+                    } else if let Some(ref pkts) = forwarded_packets {
+                        pkts.fetch_add(1, Ordering::Relaxed);
                     }
-                    None => {
-                        // Bound concurrent flows per port: at the cap, drop a datagram that would
-                        // open a NEW flow (fail-closed — no dial, no socket/task) rather than let a
-                        // dst-sweep exhaust fds. Existing flows are unaffected; the reaper frees
-                        // slots as flows idle out.
-                        if flows.len() >= MAX_UDP_FLOWS {
+                    continue;
+                }
+                if let Some(pending) = pending_dials.get_mut(&key) {
+                    if pending.pkts.len() < MAX_PENDING_PKTS_PER_FLOW {
+                        pending.pkts.push(payload.to_vec());
+                    }
+                    continue;
+                }
+
+                // Bound concurrent flows per port (counting in-flight dials so bursts cannot
+                // exceed `MAX_UDP_FLOWS` while dialing asynchronously).
+                if flows.len() + pending_dials.len() >= MAX_UDP_FLOWS {
+                    tracing::warn!(
+                        %dst, %peer, max = MAX_UDP_FLOWS,
+                        "drop: at max concurrent udp flows"
+                    );
+                    continue;
+                }
+                if pending_dials.len() >= MAX_PENDING_DIALS {
+                    tracing::debug!(
+                        %dst, %peer, max = MAX_PENDING_DIALS,
+                        "drop: at max pending udp dials"
+                    );
+                    continue;
+                }
+                let global_permit = match &global_flows {
+                    Some(sem) => {
+                        let Ok(gp) = sem.clone().try_acquire_owned() else {
                             tracing::warn!(
-                                %dst, %peer, max = MAX_UDP_FLOWS,
-                                "drop: at max concurrent udp flows"
+                                %dst, %peer,
+                                "drop: at max GLOBAL udp flows"
+                            );
+                            continue;
+                        };
+                        Some(gp)
+                    }
+                    None => None,
+                };
+                let src_guard = match &per_src_flows {
+                    Some(lim) => match lim.try_acquire(peer.ip()) {
+                        Some(g) => Some(g),
+                        None => {
+                            tracing::warn!(
+                                %dst, %peer,
+                                "drop: at max per-source concurrent flows"
                             );
                             continue;
                         }
-                        // Then, if a global (cross-port) cap is configured, reserve a global slot
-                        // for this new flow. Non-blocking `try_acquire_owned` so the recv loop is
-                        // never stalled; at the global cap we DROP the datagram (fail-closed, no
-                        // dial/socket), exactly like the per-port drop. The permit is held in the
-                        // flow's `FlowState` and released when the flow ends. `None` => no global
-                        // gate (behaves as before). Acquired before the dial so an over-cap flow
-                        // opens no real socket.
-                        let global_permit = match &global_flows {
-                            Some(sem) => {
-                                let Ok(gp) = sem.clone().try_acquire_owned() else {
-                                    tracing::warn!(
-                                        %dst, %peer,
-                                        "drop: at max GLOBAL udp flows"
-                                    );
-                                    continue;
-                                };
-                                Some(gp)
-                            }
-                            None => None,
-                        };
-                        let Some(class) = routes.borrow().classify(dst.ip()) else {
-                            tracing::warn!(%dst, %peer, "drop: destination not advertised");
+                    },
+                    None => None,
+                };
+                let Some(class) = routes.borrow().classify(dst.ip()) else {
+                    tracing::warn!(%dst, %peer, "drop: destination not advertised");
+                    continue;
+                };
+                let dialer = dialer.clone();
+                let dial_tx = dial_tx.clone();
+                let task = tokio::spawn(async move {
+                    let outcome = match tokio::time::timeout(
+                        UDP_DIAL_TIMEOUT,
+                        dialer.dial_udp(class, dst),
+                    )
+                    .await
+                    {
+                        Ok(Ok(dialed)) => DialOutcome::Ok { key, dialed },
+                        Ok(Err(e)) => {
+                            tracing::warn!(%dst, %peer, ?class, error = %e, "udp dial refused or failed");
+                            DialOutcome::Failed { key }
+                        }
+                        Err(_elapsed) => {
+                            tracing::warn!(%dst, %peer, ?class, "drop: udp dial timed out");
+                            DialOutcome::Failed { key }
+                        }
+                    };
+                    drop(dial_tx.send(outcome).await);
+                })
+                .abort_handle();
+                pending_dials.insert(
+                    key,
+                    PendingDial {
+                        pkts: vec![payload.to_vec()],
+                        global_permit,
+                        src_guard,
+                        task,
+                    },
+                );
+            }
+            Some(outcome) = dial_rx.recv() => {
+                match outcome {
+                    DialOutcome::Failed { key } => {
+                        pending_dials.remove(&key);
+                    }
+                    DialOutcome::Ok { key, dialed } => {
+                        let Some(mut pending) = pending_dials.remove(&key) else {
                             continue;
                         };
-                        let dialed = match tokio::time::timeout(
-                            UDP_DIAL_TIMEOUT,
-                            dialer.dial_udp(class, dst),
-                        )
-                        .await
-                        {
-                            Ok(Ok(d)) => d,
-                            Ok(Err(e)) => {
-                                tracing::warn!(%dst, %peer, ?class, error = %e, "udp dial refused or failed");
-                                continue;
-                            }
-                            Err(_elapsed) => {
-                                tracing::warn!(%dst, %peer, ?class, "drop: udp dial timed out");
-                                continue;
-                            }
-                        };
+                        let (peer, dst) = key;
                         let real = Arc::new(dialed.sock);
                         let last = Arc::new(AtomicU64::new(now_ms()));
                         let pump = spawn_reply_pump(
@@ -189,26 +273,28 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             now_ms,
                         );
                         flows.insert(
-                            (peer, dst),
+                            key,
                             FlowState {
                                 real: real.clone(),
                                 pump,
                                 last,
-                                _global_permit: global_permit,
+                                _global_permit: pending.global_permit.take(),
+                                _src_guard: pending.src_guard.take(),
                                 live: live.clone().inspect(|l| {
                                     l.fetch_add(1, Ordering::Relaxed);
                                 }),
                             },
                         );
-                        real
+                        for pkt in pending.pkts.drain(..) {
+                            if let Err(e) = real.send(&pkt).await {
+                                tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
+                                flows.remove(&key);
+                                break;
+                            } else if let Some(ref pkts) = forwarded_packets {
+                                pkts.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
-                };
-
-                if let Err(e) = real.send(&payload).await {
-                    tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
-                    flows.remove(&(peer, dst));
-                } else if let Some(ref pkts) = forwarded_packets {
-                    pkts.fetch_add(1, Ordering::Relaxed);
                 }
             }
             _ = reap.tick() => {

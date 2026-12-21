@@ -40,6 +40,74 @@ pub(crate) enum Proto {
     Udp,
 }
 
+/// Map a client source IPv4 to its quota bucket: `/32` for CGNAT (`100.64.0.0/10`) and loopback
+/// (`127.0.0.0/8`), `/24` for all other IPv4 subnets.
+pub(crate) fn src_quota_key(ip: core::net::Ipv4Addr) -> core::net::Ipv4Addr {
+    let oct = ip.octets();
+    if (oct[0] == 100 && (oct[1] & 0xc0) == 64) || oct[0] == 127 {
+        ip
+    } else {
+        core::net::Ipv4Addr::new(oct[0], oct[1], oct[2], 0)
+    }
+}
+
+/// Default per-source concurrent flow cap shared across all ports of an all-port manager.
+pub(crate) const MAX_FLOWS_PER_SRC: usize = 256;
+
+/// Shared per-source concurrent flow limiter across TCP and UDP all-port forwarders.
+pub(crate) struct PerSrcFlowLimiter {
+    counts: Mutex<HashMap<core::net::Ipv4Addr, usize>>,
+    max_per_src: usize,
+}
+
+impl PerSrcFlowLimiter {
+    pub(crate) fn new(max_per_src: usize) -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+            max_per_src,
+        }
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, src: core::net::IpAddr) -> Option<SrcFlowGuard> {
+        let core::net::IpAddr::V4(v4) = src else {
+            return None;
+        };
+        let key = src_quota_key(v4);
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = counts.get(&key).copied().unwrap_or(0);
+        if cur >= self.max_per_src {
+            return None;
+        }
+        counts.insert(key, cur + 1);
+        Some(SrcFlowGuard {
+            limiter: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+/// RAII permit releasing a source quota slot on drop.
+pub(crate) struct SrcFlowGuard {
+    limiter: Arc<PerSrcFlowLimiter>,
+    key: core::net::Ipv4Addr,
+}
+
+impl Drop for SrcFlowGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = counts.get_mut(&self.key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Max packets held for one port while its listener is being opened. A browser opening a page
 /// sends a handful of parallel SYNs to the same cold port; far more than this is a flood.
 const MAX_HELD_PER_PORT: usize = 32;
@@ -314,16 +382,17 @@ impl PortGate {
         };
         const MAX_ACTIVE_PORTS_PER_SRC: usize = 256;
         let per_src_cap = inner.max_active.min(MAX_ACTIVE_PORTS_PER_SRC);
+        let src_key = src_quota_key(src_ip);
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
         match slot.state {
             State::Open => inner.pass(packet, admit),
-            State::Opening if initiating => inner.hold(proto, port, src_ip, packet),
+            State::Opening if initiating => inner.hold(proto, port, src_key, packet),
             State::Closing if initiating => {
-                if inner.active_by_src.get(&src_ip).copied().unwrap_or(0) >= per_src_cap {
+                if inner.active_by_src.get(&src_key).copied().unwrap_or(0) >= per_src_cap {
                     return Admit::Dropped;
                 }
-                inner.hold(proto, port, src_ip, packet)
+                inner.hold(proto, port, src_key, packet)
             }
             State::Opening | State::Closing if !initiating => inner.pass(packet, admit),
             State::Closed if !initiating => inner.pass(packet, admit),
@@ -332,20 +401,20 @@ impl PortGate {
                     tracing::debug!(?proto, %port, "port gate: at max active ports; dropping");
                     return Admit::Dropped;
                 }
-                if inner.active_by_src.get(&src_ip).copied().unwrap_or(0) >= per_src_cap {
+                if inner.active_by_src.get(&src_key).copied().unwrap_or(0) >= per_src_cap {
                     tracing::debug!(?proto, %port, %src_ip, "port gate: at per-src port cap; dropping");
                     return Admit::Dropped;
                 }
                 if packet.len() > 16 * 1024 || inner.held_bytes + packet.len() > MAX_HELD_BYTES {
                     return Admit::Dropped;
                 }
-                let Some(generation) = inner.request_open(proto, port, now, src_ip) else {
+                let Some(generation) = inner.request_open(proto, port, now, src_key) else {
                     return Admit::Dropped;
                 };
                 inner.active += 1;
-                *inner.active_by_src.entry(src_ip).or_insert(0) += 1;
+                *inner.active_by_src.entry(src_key).or_insert(0) += 1;
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
-                inner.hold(proto, port, src_ip, packet)
+                inner.hold(proto, port, src_key, packet)
             }
         }
     }
@@ -1041,5 +1110,47 @@ mod tests {
             ip.set_frag_offset(8);
         }
         assert_eq!(g.ingress(&vpc_tail), Admit::Passed);
+    }
+
+    #[test]
+    fn post_b654850_src_quota_key_and_per_src_flow_limiter() {
+        assert_eq!(
+            src_quota_key(core::net::Ipv4Addr::new(100, 64, 1, 7)),
+            core::net::Ipv4Addr::new(100, 64, 1, 7)
+        );
+        assert_eq!(
+            src_quota_key(core::net::Ipv4Addr::new(127, 0, 0, 2)),
+            core::net::Ipv4Addr::new(127, 0, 0, 2)
+        );
+        assert_eq!(
+            src_quota_key(core::net::Ipv4Addr::new(198, 51, 100, 42)),
+            core::net::Ipv4Addr::new(198, 51, 100, 0)
+        );
+        let lim = Arc::new(PerSrcFlowLimiter::new(2));
+        let g1 = lim
+            .try_acquire(core::net::IpAddr::V4(core::net::Ipv4Addr::new(
+                198, 51, 100, 1,
+            )))
+            .unwrap();
+        let g2 = lim
+            .try_acquire(core::net::IpAddr::V4(core::net::Ipv4Addr::new(
+                198, 51, 100, 2,
+            )))
+            .unwrap();
+        assert!(
+            lim.try_acquire(core::net::IpAddr::V4(core::net::Ipv4Addr::new(
+                198, 51, 100, 3
+            )))
+            .is_none(),
+            "same /24 must share quota"
+        );
+        drop(g1);
+        assert!(
+            lim.try_acquire(core::net::IpAddr::V4(core::net::Ipv4Addr::new(
+                198, 51, 100, 3
+            )))
+            .is_some()
+        );
+        drop(g2);
     }
 }

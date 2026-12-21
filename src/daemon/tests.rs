@@ -1341,28 +1341,22 @@ fn h12_m08_cleanup_socket_lock_and_path_validation() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base =
-        std::env::temp_dir().join(format!("ks_h12_{}_{}", std::process::id(), nanos % 100_000));
-    let missing_parent = base.join("never_created");
-    let missing_sock = missing_parent.join("keel.sock");
-    assert!(
-        acquire_cleanup_socket_lock(&missing_sock)
-            .unwrap()
-            .is_none(),
-        "cleanup-net lock must return None without creating missing parent"
-    );
-    assert!(!missing_parent.exists());
+    let base = std::env::temp_dir().join(format!("kh{}_{}", std::process::id(), nanos % 10_000));
+    let missing_parent = base.join("nc");
+    let missing_sock = missing_parent.join("k.sock");
+    let created_lock = acquire_cleanup_socket_lock(&missing_sock).unwrap();
+    drop(created_lock);
+    assert!(missing_parent.is_dir());
 
     std::fs::create_dir_all(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
     let sock = base.join("keel.sock");
     let held = acquire_socket_lock(&sock).unwrap();
     let err = acquire_cleanup_socket_lock(&sock).unwrap_err();
-    assert!(err.contains("cleanup-net"), "unexpected error: {err}");
+    assert!(err.contains("already active"), "unexpected error: {err}");
     drop(held);
-    let acquired = acquire_cleanup_socket_lock(&sock).unwrap();
-    assert!(acquired.is_some());
-    drop(acquired);
+    let _acquired = acquire_cleanup_socket_lock(&sock).unwrap();
+    drop(_acquired);
 
     let long_sock = base.join("a".repeat(80)).join("keel.sock");
     let long_err = validate_or_create_socket_parent(&long_sock).unwrap_err();
@@ -1370,5 +1364,17 @@ fn h12_m08_cleanup_socket_lock_and_path_validation() {
         long_err.contains("too long"),
         "unexpected error: {long_err}"
     );
+    let regular = base.join("not-a-sock");
+    std::fs::write(&regular, b"x").unwrap();
+    assert!(matches!(
+        crate::daemon_socket::probe_unix_socket_liveness(&regular),
+        crate::daemon_socket::SocketLiveness::Unknown(_)
+    ));
+    let sym = base.join("sym.sock");
+    std::os::unix::fs::symlink(&regular, &sym).unwrap();
+    assert!(matches!(
+        crate::daemon_socket::probe_unix_socket_liveness(&sym),
+        crate::daemon_socket::SocketLiveness::Unknown(_)
+    ));
     drop(std::fs::remove_dir_all(&base));
 }

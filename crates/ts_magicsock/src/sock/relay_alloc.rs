@@ -411,6 +411,10 @@ impl MagicSock {
         };
 
         let mut active = lock(&self.active_udp_legs);
+        if self.only_tcp_443() {
+            active.remove(peer);
+            return None;
+        }
         let prev = active.get(peer).copied();
         let chosen = choose_udp_leg(
             policy,

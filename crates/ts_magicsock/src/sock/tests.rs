@@ -8711,8 +8711,9 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
     sock.retain_peers(&std::collections::HashSet::from([active_k]));
     assert!(sock.disco_boxes.lock().unwrap().contains_key(&p_old));
 
-    // `[M-04]`: unconfirmed InboundPing cannot squat another peer's DERP CallMeMaybe address,
-    // and a CallMeMaybe peer sending an InboundPing reclaims from an InboundPing-only squatter.
+    // `[M-04]` / `[H-05]`: an unverified CallMeMaybe does not block an unconfirmed InboundPing
+    // from claiming an unattributed address, and an unconfirmed InboundPing never overwrites an
+    // existing live holder's attribution (reclaim requires a verified pong / netmap).
     let cmm_ep: SocketAddr = "198.51.100.88:41641".parse().unwrap();
     sock.paths
         .lock()
@@ -8721,11 +8722,14 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
         .or_default()
         .add_call_me_maybe_candidates_at([cmm_ep], Instant::now());
     sock.add_peer_endpoints(p_squatter, [cmm_ep]);
-    assert!(sock.addr_to_disco.lock().unwrap().get(&cmm_ep).is_none());
+    assert_eq!(
+        sock.addr_to_disco.lock().unwrap().get(&cmm_ep),
+        Some(&p_squatter)
+    );
     sock.add_peer_endpoints(p_victim, [cmm_ep]);
     assert_eq!(
         sock.addr_to_disco.lock().unwrap().get(&cmm_ep),
-        Some(&p_victim)
+        Some(&p_squatter)
     );
 
     // `[H-05]`: `only_tcp_443` suppresses `select_udp_leg`, `relay_path`, `portmapped`, `reflexive_addrs`.
@@ -8738,4 +8742,55 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
     assert!(sock.relay_path(&p_victim).is_none());
     assert!(sock.relay_paths.lock().unwrap().peers().is_empty());
     assert!(sock.active_udp_legs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn post_b654850_only_tcp_443_blocks_ping_now_sender_buckets_and_self_key() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_pub = our_disco.public_key();
+    let peer_a = DiscoPrivateKey::random().public_key();
+    let peer_b = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco.clone(),
+        NodePublicKey::from([7u8; 32]),
+    )
+    .await
+    .unwrap();
+
+    // Self-key disco sealing is rejected.
+    assert!(
+        disco::seal_ping(
+            &our_disco,
+            NodePublicKey::from([7u8; 32]),
+            &our_pub,
+            [1u8; 12]
+        )
+        .is_err()
+    );
+
+    // Pre-AEAD sender bucket isolates a flooding `claimed_sender` from other senders.
+    let src_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let mut denied = false;
+    for _ in 0..2_100 {
+        if !sock.try_take_udp_pre_aead_disco_token(src_ip, peer_a, true) {
+            denied = true;
+            break;
+        }
+    }
+    assert!(denied, "flooded claimed_sender must hit per-sender cap");
+    assert!(
+        sock.try_take_udp_pre_aead_disco_token("198.51.100.11".parse().unwrap(), peer_b, true),
+        "distinct sender/source must retain independent pre-AEAD budget"
+    );
+
+    // `only_tcp_443` blocks `ping_now` immediately with `Ok(None)`.
+    let ep: SocketAddr = "127.0.0.1:41641".parse().unwrap();
+    sock.add_peer_endpoints_unfiltered(peer_b, [ep]);
+    sock.set_only_tcp_443(true);
+    let res = sock
+        .ping_now(&peer_b, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(res.is_none());
 }

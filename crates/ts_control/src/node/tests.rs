@@ -1386,3 +1386,28 @@ fn l03_h09_unspecified_rejected_and_signed_tailnet_address_clamped() {
     assert!(sel_v4.resolve([&node].into_iter()).is_none());
     assert!(sel_v6.resolve([&node].into_iter()).is_none());
 }
+
+#[test]
+fn post_b654850_signed_node_scans_past_bad_primary_and_filters_non_self_routes() {
+    let wire = ts_control_serde::Node {
+        addresses: vec![
+            "127.0.0.1/32".parse().unwrap(),
+            "100.64.0.9/32".parse().unwrap(),
+            "10.20.0.0/24".parse().unwrap(),
+        ],
+        ..Default::default()
+    };
+    let node = Node::from(&wire);
+    assert_eq!(node.tailnet_address.ipv4, "100.64.0.9/32".parse().unwrap());
+    let routes: Vec<ipnet::IpNet> = node.routes_to_install(false, None).copied().collect();
+    assert!(routes.contains(&"100.64.0.9/32".parse().unwrap()));
+    assert!(
+        !routes.contains(&"10.20.0.0/24".parse().unwrap()),
+        "subnet route inside addresses must not bypass accept_routes == false"
+    );
+
+    let mut bad_self = node;
+    bad_self.tailnet_address.ipv4 = "127.0.0.1/32".parse().unwrap();
+    assert!(bad_self.peerapi_addr().is_none());
+    assert!(bad_self.peerapi_doh_addr().is_none());
+}

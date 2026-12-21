@@ -56,7 +56,7 @@ pub use dns::{DnsConfig, DohEndpoint, ExtraRecord, Resolver as DnsResolver, Reso
 pub use expiry::{
     CLOCK_SKEW_EXPIRY_FLOOR_SECS, EXPIRY_TIMER_SLACK_SECS, ExpiryManager,
     FLAG_EXPIRED_PEERS_EPOCH_UNIX, FlaggedPeer, MIN_CLOCK_DELTA_SECS, PEER_KEY_EXPIRED,
-    flag_expired_peers_epoch,
+    flag_expired_peers_epoch, monotonic_boottime,
 };
 pub use health::{
     ControlHealthTracker, DisplayMessage, DisplayMessageAction, MAX_CONTROL_HEALTH_TEXT_BYTES,

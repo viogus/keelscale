@@ -197,6 +197,7 @@ impl TokenBucket {
 struct RelaySession {
     created_lamport: u64,
     slots: [ClientSlot; 2],
+    unbound_pre_aead_bucket: TokenBucket,
     steady_state_lifetime: Duration,
     expires_at: Instant,
 }
@@ -699,6 +700,7 @@ impl UdpRelayServerInner {
         let session = RelaySession {
             created_lamport: lamport_id,
             slots: [ClientSlot::new(a, b, now), ClientSlot::new(b, a, now)],
+            unbound_pre_aead_bucket: TokenBucket::new(1_024, 512, now),
             steady_state_lifetime: DEFAULT_RELAY_STEADY_STATE_LIFETIME,
             expires_at: now + DEFAULT_RELAY_BIND_LIFETIME,
         };
@@ -895,7 +897,8 @@ impl UdpRelayServerInner {
         vni: u32,
         now: Instant,
     ) {
-        if vni == 0 || vni > MAX_VNI || inner.len() > RELAY_RECV_BUF || inner.len() < 62 {
+        const MAX_CONTROL_DISCO_LEN: usize = 512;
+        if vni == 0 || vni > MAX_VNI || inner.len() > MAX_CONTROL_DISCO_LEN || inner.len() < 62 {
             return;
         }
         // Pre-crypto gate (`P1-2` + `[H-04]` + `[M-10]` + `[M-15]`): verify `vni` belongs to an
@@ -941,6 +944,9 @@ impl UdpRelayServerInner {
                 }
             } else {
                 let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_ip);
+                if !sess.unbound_pre_aead_bucket.try_take(now) {
+                    return;
+                }
                 if !st.src_pre_aead_buckets[src_idx].try_take(now) {
                     return;
                 }

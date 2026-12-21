@@ -1129,12 +1129,18 @@ pub(super) mod imp {
         }
 
         fn teardown(&mut self) {
-            // Revert `resolvectl` / OpenWrt `dnsmasq` split-DNS BEFORE tearing down
-            // `100.100.100.100/32` and `self_v4` (and while the TUN interface still exists).
-            self.systemd_resolved_handled = false;
-            teardown_dns_with(&mut self.dns_if, run_resolvectl);
-            teardown_openwrt_dnsmasq_at(&mut self.dnsmasq_files, reload_openwrt_dnsmasq);
+            // Tear down routes FIRST so split-DNS stays pinned whenever a fail-closed exit
+            // kill-switch remains stuck in the kernel (`[H-10]`).
             self.core.teardown_routes();
+            if !self.core.has_active_exit_killswitch() {
+                self.systemd_resolved_handled = false;
+                teardown_dns_with(&mut self.dns_if, run_resolvectl);
+                teardown_openwrt_dnsmasq_at(&mut self.dnsmasq_files, reload_openwrt_dnsmasq);
+            } else {
+                tracing::error!(
+                    "exit-node kill-switch remained active after route teardown; preserving DNS configuration fail-closed"
+                );
+            }
         }
 
         fn active_self_v4s(&self) -> Vec<core::net::Ipv4Addr> {
@@ -1200,9 +1206,10 @@ pub(super) mod imp {
     }
 
     pub(crate) fn cleanup_crash_net(if_name: &str) -> Result<(), HostNetError> {
-        cleanup_crash_dns(if_name);
         let mut backend = LinuxNetlinkBackend::new();
-        super::super::reconcile::cleanup_crash_state(&mut backend, &LinuxSysProbe, if_name)
+        super::super::reconcile::cleanup_crash_state(&mut backend, &LinuxSysProbe, if_name)?;
+        cleanup_crash_dns(if_name);
+        Ok(())
     }
 }
 

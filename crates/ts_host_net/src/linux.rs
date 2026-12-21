@@ -384,6 +384,8 @@ pub(crate) struct LinuxHostNetCore<B: NetlinkBackend, P: SysProbe> {
     installed_throws_v6: Vec<Ipv6Net>,
     /// Whether IPv4 policy rules were ensured.
     rules_v4_installed: bool,
+    /// Whether an exit-node kill-switch (`5267` unreachable or `/1` table `5280` routes) is armed.
+    exit_killswitch_armed: bool,
     /// Most recently committed `suppress_main_non_default` mode for IPv4 policy rules.
     rules_v4_suppress_main: Option<bool>,
     /// Whether IPv6 policy rules were ensured.
@@ -812,6 +814,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             installed_throws: Vec::new(),
             installed_throws_v6: Vec::new(),
             rules_v4_installed: false,
+            exit_killswitch_armed: false,
             rules_v4_suppress_main: None,
             rules_v6_installed: false,
             rules_v6_suppress_main: None,

@@ -270,6 +270,8 @@ struct PollState {
     overlay_streak: u8,
     /// Consecutive non-blocking fast-path steps without hitting an `.await` point.
     fast_turns: u8,
+    /// Alternates 1:1 between authenticated and unauthenticated underlay queues under burst load.
+    prefer_auth_underlay: bool,
 }
 
 /// Maximum packets coalesced in a single [`DataPlane::step`] across queued channel batches.
@@ -386,6 +388,7 @@ impl DataPlane {
                 underlay_streak: 0,
                 overlay_streak: 0,
                 fast_turns: 0,
+                prefer_auth_underlay: true,
             }),
         }
     }
@@ -624,36 +627,39 @@ impl DataPlane {
                 Some(SelectResult::OverlayDown(overlay_pkts))
             };
 
-            let try_take_underlay = |ps: &mut PollState| -> Option<SelectResult> {
-                if let Some((peer_id, first)) = ps
+            let try_take_auth_underlay = |ps: &mut PollState| -> Option<SelectResult> {
+                let (peer_id, first) = ps
                     .pending_auth_underlay
                     .take()
-                    .or_else(|| ps.from_auth_underlay.try_recv().ok())
-                {
-                    let PollState {
-                        from_auth_underlay,
-                        pending_auth_underlay,
-                        underlay_streak,
-                        overlay_streak,
-                        fast_turns,
-                        ..
-                    } = ps;
-                    *overlay_streak = 0;
-                    *underlay_streak = underlay_streak.saturating_add(1);
-                    *fast_turns = fast_turns.saturating_add(1);
-                    let underlay_pkts = coalesce_same_peer_underlay(
-                        peer_id,
-                        first,
-                        from_auth_underlay,
-                        pending_auth_underlay,
-                    );
-                    tracing::trace!(%peer_id, authenticated = true, n_underlay_pkts = underlay_pkts.len());
-                    return Some(SelectResult::UnderlayUp {
-                        peer_id,
-                        authenticated: true,
-                        packets: underlay_pkts,
-                    });
-                }
+                    .or_else(|| ps.from_auth_underlay.try_recv().ok())?;
+                let PollState {
+                    from_auth_underlay,
+                    pending_auth_underlay,
+                    underlay_streak,
+                    overlay_streak,
+                    fast_turns,
+                    prefer_auth_underlay,
+                    ..
+                } = ps;
+                *overlay_streak = 0;
+                *underlay_streak = underlay_streak.saturating_add(1);
+                *fast_turns = fast_turns.saturating_add(1);
+                *prefer_auth_underlay = false;
+                let underlay_pkts = coalesce_same_peer_underlay(
+                    peer_id,
+                    first,
+                    from_auth_underlay,
+                    pending_auth_underlay,
+                );
+                tracing::trace!(%peer_id, authenticated = true, n_underlay_pkts = underlay_pkts.len());
+                Some(SelectResult::UnderlayUp {
+                    peer_id,
+                    authenticated: true,
+                    packets: underlay_pkts,
+                })
+            };
+
+            let try_take_unauth_underlay = |ps: &mut PollState| -> Option<SelectResult> {
                 let (peer_id, first) = ps
                     .pending_underlay
                     .take()
@@ -664,11 +670,13 @@ impl DataPlane {
                     underlay_streak,
                     overlay_streak,
                     fast_turns,
+                    prefer_auth_underlay,
                     ..
                 } = ps;
                 *overlay_streak = 0;
                 *underlay_streak = underlay_streak.saturating_add(1);
                 *fast_turns = fast_turns.saturating_add(1);
+                *prefer_auth_underlay = true;
                 let underlay_pkts =
                     coalesce_same_peer_underlay(peer_id, first, from_underlay, pending_underlay);
                 tracing::trace!(%peer_id, authenticated = false, n_underlay_pkts = underlay_pkts.len());
@@ -677,6 +685,14 @@ impl DataPlane {
                     authenticated: false,
                     packets: underlay_pkts,
                 })
+            };
+
+            let try_take_underlay = |ps: &mut PollState| -> Option<SelectResult> {
+                if ps.prefer_auth_underlay {
+                    try_take_auth_underlay(ps).or_else(|| try_take_unauth_underlay(ps))
+                } else {
+                    try_take_unauth_underlay(ps).or_else(|| try_take_auth_underlay(ps))
+                }
             };
 
             if event_due {
@@ -717,6 +733,7 @@ impl DataPlane {
                         underlay_streak,
                         overlay_streak,
                         fast_turns,
+                        prefer_auth_underlay,
                     } = &mut *poll_state;
                     *underlay_streak = 0;
                     *overlay_streak = 0;
@@ -740,6 +757,7 @@ impl DataPlane {
                                 tokio::task::yield_now().await;
                                 return;
                             };
+                            *prefer_auth_underlay = false;
                             let underlay_pkts = coalesce_same_peer_underlay(
                                 peer_id,
                                 first,
@@ -760,6 +778,7 @@ impl DataPlane {
                                 tokio::task::yield_now().await;
                                 return;
                             };
+                            *prefer_auth_underlay = true;
                             let underlay_pkts = coalesce_same_peer_underlay(
                                 peer_id,
                                 first,
@@ -1425,5 +1444,31 @@ mod tests {
         ))
         .unwrap();
         assert!(rx.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn post_b654850_prefer_auth_underlay_alternates_fairly_under_burst() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (_id_u, _rx_u, tx_u) = dp.new_underlay_transport().await;
+        let (_id_a, _rx_a, tx_a) = dp.new_authenticated_underlay_transport().await;
+        for _ in 0..4 {
+            tx_u.try_send((PeerId(1), Vec::new())).unwrap();
+            tx_a.try_send((PeerId(2), Vec::new())).unwrap();
+        }
+        // Step through 4 underlay turns (after overlay is empty) and verify `prefer_auth_underlay` flips.
+        let before = dp.poll_state.lock().await.prefer_auth_underlay;
+        assert!(before);
+        dp.step().await;
+        let after_first = dp.poll_state.lock().await.prefer_auth_underlay;
+        assert!(
+            !after_first,
+            "must flip to unauthenticated after serving authenticated batch"
+        );
+        dp.step().await;
+        let after_second = dp.poll_state.lock().await.prefer_auth_underlay;
+        assert!(
+            after_second,
+            "must flip back to authenticated after serving unauthenticated batch"
+        );
     }
 }

@@ -946,28 +946,61 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     servers
 }
 
+/// Whether `ip` is a public unicast IPv4 DNS bootstrap target (excludes private/RFC1918,
+/// loopback, link-local, CGNAT, multicast, broadcast, unspecified, reserved, and cloud IMDS).
+pub fn is_public_bootstrap_ns_v4(ip: core::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    let is_this_or_reserved = oct[0] == 0 || oct[0] >= 240;
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_cgnat
+        && !is_this_or_reserved
+        && ip != core::net::Ipv4Addr::new(168, 63, 129, 16)
+        && ip != core::net::Ipv4Addr::new(100, 100, 100, 200)
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[allow(dead_code)]
 pub(crate) async fn lookup_marked_v4_no_system(
     host: &str,
     extra_servers_v4: &[core::net::Ipv4Addr],
 ) -> Vec<core::net::Ipv4Addr> {
+    lookup_marked_v4_no_system_opts(host, extra_servers_v4, true).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) async fn lookup_marked_v4_no_system_opts(
+    host: &str,
+    extra_servers_v4: &[core::net::Ipv4Addr],
+    allow_private_underlay: bool,
+) -> Vec<core::net::Ipv4Addr> {
     let mut servers = Vec::new();
     for &ns in extra_servers_v4 {
-        if !ns.is_unspecified()
-            && !ns.is_loopback()
-            && !ns.is_multicast()
-            && !ns.is_broadcast()
-            && ns != core::net::Ipv4Addr::new(100, 100, 100, 100)
-            && !servers.contains(&ns)
-        {
+        let allowed = if allow_private_underlay {
+            !ns.is_unspecified()
+                && !ns.is_loopback()
+                && !ns.is_multicast()
+                && !ns.is_broadcast()
+                && ns != core::net::Ipv4Addr::new(100, 100, 100, 100)
+        } else {
+            is_public_bootstrap_ns_v4(ns)
+        };
+        if allowed && !servers.contains(&ns) {
             servers.push(ns);
         }
     }
-    for ip in trusted_resolv_servers() {
-        if let core::net::IpAddr::V4(v4) = ip
-            && !servers.contains(&v4)
-        {
-            servers.push(v4);
+    if allow_private_underlay {
+        for ip in trusted_resolv_servers() {
+            if let core::net::IpAddr::V4(v4) = ip
+                && !servers.contains(&v4)
+            {
+                servers.push(v4);
+            }
         }
     }
     for ns in servers.into_iter().take(4) {
@@ -988,9 +1021,19 @@ pub(crate) async fn lookup_marked_v4_no_system(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[allow(dead_code)]
 pub(crate) async fn lookup_marked_v4_no_system(
     _host: &str,
     _extra_servers_v4: &[core::net::Ipv4Addr],
+) -> Vec<core::net::Ipv4Addr> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub(crate) async fn lookup_marked_v4_no_system_opts(
+    _host: &str,
+    _extra_servers_v4: &[core::net::Ipv4Addr],
+    _allow_private_underlay: bool,
 ) -> Vec<core::net::Ipv4Addr> {
     Vec::new()
 }

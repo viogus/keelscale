@@ -543,7 +543,7 @@ pub fn peek_sender_pub(buf: &[u8]) -> Option<DiscoPublicKey> {
 }
 
 /// Precompute the X25519 [`SalsaBox`] shared secret for `(our_disco, peer)`.
-pub fn precompute_box(our_disco: &DiscoPrivateKey, peer: &DiscoPublicKey) -> SalsaBox {
+pub(crate) fn precompute_box(our_disco: &DiscoPrivateKey, peer: &DiscoPublicKey) -> SalsaBox {
     SalsaBox::new(&peer.into(), &our_disco.into())
 }
 

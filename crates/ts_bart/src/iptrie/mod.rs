@@ -21,8 +21,8 @@ pub mod util;
 
 pub use insert::insert;
 pub use lookup::*;
-pub use modify::{RouteModification, modify};
-pub use remove::remove;
+pub use modify::{RouteModification, modify, modify_single_stack};
+pub use remove::{remove, remove_single_stack};
 
 /// The maximum depth of a path through an octet tree.
 pub const MAX_DEPTH: usize = 16;

@@ -111,7 +111,9 @@ impl MagicSock {
                         if self.only_tcp_443() {
                             return Ok(());
                         }
-                        sent += crate::batch::send(&c, &pkts[sent..], max_payload).await;
+                        sent +=
+                            crate::batch::send(&c, &pkts[sent..], max_payload, &self.only_tcp_443)
+                                .await;
                     }
                     if sent > 0 {
                         lock(&self.connected).note_send_result(addr, &c, true);
@@ -129,7 +131,13 @@ impl MagicSock {
                     }
                     let bound_addr = *lock(&self.bound_addr);
                     let (sent, invalidated, gso_disabled) = crate::batch::send_to_from_batch(
-                        &sock, pkts, addr, local_ip, bound_addr, allow_gso,
+                        &sock,
+                        pkts,
+                        addr,
+                        local_ip,
+                        bound_addr,
+                        allow_gso,
+                        &self.only_tcp_443,
                     )
                     .await;
                     if invalidated || gso_disabled {
@@ -247,7 +255,7 @@ impl MagicSock {
             let mut udp_bytes: i64 = 0;
             let mut hit_control = false;
 
-            let allows_direct = self.path_policy().allows_direct();
+            let allows_direct = self.path_policy().allows_direct() && !self.only_tcp_443();
             {
                 let mut drain = batch_scratch.drain(..);
                 let mut processed = 0usize;
@@ -686,7 +694,7 @@ impl MagicSock {
         // Under `--path-policy=relay-only`, STUN (above) and Geneve PeerRelay (above) remain active,
         // while naked direct peer-to-peer UDP datagrams (both Disco and WireGuard) are dropped so
         // this host neither confirms nor answers on a direct P2P UDP leg.
-        if !self.path_policy().allows_direct() {
+        if !self.path_policy().allows_direct() || self.only_tcp_443() {
             *last_peer = None;
             return Ok(None);
         }
@@ -832,17 +840,18 @@ impl MagicSock {
                 }
                 let m = crate::metrics::metrics();
                 if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
-                    if self.record_derp_disco_nonce(sender, rx_nonce) {
+                    if self.has_seen_derp_disco_nonce(sender, rx_nonce)
+                        || !self.allow_derp_peer_signal(sender, 0)
+                        || self.record_derp_disco_nonce(sender, rx_nonce)
+                    {
                         return RelayedDisco::Consumed;
                     }
                     m.disco_call_me_maybe_recv.inc();
                     self.add_call_me_maybe_endpoints(sender, endpoints);
                     // Force an immediate ping of every candidate, bypassing the 5s discovery floor,
-                    // subject to a per-peer token bucket (`burst = 6`, `1/sec` sustained) so a
-                    // DERP CallMeMaybe flood cannot amplify into unbounded UDP probe storms.
-                    if self.allow_derp_peer_signal(sender, 0)
-                        && let Err(e) = self.send_pings_to_peer_now(&sender).await
-                    {
+                    // subject to the per-peer token bucket (`burst = 6`, `1/sec` sustained) checked
+                    // above before committing the nonce or mutating candidate tables (`[M-03]`).
+                    if let Err(e) = self.send_pings_to_peer_now(&sender).await {
                         tracing::debug!(error = %e, "relayed call-me-maybe immediate ping failed");
                     }
                 } else {

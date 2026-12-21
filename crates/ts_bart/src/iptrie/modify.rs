@@ -44,11 +44,34 @@ pub fn modify<N>(
 where
     N: StrideOps,
 {
+    modify_with_stack(node, prefix, false, f)
+}
+
+pub fn modify_single_stack<N>(
+    node: &mut N,
+    prefix: ipnet::IpNet,
+    f: impl FnOnce(Option<&mut N::T>) -> RouteModification<N::T>,
+) -> Option<N::T>
+where
+    N: StrideOps,
+{
+    modify_with_stack(node, prefix, true, f)
+}
+
+fn modify_with_stack<N>(
+    node: &mut N,
+    prefix: ipnet::IpNet,
+    single_stack: bool,
+    f: impl FnOnce(Option<&mut N::T>) -> RouteModification<N::T>,
+) -> Option<N::T>
+where
+    N: StrideOps,
+{
     let prefix = prefix.trunc();
     let addr = prefix.addr();
 
     let octets = util::ip_octets(&addr);
-    let (ret, removal) = modify_inner(node, octets, &prefix, f);
+    let (ret, removal) = modify_inner(node, octets, &prefix, single_stack, f);
 
     if let Some(removal) = removal {
         remove::compress_removal_path(node, removal);
@@ -61,6 +84,7 @@ pub fn modify_inner<N>(
     mut node: &mut N,
     octets: &[u8],
     prefix: &ipnet::IpNet,
+    single_stack: bool,
     f: impl FnOnce(Option<&mut N::T>) -> RouteModification<N::T>,
 ) -> (Option<N::T>, Option<RemovalInfo<N::T>>)
 where
@@ -85,6 +109,7 @@ where
                         octets,
                         depth,
                         prefix.addr().is_ipv4(),
+                        single_stack,
                         compression_root_depth,
                     );
 
@@ -177,6 +202,7 @@ where
                             octets,
                             depth,
                             prefix.addr().is_ipv4(),
+                            single_stack,
                             compression_root_depth,
                         );
 
@@ -210,6 +236,7 @@ where
                     octets,
                     octets.len(),
                     prefix.addr().is_ipv4() && octets.len() < 4,
+                    single_stack,
                     compression_root_depth,
                 )
             } else {

@@ -677,7 +677,7 @@ impl Node {
                 return false;
             }
             if self.unsigned_peer_api_only {
-                return route.prefix_len() > 1 && !self.is_subnet_route(route);
+                return route.prefix_len() > 1 && self.is_self_address(route);
             }
             if route.prefix_len() <= 1 {
                 // Default route (and split-default `/1` halves `0.0.0.0/1` + `128.0.0.0/1` or
@@ -688,7 +688,7 @@ impl Node {
                     ipnet::IpNet::V6(_) => has_full_exit_v6,
                 };
             }
-            accept_routes || !self.is_subnet_route(route)
+            accept_routes || self.is_self_address(route)
         })
     }
 
@@ -723,10 +723,10 @@ impl Node {
         if self.is_wireguard_only || self.expired || self.unsigned_peer_api_only {
             return None;
         }
-        let ipv4 = self.tailnet_address.ipv4.addr();
-        if ipv4.is_unspecified() {
+        if !is_valid_self_v4_prefix(self.tailnet_address.ipv4) {
             return None;
         }
+        let ipv4 = self.tailnet_address.ipv4.addr();
         let port = self.peerapi_port?;
         if !(self.peerapi_dns_proxy || self.cap >= Self::PEER_CAN_PROXY_DNS) {
             return None;
@@ -752,10 +752,10 @@ impl Node {
         if self.is_wireguard_only || self.expired || self.unsigned_peer_api_only {
             return None;
         }
-        let ipv4 = self.tailnet_address.ipv4.addr();
-        if ipv4.is_unspecified() {
+        if !is_valid_self_v4_prefix(self.tailnet_address.ipv4) {
             return None;
         }
+        let ipv4 = self.tailnet_address.ipv4.addr();
         let port = self.peerapi_port?;
         Some(SocketAddr::new(IpAddr::V4(ipv4), port))
     }
@@ -1216,34 +1216,27 @@ impl From<&ts_control_serde::Node<'_>> for Node {
         const UNSPEC_V6: ipnet::Ipv6Net =
             ipnet::Ipv6Net::new_assert(core::net::Ipv6Addr::UNSPECIFIED, 128);
 
-        let ipv4 = value
+        // Select the first valid host prefix of each family so invalid leading entries (loopback,
+        // IMDS, MagicDNS, unspecified, or non-host CIDRs) never poison `tailnet_address` or shadow
+        // a valid subsequent `/32`/`/128` (`[H-09]`, `[M-02]`).
+        let safe_v4 = value
             .addresses
             .iter()
             .find_map(|p| match p {
-                ipnet::IpNet::V4(n) => Some(*n),
-                ipnet::IpNet::V6(_) => None,
+                ipnet::IpNet::V4(n) if is_valid_self_v4_prefix(*n) => Some(*n),
+                _ => None,
             })
             .unwrap_or(UNSPEC_V4);
-        let ipv6 = value
+        let safe_v6 = value
             .addresses
             .iter()
             .find_map(|p| match p {
-                ipnet::IpNet::V6(n) => Some(*n),
-                ipnet::IpNet::V4(_) => None,
+                ipnet::IpNet::V6(n) if is_valid_self_v6_prefix(*n) => Some(*n),
+                _ => None,
             })
             .unwrap_or(UNSPEC_V6);
 
         let (ipv4, ipv6, unsigned_clamped_addrs) = if value.unsigned_peer_api_only {
-            let safe_v4 = if is_valid_self_v4_prefix(ipv4) {
-                ipv4
-            } else {
-                UNSPEC_V4
-            };
-            let safe_v6 = if is_valid_self_v6_prefix(ipv6) {
-                ipv6
-            } else {
-                UNSPEC_V6
-            };
             let mut clamped = Vec::with_capacity(2);
             if safe_v4 != UNSPEC_V4 {
                 clamped.push(ipnet::IpNet::V4(safe_v4));
@@ -1253,18 +1246,6 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             }
             (safe_v4, safe_v6, Some(clamped))
         } else {
-            // Require host prefixes and reject unspecified addresses even on signed peers so
-            // `TailnetAddress` / `PeerDb::ip_idx` never index a subnet or `0.0.0.0`/`::` (`[H-09]`).
-            let safe_v4 = if ipv4.prefix_len() == 32 && !ipv4.addr().is_unspecified() {
-                ipv4
-            } else {
-                UNSPEC_V4
-            };
-            let safe_v6 = if ipv6.prefix_len() == 128 && !ipv6.addr().is_unspecified() {
-                ipv6
-            } else {
-                UNSPEC_V6
-            };
             (safe_v4, safe_v6, None)
         };
 

@@ -77,10 +77,11 @@ pub(super) fn refill_mt(
     }
 }
 
-/// Per-transport-origin unverified pre-DH and `CookieReply` token buckets (`[H-06]`).
+/// Per-transport-origin pre-DH, `mac2`-verified, and `CookieReply` token buckets (`[H-06]`, `[M-04]`).
 ///
 /// Index `0` tracks unauthenticated UDP origins; index `1` tracks authenticated relay/DERP origins
-/// so spoofed UDP traffic cannot exhaust the pre-DH or `CookieReply` budget needed over DERP.
+/// so spoofed UDP traffic (including with an observed UDP cookie) cannot exhaust the budgets
+/// needed over DERP.
 #[derive(Clone, Copy)]
 pub(super) struct OriginPreDhBuckets {
     unverified_bad_init_mt: u32,
@@ -89,6 +90,12 @@ pub(super) struct OriginPreDhBuckets {
     last_unverified_replay_init_refill: Option<Instant>,
     unverified_bad_resp_mt: u32,
     last_unverified_bad_resp_refill: Option<Instant>,
+    mac2_bad_init_mt: u32,
+    last_mac2_bad_init_refill: Option<Instant>,
+    mac2_replay_init_mt: u32,
+    last_mac2_replay_init_refill: Option<Instant>,
+    mac2_bad_resp_mt: u32,
+    last_mac2_bad_resp_refill: Option<Instant>,
     cookie_reply_mt: u32,
     last_cookie_reply_refill: Option<Instant>,
 }
@@ -102,6 +109,12 @@ impl Default for OriginPreDhBuckets {
             last_unverified_replay_init_refill: None,
             unverified_bad_resp_mt: 16_000,
             last_unverified_bad_resp_refill: None,
+            mac2_bad_init_mt: 8_000,
+            last_mac2_bad_init_refill: None,
+            mac2_replay_init_mt: 8_000,
+            last_mac2_replay_init_refill: None,
+            mac2_bad_resp_mt: 8_000,
+            last_mac2_bad_resp_refill: None,
             cookie_reply_mt: 256_000,
             last_cookie_reply_refill: None,
         }
@@ -109,49 +122,94 @@ impl Default for OriginPreDhBuckets {
 }
 
 impl OriginPreDhBuckets {
-    pub(super) fn has_bad_init_token(&mut self, now: Instant) -> bool {
-        refill_mt(
-            &mut self.unverified_bad_init_mt,
-            &mut self.last_unverified_bad_init_refill,
-            now,
-            16_000,
-            8,
-        );
-        self.unverified_bad_init_mt >= 1_000
+    pub(super) fn has_bad_init_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+        if verified_mac2 {
+            refill_mt(
+                &mut self.mac2_bad_init_mt,
+                &mut self.last_mac2_bad_init_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.mac2_bad_init_mt >= 1_000
+        } else {
+            refill_mt(
+                &mut self.unverified_bad_init_mt,
+                &mut self.last_unverified_bad_init_refill,
+                now,
+                16_000,
+                8,
+            );
+            self.unverified_bad_init_mt >= 1_000
+        }
     }
 
-    pub(super) fn take_bad_init_token(&mut self) {
-        self.unverified_bad_init_mt = self.unverified_bad_init_mt.saturating_sub(1_000);
+    pub(super) fn take_bad_init_token(&mut self, verified_mac2: bool) {
+        if verified_mac2 {
+            self.mac2_bad_init_mt = self.mac2_bad_init_mt.saturating_sub(1_000);
+        } else {
+            self.unverified_bad_init_mt = self.unverified_bad_init_mt.saturating_sub(1_000);
+        }
     }
 
-    pub(super) fn has_replay_init_token(&mut self, now: Instant) -> bool {
-        refill_mt(
-            &mut self.unverified_replay_init_mt,
-            &mut self.last_unverified_replay_init_refill,
-            now,
-            8_000,
-            4,
-        );
-        self.unverified_replay_init_mt >= 1_000
+    pub(super) fn has_replay_init_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+        if verified_mac2 {
+            refill_mt(
+                &mut self.mac2_replay_init_mt,
+                &mut self.last_mac2_replay_init_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.mac2_replay_init_mt >= 1_000
+        } else {
+            refill_mt(
+                &mut self.unverified_replay_init_mt,
+                &mut self.last_unverified_replay_init_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.unverified_replay_init_mt >= 1_000
+        }
     }
 
-    pub(super) fn take_replay_init_token(&mut self) {
-        self.unverified_replay_init_mt = self.unverified_replay_init_mt.saturating_sub(1_000);
+    pub(super) fn take_replay_init_token(&mut self, verified_mac2: bool) {
+        if verified_mac2 {
+            self.mac2_replay_init_mt = self.mac2_replay_init_mt.saturating_sub(1_000);
+        } else {
+            self.unverified_replay_init_mt = self.unverified_replay_init_mt.saturating_sub(1_000);
+        }
     }
 
-    pub(super) fn has_bad_resp_token(&mut self, now: Instant) -> bool {
-        refill_mt(
-            &mut self.unverified_bad_resp_mt,
-            &mut self.last_unverified_bad_resp_refill,
-            now,
-            16_000,
-            8,
-        );
-        self.unverified_bad_resp_mt >= 1_000
+    pub(super) fn has_bad_resp_token(&mut self, verified_mac2: bool, now: Instant) -> bool {
+        if verified_mac2 {
+            refill_mt(
+                &mut self.mac2_bad_resp_mt,
+                &mut self.last_mac2_bad_resp_refill,
+                now,
+                8_000,
+                4,
+            );
+            self.mac2_bad_resp_mt >= 1_000
+        } else {
+            refill_mt(
+                &mut self.unverified_bad_resp_mt,
+                &mut self.last_unverified_bad_resp_refill,
+                now,
+                16_000,
+                8,
+            );
+            self.unverified_bad_resp_mt >= 1_000
+        }
     }
 
-    pub(super) fn take_bad_resp_token(&mut self) {
-        self.unverified_bad_resp_mt = self.unverified_bad_resp_mt.saturating_sub(1_000);
+    pub(super) fn take_bad_resp_token(&mut self, verified_mac2: bool) {
+        if verified_mac2 {
+            self.mac2_bad_resp_mt = self.mac2_bad_resp_mt.saturating_sub(1_000);
+        } else {
+            self.unverified_bad_resp_mt = self.unverified_bad_resp_mt.saturating_sub(1_000);
+        }
     }
 
     pub(super) fn try_take_cookie_reply_token(&mut self, now: Instant) -> bool {

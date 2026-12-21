@@ -455,11 +455,51 @@ struct ClientHandle {
     permit_handoff: Arc<Mutex<Option<tokio::sync::oneshot::Sender<OwnedSemaphorePermit>>>>,
 }
 
-#[derive(Default)]
 struct NodeClients {
     conns: Vec<ClientHandle>,
     sent_to: HashSet<NodePublicKey>,
     pending_handoffs: usize,
+    disco_tx_mt: u64,
+    disco_tx_last: Option<std::time::Instant>,
+}
+
+impl Default for NodeClients {
+    fn default() -> Self {
+        Self {
+            conns: Vec::new(),
+            sent_to: HashSet::new(),
+            pending_handoffs: 0,
+            disco_tx_mt: DERP_DISCO_TX_BURST_MT,
+            disco_tx_last: None,
+        }
+    }
+}
+
+const DERP_DISCO_TX_BURST_MT: u64 = 128_000;
+const DERP_DISCO_TX_REFILL_PER_SEC: u64 = 64;
+const MAX_DISCO_WRITE_STREAK: u8 = 4;
+
+fn refill_and_take_disco_tx(entry: &mut NodeClients, now: std::time::Instant) -> bool {
+    let last = entry.disco_tx_last.get_or_insert(now);
+    let raw_ms = now.saturating_duration_since(*last).as_millis();
+    let elapsed_ms = raw_ms.min(60_000) as u64;
+    if elapsed_ms > 0 {
+        let added = elapsed_ms.saturating_mul(DERP_DISCO_TX_REFILL_PER_SEC);
+        entry.disco_tx_mt = entry
+            .disco_tx_mt
+            .saturating_add(added)
+            .min(DERP_DISCO_TX_BURST_MT);
+        if entry.disco_tx_mt >= DERP_DISCO_TX_BURST_MT || raw_ms >= 60_000 {
+            *last = now;
+        } else {
+            *last += Duration::from_millis(elapsed_ms);
+        }
+    }
+    if entry.disco_tx_mt < 1_000 {
+        return false;
+    }
+    entry.disco_tx_mt -= 1_000;
+    true
 }
 
 pub(super) struct PendingHandoffGuard {
@@ -587,10 +627,13 @@ impl ClientSet {
         let is_disco = is_disco_message(&data);
 
         let target_tx = {
-            if let Some(src_entry) = self.by_key.get_mut(&src)
-                && src_entry.sent_to.len() < MAX_SENT_TO_TRACKED
-            {
-                src_entry.sent_to.insert(dst);
+            if let Some(src_entry) = self.by_key.get_mut(&src) {
+                if is_disco && !refill_and_take_disco_tx(src_entry, std::time::Instant::now()) {
+                    return;
+                }
+                if src_entry.sent_to.len() < MAX_SENT_TO_TRACKED {
+                    src_entry.sent_to.insert(dst);
+                }
             }
             self.by_key.get(&dst).and_then(|dst_entry| {
                 let chosen = dst_entry
@@ -861,12 +904,12 @@ impl DerpServerState {
         self.preauth_rates.lock().unwrap().len()
     }
 
-    pub(super) fn allow_preauth_accept(&self, peer_ip: IpAddr, now: std::time::Instant) -> bool {
+    fn preauth_rate_key_and_caps(peer_ip: IpAddr) -> Option<(PreauthRateKey, u64, u64)> {
         let canon = peer_ip.to_canonical();
         if canon.is_loopback() {
-            return true;
+            return None;
         }
-        let (key, burst_mt, refill_per_sec) = match canon {
+        Some(match canon {
             IpAddr::V4(v4) => (
                 PreauthRateKey::V4(v4.octets()),
                 PREAUTH_V4_BURST_MT,
@@ -881,6 +924,12 @@ impl DerpServerState {
                     PREAUTH_V6_S48_REFILL_PER_SEC,
                 )
             }
+        })
+    }
+
+    pub(super) fn allow_preauth_accept(&self, peer_ip: IpAddr, now: std::time::Instant) -> bool {
+        let Some((key, burst_mt, refill_per_sec)) = Self::preauth_rate_key_and_caps(peer_ip) else {
+            return true;
         };
         let mut map = self
             .preauth_rates
@@ -909,6 +958,19 @@ impl DerpServerState {
         }
         entry.0 -= 1_000;
         true
+    }
+
+    pub(super) fn refund_preauth_accept(&self, peer_ip: IpAddr) {
+        let Some((key, burst_mt, _)) = Self::preauth_rate_key_and_caps(peer_ip) else {
+            return;
+        };
+        let mut map = self
+            .preauth_rates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&key) {
+            entry.0 = entry.0.saturating_add(1_000).min(burst_mt);
+        }
     }
 
     fn evict_oldest_preauth_bucket(map: &mut HashMap<PreauthRateKey, (u64, std::time::Instant)>) {
@@ -1204,12 +1266,14 @@ pub(crate) async fn run_accept_loop(
             continue;
         }
         let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
+            state.refund_preauth_accept(peer_addr.ip());
             state.note_ip_handshake_drop(peer_addr);
             drop(tcp);
             continue;
         };
         let Some((hs_permit, hs_cancel_rx)) = state.try_acquire_handshake_slot(peer_addr.ip())
         else {
+            state.refund_preauth_accept(peer_addr.ip());
             tracing::debug!(%peer_addr, "DERP evicting handshake pool saturated within grace window, dropping connection");
             drop(ip_permit);
             drop(tcp);
@@ -1507,6 +1571,7 @@ async fn run_derp_session(
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await;
 
+        let mut disco_streak: u8 = 0;
         loop {
             enum NextWrite {
                 Ctrl(ControlFrame),
@@ -1516,21 +1581,59 @@ async fn run_derp_session(
                 Closed,
             }
 
-            let next = tokio::select! {
-                biased;
-                maybe_ctrl = ctrl_rx.recv() => match maybe_ctrl {
-                    Some(c) => NextWrite::Ctrl(c),
-                    None => NextWrite::Closed,
-                },
-                maybe_disco = disco_rx.recv() => match maybe_disco {
-                    Some(p) => NextWrite::Disco(p),
-                    None => NextWrite::Closed,
-                },
-                maybe_data = send_rx.recv() => match maybe_data {
-                    Some(p) => NextWrite::Data(p),
-                    None => NextWrite::Closed,
-                },
-                _ = keepalive.tick() => NextWrite::KeepAlive,
+            let next = if disco_streak >= MAX_DISCO_WRITE_STREAK {
+                if let Ok(c) = ctrl_rx.try_recv() {
+                    NextWrite::Ctrl(c)
+                } else if let Ok(p) = send_rx.try_recv() {
+                    disco_streak = 0;
+                    NextWrite::Data(p)
+                } else {
+                    tokio::select! {
+                        biased;
+                        maybe_ctrl = ctrl_rx.recv() => match maybe_ctrl {
+                            Some(c) => NextWrite::Ctrl(c),
+                            None => NextWrite::Closed,
+                        },
+                        _ = keepalive.tick() => NextWrite::KeepAlive,
+                        maybe_data = send_rx.recv() => match maybe_data {
+                            Some(p) => {
+                                disco_streak = 0;
+                                NextWrite::Data(p)
+                            }
+                            None => NextWrite::Closed,
+                        },
+                        maybe_disco = disco_rx.recv() => match maybe_disco {
+                            Some(p) => {
+                                disco_streak = disco_streak.saturating_add(1);
+                                NextWrite::Disco(p)
+                            }
+                            None => NextWrite::Closed,
+                        },
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = ctrl_rx.recv() => match maybe_ctrl {
+                        Some(c) => NextWrite::Ctrl(c),
+                        None => NextWrite::Closed,
+                    },
+                    _ = keepalive.tick() => NextWrite::KeepAlive,
+                    maybe_disco = disco_rx.recv() => match maybe_disco {
+                        Some(p) => {
+                            disco_streak = disco_streak.saturating_add(1);
+                            NextWrite::Disco(p)
+                        }
+                        None => NextWrite::Closed,
+                    },
+                    maybe_data = send_rx.recv() => match maybe_data {
+                        Some(p) => {
+                            disco_streak = 0;
+                            NextWrite::Data(p)
+                        }
+                        None => NextWrite::Closed,
+                    },
+                }
             };
 
             let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
@@ -1891,5 +1994,39 @@ mod rate_bucket_tests {
             handshake_rate_bucket("::1".parse().unwrap()),
             "::1".parse::<std::net::IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn post_b654850_disco_tx_rate_cap_and_refund_preauth_accept() {
+        use super::{DERP_DISCO_TX_BURST_MT, NodeClients, refill_and_take_disco_tx};
+        use std::time::{Duration, Instant};
+
+        let mut nc = NodeClients::default();
+        let t0 = Instant::now();
+        for _ in 0..128 {
+            assert!(refill_and_take_disco_tx(&mut nc, t0));
+        }
+        assert!(!refill_and_take_disco_tx(&mut nc, t0));
+        assert!(refill_and_take_disco_tx(
+            &mut nc,
+            t0 + Duration::from_millis(20)
+        ));
+        assert!(nc.disco_tx_mt <= DERP_DISCO_TX_BURST_MT);
+
+        let srv = super::DerpServerState::new(
+            ts_keys::DerpServerKeyPair::new(),
+            std::sync::Arc::new(super::PeerVerifier::new(None, None)),
+        );
+        let ip: std::net::IpAddr = "198.51.100.99".parse().unwrap();
+        let mut accepted = 0;
+        while srv.allow_preauth_accept(ip, t0) {
+            accepted += 1;
+            if accepted > 200 {
+                break;
+            }
+        }
+        assert!(!srv.allow_preauth_accept(ip, t0));
+        srv.refund_preauth_accept(ip);
+        assert!(srv.allow_preauth_accept(ip, t0));
     }
 }

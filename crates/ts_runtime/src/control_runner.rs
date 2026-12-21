@@ -17,6 +17,14 @@ use crate::{
     direct::EndpointAdvertisement,
 };
 
+type ClockAnchor = (
+    chrono::DateTime<chrono::Utc>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Instant,
+    Option<Duration>,
+);
+type ClockStamp = (chrono::DateTime<chrono::Utc>, Instant, Option<Duration>);
+
 /// Actor responsible for maintaining the connection to control.
 ///
 /// This actor is responsible for proxying the map response stream onto the message bus.
@@ -110,7 +118,7 @@ pub struct ControlRunner {
     /// `StateUpdate::control_time` so self-node expiry and timer delays are immune to both static
     /// clock skew and post-boot NTP `CLOCK_REALTIME` jumps (`sysntpd` on RTC-less OpenWrt routers).
     control_clock: ControlClock,
-    boot_persisted_control_time: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
+    boot_persisted_control_time: Option<ClockStamp>,
     last_persisted_control_time: Option<chrono::DateTime<chrono::Utc>>,
     last_persisted_mono: Option<Instant>,
     /// Coalescing channel feeding the single background `max_control_time` writer task (`[M-04]`).
@@ -954,9 +962,10 @@ impl Actor for ControlRunner {
                 }
                 cc
             },
-            boot_persisted_control_time: initial_ct_floor.map(|f| (f, Instant::now())),
+            boot_persisted_control_time: initial_ct_floor
+                .map(|f| (f, Instant::now(), ts_control::monotonic_boottime())),
             last_persisted_control_time: initial_ct_floor,
-            last_persisted_mono: None,
+            last_persisted_mono: initial_ct_floor.map(|_| Instant::now()),
             control_time_tx,
             boot_expired_key,
             self_expiry_timer: AbortOnDrop(None),
@@ -1213,10 +1222,24 @@ fn local_now_utc() -> chrono::DateTime<chrono::Utc> {
 /// jumps (`sysntpd` on RTC-less OpenWrt routers).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ControlClock {
-    anchor: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
+    anchor: Option<ClockAnchor>,
+    pre_ntp_origin: Option<ClockStamp>,
     local_mono_anchor: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
     min_raw_floor: Option<chrono::DateTime<chrono::Utc>>,
-    min_floor_mono: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
+    min_floor_mono: Option<ClockStamp>,
+}
+
+fn elapsed_with_boottime(
+    mono_now: Instant,
+    mono_then: Instant,
+    boot_now: Option<Duration>,
+    boot_then: Option<Duration>,
+) -> Duration {
+    let mono_el = mono_now.saturating_duration_since(mono_then);
+    match (boot_now, boot_then) {
+        (Some(bn), Some(b0)) => bn.saturating_sub(b0).max(mono_el),
+        _ => mono_el,
+    }
 }
 
 fn saturating_add_elapsed(
@@ -1234,35 +1257,54 @@ impl ControlClock {
     }
 
     pub(crate) fn set_min_floor(&mut self, floor: chrono::DateTime<chrono::Utc>) {
-        self.set_min_floor_at(floor, Instant::now());
+        self.set_min_floor_with_boottime(floor, Instant::now(), ts_control::monotonic_boottime());
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_min_floor_at(
         &mut self,
         floor: chrono::DateTime<chrono::Utc>,
         mono_now: Instant,
+    ) {
+        self.set_min_floor_with_boottime(floor, mono_now, None);
+    }
+
+    pub(crate) fn set_min_floor_with_boottime(
+        &mut self,
+        floor: chrono::DateTime<chrono::Utc>,
+        mono_now: Instant,
+        boot_now: Option<Duration>,
     ) {
         let year = chrono::Datelike::year(&floor);
         if !(1970..=9999).contains(&year) || floor < ts_control::flag_expired_peers_epoch() {
             return;
         }
         self.min_raw_floor = Some(self.min_raw_floor.map_or(floor, |prev| prev.max(floor)));
-        if self.floored_at(mono_now).is_none_or(|wm| floor > wm) {
-            self.min_floor_mono = Some((floor, mono_now));
+        if self
+            .floored_at(mono_now, boot_now)
+            .is_none_or(|wm| floor > wm)
+        {
+            self.min_floor_mono = Some((floor, mono_now, boot_now));
         }
     }
 
-    fn floored_at(&self, mono_now: Instant) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.min_floor_mono
-            .map(|(f, at)| saturating_add_elapsed(f, mono_now.saturating_duration_since(at)))
+    fn floored_at(
+        &self,
+        mono_now: Instant,
+        boot_now: Option<Duration>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.min_floor_mono.map(|(f, at, b0)| {
+            saturating_add_elapsed(f, elapsed_with_boottime(mono_now, at, boot_now, b0))
+        })
     }
 
     fn effective_floor(
         &self,
         mono_now: Instant,
+        boot_now: Option<Duration>,
         anchored: bool,
     ) -> Option<chrono::DateTime<chrono::Utc>> {
-        let wm = self.floored_at(mono_now);
+        let wm = self.floored_at(mono_now, boot_now);
         if !anchored {
             return match (wm, self.min_raw_floor) {
                 (Some(a), Some(b)) => Some(a.max(b)),
@@ -1299,7 +1341,8 @@ impl ControlClock {
         local_now: chrono::DateTime<chrono::Utc>,
     ) -> i64 {
         let eff = self.effective_local_now(local_now, mono_now);
-        let floored = match self.effective_floor(mono_now, false) {
+        let floored = match self.effective_floor(mono_now, ts_control::monotonic_boottime(), false)
+        {
             Some(floor) => eff.max(floor),
             None => eff,
         };
@@ -1316,25 +1359,36 @@ impl ControlClock {
         control_time: chrono::DateTime<chrono::Utc>,
         mono_now: Instant,
     ) -> bool {
-        self.observe_with_local(control_time, local_now_utc(), mono_now)
+        self.observe_with_local_and_boottime(control_time, local_now_utc(), mono_now, None)
             .1
     }
 
     /// Validate and ingest a `ControlTime` sample, returning `(accepted, anchor_advanced)` so
     /// callers can persist accepted keepalive watermarks (`[M-04]`) while re-evaluating self-node
     /// expiry only when the monotonic anchor actually advances.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn observe_with_local(
         &mut self,
         control_time: chrono::DateTime<chrono::Utc>,
         local_now: chrono::DateTime<chrono::Utc>,
         mono_now: Instant,
     ) -> (bool, bool) {
+        self.observe_with_local_and_boottime(control_time, local_now, mono_now, None)
+    }
+
+    pub(crate) fn observe_with_local_and_boottime(
+        &mut self,
+        control_time: chrono::DateTime<chrono::Utc>,
+        local_now: chrono::DateTime<chrono::Utc>,
+        mono_now: Instant,
+        boot_now: Option<Duration>,
+    ) -> (bool, bool) {
         let year = chrono::Datelike::year(&control_time);
         if !(1970..=9999).contains(&year) || control_time < ts_control::flag_expired_peers_epoch() {
             tracing::warn!(%control_time, "ignoring out-of-bounds or pre-epoch MapResponse.ControlTime");
             return (false, false);
         }
-        if let Some(floor) = self.effective_floor(mono_now, true)
+        if let Some(floor) = self.effective_floor(mono_now, boot_now, true)
             && control_time < floor
         {
             tracing::warn!(%control_time, %floor, "ignoring MapResponse.ControlTime below monotonic watermark floor");
@@ -1342,9 +1396,38 @@ impl ControlClock {
         }
         let eff_local = self.effective_local_now(local_now, mono_now);
         let epoch_plus_year = ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
-        if eff_local >= epoch_plus_year && control_time > eff_local + chrono::TimeDelta::days(30) {
-            tracing::warn!(%control_time, %eff_local, "ignoring far-future MapResponse.ControlTime");
-            return (false, false);
+        if eff_local >= epoch_plus_year {
+            self.pre_ntp_origin = None;
+            if control_time > eff_local + chrono::TimeDelta::days(30) {
+                tracing::warn!(%control_time, %eff_local, "ignoring far-future MapResponse.ControlTime");
+                return (false, false);
+            }
+        } else {
+            if year > 2100 {
+                tracing::warn!(%control_time, "ignoring far-future pre-NTP MapResponse.ControlTime");
+                return (false, false);
+            }
+            if self.anchor.is_none()
+                && let Some(floor) = self.effective_floor(mono_now, boot_now, false)
+                && control_time > floor + chrono::TimeDelta::days(30)
+            {
+                tracing::warn!(%control_time, %floor, "ignoring extreme forward initial pre-NTP MapResponse.ControlTime");
+                return (false, false);
+            }
+            if let Some((orig_ct, orig_mono, orig_boot)) = self.pre_ntp_origin {
+                let orig_expected = saturating_add_elapsed(
+                    orig_ct,
+                    elapsed_with_boottime(mono_now, orig_mono, boot_now, orig_boot),
+                );
+                if control_time > orig_expected + chrono::TimeDelta::hours(24) {
+                    tracing::warn!(
+                        %control_time,
+                        %orig_expected,
+                        "ignoring pre-NTP forward jump in MapResponse.ControlTime"
+                    );
+                    return (false, false);
+                }
+            }
         }
         if self.anchor.is_none()
             && eff_local >= epoch_plus_year
@@ -1356,19 +1439,9 @@ impl ControlClock {
         const MAX_BACKWARD_SKEW_MS: i64 = 10 * 60 * 1_000;
         let advance_anchor = match self.anchor {
             None => true,
-            Some((prev_ct, prev_at)) => {
-                let elapsed = mono_now.saturating_duration_since(prev_at);
+            Some((prev_ct, _, prev_at, prev_boot)) => {
+                let elapsed = elapsed_with_boottime(mono_now, prev_at, boot_now, prev_boot);
                 let estimated = saturating_add_elapsed(prev_ct, elapsed);
-                if eff_local < epoch_plus_year
-                    && control_time > estimated + chrono::TimeDelta::hours(24)
-                {
-                    tracing::warn!(
-                        %control_time,
-                        %estimated,
-                        "ignoring pre-NTP forward jump in MapResponse.ControlTime"
-                    );
-                    return (false, false);
-                }
                 let diff_ms = control_time
                     .timestamp_millis()
                     .saturating_sub(estimated.timestamp_millis());
@@ -1383,11 +1456,20 @@ impl ControlClock {
                 diff_ms > 1_000
             }
         };
-        if eff_local >= ts_control::flag_expired_peers_epoch() {
+        if eff_local < epoch_plus_year && self.pre_ntp_origin.is_none() {
+            self.pre_ntp_origin = Some((control_time, mono_now, boot_now));
+        }
+        let local_usable = eff_local >= ts_control::flag_expired_peers_epoch();
+        if local_usable {
             self.local_mono_anchor = Some((eff_local, mono_now));
         }
         if advance_anchor {
-            self.anchor = Some((control_time, mono_now));
+            self.anchor = Some((
+                control_time,
+                local_usable.then_some(eff_local),
+                mono_now,
+                boot_now,
+            ));
         }
         (true, advance_anchor)
     }
@@ -1397,12 +1479,35 @@ impl ControlClock {
         mono_now: Instant,
         fallback_local: chrono::DateTime<chrono::Utc>,
     ) -> chrono::DateTime<chrono::Utc> {
+        self.now_utc_with_boottime(mono_now, ts_control::monotonic_boottime(), fallback_local)
+    }
+
+    pub(crate) fn now_utc_with_boottime(
+        &self,
+        mono_now: Instant,
+        boot_now: Option<Duration>,
+        fallback_local: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
         let eff_local = self.effective_local_now(fallback_local, mono_now);
         let base = match self.anchor {
-            Some((ct, at)) => saturating_add_elapsed(ct, mono_now.saturating_duration_since(at)),
+            Some((ct, al_opt, at, ab)) => {
+                let boot_el = elapsed_with_boottime(mono_now, at, boot_now, ab);
+                if let Some(al) = al_opt
+                    && eff_local >= al
+                {
+                    let wall_el = (eff_local - al).to_std().unwrap_or(Duration::ZERO);
+                    if ct > al + chrono::TimeDelta::seconds(60) {
+                        saturating_add_elapsed(ct, boot_el).max(eff_local)
+                    } else {
+                        saturating_add_elapsed(ct, boot_el.max(wall_el))
+                    }
+                } else {
+                    saturating_add_elapsed(ct, boot_el)
+                }
+            }
             None => eff_local,
         };
-        match self.effective_floor(mono_now, self.anchor.is_some()) {
+        match self.effective_floor(mono_now, boot_now, self.anchor.is_some()) {
             Some(floor) => base.max(floor),
             None => base,
         }
@@ -1682,28 +1787,32 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
 
             StreamMessage::Next(msg) => {
                 let mono_now = Instant::now();
+                let boot_now = ts_control::monotonic_boottime();
                 let local_now = local_now_utc();
                 let (control_time_accepted, control_time_changed) =
                     msg.control_time.map_or((false, false), |ct| {
                         self.control_clock
-                            .observe_with_local(ct, local_now, mono_now)
+                            .observe_with_local_and_boottime(ct, local_now, mono_now, boot_now)
                     });
                 if control_time_accepted
                     && let Some(ct) = msg.control_time
                     && self.params.config.netmap_cache_dir.is_some()
                 {
+                    let eff_local = self.control_clock.effective_local_now(local_now, mono_now);
                     let epoch_plus_year =
                         ts_control::flag_expired_peers_epoch() + chrono::TimeDelta::days(365);
-                    let capped_ct = if local_now >= epoch_plus_year {
-                        Some(ct.min(local_now + chrono::TimeDelta::minutes(10)))
+                    let capped_ct = if eff_local >= epoch_plus_year {
+                        Some(ct.min(eff_local + chrono::TimeDelta::minutes(10)))
                     } else {
                         self.boot_persisted_control_time
-                            .map(|(boot_floor, boot_mono)| {
+                            .map(|(boot_floor, boot_mono, boot_b0)| {
                                 ct.min(
                                     saturating_add_elapsed(
                                         boot_floor,
-                                        mono_now.saturating_duration_since(boot_mono),
-                                    ) + chrono::TimeDelta::hours(24),
+                                        elapsed_with_boottime(
+                                            mono_now, boot_mono, boot_now, boot_b0,
+                                        ),
+                                    ) + chrono::TimeDelta::minutes(15),
                                 )
                             })
                     };

@@ -409,7 +409,7 @@ fn peer_names_subdomains_extra_records_and_cgnat_ptrs_do_not_bleed_across_exit_d
     const QTYPE_PTR: u16 = 12;
     const QTYPE_AAAA: u16 = 28;
 
-    let mut node = peer_node("host", "100.64.0.1/32", "fd7a::1/128");
+    let mut node = peer_node("host", "100.64.0.1/32", "fd7a:115c:a1e0::1/128");
     node.cap_map
         .insert("dns-subdomain-resolve".to_string(), vec![]);
 
@@ -688,7 +688,7 @@ fn filter_of(rules: Vec<ts_packetfilter::Rule>) -> Arc<dyn ts_packetfilter::Filt
 /// name is a genuine `Forward` and a refusal can only have come from the gate.
 fn view_with_peer() -> DnsView {
     let mut db = crate::peer_tracker::PeerDb::default();
-    db.upsert(&peer_node("host", "100.64.0.1/32", "fd7a::1/128"));
+    db.upsert(&peer_node("host", "100.64.0.1/32", "fd7a:115c:a1e0::1/128"));
     let mut v = view(&[]);
     v.peers = Some(Arc::new(db));
     v
@@ -815,12 +815,16 @@ fn an_ipv6_peer_is_checked_against_the_global_unicast_probe() {
     // Same two directions for the v6 arm, where Go probes `2000::` instead of `0.0.0.0`: a rule
     // covering global unicast admits, a tailnet-only rule does not.
     let v = view_with_peer();
-    let src: std::net::IpAddr = "fd7a::1".parse().unwrap();
+    let src: std::net::IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
 
-    let internet = filter_of(vec![tcp_rule("fd7a::1/128", "2000::/3", 53..=53)]);
+    let internet = filter_of(vec![tcp_rule("fd7a:115c:a1e0::1/128", "2000::/3", 53..=53)]);
     assert!(dns_source_allowed(&v, Some(&*internet), src));
 
-    let tailnet_only = filter_of(vec![tcp_rule("fd7a::1/128", "fd7a::/48", 0..=u16::MAX)]);
+    let tailnet_only = filter_of(vec![tcp_rule(
+        "fd7a:115c:a1e0::1/128",
+        "fd7a:115c:a1e0::/48",
+        0..=u16::MAX,
+    )]);
     assert!(!dns_source_allowed(&v, Some(&*tailnet_only), src));
 }
 

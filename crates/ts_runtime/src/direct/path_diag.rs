@@ -65,9 +65,20 @@ fn match_peer_target<'a>(
     }
     if let Ok(ip) = q.parse::<IpAddr>() {
         for (&id, node) in db.peers() {
+            if node.expired || node.unsigned_peer_api_only {
+                continue;
+            }
             let v4 = IpAddr::V4(node.tailnet_address.ipv4.addr());
             let v6 = IpAddr::V6(node.tailnet_address.ipv6.addr());
-            if ip == v4 || ip == v6 || node.addresses.iter().any(|n| n.addr() == ip) {
+            let has_host_addr = node.addresses.iter().any(|n| match n {
+                ipnet::IpNet::V4(n4) => {
+                    ts_control::is_valid_self_v4_prefix(*n4) && IpAddr::V4(n4.addr()) == ip
+                }
+                ipnet::IpNet::V6(n6) => {
+                    ts_control::is_valid_self_v6_prefix(*n6) && IpAddr::V6(n6.addr()) == ip
+                }
+            });
+            if ip == v4 || ip == v6 || has_host_addr {
                 return Some((id, node));
             }
         }
@@ -75,6 +86,9 @@ fn match_peer_target<'a>(
     let q_low = q.to_ascii_lowercase();
     let mut partial = None;
     for (&id, node) in db.peers() {
+        if node.expired || node.unsigned_peer_api_only {
+            continue;
+        }
         if node.stable_id.0.eq_ignore_ascii_case(q)
             || node.id.to_string() == q
             || node.matches_name(q)
@@ -157,6 +171,7 @@ impl Message<InspectPeerPath> for DirectManager {
         let relay_server_names: Vec<(DiscoPublicKey, String, Option<u32>)> = db
             .peers()
             .values()
+            .filter(|p| !p.expired && !p.unsigned_peer_api_only)
             .filter_map(|p| {
                 Some((
                     p.disco_key?,

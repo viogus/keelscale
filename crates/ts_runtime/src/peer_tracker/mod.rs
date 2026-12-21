@@ -184,7 +184,7 @@ impl EndpointDisco {
 pub struct PeerTracker {
     peer_db: PeerDb,
     seen_state_update: bool,
-    seen_live_state_update: bool,
+    seen_live_peer_snapshot: bool,
     has_live_peers: bool,
     pending_requests: Vec<Pending>,
     /// Latest peer snapshot, published on every netmap update so embedders can watch for peer
@@ -339,7 +339,7 @@ impl Actor for PeerTracker {
             peer_db: PeerDb::default(),
             pending_requests: Default::default(),
             seen_state_update: false,
-            seen_live_state_update: false,
+            seen_live_peer_snapshot: false,
             has_live_peers: true,
             peer_watch,
             user_profiles: HashMap::new(),
@@ -777,12 +777,30 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         msg: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
+        // Wall clock for everything below, sampled once so one response is evaluated at one
+        // instant. chrono is built without its `clock` feature in this workspace, so `local_now`
+        // derives it from `SystemTime` the same way the control runner / ssh-policy paths do.
+        let now = local_now();
+
         // Track whether peers came strictly from cached netmap replay so `DirectManager` never
-        // dials UDP/STUN/relay on unvalidated cached endpoints before live control replies (`[H-10]`).
-        if msg.from_cache && !self.seen_live_state_update {
+        // dials UDP/STUN/relay on unvalidated cached endpoints before live control sends a full
+        // peer snapshot or opens a new map session (`[H-10]`).
+        let mut cleared_cached_deletions = HashSet::default();
+        if msg.from_cache && !self.seen_live_peer_snapshot {
             self.has_live_peers = false;
-        } else if !msg.from_cache {
-            self.seen_live_state_update = true;
+        } else if !msg.from_cache
+            && (matches!(msg.peer_update, Some(ts_control::PeerUpdate::Full(_)))
+                || msg.new_map_session)
+        {
+            if msg.new_map_session
+                && !matches!(msg.peer_update, Some(ts_control::PeerUpdate::Full(_)))
+                && !self.has_live_peers
+            {
+                let (_, del) =
+                    self.apply_peer_update(&ts_control::PeerUpdate::Full(Vec::new()), now);
+                cleared_cached_deletions = del;
+            }
+            self.seen_live_peer_snapshot = true;
             self.has_live_peers = true;
         }
 
@@ -790,11 +808,6 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // carry profiles with no peer delta (or peers that reference a profile from an earlier
         // response), so this must happen before the no-peer-update early return below.
         self.accumulate_user_profiles(&msg.user_profiles);
-
-        // Wall clock for everything below, sampled once so one response is evaluated at one
-        // instant. chrono is built without its `clock` feature in this workspace, so `local_now`
-        // derives it from `SystemTime` the same way the control runner / ssh-policy paths do.
-        let now = local_now();
 
         // Record control's own clock BEFORE anything reads expiry — Go `onControlTime`, delivered
         // to the expiry manager as its own event. From here on every expiry comparison is made
@@ -847,16 +860,19 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 self.peer_watch.send_replace(self.status_peers());
             }
 
-            // No peer set or patch this response. If a liveness delta or `ControlTime` expiry
-            // pass mutated the netmap, publish the refreshed snapshot so watchers see it.
-            if liveness_changed || !clock_expired_upserts.is_empty() {
+            // No peer set or patch this response. If a liveness delta, `ControlTime` expiry
+            // pass, or cached-peer clear mutated the netmap, publish the refreshed snapshot.
+            if liveness_changed
+                || !clock_expired_upserts.is_empty()
+                || !cleared_cached_deletions.is_empty()
+            {
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 if let Err(e) = self
                     .env
                     .publish(Arc::new(PeerState {
                         upserts: clock_expired_upserts,
-                        deletions: HashSet::default(),
+                        deletions: cleared_cached_deletions,
                         peers: Arc::new(self.peer_db.clone()),
                         from_cache: !self.has_live_peers,
                         silent_disco: self.silent_disco(),
@@ -879,6 +895,12 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             .as_ref()
             .map(|u| self.apply_peer_update(u, now))
             .unwrap_or_default();
+        if !cleared_cached_deletions.is_empty() {
+            for id in &upserts {
+                cleared_cached_deletions.remove(id);
+            }
+            deletions.extend(cleared_cached_deletions);
+        }
 
         if matches!(msg.peer_update, Some(ts_control::PeerUpdate::Full(_))) {
             self.prune_user_profiles(&msg.user_profiles);
@@ -1152,8 +1174,10 @@ impl PeerTracker {
             );
             return false;
         }
-        if let Some((owner_id, _, _)) = self.peer_db.peer_by_known_disco_key(&key)
+        if let Some((owner_id, owner_node, _)) = self.peer_db.peer_by_known_disco_key(&key)
             && owner_id != peer
+            && !owner_node.expired
+            && !owner_node.unsigned_peer_api_only
         {
             tracing::warn!(
                 ?peer,
@@ -1804,7 +1828,7 @@ impl PeerTracker {
         Self {
             peer_db: PeerDb::default(),
             seen_state_update: false,
-            seen_live_state_update: false,
+            seen_live_peer_snapshot: false,
             has_live_peers: true,
             pending_requests: Vec::new(),
             peer_watch,

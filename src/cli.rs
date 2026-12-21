@@ -354,7 +354,8 @@ Idempotently remove residual policy rules, table 5280 routes, and TUN link after
 Usage: keel cleanup-net [OPTIONS]
 
 Options:
-      --tun <TUN>        Kernel TUN interface name (`keel*` or `tailscale*`)
+      --tun <TUN>            Kernel TUN interface name (`keel*` or `tailscale*`)
+      --state-dir <DIR>      keelscaled state directory for DNS backup restoration
       --socket <SOCKET>
   -h, --help
 "
@@ -462,6 +463,8 @@ pub enum CliCommand {
     CleanupNet {
         /// Kernel TUN interface name (`keel*` or `tailscale*`).
         tun: String,
+        /// State directory holding DNS backup metadata.
+        state_dir: PathBuf,
     },
     /// Print CLI binary version and connected keelscaled version/PID.
     Version,
@@ -629,9 +632,10 @@ impl CliArgs {
             }
             "ping" => parse_ping(&args, &mut idx, &mut socket)?,
             "migrate-state" => parse_migrate_state(&args, &mut idx, &mut socket)?,
-            "cleanup-net" => CliCommand::CleanupNet {
-                tun: parse_cleanup_net(&args, &mut idx, &mut socket)?,
-            },
+            "cleanup-net" => {
+                let (tun, state_dir) = parse_cleanup_net(&args, &mut idx, &mut socket)?;
+                CliCommand::CleanupNet { tun, state_dir }
+            }
             "version" => {
                 parse_no_args(&args, &mut idx, &mut socket, sub)?;
                 CliCommand::Version
@@ -927,8 +931,9 @@ fn parse_cleanup_net(
     args: &[String],
     idx: &mut usize,
     socket: &mut PathBuf,
-) -> Result<String, CliParseError> {
+) -> Result<(String, PathBuf), CliParseError> {
     let mut tun = DEFAULT_TUN_NAME.to_string();
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
     while *idx < args.len() {
         if check_global_or_help(args, idx, socket, "cleanup-net")? {
             *idx += 1;
@@ -937,6 +942,8 @@ fn parse_cleanup_net(
         let (flag, inline) = split_opt(&args[*idx]);
         if flag == "--tun" {
             tun = take_value(args, idx, "--tun", inline)?;
+        } else if flag == "--state-dir" {
+            state_dir = PathBuf::from(take_value(args, idx, "--state-dir", inline)?);
         } else {
             return Err(CliParseError::invalid(format!(
                 "error: unexpected argument '{}' found\n",
@@ -945,7 +952,7 @@ fn parse_cleanup_net(
         }
         *idx += 1;
     }
-    Ok(tun)
+    Ok((tun, state_dir))
 }
 
 struct CommonPrefFields<'a> {
@@ -1458,7 +1465,7 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
-        CliCommand::CleanupNet { tun } => {
+        CliCommand::CleanupNet { tun, state_dir } => {
             crate::daemon_socket::validate_socket_path(&socket)?;
             let check_inactive = || match crate::daemon_socket::probe_unix_socket_liveness(&socket)
             {
@@ -1475,7 +1482,8 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             check_inactive()?;
             let _lock = crate::daemon_socket::acquire_cleanup_socket_lock(&socket)?;
             check_inactive()?;
-            ts_host_net::cleanup_host_net(&tun).map_err(|e| e.to_string())
+            ts_host_net::cleanup_host_net(&tun).map_err(|e| e.to_string())?;
+            crate::resolv::restore_dns(&state_dir).map_err(|e| format!("restore DNS: {e}"))
         }
         CliCommand::Version => print_version(&socket).await,
         CliCommand::Down => {

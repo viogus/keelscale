@@ -147,6 +147,28 @@ impl PeerDb {
         }
 
         let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
+        let peer_tier = |n: &Node| -> u8 {
+            if n.unsigned_peer_api_only {
+                0
+            } else if n.expired {
+                1
+            } else {
+                2
+            }
+        };
+        let can_claim_control =
+            |existing: Option<PeerId>, peers: &HashMap<PeerId, Node>, incoming: &Node| -> bool {
+                let Some(owner) = existing else {
+                    return true;
+                };
+                if owner == id {
+                    return true;
+                }
+                let Some(owner_node) = peers.get(&owner) else {
+                    return true;
+                };
+                peer_tier(incoming) >= peer_tier(owner_node)
+            };
         let can_claim_unique =
             |existing: Option<PeerId>, peers: &HashMap<PeerId, Node>, incoming: &Node| -> bool {
                 let Some(owner) = existing else {
@@ -166,14 +188,15 @@ impl PeerDb {
             id,
         );
 
-        // `control_idx` tracks control node IDs for patch/delete routing, without letting an
-        // unsigned or expired record shadow a live signed peer (`[H-09]`).
+        // `control_idx` tracks control node IDs for patch/delete routing with strict tier priority
+        // (`unsigned=0 < expired=1 < live=2`) so neither unsigned nor expired records can shadow
+        // a higher-priority peer (`[H-09]`).
         if let Some(old_node) = old
-            && (old_node.id != new.id || new.unsigned_peer_api_only)
+            && old_node.id != new.id
         {
             delete_if_owned(&mut self.index_state.control_idx, &old_node.id, id);
         }
-        if can_claim_unique(
+        if can_claim_control(
             self.index_state.control_idx.get(&new.id).copied(),
             &self.peers,
             new,
@@ -255,14 +278,16 @@ impl PeerDb {
 
         let old_live_snapshot = old
             .filter(|o| {
-                is_live(o)
-                    && (!is_live(new)
-                        || o.id != new.id
-                        || o.node_key != new.node_key
-                        || o.disco_key != new.disco_key
-                        || canon_name(&o.hostname) != canon_name(&new.hostname)
-                        || o.fqdn_opt(false) != new.fqdn_opt(false)
-                        || o.tailnet_address != new.tailnet_address)
+                let dropped_control =
+                    peer_tier(o) > 0 && (peer_tier(new) < peer_tier(o) || o.id != new.id);
+                dropped_control
+                    || (is_live(o)
+                        && (!is_live(new)
+                            || o.node_key != new.node_key
+                            || o.disco_key != new.disco_key
+                            || canon_name(&o.hostname) != canon_name(&new.hostname)
+                            || o.fqdn_opt(false) != new.fqdn_opt(false)
+                            || o.tailnet_address != new.tailnet_address))
             })
             .cloned();
 
@@ -285,9 +310,7 @@ impl PeerDb {
             }
         }
         if !new.unsigned_peer_api_only {
-            if !new.tailnet_address.ipv4.addr().is_unspecified()
-                && new.tailnet_address.ipv4.prefix_len() == 32
-            {
+            if ts_control::is_valid_self_v4_prefix(new.tailnet_address.ipv4) {
                 let v4_net: ipnet::IpNet = new.tailnet_address.ipv4.into();
                 if can_claim_unique(
                     self.index_state.ip_idx.lookup_prefix_exact(v4_net).copied(),
@@ -297,9 +320,7 @@ impl PeerDb {
                     self.index_state.ip_idx.insert(v4_net, id);
                 }
             }
-            if !new.tailnet_address.ipv6.addr().is_unspecified()
-                && new.tailnet_address.ipv6.prefix_len() == 128
-            {
+            if ts_control::is_valid_self_v6_prefix(new.tailnet_address.ipv6) {
                 let v6_net: ipnet::IpNet = new.tailnet_address.ipv6.into();
                 if can_claim_unique(
                     self.index_state.ip_idx.lookup_prefix_exact(v6_net).copied(),
@@ -482,6 +503,15 @@ impl PeerDb {
     /// an expired/unsigned transition or removal never hides a healthy sibling peer (`[M-05]`).
     fn rehome_unique_indices(&mut self, departed: &Node) {
         let is_live = |n: &Node| !n.expired && !n.unsigned_peer_api_only;
+        let peer_tier = |n: &Node| -> u8 {
+            if n.unsigned_peer_api_only {
+                0
+            } else if n.expired {
+                1
+            } else {
+                2
+            }
+        };
         let pick_candidate = |peers: &HashMap<PeerId, Node>,
                               require_live: bool,
                               matches: &dyn Fn(&Node) -> bool|
@@ -504,12 +534,21 @@ impl PeerDb {
             }
         };
 
-        let (need_ctl, live_only) = needs_rehome(
-            &self.peers,
-            self.index_state.control_idx.get(&departed.id).copied(),
-        );
-        if need_ctl
-            && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| n.id == departed.id)
+        let cur_ctl_tier = self
+            .index_state
+            .control_idx
+            .get(&departed.id)
+            .copied()
+            .and_then(|id| self.peers.get(&id))
+            .map(peer_tier);
+        if cur_ctl_tier.is_none_or(|t| t < 2)
+            && let Some(cand) = self
+                .peers
+                .iter()
+                .filter(|(_, n)| n.id == departed.id)
+                .filter(|(_, n)| cur_ctl_tier.is_none_or(|t| peer_tier(n) > t))
+                .min_by_key(|(_, n)| (std::cmp::Reverse(peer_tier(n)), n.stable_id.0.as_str()))
+                .map(|(&id, _)| id)
         {
             self.index_state.control_idx.insert(departed.id, cand);
         }
@@ -536,38 +575,29 @@ impl PeerDb {
             }
         }
 
+        let mut vacated_names = Vec::with_capacity(2);
         let host_key = canon_name(&departed.hostname);
-        let (need_host, live_only) = needs_rehome(
-            &self.peers,
-            self.index_state.name_idx.get(&host_key).copied(),
-        );
-        if need_host
-            && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                canon_name(&n.hostname) == host_key
-            })
-        {
-            self.index_state.name_idx.insert(host_key, cand);
-        }
-
+        vacated_names.push(host_key);
         if let Some(fqdn) = departed.fqdn_opt(false) {
             let fqdn_key = canon_name(&fqdn);
-            let (need_fqdn, live_only) = needs_rehome(
-                &self.peers,
-                self.index_state.name_idx.get(&fqdn_key).copied(),
-            );
-            if need_fqdn
+            if !vacated_names.contains(&fqdn_key) {
+                vacated_names.push(fqdn_key);
+            }
+        }
+        for key in vacated_names {
+            let (need_name, live_only) =
+                needs_rehome(&self.peers, self.index_state.name_idx.get(&key).copied());
+            if need_name
                 && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    n.fqdn_opt(false)
-                        .is_some_and(|f| canon_name(&f) == fqdn_key)
+                    canon_name(&n.hostname) == key
+                        || n.fqdn_opt(false).is_some_and(|f| canon_name(&f) == key)
                 })
             {
-                self.index_state.name_idx.insert(fqdn_key, cand);
+                self.index_state.name_idx.insert(key, cand);
             }
         }
 
-        if !departed.tailnet_address.ipv4.addr().is_unspecified()
-            && departed.tailnet_address.ipv4.prefix_len() == 32
-        {
+        if ts_control::is_valid_self_v4_prefix(departed.tailnet_address.ipv4) {
             let v4_net: ipnet::IpNet = departed.tailnet_address.ipv4.into();
             let (need_v4, live_only) = needs_rehome(
                 &self.peers,
@@ -581,9 +611,7 @@ impl PeerDb {
                 self.index_state.ip_idx.insert(v4_net, cand);
             }
         }
-        if !departed.tailnet_address.ipv6.addr().is_unspecified()
-            && departed.tailnet_address.ipv6.prefix_len() == 128
-        {
+        if ts_control::is_valid_self_v6_prefix(departed.tailnet_address.ipv6) {
             let v6_net: ipnet::IpNet = departed.tailnet_address.ipv6.into();
             let (need_v6, live_only) = needs_rehome(
                 &self.peers,
@@ -853,11 +881,37 @@ mod test {
         Ipv6Addr::from_segments(rng.random::<[u16; 8]>())
     }
 
+    fn rand_tailnet_ipv4(rng: &mut dyn rand::Rng) -> Ipv4Addr {
+        loop {
+            let ip = Ipv4Addr::new(
+                100,
+                rng.random_range(64..=127),
+                rng.random::<u8>(),
+                rng.random::<u8>(),
+            );
+            if ts_control::is_valid_self_v4_prefix(ip.into()) {
+                return ip;
+            }
+        }
+    }
+
+    fn rand_tailnet_ipv6(rng: &mut dyn rand::Rng) -> Ipv6Addr {
+        loop {
+            let segs = rng.random::<[u16; 5]>();
+            let ip = Ipv6Addr::new(
+                0xfd7a, 0x115c, 0xa1e0, segs[0], segs[1], segs[2], segs[3], segs[4],
+            );
+            if ts_control::is_valid_self_v6_prefix(ip.into()) {
+                return ip;
+            }
+        }
+    }
+
     fn rand_node() -> Node {
         let mut rng = rand::rng();
         let tailnet_address = TailnetAddress {
-            ipv4: rand_ipv4(&mut rng).into(),
-            ipv6: rand_ipv6(&mut rng).into(),
+            ipv4: rand_tailnet_ipv4(&mut rng).into(),
+            ipv6: rand_tailnet_ipv6(&mut rng).into(),
         };
 
         Node {
@@ -914,13 +968,13 @@ mod test {
 
         let mut keys: Vec<&dyn IndexedField> = vec![&id, &node.node_key, &node.stable_id, &node.id];
 
-        if ipv4.is_unspecified() {
+        if !ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4) {
             assert_eq!(ipv4.lookup(db), None);
         } else {
             keys.push(&ipv4);
         }
 
-        if ipv6.is_unspecified() {
+        if !ts_control::is_valid_self_v6_prefix(node.tailnet_address.ipv6) {
             assert_eq!(ipv6.lookup(db), None);
         } else {
             keys.push(&ipv6);
@@ -1228,7 +1282,7 @@ mod test {
 
         let shared = TailnetAddress {
             ipv4: Ipv4Addr::new(100, 64, 0, 1).into(),
-            ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 1).into(),
+            ipv6: Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1).into(),
         };
 
         let node_a = Node {
@@ -1251,7 +1305,7 @@ mod test {
         // shared IP entries now belong to B.
         let renumbered = TailnetAddress {
             ipv4: Ipv4Addr::new(100, 64, 0, 2).into(),
-            ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 2).into(),
+            ipv6: Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2).into(),
         };
         let node_a2 = Node {
             addresses: vec![renumbered.ipv4.into(), renumbered.ipv6.into()],
@@ -1288,7 +1342,7 @@ mod test {
 
         let shared_ips = TailnetAddress {
             ipv4: Ipv4Addr::new(100, 64, 0, 7).into(),
-            ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 7).into(),
+            ipv6: Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 7).into(),
         };
         let shared_disco: DiscoPublicKey = [4u8; 32].into();
         let shared_node_key: NodePublicKey = [5u8; 32].into();
@@ -1336,7 +1390,7 @@ mod test {
             ),
             (
                 "tailnet ipv6",
-                IpAddr::from(Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 7)).lookup(&db),
+                IpAddr::from(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 7)).lookup(&db),
             ),
             ("hostname", "churny".lookup(&db)),
             ("fqdn", "churny.ts.net".lookup(&db)),

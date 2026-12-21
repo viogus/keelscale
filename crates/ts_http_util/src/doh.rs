@@ -48,7 +48,7 @@ struct CachedBootstrap {
     expires_at: Instant,
 }
 
-static BOOTSTRAP_CACHE: LazyLock<Mutex<HashMap<String, CachedBootstrap>>> =
+static BOOTSTRAP_CACHE: LazyLock<Mutex<HashMap<(String, bool), CachedBootstrap>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Resolve IPv4 bootstrap addresses for a DoH hostname **without** calling `getaddrinfo` /
@@ -57,20 +57,25 @@ static BOOTSTRAP_CACHE: LazyLock<Mutex<HashMap<String, CachedBootstrap>>> =
 ///
 /// Order:
 /// 1. Literal IPv4 address.
-/// 2. `/etc/hosts`.
+/// 2. `/etc/hosts` (filtered to public targets when `allow_private_underlay` is `false`).
 /// 3. When `allow_marked_dns` is `true` (`!exit_node_configured`): a bounded TTL cache backed by
-///    `SO_MARK`ed UDP/TCP DNS queries against `fallback_resolvers_v4` and trusted `resolv.conf`
-///    backups. Never touches the network when `allow_marked_dns` is `false`.
-pub async fn lookup_doh_bootstrap_v4(
+///    `SO_MARK`ed UDP/TCP DNS queries against `fallback_resolvers_v4` (and trusted `resolv.conf`
+///    backups when `allow_private_underlay` is `true`). Never touches the network when
+///    `allow_marked_dns` is `false`.
+pub async fn lookup_doh_bootstrap_v4_opts(
     host: &str,
     fallback_resolvers_v4: &[Ipv4Addr],
     allow_marked_dns: bool,
+    allow_private_underlay: bool,
 ) -> Vec<Ipv4Addr> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return vec![ip];
     }
 
-    let hosts_v4 = crate::lookup_etc_hosts_v4(host);
+    let mut hosts_v4 = crate::lookup_etc_hosts_v4(host);
+    if !allow_private_underlay {
+        hosts_v4.retain(|&ip| crate::is_public_bootstrap_ns_v4(ip));
+    }
     if !hosts_v4.is_empty() {
         return hosts_v4;
     }
@@ -79,7 +84,10 @@ pub async fn lookup_doh_bootstrap_v4(
         return Vec::new();
     }
 
-    let key = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let key = (
+        host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase(),
+        allow_private_underlay,
+    );
     let now = Instant::now();
     if let Ok(mut cache) = BOOTSTRAP_CACHE.lock() {
         cache.retain(|_, v| v.expires_at > now);
@@ -88,7 +96,12 @@ pub async fn lookup_doh_bootstrap_v4(
         }
     }
 
-    let ips = crate::lookup_marked_v4_no_system(&key, fallback_resolvers_v4).await;
+    let ips = crate::lookup_marked_v4_no_system_opts(
+        &key.0,
+        fallback_resolvers_v4,
+        allow_private_underlay,
+    )
+    .await;
     if !ips.is_empty()
         && let Ok(mut cache) = BOOTSTRAP_CACHE.lock()
     {
@@ -111,6 +124,15 @@ pub async fn lookup_doh_bootstrap_v4(
         );
     }
     ips
+}
+
+/// Compatibility wrapper calling [`lookup_doh_bootstrap_v4_opts`] with `allow_private_underlay = true`.
+pub async fn lookup_doh_bootstrap_v4(
+    host: &str,
+    fallback_resolvers_v4: &[Ipv4Addr],
+    allow_marked_dns: bool,
+) -> Vec<Ipv4Addr> {
+    lookup_doh_bootstrap_v4_opts(host, fallback_resolvers_v4, allow_marked_dns, true).await
 }
 
 /// Establish TLS with ALPN `["h2", "http/1.1"]` over an existing stream `io` (host `TcpStream` or
@@ -593,5 +615,44 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn post_b654850_public_bootstrap_filter_and_cache_key_separation() {
+        assert!(crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(
+            10, 0, 0, 1
+        )));
+        assert!(!crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(
+            192, 168, 1, 1
+        )));
+        assert!(!crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(
+            100, 64, 0, 1
+        )));
+        assert!(!crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(
+            169, 254, 169, 254
+        )));
+        assert!(!crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(
+            168, 63, 129, 16
+        )));
+        assert!(!crate::is_public_bootstrap_ns_v4(Ipv4Addr::new(
+            100, 100, 100, 200
+        )));
+
+        // Private entry cached under `allow_private_underlay = true` must not leak into `false`.
+        {
+            let mut cache = BOOTSTRAP_CACHE.lock().unwrap();
+            cache.insert(
+                ("split.example.test".to_owned(), true),
+                CachedBootstrap {
+                    ips: vec![Ipv4Addr::new(10, 0, 0, 53)],
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                },
+            );
+        }
+        let got_pub = lookup_doh_bootstrap_v4_opts("split.example.test", &[], true, false).await;
+        assert!(!got_pub.contains(&Ipv4Addr::new(10, 0, 0, 53)));
+        let got_priv = lookup_doh_bootstrap_v4_opts("split.example.test", &[], true, true).await;
+        assert_eq!(got_priv, vec![Ipv4Addr::new(10, 0, 0, 53)]);
     }
 }

@@ -407,15 +407,9 @@ struct Peer {
     /// throttling sustained initiation floods even when the sender holds a valid `mac2` cookie (`[M-11]`).
     handshake_recv_tokens_mt: u32,
     last_handshake_recv_refill: Option<Instant>,
-    /// Per-transport-origin unverified pre-DH and `CookieReply` gates (`[H-06]`):
+    /// Per-transport-origin pre-DH, `mac2`-verified, and `CookieReply` gates (`[H-06]`, `[M-04]`):
     /// `[0]` unauthenticated UDP, `[1]` authenticated relay/DERP.
     origins: [OriginPreDhBuckets; 2],
-    mac2_bad_init_mt: u32,
-    last_mac2_bad_init_refill: Option<Instant>,
-    mac2_replay_init_mt: u32,
-    last_mac2_replay_init_refill: Option<Instant>,
-    mac2_bad_resp_mt: u32,
-    last_mac2_bad_resp_refill: Option<Instant>,
 }
 
 fn compute_static_shared(
@@ -448,12 +442,6 @@ impl Peer {
             handshake_recv_tokens_mt: 8_000,
             last_handshake_recv_refill: None,
             origins: [OriginPreDhBuckets::default(); 2],
-            mac2_bad_init_mt: 8_000,
-            last_mac2_bad_init_refill: None,
-            mac2_replay_init_mt: 8_000,
-            last_mac2_replay_init_refill: None,
-            mac2_bad_resp_mt: 8_000,
-            last_mac2_bad_resp_refill: None,
         }
     }
 
@@ -463,26 +451,11 @@ impl Peer {
         authenticated_origin: bool,
         now: Instant,
     ) -> bool {
-        if verified_mac2 {
-            refill_mt(
-                &mut self.mac2_bad_init_mt,
-                &mut self.last_mac2_bad_init_refill,
-                now,
-                8_000,
-                4,
-            );
-            self.mac2_bad_init_mt >= 1_000
-        } else {
-            self.origins[usize::from(authenticated_origin)].has_bad_init_token(now)
-        }
+        self.origins[usize::from(authenticated_origin)].has_bad_init_token(verified_mac2, now)
     }
 
     fn take_bad_init_token(&mut self, verified_mac2: bool, authenticated_origin: bool) {
-        if verified_mac2 {
-            self.mac2_bad_init_mt = self.mac2_bad_init_mt.saturating_sub(1_000);
-        } else {
-            self.origins[usize::from(authenticated_origin)].take_bad_init_token();
-        }
+        self.origins[usize::from(authenticated_origin)].take_bad_init_token(verified_mac2);
     }
 
     fn has_replay_init_token(
@@ -491,26 +464,11 @@ impl Peer {
         authenticated_origin: bool,
         now: Instant,
     ) -> bool {
-        if verified_mac2 {
-            refill_mt(
-                &mut self.mac2_replay_init_mt,
-                &mut self.last_mac2_replay_init_refill,
-                now,
-                8_000,
-                4,
-            );
-            self.mac2_replay_init_mt >= 1_000
-        } else {
-            self.origins[usize::from(authenticated_origin)].has_replay_init_token(now)
-        }
+        self.origins[usize::from(authenticated_origin)].has_replay_init_token(verified_mac2, now)
     }
 
     fn take_replay_init_token(&mut self, verified_mac2: bool, authenticated_origin: bool) {
-        if verified_mac2 {
-            self.mac2_replay_init_mt = self.mac2_replay_init_mt.saturating_sub(1_000);
-        } else {
-            self.origins[usize::from(authenticated_origin)].take_replay_init_token();
-        }
+        self.origins[usize::from(authenticated_origin)].take_replay_init_token(verified_mac2);
     }
 
     fn has_bad_resp_token(
@@ -519,26 +477,11 @@ impl Peer {
         authenticated_origin: bool,
         now: Instant,
     ) -> bool {
-        if verified_mac2 {
-            refill_mt(
-                &mut self.mac2_bad_resp_mt,
-                &mut self.last_mac2_bad_resp_refill,
-                now,
-                8_000,
-                4,
-            );
-            self.mac2_bad_resp_mt >= 1_000
-        } else {
-            self.origins[usize::from(authenticated_origin)].has_bad_resp_token(now)
-        }
+        self.origins[usize::from(authenticated_origin)].has_bad_resp_token(verified_mac2, now)
     }
 
     fn take_bad_resp_token(&mut self, verified_mac2: bool, authenticated_origin: bool) {
-        if verified_mac2 {
-            self.mac2_bad_resp_mt = self.mac2_bad_resp_mt.saturating_sub(1_000);
-        } else {
-            self.origins[usize::from(authenticated_origin)].take_bad_resp_token();
-        }
+        self.origins[usize::from(authenticated_origin)].take_bad_resp_token(verified_mac2);
     }
 
     fn try_take_cookie_reply_token(&mut self, authenticated_origin: bool, now: Instant) -> bool {
@@ -1162,7 +1105,10 @@ struct EndpointState {
     cookies: CookieGenerator,
     /// Arrival counter for inbound handshake initiations: the under-load signal that decides
     /// whether an initiation has to carry a valid `mac2`.
-    load: HandshakeLoad,
+    /// Per-origin initiation rate monitors (`[0]` unauthenticated UDP, `[1]` authenticated
+    /// relay/DERP) so UDP floods never force authenticated DERP handshakes into `under_load`
+    /// (`[M-04]`).
+    loads: [HandshakeLoad; 2],
     /// Rate limiter for unattributed (`from == None`) handshakes when `under_load` (`[H-08]`, `[L-05]`).
     unattributed_under_load_mt: u32,
     unattributed_under_load_refill: Option<Instant>,
@@ -1278,7 +1224,7 @@ impl Endpoint {
                 my_key,
                 my_cookie,
                 cookies,
-                load: Default::default(),
+                loads: Default::default(),
                 unattributed_under_load_mt: 16_000,
                 unattributed_under_load_refill: None,
                 unattributed_init_mt: 32_000,
@@ -1744,7 +1690,7 @@ impl Endpoint {
         let now = Instant::now();
         // Query read-only `under_load` first and only record arrivals admitted past pre-DH
         // cookie/token gates (`[H-05]`).
-        let under_load = self.state.load.under_load(now);
+        let under_load = self.state.loads[usize::from(authenticated_origin)].under_load(now);
         let mut verified_mac2 = false;
         if under_load {
             match from {
@@ -1841,7 +1787,7 @@ impl Endpoint {
             }
         }
 
-        self.state.load.record_initiation(now);
+        self.state.loads[usize::from(authenticated_origin)].record_initiation(now);
         *handshakes_processed += 1;
         let completed = self
             .peers
@@ -1889,7 +1835,7 @@ impl Endpoint {
         let now = Instant::now();
         // Query read-only `under_load` first and only record arrivals admitted past pre-DH
         // cookie/token gates (`[H-05]`).
-        let under_load = self.state.load.under_load(now);
+        let under_load = self.state.loads[usize::from(authenticated_origin)].under_load(now);
 
         // Under load an initiation must prove return routability: it has to carry a `mac2`
         // derived from a cookie we issued to this same underlay peer. Anything else is answered
@@ -1988,7 +1934,7 @@ impl Endpoint {
 
         // Count against `MAX_HANDSHAKES_PER_RECV_BATCH` and `HandshakeLoad` only once pre-DH
         // cookie/token gates pass and we actually execute X25519 DH (`[M-06]`, `[H-05]`).
-        self.state.load.record_initiation(now);
+        self.state.loads[usize::from(authenticated_origin)].record_initiation(now);
         *handshakes_processed += 1;
         let ids = &self.state.ids;
         let peers = &mut self.peers;
