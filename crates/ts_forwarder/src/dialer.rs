@@ -283,12 +283,16 @@ impl<D> ExitDnsDialer<D> {
     pub fn new(inner: D, upstream: SocketAddr) -> Self {
         Self { inner, upstream }
     }
+}
 
+impl<D: RealDialer> ExitDnsDialer<D> {
     /// Whether this flow is DNS the client can only get answered via the exit host's resolver:
     /// port 53 to a forbidden address that could be a resolver. A broadcast, multicast or
     /// `0.0.0.0/8` destination is never one, and a UDP reply would be spoofed from it.
     fn redirect(&self, class: FlowClass, dst: SocketAddr) -> bool {
-        class == FlowClass::ExitNode
+        !self.inner.refuses_direct_exit_dsts()
+            && class == FlowClass::ExitNode
+            && dst.is_ipv4()
             && dst.port() == 53
             && exit_dst_is_forbidden(dst)
             && is_unicast(dst.ip())
@@ -957,6 +961,11 @@ async fn http_connect_handshake(
 ) -> Result<(), DialError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    if matches!(dst.ip(), IpAddr::V6(_)) {
+        return Err(DialError::ProxyHandshake(
+            "http connect: IPv6 destination refused (IPv6 disabled)".to_owned(),
+        ));
+    }
     let target = dst.to_string();
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some((user, pass)) = auth {
@@ -991,9 +1000,10 @@ async fn http_connect_handshake(
     let head = String::from_utf8_lossy(&buf);
     let status_line = head.lines().next().unwrap_or_default();
     let code = status_line.split_whitespace().nth(1).unwrap_or_default();
+    let is_http1 = status_line.starts_with("HTTP/1.");
     let is_2xx =
         code.len() == 3 && code.starts_with('2') && code.bytes().all(|b| b.is_ascii_digit());
-    if !is_2xx {
+    if !is_http1 || !is_2xx {
         return Err(DialError::ProxyHandshake(format!(
             "http connect: proxy returned status line {status_line:?}"
         )));

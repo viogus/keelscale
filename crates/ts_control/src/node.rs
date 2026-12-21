@@ -66,6 +66,10 @@ pub fn is_reserved_infra_ip(addr: IpAddr) -> bool {
 /// Exit-style routes (`prefix_len <= 1`) are out of scope here and return `false`; they are gated
 /// separately by explicit exit-node selection / local opt-in.
 pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
+    const CGNAT: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10);
+    const CHROMEOS: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 115, 92, 0), 23);
+    const ULA: ipnet::Ipv6Net =
+        ipnet::Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
     fn overlap4(a: ipnet::Ipv4Net, b: ipnet::Ipv4Net) -> bool {
         a.contains(&b) || b.contains(&a)
     }
@@ -89,12 +93,13 @@ pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
                 .iter()
                 .any(|(a, l)| overlap4(v4, ipnet::Ipv4Net::new(*a, *l).expect("static prefix")))
                 || RESERVED_INFRA_V4.iter().any(|ip| v4.contains(ip))
+                || (v4.prefix_len() < 32 && overlap4(v4, CGNAT) && !CHROMEOS.contains(&v4))
         }
         ipnet::IpNet::V6(v6) => {
             if v6.prefix_len() <= 1 {
                 return false;
             }
-            const RANGES: [(Ipv6Addr, u8); 13] = [
+            const RANGES: [(Ipv6Addr, u8); 14] = [
                 // Covers `::/128` AND IPv4-compatible `::/96`.
                 (Ipv6Addr::UNSPECIFIED, 96),
                 (Ipv6Addr::LOCALHOST, 128),
@@ -109,6 +114,11 @@ pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
                 (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
                 // AWS IMDSv6 (`fd00:ec2::254/128`).
                 (Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128),
+                // MagicDNS IPv6 service address (`fd7a:115c:a1e0::53/128`).
+                (
+                    Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x0053),
+                    128,
+                ),
                 (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
                 // Deprecated site-local unicast (`fec0::/10`, RFC 3879).
                 (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
@@ -121,8 +131,85 @@ pub fn is_forbidden_non_exit_prefix(net: &ipnet::IpNet) -> bool {
             RANGES
                 .iter()
                 .any(|(a, l)| overlap6(v6, ipnet::Ipv6Net::new(*a, *l).expect("static prefix")))
+                || (v6.prefix_len() < 128 && overlap6(v6, ULA))
         }
     }
+}
+
+/// Prefixes that must be notched out (`Drop` / `None`) before peer routes are installed in
+/// outbound and inbound LPM tables so an exit node's `/0` or `/1` cannot capture or spoof tailnet
+/// CGNAT/ULA space or host-local/cloud-infrastructure ranges (`Red-Team 3 #1`).
+pub fn overlay_notch_out_prefixes(enable_ipv6: bool) -> Vec<ipnet::IpNet> {
+    let mut out = vec![
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10)),
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(0, 0, 0, 0), 8)),
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8)),
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
+            Ipv4Addr::new(168, 63, 129, 16),
+            32,
+        )),
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
+            Ipv4Addr::new(169, 254, 0, 0),
+            16,
+        )),
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4)),
+        ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(240, 0, 0, 0), 4)),
+    ];
+    if enable_ipv6 {
+        out.extend([
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0),
+                48,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 96)),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(Ipv6Addr::LOCALHOST, 128)),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0),
+                96,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0),
+                48,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0),
+                64,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0),
+                32,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0),
+                16,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+                128,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+                10,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0),
+                10,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0),
+                8,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0),
+                96,
+            )),
+            ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0),
+                96,
+            )),
+        ]);
+    }
+    out
 }
 
 /// Whether `net` is a valid control-assigned self IPv4 host prefix (`/32` Tailscale IP,

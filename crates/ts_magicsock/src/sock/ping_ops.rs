@@ -9,6 +9,27 @@ impl MagicSock {
         *key != self.our_disco_pub && b != [0u8; 32] && ts_keys::is_canonical_x25519_public(&b)
     }
 
+    #[inline]
+    pub(super) fn is_distinct_from_our_cofactor(&self, cid: &[u8; 32]) -> bool {
+        self.our_disco_cofactor_id.is_some_and(|my_cid| {
+            let mut diff = 0u8;
+            for (&a, &b) in cid.iter().zip(my_cid.iter()) {
+                diff |= a ^ b;
+            }
+            diff != 0
+        })
+    }
+
+    #[inline]
+    fn negative_cache_invalid_disco_key(&self, key: &DiscoPublicKey) {
+        const MAX_INVALID_DISCO_KEYS: usize = 256;
+        let mut inv = lock(&self.invalid_disco_keys);
+        if inv.len() >= MAX_INVALID_DISCO_KEYS {
+            inv.clear();
+        }
+        inv.insert(*key);
+    }
+
     /// Return `Some(cofactor_id)` iff `key` is canonical, contributory, and not equal or 8-torsion
     /// equivalent to our own disco public key (with bounded negative caching for repeated bad keys).
     #[inline]
@@ -22,21 +43,26 @@ impl MagicSock {
         if lock(&self.invalid_disco_keys).contains(key) {
             return None;
         }
-        if let Some(&(_, _, cid)) = lock(&self.disco_boxes).get(key) {
-            return Some(cid);
+        let cached_box_cid = lock(&self.disco_boxes).get(key).map(|&(_, _, cid)| cid);
+        if let Some(cid) = cached_box_cid {
+            if self.is_distinct_from_our_cofactor(&cid) {
+                return Some(cid);
+            }
+            lock(&self.disco_boxes).remove(key);
+            self.negative_cache_invalid_disco_key(key);
+            return None;
         }
-        if let Some(&cid) = lock(&self.key_cofactors).get(key) {
-            return Some(cid);
+        let cached_cid = lock(&self.key_cofactors).get(key).copied();
+        if let Some(cid) = cached_cid {
+            if self.is_distinct_from_our_cofactor(&cid) {
+                return Some(cid);
+            }
+            lock(&self.key_cofactors).remove(key);
+            self.negative_cache_invalid_disco_key(key);
+            return None;
         }
-        let cid = ts_keys::x25519_cofactor_id(&key.to_bytes()).filter(|cid| {
-            self.our_disco_cofactor_id.is_some_and(|my_cid| {
-                let mut diff = 0u8;
-                for (&a, &b) in cid.iter().zip(my_cid.iter()) {
-                    diff |= a ^ b;
-                }
-                diff != 0
-            })
-        });
+        let cid = ts_keys::x25519_cofactor_id(&key.to_bytes())
+            .filter(|cid| self.is_distinct_from_our_cofactor(cid));
         if let Some(cid) = cid {
             let mut kc = lock(&self.key_cofactors);
             if kc.len() >= Self::MAX_KEY_COFACTORS
@@ -48,12 +74,7 @@ impl MagicSock {
             kc.insert(*key, cid);
             return Some(cid);
         }
-        const MAX_INVALID_DISCO_KEYS: usize = 256;
-        let mut inv = lock(&self.invalid_disco_keys);
-        if inv.len() >= MAX_INVALID_DISCO_KEYS {
-            inv.clear();
-        }
-        inv.insert(*key);
+        self.negative_cache_invalid_disco_key(key);
         None
     }
 

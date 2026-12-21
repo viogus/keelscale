@@ -332,6 +332,14 @@ pub(crate) fn expand_routes_v6(routed: &[Ipv6Net]) -> Vec<Ipv6Net> {
     not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", test)),
     allow(dead_code)
 )]
+/// Reject broad reverse-DNS apexes that would hijack all IPv4 or IPv6 PTR lookups.
+pub fn is_forbidden_broad_reverse_domain(dom: &str) -> bool {
+    let norm = dom.trim_end_matches('.');
+    norm.eq_ignore_ascii_case("arpa")
+        || norm.eq_ignore_ascii_case("in-addr.arpa")
+        || norm.eq_ignore_ascii_case("ip6.arpa")
+}
+
 pub(crate) fn valid_dns_name(s: &str) -> bool {
     let host = s.strip_suffix('.').unwrap_or(s);
     if s.is_empty()
@@ -339,6 +347,7 @@ pub(crate) fn valid_dns_name(s: &str) -> bool {
         || host.is_empty()
         || host.starts_with('-')
         || !host.contains('.')
+        || is_forbidden_broad_reverse_domain(host)
     {
         return false;
     }
@@ -387,6 +396,13 @@ pub fn is_cgnat_rev_arpa_domain(dom: &str) -> bool {
         && second_octet
             .parse::<u8>()
             .is_ok_and(|oct| (64..=127).contains(&oct))
+}
+
+/// Whether `dom` is a CGNAT reverse zone or the covering `100.in-addr.arpa` apex that must be
+/// suppressed whenever another interface already uses `100.64.0.0/10` (`Red-Team 4 #3`).
+pub fn is_cgnat_overlapping_rev_arpa_domain(dom: &str) -> bool {
+    let trimmed = dom.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("100.in-addr.arpa") || is_cgnat_rev_arpa_domain(trimmed)
 }
 
 /// Resolve a Unix network interface name to its non-zero kernel index via `if_nametoindex`.

@@ -4896,8 +4896,7 @@ async fn pong_from_non_member_does_not_harvest_reflexive() {
     {
         let mut paths = sock.paths.lock().unwrap();
         paths
-            .entry(stranger_disco.public_key())
-            .or_default()
+            .entry_or_insert_with(stranger_disco.public_key(), PeerPaths::default)
             .note_ping_sent(tx, from, Instant::now());
     }
 
@@ -4929,8 +4928,7 @@ async fn pong_from_non_member_does_not_harvest_reflexive() {
     {
         let mut paths = sock.paths.lock().unwrap();
         paths
-            .entry(member_disco.public_key())
-            .or_default()
+            .entry_or_insert_with(member_disco.public_key(), PeerPaths::default)
             .note_ping_sent(member_tx, from, Instant::now());
     }
     sock.handle_disco(
@@ -6247,8 +6245,7 @@ async fn counters_pong_solicited_vs_unsolicited() {
     {
         let mut paths = sock.paths.lock().unwrap();
         paths
-            .entry(member_disco.public_key())
-            .or_default()
+            .entry_or_insert_with(member_disco.public_key(), PeerPaths::default)
             .note_ping_sent(tx, from, Instant::now());
     }
 
@@ -7803,7 +7800,7 @@ async fn disco_pong_strips_tailscale_overlay_local_ip_from_candidate_cache() {
         let mut pp = PeerPaths::default();
         pp.add_netmap_candidates([wan]);
         pp.note_ping_sent(tx, wan, Instant::now());
-        paths.insert(peer, pp);
+        paths.insert_active(peer, pp);
     }
 
     // Even if a Pong arrives with an overlay/loopback destination `local_ip`, sanitize_local_ip
@@ -8593,8 +8590,7 @@ async fn m05_cross_source_pong_for_call_me_maybe_does_not_bind_unverified_target
     sock.paths
         .lock()
         .unwrap()
-        .entry(peer_pub)
-        .or_default()
+        .entry_or_insert_with(peer_pub, PeerPaths::default)
         .note_ping_sent_tracked(tx_id, cmm_ep, Instant::now(), true);
 
     let mut pong = disco::seal_pong(&peer_disco, &our_disco.public_key(), tx_id, alt_ep).unwrap();
@@ -8620,8 +8616,7 @@ async fn m05_cross_source_pong_for_call_me_maybe_does_not_bind_unverified_target
     sock.paths
         .lock()
         .unwrap()
-        .entry(peer_pub)
-        .or_default()
+        .entry_or_insert_with(peer_pub, PeerPaths::default)
         .note_ping_sent_tracked(tx_id2, cmm_ep, Instant::now(), true);
     let mut pong2 = disco::seal_pong(&peer_disco, &our_disco.public_key(), tx_id2, alt_ep).unwrap();
     let msg2 = disco::open(&our_disco, &mut pong2).unwrap();
@@ -8668,8 +8663,7 @@ async fn h06_h07_h08_m03_timed_replay_only_tcp_443_and_inbound_ping_guard() {
     sock.paths
         .lock()
         .unwrap()
-        .entry(p1)
-        .or_default()
+        .entry_or_insert_with(p1, PeerPaths::default)
         .add_inbound_ping_candidates_at([shared_ep], Instant::now());
     sock.addr_to_disco.lock().unwrap().insert(shared_ep, p1);
     sock.add_peer_endpoints(p2, [shared_ep]);
@@ -8713,7 +8707,10 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
 
     // `[M-03]`: `retain_peers` keeps `inactive_disco` entries in `disco_boxes`.
     let active_k = DiscoPrivateKey::random().public_key();
-    sock.paths.lock().unwrap().entry(active_k).or_default();
+    sock.paths
+        .lock()
+        .unwrap()
+        .entry_or_insert_with(active_k, PeerPaths::default);
     sock.paths
         .lock()
         .unwrap()
@@ -8729,8 +8726,7 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
     sock.paths
         .lock()
         .unwrap()
-        .entry(p_victim)
-        .or_default()
+        .entry_or_insert_with(p_victim, PeerPaths::default)
         .add_call_me_maybe_candidates_at([cmm_ep], Instant::now());
     sock.add_peer_endpoints(p_squatter, [cmm_ep]);
     assert_eq!(
@@ -9164,8 +9160,13 @@ async fn post_d1d7da5_silent_disco_requires_aead_confirm_and_retain_prunes_relay
     sock.record_pending_udp_rx_with_local_ip(&peer_pub, addr, None);
     assert!(sock.best_addr(&peer_pub).is_none());
 
-    // Post-AEAD confirmation extends `trust_until`.
-    sock.confirm_authenticated_udp_rx(&peer_pub);
+    // Post-AEAD confirmation from a different source MUST NOT extend `trust_until`.
+    let other_addr: SocketAddr = "127.0.0.1:51845".parse().unwrap();
+    sock.confirm_authenticated_udp_rx(&peer_pub, other_addr);
+    assert!(sock.best_addr(&peer_pub).is_none());
+
+    // Post-AEAD confirmation matching `pending_udp_rx` and `best` extends `trust_until`.
+    sock.confirm_authenticated_udp_rx(&peer_pub, addr);
     assert_eq!(sock.best_addr(&peer_pub), Some(addr));
 
     // `retain_peers` purges removed targets from `relay_alloc`.
@@ -9185,4 +9186,146 @@ async fn post_d1d7da5_silent_disco_requires_aead_confirm_and_retain_prunes_relay
     }
     sock.retain_peers(&std::collections::HashSet::new());
     assert!(lock(&sock.relay_alloc).pending_by_gen.is_empty());
+}
+
+#[tokio::test]
+async fn post_b9dc61e_torsion_key_rejected_after_cache_and_silent_disco_clears_pending() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_pub = our_disco.public_key();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap();
+
+    // Derive a distinct canonical 8-torsion variant (P + T_2: u -> u^{-1} mod 2^255 - 19).
+    fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let s = u128::from(a[i]) + u128::from(b[i]) + carry;
+            out[i] = s as u64;
+            carry = s >> 64;
+        }
+        (out, carry as u64)
+    }
+    fn sub_p_if_ge(x: [u64; 4]) -> [u64; 4] {
+        const P: [u64; 4] = [
+            0xffff_ffff_ffff_ffed,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x7fff_ffff_ffff_ffff,
+        ];
+        let mut out = [0u64; 4];
+        let mut borrow = 0i128;
+        for i in 0..4 {
+            let d = i128::from(x[i]) - i128::from(P[i]) - borrow;
+            if d < 0 {
+                out[i] = (d + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                out[i] = d as u64;
+                borrow = 0;
+            }
+        }
+        if borrow == 0 { out } else { x }
+    }
+    fn mul_mod_p(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+        let mut wide = [0u64; 8];
+        for i in 0..4 {
+            let mut c = 0u128;
+            for j in 0..4 {
+                let cur = u128::from(wide[i + j]) + u128::from(a[i]) * u128::from(b[j]) + c;
+                wide[i + j] = cur as u64;
+                c = cur >> 64;
+            }
+            wide[i + 4] = c as u64;
+        }
+        let mut acc = [0u128; 5];
+        for i in 0..4 {
+            acc[i] = u128::from(wide[i]) + u128::from(wide[i + 4]) * 38;
+        }
+        let mut lo = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let s = acc[i] + carry;
+            lo[i] = s as u64;
+            carry = s >> 64;
+        }
+        let (lo, ov) = add_raw(&lo, &[carry as u64 * 38, 0, 0, 0]);
+        let (lo, _) = add_raw(&lo, &[ov * 38, 0, 0, 0]);
+        sub_p_if_ge(sub_p_if_ge(lo))
+    }
+    fn inv_mod_p(u: [u8; 32]) -> [u8; 32] {
+        let mut base = [0u64; 4];
+        for i in 0..4 {
+            base[i] = u64::from_le_bytes(u[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        let exp: [u64; 4] = [
+            0xffff_ffff_ffff_ffeb,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x7fff_ffff_ffff_ffff,
+        ];
+        let mut res = [1u64, 0, 0, 0];
+        for bit in (0..255).rev() {
+            res = mul_mod_p(res, res);
+            if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
+                res = mul_mod_p(res, base);
+            }
+        }
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[i * 8..i * 8 + 8].copy_from_slice(&res[i].to_le_bytes());
+        }
+        out
+    }
+    let bad_pub = DiscoPublicKey::from(inv_mod_p(our_pub.to_bytes()));
+    assert_ne!(bad_pub, our_pub);
+    assert!(ts_keys::x25519_keys_share_cofactor(
+        &bad_pub.to_bytes(),
+        &our_pub.to_bytes()
+    ));
+
+    // Even if `key_cofactors` was somehow poisoned directly or via `disco_replay_key`/`retain_peers`,
+    // `validate_peer_disco_key_cofactor` must still reject and evict it.
+    let _ = sock.disco_replay_key(&bad_pub);
+    assert!(!sock.is_valid_peer_disco_key(&bad_pub));
+    sock.retain_peers(&std::collections::HashSet::from([bad_pub]));
+    assert!(!sock.is_valid_peer_disco_key(&bad_pub));
+    let bad_cid = ts_keys::x25519_cofactor_id(&bad_pub.to_bytes()).unwrap();
+    lock(&sock.invalid_disco_keys).remove(&bad_pub);
+    lock(&sock.key_cofactors).insert(bad_pub, bad_cid);
+    assert!(!sock.is_valid_peer_disco_key(&bad_pub));
+    assert!(!lock(&sock.key_cofactors).contains_key(&bad_pub));
+
+    // `silent_disco`: `invalidate_disco_path`, `invalidate_best`, `reconcile_netmap_candidates`,
+    // and `set_heartbeat_disabled(false)` must all clear `pending_udp_rx`.
+    let peer = DiscoPrivateKey::random();
+    let peer_pub = peer.public_key();
+    let addr: SocketAddr = "127.0.0.1:51846".parse().unwrap();
+    confirm_direct_path(&sock, &our_disco, &peer, addr).await;
+    sock.set_silent_disco(true);
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&peer_pub).unwrap();
+        pp.invalidate_disco_path();
+        assert!(pp.record_pending_udp_rx(addr, Instant::now()));
+        pp.invalidate_disco_path();
+        assert!(!pp.has_pending_udp_rx());
+        assert!(pp.record_pending_udp_rx(addr, Instant::now()));
+        pp.set_heartbeat_disabled(false);
+        assert!(!pp.has_pending_udp_rx());
+        pp.set_heartbeat_disabled(true);
+        pp.add_netmap_candidates([addr]);
+        assert!(pp.record_pending_udp_rx(addr, Instant::now()));
+        pp.reconcile_netmap_candidates(std::iter::empty());
+        assert!(!pp.has_pending_udp_rx());
+        pp.add_netmap_candidates([addr]);
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, addr, Instant::now());
+        pp.note_pong_from(tx, addr, Instant::now(), peer_pub);
+        assert!(pp.record_pending_udp_rx(addr, Instant::now()));
+        pp.invalidate_best();
+        assert!(!pp.has_pending_udp_rx());
+    }
 }

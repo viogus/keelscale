@@ -257,19 +257,34 @@ pub(super) fn set_tun_overlay_bind_v4(
     });
 }
 
+#[cfg(test)]
 pub(super) fn build_dns_view(
     env: &Env,
     update: &ts_control::StateUpdate,
     peers: Option<Arc<crate::peer_tracker::PeerDb>>,
     enable_ipv6: bool,
 ) -> DnsView {
+    build_dns_view_with_self(env, update, update.node.clone(), peers, enable_ipv6)
+}
+
+fn build_dns_view_with_self(
+    env: &Env,
+    update: &ts_control::StateUpdate,
+    effective_self_node: Option<ts_control::Node>,
+    peers: Option<Arc<crate::peer_tracker::PeerDb>>,
+    enable_ipv6: bool,
+) -> DnsView {
     // Resolve the configured exit node to its peerAPI DoH address, mirroring the netstack path's
-    // `active_exit_peer.and_then(|n| n.peerapi_doh_addr())` (`magic_dns.rs:751`). The two-line peer
-    // resolution mirrors `route_updater.rs:191-272` (selector -> stable id -> peer); replicated
-    // locally (no shared-fn extraction) to keep S3 inside `tun_actor.rs`.
+    // `active_exit_peer.and_then(|n| n.peerapi_doh_addr())` (`magic_dns.rs:751`). Fail closed when
+    // the effective self node is expired or `unsigned_peer_api_only`.
     let accept_routes = env.accept_routes();
     let exit_node_configured = env.exit_node().is_some();
-    let (exit_doh, exit_node_unsatisfied) = if exit_node_configured {
+    let self_expired_or_unsigned = effective_self_node
+        .as_ref()
+        .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
+    let (exit_doh, exit_node_unsatisfied) = if self_expired_or_unsigned {
+        (None, exit_node_configured)
+    } else if exit_node_configured {
         let resolved_peer = peers.as_ref().and_then(|peers| {
             let owned_iter = || {
                 peers
@@ -297,7 +312,7 @@ pub(super) fn build_dns_view(
     DnsView {
         cfg: update.dns_config.clone().unwrap_or_default(),
         peers,
-        self_node: update.node.clone(),
+        self_node: effective_self_node,
         exit_doh,
         enable_ipv6,
         accept_dns: env.accept_dns(),
@@ -323,13 +338,17 @@ pub(super) fn rebuild_dns_view(
     update: &ts_control::StateUpdate,
     prev: &DnsView,
 ) -> DnsView {
-    let mut next = build_dns_view(env, update, prev.peers.clone(), prev.enable_ipv6);
+    let effective_self = update.node.clone().or_else(|| prev.self_node.clone());
+    let mut next = build_dns_view_with_self(
+        env,
+        update,
+        effective_self,
+        prev.peers.clone(),
+        prev.enable_ipv6,
+    );
     next.tun_overlay_bind_v4 = prev.tun_overlay_bind_v4;
     if update.dns_config.is_none() {
         next.cfg = prev.cfg.clone();
-    }
-    if update.node.is_none() {
-        next.self_node = prev.self_node.clone();
     }
     next
 }

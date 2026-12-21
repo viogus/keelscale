@@ -1653,10 +1653,9 @@ impl MagicSock {
                     paths
                         .get(&sender)
                         .is_some_and(|pp| pp.in_flight_target(&tx_id).is_some())
-                        || paths.values().any(|pp| {
-                            pp.inactive_disco() == Some(sender)
-                                && pp.in_flight_target(&tx_id).is_some()
-                        })
+                        || paths
+                            .inactive_owner(&sender)
+                            .is_some_and(|pp| pp.in_flight_target(&tx_id).is_some())
                 };
                 if !is_solicited {
                     return Ok(());
@@ -1687,11 +1686,8 @@ impl MagicSock {
                         // promoted key moves `PeerPaths`, outbound probes to `inactive_disco`
                         // live on the active key's `PeerPaths`.
                         None => paths
-                            .iter_mut()
-                            .find_map(|(&active, pp)| {
-                                if pp.inactive_disco() != Some(sender) {
-                                    return None;
-                                }
+                            .inactive_owner_mut_with_key(&sender)
+                            .and_then(|(active, pp)| {
                                 let target = pp.in_flight_target(&tx_id);
                                 let had_best = pp.best_addr(now).is_some();
                                 pp.note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
@@ -1747,16 +1743,11 @@ impl MagicSock {
                                         .map(|b| (sender, b))
                                 })
                                 .or_else(|| {
-                                    paths.iter().find_map(|(&active, pp)| {
-                                        (pp.inactive_disco() == Some(sender))
-                                            .then(|| {
-                                                pp.best_addr(now)
-                                                    .filter(|&b| {
-                                                        pp.has_verified_or_netmap_candidate(b)
-                                                    })
-                                                    .map(|b| (active, b))
-                                            })
-                                            .flatten()
+                                    paths.inactive_owner_key(&sender).and_then(|active| {
+                                        let pp = paths.get(&active)?;
+                                        pp.best_addr(now)
+                                            .filter(|&b| pp.has_verified_or_netmap_candidate(b))
+                                            .map(|b| (active, b))
                                     })
                                 });
                             owner_and_best.filter(|&(owner, best)| {
@@ -1862,8 +1853,8 @@ impl MagicSock {
                 (Some(pinned), Some(rx_ip)) => rx_ip.to_canonical() == pinned,
                 _ => true,
             };
-            if ip_matches {
-                pp.record_pending_udp_rx(canonical_from, Instant::now());
+            if ip_matches && pp.record_pending_udp_rx(canonical_from, Instant::now()) {
+                self.has_pending_udp_rx.store(true, Ordering::Release);
             }
         }
     }
@@ -1954,6 +1945,9 @@ impl MagicSock {
             .values()
             .filter_map(|pp| pp.inactive_disco())
             .collect();
+        if !paths.values().any(PeerPaths::has_pending_udp_rx) {
+            self.has_pending_udp_rx.store(false, Ordering::Release);
+        }
         drop(paths);
 
         let dead_addrs: Vec<SocketAddr> = {
@@ -2025,7 +2019,9 @@ impl MagicSock {
             let cached = lock(&self.key_cofactors).get(&k).copied();
             if let Some(cid) = cached {
                 keep_cids.insert(cid);
-            } else if let Some(cid) = ts_keys::x25519_cofactor_id(&k.to_bytes()) {
+            } else if let Some(cid) = ts_keys::x25519_cofactor_id(&k.to_bytes())
+                && self.is_distinct_from_our_cofactor(&cid)
+            {
                 let mut kc = lock(&self.key_cofactors);
                 if kc.len() < Self::MAX_KEY_COFACTORS {
                     kc.insert(k, cid);

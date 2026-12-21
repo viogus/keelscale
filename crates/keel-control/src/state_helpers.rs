@@ -61,6 +61,8 @@ const DURABLE_MAP_PERSIST_BURST_MILLITOKENS: u64 = 256_000;
 const DURABLE_MAP_PERSIST_REFILL_PER_SEC: u64 = 128;
 const MACHINE_DURABLE_PERSIST_BURST_MILLITOKENS: u64 = 16_000;
 const MACHINE_DURABLE_PERSIST_REFILL_PER_SEC: u64 = 8;
+const DURABLE_BK_PERSIST_BURST_MILLITOKENS: u64 = 64_000;
+const DURABLE_BK_PERSIST_REFILL_PER_SEC: u64 = 16;
 const MAX_MACHINE_DURABLE_PERSIST_BUCKETS: usize = 4_096;
 const REGISTER_MACHINE_BURST_MILLITOKENS: u64 = 24_000;
 const REGISTER_MACHINE_REFILL_PER_SEC: u64 = 4;
@@ -265,6 +267,7 @@ pub(crate) struct InnerState {
     pub(crate) map_update_buckets: HashMap<i64, NodeMapRateBucket>,
     pub(crate) durable_map_persist_bucket: Option<SimpleRateBucket>,
     pub(crate) machine_durable_persist_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
+    pub(crate) durable_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
     pub(crate) register_machine_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
     pub(crate) recent_single_node_revs: [(u64, i64); 32],
@@ -285,6 +288,31 @@ impl InnerState {
             .entry(node_id)
             .or_insert_with(|| NodeMapRateBucket::new(now))
             .try_acquire_stream_open(now)
+    }
+
+    pub(crate) fn allow_durable_persist_with_bk(
+        &mut self,
+        client_mk: MachinePublicKey,
+        bk_digest: Option<[u8; 32]>,
+        now: Instant,
+    ) -> bool {
+        if let Some(digest) = bk_digest {
+            let bk_ok = self
+                .durable_bk_buckets
+                .entry(digest)
+                .or_insert_with(|| {
+                    SimpleRateBucket::new(
+                        DURABLE_BK_PERSIST_BURST_MILLITOKENS,
+                        DURABLE_BK_PERSIST_REFILL_PER_SEC,
+                        now,
+                    )
+                })
+                .try_acquire(now);
+            if !bk_ok {
+                return false;
+            }
+        }
+        self.allow_durable_persist(client_mk, now)
     }
 
     pub(crate) fn allow_durable_persist(
@@ -767,12 +795,13 @@ pub(crate) fn select_expired_dyn_eviction(
 /// Purge `ephemeral: true` dynamic nodes that registered via `/machine/register` and remained at
 /// zero open `/machine/map` streams for at least [`UNSTREAMED_EPHEMERAL_TTL_SECS`] (`60s`),
 /// optionally excluding `exclude_id` currently being renewed/rotated (`[H-05]`).
-pub(crate) fn reap_stale_unstreamed_ephemerals(
+pub(crate) fn reap_stale_unstreamed_ephemerals_info(
     inner: &mut InnerState,
     now: DateTime<Utc>,
     exclude_id: Option<i64>,
-) -> bool {
-    let stale: Vec<(i64, NodePublicKey)> = inner
+) -> Vec<(i64, bool)> {
+    let manifest = Arc::clone(&inner.manifest);
+    let stale: Vec<(i64, NodePublicKey, bool)> = inner
         .nodes
         .values()
         .filter(|n| {
@@ -786,18 +815,31 @@ pub(crate) fn reap_stale_unstreamed_ephemerals(
                     .num_seconds()
                     >= UNSTREAMED_EPHEMERAL_TTL_SECS
         })
-        .map(|n| (n.id, n.node_key))
+        .map(|n| {
+            (
+                n.id,
+                n.node_key,
+                !n.candidate_approved_routes(&manifest).is_empty(),
+            )
+        })
         .collect();
-    if stale.is_empty() {
-        return false;
-    }
-    for (nid, nk) in stale {
+    let mut removed = Vec::with_capacity(stale.len());
+    for (nid, nk, had_routes) in stale {
         inner.key_to_id.remove(&nk);
         inner.nodes.remove(&nid);
         clear_ha_probe_state(inner, nid, true);
         inner.map_update_buckets.remove(&nid);
+        removed.push((nid, had_routes));
     }
-    true
+    removed
+}
+
+pub(crate) fn reap_stale_unstreamed_ephemerals(
+    inner: &mut InnerState,
+    now: DateTime<Utc>,
+    exclude_id: Option<i64>,
+) -> bool {
+    !reap_stale_unstreamed_ephemerals_info(inner, now, exclude_id).is_empty()
 }
 
 fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
@@ -1333,9 +1375,15 @@ pub(crate) fn reap_and_sync_unstreamed_ephemerals(
     now: DateTime<Utc>,
     exclude_id: Option<i64>,
 ) {
-    if reap_stale_unstreamed_ephemerals(guard, now, exclude_id) {
-        drop(recompute_derived(guard));
-        bump_revision(guard, rev_tx);
+    let removed = reap_stale_unstreamed_ephemerals_info(guard, now, exclude_id);
+    if !removed.is_empty() {
+        if removed.len() == 1 {
+            let (nid, had_routes) = removed[0];
+            recompute_and_bump_isolated(guard, rev_tx, nid, had_routes, None);
+        } else {
+            drop(recompute_derived(guard));
+            bump_revision(guard, rev_tx);
+        }
         auth_keys_notify.notify_one();
     }
 }
@@ -2128,6 +2176,34 @@ pub(crate) fn bump_revision_for_node(
         inner.recent_single_node_revs[slot] = (inner.revision, nid);
     }
     rev_tx.send_replace(inner.revision);
+}
+
+pub(crate) fn recompute_and_bump_isolated(
+    guard: &mut InnerState,
+    rev_tx: &watch::Sender<u64>,
+    single_nid: i64,
+    had_approved_routes: bool,
+    extra_evicted: Option<(i64, bool)>,
+) {
+    let prev_primary = guard.primary_owners.clone();
+    drop(recompute_derived(guard));
+    let has_approved_routes = guard
+        .nodes
+        .get(&single_nid)
+        .is_some_and(|n| !n.candidate_approved_routes(&guard.manifest).is_empty());
+    let evicted_had_routes = extra_evicted.is_some_and(|(_, had)| had);
+    if !had_approved_routes
+        && !has_approved_routes
+        && !evicted_had_routes
+        && guard.primary_owners == prev_primary
+    {
+        if let Some((eid, _)) = extra_evicted {
+            bump_revision_for_node(guard, rev_tx, Some(eid));
+        }
+        bump_revision_for_node(guard, rev_tx, Some(single_nid));
+    } else {
+        bump_revision(guard, rev_tx);
+    }
 }
 
 pub(crate) fn handle_node_online_transition(

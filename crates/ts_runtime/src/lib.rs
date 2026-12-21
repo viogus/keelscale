@@ -1110,6 +1110,12 @@ impl RuntimeQueryHandle {
         };
 
         if let Some(self_node) = self.self_node().await? {
+            if self_node.expired
+                || self_node.unsigned_peer_api_only
+                || node_owns_single_ip(&self_node, addr.ip())
+            {
+                return Ok(None);
+            }
             let grants = self.cap_grants_rx.borrow();
             whois.cap_map = peer_whois_caps(&grants, &whois.node, addr.ip(), &self_node);
         }
@@ -2183,7 +2189,12 @@ fn peer_whois_caps(
     peer_ip: core::net::IpAddr,
     self_node: &ts_control::Node,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
-    if peer_node.expired || peer_node.unsigned_peer_api_only {
+    if peer_node.expired
+        || peer_node.unsigned_peer_api_only
+        || self_node.expired
+        || self_node.unsigned_peer_api_only
+        || node_owns_single_ip(self_node, peer_ip)
+    {
         return std::collections::BTreeMap::new();
     }
     let self_ip: core::net::IpAddr = if peer_ip.is_ipv6() {

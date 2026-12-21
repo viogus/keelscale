@@ -34,12 +34,12 @@ use super::{
         filter_advertised_routes_for_record, handle_node_online_transition,
         has_active_authorized_machine_for_tier_inner, has_active_authorized_machine_inner,
         match_bootstrap_key_digest, node_key_cofactor_conflicts,
-        reap_and_sync_unstreamed_ephemerals, recompute_derived, record_ha_pong_inner,
-        remaining_dyn_route_budget, remaining_dyn_route_budget_excl2, resolve_wire_user,
-        restore_persisted_dynamic_nodes, select_expired_dyn_eviction, sha256_auth_secret,
-        tick_ha_probes_inner, try_apply_map_update_fast, try_open_map_session_fast,
-        try_register_existing_fast, unique_node_name, update_record_from_map_req,
-        validate_static_tofu_bootstrap, verify_machine_key,
+        reap_and_sync_unstreamed_ephemerals, recompute_and_bump_isolated, recompute_derived,
+        record_ha_pong_inner, remaining_dyn_route_budget, remaining_dyn_route_budget_excl2,
+        resolve_wire_user, restore_persisted_dynamic_nodes, select_expired_dyn_eviction,
+        sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
+        try_open_map_session_fast, try_register_existing_fast, unique_node_name,
+        update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -259,6 +259,7 @@ impl ControlState {
             map_update_buckets: HashMap::new(),
             durable_map_persist_bucket: None,
             machine_durable_persist_buckets: HashMap::new(),
+            durable_bk_buckets: HashMap::new(),
             register_machine_buckets: HashMap::new(),
             register_bk_buckets: HashMap::new(),
             recent_single_node_revs: [(0, 0); 32],
@@ -392,6 +393,14 @@ impl ControlState {
             return Err(err);
         }
         Ok(self.lock_inner())
+    }
+
+    fn best_effort_restore_persisted_state(&self, guard: &InnerState) {
+        if self.state_path.is_none() {
+            return;
+        }
+        let snap = build_persisted_state(guard);
+        drop(self.persist_candidate_state(&snap));
     }
 
     pub(crate) fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
@@ -669,10 +678,17 @@ impl ControlState {
         }
         let supplied_digest = supplied_auth.map(sha256_auth_secret);
         let mut guard = self.lock_inner();
+        let target_bk = req
+            .node_key
+            .and_then(|k| guard.key_to_id.get(&k))
+            .or_else(|| req.old_node_key.and_then(|k| guard.key_to_id.get(&k)))
+            .and_then(|id| guard.nodes.get(id))
+            .and_then(|n| n.bootstrap_key_digest);
         let bk_digest = supplied_digest
             .as_ref()
             .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
-            .map(|bk| bk.digest);
+            .map(|bk| bk.digest)
+            .or(target_bk);
         let known_mk = bk_digest.is_some()
             || guard
                 .nodes
@@ -886,11 +902,16 @@ impl ControlState {
                 );
             }
 
+            let orig_had_approved_routes =
+                !orig_rec.candidate_approved_routes(&manifest).is_empty();
+            let orig_bk_digest = orig_rec.bootstrap_key_digest;
             let mut cand = orig_rec.clone();
             cand.bound_machine_key = next_bound_mk;
 
             if is_past_expiry {
                 let was_expired = cand.expired;
+                let had_approved_routes = !cand.candidate_approved_routes(&manifest).is_empty();
+                let bk_digest = cand.bootstrap_key_digest;
                 let (uid, login, _display) = resolve_wire_user(&manifest, cand.user_id, &cand.tags);
                 if was_expired && !bound_new_static_mk {
                     return (WireRegisterResponse::expired(uid, &login), false);
@@ -907,6 +928,20 @@ impl ControlState {
                 let need_persist = self.state_path.is_some()
                     && (bound_new_static_mk || (!was_expired && durable_dyn));
                 if need_persist {
+                    if !cand.is_static
+                        && !guard.allow_durable_persist_with_bk(
+                            client_machine_key,
+                            bk_digest,
+                            Instant::now(),
+                        )
+                    {
+                        return (
+                            WireRegisterResponse::rejected(
+                                "per-machine durable register rate limit exceeded",
+                            ),
+                            false,
+                        );
+                    }
                     let Ok(reacquired) = self.persist_override_with_rollback(
                         guard,
                         Some(existing_id),
@@ -926,8 +961,13 @@ impl ControlState {
                     commit_cand_onto_live(live, cand);
                 }
                 clear_ha_probe_state(&mut guard, existing_id, true);
-                drop(recompute_derived(&mut guard));
-                bump_revision(&mut guard, &self.rev_tx);
+                recompute_and_bump_isolated(
+                    &mut guard,
+                    &self.rev_tx,
+                    existing_id,
+                    had_approved_routes,
+                    None,
+                );
                 drop(guard);
                 if !was_expired {
                     self.auth_keys_notify.notify_one();
@@ -1058,14 +1098,17 @@ impl ControlState {
                     }
                 }
             }
+            let had_approved_routes = orig_had_approved_routes;
             let did_persist =
                 self.state_path.is_some() && (durable_changed || cross_key_evict.is_some());
             if did_persist {
-                if !durable_prechecked
-                    && !unexpired
-                    && cross_key_evict.is_none()
+                if (!durable_prechecked || unexpired || cross_key_evict.is_some())
                     && !cand.is_static
-                    && !guard.allow_durable_persist(client_machine_key, Instant::now())
+                    && !guard.allow_durable_persist_with_bk(
+                        client_machine_key,
+                        cand.bootstrap_key_digest.or(orig_bk_digest),
+                        Instant::now(),
+                    )
                 {
                     return (
                         WireRegisterResponse::rejected(
@@ -1126,6 +1169,8 @@ impl ControlState {
                         Some(&cand),
                         cross_key_evict.map(|(id, _, _)| id),
                     ) else {
+                        let rb = self.lock_inner();
+                        self.best_effort_restore_persisted_state(&rb);
                         return (
                             WireRegisterResponse::rejected(
                                 "control plane state persistence failed",
@@ -1136,6 +1181,13 @@ impl ControlState {
                     guard = reacquired2;
                 }
             }
+            let extra_evict_info = cross_key_evict.map(|(eid, _, _)| {
+                let had = guard
+                    .nodes
+                    .get(&eid)
+                    .is_some_and(|n| !n.candidate_approved_routes(&guard.manifest).is_empty());
+                (eid, had)
+            });
             if let Some((eid, enk, _)) = cross_key_evict {
                 guard.key_to_id.remove(&enk);
                 guard.nodes.remove(&eid);
@@ -1147,8 +1199,13 @@ impl ControlState {
             }
             if changed {
                 if unexpired || effective_routes_changed {
-                    drop(recompute_derived(&mut guard));
-                    bump_revision(&mut guard, &self.rev_tx);
+                    recompute_and_bump_isolated(
+                        &mut guard,
+                        &self.rev_tx,
+                        existing_id,
+                        had_approved_routes,
+                        extra_evict_info,
+                    );
                 } else {
                     bump_revision_for_node(&mut guard, &self.rev_tx, Some(existing_id));
                 }
@@ -1226,6 +1283,7 @@ impl ControlState {
             }
 
             let orig_was_expired = orig_rec.expired;
+            let had_approved_routes = !orig_rec.candidate_approved_routes(&manifest).is_empty();
             let orig_bk_digest = orig_rec.bootstrap_key_digest;
             let was_durable_dyn = !orig_rec.ephemeral;
             let mut cand = orig_rec.clone();
@@ -1293,6 +1351,18 @@ impl ControlState {
             let did_persist = self.state_path.is_some()
                 && (was_durable_dyn || now_durable_dyn || cross_key_evict.is_some());
             if did_persist {
+                if !guard.allow_durable_persist_with_bk(
+                    client_machine_key,
+                    Some(bk.digest),
+                    Instant::now(),
+                ) {
+                    return (
+                        WireRegisterResponse::rejected(
+                            "per-machine durable register rate limit exceeded",
+                        ),
+                        false,
+                    );
+                }
                 let Ok(reacquired) = self.persist_override_with_rollback(
                     guard,
                     Some(existing_id),
@@ -1314,6 +1384,9 @@ impl ControlState {
                     .get(&existing_id)
                     .is_none_or(|n| n.is_static || n.node_key != old_key);
             if collision_after_persist {
+                if did_persist {
+                    self.best_effort_restore_persisted_state(&guard);
+                }
                 return (
                     WireRegisterResponse::rejected(
                         "concurrent node state mutation conflicted with OldNodeKey rotation",
@@ -1354,6 +1427,8 @@ impl ControlState {
                         Some(&cand),
                         cross_key_evict.map(|(id, _, _)| id),
                     ) else {
+                        let rb = self.lock_inner();
+                        self.best_effort_restore_persisted_state(&rb);
                         return (
                             WireRegisterResponse::rejected(
                                 "control plane state persistence failed",
@@ -1364,6 +1439,13 @@ impl ControlState {
                     guard = reacquired2;
                 }
             }
+            let extra_evict_info = cross_key_evict.map(|(eid, _, _)| {
+                let had = guard
+                    .nodes
+                    .get(&eid)
+                    .is_some_and(|n| !n.candidate_approved_routes(&guard.manifest).is_empty());
+                (eid, had)
+            });
             if let Some((eid, enk, _)) = cross_key_evict {
                 guard.key_to_id.remove(&enk);
                 guard.nodes.remove(&eid);
@@ -1378,8 +1460,13 @@ impl ControlState {
                 live.active_stream_ids.clear();
                 commit_cand_onto_live(live, cand);
             }
-            drop(recompute_derived(&mut guard));
-            bump_revision(&mut guard, &self.rev_tx);
+            recompute_and_bump_isolated(
+                &mut guard,
+                &self.rev_tx,
+                existing_id,
+                had_approved_routes,
+                extra_evict_info,
+            );
             drop(guard);
             self.auth_keys_notify.notify_one();
             return (
@@ -1519,6 +1606,18 @@ impl ControlState {
         let evicted_was_durable = evict_expired.is_some_and(|(_, _, dur)| dur);
         let (uid, login, display) = resolve_wire_user(&guard.manifest, rec.user_id, &rec.tags);
         if self.state_path.is_some() && (is_durable_dyn || evicted_was_durable) {
+            if !guard.allow_durable_persist_with_bk(
+                client_machine_key,
+                Some(bk.digest),
+                Instant::now(),
+            ) {
+                return (
+                    WireRegisterResponse::rejected(
+                        "per-machine durable register rate limit exceeded",
+                    ),
+                    false,
+                );
+            }
             let Ok(reacquired) =
                 self.persist_override_with_rollback(guard, None, Some(&rec), evict_id)
             else {
@@ -1531,6 +1630,7 @@ impl ControlState {
             if guard.key_to_id.contains_key(&node_key)
                 || (evict_id != Some(new_id) && guard.nodes.contains_key(&new_id))
             {
+                self.best_effort_restore_persisted_state(&guard);
                 return (
                     WireRegisterResponse::rejected(
                         "concurrent node registration conflicted during state persistence",
@@ -1553,6 +1653,8 @@ impl ControlState {
                     let Ok(reacquired2) =
                         self.persist_override_with_rollback(guard, None, Some(&rec), evict_id)
                     else {
+                        let rb = self.lock_inner();
+                        self.best_effort_restore_persisted_state(&rb);
                         return (
                             WireRegisterResponse::rejected(
                                 "control plane state persistence failed",
@@ -1564,6 +1666,13 @@ impl ControlState {
                 }
             }
         }
+        let extra_evict_info = evict_expired.map(|(eid, _, _)| {
+            let had = guard
+                .nodes
+                .get(&eid)
+                .is_some_and(|n| !n.candidate_approved_routes(&guard.manifest).is_empty());
+            (eid, had)
+        });
         if let Some((eid, enk, _)) = evict_expired {
             guard.key_to_id.remove(&enk);
             guard.nodes.remove(&eid);
@@ -1572,8 +1681,7 @@ impl ControlState {
         }
         guard.key_to_id.insert(node_key, new_id);
         guard.nodes.insert(new_id, rec);
-        drop(recompute_derived(&mut guard));
-        bump_revision(&mut guard, &self.rev_tx);
+        recompute_and_bump_isolated(&mut guard, &self.rev_tx, new_id, false, extra_evict_info);
         drop(guard);
         self.auth_keys_notify.notify_one();
         (
@@ -1789,6 +1897,8 @@ impl ControlState {
                 let Ok(reacquired2) =
                     self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
                 else {
+                    let rb = self.lock_inner();
+                    self.best_effort_restore_persisted_state(&rb);
                     return Err(MapReject::PersistFailed);
                 };
                 guard = reacquired2;
@@ -2009,6 +2119,8 @@ impl ControlState {
                 let Ok(reacquired2) =
                     self.persist_override_with_rollback(guard, Some(node_id), Some(&cand), None)
                 else {
+                    let rb = self.lock_inner();
+                    self.best_effort_restore_persisted_state(&rb);
                     return Err(MapReject::PersistFailed);
                 };
                 guard = reacquired2;
@@ -2092,6 +2204,8 @@ impl ControlState {
         guard.stream_cancels.remove(&stream_id);
         let mut went_offline = false;
         let mut remove_ephemeral_key = None;
+        let mut removed_ephemeral_had_routes = false;
+        let manifest = Arc::clone(&guard.manifest);
         if let Some(rec) = guard.nodes.get_mut(&node_id)
             && rec.active_stream_ids.remove(&stream_id)
         {
@@ -2103,6 +2217,8 @@ impl ControlState {
                     && !rec.is_static
                     && !rec.persist_in_flight
                 {
+                    removed_ephemeral_had_routes =
+                        !rec.candidate_approved_routes(&manifest).is_empty();
                     remove_ephemeral_key = Some(rec.node_key);
                 }
             }
@@ -2117,8 +2233,13 @@ impl ControlState {
         if went_offline {
             clear_ha_probe_state(&mut guard, node_id, false);
             if removed_ephemeral {
-                drop(recompute_derived(&mut guard));
-                bump_revision(&mut guard, &self.rev_tx);
+                recompute_and_bump_isolated(
+                    &mut guard,
+                    &self.rev_tx,
+                    node_id,
+                    removed_ephemeral_had_routes,
+                    None,
+                );
             } else {
                 handle_node_online_transition(&mut guard, &self.rev_tx, node_id, false);
             }

@@ -1006,6 +1006,7 @@ fn advertisement_targets(
     peers
         .peers()
         .iter()
+        .filter(|(id, _)| peers.is_tunnel_peer_owner(**id))
         .filter_map(|(&id, node)| Some((id, advertisement_target(node)?)))
         .collect()
 }
@@ -1021,6 +1022,10 @@ pub(crate) fn build_outbound_src_filter_for_family(
     enable_ipv6: bool,
 ) -> Option<Arc<ts_bart::Table<()>>> {
     use ts_bart::RoutingTable as _;
+
+    if node.expired || node.unsigned_peer_api_only {
+        return Some(Arc::new(ts_bart::Table::default()));
+    }
 
     let has_approved_exit_v4 = node.advertises_exit_v4()
         && advertised_routes
@@ -1332,7 +1337,14 @@ mod tests {
                 ipv4: ipv4.parse().unwrap(),
                 ipv6: ipv6.parse().unwrap(),
             },
-            node_key: [0u8; 32].into(),
+            node_key: {
+                let mut seed = [0u8; 32];
+                for (i, &b) in stable.as_bytes().iter().enumerate() {
+                    seed[i % 32] = seed[i % 32].wrapping_add(b).rotate_left(3);
+                }
+                seed[0] = seed[0].wrapping_add(1);
+                ts_keys::NodePrivateKey::from(seed).public_key()
+            },
             node_key_expiry: None,
             expired: false,
             online: None,

@@ -455,6 +455,8 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st_guard.prefs.want_running = false;
+                            drop(st_guard);
+                            ctx_for_write.state.clear_poison();
                         }
                         res
                     })
@@ -1467,7 +1469,7 @@ async fn start_or_replace_device_with_prefs_inner(
         let st = ctx
             .state
             .lock()
-            .map_err(|_| ("state lock poisoned".to_string(), false))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev_has_identity = st.prefs.has_logged_in
             || st.keys.old_node_key.is_some()
             || st.keys.old_node_private_key.is_some();

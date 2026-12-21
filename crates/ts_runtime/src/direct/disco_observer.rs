@@ -201,12 +201,15 @@ pub(super) fn disco_key_rotations(
         .filter_map(|(peer_id, node)| {
             if node.expired
                 || node.unsigned_peer_api_only
-                || current.has(&node.node_key) != Some(*peer_id)
+                || !current.is_tunnel_peer_owner(*peer_id)
             {
                 return None;
             }
             let current_key = node.disco_key?;
-            let (_, was) = previous.get(&node.node_key)?;
+            let (prev_id, was) = previous.get(&node.node_key)?;
+            if !previous.is_tunnel_peer_owner(prev_id) {
+                return None;
+            }
             let previous_key = was.disco_key?;
             (previous_key != current_key).then_some(DiscoKeyRotation {
                 node_key: node.node_key,

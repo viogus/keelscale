@@ -503,8 +503,14 @@ pub(crate) fn check_no_symlink_ancestors(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
+fn walk_verified_dir_fd(
+    dir: &Path,
+    create_if_missing: bool,
+    allow_upg_group_write: bool,
+    fchmod_keel_owned: bool,
+) -> Result<std::os::fd::OwnedFd, String> {
     use std::ffi::CString;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
 
     struct FdGuard(libc::c_int);
@@ -517,22 +523,14 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
         }
     }
 
-    let resolved;
-    let target = if dir.is_absolute() {
-        dir
-    } else {
-        resolved = std::env::current_dir()
-            .map_err(|e| {
-                format!(
-                    "resolve current working directory for {}: {e}",
-                    dir.display()
-                )
-            })?
-            .join(dir);
-        &resolved
-    };
-    validate_no_dot_components(target, "directory")?;
-    let target = strip_trailing_slashes(target);
+    validate_no_dot_components(dir, "directory")?;
+    let target = strip_trailing_slashes(dir);
+    if !target.is_absolute() {
+        return Err(format!(
+            "refusing non-absolute directory path {}",
+            dir.display()
+        ));
+    }
     // SAFETY: `geteuid()` and `getegid()` read effective process IDs with no side effects.
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
 
@@ -555,6 +553,9 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
         .components()
         .filter(|c| !matches!(c, Component::RootDir))
         .collect();
+    if comps.is_empty() {
+        return Err("refusing root directory / as private directory".to_string());
+    }
     for (idx, comp) in comps.iter().enumerate() {
         let is_last = idx + 1 == comps.len();
         cur.push(comp.as_os_str());
@@ -573,7 +574,7 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
         if fd < 0 {
             let err = std::io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(libc::ENOENT) => {
+                Some(libc::ENOENT) if create_if_missing => {
                     // SAFETY: `cur_fd.0` is a valid open directory fd and `name` is NUL-terminated.
                     if unsafe { libc::mkdirat(cur_fd.0, name.as_ptr(), 0o700) } != 0 {
                         let mk_err = std::io::Error::last_os_error();
@@ -663,9 +664,9 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
                     cur.display()
                 ));
             }
-            if !is_dir || (st.st_uid != euid && st.st_uid != 0) {
+            if !is_dir || !crate::ipc::is_authorized_ipc_uid(st.st_uid, euid) {
                 return Err(format!(
-                    "refusing state directory {} owned by uid {} (expected uid {} or root)",
+                    "refusing directory {} owned by uid {} (expected uid {} or root)",
                     cur.display(),
                     st.st_uid,
                     euid
@@ -673,20 +674,23 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
             }
             if !created && (mode_u32 & 0o002) != 0 {
                 return Err(format!(
-                    "refusing world-writable state directory {} (mode {:o})",
+                    "refusing world-writable directory {} (mode {:o})",
                     cur.display(),
                     mode_u32 & 0o7777
                 ));
             }
-            if !created && (mode_u32 & 0o020) != 0 && st.st_gid != 0 && st.st_gid != egid {
+            if !created
+                && (mode_u32 & 0o020) != 0
+                && (!allow_upg_group_write || (st.st_gid != 0 && st.st_gid != egid))
+            {
                 return Err(format!(
-                    "refusing unsafe group-writable state directory {} (mode {:o}, gid {})",
+                    "refusing unsafe group-writable directory {} (mode {:o}, gid {})",
                     cur.display(),
                     mode_u32 & 0o7777,
                     st.st_gid
                 ));
             }
-            if created || is_keel_owned_dir_name(&cur) {
+            if fchmod_keel_owned && (created || is_keel_owned_dir_name(&cur)) {
                 // SAFETY: `next_fd.0` is a valid directory fd owned by `euid` or root, pinned
                 // without following symlinks.
                 if unsafe { libc::fchmod(next_fd.0, 0o700) } != 0 {
@@ -697,14 +701,36 @@ pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
                     ));
                 }
             }
-        } else {
-            #[allow(clippy::useless_conversion)]
-            let mode_u32: u32 = st.st_mode.into();
-            validate_ancestor_stat(&cur, st.st_uid, st.st_gid, is_dir, mode_u32, euid, egid)?;
+            let raw = next_fd.0;
+            std::mem::forget(next_fd);
+            // SAFETY: `raw` is a newly validated open directory fd whose ownership transfers here.
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
         }
+        #[allow(clippy::useless_conversion)]
+        let mode_u32: u32 = st.st_mode.into();
+        validate_ancestor_stat(&cur, st.st_uid, st.st_gid, is_dir, mode_u32, euid, egid)?;
         cur_fd = next_fd;
     }
-    Ok(())
+    unreachable!("non-empty path components always return on last element")
+}
+
+#[cfg(unix)]
+pub(crate) fn create_dirs_private_stepwise(dir: &Path) -> Result<(), String> {
+    let resolved;
+    let target = if dir.is_absolute() {
+        dir
+    } else {
+        resolved = std::env::current_dir()
+            .map_err(|e| {
+                format!(
+                    "resolve current working directory for {}: {e}",
+                    dir.display()
+                )
+            })?
+            .join(dir);
+        &resolved
+    };
+    walk_verified_dir_fd(target, true, true, true).map(|_| ())
 }
 
 /// Ensure `dir` exists, refusing shared system directories and symlinks. Newly created
@@ -809,68 +835,29 @@ pub(crate) fn validate_existing_or_absent_state_dir(state_dir: &Path) -> Result<
     Ok(())
 }
 
-/// Open `dir` without following symlinks and verify owner + mode via `fstat(2)` on the open fd.
+/// Walk `dir` stepwise from `/` via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` validating
+/// every ancestor and returning the pinned leaf directory fd directly (zero path-reopen TOCTOU).
 #[cfg(unix)]
 pub(crate) fn open_verified_private_dir_fd(
     dir: &Path,
     create_if_missing: bool,
-    forbidden_mode_mask: libc::mode_t,
+    allow_upg_group_write: bool,
 ) -> Result<std::os::fd::OwnedFd, String> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let dir = strip_trailing_slashes(dir);
     if create_if_missing {
-        ensure_private_dir(dir)?;
+        let target = strip_trailing_slashes(dir);
+        if is_forbidden_shared_state_dir(target) {
+            return Err(format!(
+                "refusing shared system directory {} as private state directory",
+                dir.display()
+            ));
+        }
     }
-    let c_dir = CString::new(dir.as_os_str().as_bytes())
-        .map_err(|_| format!("refusing invalid directory path {}", dir.display()))?;
-    // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is immediately validated.
-    let raw_dir = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw_dir < 0 {
-        return Err(format!(
-            "cannot open directory {}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `raw_dir` was just returned >= 0 by `open(2)`.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
-    // SAFETY: `libc::stat` is POD and zero-initialized before `fstat(2)`.
-    let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is a valid open directory fd and `dir_stat` is valid storage.
-    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut dir_stat) } != 0 {
-        return Err(format!(
-            "cannot fstat directory {}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(format!("path {} is not a directory", dir.display()));
-    }
-    if (dir_stat.st_mode & forbidden_mode_mask) != 0 {
-        return Err(format!(
-            "directory {} has unsafe permissions (mode {:o})",
-            dir.display(),
-            dir_stat.st_mode & 0o7777
-        ));
-    }
-    let euid = crate::ipc::current_euid();
-    if !crate::ipc::is_authorized_ipc_uid(dir_stat.st_uid, euid) {
-        return Err(format!(
-            "directory {} owned by untrusted uid {} (expected root or uid {euid})",
-            dir.display(),
-            dir_stat.st_uid
-        ));
-    }
-    Ok(dir_fd)
+    walk_verified_dir_fd(
+        dir,
+        create_if_missing,
+        allow_upg_group_write,
+        create_if_missing,
+    )
 }
 
 /// Non-creating directory check + exclusive `flock(2)` on `<state_dir>/.keelscaled.lock` for
@@ -896,7 +883,7 @@ pub(crate) fn try_lock_existing_state_dir(
                 ));
             }
         }
-        let dir_fd = open_verified_private_dir_fd(dir, false, 0o077)
+        let dir_fd = open_verified_private_dir_fd(dir, false, false)
             .map_err(|e| format!("refusing cleanup-net: {e}"))?;
         let euid = crate::ipc::current_euid();
         // SAFETY: static NUL-terminated ASCII filename; `O_NOFOLLOW | O_NONBLOCK` prevent symlink/FIFO hangs.
@@ -994,7 +981,7 @@ pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> 
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        let dir_fd = open_verified_private_dir_fd(state_dir, true, 0o077)?;
+        let dir_fd = open_verified_private_dir_fd(state_dir, true, false)?;
         // SAFETY: static NUL-terminated ASCII filename; `O_NOFOLLOW | O_NONBLOCK` prevent symlink/FIFO hangs.
         let raw_lock = unsafe {
             libc::openat(
@@ -1096,7 +1083,7 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
             .ok_or_else(|| format!("state path {} missing file name", path.display()))?;
         let c_name = CString::new(file_name.as_bytes())
             .map_err(|_| format!("invalid state file name {}", path.display()))?;
-        let dir_fd = open_verified_private_dir_fd(parent, false, 0o022)?;
+        let dir_fd = open_verified_private_dir_fd(parent, false, false)?;
         // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a valid NUL-terminated component.
         let raw_fd = unsafe {
             libc::openat(
@@ -1883,6 +1870,32 @@ mod tests {
         fs::set_permissions(&writable_anc, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(check_no_symlink_ancestors(&writable_anc.join("keelscale")).is_err());
         assert!(create_dirs_private_stepwise(&writable_anc.join("keelscale")).is_err());
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_b9dc61e_open_verified_dir_fd_policies_and_symlink_ancestors() {
+        let dir = temp_dir("state_post_b9dc61e_fd");
+        let custom_0755 = dir.join("custom_state");
+        fs::create_dir_all(&custom_0755).unwrap();
+        fs::set_permissions(&custom_0755, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open_verified_private_dir_fd(&custom_0755, false, false).is_ok());
+
+        let upg_0775 = dir.join("upg_sock");
+        fs::create_dir_all(&upg_0775).unwrap();
+        fs::set_permissions(&upg_0775, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(open_verified_private_dir_fd(&upg_0775, false, true).is_ok());
+        assert!(open_verified_private_dir_fd(&upg_0775, false, false).is_err());
+
+        let world_0777 = dir.join("world_bad");
+        fs::create_dir_all(&world_0777).unwrap();
+        fs::set_permissions(&world_0777, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open_verified_private_dir_fd(&world_0777, false, true).is_err());
+
+        let sym = dir.join("sym_anc");
+        std::os::unix::fs::symlink(&custom_0755, &sym).unwrap();
+        assert!(open_verified_private_dir_fd(&sym, false, true).is_err());
+        assert!(open_verified_private_dir_fd(Path::new("relative/dir"), false, false).is_err());
         drop(fs::remove_dir_all(&dir));
     }
 }

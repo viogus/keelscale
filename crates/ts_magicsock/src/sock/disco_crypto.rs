@@ -11,7 +11,9 @@ impl MagicSock {
         if lock(&self.key_cofactors).contains_key(&key) {
             return;
         }
-        if let Some(cid) = ts_keys::x25519_cofactor_id(&key.to_bytes()) {
+        if let Some(cid) = ts_keys::x25519_cofactor_id(&key.to_bytes())
+            .filter(|cid| self.is_distinct_from_our_cofactor(cid))
+        {
             let mut kc = lock(&self.key_cofactors);
             if kc.len() >= Self::MAX_KEY_COFACTORS
                 && !kc.contains_key(&key)
@@ -31,9 +33,11 @@ impl MagicSock {
             return cid;
         }
         if let Some(cid) = ts_keys::x25519_cofactor_id(&sender.to_bytes()) {
-            let mut kc = lock(&self.key_cofactors);
-            if kc.len() < Self::MAX_KEY_COFACTORS {
-                kc.insert(*sender, cid);
+            if self.is_distinct_from_our_cofactor(&cid) {
+                let mut kc = lock(&self.key_cofactors);
+                if kc.len() < Self::MAX_KEY_COFACTORS {
+                    kc.insert(*sender, cid);
+                }
             }
             return cid;
         }
@@ -635,11 +639,7 @@ impl MagicSock {
         let (known_in_paths, tier) = {
             let paths = lock(&self.paths);
             let active = paths.get(&claimed_sender);
-            let inactive_owner = if active.is_some() {
-                None
-            } else {
-                paths.inactive_owner(&claimed_sender)
-            };
+            let inactive_owner = paths.inactive_owner(&claimed_sender);
             let known_in_paths = active.is_some() || inactive_owner.is_some();
             let tier = if active.is_some_and(|pp| pp.has_verified_best_addr(from_canon, now))
                 || inactive_owner.is_some_and(|pp| pp.has_verified_best_addr(from_canon, now))

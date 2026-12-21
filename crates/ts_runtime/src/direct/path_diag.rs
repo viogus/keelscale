@@ -65,7 +65,7 @@ fn match_peer_target<'a>(
     }
     if let Ok(ip) = q.parse::<IpAddr>() {
         for (&id, node) in db.peers() {
-            if node.expired || node.unsigned_peer_api_only {
+            if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
                 continue;
             }
             let v4 = ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4)
@@ -88,7 +88,7 @@ fn match_peer_target<'a>(
     let q_low = q.to_ascii_lowercase();
     let mut partial = None;
     for (&id, node) in db.peers() {
-        if node.expired || node.unsigned_peer_api_only {
+        if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
             continue;
         }
         if node.stable_id.0.eq_ignore_ascii_case(q)

@@ -1481,3 +1481,72 @@ fn post_d1d7da5_saturated_wire_expired_map_does_not_repeat_first_transition() {
             .first_transition
     );
 }
+
+#[test]
+fn post_b9dc61e_revoked_live_key_survives_removal_and_fifo_churn_and_occupied_flip_dedups() {
+    use super::MAX_LATCHED_EXPIRED_KEYS;
+
+    let mut em = ExpiryManager::new();
+    let local_2026 = DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
+        .unwrap()
+        .to_utc();
+    em.on_control_time(local_2026, local_2026);
+
+    // 1. Accept victim as live, then wire-expire it, remove it (`retain_peers`), and churn
+    //    `MAX_LATCHED_EXPIRED_KEYS + 64` disposable expired keys.
+    let victim_k = ts_keys::NodePrivateKey::from([0x31; 32]).public_key();
+    let mut victim = test_node();
+    victim.stable_id = StableId("victim-live-then-revoked".to_string());
+    victim.node_key = victim_k;
+    victim.expired = false;
+    victim.node_key_expiry = Some(local_2026 + TimeDelta::hours(1));
+    assert!(em.flag_expired_peer(&victim, local_2026).is_none());
+
+    victim.expired = true;
+    drop(em.flag_expired_peer(&victim, local_2026));
+    em.retain_peers(|_| false);
+
+    for i in 0..(MAX_LATCHED_EXPIRED_KEYS + 64) {
+        let mut raw = [0x44u8; 32];
+        raw[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let k = NodePublicKey::from(ts_keys::canonicalize_x25519_public(raw));
+        let cid = ts_keys::x25519_cofactor_id(&k.to_bytes()).unwrap();
+        em.latch_wire_expired_key(cid, super::canonical_broken(k));
+    }
+    victim.expired = false;
+    victim.node_key_expiry = None;
+    assert!(
+        em.flag_expired_peer(&victim, local_2026)
+            .is_some_and(|f| f.peer.expired),
+        "previously live wire-expired key must not resurrect after PeersRemoved + churn"
+    );
+
+    // 2. Occupied key-swap alternating between two already-latched locally-expired keys must not
+    //    repeat `first_transition = true`.
+    let mut em2 = ExpiryManager::new();
+    em2.on_control_time(local_2026, local_2026);
+    let k1 = ts_keys::NodePrivateKey::from([0x61; 32]).public_key();
+    let k2 = ts_keys::NodePrivateKey::from([0x62; 32]).public_key();
+    let mut p = test_node();
+    p.stable_id = StableId("flipper".to_string());
+    p.expired = false;
+    p.node_key_expiry = Some(local_2026 - TimeDelta::seconds(10));
+    p.node_key = k1;
+    assert!(
+        em2.flag_expired_peer(&p, local_2026)
+            .unwrap()
+            .first_transition
+    );
+    p.node_key = k2;
+    assert!(
+        em2.flag_expired_peer(&p, local_2026)
+            .unwrap()
+            .first_transition
+    );
+    p.node_key = k1;
+    assert!(
+        !em2.flag_expired_peer(&p, local_2026)
+            .unwrap()
+            .first_transition
+    );
+}

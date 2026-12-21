@@ -50,14 +50,28 @@ keelscaled_daemon_running() {
         [ "$uid_line" = "0" ] || continue
         exe=$(readlink "$pdir/exe" 2>/dev/null || true)
         case "$exe" in
-            */keelscaled|*/keelscaled\ \(deleted\))
-                arg1=$(awk 'BEGIN{RS="\0"} NR==2{print; exit}' "$pdir/cmdline" 2>/dev/null || true)
-                case "$arg1" in
-                    cleanup-net|status|up|down|version|migrate-state|set|ping|whois|--help|-h|--version|-V) continue ;;
-                esac
-                return 0
-                ;;
+            */keelscaled|*/keelscaled\ \(deleted\)) ;;
+            *) continue ;;
         esac
+        [ -r "$pdir/cmdline" ] || return 0
+        _is_daemon=$(tr '\0' '\n' < "$pdir/cmdline" 2>/dev/null | awk '
+            NR==1 {
+                sub(/^.*\//, "", $0)
+                if ($0 == "keel" || $0 == "keel-derper") { skip=1; exit }
+                next
+            }
+            {
+                if (expect_val) { expect_val=0; next }
+                if ($0 == "--") { exit }
+                if ($0 == "--help" || $0 == "-h" || $0 == "--version" || $0 == "-V") { skip=1; exit }
+                if ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--userspace-networking" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--log-level") { expect_val=1; next }
+                if ($0 ~ /^--/) { next }
+                if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
+                exit
+            }
+            END { print (skip ? "0" : "1") }
+        ')
+        [ "$_is_daemon" = "1" ] && return 0
     done
     return 1
 }
@@ -72,6 +86,7 @@ stop_post() {
     fi
     if [ -f "$_sd/state.json" ]; then
         [ -r "$_sd/state.json" ] || return 0
+        grep -q '"prefs"' "$_sd/state.json" 2>/dev/null || return 0
         if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
             && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
             return 0

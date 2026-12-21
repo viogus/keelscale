@@ -2574,3 +2574,90 @@ fn post_d1d7da5_pure_online_flip_skips_unrelated_peer_broadcast_across_multi_rev
         &alice_visible,
     ));
 }
+
+#[test]
+fn post_b9dc61e_isolated_ephemeral_churn_and_self_expiry_bk_quota() {
+    let to_hex = |seed: u8| -> String {
+        ts_keys::NodePrivateKey::from([seed; 32])
+            .public_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let k_alice = to_hex(0x41);
+    let manifest_json = format!(
+        r#"{{
+  "domain": "churn.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [
+    {{"id": 1, "login_name": "a@example.com"}},
+    {{"id": 2, "login_name": "dyn@example.com"}}
+  ],
+  "nodes": [
+    {{"id": 1, "name": "alice", "user": "a@example.com", "ipv4": "100.64.0.1", "node_key": "nodekey:{k_alice}"}}
+  ],
+  "bootstrap_keys": [
+    {{"key_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "user": "dyn@example.com", "ephemeral": true}}
+  ],
+  "acls": [{{"src": ["a@example.com"], "dst": ["a@example.com:*"]}}]
+}}"#
+    );
+    // Use real SHA-256 of "bk-secret-1" so bootstrap auth succeeds.
+    let bk_secret = "bk-secret-1";
+    let bk_hash: String = ring::digest::digest(&ring::digest::SHA256, bk_secret.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let manifest_json = manifest_json.replace(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        &bk_hash,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_json).expect("valid manifest");
+    let state = super::state::ControlState::new_with_state_file(manifest, None, None).unwrap();
+    let start_rev = state.lock_inner().revision;
+
+    let dyn_mk = ts_keys::MachinePrivateKey::from([0x51; 32]).public_key();
+    let dyn_nk = ts_keys::NodePrivateKey::from([0x52; 32]).public_key();
+    let req = super::wire::WireRegisterRequest {
+        node_key: Some(dyn_nk),
+        ephemeral: true,
+        auth: Some(super::wire::WireRegisterAuth {
+            auth_key: bk_secret.to_owned(),
+        }),
+        ..Default::default()
+    };
+    let (resp, created) = state.handle_register(dyn_mk, req);
+    assert!(created && resp.machine_authorized);
+
+    let end_rev = state.lock_inner().revision;
+    assert_eq!(end_rev, start_rev + 1);
+    let alice_visible = std::collections::BTreeSet::new();
+    assert!(super::state_helpers::can_skip_single_node_rev_inner(
+        &state.lock_inner(),
+        start_rev,
+        end_rev,
+        1,
+        &alice_visible,
+    ));
+
+    // Auth-key-free self-expiry still charges `register_bk_buckets` via the node's stored digest.
+    let bk_digest = super::state_helpers::sha256_auth_secret(bk_secret);
+    {
+        let mut inner = state.lock_inner();
+        inner.register_bk_buckets.clear();
+    }
+    let exp_req = super::wire::WireRegisterRequest {
+        node_key: Some(dyn_nk),
+        expiry: Some(chrono::Utc::now() - chrono::TimeDelta::seconds(5)),
+        ..Default::default()
+    };
+    assert!(state.try_acquire_register_quota(dyn_mk, &exp_req));
+    assert!(
+        state
+            .lock_inner()
+            .register_bk_buckets
+            .contains_key(&bk_digest)
+    );
+}

@@ -36,7 +36,7 @@ impl Actor for SourceFilterUpdater {
 
 #[derive(Clone)]
 pub struct SourceFilterState {
-    pub table: Arc<Table<PeerId>>,
+    pub table: Arc<Table<Option<PeerId>>>,
     pub peer_caps: Arc<ts_dataplane::PeerCapsMap>,
 }
 
@@ -94,6 +94,20 @@ impl SourceFilterUpdater {
             })
         };
 
+        let local_ipv6_exit_approved = self.last_self_node.as_ref().is_some_and(|n| {
+            n.advertises_exit_v6()
+                && crate::route_updater::is_locally_advertised_exit(
+                    &ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
+                    &self.env.forward_routes_rx.borrow(),
+                )
+        });
+        let allow_v6_notch = self.env.enable_ipv6 || local_ipv6_exit_approved;
+        // Pre-peer notch-outs prevent an exit node's `/0` or `/1` from sourcing CGNAT/ULA or
+        // forbidden host-local/cloud-infrastructure traffic (`Red-Team 3 #1`).
+        for pfx in ts_control::overlay_notch_out_prefixes(allow_v6_notch) {
+            src_filter.insert(pfx, None);
+        }
+
         for (id, node) in ordered_peers {
             if !node.cap_map.is_empty() {
                 let caps: Arc<[String]> = node.cap_map.keys().cloned().collect::<Vec<_>>().into();
@@ -131,13 +145,6 @@ impl SourceFilterUpdater {
             // route table in `route_updater.rs` (both call `Node::routes_to_install` with the same
             // `env.accept_routes()` and the exit node resolved from `env.resolve_exit_node`), so a
             // peer can only source traffic from the exact subnets we route to it.
-            let local_ipv6_exit_approved = self.last_self_node.as_ref().is_some_and(|n| {
-                n.advertises_exit_v6()
-                    && crate::route_updater::is_locally_advertised_exit(
-                        &ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
-                        &self.env.forward_routes_rx.borrow(),
-                    )
-            });
             for route in node.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
                 // Retain peers' `/128` self IPv6 addresses when local IPv6 exit is approved so
                 // `ForwarderActor::reject_ipv6` TCP RST / ICMPv6 replies pass inbound/outbound
@@ -165,7 +172,10 @@ impl SourceFilterUpdater {
                     continue;
                 }
                 if is_host_prefix {
-                    let addr_owner = state_update.peers.has(&route.addr());
+                    let addr_owner = state_update
+                        .peers
+                        .has(&route.addr())
+                        .filter(|o| state_update.peers.is_tunnel_peer_owner(*o));
                     if addr_owner.is_some_and(|owner| owner != *id) {
                         continue;
                     }
@@ -178,11 +188,45 @@ impl SourceFilterUpdater {
                         continue;
                     }
                 } else if node.is_self_address(route)
-                    && state_update.peers.has(&route.addr()) != Some(*id)
+                    && state_update
+                        .peers
+                        .has(&route.addr())
+                        .filter(|o| state_update.peers.is_tunnel_peer_owner(*o))
+                        != Some(*id)
                 {
                     continue;
                 }
-                src_filter.insert(route.to_owned(), *id);
+                src_filter.insert(route.to_owned(), Some(*id));
+            }
+        }
+
+        // Unconditionally notch out self addresses and service VIPs after peer routes.
+        if let Some(me) = self.last_self_node.as_ref() {
+            let mut notch_self = |pfx: ipnet::IpNet| {
+                if !allow_v6_notch && matches!(pfx, ipnet::IpNet::V6(_)) {
+                    return;
+                }
+                src_filter.insert(pfx, None);
+            };
+            for &addr_net in &me.addresses {
+                if !addr_net.addr().is_unspecified() {
+                    notch_self(addr_net.trunc());
+                }
+            }
+            if me.tailnet_address.ipv4.prefix_len() == 32
+                && !me.tailnet_address.ipv4.addr().is_unspecified()
+            {
+                notch_self(ipnet::IpNet::V4(me.tailnet_address.ipv4));
+            }
+            if me.tailnet_address.ipv6.prefix_len() == 128
+                && !me.tailnet_address.ipv6.addr().is_unspecified()
+            {
+                notch_self(ipnet::IpNet::V6(me.tailnet_address.ipv6));
+            }
+            for vip in me.service_addresses() {
+                if !vip.is_unspecified() {
+                    notch_self(ipnet::IpNet::from(vip));
+                }
             }
         }
 
@@ -316,10 +360,13 @@ mod tests {
         node: &Node,
         accept_routes: bool,
         exit_node: Option<&StableNodeId>,
-    ) -> Table<PeerId> {
+    ) -> Table<Option<PeerId>> {
         let mut t = Table::default();
+        for pfx in ts_control::overlay_notch_out_prefixes(true) {
+            t.insert(pfx, None);
+        }
         for route in node.routes_to_install(accept_routes, exit_node) {
-            t.insert(route.to_owned(), PeerId(node.id as u32));
+            t.insert(route.to_owned(), Some(PeerId(node.id as u32)));
         }
         t
     }
@@ -332,16 +379,16 @@ mod tests {
         // accept_routes off: the peer may source its own tailnet addresses, but a packet sourced
         // from inside its advertised subnet is NOT attributable to it (anti-spoof, fail-closed).
         let off = build_table(&node, false, None);
-        assert_eq!(off.lookup("100.64.0.7".parse().unwrap()), Some(&peer));
+        assert_eq!(off.lookup("100.64.0.7".parse().unwrap()), Some(&Some(peer)));
         assert_eq!(
             off.lookup("fd7a:115c:a1e0::7".parse().unwrap()),
-            Some(&peer)
+            Some(&Some(peer))
         );
         assert_eq!(off.lookup("192.168.1.5".parse().unwrap()), None);
 
         // accept_routes on: the peer may now source the advertised subnet too.
         let on = build_table(&node, true, None);
-        assert_eq!(on.lookup("192.168.1.5".parse().unwrap()), Some(&peer));
+        assert_eq!(on.lookup("192.168.1.5".parse().unwrap()), Some(&Some(peer)));
     }
 
     /// Guards the runtime accept-routes toggle (`Device::set_accept_routes` → the `Env::accept_routes`
@@ -359,8 +406,8 @@ mod tests {
 
         // ON: the advertised subnet source is attributable to the peer.
         let on = build_table(&node, true, None);
-        assert_eq!(on.lookup(subnet_host), Some(&peer));
-        assert_eq!(on.lookup(own_addr), Some(&peer));
+        assert_eq!(on.lookup(subnet_host), Some(&Some(peer)));
+        assert_eq!(on.lookup(own_addr), Some(&Some(peer)));
 
         // Flip OFF (same fixed node): the subnet source is REMOVED from the filter (the anti-leak
         // removal — never accept a source for a route we no longer install), own addr kept.
@@ -372,7 +419,7 @@ mod tests {
         );
         assert_eq!(
             off.lookup(own_addr),
-            Some(&peer),
+            Some(&Some(peer)),
             "the peer's own tailnet addr is always reachable"
         );
 
@@ -380,7 +427,7 @@ mod tests {
         let on_again = build_table(&node, true, None);
         assert_eq!(
             on_again.lookup(subnet_host),
-            Some(&peer),
+            Some(&Some(peer)),
             "OFF→ON re-installs the subnet source"
         );
     }
@@ -408,7 +455,10 @@ mod tests {
         // No exit node selected: the peer may source its own tailnet address, but NOT an arbitrary
         // internet IP — return traffic from the internet is not attributable to it (fail-closed).
         let none = build_table(&node, false, None);
-        assert_eq!(none.lookup("100.64.0.7".parse().unwrap()), Some(&peer));
+        assert_eq!(
+            none.lookup("100.64.0.7".parse().unwrap()),
+            Some(&Some(peer))
+        );
         assert_eq!(none.lookup(arbitrary_internet_ip), None);
 
         // A different peer is the exit node: this peer still may not source internet IPs.
@@ -417,10 +467,16 @@ mod tests {
         assert_eq!(other_sel.lookup(arbitrary_internet_ip), None);
 
         // This peer is the selected exit node: it may now source arbitrary internet IPs (return
-        // traffic), matched by its installed default route.
+        // traffic), matched by its installed default route, while CGNAT/ULA/forbidden stay notched.
         let me = StableNodeId("exit1".to_string());
         let sel = build_table(&node, false, Some(&me));
-        assert_eq!(sel.lookup(arbitrary_internet_ip), Some(&peer));
+        assert_eq!(sel.lookup(arbitrary_internet_ip), Some(&Some(peer)));
+        assert_eq!(sel.lookup("100.64.99.99".parse().unwrap()), Some(&None));
+        assert_eq!(sel.lookup("169.254.169.254".parse().unwrap()), Some(&None));
+        assert_eq!(
+            sel.lookup("fd7a:115c:a1e0::53".parse().unwrap()),
+            Some(&None)
+        );
     }
 
     /// End-to-end of the runtime path: an `ExitNodeSelector` (by IP or name) is resolved against
@@ -430,12 +486,15 @@ mod tests {
         node: &Node,
         accept_routes: bool,
         selector: Option<&ts_control::ExitNodeSelector>,
-    ) -> Table<PeerId> {
+    ) -> Table<Option<PeerId>> {
         let peers = [node.clone()];
         let resolved = selector.and_then(|s| s.resolve(peers.iter()));
         let mut t = Table::default();
+        for pfx in ts_control::overlay_notch_out_prefixes(true) {
+            t.insert(pfx, None);
+        }
         for route in node.routes_to_install(accept_routes, resolved.as_ref()) {
-            t.insert(route.to_owned(), PeerId(node.id as u32));
+            t.insert(route.to_owned(), Some(PeerId(node.id as u32)));
         }
         t
     }
@@ -475,12 +534,15 @@ mod tests {
         peers: &[Node],
         accept_routes: bool,
         selector: Option<&ts_control::ExitNodeSelector>,
-    ) -> Table<PeerId> {
+    ) -> Table<Option<PeerId>> {
         let resolved = selector.and_then(|s| s.resolve(peers.iter()));
         let mut t = Table::default();
+        for pfx in ts_control::overlay_notch_out_prefixes(true) {
+            t.insert(pfx, None);
+        }
         for node in peers {
             for route in node.routes_to_install(accept_routes, resolved.as_ref()) {
-                t.insert(route.to_owned(), PeerId(node.id as u32));
+                t.insert(route.to_owned(), Some(PeerId(node.id as u32)));
             }
         }
         t
@@ -508,9 +570,9 @@ mod tests {
             false,
             Some(&ExitNodeSelector::Ip("100.64.0.7".parse().unwrap())),
         );
-        assert_eq!(a.lookup(arbitrary_internet_ip), Some(&peer1));
-        assert_eq!(a.lookup("100.64.0.8".parse().unwrap()), Some(&peer2)); // exit2 still sources only its own tailnet addr
-        assert_ne!(a.lookup(arbitrary_internet_ip), Some(&peer2));
+        assert_eq!(a.lookup(arbitrary_internet_ip), Some(&Some(peer1)));
+        assert_eq!(a.lookup("100.64.0.8".parse().unwrap()), Some(&Some(peer2))); // exit2 still sources only its own tailnet addr
+        assert_ne!(a.lookup(arbitrary_internet_ip), Some(&Some(peer2)));
 
         // Selector B -> exit2 (same fixed peer set): internet source now exit2, NOT exit1.
         let b = build_table_resolved_multi(
@@ -518,15 +580,21 @@ mod tests {
             false,
             Some(&ExitNodeSelector::StableId(StableNodeId("exit2".into()))),
         );
-        assert_eq!(b.lookup(arbitrary_internet_ip), Some(&peer2));
-        assert_ne!(b.lookup(arbitrary_internet_ip), Some(&peer1));
+        assert_eq!(b.lookup(arbitrary_internet_ip), Some(&Some(peer2)));
+        assert_ne!(b.lookup(arbitrary_internet_ip), Some(&Some(peer1)));
 
         // None -> fail-closed: NEITHER peer is the internet source (no `/0` source admitted).
         let none = build_table_resolved_multi(&peers, false, None);
         assert_eq!(none.lookup(arbitrary_internet_ip), None);
         // Each peer still sources only its own tailnet address.
-        assert_eq!(none.lookup("100.64.0.7".parse().unwrap()), Some(&peer1));
-        assert_eq!(none.lookup("100.64.0.8".parse().unwrap()), Some(&peer2));
+        assert_eq!(
+            none.lookup("100.64.0.7".parse().unwrap()),
+            Some(&Some(peer1))
+        );
+        assert_eq!(
+            none.lookup("100.64.0.8".parse().unwrap()),
+            Some(&Some(peer2))
+        );
     }
 
     /// `exit_router_node_2` renumbers a clone of the `.7` router to `.8`, so its `addresses` (Go
@@ -575,7 +643,7 @@ mod tests {
             false,
             Some(&ExitNodeSelector::Ip("100.64.0.7".parse().unwrap())),
         );
-        assert_eq!(by_ip.lookup(arbitrary_internet_ip), Some(&peer));
+        assert_eq!(by_ip.lookup(arbitrary_internet_ip), Some(&Some(peer)));
 
         // Selected by MagicDNS name (the helper's hostname is "router" in tailnet "ts.net").
         let by_name = build_table_resolved(
@@ -583,7 +651,7 @@ mod tests {
             false,
             Some(&ExitNodeSelector::Name("router.ts.net".into())),
         );
-        assert_eq!(by_name.lookup(arbitrary_internet_ip), Some(&peer));
+        assert_eq!(by_name.lookup(arbitrary_internet_ip), Some(&Some(peer)));
 
         // A non-matching IP selector resolves to None => fail-closed, no internet source allowed.
         let by_wrong_ip = build_table_resolved(

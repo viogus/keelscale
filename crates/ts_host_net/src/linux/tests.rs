@@ -5794,11 +5794,14 @@ fn openwrt_dnsmasq_discovery_render_apply_skip_and_rollback() {
             "server=/63.100.in-addr.arpa/100.100.100.100\n",
             "server=/128.100.in-addr.arpa/100.100.100.100\n",
             "server=/064.100.in-addr.arpa/100.100.100.100\n",
-            "server=/100.in-addr.arpa/100.100.100.100\n",
             "server=/10.168.192.in-addr.arpa/100.100.100.100\n",
             "server=/0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa/100.100.100.100\n",
         )
     );
+    for broad in ["arpa", "in-addr.arpa", "ip6.arpa", "in-addr.arpa."] {
+        assert!(!crate::valid_dns_name(broad), "{broad} must be rejected");
+        assert!(crate::is_forbidden_broad_reverse_domain(broad));
+    }
     let bad_cgnat_rev_dns = HostDns {
         route_only_domains: vec!["64.100.in-addr.arpa\nserver=/evil.com/6.6.6.6".to_owned()],
         ..dns.clone()

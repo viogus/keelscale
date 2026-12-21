@@ -458,6 +458,7 @@ pub(crate) fn self_node_key_expired(
 ) -> bool {
     let mut local_expired_self = None;
     self_node_key_expired_latched(
+        node.node_key,
         node,
         control_clock,
         mono_now,
@@ -470,10 +471,14 @@ pub(crate) fn self_node_key_expired(
 
 /// Latching variant of [`self_node_key_expired`] preventing downward clock adjustments from
 /// flipping a locally expired self-node back to `Running` without key rotation or expiry extension.
+/// Latches are bound to the locally active `active_node_key` cofactor so a mismatched or
+/// non-canonical wire `node.node_key` fails closed instead of clearing latches (`Red-Team 3 #2`).
 /// The third tuple element records whether the latch was stamped under a trusted post-NTP anchor;
 /// once `control_clock.anchor_local_trusted` transitions to `true`, a pre-NTP latch is cleared if
 /// `node_key_expiry > control_now` (`Dual 3B #4`, `Red-Team 3 #3`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn self_node_key_expired_latched(
+    active_node_key: ts_keys::NodePublicKey,
     node: &Node,
     control_clock: &ControlClock,
     mono_now: Instant,
@@ -486,14 +491,29 @@ pub(crate) fn self_node_key_expired_latched(
     )>,
     expiry_cleared_by_control: bool,
 ) -> bool {
-    if boot_expired_key.is_some_and(|k| k != node.node_key) {
+    let active_bytes = active_node_key.to_bytes();
+    let wire_bytes = node.node_key.to_bytes();
+    let active_cid = ts_keys::x25519_cofactor_id(&active_bytes);
+    let wire_cid = ts_keys::x25519_cofactor_id(&wire_bytes);
+    if boot_expired_key
+        .is_some_and(|k| !ts_keys::x25519_keys_share_cofactor(&k.to_bytes(), &active_bytes))
+    {
         *boot_expired_key = None;
     }
-    if local_expired_self.is_some_and(|(k, _, _)| k != node.node_key) {
+    if local_expired_self
+        .is_some_and(|(k, _, _)| !ts_keys::x25519_keys_share_cofactor(&k.to_bytes(), &active_bytes))
+    {
         *local_expired_self = None;
     }
+    if !ts_keys::is_canonical_x25519_public(&wire_bytes)
+        || active_cid.is_none()
+        || wire_cid != active_cid
+    {
+        *local_expired_self = Some((active_node_key, node.node_key_expiry, true));
+        return true;
+    }
     if node.expired {
-        *local_expired_self = Some((node.node_key, node.node_key_expiry, true));
+        *local_expired_self = Some((active_node_key, node.node_key_expiry, true));
         return true;
     }
     let control_now = control_clock.now_utc(mono_now, fallback_local);
@@ -503,11 +523,11 @@ pub(crate) fn self_node_key_expired_latched(
         && let Some(exp) = node.node_key_expiry
         && exp <= control_now
     {
-        *local_expired_self = Some((node.node_key, Some(exp), trusted_now));
+        *local_expired_self = Some((active_node_key, Some(exp), trusted_now));
         return true;
     }
     if let Some((latched_key, latched_exp, latched_trusted)) = *local_expired_self
-        && latched_key == node.node_key
+        && ts_keys::x25519_keys_share_cofactor(&latched_key.to_bytes(), &active_bytes)
     {
         let recovered_from_untrusted = !latched_trusted
             && control_clock.anchor_local_trusted
@@ -527,7 +547,9 @@ pub(crate) fn self_node_key_expired_latched(
             return true;
         }
     }
-    if *boot_expired_key == Some(node.node_key) {
+    if boot_expired_key
+        .is_some_and(|k| ts_keys::x25519_keys_share_cofactor(&k.to_bytes(), &active_bytes))
+    {
         if (trusted_now
             && clock_usable
             && node.node_key_expiry.is_some_and(|exp| exp > control_now))

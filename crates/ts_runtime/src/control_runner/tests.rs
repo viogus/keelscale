@@ -2140,6 +2140,7 @@ mod h01_m04_control_clock_tests {
                 .0
         );
         assert!(crate::control_runner::self_node_key_expired_latched(
+            self_n.node_key,
             &self_n,
             &cc_high,
             mono0,
@@ -2150,6 +2151,7 @@ mod h01_m04_control_clock_tests {
         ));
         // Even with a fresh clock behind `exp`, the latched key stays expired until extended.
         assert!(crate::control_runner::self_node_key_expired_latched(
+            self_n.node_key,
             &self_n,
             &ControlClock::default(),
             mono0,
@@ -2160,6 +2162,7 @@ mod h01_m04_control_clock_tests {
         ));
         let mut unlatched = None;
         assert!(!crate::control_runner::self_node_key_expired_latched(
+            self_n.node_key,
             &self_n,
             &ControlClock::default(),
             mono0,
@@ -2231,6 +2234,7 @@ mod h01_m04_control_clock_tests {
         let mut boot_exp = None;
         let mut local_exp = None;
         assert!(crate::control_runner::self_node_key_expired_latched(
+            self_n.node_key,
             &self_n,
             &cc,
             mono0,
@@ -2245,6 +2249,7 @@ mod h01_m04_control_clock_tests {
                 .0
         );
         assert!(!crate::control_runner::self_node_key_expired_latched(
+            self_n.node_key,
             &self_n,
             &cc,
             mono0 + Duration::from_secs(1),
@@ -2287,6 +2292,7 @@ mod h01_m04_control_clock_tests {
         let mut local_exp = None;
         assert!(
             crate::control_runner::self_node_key_expired_latched(
+                self_n.node_key,
                 &self_n,
                 &cc,
                 Instant::now(),

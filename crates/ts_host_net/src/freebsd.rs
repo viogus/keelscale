@@ -21,8 +21,8 @@ use ipnet::{Ipv4Net, Ipv6Net};
 
 use crate::{
     HostDns, HostNet, HostNetError, HostRoutes, IPV4_HIGH_HALF, IPV4_LOW_HALF, IPV6_HIGH_HALF,
-    IPV6_LOW_HALF, expand_routes, expand_routes_v6, is_cgnat_rev_arpa_domain, valid_dns_name,
-    valid_if_name,
+    IPV6_LOW_HALF, expand_routes, expand_routes_v6, is_cgnat_overlapping_rev_arpa_domain,
+    valid_dns_name, valid_if_name,
 };
 
 const IFCONFIG_BIN: &str = "/sbin/ifconfig";
@@ -891,7 +891,11 @@ impl FreeBsdHostNet {
             .installed_routes_v4
             .iter()
             .any(|r| r.net.prefix_len() <= 1 && r.target != RouteTarget::Blackhole);
-        v4_blackhole || pending_slash1 || (v6_blackhole && !v4_live_exit)
+        let v6_live_exit = self
+            .installed_routes_v6
+            .iter()
+            .any(|r| r.net.prefix_len() <= 1 && r.target != RouteTarget::Blackhole);
+        pending_slash1 || (v4_blackhole && !v4_live_exit) || (v6_blackhole && !v6_live_exit)
     }
 
     fn restore_addresses_on_error(
@@ -1452,7 +1456,7 @@ impl HostNet for FreeBsdHostNet {
             .filter(|d| {
                 let norm = canonical_domain(d);
                 !norm.is_empty()
-                    && !is_cgnat_rev_arpa_domain(&norm)
+                    && !is_cgnat_overlapping_rev_arpa_domain(&norm)
                     && !dns
                         .route_only_domains
                         .iter()
@@ -2312,5 +2316,20 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn post_b9dc61e_v6_live_exit_symmetry_allows_v6_only_live_clear() {
+        let mut host = FreeBsdHostNet::new();
+        host.installed_routes_v6.push(TrackedRouteV6 {
+            net: IPV6_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        });
+        assert!(host.has_blackhole_or_stuck_exit_killswitch());
+        host.installed_routes_v6.push(TrackedRouteV6 {
+            net: IPV6_LOW_HALF,
+            target: RouteTarget::Interface,
+        });
+        assert!(!host.has_blackhole_or_stuck_exit_killswitch());
     }
 }

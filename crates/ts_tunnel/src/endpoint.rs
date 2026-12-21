@@ -784,8 +784,10 @@ impl Peer {
                 // buffer length as the packet length would mis-parse padded fork-to-fork traffic.
                 // Today's consumers honor this (smoltcp reads the IP total-length; the fallback-TCP /
                 // src-addr paths use fixed header offsets), so the trailing pad is inert.
+                for p in &packets {
+                    out.note_authenticated_peer(self.id, p.direct_udp_src());
+                }
                 out.queue_to_local(self.id).append(&mut packets);
-                out.note_authenticated_peer(self.id);
 
                 if data_received {
                     self.schedule_keepalive(&mut endpoint.scheduler);
@@ -816,8 +818,10 @@ impl Peer {
         self.cancel_new_handshake();
 
         let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
+        for p in &packets {
+            out.note_authenticated_peer(self.id, p.direct_udp_src());
+        }
         out.queue_to_local(self.id).append(&mut packets);
-        out.note_authenticated_peer(self.id);
 
         // The peer initiated and we responded; this transport packet confirms the tentative
         // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
@@ -1742,6 +1746,7 @@ impl Endpoint {
             }
         });
         for pkt in resp_packets {
+            let direct_udp_src = pkt.direct_udp_src();
             let Ok(Message::HandshakeResponse(resp)) = Message::try_from(pkt.as_ref()) else {
                 continue;
             };
@@ -1749,6 +1754,7 @@ impl Endpoint {
                 target_peer_id,
                 from,
                 authenticated_origin,
+                direct_udp_src,
                 handshakes_processed,
                 max_handshakes,
                 cookie_replies_sent,
@@ -1772,6 +1778,7 @@ impl Endpoint {
         target_peer_id: PeerId,
         from: Option<PeerId>,
         authenticated_origin: bool,
+        direct_udp_src: Option<core::net::SocketAddr>,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -1921,7 +1928,7 @@ impl Endpoint {
             .get_mut(&target_peer_id)
             .is_some_and(|p| p.finish_handshake_response(&mut self.state, packet, now, out));
         if completed {
-            out.note_authenticated_peer(target_peer_id);
+            out.note_authenticated_peer(target_peer_id, direct_udp_src);
         }
         if !completed {
             match from {
@@ -1958,6 +1965,7 @@ impl Endpoint {
         {
             return false;
         }
+        let direct_udp_src = packet.direct_udp_src();
         let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
             tracing::debug!("message parsing failed");
             return false;
@@ -2141,7 +2149,7 @@ impl Endpoint {
 
         let was_replay = peer.respond_to_handshake(&mut self.state, handshake, now, out);
         if !was_replay {
-            out.note_authenticated_peer(peer_id);
+            out.note_authenticated_peer(peer_id, direct_udp_src);
         }
         if was_replay {
             match from {
@@ -2292,8 +2300,9 @@ pub struct RecvResult {
     /// Empty for the overwhelmingly common batch that establishes nothing. The caller decides what
     /// (if anything) to send on the fresh session — see [`Endpoint::send_priority_message`].
     pub sessions_established: Vec<PeerId>,
-    /// Distinct peers for which at least one WireGuard packet authenticated in this batch.
-    pub authenticated_peers: Vec<PeerId>,
+    /// Distinct `(peer, direct_udp_src)` pairs for which at least one direct-UDP WireGuard
+    /// packet authenticated in this batch under `silent_disco`.
+    pub authenticated_peers: Vec<(PeerId, core::net::SocketAddr)>,
 }
 
 impl RecvResult {
@@ -2306,9 +2315,15 @@ impl RecvResult {
         self.sessions_established.push(peer);
     }
 
-    fn note_authenticated_peer(&mut self, peer: PeerId) {
-        if !self.authenticated_peers.contains(&peer) {
-            self.authenticated_peers.push(peer);
+    fn note_authenticated_peer(
+        &mut self,
+        peer: PeerId,
+        direct_udp_src: Option<core::net::SocketAddr>,
+    ) {
+        if let Some(src) = direct_udp_src
+            && !self.authenticated_peers.contains(&(peer, src))
+        {
+            self.authenticated_peers.push((peer, src));
         }
     }
 }

@@ -293,6 +293,9 @@ pub struct MagicSock {
     /// trust extension: with the flag clear — the default, and the overwhelmingly common case — that
     /// path does not take the `paths` lock at all and is byte-for-byte what it was.
     silent_disco: AtomicBool,
+    /// Fast-path flag indicating at least one peer has an unconfirmed `pending_udp_rx` entry, so
+    /// post-AEAD confirmation skips locking `self.paths` in steady state.
+    has_pending_udp_rx: AtomicBool,
     /// Whether control has told this node that its network tolerates nothing but TCP on port 443
     /// (the `only-tcp-443` node attribute on the **self** node, Go magicsock's `Conn.onlyTCP443`).
     ///
@@ -519,6 +522,7 @@ impl MagicSock {
             interface_addrs: Arc::new(crate::local_addrs::system_interface_addrs),
             symmetric_nat: AtomicBool::new(false),
             silent_disco: AtomicBool::new(false),
+            has_pending_udp_rx: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
             path_confirmed_notify: Arc::new(Notify::new()),
@@ -726,10 +730,8 @@ impl MagicSock {
             if let Some(pp) = paths.get_mut(peer) {
                 pp.set_candidate_local_ip(addr, None);
             }
-            for pp in paths.values_mut() {
-                if pp.inactive_disco() == Some(*peer) {
-                    pp.set_candidate_local_ip(addr, None);
-                }
+            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                pp.set_candidate_local_ip(addr, None);
             }
         }
         Ok(sent)
@@ -966,6 +968,7 @@ impl MagicSock {
             for peer in paths.values_mut() {
                 peer.invalidate_best();
             }
+            self.has_pending_udp_rx.store(false, Ordering::Release);
         }
         lock(&self.stun_in_flight).clear();
         lock(&self.relay_paths).clear_on_rebind();
@@ -1530,6 +1533,9 @@ impl MagicSock {
         for pp in paths.values_mut() {
             pp.set_heartbeat_disabled(silent);
         }
+        if !silent {
+            self.has_pending_udp_rx.store(false, Ordering::Release);
+        }
     }
 
     /// Whether control's `silent-disco` heartbeat suppression is currently active.
@@ -1538,15 +1544,23 @@ impl MagicSock {
         self.silent_disco.load(Ordering::Relaxed)
     }
 
-    /// Confirm a previously recorded pending UDP receive after WireGuard AEAD verifies (`Dual 2A H-02`).
-    pub fn confirm_authenticated_udp_rx(&self, peer: &DiscoPublicKey) {
-        if !self.silent_disco.load(Ordering::Relaxed) || self.only_tcp_443() {
+    /// Confirm a previously recorded pending UDP receive after WireGuard AEAD verifies a direct
+    /// UDP packet from `confirmed_src` (`Dual 2A H-02`, `post-b9dc61e`).
+    pub fn confirm_authenticated_udp_rx(&self, peer: &DiscoPublicKey, confirmed_src: SocketAddr) {
+        if !self.silent_disco.load(Ordering::Relaxed)
+            || self.only_tcp_443()
+            || !self.has_pending_udp_rx.load(Ordering::Acquire)
+        {
             return;
         }
+        let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Instant::now();
         let mut paths = lock(&self.paths);
-        if let Some(pp) = paths.get_mut(peer) {
-            pp.confirm_pending_udp_rx(now);
+        if let Some(pp) = paths.get_mut(peer)
+            && pp.confirm_pending_udp_rx(confirmed_src, now)
+            && !paths.values().any(PeerPaths::has_pending_udp_rx)
+        {
+            self.has_pending_udp_rx.store(false, Ordering::Release);
         }
     }
 
@@ -1559,10 +1573,10 @@ impl MagicSock {
     /// endpoint is created and on every later netmap.
     fn peer_paths_entry<'a>(
         &self,
-        paths: &'a mut HashMap<DiscoPublicKey, PeerPaths>,
+        paths: &'a mut PathTable,
         peer: DiscoPublicKey,
     ) -> &'a mut PeerPaths {
-        let pp = paths.entry(peer).or_default();
+        let pp = paths.entry_or_insert_with(peer, PeerPaths::default);
         pp.set_heartbeat_disabled(self.silent_disco.load(Ordering::Relaxed));
         pp
     }
@@ -1615,23 +1629,39 @@ impl MagicSock {
         // Inserting every filtered `ep` into the reverse map unconditionally (the old behavior) let an authenticated peer flood fresh
         // over-cap addresses that the path set dropped yet the reverse map retained forever — an
         // unbounded per-peer attribution-map leak. Keeping the two in lockstep bounds both.
-        let (
-            crate::path::LearnedCandidates { accepted, evicted },
-            live_other_claims,
-            other_holders,
-        ) = {
+        let (crate::path::LearnedCandidates { accepted, evicted }, netmap_other_claims) = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
                 .add_inbound_ping_candidates_at(eps, now);
+            let netmap_claims: std::collections::HashSet<SocketAddr> = learned
+                .accepted
+                .iter()
+                .copied()
+                .filter(|ep| paths.has_other_netmap_owner(ep, &peer))
+                .collect();
+            (learned, netmap_claims)
+        };
+        let a2d_other_owners: Vec<(SocketAddr, DiscoPublicKey)> = {
+            let a2d = lock(&self.addr_to_disco);
+            accepted
+                .iter()
+                .filter_map(|&ep| a2d.get(&ep).filter(|&&o| o != peer).map(|&o| (ep, o)))
+                .collect()
+        };
+        let (mut live_other_claims, other_holders) = if a2d_other_owners.is_empty() {
+            (
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            )
+        } else {
+            let now = Instant::now();
+            let paths = lock(&self.paths);
             let mut other_claims = std::collections::HashSet::new();
             let mut holders = std::collections::HashSet::new();
-            for &ep in &learned.accepted {
-                for (&other, pp) in paths.iter() {
-                    if other == peer {
-                        continue;
-                    }
+            for (ep, other) in a2d_other_owners {
+                if let Some(pp) = paths.get(&other) {
                     if pp.has_verified_best_addr(ep, now) || pp.has_verified_or_netmap_candidate(ep)
                     {
                         other_claims.insert(ep);
@@ -1641,8 +1671,9 @@ impl MagicSock {
                     }
                 }
             }
-            (learned, other_claims, holders)
+            (other_claims, holders)
         };
+        live_other_claims.extend(netmap_other_claims);
 
         tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
         self.record_path_cofactor(peer);
@@ -1805,7 +1836,7 @@ impl MagicSock {
         }
 
         let _owners = lock(&self.endpoint_owners);
-        let (removed, inserted_path) = {
+        let (removed, inserted_path, netmap_other_claims) = {
             let mut paths = lock(&self.paths);
             let removed = if eps.is_empty() && !paths.contains_key(&peer) {
                 Vec::new()
@@ -1813,8 +1844,14 @@ impl MagicSock {
                 self.peer_paths_entry(&mut paths, peer)
                     .reconcile_netmap_candidates(eps.iter().copied())
             };
+            paths.sync_netmap_owners(peer, &eps, &removed);
+            let netmap_claims: std::collections::HashSet<SocketAddr> = eps
+                .iter()
+                .copied()
+                .filter(|ep| paths.has_other_netmap_owner(ep, &peer))
+                .collect();
             let inserted = paths.contains_key(&peer);
-            (removed, inserted)
+            (removed, inserted, netmap_claims)
         };
         let a2d_other_owners: Vec<(SocketAddr, DiscoPublicKey)> = {
             let a2d = lock(&self.addr_to_disco);
@@ -1822,7 +1859,7 @@ impl MagicSock {
                 .filter_map(|&ep| a2d.get(&ep).filter(|&&o| o != peer).map(|&o| (ep, o)))
                 .collect()
         };
-        let live_other_claims = if a2d_other_owners.is_empty() {
+        let mut live_other_claims = if a2d_other_owners.is_empty() {
             std::collections::HashSet::new()
         } else {
             let now = Instant::now();
@@ -1840,6 +1877,7 @@ impl MagicSock {
                 })
                 .collect()
         };
+        live_other_claims.extend(netmap_other_claims);
         if inserted_path || eps.is_empty() {
             self.record_path_cofactor(peer);
         }
@@ -1856,6 +1894,13 @@ impl MagicSock {
                             %peer,
                             existing = %existing,
                             "refusing unconfirmed netmap endpoint hijack of address owned by another live peer"
+                        );
+                    }
+                    None if live_other_claims.contains(ep) => {
+                        tracing::debug!(
+                            %ep,
+                            %peer,
+                            "refusing unconfirmed netmap endpoint claim on address owned by another live peer"
                         );
                     }
                     _ => {

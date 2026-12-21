@@ -37,12 +37,7 @@ fn stun_src_stripe(ip: IpAddr, hasher_state: &RandomState) -> usize {
     (hasher.finish() as usize) & (STUN_STRIPE_COUNT - 1)
 }
 
-fn refill_and_take_mt(
-    entry: &mut (u64, Instant),
-    burst_mt: u64,
-    refill_per_sec: u64,
-    now: Instant,
-) -> bool {
+fn refill_bucket_mt(entry: &mut (u64, Instant), burst_mt: u64, refill_per_sec: u64, now: Instant) {
     let raw_ms = now.saturating_duration_since(entry.1).as_millis();
     let elapsed_ms = raw_ms.min(60_000) as u64;
     if elapsed_ms > 0 {
@@ -54,10 +49,25 @@ fn refill_and_take_mt(
             entry.1 += Duration::from_millis(elapsed_ms);
         }
     }
-    if entry.0 < 1_000 {
+}
+
+fn try_take_pair_mt(
+    src_entry: &mut (u64, Instant),
+    global_entry: &mut (u64, Instant),
+    now: Instant,
+) -> bool {
+    refill_bucket_mt(src_entry, STUN_SRC_BURST_MT, STUN_SRC_REFILL_PER_SEC, now);
+    refill_bucket_mt(
+        global_entry,
+        STUN_GLOBAL_BURST_MT,
+        STUN_GLOBAL_REFILL_PER_SEC,
+        now,
+    );
+    if src_entry.0 < 1_000 || global_entry.0 < 1_000 {
         return false;
     }
-    entry.0 -= 1_000;
+    src_entry.0 -= 1_000;
+    global_entry.0 -= 1_000;
     true
 }
 
@@ -117,28 +127,23 @@ pub(crate) async fn run_stun_loop(sock: UdpSocket, mut shutdown_rx: watch::Recei
             }
         };
 
-        if peer.port() == 0 || len > MAX_STUN_REQ_BYTES {
+        let canon = peer.ip().to_canonical();
+        if peer.port() == 0
+            || canon.is_unspecified()
+            || canon.is_multicast()
+            || matches!(canon, IpAddr::V4(v4) if v4.is_broadcast())
+            || !(20..=MAX_STUN_REQ_BYTES).contains(&len)
+        {
             continue;
         }
-        let now = Instant::now();
-        let stripe = stun_src_stripe(peer.ip(), &hasher_state);
-        if !refill_and_take_mt(
-            &mut src_buckets[stripe],
-            STUN_SRC_BURST_MT,
-            STUN_SRC_REFILL_PER_SEC,
-            now,
-        ) || !refill_and_take_mt(
-            &mut global_bucket,
-            STUN_GLOBAL_BURST_MT,
-            STUN_GLOBAL_REFILL_PER_SEC,
-            now,
-        ) {
-            continue;
-        }
-
         let Some(tx_id) = parse_binding_request(&buf[..len]) else {
             continue;
         };
+        let now = Instant::now();
+        let stripe = stun_src_stripe(canon, &hasher_state);
+        if !try_take_pair_mt(&mut src_buckets[stripe], &mut global_bucket, now) {
+            continue;
+        }
 
         let resp = encode_binding_response(tx_id, peer);
         if let Err(err) = sock.send_to(resp.as_bytes(), peer).await {

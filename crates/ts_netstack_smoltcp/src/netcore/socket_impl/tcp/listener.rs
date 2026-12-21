@@ -432,7 +432,7 @@ impl Netstack {
                 continue;
             }
             let sock = self.socket_set.get::<tcp::Socket>(h.slot);
-            if sock.state() == tcp::State::Closed && !sock.can_recv() {
+            if sock.state() == tcp::State::Closed {
                 stale_accept.push(h);
             } else if let Some(l) = self.tcp_listeners.get_mut(&handle) {
                 l.accept_queue.push_back(h);
@@ -1081,16 +1081,8 @@ mod tests {
                 .try_send(packet(TcpControl::Rst, 107, Some(c.ack), &[]))
                 .unwrap();
             c.stack.poll_device_io(Instant::ZERO, &mut c.dev);
-            assert_eq!(
-                c.stack.socket_set.get::<tcp::Socket>(c.handle.slot).state(),
-                tcp::State::Closed
-            );
-            assert!(
-                c.stack
-                    .socket_set
-                    .get::<tcp::Socket>(c.handle.slot)
-                    .can_recv()
-            );
+            // `prune_reset_half_open` now reclaims Closed unaccepted sockets even when unread
+            // buffered data remains, and `poll_device_io` runs `drain_tcp_closes` synchronously.
             c.assert_reclaimed();
         }
     }

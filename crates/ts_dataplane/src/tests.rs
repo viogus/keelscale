@@ -1796,7 +1796,7 @@ fn session_establishment_advertises_our_disco_key_to_the_peer() {
     // B attributes A's tailnet address to the WireGuard peer that carries it, as the runtime's
     // source filter does — without that, B drops the advertisement before parsing it.
     let mut src_filter = ts_bart::Table::default();
-    src_filter.insert(ipnet::IpNet::from(a_addr), peer);
+    src_filter.insert(ipnet::IpNet::from(a_addr), Some(peer));
     b.src_filter_in = Arc::new(src_filter);
 
     // Drive the handshake. Only the initiation is kicked off directly (the dataplane starts one
@@ -1892,7 +1892,7 @@ fn the_advertisement_leads_the_traffic_released_by_the_same_establishment() {
     )));
 
     let mut src_filter = ts_bart::Table::default();
-    src_filter.insert(ipnet::IpNet::from(a_addr), peer);
+    src_filter.insert(ipnet::IpNet::from(a_addr), Some(peer));
     b.src_filter_in = Arc::new(src_filter);
     // Both A and B have moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
     a.set_packet_filter(Arc::new(DenyAll));
@@ -2185,7 +2185,7 @@ fn host_written_tsmp_is_dropped_while_our_own_advertisement_still_goes_out() {
     // B attributes A's tailnet address to the wireguard peer that carries it, as the runtime's
     // source filter does.
     let mut src_filter = ts_bart::Table::default();
-    src_filter.insert(ipnet::IpNet::from(a_addr), peer);
+    src_filter.insert(ipnet::IpNet::from(a_addr), Some(peer));
     b.src_filter_in = Arc::new(src_filter);
     // Both A and B have moved past pre-Netmap DropAllFilter lockdown into a post-Netmap empty ACL (`DenyAll`).
     a.set_packet_filter(Arc::new(DenyAll));
@@ -3538,7 +3538,7 @@ fn a_refused_dial_is_answered_over_the_wire_and_understood() {
         // Each side attributes the other's tailnet address to the WireGuard peer carrying it,
         // as the runtime's source filter does.
         let mut src_filter = ts_bart::Table::default();
-        src_filter.insert(ipnet::IpNet::from(remote), peer);
+        src_filter.insert(ipnet::IpNet::from(remote), Some(peer));
         dp.src_filter_in = Arc::new(src_filter);
     }
 
@@ -3755,7 +3755,7 @@ fn process_inbound_reports_handshake_response_even_with_empty_ur_out() {
     let mut b_src = ts_bart::Table::default();
     b_src.insert(
         ipnet::IpNet::from(std::net::IpAddr::V4(IPV4_FIXTURE_SRC)),
-        peer_a,
+        Some(peer_a),
     );
     b.src_filter_in = Arc::new(b_src);
 

@@ -5,6 +5,8 @@ use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
 
 use super::*;
 
+type LastActivity = (DiscoPublicKey, SocketAddr, Option<IpAddr>, Instant);
+
 impl MagicSock {
     /// Send a WireGuard datagram to a peer over its confirmed direct path, else over a confirmed
     /// **peer-relay** path.
@@ -146,20 +148,16 @@ impl MagicSock {
                             if let Some(pp) = paths.get_mut(peer) {
                                 pp.set_candidate_local_ip(addr, None);
                             }
-                            for pp in paths.values_mut() {
-                                if pp.inactive_disco() == Some(*peer) {
-                                    pp.set_candidate_local_ip(addr, None);
-                                }
+                            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                                pp.set_candidate_local_ip(addr, None);
                             }
                         }
                         if gso_disabled {
                             if let Some(pp) = paths.get_mut(peer) {
                                 pp.set_candidate_gso_disabled(addr, true);
                             }
-                            for pp in paths.values_mut() {
-                                if pp.inactive_disco() == Some(*peer) {
-                                    pp.set_candidate_gso_disabled(addr, true);
-                                }
+                            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                                pp.set_candidate_gso_disabled(addr, true);
                             }
                         }
                     }
@@ -215,7 +213,9 @@ impl MagicSock {
             }
             self.fill_receive(&mut state).await?;
             if let Some(datagram) = state.pending.pop_front()
-                && let Some(data) = self.demux_datagram(datagram).await?
+                && let Some(data) = self
+                    .demux_datagram_with_activity(datagram, Some(&mut state.last_activity))
+                    .await?
             {
                 return Ok(Some(data));
             }
@@ -302,8 +302,15 @@ impl MagicSock {
                         continue;
                     };
 
-                    if looks_like_wireguard_datagram(bytes) {
+                    let bytes_len = bytes.len();
+                    let is_wg = looks_like_wireguard_datagram(bytes);
+                    if is_wg {
                         let canonical_rx_ip = dgram.local_ip.as_ref().map(IpAddr::to_canonical);
+                        if self.silent_disco.load(Ordering::Relaxed) {
+                            dgram
+                                .data
+                                .set_direct_udp_src(Some(canonical_socket_addr(from)));
+                        }
                         let activity = (from_disco, from, canonical_rx_ip);
                         if deferred_activity != Some(activity)
                             && let Some((prev_peer, prev_from, prev_ip)) =
@@ -319,7 +326,7 @@ impl MagicSock {
                     }
 
                     udp_pkts += 1;
-                    udp_bytes += bytes.len() as i64;
+                    udp_bytes += bytes_len as i64;
                     out.push(ReceivedData {
                         from_disco,
                         from_addr: from,
@@ -602,12 +609,23 @@ impl MagicSock {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn demux_datagram(
         &self,
         datagram: crate::receive_batch::Datagram,
     ) -> Result<Option<ReceivedData>, Error> {
         let mut last_peer = None;
-        self.demux_datagram_inner(datagram, &mut last_peer, None)
+        self.demux_datagram_inner(datagram, &mut last_peer, None, None)
+            .await
+    }
+
+    pub(super) async fn demux_datagram_with_activity(
+        &self,
+        datagram: crate::receive_batch::Datagram,
+        last_activity: Option<&mut Option<LastActivity>>,
+    ) -> Result<Option<ReceivedData>, Error> {
+        let mut last_peer = None;
+        self.demux_datagram_inner(datagram, &mut last_peer, None, last_activity)
             .await
     }
 
@@ -621,6 +639,7 @@ impl MagicSock {
                 datagram,
                 &mut cache.last_peer,
                 Some(&mut cache.deferred_activity),
+                None,
             )
             .await;
         (res, cache)
@@ -635,6 +654,7 @@ impl MagicSock {
         }: crate::receive_batch::Datagram,
         last_peer: &mut Option<(SocketAddr, DiscoPublicKey)>,
         deferred_activity: Option<&mut Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>>,
+        last_activity: Option<&mut Option<LastActivity>>,
     ) -> Result<Option<ReceivedData>, Error> {
         buf.truncate(RECV_BUF);
         let datagram = &mut buf[..];
@@ -730,7 +750,9 @@ impl MagicSock {
             // alive, and with the heartbeat suppressed it is the only such evidence there is.
             // Gate on exact WireGuard packet framing and canonical `local_ip` match so
             // short/malformed UDP datagrams and wrong-WAN packets cannot pin a dead path.
-            if looks_like_wireguard_datagram(datagram) {
+            let datagram_len = datagram.len();
+            let is_wg = looks_like_wireguard_datagram(datagram);
+            if is_wg {
                 let canonical_rx_ip = local_ip.as_ref().map(IpAddr::to_canonical);
                 let activity = (from_disco, from, canonical_rx_ip);
                 match deferred_activity {
@@ -744,18 +766,30 @@ impl MagicSock {
                         }
                     }
                     None => {
-                        self.record_pending_udp_rx_with_local_ip(
-                            &from_disco,
-                            from,
-                            canonical_rx_ip,
-                        );
+                        if let Some(la) = last_activity {
+                            self.record_pending_udp_rx_throttled(
+                                la,
+                                &from_disco,
+                                from,
+                                canonical_rx_ip,
+                            );
+                        } else {
+                            self.record_pending_udp_rx_with_local_ip(
+                                &from_disco,
+                                from,
+                                canonical_rx_ip,
+                            );
+                        }
                     }
                 }
             }
 
+            if self.silent_disco.load(Ordering::Relaxed) && is_wg {
+                buf.set_direct_udp_src(Some(canonical_socket_addr(from)));
+            }
             let m = crate::metrics::metrics();
             m.recv_data_udp.inc();
-            m.recv_data_bytes_udp.add(datagram.len() as i64);
+            m.recv_data_bytes_udp.add(datagram_len as i64);
 
             return Ok(Some(ReceivedData {
                 from_disco,

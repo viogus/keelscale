@@ -184,8 +184,9 @@ pub type OutboundActivityHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
 /// peers (captured before `ur_out` routing, so a missing or stalled DERP underlay does not mask it).
 pub type HandshakeResponseHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
 
-/// Callback invoked when unauthenticated-underlay (UDP) WireGuard packets authenticate via AEAD.
-pub type AuthenticatedUdpRxHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
+/// Callback invoked when unauthenticated-underlay (UDP) WireGuard packets authenticate via AEAD,
+/// carrying each `(PeerId, direct_udp_src)` pair.
+pub type AuthenticatedUdpRxHook = Arc<dyn Fn(&[(PeerId, std::net::SocketAddr)]) + Send + Sync>;
 
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {

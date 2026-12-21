@@ -67,7 +67,7 @@ pub use node::{
     ExitNodeSelector, Id as NodeId, Node, NodeCapMap, PeerChange, RESERVED_INFRA_V4,
     StableId as StableNodeId, TailnetAddress, UserProfile, is_forbidden_non_exit_prefix,
     is_reserved_infra_ip, is_tailscale_ip, is_valid_self_v4_prefix, is_valid_self_v6_prefix,
-    validate_service_name,
+    overlay_notch_out_prefixes, validate_service_name,
 };
 pub use service::{ServiceError, ServiceMode, resolve_service_listen};
 pub use ts_control_serde::{Endpoint, EndpointType, NODE_ATTR_SUGGEST_EXIT_NODE, UserId};

@@ -1776,8 +1776,8 @@ pub struct DataPlane {
     /// handshake initiations when direct UDP is stalled/flooded (`post-44e71b3`).
     pub fallback_ur_out: HashMap<PeerId, UnderlayTransportId>,
 
-    /// Inbound source filter.
-    pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
+    /// Inbound source filter (`None` marks notched-out CGNAT/ULA/forbidden/self prefixes).
+    pub src_filter_in: Arc<ts_bart::Table<Option<PeerId>>>,
     /// Outbound source filter (when `Some`, drops packets leaving local TUN/netstack
     /// whose source IP is not owned by this node, before `FlowCache` or `or_out`).
     pub src_filter_out: Option<Arc<ts_bart::Table<()>>>,
@@ -2065,7 +2065,7 @@ impl DataPlane {
         } else {
             authenticated_peers
                 .into_iter()
-                .map(|p| PeerId(p.0))
+                .map(|(p, src)| (PeerId(p.0), src))
                 .collect()
         };
 
@@ -2119,25 +2119,23 @@ impl DataPlane {
 
                     let mut cached_src: Option<(std::net::IpAddr, bool)> = None;
                     packets.retain(|packet| {
-                        let Some(src) = packet.get_src_addr() else {
-                            tracing::trace!("does not look like ip packet");
-                            return false;
-                        };
-                        if let Some((last_ip, last_ok)) = cached_src
-                            && last_ip == src
-                        {
-                            return last_ok;
-                        }
-                        let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
-                            *allowed_peer == PeerId(peer_id.0)
-                        } else {
-                            tracing::trace!(remote_ip = %src, "unknown peer address");
-                            false
-                        };
-                        cached_src = Some((src, verdict));
-                        tracing::trace!(?src, verdict);
-                        verdict
-                    });
+                    let Some(src) = packet.get_src_addr() else {
+                        tracing::trace!("does not look like ip packet");
+                        return false;
+                    };
+                    if let Some((last_ip, last_ok)) = cached_src
+                        && last_ip == src
+                    {
+                        return last_ok;
+                    }
+                    let verdict = self.src_filter_in.lookup(src) == Some(&Some(PeerId(peer_id.0)));
+                    if !verdict {
+                        tracing::trace!(remote_ip = %src, "source IP rejected by src_filter_in");
+                    }
+                    cached_src = Some((src, verdict));
+                    tracing::trace!(?src, verdict);
+                    verdict
+                });
                 }
 
                 let peer_id = PeerId(peer_id.0);
@@ -2410,9 +2408,10 @@ pub struct InboundResult {
     /// routing drops unroutable peers (so cold-start discovery can probe the initiator even with no
     /// reachable DERP, mirroring [`OutboundResult::active_peers`]). Empty on transport data.
     pub handshake_responded_peers: Vec<PeerId>,
-    /// Peers for which at least one unauthenticated-underlay (UDP) WireGuard packet verified AEAD
-    /// in this batch (used to confirm silent-disco path trust post-AEAD).
-    pub authenticated_udp_peers: Vec<PeerId>,
+    /// Peers and verified direct-UDP source addresses for which at least one
+    /// unauthenticated-underlay (UDP) WireGuard packet verified AEAD in this batch (used to
+    /// confirm silent-disco path trust post-AEAD).
+    pub authenticated_udp_peers: Vec<(PeerId, core::net::SocketAddr)>,
 }
 
 /// The result of processing an event.

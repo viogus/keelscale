@@ -68,7 +68,7 @@ pub struct RouteUpdater {
     last_fallback_underlay: HashMap<PeerId, UnderlayTransportId>,
     /// Sorted outbound overlay route entries last published (`[M-07]`), so periodic recomputes
     /// republish if overlay routes changed even when `underlay_out` stayed identical.
-    last_overlay_routes: Vec<(ipnet::IpNet, PeerId)>,
+    last_overlay_routes: Vec<(ipnet::IpNet, Option<PeerId>)>,
     /// The stable id of the exit node we last published via [`ActiveExitNode`], so an unchanged
     /// recompute doesn't republish it. `None` means we last published "no exit node".
     last_exit_node_id: Option<ts_control::StableNodeId>,
@@ -252,7 +252,21 @@ impl RouteUpdater {
             .as_ref()
             .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         let mut overlay_out = ts_bart::Table::default();
-        let mut overlay_entries: Vec<(ipnet::IpNet, PeerId)> = Vec::new();
+        let mut overlay_entries: Vec<(ipnet::IpNet, Option<PeerId>)> = Vec::new();
+        let local_ipv6_exit_approved = self.last_self_node.as_ref().is_some_and(|n| {
+            n.advertises_exit_v6()
+                && is_locally_advertised_exit(
+                    &ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
+                    &self.env.forward_routes_rx.borrow(),
+                )
+        });
+        let allow_v6_notch = self.env.enable_ipv6 || local_ipv6_exit_approved;
+        if !self_expired_or_unsigned {
+            for pfx in ts_control::overlay_notch_out_prefixes(allow_v6_notch) {
+                overlay_out.insert(pfx, OutboundRouteAction::Drop);
+                overlay_entries.push((pfx, None));
+            }
+        }
         let mut derp_underlay = HashMap::default();
         let local_tn = state.peers.local_tailnet();
         let owned_peers: Vec<(&PeerId, &ts_control::Node)> = if self_expired_or_unsigned {
@@ -355,15 +369,9 @@ impl RouteUpdater {
             // here without changing it there. Both read the live `accept_routes` cell, so a runtime
             // `set_accept_routes` toggle re-filters both on the next recompute (driven by the
             // `RepublishState` kick), keeping them coupled.
-            let local_ipv6_exit_approved = self.last_self_node.as_ref().is_some_and(|n| {
-                n.advertises_exit_v6()
-                    && is_locally_advertised_exit(
-                        &ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
-                        &self.env.forward_routes_rx.borrow(),
-                    )
-            });
+            let local_ipv6_exit_approved_peer = local_ipv6_exit_approved;
             for route in peer.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                let allow_reject_v6_host = local_ipv6_exit_approved
+                let allow_reject_v6_host = local_ipv6_exit_approved_peer
                     && matches!(route, ipnet::IpNet::V6(v6) if v6.prefix_len() == 128 && peer.is_self_address(route));
                 if !self.env.enable_ipv6
                     && matches!(route, ipnet::IpNet::V6(_))
@@ -388,7 +396,10 @@ impl RouteUpdater {
                     continue;
                 }
                 if is_host_prefix {
-                    let addr_owner = state.peers.has(&route.addr());
+                    let addr_owner = state
+                        .peers
+                        .has(&route.addr())
+                        .filter(|o| state.peers.is_tunnel_peer_owner(*o));
                     if addr_owner.is_some_and(|owner| owner != **id) {
                         continue;
                     }
@@ -401,7 +412,11 @@ impl RouteUpdater {
                         continue;
                     }
                 } else if peer.is_self_address(route)
-                    && state.peers.has(&route.addr()) != Some(**id)
+                    && state
+                        .peers
+                        .has(&route.addr())
+                        .filter(|o| state.peers.is_tunnel_peer_owner(*o))
+                        != Some(**id)
                 {
                     continue;
                 }
@@ -409,7 +424,7 @@ impl RouteUpdater {
                     exit_node_satisfied = true;
                 }
                 overlay_out.insert(*route, OutboundRouteAction::Wireguard(**id));
-                overlay_entries.push((*route, **id));
+                overlay_entries.push((*route, Some(**id)));
             }
 
             // The relay region for this peer. Prefer the netmap's home region; when control carried
@@ -489,6 +504,36 @@ impl RouteUpdater {
             }
         }
 
+        if !self_expired_or_unsigned && let Some(me) = self.last_self_node.as_deref() {
+            let mut notch_self = |pfx: ipnet::IpNet| {
+                if !allow_v6_notch && matches!(pfx, ipnet::IpNet::V6(_)) {
+                    return;
+                }
+                overlay_out.insert(pfx, OutboundRouteAction::Drop);
+                overlay_entries.push((pfx, None));
+            };
+            for &addr_net in &me.addresses {
+                if !addr_net.addr().is_unspecified() {
+                    notch_self(addr_net.trunc());
+                }
+            }
+            if me.tailnet_address.ipv4.prefix_len() == 32
+                && !me.tailnet_address.ipv4.addr().is_unspecified()
+            {
+                notch_self(ipnet::IpNet::V4(me.tailnet_address.ipv4));
+            }
+            if me.tailnet_address.ipv6.prefix_len() == 128
+                && !me.tailnet_address.ipv6.addr().is_unspecified()
+            {
+                notch_self(ipnet::IpNet::V6(me.tailnet_address.ipv6));
+            }
+            for vip in me.service_addresses() {
+                if !vip.is_unspecified() {
+                    notch_self(ipnet::IpNet::from(vip));
+                }
+            }
+        }
+
         // Republish the active exit node for the MagicDNS responder's DoH delegation. Only an exit
         // node that was actually satisfied (matched a peer advertising a default route) is eligible;
         // a stale/typo'd selector publishes `None` so recursion stays local (fail-closed, no leak).
@@ -545,8 +590,9 @@ impl RouteUpdater {
                 }
                 ipnet::IpNet::V6(v6) => v6.network().octets(),
             };
-            (v6, pfx.prefix_len(), octs, id.0)
+            (v6, pfx.prefix_len(), octs, id.map(|p| p.0))
         });
+        overlay_entries.dedup();
         if !force
             && underlay_out == self.last_underlay
             && fallback_underlay_out == self.last_fallback_underlay

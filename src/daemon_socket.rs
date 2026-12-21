@@ -163,7 +163,7 @@ pub(crate) fn acquire_socket_lock(socket_path: &Path) -> Result<DaemonSocketLock
     let lock_path = parent.join(&lock_name);
     let c_lock = CString::new(lock_name.as_bytes())
         .map_err(|_| format!("invalid socket lock name {}", lock_path.display()))?;
-    let dir_fd = crate::state::open_verified_private_dir_fd(parent, false, 0o022)?;
+    let dir_fd = crate::state::open_verified_private_dir_fd(parent, false, true)?;
     // SAFETY: `dir_fd` is a valid directory fd and `c_lock` is a valid NUL-terminated component.
     let raw_fd = unsafe {
         libc::openat(

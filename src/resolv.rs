@@ -588,7 +588,7 @@ fn unlink_stale_trusted_backup(backup_path: &Path) {
     let Ok(c_name) = CString::new(file_name.as_bytes()) else {
         return;
     };
-    let Ok(dir_fd) = crate::state::open_verified_private_dir_fd(parent, false, 0o022) else {
+    let Ok(dir_fd) = crate::state::open_verified_private_dir_fd(parent, false, true) else {
         return;
     };
     // SAFETY: `libc::stat` is POD and zero-initialized before `fstatat(2)`.
@@ -689,27 +689,47 @@ fn validated_symlink_backup_target(link: &Path) -> io::Result<String> {
     Ok(s)
 }
 
+fn random_u64_csprng() -> io::Result<u64> {
+    let mut rand_bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
+        .map_err(|_| io::Error::other("CSPRNG failure generating temp file suffix"))?;
+    Ok(u64::from_le_bytes(rand_bytes))
+}
+
 fn replace_symlink_with_atomic_file(target: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Write as _;
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("resolv"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = target.with_file_name(tmp_name);
-
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true).mode(mode);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    let mut file = opts.open(&tmp_path)?;
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("resolv");
+    let mut last_err = None;
+    let mut file = None;
+    let mut tmp_path = PathBuf::new();
+    for _ in 0..8 {
+        let rand_u64 = random_u64_csprng()?;
+        tmp_path = target.with_file_name(format!(
+            ".{base}.tmp.{}.{seq}.{rand_u64:016x}",
+            std::process::id()
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true).mode(mode);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        match opts.open(&tmp_path) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = file.ok_or_else(|| {
+        last_err.unwrap_or_else(|| io::Error::other("failed creating unique temp file"))
+    })?;
 
     let res = (|| -> io::Result<()> {
         file.write_all(contents)?;
@@ -732,17 +752,30 @@ fn replace_symlink_with_atomic_file(target: &Path, contents: &[u8], mode: u32) -
 fn restore_symlink_atomic(target: &Path, link_target: &Path) -> io::Result<()> {
     static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.link.tmp.{}.{}",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("resolv"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = target.with_file_name(tmp_name);
-    std::os::unix::fs::symlink(link_target, &tmp_path)?;
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("resolv");
+    let mut last_err = None;
+    let mut tmp_path = None;
+    for _ in 0..8 {
+        let rand_u64 = random_u64_csprng()?;
+        let candidate = target.with_file_name(format!(
+            ".{base}.link.tmp.{}.{seq}.{rand_u64:016x}",
+            std::process::id()
+        ));
+        match std::os::unix::fs::symlink(link_target, &candidate) {
+            Ok(()) => {
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp_path = tmp_path.ok_or_else(|| {
+        last_err.unwrap_or_else(|| io::Error::other("failed creating unique temp symlink"))
+    })?;
     if let Err(err) = fs::rename(&tmp_path, target) {
         drop(fs::remove_file(&tmp_path));
         return Err(err);

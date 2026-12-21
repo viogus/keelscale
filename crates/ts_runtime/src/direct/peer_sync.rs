@@ -13,7 +13,7 @@ pub(super) fn verify_binding(
         let db = poisoned_read(peer_db);
         db.as_ref().and_then(|db| {
             let (peer, node, matched) = db.peer_by_known_disco_key(disco)?;
-            if node.expired || node.unsigned_peer_api_only || !db.is_node_owner(peer) {
+            if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(peer) {
                 return None;
             }
             Some((peer, node.node_key, matched, db.is_unverified_tsmp(peer)))
@@ -336,6 +336,40 @@ pub(super) async fn reconcile_peer_db_to_sock(
         }
     }
 
+    let mut transferred = HashSet::new();
+    if let Some(prev) = previous {
+        for (peer_id, node) in current.peers() {
+            if node.expired
+                || node.unsigned_peer_api_only
+                || !current.is_tunnel_peer_owner(*peer_id)
+            {
+                continue;
+            }
+            let Some(disco) = node.disco_key else {
+                continue;
+            };
+            let prev_owner = prev
+                .get(&disco)
+                .filter(|(oid, _)| prev.is_tunnel_peer_owner(*oid))
+                .map(|(oid, _)| oid);
+            if prev_owner.is_some_and(|oid| oid != *peer_id) {
+                transferred.insert(disco);
+            }
+        }
+        if !transferred.is_empty() {
+            let keep: HashSet<DiscoPublicKey> = prev
+                .peers()
+                .iter()
+                .filter(|(oid, n)| {
+                    !n.expired && !n.unsigned_peer_api_only && prev.is_tunnel_peer_owner(**oid)
+                })
+                .filter_map(|(_, n)| n.disco_key)
+                .filter(|dk| !transferred.contains(dk))
+                .collect();
+            sock.retain_peers(&keep);
+        }
+    }
+
     let mut live = HashSet::new();
     for (peer_id, node) in current.peers() {
         if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
@@ -346,14 +380,15 @@ pub(super) async fn reconcile_peer_db_to_sock(
         };
         live.insert(disco);
         let cur_inact = current.inactive_disco_key(*peer_id);
-        let unchanged = previous.is_some_and(|prev| {
-            prev.is_tunnel_peer_owner(*peer_id)
-                && prev.get(peer_id).is_some_and(|(_, old)| {
-                    old.disco_key == Some(disco)
-                        && old.underlay_addresses == node.underlay_addresses
-                })
-                && prev.inactive_disco_key(*peer_id) == cur_inact
-        });
+        let unchanged = !transferred.contains(&disco)
+            && previous.is_some_and(|prev| {
+                prev.is_tunnel_peer_owner(*peer_id)
+                    && prev.get(peer_id).is_some_and(|(_, old)| {
+                        old.disco_key == Some(disco)
+                            && old.underlay_addresses == node.underlay_addresses
+                    })
+                    && prev.inactive_disco_key(*peer_id) == cur_inact
+            });
         if !unchanged {
             sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied());
             sock.set_peer_inactive_disco(disco, cur_inact);

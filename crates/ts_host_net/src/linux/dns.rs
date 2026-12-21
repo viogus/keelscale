@@ -315,13 +315,13 @@ pub(crate) fn sanitize_systemd_resolved_dns(dns: &HostDns, has_other_cgnat: bool
         match_domains: dns
             .match_domains
             .iter()
-            .filter(|d| !crate::is_cgnat_rev_arpa_domain(d))
+            .filter(|d| !crate::is_cgnat_overlapping_rev_arpa_domain(d))
             .cloned()
             .collect(),
         route_only_domains: dns
             .route_only_domains
             .iter()
-            .filter(|d| !crate::is_cgnat_rev_arpa_domain(d))
+            .filter(|d| !crate::is_cgnat_overlapping_rev_arpa_domain(d))
             .cloned()
             .collect(),
         exit_global_dns: dns.exit_global_dns,
@@ -412,8 +412,10 @@ pub(crate) fn render_dnsmasq_split_dns_conf(
     for dom in &domains {
         // `rev-server=100.64.0.0/10,<ns>` covers all 64 CGNAT /16 reverse zones when safe; when
         // another interface already uses 100.64.0.0/10 (`include_cgnat_rev == false`), suppress
-        // control-pushed CGNAT reverse zones too so they cannot bypass the interface guard.
-        if crate::is_cgnat_rev_arpa_domain(dom) {
+        // control-pushed CGNAT reverse zones and the covering `100.in-addr.arpa` apex too.
+        if crate::is_cgnat_rev_arpa_domain(dom)
+            || (!include_cgnat_rev && crate::is_cgnat_overlapping_rev_arpa_domain(dom))
+        {
             continue;
         }
         for ns in &dns.nameservers {
@@ -459,7 +461,17 @@ fn write_atomic_0644_nofollow(target: &Path, contents: &[u8]) -> std::io::Result
         .and_then(|n| n.to_str())
         .unwrap_or("keelscale.conf");
     // Leading dot keeps dnsmasq (`--conf-dir` skips dotfiles) from loading partial temp files.
-    let tmp_path = target.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    let mut rand_bytes = [0u8; 8];
+    let rand_u64 = {
+        use std::io::Read as _;
+        let mut urandom = std::fs::File::open("/dev/urandom")?;
+        urandom.read_exact(&mut rand_bytes)?;
+        u64::from_le_bytes(rand_bytes)
+    };
+    let tmp_path = target.with_file_name(format!(
+        ".{fname}.tmp.{}.{seq}.{rand_u64:016x}",
+        std::process::id()
+    ));
 
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);

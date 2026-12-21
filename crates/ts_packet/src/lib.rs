@@ -188,6 +188,9 @@ pub struct PacketMut {
     /// `[headroom..]` holds the active payload bytes.
     contents: BytesMut,
     headroom: usize,
+    /// Underlay source address when received as a naked direct-UDP datagram under `silent_disco`
+    /// (never set on Geneve peer-relay frames or DERP traffic). Discarded by [`Self::into_bytes_mut`].
+    direct_udp_src: Option<core::net::SocketAddr>,
 }
 
 impl PacketMut {
@@ -207,6 +210,7 @@ impl PacketMut {
         Self {
             contents: BytesMut::zeroed(size),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 
@@ -215,7 +219,11 @@ impl PacketMut {
     pub fn with_space(headroom: usize, len: usize, tailroom: usize) -> Self {
         let mut contents = BytesMut::with_capacity(headroom + len + tailroom);
         contents.resize(headroom + len, 0);
-        Self { contents, headroom }
+        Self {
+            contents,
+            headroom,
+            direct_udp_src: None,
+        }
     }
 
     /// Wraps an already-populated [`BytesMut`] with zero leading headroom.
@@ -223,6 +231,7 @@ impl PacketMut {
         Self {
             contents,
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 
@@ -238,7 +247,23 @@ impl PacketMut {
             "headroom {headroom} exceeds buffer len {}",
             contents.len()
         );
-        Self { contents, headroom }
+        Self {
+            contents,
+            headroom,
+            direct_udp_src: None,
+        }
+    }
+
+    /// Returns the direct-UDP source address tagged on inbound `silent_disco` packets, if any.
+    #[inline]
+    pub fn direct_udp_src(&self) -> Option<core::net::SocketAddr> {
+        self.direct_udp_src
+    }
+
+    /// Tags (or clears) the direct-UDP source address for inbound `silent_disco` confirmation.
+    #[inline]
+    pub fn set_direct_udp_src(&mut self, src: Option<core::net::SocketAddr>) {
+        self.direct_udp_src = src;
     }
 
     /// Returns the number of reserved leading headroom bytes currently available ahead of the
@@ -269,6 +294,7 @@ impl PacketMut {
         Self {
             contents: BytesMut::with_capacity(size),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 
@@ -509,6 +535,7 @@ impl PacketMut {
         Self {
             contents: self.contents.split_off(self.headroom + at),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 
@@ -543,6 +570,7 @@ impl PacketMut {
         Self {
             contents: self.contents.split_to(at),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 
@@ -679,6 +707,7 @@ impl From<&[u8]> for PacketMut {
         Self {
             contents: BytesMut::from(value),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 }
@@ -688,6 +717,7 @@ impl<const N: usize> From<&[u8; N]> for PacketMut {
         Self {
             contents: BytesMut::from(value.as_ref()),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 }
@@ -697,6 +727,7 @@ impl From<Vec<u8>> for PacketMut {
         Self {
             contents: BytesMut::from(value.as_slice()),
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 }
@@ -706,6 +737,7 @@ impl From<BytesMut> for PacketMut {
         Self {
             contents: value,
             headroom: 0,
+            direct_udp_src: None,
         }
     }
 }

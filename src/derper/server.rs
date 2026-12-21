@@ -328,13 +328,18 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
+        .map_err(|_| "OS CSPRNG unavailable for temp server key".to_string())?;
+    let nonce = u64::from_ne_bytes(rand_bytes);
     let tmp_name = format!(
-        ".{}.tmp.{}.{}",
+        ".{}.tmp.{}.{}.{:016x}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("derper.key"),
         std::process::id(),
-        seq
+        seq,
+        nonce
     );
     let tmp_path = path.with_file_name(tmp_name);
 

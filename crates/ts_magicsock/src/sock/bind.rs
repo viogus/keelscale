@@ -108,12 +108,14 @@ pub(super) async fn demux_receive_batch<
     .0
 }
 
-/// Per-peer path map paired with an O(1) `inactive_disco -> active_disco` reverse index so
-/// pre-AEAD UDP and DERP Disco checks never scan all peers under `self.paths`.
+/// Per-peer path map paired with O(1) `inactive_disco -> active_disco` and
+/// `netmap_addr -> active_discos` reverse indices so pre-AEAD UDP/DERP Disco checks and
+/// endpoint anti-squatting never scan all peers under `self.paths`.
 #[derive(Default)]
 pub(super) struct PathTable {
     by_active: HashMap<DiscoPublicKey, PeerPaths>,
     inactive_to_active: HashMap<DiscoPublicKey, DiscoPublicKey>,
+    netmap_owners: HashMap<SocketAddr, std::collections::HashSet<DiscoPublicKey>>,
 }
 
 impl core::ops::Deref for PathTable {
@@ -124,16 +126,48 @@ impl core::ops::Deref for PathTable {
     }
 }
 
-impl core::ops::DerefMut for PathTable {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.by_active
-    }
-}
-
 impl PathTable {
+    pub(super) fn get_mut(&mut self, key: &DiscoPublicKey) -> Option<&mut PeerPaths> {
+        self.by_active.get_mut(key)
+    }
+
+    pub(super) fn entry_or_insert_with(
+        &mut self,
+        key: DiscoPublicKey,
+        f: impl FnOnce() -> PeerPaths,
+    ) -> &mut PeerPaths {
+        self.by_active.entry(key).or_insert_with(f)
+    }
+
+    pub(super) fn iter_mut(
+        &mut self,
+    ) -> std::collections::hash_map::IterMut<'_, DiscoPublicKey, PeerPaths> {
+        self.by_active.iter_mut()
+    }
+
+    pub(super) fn values_mut(
+        &mut self,
+    ) -> std::collections::hash_map::ValuesMut<'_, DiscoPublicKey, PeerPaths> {
+        self.by_active.values_mut()
+    }
+
     pub(super) fn inactive_owner(&self, key: &DiscoPublicKey) -> Option<&PeerPaths> {
         let active = self.inactive_to_active.get(key)?;
         self.by_active.get(active)
+    }
+
+    pub(super) fn inactive_owner_key(&self, key: &DiscoPublicKey) -> Option<DiscoPublicKey> {
+        let &active = self.inactive_to_active.get(key)?;
+        self.by_active.contains_key(&active).then_some(active)
+    }
+
+    pub(super) fn inactive_owner_mut_with_key(
+        &mut self,
+        key: &DiscoPublicKey,
+    ) -> Option<(DiscoPublicKey, &mut PeerPaths)> {
+        let &active = self.inactive_to_active.get(key)?;
+        let pp = self.by_active.get_mut(&active)?;
+        Some((active, pp))
     }
 
     pub(super) fn contains_inactive(&self, key: &DiscoPublicKey) -> bool {
@@ -145,6 +179,9 @@ impl PathTable {
         active: DiscoPublicKey,
         inactive: Option<DiscoPublicKey>,
     ) {
+        if !self.by_active.contains_key(&active) {
+            return;
+        }
         if let Some(prev) = self
             .by_active
             .get(&active)
@@ -153,26 +190,89 @@ impl PathTable {
         {
             self.inactive_to_active.remove(&prev);
         }
+        if let Some(inact) = inactive
+            && let Some(prev_active) = self.inactive_to_active.insert(inact, active)
+            && prev_active != active
+            && let Some(prev_pp) = self.by_active.get_mut(&prev_active)
+            && prev_pp.inactive_disco() == Some(inact)
+        {
+            prev_pp.set_inactive_disco(None);
+        }
         if let Some(pp) = self.by_active.get_mut(&active) {
             pp.set_inactive_disco(inactive);
-            if let Some(inact) = inactive {
-                self.inactive_to_active.insert(inact, active);
+        }
+    }
+
+    pub(super) fn sync_netmap_owners(
+        &mut self,
+        active: DiscoPublicKey,
+        added: &[SocketAddr],
+        removed: &[SocketAddr],
+    ) {
+        for &addr in removed {
+            if let Some(owners) = self.netmap_owners.get_mut(&addr) {
+                owners.remove(&active);
+                if owners.is_empty() {
+                    self.netmap_owners.remove(&addr);
+                }
+            }
+        }
+        if self.by_active.contains_key(&active) {
+            for &addr in added {
+                self.netmap_owners.entry(addr).or_default().insert(active);
+            }
+        }
+    }
+
+    pub(super) fn has_other_netmap_owner(
+        &self,
+        addr: &SocketAddr,
+        exclude: &DiscoPublicKey,
+    ) -> bool {
+        self.netmap_owners
+            .get(addr)
+            .is_some_and(|owners| owners.iter().any(|k| k != exclude))
+    }
+
+    fn remove_netmap_owners_for(&mut self, active: &DiscoPublicKey, pp: &PeerPaths) {
+        for addr in pp.netmap_candidates() {
+            if let Some(owners) = self.netmap_owners.get_mut(&addr) {
+                owners.remove(active);
+                if owners.is_empty() {
+                    self.netmap_owners.remove(&addr);
+                }
             }
         }
     }
 
     pub(super) fn insert_active(&mut self, active: DiscoPublicKey, mut pp: PeerPaths) {
-        if let Some(old) = self
-            .by_active
-            .get(&active)
-            .and_then(PeerPaths::inactive_disco)
-            && self.inactive_to_active.get(&old) == Some(&active)
-        {
-            self.inactive_to_active.remove(&old);
+        if let Some(old_pp) = self.by_active.get(&active) {
+            if let Some(old) = old_pp.inactive_disco()
+                && self.inactive_to_active.get(&old) == Some(&active)
+            {
+                self.inactive_to_active.remove(&old);
+            }
+            for addr in old_pp.netmap_candidates() {
+                if let Some(owners) = self.netmap_owners.get_mut(&addr) {
+                    owners.remove(&active);
+                    if owners.is_empty() {
+                        self.netmap_owners.remove(&addr);
+                    }
+                }
+            }
+        }
+        for addr in pp.netmap_candidates() {
+            self.netmap_owners.entry(addr).or_default().insert(active);
         }
         if let Some(inact) = pp.inactive_disco() {
             pp.set_inactive_disco(Some(inact));
-            self.inactive_to_active.insert(inact, active);
+            if let Some(prev_active) = self.inactive_to_active.insert(inact, active)
+                && prev_active != active
+                && let Some(prev_pp) = self.by_active.get_mut(&prev_active)
+                && prev_pp.inactive_disco() == Some(inact)
+            {
+                prev_pp.set_inactive_disco(None);
+            }
         }
         self.by_active.insert(active, pp);
     }
@@ -184,6 +284,7 @@ impl PathTable {
         {
             self.inactive_to_active.remove(&prev);
         }
+        self.remove_netmap_owners_for(active, &removed);
         Some(removed)
     }
 
@@ -192,13 +293,23 @@ impl PathTable {
         mut keep: impl FnMut(&DiscoPublicKey, &mut PeerPaths) -> bool,
     ) {
         let inactive_idx = &mut self.inactive_to_active;
+        let netmap_owners = &mut self.netmap_owners;
         self.by_active.retain(|k, v| {
             let kept = keep(k, v);
-            if !kept
-                && let Some(prev) = v.inactive_disco()
-                && inactive_idx.get(&prev) == Some(k)
-            {
-                inactive_idx.remove(&prev);
+            if !kept {
+                if let Some(prev) = v.inactive_disco()
+                    && inactive_idx.get(&prev) == Some(k)
+                {
+                    inactive_idx.remove(&prev);
+                }
+                for addr in v.netmap_candidates() {
+                    if let Some(owners) = netmap_owners.get_mut(&addr) {
+                        owners.remove(k);
+                        if owners.is_empty() {
+                            netmap_owners.remove(&addr);
+                        }
+                    }
+                }
             }
             kept
         });

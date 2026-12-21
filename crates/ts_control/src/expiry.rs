@@ -249,6 +249,16 @@ pub struct ExpiryManager {
     local_expired_order: VecDeque<([u8; 32], u64)>,
     next_latch_gen: u64,
 
+    /// Cofactors previously accepted as live (non-expired), prioritized for non-evictable
+    /// revocation protection even after `PeersRemoved` or key rotation (`RT1 #3`).
+    previously_live_cofactors: HashSet<[u8; 32]>,
+    /// Bounded non-evictable revoked cofactors surviving `retain_peers`/`remove_peer` (`RT1 #3`).
+    /// Capped at `MAX_PREVIOUSLY_EXPIRED_PEERS - 1` so `previously_expired` + protected entries
+    /// never exceed `MAX_LATCHED_EXPIRED_KEYS - 1`.
+    protected_expired_cofactors: HashSet<[u8; 32]>,
+    /// Bounded non-evictable broken (`bad01...`) representations for wire-expired keys (`RT1 #3`).
+    protected_expired_broken: HashSet<NodePublicKey>,
+
     /// Incremental O(1) pin reference counts for keys referenced by `previously_expired`.
     pinned_cofactor_counts: HashMap<[u8; 32], usize>,
     pinned_broken_counts: HashMap<NodePublicKey, usize>,
@@ -430,7 +440,52 @@ impl ExpiryManager {
         }
     }
 
+    fn record_previously_live(&mut self, cid: [u8; 32]) {
+        if self.previously_live_cofactors.len() < MAX_PREVIOUSLY_EXPIRED_PEERS - 1 {
+            self.previously_live_cofactors.insert(cid);
+        }
+    }
+
+    fn protect_expired_cofactor(&mut self, cid: [u8; 32]) {
+        if self.protected_expired_cofactors.contains(&cid) {
+            return;
+        }
+        let cap = MAX_PREVIOUSLY_EXPIRED_PEERS - 1;
+        if self.protected_expired_cofactors.len() < cap {
+            self.protected_expired_cofactors.insert(cid);
+            return;
+        }
+        if self.previously_live_cofactors.contains(&cid)
+            && let Some(evict) = self
+                .protected_expired_cofactors
+                .iter()
+                .find(|k| !self.previously_live_cofactors.contains(*k))
+                .copied()
+        {
+            self.protected_expired_cofactors.remove(&evict);
+            self.protected_expired_cofactors.insert(cid);
+        }
+    }
+
+    fn protect_expired_broken(&mut self, broken: NodePublicKey, prioritize: bool) {
+        if self.protected_expired_broken.contains(&broken) {
+            return;
+        }
+        let cap = MAX_PREVIOUSLY_EXPIRED_PEERS - 1;
+        if self.protected_expired_broken.len() < cap {
+            self.protected_expired_broken.insert(broken);
+            return;
+        }
+        if prioritize && let Some(evict) = self.protected_expired_broken.iter().next().copied() {
+            self.protected_expired_broken.remove(&evict);
+            self.protected_expired_broken.insert(broken);
+        }
+    }
+
     fn latch_wire_expired_key(&mut self, cid: [u8; 32], broken: NodePublicKey) {
+        let was_live = self.previously_live_cofactors.contains(&cid);
+        self.protect_expired_cofactor(cid);
+        self.protect_expired_broken(broken, was_live);
         if self.wire_expired_keys.insert(cid) {
             self.wire_expired_order.push_back(cid);
             if self.wire_expired_order.len() > MAX_LATCHED_EXPIRED_KEYS {
@@ -440,7 +495,9 @@ impl ExpiryManager {
                     && attempts < max_attempts
                 {
                     if let Some(cand) = self.wire_expired_order.pop_front() {
-                        if self.pinned_cofactor_counts.contains_key(&cand) {
+                        if self.pinned_cofactor_counts.contains_key(&cand)
+                            || self.protected_expired_cofactors.contains(&cand)
+                        {
                             self.wire_expired_order.push_back(cand);
                             attempts += 1;
                         } else {
@@ -460,7 +517,9 @@ impl ExpiryManager {
                     && attempts < max_attempts
                 {
                     if let Some(cand) = self.wire_expired_broken_order.pop_front() {
-                        if self.pinned_broken_counts.contains_key(&cand) {
+                        if self.pinned_broken_counts.contains_key(&cand)
+                            || self.protected_expired_broken.contains(&cand)
+                        {
                             self.wire_expired_broken_order.push_back(cand);
                             attempts += 1;
                         } else {
@@ -479,6 +538,7 @@ impl ExpiryManager {
         canon: [u8; 32],
         expiry: Option<DateTime<Utc>>,
     ) {
+        self.protect_expired_cofactor(cid);
         self.next_latch_gen = self.next_latch_gen.wrapping_add(1);
         let latch_gen = self.next_latch_gen;
         if let Some(occ) = self.local_expired_keys.get_mut(&cid) {
@@ -504,7 +564,9 @@ impl ExpiryManager {
                         attempts += 1;
                         continue;
                     }
-                    if self.pinned_cofactor_counts.contains_key(&cand) {
+                    if self.pinned_cofactor_counts.contains_key(&cand)
+                        || self.protected_expired_cofactors.contains(&cand)
+                    {
                         self.local_expired_order.push_back((cand, cand_gen));
                         attempts += 1;
                     } else {
@@ -1488,6 +1550,8 @@ impl ExpiryManager {
                     if extended {
                         if let Some(cid) = pristine_cid {
                             self.local_expired_keys.remove(&cid);
+                            self.protected_expired_cofactors.remove(&cid);
+                            self.record_previously_live(cid);
                         }
                         let pristine = self
                             .remove_pristine(&peer.stable_id)
@@ -1563,6 +1627,8 @@ impl ExpiryManager {
                     };
                 if extended {
                     self.local_expired_keys.remove(&cid);
+                    self.protected_expired_cofactors.remove(&cid);
+                    self.record_previously_live(cid);
                 } else {
                     if !self.previously_expired.contains_key(&peer.stable_id) {
                         self.upsert_pristine(
@@ -1599,6 +1665,9 @@ impl ExpiryManager {
                 }
             }
             if !peer.expired {
+                if let Some(cid) = peer_cofactor_id {
+                    self.record_previously_live(cid);
+                }
                 return None;
             }
         }
@@ -1660,8 +1729,10 @@ impl ExpiryManager {
             });
         }
 
-        let was_known_expired = self.previously_expired.contains_key(&peer.stable_id)
-            || peer_cofactor_id.is_some_and(|cid| self.local_expired_keys.contains_key(&cid));
+        let key_locally_latched =
+            peer_cofactor_id.is_some_and(|cid| self.local_expired_keys.contains_key(&cid));
+        let was_known_expired =
+            self.previously_expired.contains_key(&peer.stable_id) || key_locally_latched;
         let first_transition = core::cell::Cell::new(false);
         let broken_out = core::cell::Cell::new(broken_peer);
         let latch_local = core::cell::Cell::new(None);
@@ -1707,7 +1778,7 @@ impl ExpiryManager {
                     if !key_wire_latched && let Some(cid) = peer_cofactor_id {
                         latch_local.set(Some((cid, peer_canon, peer.node_key_expiry)));
                     }
-                    first_transition.set(!key_wire_latched);
+                    first_transition.set(!key_wire_latched && !key_locally_latched);
                 }
             },
             || {

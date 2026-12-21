@@ -167,6 +167,20 @@ pub async fn debounce(
                 }
             }
 
+            // Fires once a change is pending and the armed deadline (trailing settle, or the
+            // `max_wait` cap for a never-quiet stream) is reached. Checked before `raw.recv()` so
+            // a saturated raw event stream cannot starve emission past `max_wait`.
+            _ = &mut timer, if pending => {
+                pending = false;
+                // Clear the burst marker so the next raw event starts a fresh `max_wait` window.
+                first_pending = None;
+                if out.send(LinkChangeEvent).await.is_err() {
+                    // Consumer (the supervisor) is gone; nothing more to do.
+                    tracing::trace!("link-change consumer gone; debouncer exiting");
+                    break;
+                }
+            }
+
             raw_event = raw.recv() => {
                 match raw_event {
                     Some(()) => {
@@ -189,20 +203,6 @@ pub async fn debounce(
                         }
                         break;
                     }
-                }
-            }
-
-            // Fires once a change is pending and the armed deadline (trailing settle, or the
-            // `max_wait` cap for a never-quiet stream) is reached. Gated by `pending` so the idle
-            // already-elapsed timer does not busy-spin.
-            _ = &mut timer, if pending => {
-                pending = false;
-                // Clear the burst marker so the next raw event starts a fresh `max_wait` window.
-                first_pending = None;
-                if out.send(LinkChangeEvent).await.is_err() {
-                    // Consumer (the supervisor) is gone; nothing more to do.
-                    tracing::trace!("link-change consumer gone; debouncer exiting");
-                    break;
                 }
             }
         }

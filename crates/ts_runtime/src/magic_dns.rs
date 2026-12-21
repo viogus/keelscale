@@ -235,17 +235,16 @@ impl DnsView {
     /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
     /// Check `self_node` first so an external or colliding peer can never shadow self.
     fn node_by_name(&self, name: &str) -> Option<Node> {
-        if let Some(me) = self
-            .self_node
-            .as_ref()
-            .filter(|n| !n.expired && !n.unsigned_peer_api_only && n.matches_name(name))
-        {
-            return Some(me.clone());
+        if let Some(me) = self.self_node.as_ref().filter(|n| n.matches_name(name)) {
+            return (!me.expired && !me.unsigned_peer_api_only).then(|| me.clone());
         }
 
         self.peers
             .as_ref()
-            .and_then(|p| p.get(&name).map(|(_, n)| n.clone()))
+            .and_then(|p| {
+                let (id, n) = p.get(&name)?;
+                p.is_tunnel_peer_owner(id).then(|| n.clone())
+            })
             .filter(|n| !n.expired && !n.unsigned_peer_api_only)
     }
 
@@ -313,8 +312,6 @@ impl DnsView {
 
         if !canon.contains('.')
             && let Some(me) = self.self_node.as_ref()
-            && !me.expired
-            && !me.unsigned_peer_api_only
             && me
                 .hostname
                 .strip_suffix('.')
@@ -322,7 +319,7 @@ impl DnsView {
                 .to_ascii_lowercase()
                 == canon
         {
-            return Some(addr_of(me.clone()));
+            return (!me.expired && !me.unsigned_peer_api_only).then(|| addr_of(me.clone()));
         }
         if let Some(node) = self.node_by_name(canon) {
             return Some(addr_of(node));
@@ -364,16 +361,18 @@ impl DnsView {
             return None;
         }
         if let Some(me) = self.self_node.as_ref().filter(|n| {
-            !n.expired
-                && !n.unsigned_peer_api_only
-                && (IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
-                    || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip)
+            IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
+                || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
+                || n.service_addresses().contains(&ip)
         }) {
-            return Some(me.clone());
+            return (!me.expired && !me.unsigned_peer_api_only).then(|| me.clone());
         }
         self.peers
             .as_ref()
-            .and_then(|p| p.get(&ip).map(|(_, n)| n.clone()))
+            .and_then(|p| {
+                let (id, n) = p.get(&ip)?;
+                p.is_tunnel_peer_owner(id).then(|| n.clone())
+            })
             .filter(|n| !n.expired && !n.unsigned_peer_api_only)
     }
 
@@ -594,10 +593,35 @@ impl OverlayRouteSnapshot {
     fn from_view(view: &DnsView, recursive: bool) -> Self {
         let mut overlay_prefixes_v4 = Vec::new();
         let mut blocked_prefixes_v4 = Vec::new();
+        let self_expired_or_unsigned = view
+            .self_node
+            .as_ref()
+            .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         let peers_loaded = view.peers.is_some();
+        if self_expired_or_unsigned {
+            return Self {
+                recursive,
+                accept_routes: view.accept_routes,
+                exit_node_configured: view.exit_node_configured,
+                peers_loaded,
+                local_subnets_v4: view.local_subnets_v4.clone(),
+                overlay_prefixes_v4,
+                blocked_prefixes_v4,
+            };
+        }
+        let self_owns_v4 = |v4: Ipv4Addr| -> bool {
+            let ip = IpAddr::V4(v4);
+            let pfx = ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4));
+            view.self_node.as_ref().is_some_and(|me| {
+                me.tailnet_address.ipv4.addr() == v4
+                    || me.is_self_address(&pfx)
+                    || me.service_addresses().contains(&ip)
+            })
+        };
         if let Some(peers) = view.peers.as_ref() {
-            for peer in peers.peers().values() {
-                let target_list = if peer.expired || peer.unsigned_peer_api_only {
+            for (&pid, peer) in peers.peers() {
+                let is_owner = peers.is_tunnel_peer_owner(pid);
+                let target_list = if peer.expired || peer.unsigned_peer_api_only || !is_owner {
                     &mut blocked_prefixes_v4
                 } else {
                     &mut overlay_prefixes_v4
@@ -606,6 +630,8 @@ impl OverlayRouteSnapshot {
                 let mut push_host = |net: &ipnet::IpNet| {
                     if let ipnet::IpNet::V4(v4) = net
                         && ts_control::is_valid_self_v4_prefix(*v4)
+                        && !self_owns_v4(v4.addr())
+                        && (!is_owner || peers.has(&IpAddr::V4(v4.addr())) == Some(pid))
                         && !target_list.contains(v4)
                     {
                         target_list.push(*v4);
@@ -615,13 +641,19 @@ impl OverlayRouteSnapshot {
                 for addr in &peer.addresses {
                     push_host(addr);
                 }
-                if !peer.expired && !peer.unsigned_peer_api_only {
+                if is_owner && !peer.expired && !peer.unsigned_peer_api_only {
                     for route in peer
                         .routes_to_install(view.accept_routes, None)
                         .filter(|r| !ts_control::is_forbidden_non_exit_prefix(r))
                     {
                         if let ipnet::IpNet::V4(v4) = route
                             && v4.prefix_len() >= 2
+                            && (v4.prefix_len() < 32
+                                || (!self_owns_v4(v4.addr())
+                                    && peers
+                                        .has(&IpAddr::V4(v4.addr()))
+                                        .filter(|o| peers.is_tunnel_peer_owner(*o))
+                                        .is_none_or(|o| o == pid)))
                             && !overlay_prefixes_v4.contains(v4)
                         {
                             overlay_prefixes_v4.push(*v4);
@@ -1497,20 +1529,34 @@ pub(crate) fn recursive_plan(
         }
         let filtered = default_upstreams
             .into_iter()
-            .filter(|target| match target {
-                UpstreamTarget::Doh(_) => true,
+            .filter_map(|target| match target {
+                UpstreamTarget::Doh(mut doh) if !doh.bootstrap_v4.is_empty() => {
+                    doh.bootstrap_v4.retain(|&ip| {
+                        !ip.is_private()
+                            && !ip.is_link_local()
+                            && !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !ip.is_broadcast()
+                            && !ip.is_multicast()
+                            && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
+                            && view.is_overlay_routed_v4(ip, true)
+                    });
+                    (!doh.bootstrap_v4.is_empty()).then_some(UpstreamTarget::Doh(doh))
+                }
+                UpstreamTarget::Doh(doh) => Some(UpstreamTarget::Doh(doh)),
                 UpstreamTarget::Udp(SocketAddr::V4(v4)) => {
                     let ip = *v4.ip();
-                    !ip.is_private()
+                    (!ip.is_private()
                         && !ip.is_link_local()
                         && !ip.is_loopback()
                         && !ip.is_unspecified()
                         && !ip.is_broadcast()
                         && !ip.is_multicast()
                         && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
-                        && view.is_overlay_routed_v4(ip, true)
+                        && view.is_overlay_routed_v4(ip, true))
+                    .then_some(UpstreamTarget::Udp(SocketAddr::V4(v4)))
                 }
-                UpstreamTarget::Udp(SocketAddr::V6(_)) => false,
+                UpstreamTarget::Udp(SocketAddr::V6(_)) => None,
             })
             .collect();
         return RecursivePlan::Upstreams(filtered);
@@ -2241,18 +2287,31 @@ fn refresh_routing_fields(env: &Env, next: &mut DnsView, active_node_known: Opti
     next.accept_routes = env.accept_routes();
     next.exit_node_configured = env.exit_node().is_some();
     next.local_subnets_v4 = local_private_subnets_v4(&env.advertised_routes());
+    let self_expired_or_unsigned = next
+        .self_node
+        .as_ref()
+        .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
     next.exit_node_unsatisfied = if !next.exit_node_configured {
         false
+    } else if self_expired_or_unsigned {
+        true
     } else if let Some(has_active) = active_node_known {
         !has_active
     } else {
         !next.peers.as_ref().is_some_and(|peers| {
-            let Some(id) =
-                env.resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
-            else {
+            let owned = || {
+                peers
+                    .peers()
+                    .iter()
+                    .filter(|(pid, p)| {
+                        !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                    })
+                    .map(|(_, p)| p)
+            };
+            let Some(id) = env.resolve_exit_node_in_tailnet(owned(), peers.local_tailnet()) else {
                 return false;
             };
-            peers.peers().values().any(|peer| {
+            owned().any(|peer| {
                 peer.stable_id == id && peer_satisfies_exit_v4(peer, next.accept_routes, &id)
             })
         })

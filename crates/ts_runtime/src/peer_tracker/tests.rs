@@ -2162,6 +2162,7 @@ fn netmap_body_with_profile_groups(groups: &str) -> String {
             "Peers": [{{
                 "ID": 2,
                 "StableID": "peer-2",
+                "Key": "nodekey:a57413f6734a12fa6f50e600891517deef4d324ea63de8915da511550a20a23f",
                 "Name": "peer.example.ts.net.",
                 "Addresses": ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"],
                 "User": 42
@@ -2362,10 +2363,11 @@ async fn m05_live_to_expired_rehomes_unique_indices_and_clears_routes() {
     let id_a = db.upsert(&live_a);
     let id_b = db.upsert(&live_b);
     db.set_inactive_disco_key(id_a, Some(DiscoPublicKey::from([42u8; 32])));
-    assert_eq!(db.get(&live_a.node_key).map(|(id, _)| id), Some(id_b));
+    assert_eq!(db.get(&live_a.node_key).map(|(id, _)| id), Some(id_a));
 
-    // Re-point ownership to A via an update on A, then expire A: all unique indices must re-home
-    // to live sibling B, and A must leave `route_idx` and `inactive_disco`.
+    // A initially wins by symmetric `stable_id` tie-break (`"a-live" < "b-live"`); updating and
+    // expiring A must re-home all unique indices to live sibling B, and remove A from `route_idx`
+    // and `inactive_disco`.
     live_a.hostname = "shared-host".to_string();
     live_a.accepted_routes.push("10.56.0.0/24".parse().unwrap());
     let id_a2 = db.upsert(&live_a);

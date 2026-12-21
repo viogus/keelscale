@@ -1781,17 +1781,17 @@ impl Actor for DirectManager {
                     let Some(db_ref) = db.as_ref() else {
                         return;
                     };
-                    for &peer_id in peers {
+                    for &(peer_id, confirmed_src) in peers {
                         if !db_ref.is_tunnel_peer_owner(peer_id) {
                             continue;
                         }
                         if let Some((_, node)) = db_ref.get(&peer_id)
                             && let Some(dk) = node.disco_key
                         {
-                            hook_sock.confirm_authenticated_udp_rx(&dk);
+                            hook_sock.confirm_authenticated_udp_rx(&dk, confirmed_src);
                         }
                         if let Some(inact) = db_ref.inactive_disco_key(peer_id) {
-                            hook_sock.confirm_authenticated_udp_rx(&inact);
+                            hook_sock.confirm_authenticated_udp_rx(&inact, confirmed_src);
                         }
                     }
                 }));
@@ -2006,6 +2006,7 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
             if !self_live {
                 self.live_self_node_seen.store(false, Ordering::Release);
                 if let Some(sock) = self.sock.as_deref() {
+                    sock.set_only_tcp_443(node.only_tcp_443());
                     sock.retain_peers(&HashSet::new());
                     relay_driver::revalidate_relay_server_sessions(
                         sock,
@@ -2013,6 +2014,11 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
                         &self.self_node,
                         &self.cap_grants_rx,
                     );
+                }
+                #[cfg(feature = "portmapper")]
+                if let Some(pm) = &self.portmap {
+                    pm.set_only_tcp_443(true);
+                    pm.mark_ready_and_kick(false);
                 }
                 return;
             }

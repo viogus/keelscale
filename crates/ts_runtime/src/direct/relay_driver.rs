@@ -55,7 +55,7 @@ pub(super) fn build_relay_alloc_authorizer(
     cap_grants_rx: watch::Receiver<CapGrants>,
 ) -> RelayAllocAuthorizer {
     Arc::new(move |requester_node_key, client_disco| {
-        let (requester, other_alive) = {
+        let (requester, req_pid, other_alive) = {
             let db = poisoned_read(&peer_db);
             let Some(db) = db.as_ref() else {
                 return false;
@@ -87,7 +87,7 @@ pub(super) fn build_relay_alloc_authorizer(
                     && db.is_tunnel_peer_owner(*pid)
                     && p.disco_key == Some(other_disco)
             });
-            (req, other_ok)
+            (req, req_pid, other_ok)
         };
         if requester.expired || requester.unsigned_peer_api_only || !other_alive {
             return false;
@@ -99,8 +99,19 @@ pub(super) fn build_relay_alloc_authorizer(
         if me.expired || me.unsigned_peer_api_only {
             return false;
         }
+        let db_snap = poisoned_read(&peer_db).clone();
+        let Some(db_snap) = db_snap.as_deref() else {
+            return false;
+        };
         let grants = cap_grants_rx.borrow().clone();
-        node_grants_cap(&grants, &requester, &me, PeerCapName::RELAY.as_ref())
+        peer_grants_cap_to_self(
+            &grants,
+            db_snap,
+            &me,
+            req_pid,
+            &requester,
+            PeerCapName::RELAY.as_ref(),
+        )
     })
 }
 
@@ -137,20 +148,20 @@ pub(super) fn revalidate_relay_server_sessions(
                 continue;
             }
             if p.disco_key == Some(a) {
-                node_a = Some(p);
+                node_a = Some((*pid, p));
             } else if p.disco_key == Some(b) {
-                node_b = Some(p);
+                node_b = Some((*pid, p));
             }
         }
-        let (Some(na), Some(nb)) = (node_a, node_b) else {
+        let (Some((pid_a, na)), Some((pid_b, nb))) = (node_a, node_b) else {
             return false;
         };
-        node_grants_cap(&grants, na, &me, PeerCapName::RELAY.as_ref())
-            || node_grants_cap(&grants, nb, &me, PeerCapName::RELAY.as_ref())
+        peer_grants_cap_to_self(&grants, &db, &me, pid_a, na, PeerCapName::RELAY.as_ref())
+            || peer_grants_cap_to_self(&grants, &db, &me, pid_b, nb, PeerCapName::RELAY.as_ref())
     });
 }
 
-fn node_usable_ips(node: &ts_control::Node) -> Vec<IpAddr> {
+fn self_usable_ips(node: &ts_control::Node) -> Vec<IpAddr> {
     let mut out = Vec::with_capacity(2);
     let v4 = IpAddr::V4(node.tailnet_address.ipv4.addr());
     if !v4.is_unspecified() {
@@ -163,17 +174,61 @@ fn node_usable_ips(node: &ts_control::Node) -> Vec<IpAddr> {
     out
 }
 
-/// Whether `grants` authorizes `src_node -> dst_node` for `cap_name`.
-pub(super) fn node_grants_cap(
+fn peer_usable_ips(
+    db: &PeerDb,
+    me: &ts_control::Node,
+    pid: PeerId,
+    peer: &ts_control::Node,
+) -> Vec<IpAddr> {
+    if peer.expired || peer.unsigned_peer_api_only || !db.is_tunnel_peer_owner(pid) {
+        return Vec::new();
+    }
+    let self_ips = self_usable_ips(me);
+    self_usable_ips(peer)
+        .into_iter()
+        .filter(|ip| {
+            !self_ips.contains(ip)
+                && !me.is_self_address(&ipnet::IpNet::from(*ip))
+                && db.has(ip) == Some(pid)
+        })
+        .collect()
+}
+
+fn peer_grants_cap_to_self(
     grants: &[ts_packetfilter::serde_state::CapGrant],
-    src_node: &ts_control::Node,
-    dst_node: &ts_control::Node,
+    db: &PeerDb,
+    me: &ts_control::Node,
+    pid: PeerId,
+    peer: &ts_control::Node,
     cap_name: &str,
 ) -> bool {
-    for src_ip in node_usable_ips(src_node) {
-        for dst_ip in node_usable_ips(dst_node) {
+    let dst_ips = self_usable_ips(me);
+    for src_ip in peer_usable_ips(db, me, pid, peer) {
+        for &dst_ip in &dst_ips {
             let caps = ts_packetfilter::serde_state::caps_for(grants, src_ip, dst_ip, |c| {
-                src_node.has_node_attr(c)
+                peer.has_node_attr(c)
+            });
+            if caps.contains_key(cap_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn self_grants_cap_to_peer(
+    grants: &[ts_packetfilter::serde_state::CapGrant],
+    db: &PeerDb,
+    me: &ts_control::Node,
+    pid: PeerId,
+    peer: &ts_control::Node,
+    cap_name: &str,
+) -> bool {
+    let src_ips = self_usable_ips(me);
+    for &src_ip in &src_ips {
+        for dst_ip in peer_usable_ips(db, me, pid, peer) {
+            let caps = ts_packetfilter::serde_state::caps_for(grants, src_ip, dst_ip, |c| {
+                me.has_node_attr(c)
             });
             if caps.contains_key(cap_name) {
                 return true;
@@ -263,6 +318,7 @@ pub(super) fn peers_with_udp_path(
         if let Some((_, node)) = db.get(&id)
             && !node.expired
             && !node.unsigned_peer_api_only
+            && db.is_tunnel_peer_owner(id)
             && let Some(disco) = node.disco_key
             && sock.has_udp_path(&disco)
         {
@@ -291,6 +347,7 @@ pub(super) fn peer_udp_paths(
         if let Some((_, node)) = db.get(&id)
             && !node.expired
             && !node.unsigned_peer_api_only
+            && db.is_tunnel_peer_owner(id)
             && let Some(disco) = node.disco_key
             && let Some(summary) = sock.peer_udp_path_summary(&disco)
         {
@@ -369,9 +426,13 @@ fn warm_auto_exit_candidates(sock: &MagicSock, peer_db: &RwLock<Option<Arc<PeerD
         };
         let local_tn = db.local_tailnet();
         db.peers()
-            .values()
-            .filter(|n| crate::auto_exit::is_eligible_exit_peer(n) && n.in_local_tailnet(local_tn))
-            .filter_map(|n| n.disco_key)
+            .iter()
+            .filter(|(pid, n)| {
+                db.is_tunnel_peer_owner(**pid)
+                    && crate::auto_exit::is_eligible_exit_peer(n)
+                    && n.in_local_tailnet(local_tn)
+            })
+            .filter_map(|(_, n)| n.disco_key)
             .collect()
     };
     for disco in discos {
@@ -467,10 +528,23 @@ pub(crate) fn collect_relay_server_candidates(
 ) -> (Vec<RelayServerCandidate>, Vec<DiscoPublicKey>) {
     let my_region = me.and_then(|n| n.derp_region);
     let local_tn = db.local_tailnet();
-    let has_relay_cap = |node: &ts_control::Node| -> bool {
+    let has_relay_cap = |pid: PeerId, node: &ts_control::Node| -> bool {
         me.is_some_and(|me_node| {
-            node_grants_cap(grants, node, me_node, PeerCapName::RELAY_TARGET.as_ref())
-                || node_grants_cap(grants, me_node, node, PeerCapName::RELAY.as_ref())
+            peer_grants_cap_to_self(
+                grants,
+                db,
+                me_node,
+                pid,
+                node,
+                PeerCapName::RELAY_TARGET.as_ref(),
+            ) || self_grants_cap_to_peer(
+                grants,
+                db,
+                me_node,
+                pid,
+                node,
+                PeerCapName::RELAY.as_ref(),
+            )
         })
     };
     let any_explicit_peer_relay = db.peers().iter().any(|(pid, n)| {
@@ -482,7 +556,7 @@ pub(crate) fn collect_relay_server_candidates(
             && n.cap.is_relay_capable()
             && n.disco_key.is_some()
             && n.is_peer_relay()
-            && has_relay_cap(n)
+            && has_relay_cap(*pid, n)
     });
 
     let mut unscored = Vec::new();
@@ -503,7 +577,7 @@ pub(crate) fn collect_relay_server_candidates(
             if any_explicit_peer_relay && !node.is_peer_relay() {
                 return None;
             }
-            if !has_relay_cap(node) {
+            if !has_relay_cap(*pid, node) {
                 return None;
             }
             let (score_ms, has_direct_score, score_source) =

@@ -136,7 +136,7 @@ check_no_symlink_path() {
 }
 
 keelscaled_daemon_running() {
-  local pdir p exe uid_line arg1
+  local pdir p exe uid_line is_daemon
   for pdir in /proc/[0-9]*; do
     [ -d "$pdir" ] || continue
     p="${pdir##*/}"
@@ -145,20 +145,34 @@ keelscaled_daemon_running() {
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
     case "$exe" in
-      */keelscaled|*/keelscaled\ \(deleted\))
-        arg1=$(awk 'BEGIN{RS="\0"} NR==2{print; exit}' "$pdir/cmdline" 2>/dev/null || true)
-        case "$arg1" in
-          cleanup-net|status|up|down|version|migrate-state|set|ping|whois|--help|-h|--version|-V) continue ;;
-        esac
-        return 0
-        ;;
+      */keelscaled|*/keelscaled\ \(deleted\)) ;;
+      *) continue ;;
     esac
+    [ -r "$pdir/cmdline" ] || return 0
+    is_daemon=$(tr '\0' '\n' < "$pdir/cmdline" 2>/dev/null | awk '
+      NR==1 {
+        sub(/^.*\//, "", $0)
+        if ($0 == "keel" || $0 == "keel-derper") { skip=1; exit }
+        next
+      }
+      {
+        if (expect_val) { expect_val=0; next }
+        if ($0 == "--") { exit }
+        if ($0 == "--help" || $0 == "-h" || $0 == "--version" || $0 == "-V") { skip=1; exit }
+        if ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--userspace-networking" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--log-level") { expect_val=1; next }
+        if ($0 ~ /^--/) { next }
+        if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
+        exit
+      }
+      END { print (skip ? "0" : "1") }
+    ')
+    [ "$is_daemon" = "1" ] && return 0
   done
   return 1
 }
 
 has_openwrt_standby_dropin() {
-  local f cfg cd
+  local f cfg
   for f in /tmp/dnsmasq.d/keelscale-*.conf \
     /tmp/dnsmasq.*.d/keelscale-*.conf \
     /var/dnsmasq.d/keelscale-*.conf \
@@ -170,17 +184,22 @@ has_openwrt_standby_dropin() {
   done
   for cfg in /tmp/etc/dnsmasq.conf.* /var/etc/dnsmasq.conf.*; do
     [ -f "$cfg" ] || continue
-    for cd in $(sed -n 's/^[[:space:]]*conf-dir=\([^,[:space:]]*\).*/\1/p' "$cfg" 2>/dev/null || true); do
-      case "$cd" in
-        /*)
-          for f in "$cd"/keelscale-*.conf; do
-            if [ -e "$f" ] || [ -L "$f" ]; then
-              return 0
-            fi
-          done
-          ;;
-      esac
-    done
+    if sed -n 's/^[[:space:]]*conf-dir=\([^,[:space:]]*\).*/\1/p' "$cfg" 2>/dev/null | {
+      while IFS= read -r cd; do
+        case "$cd" in
+          /*)
+            for f in "$cd"/keelscale-*.conf; do
+              if [ -e "$f" ] || [ -L "$f" ]; then
+                exit 0
+              fi
+            done
+            ;;
+        esac
+      done
+      exit 1
+    }; then
+      return 0
+    fi
   done
   return 1
 }
@@ -216,18 +235,25 @@ cleanup_keel_net() {
       [ "$strict" = "1" ] && return 1 || return 0
     fi
     if command -v python3 >/dev/null 2>&1; then
-      if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d, dict)' "$state_dir/state.json" >/dev/null 2>&1; then
-        echo "Refusing cleanup with corrupt/unparseable state.json in $state_dir" >&2
+      local py_rc=0
+      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=d.get("prefs") if isinstance(d, dict) else None; sys.exit(2 if not isinstance(p, dict) else (3 if p.get("want_running") is True and isinstance(p.get("exit_node"), str) and bool(p.get("exit_node")) else 0))' "$state_dir/state.json" >/dev/null 2>&1 || py_rc=$?
+      if [ "$py_rc" -eq 3 ]; then
+        echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
+        [ "$strict" = "1" ] && return 1 || return 0
+      elif [ "$py_rc" -ne 0 ]; then
+        echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
         [ "$strict" = "1" ] && return 1 || return 0
       fi
-    elif ! grep -q '"prefs"' "$state_dir/state.json" 2>/dev/null; then
-      echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
-      [ "$strict" = "1" ] && return 1 || return 0
-    fi
-    if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
-      && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
-      echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
-      [ "$strict" = "1" ] && return 1 || return 0
+    else
+      if ! grep -q '"prefs"' "$state_dir/state.json" 2>/dev/null; then
+        echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
+        [ "$strict" = "1" ] && return 1 || return 0
+      fi
+      if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+        && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
+        echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
+        [ "$strict" = "1" ] && return 1 || return 0
+      fi
     fi
   fi
   local kbin="${KEELSCALED_BIN:-/usr/local/bin/keelscaled}"
@@ -294,7 +320,11 @@ wait_proc_gone() {
   local iface="$2"
   local i=0
   while [ "$i" -lt 12 ]; do
-    if ! pidof "$proc" >/dev/null 2>&1 && ! pgrep -x "$proc" >/dev/null 2>&1 && [ ! -e "/sys/class/net/$iface" ]; then
+    if [ "$proc" = "keelscaled" ]; then
+      if ! keelscaled_daemon_running && [ ! -e "/sys/class/net/$iface" ]; then
+        return 0
+      fi
+    elif ! pidof "$proc" >/dev/null 2>&1 && ! pgrep -x "$proc" >/dev/null 2>&1 && [ ! -e "/sys/class/net/$iface" ]; then
       return 0
     fi
     i=$((i + 1))

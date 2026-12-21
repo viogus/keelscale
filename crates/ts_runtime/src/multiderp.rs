@@ -385,8 +385,10 @@ impl Multiderp {
     pub fn region_for_node(&self, node: NodePublicKey) -> Option<RegionId> {
         let peer = {
             let db = poisoned_read(&self.peer_db);
-            let (id, peer_node) = db.as_ref()?.get(&node)?;
-            if peer_node.expired || peer_node.unsigned_peer_api_only {
+            let db = db.as_ref()?;
+            let (id, peer_node) = db.get(&node)?;
+            if peer_node.expired || peer_node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id)
+            {
                 return None;
             }
             id
@@ -411,8 +413,7 @@ impl Multiderp {
             .filter(|id| {
                 peer_db
                     .as_ref()
-                    .and_then(|db| db.get(id))
-                    .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+                    .is_some_and(|db| db.is_tunnel_peer_owner(*id))
             })
             .collect();
         relay_codes_for_peers(
@@ -420,6 +421,7 @@ impl Multiderp {
             |id| {
                 peer_db
                     .as_ref()
+                    .filter(|db| db.is_tunnel_peer_owner(id))
                     .and_then(|db| db.get(&id))
                     .filter(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
                     .and_then(|(_, node)| node.derp_region)
@@ -645,7 +647,7 @@ impl Multiderp {
             let db = poisoned_read(&self.peer_db);
             db.as_ref().is_some_and(|d| {
                 d.get(&peer)
-                    .is_some_and(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
+                    .is_some_and(|(id, _)| d.is_tunnel_peer_owner(id))
             })
         };
         if !admitted {

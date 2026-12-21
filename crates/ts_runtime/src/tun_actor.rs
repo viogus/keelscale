@@ -1186,10 +1186,21 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         let accept_dns = self.env.accept_dns();
 
         let accept_routes = self.env.accept_routes();
-        let exit_id = self.peers.as_ref().and_then(|peers| {
-            self.env
-                .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
-        });
+        let exit_id = if self_node.expired || self_node.unsigned_peer_api_only {
+            None
+        } else {
+            self.peers.as_ref().and_then(|peers| {
+                let owned = peers
+                    .peers()
+                    .iter()
+                    .filter(|(pid, p)| {
+                        !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                    })
+                    .map(|(_, p)| p);
+                self.env
+                    .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
+            })
+        };
         let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
         let mut routes = host_routes_from_node(
             self_node,
@@ -1836,24 +1847,36 @@ impl TunActor {
     /// Refresh the in-datapath MagicDNS view (if peers are known) and re-apply host FIB routes &
     /// OS resolver configuration from the current `Env` cells + peer snapshot.
     fn refresh_peer_dns_and_apply_routes(&mut self) -> Result<(), String> {
+        let self_expired_or_unsigned = self
+            .dns_view
+            .borrow()
+            .self_node
+            .as_ref()
+            .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
         // Resolve the configured exit node to a stable id ONCE against this peer set, reused for
         // both `exit_doh` (MagicDNS) and the host `/0` (route fold) so they cannot disagree.
-        let exit_id = self.peers.as_ref().and_then(|peers| {
-            let owned = peers
-                .peers()
-                .iter()
-                .filter(|(pid, p)| {
-                    !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
-                })
-                .map(|(_, p)| p);
-            self.env
-                .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
-        });
+        let exit_id = if self_expired_or_unsigned {
+            None
+        } else {
+            self.peers.as_ref().and_then(|peers| {
+                let owned = peers
+                    .peers()
+                    .iter()
+                    .filter(|(pid, p)| {
+                        !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
+                    })
+                    .map(|(_, p)| p);
+                self.env
+                    .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
+            })
+        };
 
         let accept_routes = self.env.accept_routes();
         let accept_dns = self.env.accept_dns();
         let exit_node_configured = self.env.exit_node().is_some();
-        let (exit_doh, exit_node_unsatisfied) = if exit_node_configured {
+        let (exit_doh, exit_node_unsatisfied) = if self_expired_or_unsigned {
+            (None, exit_node_configured)
+        } else if exit_node_configured {
             let resolved_peer = self.peers.as_ref().and_then(|peers| {
                 exit_id.as_ref().and_then(|id| {
                     peers.peers().iter().find_map(|(pid, peer)| {

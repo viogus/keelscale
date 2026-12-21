@@ -536,7 +536,7 @@ impl Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(mut params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let initial_ct_floor = replay_cached_netmap(&params).await;
+        let (initial_ct_floor, cached_self_node) = replay_cached_netmap(&params).await;
 
         let mut init_keys = params
             .initial_keys
@@ -871,6 +871,27 @@ impl Actor for ControlRunner {
         // usable auth key could rotate it during `on_start`, publish `Expired` immediately so
         // `wait_until_running` fails fast with `KeyExpired` rather than briefly reporting `Running`.
         let boot_expired_key = boot_key_expired.then_some(init_keys.node_keys.public);
+        let mut initial_self_node = None;
+        if boot_key_expired && let Some(replayed_self) = cached_self_node {
+            let node_opt = replayed_self.map(|mut expired_self| {
+                expired_self.expired = true;
+                expired_self.node_key = init_keys.node_keys.public;
+                expired_self
+            });
+            initial_self_node = node_opt.clone();
+            if let Err(e) = params
+                .env
+                .publish(Arc::new(ts_control::StateUpdate {
+                    node: node_opt,
+                    peer_update: Some(ts_control::PeerUpdate::Full(Vec::new())),
+                    from_cache: true,
+                    ..Default::default()
+                }))
+                .await
+            {
+                tracing::warn!(error = %e, "publishing cold-start expiry revocation update");
+            }
+        }
         params.state_tx.send_replace(if boot_key_expired {
             crate::DeviceState::Expired
         } else {
@@ -947,7 +968,7 @@ impl Actor for ControlRunner {
         Ok(Self {
             client,
             params,
-            self_node: Default::default(),
+            self_node: watch::Sender::new(initial_self_node.clone()),
             cert_domains: Default::default(),
             dns_config: Default::default(),
             pop_browser_url: Default::default(),
@@ -980,7 +1001,7 @@ impl Actor for ControlRunner {
             control_time_tx,
             boot_expired_key,
             local_expired_self: None,
-            wire_self_node: None,
+            wire_self_node: initial_self_node,
             self_expiry_timer: AbortOnDrop(None),
             reauth_cooldown_timer: AbortOnDrop(None),
             reauth_bridge,
@@ -998,7 +1019,9 @@ impl ControlRunner {
         local_now: chrono::DateTime<chrono::Utc>,
         expiry_cleared_by_control: bool,
     ) -> bool {
+        let active_node_key = self.params.env.active_node_key_rx.borrow().public;
         let key_expired = self_node_key_expired_latched(
+            active_node_key,
             node,
             &self.control_clock,
             mono_now,
@@ -1393,8 +1416,14 @@ pub use msg_impl::*;
 mod msg_impl;
 
 /// Publish the cached netmap (and persisted monotonic `ControlTime` watermark), if present.
-async fn replay_cached_netmap(params: &Params) -> Option<chrono::DateTime<chrono::Utc>> {
-    let dir = params.config.netmap_cache_dir.as_ref()?;
+/// Returns `(floor, replayed_self_marker)` so `on_start` can revoke cached state immediately when
+/// control reports `NodeKeyExpired: true` on boot (`Red-Team 3 #2`).
+async fn replay_cached_netmap(
+    params: &Params,
+) -> (Option<chrono::DateTime<chrono::Utc>>, Option<Option<Node>>) {
+    let Some(dir) = params.config.netmap_cache_dir.as_ref() else {
+        return (None, None);
+    };
     let cache = ts_control::NetmapCache::new(dir);
     let floor = cache.load_max_control_time().await;
     if let Some(ct) = floor
@@ -1409,8 +1438,9 @@ async fn replay_cached_netmap(params: &Params) -> Option<chrono::DateTime<chrono
         .load_state_update_for_url(&params.config.server_url)
         .await
     else {
-        return floor;
+        return (floor, None);
     };
+    let cached_self = update.node.clone();
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
         _ => 0,
@@ -1419,7 +1449,7 @@ async fn replay_cached_netmap(params: &Params) -> Option<chrono::DateTime<chrono
     if let Err(e) = params.env.publish(Arc::new(update)).await {
         tracing::warn!(error = %e, "publishing the cached netmap");
     }
-    floor
+    (floor, Some(cached_self))
 }
 
 impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
@@ -1543,6 +1573,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                             && self
                                 .reauth_cooldown_until
                                 .is_some_and(|until| mono_now >= until);
+                    let active_nk = self.params.env.active_node_key_rx.borrow().public;
                     let untrusted_latch_recoverable = (self
                         .local_expired_self
                         .is_some_and(|(_, _, trusted)| !trusted)
@@ -1551,6 +1582,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                         && self.control_clock.is_anchor_local_trusted()
                         && cached.as_ref().is_some_and(|n| {
                             !n.expired
+                                && ts_keys::is_canonical_x25519_public(&n.node_key.to_bytes())
+                                && ts_keys::x25519_keys_share_cofactor(
+                                    &n.node_key.to_bytes(),
+                                    &active_nk.to_bytes(),
+                                )
                                 && n.node_key_expiry.is_some_and(|exp| {
                                     exp > self.control_clock.now_utc(mono_now, local_now)
                                 })

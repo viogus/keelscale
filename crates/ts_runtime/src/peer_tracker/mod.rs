@@ -278,15 +278,15 @@ impl PeerTracker {
         // Canonicalization (case + trailing dot) is handled inside the name index lookup.
         self.peer_db
             .get(&name)
+            .filter(|(id, node)| !node.unsigned_peer_api_only && self.peer_db.is_node_owner(*id))
             .map(|(_id, node)| node)
-            .filter(|n| !n.unsigned_peer_api_only)
     }
 
     fn peer_by_tailnet_ip_opt(&self, ip: IpAddr) -> Option<&Node> {
         self.peer_db
             .get(&ip)
+            .filter(|(id, node)| !node.unsigned_peer_api_only && self.peer_db.is_node_owner(*id))
             .map(|(_id, node)| node)
-            .filter(|n| !n.unsigned_peer_api_only)
     }
 
     /// Build the peer entries for a [`Status`](crate::Status) snapshot from the current peer db.
@@ -315,10 +315,11 @@ impl PeerTracker {
 
     fn whois_opt(&self, addr: std::net::SocketAddr) -> Option<crate::status::WhoIs> {
         let ip = crate::status::whois_addr(addr);
-        let node = self.peer_by_tailnet_ip_opt(ip).cloned()?;
-        if node.expired || node.unsigned_peer_api_only {
+        let (id, node) = self.peer_db.get(&ip)?;
+        if !self.peer_db.is_tunnel_peer_owner(id) {
             return None;
         }
+        let node = node.clone();
         // Join the node's owning user id against the accumulated UserProfiles table. `None` when
         // control sent no profile for that user (e.g. tagged nodes with no human owner, or a
         // profile not yet delivered). The whole profile is handed over, not a flattened label:
@@ -527,7 +528,7 @@ mod msg_impl {
             sender.send(
                 self.peer_db
                     .get_route(ip.into())
-                    .filter(|(_id, node)| !node.expired && !node.unsigned_peer_api_only)
+                    .filter(|(id, _node)| self.peer_db.is_tunnel_peer_owner(*id))
                     .map(|(_id, node)| node.clone())
                     .collect(),
             );
@@ -618,7 +619,10 @@ mod msg_impl {
             if !self.has_live_peers {
                 return None;
             }
-            self.peer_db.get(&key).map(|(_id, node)| node.clone())
+            self.peer_db
+                .get(&key)
+                .filter(|(id, _)| self.peer_db.is_tunnel_peer_owner(*id))
+                .map(|(_id, node)| node.clone())
         }
 
         /// Resolve which node owns a tailnet source address.
@@ -1290,11 +1294,10 @@ impl PeerTracker {
     fn rebuild_disco_cofactors(&mut self) {
         self.disco_cofactors.clear();
         for (&nk, ep) in &self.endpoint_disco {
-            if !self
-                .peer_db
-                .get(&nk)
-                .is_some_and(|(_, n)| !n.expired && !n.unsigned_peer_api_only)
-            {
+            if !self.peer_db.get(&nk).is_some_and(|(id, n)| {
+                self.peer_db.is_tunnel_peer_owner(id)
+                    && self.endpoint_disco_owners.get(&nk) == Some(&n.stable_id)
+            }) {
                 continue;
             }
             for dk in [ep.key_from_control(), ep.key_from_tsmp()]
@@ -1361,13 +1364,23 @@ impl PeerTracker {
             );
             return false;
         };
-        if existing.expired || existing.unsigned_peer_api_only {
+        if existing.expired
+            || existing.unsigned_peer_api_only
+            || !self.peer_db.is_tunnel_peer_owner(peer)
+        {
             tracing::debug!(
                 ?peer,
                 expired = existing.expired,
                 unsigned = existing.unsigned_peer_api_only,
-                "ignoring TSMP disco-key advertisement from expired or unsigned peer"
+                "ignoring TSMP disco-key advertisement from expired, unsigned, or non-owner peer"
             );
+            return false;
+        }
+        if self
+            .endpoint_disco_owners
+            .get(&existing.node_key)
+            .is_some_and(|sid| sid != &existing.stable_id)
+        {
             return false;
         }
         let node_key = existing.node_key;
@@ -1476,11 +1489,19 @@ impl PeerTracker {
         let Some((_, old)) = self.peer_db.get(&displaced_id) else {
             return;
         };
+        let old_nk = old.node_key;
+        let old_sid = old.stable_id.clone();
         let mut scrubbed = old.clone();
         scrubbed.disco_key = None;
         self.peer_db.upsert(&scrubbed);
         self.peer_db.set_inactive_disco_key(displaced_id, None);
         self.peer_db.set_unverified_tsmp(displaced_id, false);
+        if self.endpoint_disco_owners.get(&old_nk) == Some(&old_sid)
+            && let Some(prev) = self.endpoint_disco.remove(&old_nk)
+        {
+            self.endpoint_disco_owners.remove(&old_nk);
+            self.track_disco_cofactors(old_nk, Some(prev), EndpointDisco::default());
+        }
     }
 
     /// Apply the sender key of an inbound disco frame to this peer's two-slot disco state — the
@@ -1516,8 +1537,7 @@ impl PeerTracker {
             tracing::debug!(?peer, "disco received for an unknown peer; ignoring");
             return false;
         };
-        if existing.expired || existing.unsigned_peer_api_only || !self.peer_db.is_node_owner(peer)
-        {
+        if !self.peer_db.is_tunnel_peer_owner(peer) {
             return false;
         }
 
@@ -1677,18 +1697,16 @@ impl PeerTracker {
         let local_tn_owned = self.peer_db.local_tailnet().map(str::to_owned);
         let local_tn = local_tn_owned.as_deref();
         let foreign_dup_of_live_local = !node.in_local_tailnet(local_tn)
-            && (self.peer_db.get(&node_key).is_some_and(|(_, owner)| {
+            && (self.peer_db.get(&node_key).is_some_and(|(oid, owner)| {
                 owner.stable_id != node.stable_id
-                    && !owner.expired
-                    && !owner.unsigned_peer_api_only
+                    && self.peer_db.is_tunnel_peer_owner(oid)
                     && owner.in_local_tailnet(local_tn)
             }) || ts_keys::x25519_cofactor_id(&node_key.to_bytes())
                 .and_then(|cid| self.peer_db.cofactor_owner(&cid))
                 .and_then(|oid| self.peer_db.get(&oid))
-                .is_some_and(|(_, owner)| {
+                .is_some_and(|(oid, owner)| {
                     owner.stable_id != node.stable_id
-                        && !owner.expired
-                        && !owner.unsigned_peer_api_only
+                        && self.peer_db.is_tunnel_peer_owner(oid)
                         && owner.in_local_tailnet(local_tn)
                 }));
         if foreign_dup_of_live_local {
@@ -1742,8 +1760,8 @@ impl PeerTracker {
                     let Some(ep) = self.endpoint_disco.get(&other_nk) else {
                         continue;
                     };
-                    let other_entry = self.peer_db.get(&other_nk).and_then(|(_, n)| {
-                        (!n.expired && !n.unsigned_peer_api_only && n.stable_id != node.stable_id)
+                    let other_entry = self.peer_db.get(&other_nk).and_then(|(oid, n)| {
+                        (self.peer_db.is_tunnel_peer_owner(oid) && n.stable_id != node.stable_id)
                             .then_some(n)
                     });
                     let ctl_match = ep
@@ -1867,9 +1885,9 @@ impl PeerTracker {
 
         let owners = &self.endpoint_disco_owners;
         self.endpoint_disco.retain(|node_key, _| {
-            peers
-                .get(node_key)
-                .is_some_and(|(_, n)| owners.get(node_key) == Some(&n.stable_id))
+            peers.get(node_key).is_some_and(|(id, n)| {
+                peers.is_tunnel_peer_owner(id) && owners.get(node_key) == Some(&n.stable_id)
+            })
         });
         self.endpoint_disco_owners
             .retain(|node_key, _| self.endpoint_disco.contains_key(node_key));

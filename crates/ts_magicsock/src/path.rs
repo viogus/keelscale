@@ -539,6 +539,9 @@ impl PeerPaths {
     /// trusted, so nothing has to be re-discovered either way.
     pub fn set_heartbeat_disabled(&mut self, disabled: bool) {
         self.heartbeat_disabled = disabled;
+        if !disabled {
+            self.pending_udp_rx = None;
+        }
     }
 
     /// Record an inbound packet from `src` for this peer — Go magicsock `endpoint.noteRecvActivity`,
@@ -570,27 +573,42 @@ impl PeerPaths {
         }
     }
 
-    /// Record the source address/time of an inbound UDP datagram matching `best` under silent-disco
-    /// WITHOUT extending `trust_until` until WireGuard AEAD verifies via [`Self::confirm_pending_udp_rx`].
-    pub fn record_pending_udp_rx(&mut self, src: SocketAddr, now: Instant) {
-        if self.heartbeat_disabled && self.best == Some(src) {
-            self.pending_udp_rx = Some((src, now));
-        }
+    /// Whether a pre-AEAD UDP receive observation is currently awaiting WireGuard confirmation.
+    #[inline]
+    pub fn has_pending_udp_rx(&self) -> bool {
+        self.pending_udp_rx.is_some()
     }
 
-    /// Extend `trust_until` after WireGuard AEAD authenticates a UDP packet from this peer.
-    pub fn confirm_pending_udp_rx(&mut self, now: Instant) {
+    /// Record the source address/time of an inbound UDP datagram matching `best` under silent-disco
+    /// WITHOUT extending `trust_until` until WireGuard AEAD verifies via [`Self::confirm_pending_udp_rx`].
+    /// Returns `true` if a pending observation was stored.
+    pub fn record_pending_udp_rx(&mut self, src: SocketAddr, now: Instant) -> bool {
+        if self.heartbeat_disabled && self.best == Some(src) {
+            self.pending_udp_rx = Some((src, now));
+            return true;
+        }
+        false
+    }
+
+    /// Extend `trust_until` after WireGuard AEAD authenticates a direct UDP packet arriving from
+    /// `confirmed_src` matching both the recorded pending source and the stored `best`.
+    /// Returns `true` if a pending observation was cleared.
+    pub fn confirm_pending_udp_rx(&mut self, confirmed_src: SocketAddr, now: Instant) -> bool {
         if !self.heartbeat_disabled {
-            self.pending_udp_rx = None;
-            return;
+            return self.pending_udp_rx.take().is_some();
         }
-        if let Some((src, rx_at)) = self.pending_udp_rx
-            && self.best == Some(src)
-            && now.saturating_duration_since(rx_at) <= TRUST_DURATION
-        {
-            self.trust_until = Some(now + TRUST_DURATION);
-            self.pending_udp_rx = None;
+        if let Some((src, rx_at)) = self.pending_udp_rx {
+            if now.saturating_duration_since(rx_at) > TRUST_DURATION {
+                self.pending_udp_rx = None;
+                return true;
+            }
+            if src == confirmed_src && self.best == Some(confirmed_src) {
+                self.trust_until = Some(now + TRUST_DURATION);
+                self.pending_udp_rx = None;
+                return true;
+            }
         }
+        false
     }
 
     /// Record traffic with this peer, or an explicit ping to it — Go magicsock
@@ -641,6 +659,14 @@ impl PeerPaths {
         self.candidates
             .get(&addr)
             .is_some_and(|c| c.source == CandidateSource::Netmap)
+    }
+
+    /// Iterate over authoritative control-plane netmap candidate addresses.
+    pub(crate) fn netmap_candidates(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.candidates
+            .iter()
+            .filter(|(_, c)| c.source == CandidateSource::Netmap)
+            .map(|(&addr, _)| addr)
     }
 
     /// Whether `addr` is backed by control-plane netmap authority OR a `Pong`-confirmed direct UDP
@@ -710,6 +736,7 @@ impl PeerPaths {
         self.best = None;
         self.trust_until = None;
         self.confirmed_by = None;
+        self.pending_udp_rx = None;
         self.in_flight.clear();
         for cand in self.candidates.values_mut() {
             cand.local_ip = None;
@@ -771,6 +798,7 @@ impl PeerPaths {
     pub fn invalidate_disco_path(&mut self) {
         self.trust_until = None;
         self.confirmed_by = None;
+        self.pending_udp_rx = None;
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
@@ -822,6 +850,7 @@ impl PeerPaths {
             self.best = None;
             self.trust_until = None;
             self.confirmed_by = None;
+            self.pending_udp_rx = None;
         }
 
         // Drop any in-flight pings aimed at removed addresses so a late pong can't resurrect a

@@ -381,6 +381,8 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
         };
         let mut sd = auth_sync_shutdown;
         let mut retry_delay: Option<Duration> = None;
+        let mut last_sync_at: Option<std::time::Instant> = None;
+        const MIN_AUTH_SYNC_INTERVAL: Duration = Duration::from_millis(200);
         loop {
             let should_sync = tokio::select! {
                 _ = sd.changed() => {
@@ -400,6 +402,23 @@ pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlH
             if !should_sync {
                 continue;
             }
+            if retry_delay.is_none()
+                && let Some(prev) = last_sync_at
+            {
+                let elapsed = prev.elapsed();
+                if elapsed < MIN_AUTH_SYNC_INTERVAL {
+                    let wait = MIN_AUTH_SYNC_INTERVAL - elapsed;
+                    tokio::select! {
+                        _ = sd.changed() => {
+                            if *sd.borrow() {
+                                return;
+                            }
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+            last_sync_at = Some(std::time::Instant::now());
             let keys = auth_sync_state.authorized_node_keys();
             let out_clone = out_path.clone();
             let pid_clone = pid_file.clone();

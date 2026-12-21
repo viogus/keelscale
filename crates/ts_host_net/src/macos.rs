@@ -404,7 +404,7 @@ impl HostNet for MacOsHostNet {
         let effective_domains: Vec<String> = if has_other_cgnat {
             dns.match_domains
                 .iter()
-                .filter(|d| !crate::is_cgnat_rev_arpa_domain(d))
+                .filter(|d| !crate::is_cgnat_overlapping_rev_arpa_domain(d))
                 .cloned()
                 .collect()
         } else {
