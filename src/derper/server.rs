@@ -431,9 +431,59 @@ fn bind_tcp_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)>
     Ok((tokio_listener, local))
 }
 
+struct InflightTracker {
+    counts: Mutex<HashMap<NodePublicKey, u8>>,
+}
+
+impl InflightTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, src: NodePublicKey, cap: u8) -> Option<InflightSlotGuard> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = counts.get(&src).copied().unwrap_or(0);
+        if cur >= cap {
+            return None;
+        }
+        counts.insert(src, cur.saturating_add(1));
+        Some(InflightSlotGuard {
+            tracker: Arc::clone(self),
+            src,
+        })
+    }
+}
+
+struct InflightSlotGuard {
+    tracker: Arc<InflightTracker>,
+    src: NodePublicKey,
+}
+
+impl Drop for InflightSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cnt) = counts.get_mut(&self.src) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                counts.remove(&self.src);
+            }
+        }
+    }
+}
+
 struct OutboundPacket {
     src: NodePublicKey,
     data: Bytes,
+    _slot: Option<InflightSlotGuard>,
 }
 
 enum ControlFrame {
@@ -448,8 +498,11 @@ enum ControlFrame {
 struct ClientHandle {
     conn_id: u64,
     is_preferred: bool,
+    open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
     send_tx: mpsc::Sender<OutboundPacket>,
     disco_tx: mpsc::Sender<OutboundPacket>,
+    data_inflight: Arc<InflightTracker>,
+    disco_inflight: Arc<InflightTracker>,
     ctrl_tx: mpsc::Sender<ControlFrame>,
     evict_tx: watch::Sender<Option<&'static str>>,
     permit_handoff: Arc<Mutex<Option<tokio::sync::oneshot::Sender<OwnedSemaphorePermit>>>>,
@@ -462,11 +515,46 @@ struct NodeClients {
     pending_handoffs: usize,
 }
 
-const DERP_DISCO_TX_BURST_MT: u64 = 128_000;
-const DERP_DISCO_TX_REFILL_PER_SEC: u64 = 64;
+const DERP_DISCO_TX_BURST_MT: u64 = 16_000;
+const DERP_DISCO_TX_REFILL_PER_SEC: u64 = 16;
+const DERP_DATA_TX_BURST_BYTES: u64 = 4 * 1024 * 1024;
+const DERP_DATA_TX_BYTES_PER_SEC: u64 = 2 * 1024 * 1024;
+const MAX_DISCO_INFLIGHT_PER_SENDER: u8 = 8;
+const MAX_DATA_INFLIGHT_PER_SENDER: u8 = 16;
+const MAX_OPEN_SESSIONS_PER_IP: usize = 32;
+const MAX_OPEN_SESSIONS_PER_V6_SLASH48: usize = 64;
 const MAX_DISCO_WRITE_STREAK: u8 = 4;
 const MAX_DISCO_RATE_ENTRIES: usize = 4_096;
-const MAX_PRIORITY_DISCO_BYTES: usize = 2_048;
+const MAX_PRIORITY_DISCO_BYTES: usize = 1_536;
+
+fn refill_and_take_data_tx(
+    state: &mut (u64, std::time::Instant),
+    bytes: u64,
+    now: std::time::Instant,
+) -> bool {
+    let raw_ms = now.saturating_duration_since(state.1).as_millis();
+    let elapsed_ms = raw_ms.min(60_000) as u64;
+    if elapsed_ms > 0 {
+        let added = elapsed_ms
+            .saturating_mul(DERP_DATA_TX_BYTES_PER_SEC)
+            .saturating_div(1_000);
+        if added > 0 {
+            state.0 = state.0.saturating_add(added).min(DERP_DATA_TX_BURST_BYTES);
+            if state.0 >= DERP_DATA_TX_BURST_BYTES || raw_ms >= 60_000 {
+                state.1 = now;
+            } else {
+                state.1 += Duration::from_millis(elapsed_ms);
+            }
+        } else if raw_ms >= 60_000 {
+            state.1 = now;
+        }
+    }
+    if state.0 < bytes {
+        return false;
+    }
+    state.0 -= bytes;
+    true
+}
 
 fn refill_and_take_disco_tx(
     state: &mut (u64, std::time::Instant),
@@ -524,6 +612,10 @@ impl Drop for PendingHandoffGuard {
 pub(super) struct ClientSet {
     by_key: HashMap<NodePublicKey, NodeClients>,
     disco_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
+    disco_ip_rates: HashMap<IpAddr, (u64, std::time::Instant)>,
+    data_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
+    open_ip_counts: HashMap<IpAddr, usize>,
+    open_s48_counts: HashMap<[u8; 6], usize>,
 }
 
 #[cfg(test)]
@@ -534,34 +626,88 @@ impl ClientSet {
 }
 
 impl ClientSet {
-    fn register(&mut self, key: NodePublicKey, handle: ClientHandle) {
-        let entry = self.by_key.entry(key).or_default();
-        if entry.conns.len() >= MAX_CONNS_PER_KEY {
-            let evicted = entry.conns.remove(0);
-            let _ = evicted.evict_tx.send(Some(
-                "evicted oldest connection after reaching per-key limit",
-            ));
+    fn open_cap_allows(&self, bucket: IpAddr, s48: Option<[u8; 6]>) -> bool {
+        if self.open_ip_counts.get(&bucket).copied().unwrap_or(0) >= MAX_OPEN_SESSIONS_PER_IP {
+            return false;
         }
-        entry.conns.push(handle);
+        if let Some(p) = s48
+            && self.open_s48_counts.get(&p).copied().unwrap_or(0)
+                >= MAX_OPEN_SESSIONS_PER_V6_SLASH48
+        {
+            return false;
+        }
+        true
+    }
+
+    fn inc_open_counts(&mut self, open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>) {
+        if let Some((bucket, s48)) = open_ip_bucket {
+            *self.open_ip_counts.entry(bucket).or_insert(0) += 1;
+            if let Some(p) = s48 {
+                *self.open_s48_counts.entry(p).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn dec_open_counts(&mut self, open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>) {
+        if let Some((bucket, s48)) = open_ip_bucket {
+            if let Some(cnt) = self.open_ip_counts.get_mut(&bucket) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.open_ip_counts.remove(&bucket);
+                }
+            }
+            if let Some(p) = s48
+                && let Some(cnt) = self.open_s48_counts.get_mut(&p)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.open_s48_counts.remove(&p);
+                }
+            }
+        }
+    }
+
+    fn register(&mut self, key: NodePublicKey, handle: ClientHandle) {
+        let open_ip = handle.open_ip_bucket;
+        let evicted_open = {
+            let entry = self.by_key.entry(key).or_default();
+            let ev = if entry.conns.len() >= MAX_CONNS_PER_KEY {
+                let evicted = entry.conns.remove(0);
+                let _ = evicted.evict_tx.send(Some(
+                    "evicted oldest connection after reaching per-key limit",
+                ));
+                evicted.open_ip_bucket
+            } else {
+                None
+            };
+            entry.conns.push(handle);
+            ev
+        };
+        self.dec_open_counts(evicted_open);
+        self.inc_open_counts(open_ip);
     }
 
     fn evict_oldest_for_key(
         &mut self,
         key: &NodePublicKey,
     ) -> Option<tokio::sync::oneshot::Receiver<OwnedSemaphorePermit>> {
-        let entry = self.by_key.get_mut(key)?;
-        if entry.conns.is_empty() {
-            return None;
-        }
-        let evicted = entry.conns.remove(0);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        *evicted
-            .permit_handoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-        let _ = evicted
-            .evict_tx
-            .send(Some("evicted older session on same-key reconnect"));
+        let (evicted_open, rx) = {
+            let entry = self.by_key.get_mut(key)?;
+            if entry.conns.is_empty() {
+                return None;
+            }
+            let evicted = entry.conns.remove(0);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *evicted
+                .permit_handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+            let _ = evicted
+                .evict_tx
+                .send(Some("evicted older session on same-key reconnect"));
+            (evicted.open_ip_bucket, rx)
+        };
+        self.dec_open_counts(evicted_open);
         Some(rx)
     }
 
@@ -577,21 +723,25 @@ impl ClientSet {
             .filter(|(_, entry)| entry.conns.len() > 1)
             .max_by_key(|(_, entry)| entry.conns.len())
             .map(|(k, _)| *k)?;
-        let entry = self.by_key.get_mut(&victim_key)?;
-        let pos = entry
-            .conns
-            .iter()
-            .position(|h| !h.is_preferred)
-            .unwrap_or(0);
-        let evicted = entry.conns.remove(pos);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        *evicted
-            .permit_handoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-        let _ = evicted.evict_tx.send(Some(
-            "evicted duplicate session under client capacity pressure",
-        ));
+        let (evicted_open, rx) = {
+            let entry = self.by_key.get_mut(&victim_key)?;
+            let pos = entry
+                .conns
+                .iter()
+                .position(|h| !h.is_preferred)
+                .unwrap_or(0);
+            let evicted = entry.conns.remove(pos);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *evicted
+                .permit_handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+            let _ = evicted.evict_tx.send(Some(
+                "evicted duplicate session under client capacity pressure",
+            ));
+            (evicted.open_ip_bucket, rx)
+        };
+        self.dec_open_counts(evicted_open);
         Some(rx)
     }
 
@@ -614,10 +764,34 @@ impl ClientSet {
 
     fn route_packet(&mut self, src: NodePublicKey, dst: NodePublicKey, data: Bytes) {
         let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(&data);
+        let now = std::time::Instant::now();
 
-        let target_tx = {
+        let target = {
             if is_disco {
-                let now = std::time::Instant::now();
+                let src_open_ip = self
+                    .by_key
+                    .get(&src)
+                    .and_then(|e| e.conns.last())
+                    .and_then(|c| c.open_ip_bucket.map(|(ip, _)| ip));
+                if let Some(ip_bucket) = src_open_ip {
+                    if !self.disco_ip_rates.contains_key(&ip_bucket)
+                        && self.disco_ip_rates.len() >= MAX_DISCO_RATE_ENTRIES
+                        && let Some(oldest) = self
+                            .disco_ip_rates
+                            .iter()
+                            .min_by_key(|(_, (_, last))| *last)
+                            .map(|(&k, _)| k)
+                    {
+                        self.disco_ip_rates.remove(&oldest);
+                    }
+                    let ip_st = self
+                        .disco_ip_rates
+                        .entry(ip_bucket)
+                        .or_insert((DERP_DISCO_TX_BURST_MT, now));
+                    if !refill_and_take_disco_tx(ip_st, now) {
+                        return;
+                    }
+                }
                 if !self.disco_sender_rates.contains_key(&src)
                     && self.disco_sender_rates.len() >= MAX_DISCO_RATE_ENTRIES
                     && let Some(oldest) = self
@@ -635,6 +809,24 @@ impl ClientSet {
                 if !refill_and_take_disco_tx(st, now) {
                     return;
                 }
+            } else {
+                if !self.data_sender_rates.contains_key(&src)
+                    && self.data_sender_rates.len() >= MAX_DISCO_RATE_ENTRIES
+                    && let Some(oldest) = self
+                        .data_sender_rates
+                        .iter()
+                        .min_by_key(|(_, (_, last))| *last)
+                        .map(|(&k, _)| k)
+                {
+                    self.data_sender_rates.remove(&oldest);
+                }
+                let st = self
+                    .data_sender_rates
+                    .entry(src)
+                    .or_insert((DERP_DATA_TX_BURST_BYTES, now));
+                if !refill_and_take_data_tx(st, data.len() as u64, now) {
+                    return;
+                }
             }
             if let Some(src_entry) = self.by_key.get_mut(&src)
                 && src_entry.sent_to.len() < MAX_SENT_TO_TRACKED
@@ -650,16 +842,30 @@ impl ClientSet {
                     .or_else(|| dst_entry.conns.last());
                 chosen.map(|c| {
                     if is_disco {
-                        c.disco_tx.clone()
+                        (
+                            c.disco_tx.clone(),
+                            Arc::clone(&c.disco_inflight),
+                            MAX_DISCO_INFLIGHT_PER_SENDER,
+                        )
                     } else {
-                        c.send_tx.clone()
+                        (
+                            c.send_tx.clone(),
+                            Arc::clone(&c.data_inflight),
+                            MAX_DATA_INFLIGHT_PER_SENDER,
+                        )
                     }
                 })
             })
         };
 
-        if let Some(tx) = target_tx {
-            drop(tx.try_send(OutboundPacket { src, data }));
+        if let Some((tx, tracker, cap)) = target {
+            if let Some(slot) = tracker.try_acquire(src, cap) {
+                drop(tx.try_send(OutboundPacket {
+                    src,
+                    data,
+                    _slot: Some(slot),
+                }));
+            }
             return;
         }
 
@@ -715,19 +921,28 @@ impl ClientSet {
     }
 
     pub(super) fn unregister(&mut self, key: NodePublicKey, conn_id: u64) {
+        let mut removed_open = Vec::new();
         let sent_to_notify = {
             let Some(entry) = self.by_key.get_mut(&key) else {
                 return;
             };
-            entry.conns.retain(|h| h.conn_id != conn_id);
-            if !entry.conns.is_empty() {
-                return;
+            entry.conns.retain(|h| {
+                if h.conn_id == conn_id {
+                    removed_open.push(h.open_ip_bucket);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !entry.conns.is_empty() || entry.pending_handoffs > 0 {
+                None
+            } else {
+                self.by_key.remove(&key).map(|e| e.sent_to)
             }
-            if entry.pending_handoffs > 0 {
-                return;
-            }
-            self.by_key.remove(&key).map(|e| e.sent_to)
         };
+        for open in removed_open {
+            self.dec_open_counts(open);
+        }
 
         if let Some(peers) = sent_to_notify {
             self.notify_peer_gone_disconnected(key, peers);
@@ -1434,11 +1649,36 @@ async fn handle_tcp_conn(
     fr.decoder_mut().enter_established();
     drop((hs_permit, ip_permit));
 
+    let open_ip_bucket = (!state.verifier.is_configured()
+        && !peer_addr.ip().to_canonical().is_loopback())
+    .then(|| {
+        (
+            handshake_rate_bucket(peer_addr.ip()),
+            ipv6_slash48_bucket(peer_addr.ip()),
+        )
+    });
+    if let Some((ip_b, s48)) = open_ip_bucket {
+        let set = state
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !set.open_cap_allows(ip_b, s48) {
+            tracing::warn!(%peer_addr, %client_key, "open DERP per-IP/prefix session cap reached, rejecting client");
+            return;
+        }
+    }
+
     let acquire_res = {
         let mut set = state
             .clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((ip_b, s48)) = open_ip_bucket
+            && !set.open_cap_allows(ip_b, s48)
+        {
+            tracing::warn!(%peer_addr, %client_key, "open DERP per-IP/prefix session cap reached, rejecting client");
+            return;
+        }
         match Arc::clone(&state.client_sem).try_acquire_owned() {
             Ok(p) => {
                 set.begin_pending_handoff(client_key);
@@ -1502,6 +1742,7 @@ async fn handle_tcp_conn(
         client_key,
         can_ack_pings,
         peer_addr,
+        open_ip_bucket,
         state,
         verify_gen,
         client_permit,
@@ -1536,6 +1777,7 @@ async fn run_derp_session(
     client_key: NodePublicKey,
     can_ack_pings: bool,
     peer_addr: SocketAddr,
+    open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
     state: Arc<DerpServerState>,
     mut verified_gen: u64,
     client_permit: OwnedSemaphorePermit,
@@ -1581,13 +1823,22 @@ async fn run_derp_session(
             tracing::debug!(%peer_addr, %client_key, "concurrent SIGHUP during DERP session registration; failing closed");
             return;
         }
+        if let Some((ip_b, s48)) = open_ip_bucket
+            && !set.open_cap_allows(ip_b, s48)
+        {
+            tracing::debug!(%peer_addr, %client_key, "open DERP per-IP/prefix session cap reached during registration");
+            return;
+        }
         set.register(
             client_key,
             ClientHandle {
                 conn_id,
                 is_preferred: false,
+                open_ip_bucket,
                 send_tx,
                 disco_tx,
+                data_inflight: InflightTracker::new(),
+                disco_inflight: InflightTracker::new(),
                 ctrl_tx: ctrl_tx.clone(),
                 evict_tx,
                 permit_handoff: Arc::clone(&permit_handoff),
@@ -1938,9 +2189,16 @@ where
             ci.key
         )));
     };
-    if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes()) {
+    if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes())
+        || ci.key.to_bytes() == state.keypair.public.to_bytes()
+        || ts_keys::is_same_x25519_shared_secret_as_self(
+            &state.keypair.private.to_bytes(),
+            &ci.key.to_bytes(),
+        )
+    {
         return Err(DerperError::Protocol(
-            "rejecting non-canonical or low-order Curve25519 client node key".into(),
+            "rejecting non-canonical, low-order, or self-equivalent Curve25519 client node key"
+                .into(),
         ));
     }
 
@@ -2044,13 +2302,13 @@ mod rate_bucket_tests {
 
         let t0 = Instant::now();
         let mut st = (DERP_DISCO_TX_BURST_MT, t0);
-        for _ in 0..128 {
+        for _ in 0..(DERP_DISCO_TX_BURST_MT / 1_000) {
             assert!(refill_and_take_disco_tx(&mut st, t0));
         }
         assert!(!refill_and_take_disco_tx(&mut st, t0));
         assert!(refill_and_take_disco_tx(
             &mut st,
-            t0 + Duration::from_millis(20)
+            t0 + Duration::from_millis(100)
         ));
         assert!(st.0 <= DERP_DISCO_TX_BURST_MT);
 
@@ -2093,8 +2351,11 @@ mod rate_bucket_tests {
             ClientHandle {
                 conn_id: 1,
                 is_preferred: true,
+                open_ip_bucket: None,
                 send_tx: tx,
                 disco_tx: dtx,
+                data_inflight: super::InflightTracker::new(),
+                disco_inflight: super::InflightTracker::new(),
                 ctrl_tx: ctx,
                 evict_tx: etx,
                 permit_handoff: Arc::new(Mutex::new(None)),
@@ -2118,5 +2379,93 @@ mod rate_bucket_tests {
         assert!(set.disco_sender_rates[&src].0 < 1_000);
         const { assert!(DERP_DISCO_TX_BURST_MT > 0) };
         let _ = handshake_rate_bucket("198.51.100.1".parse().unwrap());
+    }
+
+    #[test]
+    fn post_e7ead44_derper_per_sender_queue_cap_and_open_ip_cap() {
+        use super::{
+            ClientHandle, ClientSet, MAX_DISCO_INFLIGHT_PER_SENDER, MAX_OPEN_SESSIONS_PER_IP,
+        };
+        use bytes::Bytes;
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{mpsc, watch};
+
+        let src1 = ts_keys::NodePrivateKey::random().public_key();
+        let src2 = ts_keys::NodePrivateKey::random().public_key();
+        let dst = ts_keys::NodePrivateKey::random().public_key();
+        let mut set = ClientSet::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let (dtx, mut drx) = mpsc::channel(32);
+        let (ctx, _crx) = mpsc::channel(4);
+        let (etx, _erx) = watch::channel(None);
+        set.register(
+            dst,
+            ClientHandle {
+                conn_id: 1,
+                is_preferred: true,
+                open_ip_bucket: None,
+                send_tx: tx,
+                disco_tx: dtx,
+                data_inflight: super::InflightTracker::new(),
+                disco_inflight: super::InflightTracker::new(),
+                ctrl_tx: ctx,
+                evict_tx: etx,
+                permit_handoff: Arc::new(Mutex::new(None)),
+            },
+        );
+
+        let mut small = vec![0u8; 64];
+        small[..6].copy_from_slice(&ts_disco_protocol::Header::MAGIC);
+        let pkt = Bytes::from(small);
+        for _ in 0..12 {
+            set.route_packet(src1, dst, pkt.clone());
+        }
+        let mut held = Vec::new();
+        while let Ok(item) = drx.try_recv() {
+            held.push(item);
+        }
+        assert_eq!(held.len(), usize::from(MAX_DISCO_INFLIGHT_PER_SENDER));
+
+        // Independent sender `src2` is unaffected by `src1`'s inflight saturation.
+        set.route_packet(src2, dst, pkt.clone());
+        let src2_pkt = drx.try_recv().expect("src2 must not be starved by src1");
+        drop(src2_pkt);
+
+        // Dropping one held packet from `src1` frees a slot for `src1` to enqueue again.
+        drop(held.pop());
+        set.route_packet(src1, dst, pkt);
+        assert!(drx.try_recv().is_ok());
+
+        // Open-mode per-IP active session cap rejects at MAX_OPEN_SESSIONS_PER_IP and recovers on unregister.
+        let mut open_set = ClientSet::default();
+        let ip: std::net::IpAddr = "198.51.100.200".parse().unwrap();
+        let mut keys = Vec::new();
+        for i in 0..MAX_OPEN_SESSIONS_PER_IP {
+            let k = ts_keys::NodePrivateKey::random().public_key();
+            let (tx, _rx) = mpsc::channel(1);
+            let (dtx, _drx) = mpsc::channel(1);
+            let (ctx, _crx) = mpsc::channel(1);
+            let (etx, _erx) = watch::channel(None);
+            open_set.register(
+                k,
+                ClientHandle {
+                    conn_id: i as u64 + 1,
+                    is_preferred: true,
+                    open_ip_bucket: Some((ip, None)),
+                    send_tx: tx,
+                    disco_tx: dtx,
+                    data_inflight: super::InflightTracker::new(),
+                    disco_inflight: super::InflightTracker::new(),
+                    ctrl_tx: ctx,
+                    evict_tx: etx,
+                    permit_handoff: Arc::new(Mutex::new(None)),
+                },
+            );
+            keys.push((k, i as u64 + 1));
+        }
+        assert!(!open_set.open_cap_allows(ip, None));
+        let (k0, cid0) = keys.remove(0);
+        open_set.unregister(k0, cid0);
+        assert!(open_set.open_cap_allows(ip, None));
     }
 }

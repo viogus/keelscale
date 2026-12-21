@@ -41,10 +41,12 @@ pub type LearnedDiscoKey = (PeerId, ts_packet::tsmp::DiscoKeyAdvertisement);
 /// Default maximum number of distinct peers tracked in a bounded [`disco_key_channel`].
 pub const DEFAULT_DISCO_KEY_SINK_CAP: usize = 1024;
 
+const DISCO_KEY_DEDUP_TTL: Duration = Duration::from_secs(30);
+
 struct DiscoKeyQueueState {
     order: std::collections::VecDeque<PeerId>,
     latest: HashMap<PeerId, ts_packet::tsmp::DiscoKeyAdvertisement>,
-    last_emitted: HashMap<PeerId, [u8; 32]>,
+    last_emitted: HashMap<PeerId, ([u8; 32], Instant)>,
     max_peers: usize,
 }
 
@@ -52,13 +54,18 @@ impl DiscoKeyQueueState {
     fn pop_next(&mut self) -> Option<LearnedDiscoKey> {
         let peer = self.order.pop_front()?;
         let advert = self.latest.remove(&peer)?;
+        let now = Instant::now();
         if self.last_emitted.len() >= self.max_peers
             && !self.last_emitted.contains_key(&peer)
-            && let Some(evict) = self.last_emitted.keys().next().copied()
+            && let Some(evict) = self
+                .last_emitted
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
         {
             self.last_emitted.remove(&evict);
         }
-        self.last_emitted.insert(peer, advert.key);
+        self.last_emitted.insert(peer, (advert.key, now));
         Some((peer, advert))
     }
 }
@@ -91,8 +98,11 @@ impl DataplaneToDiscoKeySink {
                 .latest
                 .get(&peer)
                 .is_some_and(|cur| cur.key == advert.key);
-            let dup_emitted =
-                !st.latest.contains_key(&peer) && st.last_emitted.get(&peer) == Some(&advert.key);
+            let now = Instant::now();
+            let dup_emitted = !st.latest.contains_key(&peer)
+                && st.last_emitted.get(&peer).is_some_and(|&(k, ts)| {
+                    k == advert.key && now.saturating_duration_since(ts) < DISCO_KEY_DEDUP_TTL
+                });
             if dup_queued || dup_emitted {
                 false
             } else {

@@ -517,15 +517,20 @@ async fn ask_doh_tun(
                     })
                     .filter_map(|ip| {
                         let hop = rt.routes.classify_v4(ip, hop.doh.port)?;
-                        if rt.refuse_private_underlay
-                            && let TunIpHop::UnderlayHost(sa) = hop
-                            && ts_forwarder::refuse_direct_host_exit_dst(
-                                ts_forwarder::FlowClass::ExitNode,
-                                sa,
-                            )
-                            .is_err()
-                        {
-                            return None;
+                        if rt.refuse_private_underlay {
+                            match hop {
+                                TunIpHop::Overlay(_) => return None,
+                                TunIpHop::UnderlayHost(sa) => {
+                                    if ts_forwarder::refuse_direct_host_exit_dst(
+                                        ts_forwarder::FlowClass::ExitNode,
+                                        sa,
+                                    )
+                                    .is_err()
+                                    {
+                                        return None;
+                                    }
+                                }
+                            }
                         }
                         Some(hop)
                     })

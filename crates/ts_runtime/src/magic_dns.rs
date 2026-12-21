@@ -233,20 +233,16 @@ impl DnsView {
     }
 
     /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
+    /// Check `self_node` first so an external or colliding peer can never shadow self.
     fn node_by_name(&self, name: &str) -> Option<Node> {
-        if let Some(node) = self
-            .peers
+        if let Some(me) = self.self_node.as_ref().filter(|n| n.matches_name(name)) {
+            return Some(me.clone());
+        }
+
+        self.peers
             .as_ref()
             .and_then(|p| p.get(&name).map(|(_, n)| n.clone()))
             .filter(|n| !n.expired && !n.unsigned_peer_api_only)
-        {
-            return Some(node);
-        }
-
-        self.self_node
-            .as_ref()
-            .filter(|n| n.matches_name(name))
-            .cloned()
     }
 
     /// Find the node a **parent** of `canon` names, when that node is a *subdomain host* — a node
@@ -311,6 +307,13 @@ impl DnsView {
             }
         };
 
+        if !canon.contains('.') && !self.cfg.search_domains.is_empty() {
+            for suffix in &self.cfg.search_domains {
+                if let Some(node) = self.node_by_name(&format!("{canon}.{suffix}")) {
+                    return Some(addr_of(node));
+                }
+            }
+        }
         if let Some(node) = self.node_by_name(canon) {
             return Some(addr_of(node));
         }
@@ -408,7 +411,6 @@ impl DnsView {
         Upstreams::None
     }
 
-    #[cfg(feature = "tun")]
     pub(crate) fn is_overlay_routed_v4(&self, ip: Ipv4Addr, recursive: bool) -> bool {
         // Explicit split-DNS routes targeting our own local LAN subnets stay on host underlay even
         // when an exit node is configured (an exit node rejects RFC1918 LAN IPs anyway). Recursive
@@ -428,7 +430,6 @@ impl DnsView {
         live_overlay_routed_by_peers_v4(peers, self.accept_routes, ip)
     }
 
-    #[cfg(feature = "tun")]
     pub(crate) fn is_blocked_unrouted_overlay_v4(&self, ip: Ipv4Addr, recursive: bool) -> bool {
         is_blocked_unrouted_overlay_v4(
             self.peers.as_deref(),
@@ -509,7 +510,7 @@ fn is_blocked_unrouted_overlay_v4(
             return true;
         }
         if accept_routes
-            && (ip.is_private() || ip.is_link_local())
+            && (ip.is_private() || (ip.is_link_local() && ip != Ipv4Addr::new(169, 254, 169, 253)))
             && !local_subnets_v4.iter().any(|net| net.contains(&ip))
         {
             return true;
@@ -1248,11 +1249,16 @@ fn forward_or_nxdomain(
 
     let (resolvers, recursive) = if is_peerapi {
         // PeerAPI DoH serves off-tailnet exit recursion only; never route through internal
-        // split-DNS `view.cfg.routes` (`RT3 #4/#5`).
-        if view.cfg.fallback_resolvers.is_empty() {
+        // split-DNS `view.cfg.routes`, while honoring Global Nameservers (`resolvers`) when
+        // `fallback_resolvers` is empty (`RT3 #4/#5`, `S3A M-1`, `S3B M-1`).
+        let upstream = if !view.cfg.fallback_resolvers.is_empty() {
+            view.cfg.fallback_resolvers.as_slice()
+        } else if !view.cfg.resolvers.is_empty() {
+            view.cfg.resolvers.as_slice()
+        } else {
             return Decision::Reply(servfail);
-        }
-        (view.cfg.fallback_resolvers.as_slice(), true)
+        };
+        (upstream, true)
     } else {
         match view.route_for(canon, use_host_fallbacks) {
             Upstreams::Route(resolvers) => (resolvers, false),
@@ -2180,7 +2186,9 @@ fn refresh_routing_fields(env: &Env, next: &mut DnsView, active_node_known: Opti
         !has_active
     } else {
         !next.peers.as_ref().is_some_and(|peers| {
-            let Some(id) = env.resolve_exit_node(peers.peers().values()) else {
+            let Some(id) =
+                env.resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+            else {
                 return false;
             };
             peers.peers().values().any(|peer| {

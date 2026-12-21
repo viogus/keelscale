@@ -639,11 +639,9 @@ impl MagicSock {
         if self.only_tcp_443() {
             return Ok(None);
         }
-        let our_pub = self.our_disco.public_key();
-        if target_peer_disco == our_pub
-            || relay_server_disco == our_pub
-            || !ts_keys::is_contributory_x25519_public(&relay_server_disco.to_bytes())
-            || !ts_keys::is_contributory_x25519_public(&target_peer_disco.to_bytes())
+        let our_pub = self.our_disco_pub;
+        if !self.is_valid_peer_disco_key(&target_peer_disco)
+            || !self.is_valid_peer_disco_key(&relay_server_disco)
         {
             return Ok(None);
         }
@@ -792,7 +790,7 @@ impl MagicSock {
         {
             return;
         }
-        let our_pub = self.our_disco.public_key();
+        let our_pub = self.our_disco_pub;
         let now = Instant::now();
         let pending = {
             let mut st = lock(&self.relay_alloc);

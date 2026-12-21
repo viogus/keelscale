@@ -287,7 +287,7 @@ impl RouteUpdater {
                     self.auto_exit_tx.send_replace(None);
                     auto_exit_changed = true;
                 }
-                sel.resolve(state.peers.peers().values())
+                sel.resolve_in_tailnet(state.peers.peers().values(), state.peers.local_tailnet())
             }
             None => {
                 if self.auto_exit_tx.borrow().is_some() {

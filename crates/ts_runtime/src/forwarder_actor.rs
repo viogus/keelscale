@@ -121,6 +121,7 @@ pub struct ForwarderActor {
 /// forwarded DNS-over-TCP query, or a forwarded `peerapi` DoH query).
 #[cfg(feature = "tun")]
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct LazyForwarderChannel {
     actor: Option<ActorRef<ForwarderActor>>,
     cached: std::sync::Arc<tokio::sync::OnceCell<Channel>>,
@@ -156,6 +157,7 @@ impl LazyForwarderChannel {
         self.cached.initialized()
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn get(&self) -> Result<Channel, Error> {
         self.cached
             .get_or_try_init(async || {
@@ -176,6 +178,7 @@ impl LazyForwarderChannel {
 /// (netstack mode and unit tests), a [`LazyForwarderChannel`], or a TUN host IPv4 bind address
 /// (using unmarked host sockets routed through `keel0`).
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) enum OverlayChannel {
     Ready(Channel),
     #[cfg(feature = "tun")]

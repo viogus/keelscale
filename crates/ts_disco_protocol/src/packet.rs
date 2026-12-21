@@ -212,17 +212,13 @@ impl Packet<Plaintext> {
         receiver: &DiscoPublicKey,
         nonce: [u8; Header::NONCE_LEN],
     ) -> Result<&mut Packet<Encrypted>, Error> {
-        if *receiver == secret.public_key()
-            || !ts_keys::is_contributory_x25519_public(&receiver.to_bytes())
-            || ts_keys::is_same_x25519_shared_secret_as_self(
-                &secret.to_bytes(),
-                &receiver.to_bytes(),
-            )
-        {
+        let Some(our_pub_bytes) =
+            ts_keys::validate_x25519_peer_key(&secret.to_bytes(), &receiver.to_bytes())
+        else {
             return Err(Error::CryptoFailed);
-        }
+        };
         let bx = crypto_box::SalsaBox::new(&receiver.into(), &secret.into());
-        self.encrypt_in_place_with_box(secret.public_key(), &bx, nonce)
+        self.encrypt_in_place_with_box(DiscoPublicKey::from(our_pub_bytes), &bx, nonce)
     }
 
     /// Report the type of the message stored in this packet, if it is recognized.
@@ -542,12 +538,8 @@ impl Packet<Encrypted> {
         &mut self,
         secret: &DiscoPrivateKey,
     ) -> Result<&mut Packet<Plaintext>, Error> {
-        if self.header.sender_pub == secret.public_key()
-            || !ts_keys::is_contributory_x25519_public(&self.header.sender_pub.to_bytes())
-            || ts_keys::is_same_x25519_shared_secret_as_self(
-                &secret.to_bytes(),
-                &self.header.sender_pub.to_bytes(),
-            )
+        if ts_keys::validate_x25519_peer_key(&secret.to_bytes(), &self.header.sender_pub.to_bytes())
+            .is_none()
         {
             return Err(Error::CryptoFailed);
         }

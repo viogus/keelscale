@@ -8838,3 +8838,39 @@ async fn post_93fc38e_known_ip_exempt_from_sender_bucket_and_member_verifier_rea
     sock.note_shared_sent(ep, 64, &shared_sock);
     assert_eq!(sock.connected.lock().unwrap().counted(ep), Some(0));
 }
+
+#[tokio::test]
+async fn post_e7ead44_magicsock_torsion_self_key_rejected_and_ping_sweep_survives() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_pub = our_disco.public_key();
+    let valid_peer = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        our_disco,
+        NodePublicKey::from([12u8; 32]),
+    )
+    .await
+    .unwrap();
+
+    // Exact self-key and non-canonical wire encodings are rejected at intake.
+    assert!(!sock.is_valid_peer_disco_key(&our_pub));
+    let mut non_canon = our_pub.to_bytes();
+    non_canon[31] |= 0x80;
+    assert!(!sock.is_plausible_peer_disco_wire(&DiscoPublicKey::from(non_canon)));
+    assert!(!sock.is_valid_peer_disco_key(&DiscoPublicKey::from([0u8; 32])));
+
+    let ep_self: SocketAddr = "198.51.100.1:41641".parse().unwrap();
+    let ep_ok: SocketAddr = "198.51.100.2:41641".parse().unwrap();
+    sock.add_peer_endpoints_unfiltered(our_pub, [ep_self]);
+    assert!(sock.candidate_addrs(&our_pub).is_empty());
+
+    // Passing a self key ahead of a valid peer to `emit_disco_pings` skips it without aborting
+    // the sweep for downstream peers.
+    sock.add_peer_endpoints_unfiltered(valid_peer, [ep_ok]);
+    sock.emit_disco_pings(vec![
+        (our_pub, ep_self, None, [1u8; 12]),
+        (valid_peer, ep_ok, None, [2u8; 12]),
+    ])
+    .await
+    .unwrap();
+}

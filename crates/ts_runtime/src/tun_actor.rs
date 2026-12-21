@@ -1047,10 +1047,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 return;
             }
             let accept_dns = self.env.accept_dns();
-            let exit_id = self
-                .peers
-                .as_ref()
-                .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
+            let exit_id = self.peers.as_ref().and_then(|peers| {
+                self.env
+                    .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+            });
             drop(self.apply_host_routes_and_dns(
                 &effective_dns_cfg,
                 accept_dns,
@@ -1123,10 +1123,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         let accept_dns = self.env.accept_dns();
 
         let accept_routes = self.env.accept_routes();
-        let exit_id = self
-            .peers
-            .as_ref()
-            .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
+        let exit_id = self.peers.as_ref().and_then(|peers| {
+            self.env
+                .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+        });
         let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
         let mut routes = host_routes_from_node(
             self_node,
@@ -1778,10 +1778,10 @@ impl TunActor {
     fn refresh_peer_dns_and_apply_routes(&mut self) -> Result<(), String> {
         // Resolve the configured exit node to a stable id ONCE against this peer set, reused for
         // both `exit_doh` (MagicDNS) and the host `/0` (route fold) so they cannot disagree.
-        let exit_id = self
-            .peers
-            .as_ref()
-            .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
+        let exit_id = self.peers.as_ref().and_then(|peers| {
+            self.env
+                .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+        });
 
         let accept_routes = self.env.accept_routes();
         let accept_dns = self.env.accept_dns();
@@ -1840,10 +1840,10 @@ impl TunActor {
     /// Re-verify and self-heal host TUN address, link state, policy rules, `table 5280` routes,
     /// and any previously unapplied `HostDns` transition.
     fn reconcile_host_routes_only(&mut self) -> bool {
-        let exit_id = self
-            .peers
-            .as_ref()
-            .and_then(|peers| self.env.resolve_exit_node(peers.peers().values()));
+        let exit_id = self.peers.as_ref().and_then(|peers| {
+            self.env
+                .resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())
+        });
         let accept_dns = self.env.accept_dns();
         let effective_dns_cfg = self.dns_view.borrow().cfg.clone();
         self.apply_host_routes_and_dns(

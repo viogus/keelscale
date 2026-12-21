@@ -87,7 +87,7 @@ use crate::magic_dns::check_response_size_and_set_tc;
 use crate::{
     magic_dns::{
         ClientTransport, Decision, DnsView, UpstreamTarget, UpstreamTransport, cap_response,
-        decide_for_peerapi, forward_query, response_matches_query,
+        decide_for_peerapi, response_matches_query,
     },
     packetfilter::LiveFilterRx,
 };
@@ -812,7 +812,8 @@ async fn resolve(
             }
             match channel {
                 #[cfg(feature = "tun")]
-                crate::forwarder_actor::OverlayChannel::TunHost(bind_v4) => {
+                crate::forwarder_actor::OverlayChannel::TunHost(_)
+                | crate::forwarder_actor::OverlayChannel::Lazy(_) => {
                     match crate::magic_dns::tun_forward_plan(view, eff_upstreams, false) {
                         crate::magic_dns::TunForwardPlan::Upstreams(hops) => {
                             // Never let PeerAPI DoH pivot into overlay split-DNS / private upstreams
@@ -872,7 +873,7 @@ async fn resolve(
                                 return servfail;
                             }
                             crate::magic_dns::forward_query_tun(
-                                Some(*bind_v4),
+                                None,
                                 &filtered_hops,
                                 &query,
                                 servfail,
@@ -884,39 +885,119 @@ async fn resolve(
                         crate::magic_dns::TunForwardPlan::Doh(_) => servfail,
                     }
                 }
-                crate::forwarder_actor::OverlayChannel::Ready(ch) => {
-                    forward_query(
-                        ch,
-                        &eff_upstreams,
-                        &query,
-                        servfail,
-                        PEER_CLIENT_TRANSPORT,
-                        view.upstream_tcp_retry(),
-                    )
-                    .await
-                }
-                #[cfg(feature = "tun")]
-                crate::forwarder_actor::OverlayChannel::Lazy(lazy) => {
-                    let channel = match lazy.get().await {
-                        Ok(ch) => ch,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "forwarder channel unavailable for peerapi DoH forward");
-                            return servfail;
-                        }
-                    };
-                    forward_query(
-                        &channel,
-                        &eff_upstreams,
-                        &query,
-                        servfail,
-                        PEER_CLIENT_TRANSPORT,
-                        view.upstream_tcp_retry(),
-                    )
-                    .await
+                crate::forwarder_actor::OverlayChannel::Ready(_) => {
+                    // Never forward recursive PeerAPI exit DNS back over the overlay netstack
+                    // channel; egress directly via marked host sockets after overlay/private
+                    // screening (`RT3 #5`).
+                    host_forward_upstreams(view, &eff_upstreams, &query)
+                        .await
+                        .unwrap_or(servfail)
                 }
             }
         }
     }
+}
+
+/// Forward non-overlay recursive PeerAPI exit DNS/DoH upstreams directly over marked host
+/// underlay sockets so Netstack-mode exit nodes never pivot client DNS back into overlay peers.
+async fn host_forward_upstreams(
+    view: &DnsView,
+    upstreams: &[UpstreamTarget],
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    const HOST_DOH_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(4);
+    let allow_sa = |sa: SocketAddr| {
+        if ts_forwarder::refuse_direct_host_exit_dst(ts_forwarder::FlowClass::ExitNode, sa).is_err()
+        {
+            return false;
+        }
+        match sa {
+            SocketAddr::V4(v4) => {
+                !view.is_overlay_routed_v4(*v4.ip(), false)
+                    && !view.is_blocked_unrouted_overlay_v4(*v4.ip(), false)
+            }
+            SocketAddr::V6(_) => false,
+        }
+    };
+    let mut last_soft: Option<Vec<u8>> = None;
+    for target in upstreams {
+        match target {
+            UpstreamTarget::Udp(addr) => {
+                if !allow_sa(*addr) {
+                    continue;
+                }
+                if let Some(ans) = host_forward(*addr, query).await {
+                    let rcode = ans.get(3).map(|b| b & 0x0F).unwrap_or(0);
+                    if matches!(rcode, 2 | 5) {
+                        last_soft = Some(ans);
+                        continue;
+                    }
+                    return Some(ans);
+                }
+            }
+            UpstreamTarget::Doh(doh) => {
+                let candidates: Vec<SocketAddr> = if !doh.bootstrap_v4.is_empty() {
+                    doh.bootstrap_v4
+                        .iter()
+                        .map(|ip| SocketAddr::from((*ip, doh.port)))
+                        .filter(|sa| allow_sa(*sa))
+                        .collect()
+                } else {
+                    let fb_ns: Vec<std::net::Ipv4Addr> = upstreams
+                        .iter()
+                        .filter_map(|u| match u {
+                            UpstreamTarget::Udp(SocketAddr::V4(v4))
+                                if allow_sa(SocketAddr::V4(*v4)) =>
+                            {
+                                Some(*v4.ip())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    ts_http_util::doh::lookup_doh_bootstrap_v4_with_resolv(
+                        &doh.host,
+                        &fb_ns,
+                        !view.exit_node_configured,
+                        false,
+                        false,
+                    )
+                    .await
+                    .into_iter()
+                    .map(|ip| SocketAddr::from((ip, doh.port)))
+                    .filter(|sa| allow_sa(*sa))
+                    .collect()
+                };
+                let params = ts_http_util::doh::DohRequestParams {
+                    url: &doh.url,
+                    host: &doh.host,
+                    host_header: &doh.host_header,
+                    path_and_query: &doh.path_and_query,
+                };
+                for cand in candidates {
+                    let res = tokio::time::timeout(HOST_DOH_TIMEOUT, async {
+                        let tcp = ts_http_util::connect_tcp_marked(cand, Some(HOST_DOH_TIMEOUT))
+                            .await
+                            .ok()?;
+                        ts_http_util::doh::exchange_tls(tcp, params, query)
+                            .await
+                            .ok()
+                    })
+                    .await;
+                    if let Ok(Some(ans)) = res
+                        && response_matches_query(query, &ans)
+                    {
+                        let rcode = ans.get(3).map(|b| b & 0x0F).unwrap_or(0);
+                        if matches!(rcode, 2 | 5) {
+                            last_soft = Some(ans);
+                            continue;
+                        }
+                        return Some(ans);
+                    }
+                }
+            }
+        }
+    }
+    last_soft
 }
 
 /// Forward non-overlay DNS/DoH upstreams over TCP through the configured upstream `exit_proxy`

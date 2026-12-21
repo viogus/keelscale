@@ -158,6 +158,8 @@ pub struct MagicSock {
     /// Tracks whether the active shared socket has kernel `UDP_GRO` enabled (updated on bind/rebind).
     udp_gro_active: AtomicBool,
     our_disco: DiscoPrivateKey,
+    our_disco_pub: DiscoPublicKey,
+    our_disco_cofactor_id: Option<[u8; 32]>,
     our_node_key: Mutex<NodePublicKey>,
     paths: Paths,
     /// Maps an observed source address back to the disco key that owns it, so inbound
@@ -452,6 +454,8 @@ impl MagicSock {
         let rebound = sock_tx.subscribe();
         let initial_gen = (rand::rng().next_u32() & 0x00FF_FFFF).max(1);
         let now_init = Instant::now();
+        let our_disco_pub = our_disco.public_key();
+        let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
         let ms = Self {
             sock: sock_tx,
             bound_addr: Mutex::new(bound_addr),
@@ -476,6 +480,8 @@ impl MagicSock {
             }),
             udp_gro_active: AtomicBool::new(udp_gro),
             our_disco,
+            our_disco_pub,
+            our_disco_cofactor_id,
             our_node_key: Mutex::new(our_node_key),
             paths: Default::default(),
             addr_to_disco: Default::default(),
@@ -1525,11 +1531,40 @@ impl MagicSock {
     /// or a `CallMeMaybe` relayed over DERP by the node bound to its sealing disco key. Private
     /// addresses are accepted (see `is_learnable_candidate`), so
     /// an unauthenticated address must never reach this function.
+    #[inline]
+    pub(super) fn is_plausible_peer_disco_wire(&self, key: &DiscoPublicKey) -> bool {
+        let b = key.to_bytes();
+        *key != self.our_disco_pub && b != [0u8; 32] && ts_keys::is_canonical_x25519_public(&b)
+    }
+
+    /// Return `true` iff `key` is canonical, contributory, and not equal or 8-torsion equivalent
+    /// to our own disco public key.
+    #[inline]
+    pub fn is_valid_peer_disco_key(&self, key: &DiscoPublicKey) -> bool {
+        if !self.is_plausible_peer_disco_wire(key) {
+            return false;
+        }
+        let Some(cid) = ts_keys::x25519_cofactor_id(&key.to_bytes()) else {
+            return false;
+        };
+        self.our_disco_cofactor_id.is_some_and(|my_cid| {
+            let mut diff = 0u8;
+            for (&a, &b) in cid.iter().zip(my_cid.iter()) {
+                diff |= a ^ b;
+            }
+            diff != 0
+        })
+    }
+
     pub fn add_peer_endpoints(
         &self,
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
     ) {
+        if !self.is_valid_peer_disco_key(&peer) {
+            tracing::debug!(%peer, "ignoring add_peer_endpoints for invalid or self-equivalent disco key");
+            return;
+        }
         // These addresses are peer-supplied (a CallMeMaybe's endpoint list, or an inbound
         // ping's source). Sanitize them before they can become disco-ping targets emitted from
         // the real host socket: drop anything that must never be probed (loopback, link-local,
@@ -1649,6 +1684,9 @@ impl MagicSock {
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
     ) {
+        if !self.is_valid_peer_disco_key(&peer) {
+            return;
+        }
         let eps: Vec<SocketAddr> = endpoints.into_iter().collect();
         let _owners = lock(&self.endpoint_owners);
         {
@@ -1720,6 +1758,10 @@ impl MagicSock {
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
     ) {
+        if !self.is_valid_peer_disco_key(&peer) {
+            tracing::debug!(%peer, "ignoring set_netmap_endpoints for invalid or self-equivalent disco key");
+            return;
+        }
         const MAX_NETMAP_CANDIDATES_PER_PEER: usize = 64;
         let mut eps: Vec<SocketAddr> = Vec::new();
         for raw in endpoints {
@@ -1811,7 +1853,10 @@ impl MagicSock {
     /// with a fresh control key while its prior TSMP key still held the active slot cannot
     /// deadlock when DERP is unreachable.
     pub fn set_peer_inactive_disco(&self, peer: DiscoPublicKey, inactive: Option<DiscoPublicKey>) {
-        let inactive = inactive.filter(|k| *k != peer);
+        if !self.is_valid_peer_disco_key(&peer) {
+            return;
+        }
+        let inactive = inactive.filter(|k| *k != peer && self.is_valid_peer_disco_key(k));
         let mut paths = lock(&self.paths);
         self.peer_paths_entry(&mut paths, peer)
             .set_inactive_disco(inactive);
@@ -1860,7 +1905,7 @@ impl MagicSock {
         previous: &DiscoPublicKey,
         current: &DiscoPublicKey,
     ) -> bool {
-        if previous == current {
+        if previous == current || !self.is_valid_peer_disco_key(current) {
             return false;
         }
 
@@ -2153,7 +2198,10 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         let our_node_key = self.node_key();
         for (peer, addr, local_ip, tx_id) in to_ping {
-            let wire = disco::seal_ping(&self.our_disco, our_node_key, &peer, tx_id)?;
+            let Ok(wire) = disco::seal_ping(&self.our_disco, our_node_key, &peer, tx_id) else {
+                tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
+                continue;
+            };
             // A refusal by the TCP-443-only gate is not a send: it must not move `disco_ping_sent`
             // and must not be reported to the caller as one. The ping stays stamped in the path's
             // in-flight set, which is upstream's ordering too (`startDiscoPingLocked` records the
@@ -2241,7 +2289,10 @@ impl MagicSock {
         let mut last_error = None;
         let our_node_key = self.node_key();
         for &(target, addr, local_ip, tx_id) in &planned {
-            let wire = disco::seal_ping(&self.our_disco, our_node_key, &target, tx_id)?;
+            let Ok(wire) = disco::seal_ping(&self.our_disco, our_node_key, &target, tx_id) else {
+                tracing::debug!(%target, %addr, "skipping on-demand disco ping with unsealable peer key");
+                continue;
+            };
             match self.send_udp_for_peer(&target, &wire, addr, local_ip).await {
                 Ok(true) => {
                     crate::metrics::metrics().disco_ping_sent.inc();

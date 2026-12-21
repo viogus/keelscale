@@ -270,6 +270,17 @@ where
             .ok_or_else(|| std::io::Error::other("initial message was not serverkey"))?;
 
         sk.validate()?;
+        if sk.key.to_bytes() == node_keypair.public.to_bytes()
+            || ts_keys::is_same_x25519_shared_secret_as_self(
+                &node_keypair.private.to_bytes(),
+                &sk.key.to_bytes(),
+            )
+        {
+            return Err(frame::Error::DecryptionFailed(
+                "server key matches client key or torsion variant".into(),
+            )
+            .into());
+        }
 
         tracing::trace!(
             server_public_key = %sk.key,
@@ -300,7 +311,7 @@ where
 
         tracing::trace!(server_info = ?si, "got server info");
 
-        let info = decrypt_server_info(node_keypair, sk, si, payload)?;
+        let info = decrypt_server_info(node_keypair, sk, si, &client_info.nonce, payload)?;
         tracing::trace!(server_info = ?info);
 
         // Honor the server's advertised send rate-limit (Go `setSendRateLimiter`): a zero/absent
@@ -627,8 +638,12 @@ fn decrypt_server_info(
     node_keypair: &NodeKeyPair,
     sk: &ServerKey,
     server_info: &ServerInfo,
+    client_nonce: &crate::Nonce,
     payload: &[u8],
 ) -> Result<frame::ServerInfoPayload, Error> {
+    if server_info.nonce == *client_nonce {
+        return Err(frame::Error::DecryptionFailed("reflected client nonce".into()).into());
+    }
     let mut payload = PacketMut::from(payload);
 
     let mut cbox = crypto_box::SalsaBox::new(&sk.key.into(), &(&node_keypair.private).into());
@@ -1126,5 +1141,39 @@ mod tests {
         assert_eq!(&out, b"HDR:BODY");
         stream.write_all(b"OK").await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn post_e7ead44_derp_rejects_self_and_torsion_server_key_and_reflected_nonce() {
+        use crypto_box::aead::Aead;
+
+        let client_kp = ts_keys::NodeKeyPair::new();
+        let server_kp = ts_keys::DerpServerKeyPair::new();
+        let client_nonce = [0x42u8; 24];
+        let payload = serde_json::to_vec(&frame::ServerInfoPayload {
+            version: frame::PROTOCOL_VERSION as i32,
+            token_bucket_bytes_per_second: None,
+            token_bucket_bytes_burst: None,
+        })
+        .unwrap();
+        let cbox =
+            crypto_box::SalsaBox::new(&client_kp.public.into(), &(&server_kp.private).into());
+        let ct = cbox
+            .encrypt(&client_nonce.into(), payload.as_slice())
+            .unwrap();
+        let nonce = crate::Nonce(client_nonce);
+        let reflected = ServerInfo { nonce };
+        let sk = ServerKey {
+            magic: frame::Magic::MAGIC,
+            key: server_kp.public,
+        };
+        assert!(
+            decrypt_server_info(&client_kp, &sk, &reflected, &nonce, &ct).is_err(),
+            "reflected client nonce in ServerInfo must be rejected"
+        );
+        assert!(ts_keys::is_same_x25519_shared_secret_as_self(
+            &client_kp.private.to_bytes(),
+            &client_kp.public.to_bytes(),
+        ));
     }
 }

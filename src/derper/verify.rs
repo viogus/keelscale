@@ -242,6 +242,10 @@ impl PeerVerifier {
         self.socket_path.is_some()
     }
 
+    pub(crate) fn is_configured(&self) -> bool {
+        self.authorized_keys.is_some() || self.socket_path.is_some()
+    }
+
     pub(crate) fn clear_cache(&self) {
         let mut pos = self
             .cache

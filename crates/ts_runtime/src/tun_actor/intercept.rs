@@ -259,7 +259,8 @@ pub(super) fn build_dns_view(
     let exit_node_configured = env.exit_node().is_some();
     let (exit_doh, exit_node_unsatisfied) = if exit_node_configured {
         let resolved_peer = peers.as_ref().and_then(|peers| {
-            let id = env.resolve_exit_node(peers.peers().values())?;
+            let id =
+                env.resolve_exit_node_in_tailnet(peers.peers().values(), peers.local_tailnet())?;
             peers.peers().values().find(|peer| {
                 peer.stable_id == id
                     && crate::magic_dns::peer_satisfies_exit_v4(peer, accept_routes, &id)

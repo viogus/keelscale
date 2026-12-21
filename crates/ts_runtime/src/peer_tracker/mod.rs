@@ -563,7 +563,7 @@ mod msg_impl {
         /// control delivers the first netmap update so admission fails closed instead of parking on
         /// `pending_requests`.
         pub fn peer_by_node_key(&self, key: NodePublicKey) -> Option<Node> {
-            if !self.seen_state_update {
+            if !self.has_live_peers {
                 return None;
             }
             self.peer_db.get(&key).map(|(_id, node)| node.clone())
@@ -782,6 +782,13 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // derives it from `SystemTime` the same way the control runner / ssh-policy paths do.
         let now = local_now();
 
+        // Update local tailnet domain BEFORE applying peer updates/resets so bare-hostname
+        // indexing in `PeerDb::name_idx` immediately scopes against `self_node.tailnet`.
+        if let Some(self_node) = msg.node.as_ref() {
+            self.self_node = Some(self_node.clone());
+            self.peer_db.set_local_tailnet(self_node.tailnet.clone());
+        }
+
         // Track whether peers came strictly from cached netmap replay so `DirectManager` never
         // dials UDP/STUN/relay on unvalidated cached endpoints before live control sends a full
         // peer snapshot or opens a new map session (`[H-10]`).
@@ -795,7 +802,6 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         {
             if msg.new_map_session
                 && !matches!(msg.peer_update, Some(ts_control::PeerUpdate::Full(_)))
-                && !self.has_live_peers
             {
                 let (_, del) =
                     self.apply_peer_update(&ts_control::PeerUpdate::Full(Vec::new()), now);
@@ -829,12 +835,8 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // `rearm_expiry_timer` runs.
         let clock_expired_upserts = self.reevaluate_expiry(now);
 
-        // Remember the self node so it can be folded into the next-expiry computation below, exactly as Go
-        // folds `nm.SelfNode` into `nextPeerExpiry`. Self is never a peer and is never flagged
-        // here; the runtime's own expiry decision stays with the control runner.
-        if let Some(self_node) = msg.node.as_ref() {
-            self.self_node = Some(self_node.clone());
-        }
+        // Self node is updated above before applying peer updates/resets so `PeerDb` scopes
+        // bare-hostname indices accurately; nothing left to do here.
 
         // Apply the standalone online/last-seen delta maps (channels C/D, `MapResponse.OnlineChange`
         // / `PeerSeenChange`). These arrive keyed by control node id and may ride a response that
@@ -1177,16 +1179,47 @@ impl PeerTracker {
             );
             return false;
         }
+        let key_cid = ts_keys::x25519_cofactor_id(&key.to_bytes());
         if self
-            .peer_db
-            .peers()
-            .iter()
-            .any(|(&other_id, other_node)| other_id != peer && other_node.disco_key == Some(key))
-            || self.endpoint_disco.iter().any(|(&other_nk, ep)| {
-                other_nk != existing.node_key
-                    && (ep.key_from_control() == Some(key) || ep.key_from_tsmp() == Some(key))
+            .self_node
+            .as_ref()
+            .and_then(|me| me.disco_key)
+            .is_some_and(|my_dk| {
+                my_dk == key
+                    || (key_cid.is_some()
+                        && ts_keys::x25519_cofactor_id(&my_dk.to_bytes()) == key_cid)
             })
         {
+            tracing::debug!(
+                ?peer,
+                "TSMP-advertised disco key matches self or torsion variant; ignoring"
+            );
+            return false;
+        }
+        if self.peer_db.peers().iter().any(|(&other_id, other_node)| {
+            other_id != peer
+                && !other_node.expired
+                && !other_node.unsigned_peer_api_only
+                && other_node.disco_key.is_some_and(|other_dk| {
+                    other_dk == key
+                        || (key_cid.is_some()
+                            && ts_keys::x25519_cofactor_id(&other_dk.to_bytes()) == key_cid)
+                })
+        }) || self.endpoint_disco.iter().any(|(&other_nk, ep)| {
+            other_nk != existing.node_key
+                && self
+                    .peer_db
+                    .get(&other_nk)
+                    .is_some_and(|(_, n)| !n.expired && !n.unsigned_peer_api_only)
+                && [ep.key_from_control(), ep.key_from_tsmp()]
+                    .into_iter()
+                    .flatten()
+                    .any(|dk| {
+                        dk == key
+                            || (key_cid.is_some()
+                                && ts_keys::x25519_cofactor_id(&dk.to_bytes()) == key_cid)
+                    })
+        }) {
             tracing::warn!(
                 ?peer,
                 %key,
@@ -1370,7 +1403,14 @@ impl PeerTracker {
 
         let node_key = node.node_key;
         if node.unsigned_peer_api_only {
+            self.endpoint_disco.remove(&node_key);
             return self.store_disco(node, EndpointDisco::default());
+        }
+        if node.expired {
+            self.endpoint_disco.remove(&node_key);
+            let id = self.peer_db.upsert(node);
+            self.peer_db.set_inactive_disco_key(id, None);
+            return id;
         }
         let from_control = disco_key_from_control(node.disco_key);
         if let Some(dk) = from_control {

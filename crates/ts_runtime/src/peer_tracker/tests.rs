@@ -2392,13 +2392,14 @@ async fn m06_h10_live_to_live_rehome_and_from_cache_flag() {
     live_b.id = 201;
     let id_a = db.upsert(&live_a);
     let id_b = db.upsert(&live_b);
-    assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_b));
-
-    // Mutating B's hostname while keeping B live must re-home `dup-host` back to live sibling A.
-    live_b.hostname = "renamed-host".to_string();
-    db.upsert(&live_b);
     assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_a));
-    assert_eq!(db.get(&"renamed-host").map(|(id, _)| id), Some(id_b));
+
+    // Mutating A's hostname while keeping A live must re-home `dup-host` back to live sibling B.
+    let mut live_a_renamed = live_a.clone();
+    live_a_renamed.hostname = "renamed-host".to_string();
+    db.upsert(&live_a_renamed);
+    assert_eq!(db.get(&"dup-host").map(|(id, _)| id), Some(id_b));
+    assert_eq!(db.get(&"renamed-host").map(|(id, _)| id), Some(id_a));
 
     // `[H-10]`: cached replay publishes `from_cache: true`, cleared once a live update arrives.
     use crate::actor::Spawn as _;
@@ -2603,4 +2604,116 @@ async fn post_93fc38e_zero_peer_live_map_and_tsmp_disco_conflict_guard() {
     let _u = db.upsert(&unsigned_p);
     let live_id = db.upsert(&live_p);
     assert_eq!(db.get(&shared_dk).unwrap().0, live_id);
+}
+
+#[tokio::test]
+async fn post_e7ead44_tailnet_scoped_names_live_gate_reset_and_expired_disco() {
+    let mut db = PeerDb::default();
+    db.set_local_tailnet(Some("home.ts.net".to_owned()));
+    let mut foreign = peer_node("gw", [0x41u8; 32]);
+    foreign.tailnet = Some("corp.ts.net".to_owned());
+    let mut local = peer_node("gw", [0x42u8; 32]);
+    local.tailnet = Some("home.ts.net".to_owned());
+    db.upsert(&foreign);
+    assert!(
+        db.get(&"gw").is_none(),
+        "bare hostname from foreign tailnet must not resolve in local tailnet"
+    );
+    let local_id = db.upsert(&local);
+    assert_eq!(db.get(&"gw").unwrap().0, local_id);
+
+    // Live-vs-live `set_inactive_disco_key` displacement clears the displaced peer's reverse entry.
+    let displaced_dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut pa = peer_node("ia", [0x46u8; 32]);
+    pa.disco_key = Some(ts_keys::DiscoPrivateKey::random().public_key());
+    let mut pb = peer_node("ib", [0x47u8; 32]);
+    pb.disco_key = Some(ts_keys::DiscoPrivateKey::random().public_key());
+    let ida = db.upsert(&pa);
+    let idb = db.upsert(&pb);
+    db.set_inactive_disco_key(ida, Some(displaced_dk));
+    db.set_inactive_disco_key(idb, Some(displaced_dk));
+    assert_eq!(db.inactive_disco_key(ida), None);
+    assert_eq!(db.inactive_disco_key(idb), Some(displaced_dk));
+
+    // Self-key disco learning is ignored and expired peers cannot overwrite a live disco owner.
+    use crate::actor::Spawn as _;
+    struct StateTap(Arc<std::sync::Mutex<Option<Arc<PeerState>>>>);
+    impl Actor for StateTap {
+        type Args = Arc<std::sync::Mutex<Option<Arc<PeerState>>>>;
+        type Error = Error;
+        async fn on_start(a: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(a))
+        }
+    }
+    impl Message<Arc<PeerState>> for StateTap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _c: &mut Context<Self, Self::Reply>) {
+            *self.0.lock().unwrap() = Some(m);
+        }
+    }
+    let env = test_env();
+    let latest = Arc::new(std::sync::Mutex::new(None));
+    let tap = StateTap::spawn(latest.clone());
+    let tracker = PeerTracker::spawn(env.clone());
+    env.subscribe::<Arc<PeerState>>(&tap).await.unwrap();
+    drop(tracker.ask(AllPeers).await.unwrap());
+    let shared_dk = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut live_p = peer_node("live-disco", [0x43u8; 32]);
+    live_p.disco_key = Some(shared_dk);
+    let mut exp_p = peer_node("exp-disco", [0x44u8; 32]);
+    exp_p.expired = true;
+    exp_p.disco_key = Some(shared_dk);
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        new_map_session: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![live_p.clone(), exp_p])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 2).await;
+    let state = latest.lock().unwrap().clone().expect("PeerState published");
+    let got_id = state
+        .peers
+        .get(&shared_dk)
+        .expect("live peer owns disco key")
+        .0;
+    assert_eq!(
+        state.peers.get(&got_id).unwrap().1.stable_id,
+        live_p.stable_id
+    );
+
+    // Cached-only `peer_by_node_key` returns None when `!has_live_peers`.
+    let env2 = test_env();
+    let latest2 = Arc::new(std::sync::Mutex::new(None));
+    let tap2 = StateTap::spawn(latest2.clone());
+    let tracker2 = PeerTracker::spawn(env2.clone());
+    env2.subscribe::<Arc<PeerState>>(&tap2).await.unwrap();
+    drop(tracker2.ask(AllPeers).await.unwrap());
+    env2.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: true,
+        new_map_session: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![peer_node(
+            "cached-secret",
+            [0x45u8; 32],
+        )])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker2, 1).await;
+    let _cached_state = latest2
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("cached PeerState published");
+    assert!(
+        tracker2
+            .ask(PeerByNodeKey {
+                key: ts_keys::NodePublicKey::from([0x45u8; 32]),
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

@@ -91,6 +91,16 @@ pub fn restore_dns_checked(state_dir: &Path) -> io::Result<()> {
                 format!("state_dir {} is not a real directory", state_dir.display()),
             ));
         }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "state_dir {} is group- or world-writable (mode {:o})",
+                    state_dir.display(),
+                    meta.mode() & 0o7777
+                ),
+            ));
+        }
         let euid = crate::ipc::current_euid();
         if meta.uid() != euid {
             return Err(io::Error::new(
@@ -181,21 +191,22 @@ fn apply_dns_at_inner(
     standby_only: bool,
 ) -> io::Result<()> {
     if !accept_dns {
-        if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-            remove_openwrt_standby_dnsmasq()?;
-        }
         // Hard invariant: never touch `/etc/resolv.conf` unless we previously wrote it.
+        // Restore `/etc/resolv.conf` before returning any OpenWrt dnsmasq cleanup error.
         if is_managed_file(resolv_path)? {
             return restore_dns_at(resolv_path, backup_path);
+        }
+        if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
+            remove_openwrt_standby_dnsmasq()?;
         }
         return Ok(());
     }
     if tun_split_dns_active && (openwrt_release_path.is_file() || platform_native_split_dns) {
-        if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
-            remove_openwrt_standby_dnsmasq()?;
-        }
         if is_managed_file(resolv_path)? {
             return restore_dns_at(resolv_path, backup_path);
+        }
+        if resolv_path == Path::new(DEFAULT_RESOLV_CONF) {
+            remove_openwrt_standby_dnsmasq()?;
         }
         return Ok(());
     }
@@ -377,30 +388,10 @@ pub fn restore_dns_at(resolv_path: &Path, backup_path: &Path) -> io::Result<()> 
         };
     }
     #[cfg(unix)]
-    match fs::symlink_metadata(backup_path) {
-        Ok(meta) => {
-            use std::os::unix::fs::MetadataExt as _;
-            let euid = crate::ipc::current_euid();
-            if meta.uid() != euid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "resolv backup {} owned by uid {}, expected uid {euid}",
-                        backup_path.display(),
-                        meta.uid()
-                    ),
-                ));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return match dnsmasq_err {
-                Some(de) => Err(de),
-                None => Ok(()),
-            };
-        }
-        Err(e) => return Err(e),
-    }
-    let backup = match read_regular_nofollow(backup_path) {
+    let expected_uid = Some(crate::ipc::current_euid());
+    #[cfg(not(unix))]
+    let expected_uid = None;
+    let backup = match read_regular_nofollow_owned(backup_path, expected_uid) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return match dnsmasq_err {
@@ -462,6 +453,10 @@ fn inspect_resolv_target(resolv_path: &Path) -> io::Result<ResolvTarget> {
 }
 
 fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    read_regular_nofollow_owned(path, None)
+}
+
+fn read_regular_nofollow_owned(path: &Path, expected_uid: Option<u32>) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -479,6 +474,22 @@ fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
             format!("refusing non-regular file {}", path.display()),
         ));
     }
+    #[cfg(unix)]
+    if let Some(uid) = expected_uid {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "file {} owned by uid {}, expected uid {uid}",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     let mut buf = Vec::new();
     file.take(MAX_RESOLV_FILE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_RESOLV_FILE_BYTES {
@@ -2007,6 +2018,46 @@ mod tests {
         assert!(body.contains("nameserver 100.100.100.100"));
         let bak = fs::read_to_string(&backup).unwrap();
         assert!(bak.starts_with(SYMLINK_BACKUP_PREFIX));
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_e7ead44_openwrt_restore_before_error_state_dir_mode_and_fd_uid() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile_dir("resolv_post_e7ead44");
+        // Group-writable state_dir (0o720) must be rejected by restore_dns_checked.
+        let writable_state = dir.join("state_gw");
+        fs::create_dir_all(&writable_state).unwrap();
+        fs::set_permissions(&writable_state, fs::Permissions::from_mode(0o720)).unwrap();
+        assert!(restore_dns_checked(&writable_state).is_err());
+
+        // `read_regular_nofollow_owned` matches current UID and rejects a mismatched UID.
+        let file = dir.join("owned.bak");
+        fs::write(&file, b"nameserver 1.1.1.1\n").unwrap();
+        // SAFETY: `geteuid` takes no pointers and cannot fail.
+        let my_uid = unsafe { libc::geteuid() };
+        assert!(read_regular_nofollow_owned(&file, Some(my_uid)).is_ok());
+        assert!(read_regular_nofollow_owned(&file, Some(my_uid.wrapping_add(1))).is_err());
+
+        // OpenWrt backup is restored when disabling accept_dns even if dnsmasq drop-in dir is absent.
+        let resolv = dir.join("resolv.conf");
+        let backup = dir.join("resolv.conf.bak");
+        let os_rel = dir.join("openwrt_release");
+        fs::write(&os_rel, "DISTRIB_ID='OpenWrt'\n").unwrap();
+        fs::write(&backup, "nameserver 9.9.9.9\n").unwrap();
+        fs::write(
+            &resolv,
+            format!("{MARKER_LINE}\nnameserver 100.100.100.100\n"),
+        )
+        .unwrap();
+        apply_dns_at_inner(
+            &resolv, &backup, &os_rel, false, None, false, false, false, false,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), "nameserver 9.9.9.9\n");
 
         drop(fs::remove_dir_all(&dir));
     }

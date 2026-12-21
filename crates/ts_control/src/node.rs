@@ -211,6 +211,17 @@ impl ExitNodeSelector {
     /// `Auto`). Callers treat `None` as fail-closed: no peer is granted a default route, so
     /// internet-bound traffic is dropped.
     pub fn resolve<'a>(&self, peers: impl Iterator<Item = &'a Node>) -> Option<StableId> {
+        self.resolve_in_tailnet(peers, None)
+    }
+
+    /// Resolve this selector against `peers`, restricting bare [`ExitNodeSelector::Name`] matches
+    /// to peers in `local_tailnet` (or peers with no tailnet suffix) when `local_tailnet` is known
+    /// so an external shared-in peer cannot hijack short-name exit-node selection.
+    pub fn resolve_in_tailnet<'a>(
+        &self,
+        peers: impl Iterator<Item = &'a Node>,
+        local_tailnet: Option<&str>,
+    ) -> Option<StableId> {
         if matches!(self, ExitNodeSelector::Auto) {
             let eligible: Vec<&'a Node> = peers
                 .filter(|node| {
@@ -238,13 +249,28 @@ impl ExitNodeSelector {
         if matches!(self, ExitNodeSelector::Ip(ip) if ip.is_unspecified()) {
             return None;
         }
+        let bare_name_query = match self {
+            ExitNodeSelector::Name(name) => !name.trim_end_matches('.').contains('.'),
+            _ => false,
+        };
         peers
             .filter(|node| !node.expired && !node.unsigned_peer_api_only)
             .filter(|node| match self {
                 ExitNodeSelector::Auto => false,
                 ExitNodeSelector::StableId(id) => &node.stable_id == id,
                 ExitNodeSelector::Ip(ip) => node.tailnet_address.contains(*ip),
-                ExitNodeSelector::Name(name) => node.matches_name(name),
+                ExitNodeSelector::Name(name) => {
+                    if bare_name_query
+                        && let Some(tn) = local_tailnet
+                        && node
+                            .tailnet
+                            .as_deref()
+                            .is_some_and(|pt| !pt.eq_ignore_ascii_case(tn))
+                    {
+                        return false;
+                    }
+                    node.matches_name(name)
+                }
             })
             .map(|node| &node.stable_id)
             .min()
@@ -1103,6 +1129,7 @@ fn service_vips_from_cap_map(
             }
         }
     }
+    out.retain(|_, v| !v.is_empty());
     out
 }
 

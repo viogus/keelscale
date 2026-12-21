@@ -2,6 +2,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -365,7 +366,7 @@ fn refuse_exit_dst_with(
     dst: SocketAddr,
     attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
 ) -> Result<(), DialError> {
-    refuse_exit_dst_inner(class, dst, attached, false)
+    refuse_exit_dst_inner(class, dst, || attached().map(Arc::new), false)
 }
 
 /// Variant of [`refuse_exit_dst_inner`] used by [`HostExitDialer`] and [`ProxyExitDialer`] that
@@ -373,7 +374,7 @@ fn refuse_exit_dst_with(
 fn refuse_direct_host_exit_dst_with(
     class: FlowClass,
     dst: SocketAddr,
-    attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
+    attached: impl FnOnce() -> std::io::Result<Arc<AttachedSubnets>>,
 ) -> Result<(), DialError> {
     refuse_exit_dst_inner(class, dst, attached, true)
 }
@@ -443,7 +444,7 @@ pub(crate) fn is_forbidden_subnet_or_metadata_dst(dst: SocketAddr) -> bool {
 fn refuse_exit_dst_inner(
     class: FlowClass,
     dst: SocketAddr,
-    attached: impl FnOnce() -> std::io::Result<AttachedSubnets>,
+    attached: impl FnOnce() -> std::io::Result<Arc<AttachedSubnets>>,
     refuse_self_ips: bool,
 ) -> Result<(), DialError> {
     if is_forbidden_subnet_or_metadata_dst(dst) {
@@ -505,10 +506,28 @@ struct AttachedSubnets {
 }
 
 impl AttachedSubnets {
-    /// Read this host's interfaces now. Go recomputes the set on every link change, so a read per
-    /// exit dial is never staler than Go's and needs no change watcher.
-    fn current() -> std::io::Result<Self> {
-        Ok(Self::from_interfaces(&if_addrs::get_if_addrs()?))
+    /// Read this host's interfaces with a short 2s TTL cache so concurrent exit dials and DoH
+    /// candidate screening do not issue synchronous `getifaddrs()` dumps on every packet/hop.
+    fn current() -> std::io::Result<std::sync::Arc<Self>> {
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        type AttachedCache = Mutex<Option<(Instant, Arc<AttachedSubnets>)>>;
+        const CACHE_TTL: Duration = Duration::from_secs(2);
+        static CACHE: OnceLock<AttachedCache> = OnceLock::new();
+        let now = Instant::now();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, ref snap)) = *guard
+            && now.saturating_duration_since(ts) < CACHE_TTL
+        {
+            return Ok(Arc::clone(snap));
+        }
+        let fresh = Arc::new(Self::from_interfaces(&if_addrs::get_if_addrs()?));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((now, Arc::clone(&fresh)));
+        }
+        Ok(fresh)
     }
 
     fn from_interfaces(ifaces: &[if_addrs::Interface]) -> Self {
@@ -618,7 +637,7 @@ impl core::fmt::Debug for ProxyConfig {
 pub struct ProxyExitDialer {
     config: ProxyConfig,
     /// Where the exit guard reads this host's attached subnets; the live interfaces outside tests.
-    attached: fn() -> std::io::Result<AttachedSubnets>,
+    attached: fn() -> std::io::Result<Arc<AttachedSubnets>>,
 }
 
 impl ProxyExitDialer {
@@ -1225,7 +1244,7 @@ mod tests {
     fn direct_host_exit_refuses_own_interface_and_slash32_addresses() {
         let check = |class, dst: &str| {
             let dst: SocketAddr = dst.parse().unwrap();
-            refuse_direct_host_exit_dst_with(class, dst, || Ok(exit_host_on_public_lan()))
+            refuse_direct_host_exit_dst_with(class, dst, || Ok(Arc::new(exit_host_on_public_lan())))
         };
         assert!(matches!(
             check(FlowClass::ExitNode, "198.51.100.5:443"),
@@ -1696,7 +1715,7 @@ mod tests {
                 scheme: ProxyScheme::Socks5,
                 auth: None,
             },
-            attached: || Ok(exit_host_on_public_lan()),
+            attached: || Ok(Arc::new(exit_host_on_public_lan())),
         }
     }
 

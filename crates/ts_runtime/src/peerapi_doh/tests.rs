@@ -1599,3 +1599,31 @@ async fn post_93fc38e_peerapi_doh_blocks_overlay_split_dns_pivot() {
     .await;
     assert_eq!(rcode(&resp), RCODE_SERVFAIL);
 }
+
+#[tokio::test]
+async fn post_e7ead44_peerapi_doh_resolvers_fallback_and_overlay_pivot_block() {
+    use netstack::HasChannel;
+
+    // PeerAPI DoH blocks overlay/private-only `view.cfg.resolvers` when `fallback_resolvers` is empty.
+    let mut v = view(&[]);
+    v.cfg = DnsConfig {
+        resolvers: vec![ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp("100.64.0.99:53".parse().unwrap()),
+            use_with_exit_node: false,
+        }],
+        fallback_resolvers: Vec::new(),
+        ..Default::default()
+    };
+    let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+    let qp = query_for(0xe701, &["example", "com"]);
+    let resp = resolve(
+        &v,
+        &qp,
+        &crate::forwarder_actor::OverlayChannel::Ready(netstack.command_channel()),
+        true,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(rcode(&resp), RCODE_SERVFAIL);
+}

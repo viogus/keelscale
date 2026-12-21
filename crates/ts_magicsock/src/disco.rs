@@ -198,6 +198,21 @@ pub fn seal_relay_bind_challenge(
     seal_bind_message::<BindUdpRelayEndpointChallenge>(server_disco, receiver, common)
 }
 
+/// Seal a [`BindUdpRelayEndpointChallenge`] (disco `0x05`) using a precomputed [`SalsaBox`] and
+/// cached server public key so the relay pump avoids redundant X25519 scalar multiplications.
+pub fn seal_relay_bind_challenge_with_box(
+    server_pub: DiscoPublicKey,
+    bx: &SalsaBox,
+    common: RelayHandshakeCommon,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; Packet::size_for_message(size_of::<BindUdpRelayEndpointChallenge>())];
+    let pkt = Packet::init_from_bytes::<BindUdpRelayEndpointChallenge>(&mut buf, |msg| {
+        *msg = BindUdpRelayEndpointChallenge::from(common.to_wire());
+    })?;
+    pkt.encrypt_in_place_with_box(server_pub, bx, random_nonce())?;
+    Ok(buf)
+}
+
 /// Seal a [`BindUdpRelayEndpointAnswer`] (disco `0x06`) — the third message of the bind
 /// handshake, echoing the server's challenge back to it.
 pub fn seal_relay_bind_answer(

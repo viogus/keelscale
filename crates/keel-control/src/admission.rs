@@ -121,6 +121,7 @@ struct HandshakeLimiterInner {
 
 pub(crate) struct HandshakeRateLimiter {
     limit: usize,
+    max_active_v6_slash48: Option<usize>,
     max_millitokens: u64,
     refill_per_sec: u32,
     label: &'static str,
@@ -199,11 +200,17 @@ impl HandshakeRateLimiter {
     ) -> Self {
         Self {
             limit,
+            max_active_v6_slash48: None,
             max_millitokens: u64::from(burst).saturating_mul(1000),
             refill_per_sec,
             label,
             inner: Mutex::new(HandshakeLimiterInner::default()),
         }
+    }
+
+    pub(crate) fn with_max_active_v6_slash48(mut self, cap: usize) -> Self {
+        self.max_active_v6_slash48 = Some(cap);
+        self
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<BucketGuard> {
@@ -266,6 +273,24 @@ impl HandshakeRateLimiter {
             None
         };
 
+        let v6_prefix = (limit > 0 && self.max_active_v6_slash48.is_some())
+            .then(|| bucket.v6_slash48())
+            .flatten();
+        if let Some(cap) = self.max_active_v6_slash48
+            && let Some(s48) = v6_prefix
+            && g.active_v6_slash48.get(&s48).copied().unwrap_or(0) >= cap
+        {
+            if refill_rate > 0
+                && let Some((s48_mt, _)) = g.per_v6_slash48.get_mut(&s48)
+            {
+                *s48_mt = s48_mt.saturating_sub(1000);
+            } else if let Some(s48_new) = drop_s48_if_rejected {
+                g.per_v6_slash48.remove(&s48_new);
+            }
+            Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+            return None;
+        }
+
         if !g.per_bucket.contains_key(&bucket) && g.per_bucket.len() >= MAX_TRACKED_IP_BUCKETS {
             g.per_bucket.retain(|_, st| {
                 st.active > 0 || now.saturating_duration_since(st.last_refill) < BUCKET_IDLE_TTL
@@ -321,17 +346,6 @@ impl HandshakeRateLimiter {
             }
             if let Some(s48) = drop_s48_if_rejected {
                 g.per_v6_slash48.remove(&s48);
-            }
-            Self::note_drop(&mut g, peer_ip, limit, self.label, now);
-            return None;
-        }
-
-        let v6_prefix = (limit > 0).then(|| bucket.v6_slash48()).flatten();
-        if let Some(s48) = v6_prefix
-            && g.active_v6_slash48.get(&s48).copied().unwrap_or(0) >= limit.saturating_mul(2)
-        {
-            if let Some(s48_new) = drop_s48_if_rejected {
-                g.per_v6_slash48.remove(&s48_new);
             }
             Self::note_drop(&mut g, peer_ip, limit, self.label, now);
             return None;
@@ -1443,10 +1457,10 @@ impl ConnectionPools {
             dynamic_authed_body_sem: Arc::new(Semaphore::new(MAX_DYNAMIC_AUTHED_BODY_READS)),
             session_sem: Arc::new(Semaphore::new(MAX_ACTIVE_NOISE_SESSIONS)),
             dynamic_session_sem: Arc::new(Semaphore::new(MAX_DYNAMIC_NOISE_SESSIONS)),
-            session_ip_limiter: Arc::new(HandshakeRateLimiter::new(
-                MAX_SESSIONS_PER_IP,
-                "authed-noise-h2",
-            )),
+            session_ip_limiter: Arc::new(
+                HandshakeRateLimiter::new(MAX_SESSIONS_PER_IP, "authed-noise-h2")
+                    .with_max_active_v6_slash48(MAX_SESSIONS_PER_IP.saturating_mul(2)),
+            ),
             machine_limiter: Arc::new(MachineSessionLimiter::new(
                 MAX_SESSIONS_PER_MACHINE,
                 HARD_MAX_SESSIONS_PER_MACHINE,
@@ -2199,7 +2213,7 @@ mod tests {
 
     #[test]
     fn post_93fc38e_ipv6_slash48_session_cap_and_two_fast_streams_do_not_self_kill() {
-        let ip_lim = Arc::new(HandshakeRateLimiter::new(2, "test"));
+        let ip_lim = Arc::new(HandshakeRateLimiter::new(2, "test").with_max_active_v6_slash48(4));
         let mut guards = Vec::new();
         for i in 0..6u16 {
             let ip: IpAddr = format!("2001:db8:9999:{i:x}::1").parse().unwrap();
@@ -2222,5 +2236,49 @@ mod tests {
         m_lim.release_dynamic_body_slot(&mk);
         m_lim.release_dynamic_body_slot(&mk);
         assert!(!*rx.borrow());
+    }
+
+    #[test]
+    fn post_e7ead44_stage_pool_s48_evicts_and_session_s48_cap_leaks_no_buckets() {
+        // Unauth stage pool limiter does NOT enable `max_active_v6_slash48`, so aged slots in a
+        // full `/48` can still be evicted by a newcomer from the same `/48`.
+        let preauth_lim = Arc::new(HandshakeRateLimiter::new(8, "preauth"));
+        let pool = Arc::new(EvictingStagePool::new(4, 16, "preauth"));
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        for i in 0..4u16 {
+            let ip: IpAddr = format!("2001:db8:aaaa:{i:x}::1").parse().unwrap();
+            guards.push(pool.try_acquire_at(ip, &preauth_lim, t0).unwrap());
+        }
+        let newcomer: IpAddr = "2001:db8:aaaa:99::1".parse().unwrap();
+        let (_g, _rx) = pool
+            .try_acquire_at(
+                newcomer,
+                &preauth_lim,
+                t0 + MIN_STAGE_EVICT_GRACE + Duration::from_secs(1),
+            )
+            .expect("evicting stage pool must evict aged slot in same /48");
+        drop(guards);
+
+        // Session limiter with `max_active_v6_slash48 = 4` rejects the 5th connection BEFORE
+        // inserting into `per_bucket` / incrementing `per_v6_slash48`.
+        let sess_lim =
+            Arc::new(HandshakeRateLimiter::new(2, "session").with_max_active_v6_slash48(4));
+        let mut held = Vec::new();
+        for i in 0..4u16 {
+            let ip: IpAddr = format!("2001:db8:bbbb:{i:x}::1").parse().unwrap();
+            held.push(sess_lim.try_acquire(ip).unwrap());
+        }
+        let rejected_ip: IpAddr = "2001:db8:bbbb:55::1".parse().unwrap();
+        let rejected_bucket = IpBucket::from_ip(rejected_ip);
+        assert!(sess_lim.try_acquire(rejected_ip).is_none());
+        let st = sess_lim.inner.lock().unwrap();
+        assert!(!st.per_bucket.contains_key(&rejected_bucket));
+        assert_eq!(
+            st.active_v6_slash48
+                .get(&rejected_bucket.v6_slash48().unwrap())
+                .copied(),
+            Some(4)
+        );
     }
 }

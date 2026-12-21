@@ -1455,3 +1455,44 @@ fn post_93fc38e_refresh_service_vips_and_reject_port_zero() {
             .any(|ip| *ip == "100.64.200.1".parse::<std::net::IpAddr>().unwrap())
     );
 }
+
+#[test]
+fn post_e7ead44_service_vips_drops_empty_and_resolve_in_tailnet() {
+    let mut n = test_node();
+    n.cap_map.insert(
+        ts_control_serde::NODE_ATTR_SERVICE_HOST.to_owned(),
+        vec![r#"{"svc:empty":[],"svc:bad":["127.0.0.1"],"svc:ok":["100.64.200.2"]}"#.to_owned()],
+    );
+    n.refresh_service_vips();
+    assert!(!n.service_vips.contains_key("svc:empty"));
+    assert!(!n.service_vips.contains_key("svc:bad"));
+    assert_eq!(
+        n.service_vips.get("svc:ok").map(Vec::as_slice),
+        Some(["100.64.200.2".parse().unwrap()].as_slice())
+    );
+
+    let mut same_tn = test_node();
+    same_tn.stable_id = StableId("same-exit".to_owned());
+    same_tn.hostname = "exit".to_owned();
+    same_tn.tailnet = Some("home.ts.net".to_owned());
+    same_tn.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
+    same_tn.tailnet_address.ipv4 = "100.64.0.50/32".parse().unwrap();
+
+    let mut foreign_tn = test_node();
+    foreign_tn.stable_id = StableId("foreign-exit".to_owned());
+    foreign_tn.hostname = "exit".to_owned();
+    foreign_tn.tailnet = Some("other.ts.net".to_owned());
+    foreign_tn.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
+    foreign_tn.tailnet_address.ipv4 = "100.64.0.60/32".parse().unwrap();
+
+    let sel = ExitNodeSelector::Name("exit".to_owned());
+    let got = sel
+        .resolve_in_tailnet([&foreign_tn, &same_tn].into_iter(), Some("home.ts.net"))
+        .expect("bare selector must match local tailnet peer");
+    assert_eq!(got, same_tn.stable_id);
+    assert!(
+        sel.resolve_in_tailnet([&foreign_tn].into_iter(), Some("home.ts.net"))
+            .is_none(),
+        "bare selector must not match a foreign tailnet peer"
+    );
+}

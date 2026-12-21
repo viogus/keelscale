@@ -62,6 +62,11 @@ use crate::{
 pub(crate) const MAX_PORTS: usize = 1024;
 /// Maximum active all-port listeners attributed to a single source IP (`[M-10]`).
 const MAX_PORTS_PER_SRC: usize = 256;
+/// Stricter caps for UDP all-port listeners (each smoltcp UDP socket pins RX+TX buffers).
+const MAX_UDP_PORTS: usize = 256;
+const MAX_UDP_PORTS_PER_SRC: usize = 64;
+const UDP_UNVALIDATED_PORT_IDLE: Duration = Duration::from_secs(15);
+const UDP_PORT_REAP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it
 /// is reaped (its task aborted and the port freed so a later packet can re-trigger it). Bounds
@@ -233,7 +238,12 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         e.last = now;
                         return true;
                     }
-                    let keep = e.last.elapsed() < PORT_IDLE;
+                    let idle_limit = if cur_act == 0 {
+                        UDP_UNVALIDATED_PORT_IDLE
+                    } else {
+                        PORT_IDLE
+                    };
+                    let keep = e.last.elapsed() < idle_limit;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -277,7 +287,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
-    let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
+    let mut reap = tokio::time::interval(UDP_PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -291,13 +301,13 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     // Never refresh UDP idle TTL from raw unvalidated packets (`[M-11]`).
                     continue;
                 }
-                if ports.len() >= MAX_PORTS {
-                    tracing::warn!(%port, "all-port: at max active udp ports ({MAX_PORTS}); dropping new port");
+                if ports.len() >= MAX_UDP_PORTS {
+                    tracing::warn!(%port, "all-port: at max active udp ports ({MAX_UDP_PORTS}); dropping new port");
                     continue;
                 }
                 let src_key = crate::port_gate::src_quota_key(src_ip);
-                if src_counts.get(&src_key).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
-                    tracing::warn!(%port, %src_ip, "all-port: per-source udp port cap reached ({MAX_PORTS_PER_SRC})");
+                if src_counts.get(&src_key).copied().unwrap_or(0) >= MAX_UDP_PORTS_PER_SRC {
+                    tracing::warn!(%port, %src_ip, "all-port: per-source udp port cap reached ({MAX_UDP_PORTS_PER_SRC})");
                     continue;
                 }
                 tracing::debug!(%port, "all-port: binding udp relay on demand");
@@ -359,7 +369,12 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         e.last = now;
                         return true;
                     }
-                    let keep = e.last.elapsed() < PORT_IDLE;
+                    let idle_limit = if cur_act == 0 {
+                        UDP_UNVALIDATED_PORT_IDLE
+                    } else {
+                        PORT_IDLE
+                    };
+                    let keep = e.last.elapsed() < idle_limit;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {

@@ -141,6 +141,44 @@ pub fn is_contributory_x25519_public(bytes: &[u8; 32]) -> bool {
         .was_contributory()
 }
 
+/// Compute a Curve25519 cofactor-invariant equivalence-class identifier for `bytes`, collapsing
+/// non-canonical encodings (`bit 255` set or `u >= 2^255 - 19`) and all 7 non-zero 8-torsion
+/// variants `P + T_i` (such as `u^{-1} mod (2^255 - 19)`) to the identical 32-byte value while
+/// returning `None` for `[0u8; 32]` and all 8 low-order Curve25519 points.
+#[must_use]
+pub fn x25519_cofactor_id(bytes: &[u8; 32]) -> Option<[u8; 32]> {
+    let clean = canonicalize_x25519_public(*bytes);
+    if clean == [0u8; 32] {
+        return None;
+    }
+    let shared = x25519_dalek::StaticSecret::from([9u8; 32])
+        .diffie_hellman(&x25519_dalek::PublicKey::from(clean));
+    shared.was_contributory().then(|| *shared.as_bytes())
+}
+
+/// Validate `peer_public` against `our_secret` in constant time, rejecting non-canonical,
+/// all-zero, low-order, exact self-key, and all 7 non-zero 8-torsion variants of
+/// `public(our_secret)`, returning `Some(public(our_secret))` on success.
+#[must_use]
+pub fn validate_x25519_peer_key(our_secret: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+    if *peer_public == [0u8; 32] || !is_canonical_x25519_public(peer_public) {
+        return None;
+    }
+    let sk = x25519_dalek::StaticSecret::from(*our_secret);
+    let our_pub = x25519_dalek::PublicKey::from(&sk);
+    let our_pub_bytes = our_pub.to_bytes();
+    if *peer_public == our_pub_bytes {
+        return None;
+    }
+    let s_peer = sk.diffie_hellman(&x25519_dalek::PublicKey::from(*peer_public));
+    let s_self = sk.diffie_hellman(&our_pub);
+    let mut diff = 0u8;
+    for (&a, &b) in s_peer.as_bytes().iter().zip(s_self.as_bytes().iter()) {
+        diff |= a ^ b;
+    }
+    (s_peer.was_contributory() && diff != 0).then_some(our_pub_bytes)
+}
+
 /// Return `true` iff `DH(secret, peer_public) == DH(secret, public(secret))` in constant time,
 /// rejecting exact self-keys and all 7 non-zero 8-torsion variants `S_pub + T_i`.
 #[must_use]
@@ -434,5 +472,133 @@ mod debug_redaction_tests {
             &sk.to_bytes(),
             &one
         ));
+    }
+
+    #[test]
+    fn post_e7ead44_x25519_cofactor_id_collapses_torsion_and_non_canonical_keys() {
+        // Compute x^{-1} mod (2^255 - 19): adding the Curve25519 order-2 point (0, 0) maps
+        // u -> u^{-1} mod p, yielding a genuine 8-torsion variant P + T_2 with identical DH.
+        fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+            let mut out = [0u64; 4];
+            let mut carry = 0u128;
+            for i in 0..4 {
+                let s = u128::from(a[i]) + u128::from(b[i]) + carry;
+                out[i] = s as u64;
+                carry = s >> 64;
+            }
+            (out, carry as u64)
+        }
+        fn sub_p_if_ge(x: [u64; 4]) -> [u64; 4] {
+            const P: [u64; 4] = [
+                0xffff_ffff_ffff_ffed,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+            ];
+            let mut out = [0u64; 4];
+            let mut borrow = 0i128;
+            for i in 0..4 {
+                let d = i128::from(x[i]) - i128::from(P[i]) - borrow;
+                if d < 0 {
+                    out[i] = (d + (1i128 << 64)) as u64;
+                    borrow = 1;
+                } else {
+                    out[i] = d as u64;
+                    borrow = 0;
+                }
+            }
+            if borrow == 0 { out } else { x }
+        }
+        fn mul_mod_p(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+            let mut wide = [0u64; 8];
+            for i in 0..4 {
+                let mut c = 0u128;
+                for j in 0..4 {
+                    let cur = u128::from(wide[i + j]) + u128::from(a[i]) * u128::from(b[j]) + c;
+                    wide[i + j] = cur as u64;
+                    c = cur >> 64;
+                }
+                wide[i + 4] = c as u64;
+            }
+            // 2^256 ≡ 38 (mod 2^255 - 19).
+            let mut acc = [0u128; 5];
+            for i in 0..4 {
+                acc[i] = u128::from(wide[i]) + u128::from(wide[i + 4]) * 38;
+            }
+            let mut lo = [0u64; 4];
+            let mut carry = 0u128;
+            for i in 0..4 {
+                let s = acc[i] + carry;
+                lo[i] = s as u64;
+                carry = s >> 64;
+            }
+            let (lo, ov) = add_raw(&lo, &[carry as u64 * 38, 0, 0, 0]);
+            let (lo, _) = add_raw(&lo, &[ov * 38, 0, 0, 0]);
+            sub_p_if_ge(sub_p_if_ge(lo))
+        }
+        fn inv_mod_p(u: [u8; 32]) -> [u8; 32] {
+            let mut base = [0u64; 4];
+            for i in 0..4 {
+                base[i] = u64::from_le_bytes(u[i * 8..i * 8 + 8].try_into().unwrap());
+            }
+            // p - 2 = 2^255 - 21
+            let exp: [u64; 4] = [
+                0xffff_ffff_ffff_ffeb,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+            ];
+            let mut res = [1u64, 0, 0, 0];
+            for bit in (0..255).rev() {
+                res = mul_mod_p(res, res);
+                if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
+                    res = mul_mod_p(res, base);
+                }
+            }
+            assert_eq!(mul_mod_p(res, base), [1, 0, 0, 0]);
+            let mut out = [0u8; 32];
+            for i in 0..4 {
+                out[i * 8..i * 8 + 8].copy_from_slice(&res[i].to_le_bytes());
+            }
+            out
+        }
+
+        let sk = crate::NodePrivateKey::random();
+        let pk = sk.public_key().to_bytes();
+        let pk_inv = inv_mod_p(pk);
+        assert_ne!(pk, pk_inv);
+        let mut pk_high = pk;
+        pk_high[31] |= 0x80;
+        let mut pk_inv_high = pk_inv;
+        pk_inv_high[31] |= 0x80;
+
+        let id = crate::x25519_cofactor_id(&pk).expect("valid key has cofactor id");
+        assert_eq!(crate::x25519_cofactor_id(&pk_inv), Some(id));
+        assert_eq!(crate::x25519_cofactor_id(&pk_high), Some(id));
+        assert_eq!(crate::x25519_cofactor_id(&pk_inv_high), Some(id));
+        assert_eq!(crate::x25519_cofactor_id(&[0u8; 32]), None);
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert_eq!(crate::x25519_cofactor_id(&one), None);
+
+        let peer = crate::NodePrivateKey::random().public_key().to_bytes();
+        assert_eq!(
+            crate::validate_x25519_peer_key(&sk.to_bytes(), &peer),
+            Some(pk)
+        );
+        assert_eq!(crate::validate_x25519_peer_key(&sk.to_bytes(), &pk), None);
+        assert_eq!(
+            crate::validate_x25519_peer_key(&sk.to_bytes(), &pk_inv),
+            None
+        );
+        assert_eq!(
+            crate::validate_x25519_peer_key(&sk.to_bytes(), &pk_high),
+            None
+        );
+        assert_eq!(
+            crate::validate_x25519_peer_key(&sk.to_bytes(), &[0u8; 32]),
+            None
+        );
+        assert_eq!(crate::validate_x25519_peer_key(&sk.to_bytes(), &one), None);
     }
 }

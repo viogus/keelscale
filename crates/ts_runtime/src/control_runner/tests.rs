@@ -175,7 +175,11 @@ mod self_node_key_expired_tests {
 
     use super::super::{ControlClock, self_expiry_delay, self_node_key_expired};
 
-    fn make_self_node(key_byte: u8, expiry: Option<DateTime<Utc>>, expired: bool) -> Node {
+    pub(super) fn make_self_node(
+        key_byte: u8,
+        expiry: Option<DateTime<Utc>>,
+        expired: bool,
+    ) -> Node {
         Node {
             id: 1,
             stable_id: StableNodeId("self-1".to_string()),
@@ -2070,5 +2074,99 @@ mod h01_m04_control_clock_tests {
                 && got_back < server_t0 + chrono::TimeDelta::minutes(5),
             "unexpected time on backward wall-clock glitch: {got_back}"
         );
+    }
+
+    #[test]
+    fn post_e7ead44_control_clock_post_ntp_recovery_4h_cap_and_self_latch() {
+        let pre_epoch = ts_control::flag_expired_peers_epoch() - chrono::TimeDelta::days(10);
+        let real_t = chrono::DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mono0 = Instant::now();
+        let mut cc = ControlClock::default();
+
+        // Pre-NTP anchor inflated by +5d recovers downward once NTP becomes trusted.
+        assert_eq!(
+            cc.observe_with_local_and_boottime(
+                real_t + chrono::TimeDelta::days(5),
+                pre_epoch,
+                mono0,
+                Some(Duration::from_secs(10)),
+            ),
+            (true, true)
+        );
+        assert!(
+            cc.observe_with_local_and_boottime(
+                real_t,
+                real_t,
+                mono0 + Duration::from_secs(2),
+                Some(Duration::from_secs(12)),
+            )
+            .0
+        );
+        let after_ntp = cc.now_utc_with_boottime(
+            mono0 + Duration::from_secs(2),
+            Some(Duration::from_secs(12)),
+            real_t,
+        );
+        assert!(after_ntp <= real_t + chrono::TimeDelta::minutes(1));
+
+        // Subsequent trusted downward jump > 4h is rejected.
+        assert!(
+            !cc.observe_with_local_and_boottime(
+                real_t - chrono::TimeDelta::hours(6),
+                real_t,
+                mono0 + Duration::from_secs(4),
+                Some(Duration::from_secs(14)),
+            )
+            .0
+        );
+
+        // `self_node_key_expired_latched` keeps a locally-expired self node expired after a
+        // downward clock adjustment when the expiry timestamp itself was not extended.
+        let exp = real_t + chrono::TimeDelta::minutes(30);
+        let self_n = super::self_node_key_expired_tests::make_self_node(0x55, Some(exp), false);
+        let mut boot_exp = None;
+        let mut local_exp = None;
+        let mut cc_high = ControlClock::default();
+        assert!(
+            cc_high
+                .observe_with_local_and_boottime(
+                    real_t + chrono::TimeDelta::hours(1),
+                    real_t,
+                    mono0,
+                    Some(Duration::from_secs(10)),
+                )
+                .0
+        );
+        assert!(crate::control_runner::self_node_key_expired_latched(
+            &self_n,
+            &cc_high,
+            mono0,
+            real_t,
+            &mut boot_exp,
+            &mut local_exp,
+            false,
+        ));
+        // Even with a fresh clock behind `exp`, the latched key stays expired until extended.
+        assert!(crate::control_runner::self_node_key_expired_latched(
+            &self_n,
+            &ControlClock::default(),
+            mono0,
+            real_t,
+            &mut boot_exp,
+            &mut local_exp,
+            false,
+        ));
+        let mut unlatched = None;
+        assert!(!crate::control_runner::self_node_key_expired_latched(
+            &self_n,
+            &ControlClock::default(),
+            mono0,
+            real_t,
+            &mut boot_exp,
+            &mut unlatched,
+            false,
+        ));
     }
 }

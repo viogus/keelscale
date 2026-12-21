@@ -254,6 +254,22 @@ async fn handle_c2n_remote_api(
         );
         return C2N_REMOTE_API_BAD_PATH.to_string();
     };
+    let lower = local_api_path.to_ascii_lowercase();
+    let bad_segment = local_api_path.contains("//")
+        || local_api_path.contains('\\')
+        || local_api_path
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c");
+    if bad_segment {
+        tracing::debug!(
+            c2n_request_path = path,
+            "refusing c2n remote-config path with traversal or ambiguous encoding"
+        );
+        return C2N_REMOTE_API_BAD_PATH.to_string();
+    }
     let target = match request.uri().query() {
         Some(query) => format!("{local_api_path}?{query}"),
         None => local_api_path.to_string(),
@@ -1921,5 +1937,26 @@ mod tests {
             recent.is_fresh_valid("http://127.0.0.1:18080/machine/ping-response?id=retry-1"),
             "dropped external ping must remain eligible for retry"
         );
+    }
+
+    #[tokio::test]
+    async fn post_e7ead44_c2n_remote_api_rejects_dot_and_encoded_separators() {
+        let local_api = RecordingLocalApi::default();
+        for raw in [
+            "GET /remoteapi/localapi/v0/../debug HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /remoteapi/localapi/v0/./status HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /remoteapi/localapi//v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /remoteapi/localapi/v0\\status HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /remoteapi/localapi/v0/%2e%2e/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /remoteapi/localapi/v0%2Fstatus HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /remoteapi/localapi/v0%5cstatus HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        ] {
+            let resp = handle_c2n_remote_api(&c2n_request(raw), &local_api, true).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "unsafe C2N path must be rejected: {raw} -> {resp}"
+            );
+        }
+        assert!(local_api.seen.lock().unwrap().is_empty());
     }
 }

@@ -581,37 +581,98 @@ for idx, raw in enumerate(sys.argv[1].splitlines()):
 PY
 DB_BYTES=$(wc -c < "$DB_SRC" | tr -d ' ')
 
-# 3) Safely unpack config archive (regular files & dirs only; reject symlinks/hardlinks/traversal)
+# 3) Safely unpack config archive (regular files & dirs only; bounded gzip/tar; reject symlinks/hardlinks/sparse/traversal)
 python3 - "$TMPD/raw/cfg-${STAMP}.tgz" "$TMPD/etc" <<'PY'
-import os, pathlib, shutil, sys, tarfile
+import os, pathlib, sys, tarfile, tempfile, zlib
+
+MAX_CFG_BYTES = 64 * 1024 * 1024
+MAX_CFG_MEMBERS = 512
+CHUNK = 65536
 
 tgz_path = pathlib.Path(sys.argv[1])
 dest_root = pathlib.Path(sys.argv[2]).resolve()
 
-with tarfile.open(tgz_path, "r:gz") as tf:
-    members = tf.getmembers()
-    if not members:
-        raise SystemExit("ERROR: empty config tarball")
-    for m in members:
-        rel = pathlib.PurePosixPath(m.name)
-        if rel.is_absolute() or ".." in rel.parts:
-            raise SystemExit(f"ERROR: unsafe archive path {m.name!r}")
-        if not (m.isfile() or m.isdir()):
-            raise SystemExit(f"ERROR: disallowed non-regular archive entry {m.name!r} (type={m.type!r})")
-        target = (dest_root / rel).resolve()
-        if target != dest_root and dest_root not in target.parents:
-            raise SystemExit(f"ERROR: escaped destination root for {m.name!r}")
-        if m.isdir():
-            target.mkdir(parents=True, exist_ok=True)
-            os.chmod(target, 0o700)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            src = tf.extractfile(m)
-            if src is None:
-                raise SystemExit(f"ERROR: unreadable archive file {m.name!r}")
-            with src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            os.chmod(target, 0o600)
+def gunzip_limited(path, out_fh):
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    total = 0
+    with open(path, "rb") as src:
+        while True:
+            chunk = src.read(CHUNK)
+            if not chunk:
+                break
+            data = dec.decompress(chunk, MAX_CFG_BYTES - total + 1)
+            total += len(data)
+            if total > MAX_CFG_BYTES:
+                raise SystemExit(f"ERROR: decompressed config archive exceeds {MAX_CFG_BYTES} bytes")
+            out_fh.write(data)
+            if dec.eof:
+                rest = dec.unused_data + src.read(1)
+                if rest:
+                    raise SystemExit("ERROR: trailing data after gzip stream in config archive")
+                break
+    if not dec.eof:
+        raise SystemExit("ERROR: truncated gzip stream in config archive")
+    if dec.unconsumed_tail:
+        raise SystemExit(f"ERROR: decompressed config archive exceeds {MAX_CFG_BYTES} bytes")
+    tail = dec.flush()
+    total += len(tail)
+    if total > MAX_CFG_BYTES:
+        raise SystemExit(f"ERROR: decompressed config archive exceeds {MAX_CFG_BYTES} bytes")
+    if tail:
+        out_fh.write(tail)
+    if dec.unused_data:
+        raise SystemExit("ERROR: trailing data after gzip stream in config archive")
+
+with tempfile.TemporaryFile() as tar_tmp:
+    gunzip_limited(tgz_path, tar_tmp)
+    tar_tmp.seek(0)
+    with tarfile.open(fileobj=tar_tmp, mode="r:") as tf:
+        count = 0
+        extracted = 0
+        seen_files = set()
+        for m in tf:
+            count += 1
+            if count > MAX_CFG_MEMBERS:
+                raise SystemExit(f"ERROR: config archive exceeds {MAX_CFG_MEMBERS} members")
+            if m.issparse() or any(k.startswith("GNU.sparse.") for k in (m.pax_headers or {})):
+                raise SystemExit(f"ERROR: disallowed sparse archive entry {m.name!r}")
+            rel = pathlib.PurePosixPath(m.name)
+            if rel.is_absolute() or ".." in rel.parts or "\x00" in m.name:
+                raise SystemExit(f"ERROR: unsafe archive path {m.name!r}")
+            if not (m.isfile() or m.isdir()):
+                raise SystemExit(f"ERROR: disallowed non-regular archive entry {m.name!r} (type={m.type!r})")
+            target = (dest_root / rel).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise SystemExit(f"ERROR: escaped destination root for {m.name!r}")
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                os.chmod(target, 0o700)
+            else:
+                if m.size < 0 or m.size > MAX_CFG_BYTES or extracted + m.size > MAX_CFG_BYTES:
+                    raise SystemExit(f"ERROR: archive entry {m.name!r} exceeds size limit")
+                if target in seen_files:
+                    raise SystemExit(f"ERROR: duplicate archive file entry {m.name!r}")
+                seen_files.add(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is None:
+                    raise SystemExit(f"ERROR: unreadable archive file {m.name!r}")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(target, flags, 0o600)
+                written = 0
+                with src, os.fdopen(fd, "wb") as dst:
+                    while True:
+                        buf = src.read(CHUNK)
+                        if not buf:
+                            break
+                        written += len(buf)
+                        extracted += len(buf)
+                        if written > m.size or extracted > MAX_CFG_BYTES:
+                            raise SystemExit(f"ERROR: archive entry {m.name!r} exceeded declared/total limit")
+                        dst.write(buf)
+                os.chmod(target, 0o600)
+        if count == 0:
+            raise SystemExit("ERROR: empty config tarball")
 
 cfg = dest_root / "config.yaml"
 if not cfg.is_file():

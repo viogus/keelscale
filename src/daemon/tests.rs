@@ -1378,3 +1378,45 @@ fn h12_m08_cleanup_socket_lock_and_path_validation() {
     ));
     drop(std::fs::remove_dir_all(&base));
 }
+
+#[test]
+fn post_e7ead44_reconcile_standby_dns_accept_dns_fallback_merge() {
+    use crate::daemon_exit_guard::fail_closed_standby_dns_prefs;
+
+    let args = DaemonArgs {
+        state_dir: PathBuf::from("/nonexistent-keel-test"),
+        socket_path: PathBuf::from("/nonexistent-keel-test/keel.sock"),
+        tun_name: Some("keel0".to_owned()),
+        tun_mtu: DEFAULT_TUN_MTU,
+        wg_port: 0,
+        preferred_derp: None,
+    };
+
+    let cleared = PersistedPrefs {
+        want_running: true,
+        accept_dns: false,
+        exit_node: None,
+        ..Default::default()
+    };
+
+    // With a stuck kill-switch and `accept_dns_fallback == true` (`prev_prefs.accept_dns`),
+    // standby DNS stays pinned fail-closed even when `cleared.accept_dns` is `false`.
+    let eff = fail_closed_standby_dns_prefs(&args, Some(&cleared), true, true)
+        .expect("stuck kill-switch with accept_dns_fallback must synthesize standby DNS");
+    assert!(eff.accept_dns);
+    assert!(eff.want_running);
+    assert!(!eff.advertise_exit_node);
+    assert_eq!(eff.exit_node.as_deref(), Some("standby"));
+
+    // Without a stuck kill-switch, `accept_dns_fallback` must NOT force standby DNS pinning.
+    let relaxed = fail_closed_standby_dns_prefs(&args, Some(&cleared), false, true)
+        .expect("passes through caller prefs when kill-switch is inactive");
+    assert!(!relaxed.accept_dns);
+    assert!(relaxed.exit_node.is_none());
+
+    // When `prefs` is None and kill-switch is stuck with fallback enabled, synthesizes standby.
+    let synth_none = fail_closed_standby_dns_prefs(&args, None, true, true)
+        .expect("must synthesize standby prefs when kill-switch is stuck");
+    assert!(synth_none.accept_dns);
+    assert_eq!(synth_none.exit_node.as_deref(), Some("standby"));
+}

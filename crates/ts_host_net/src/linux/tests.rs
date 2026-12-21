@@ -6334,3 +6334,36 @@ fn post_93fc38e_linux_fresh_handle_adopts_and_tears_down_killswitch() {
     core.teardown_routes();
     assert!(!core.has_active_exit_killswitch());
 }
+
+#[test]
+fn post_e7ead44_linux_has_active_exit_killswitch_v6_unsupported_and_list_rules_err() {
+    let b = FakeBackend::with_iface("keel0", 5);
+    {
+        let mut st = b.0.lock().unwrap();
+        st.v6_rules_unsupported = true;
+    }
+    let mut core = LinuxHostNetCore::new(
+        b.clone(),
+        StaticProbe {
+            kernel_v6: true,
+            iface_v6: false,
+        },
+    );
+    assert!(!core.has_active_exit_killswitch());
+    assert!(core.v6_rules_unsupported);
+
+    // Survive `list_rules` error on V4 after adopting state.
+    let b2 = FakeBackend::with_iface("keel0", 5);
+    b2.0.lock().unwrap().fail_list_rules = true;
+    let mut core2 = LinuxHostNetCore::new(
+        b2,
+        StaticProbe {
+            kernel_v6: false,
+            iface_v6: false,
+        },
+    );
+    assert!(core2.has_active_exit_killswitch());
+    assert!(core2.table_initialized);
+    assert!(core2.exit_killswitch_armed);
+    assert!(core2.rules_v4_installed);
+}

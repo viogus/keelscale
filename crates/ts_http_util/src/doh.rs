@@ -73,6 +73,9 @@ pub async fn lookup_doh_bootstrap_v4_with_resolv(
     use_system_resolv: bool,
 ) -> Vec<Ipv4Addr> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if !crate::is_usable_bootstrap_target_v4(ip) {
+            return Vec::new();
+        }
         if allow_private_underlay || crate::is_public_bootstrap_ns_v4(ip) {
             return vec![ip];
         }
@@ -80,9 +83,10 @@ pub async fn lookup_doh_bootstrap_v4_with_resolv(
     }
 
     let mut hosts_v4 = crate::lookup_etc_hosts_v4(host);
-    if !allow_private_underlay {
-        hosts_v4.retain(|&ip| crate::is_public_bootstrap_ns_v4(ip));
-    }
+    hosts_v4.retain(|&ip| {
+        crate::is_usable_bootstrap_target_v4(ip)
+            && (allow_private_underlay || crate::is_public_bootstrap_ns_v4(ip))
+    });
     if !hosts_v4.is_empty() {
         return hosts_v4;
     }
@@ -718,5 +722,32 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn post_e7ead44_usable_bootstrap_target_v4_rejects_loopback_and_magicdns() {
+        assert!(!crate::is_usable_bootstrap_target_v4(Ipv4Addr::UNSPECIFIED));
+        assert!(!crate::is_usable_bootstrap_target_v4(Ipv4Addr::LOCALHOST));
+        assert!(!crate::is_usable_bootstrap_target_v4(Ipv4Addr::new(
+            224, 0, 0, 1
+        )));
+        assert!(!crate::is_usable_bootstrap_target_v4(Ipv4Addr::BROADCAST));
+        assert!(!crate::is_usable_bootstrap_target_v4(Ipv4Addr::new(
+            100, 100, 100, 100
+        )));
+        assert!(crate::is_usable_bootstrap_target_v4(Ipv4Addr::new(
+            10, 0, 0, 53
+        )));
+        assert!(crate::is_usable_bootstrap_target_v4(Ipv4Addr::new(
+            198, 51, 100, 42
+        )));
+        for bad in ["127.0.0.1", "0.0.0.0", "100.100.100.100", "224.0.0.1"] {
+            assert!(
+                lookup_doh_bootstrap_v4_with_resolv(bad, &[], false, true, false)
+                    .await
+                    .is_empty(),
+                "{bad} must be rejected even when allow_private_underlay == true"
+            );
+        }
     }
 }

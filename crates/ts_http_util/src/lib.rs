@@ -951,6 +951,16 @@ fn trusted_resolv_servers() -> Vec<core::net::IpAddr> {
     servers
 }
 
+/// Return `true` if `ip` is a usable DNS/DoH target even when private underlay addresses are
+/// allowed (rejects unspecified, loopback, multicast, broadcast, and MagicDNS `100.100.100.100`).
+pub(crate) fn is_usable_bootstrap_target_v4(ip: core::net::Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && ip != core::net::Ipv4Addr::new(100, 100, 100, 100)
+}
+
 /// Whether `ip` is a public unicast IPv4 DNS bootstrap target (excludes private/RFC1918,
 /// loopback, link-local, CGNAT, multicast, broadcast, unspecified, reserved, IANA protocol
 /// assignments `192.0.0.0/24`, benchmarking `198.18.0.0/15`, and cloud IMDS). Note: RFC 5737
@@ -1036,9 +1046,10 @@ pub(crate) async fn lookup_marked_v4_no_system_with_resolv(
                     core::net::IpAddr::V6(_) => None,
                 })
                 .collect();
-            if !allow_private_underlay {
-                v4s.retain(|ip| is_public_bootstrap_ns_v4(*ip));
-            }
+            v4s.retain(|ip| {
+                is_usable_bootstrap_target_v4(*ip)
+                    && (allow_private_underlay || is_public_bootstrap_ns_v4(*ip))
+            });
             if !v4s.is_empty() {
                 return v4s;
             }

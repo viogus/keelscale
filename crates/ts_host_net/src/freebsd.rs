@@ -143,6 +143,8 @@ pub(crate) struct FreeBsdHostNet {
     installed_self_v6: Option<Ipv6Net>,
     installed_routes_v4: Vec<TrackedRouteV4>,
     installed_routes_v6: Vec<TrackedRouteV6>,
+    pending_rm_v4: Vec<(String, TrackedRouteV4)>,
+    pending_rm_v6: Vec<(String, TrackedRouteV6)>,
     resolvconf_if: Option<String>,
     resolvconf_handled: bool,
     if_name: String,
@@ -155,6 +157,8 @@ impl FreeBsdHostNet {
             installed_self_v6: None,
             installed_routes_v4: Vec::new(),
             installed_routes_v6: Vec::new(),
+            pending_rm_v4: Vec::new(),
+            pending_rm_v6: Vec::new(),
             resolvconf_if: None,
             resolvconf_handled: false,
             if_name: String::new(),
@@ -998,6 +1002,10 @@ impl FreeBsdHostNet {
         )
     }
 
+    /// Returns `Err` only when a pre-commit `add`/`change` failed (in which case changes were rolled
+    /// back and tracked state was left untouched). Returns `Ok(Some(err))` when desired routes and
+    /// `if_name` were committed cleanly, while one or more obsolete-route deletions failed and
+    /// remain tracked for retry.
     fn reconcile_routes_with<F4, F6>(
         &mut self,
         if_name: &str,
@@ -1005,7 +1013,7 @@ impl FreeBsdHostNet {
         desired_v6: &[TrackedRouteV6],
         mut run_v4: F4,
         mut run_v6: F6,
-    ) -> Result<(), HostNetError>
+    ) -> Result<Option<HostNetError>, HostNetError>
     where
         F4: FnMut(&str, &str, TrackedRouteV4) -> Result<(), HostNetError>,
         F6: FnMut(&str, &str, TrackedRouteV6) -> Result<(), HostNetError>,
@@ -1123,6 +1131,51 @@ impl FreeBsdHostNet {
         }
 
         let mut first_del_err: Option<HostNetError> = None;
+        let mut next_pending_v4 = Vec::new();
+        for (old_if, entry) in self.pending_rm_v4.drain(..) {
+            if old_if == if_name && desired_v4.iter().any(|d| d.net == entry.net) {
+                continue;
+            }
+            let res = run_v4("delete", &old_if, entry);
+            if !route_delete_succeeded_or_absent(
+                res.as_ref()
+                    .copied()
+                    .map_err(|e| HostNetError::Route(e.to_string())),
+            ) {
+                if let Err(err) = res
+                    && first_del_err.is_none()
+                {
+                    first_del_err = Some(err);
+                }
+                let pending = (old_if, entry);
+                if !next_pending_v4.contains(&pending) {
+                    next_pending_v4.push(pending);
+                }
+            }
+        }
+        let mut next_pending_v6 = Vec::new();
+        for (old_if, entry) in self.pending_rm_v6.drain(..) {
+            if old_if == if_name && desired_v6.iter().any(|d| d.net == entry.net) {
+                continue;
+            }
+            let res = run_v6("delete", &old_if, entry);
+            if !route_delete_succeeded_or_absent(
+                res.as_ref()
+                    .copied()
+                    .map_err(|e| HostNetError::Route(e.to_string())),
+            ) {
+                if let Err(err) = res
+                    && first_del_err.is_none()
+                {
+                    first_del_err = Some(err);
+                }
+                let pending = (old_if, entry);
+                if !next_pending_v6.contains(&pending) {
+                    next_pending_v6.push(pending);
+                }
+            }
+        }
+
         let mut next_v4 = desired_v4.to_vec();
         for &entry in &self.installed_routes_v4 {
             let keep_or_upgraded = same_if && desired_v4.iter().any(|d| d.net == entry.net);
@@ -1138,7 +1191,14 @@ impl FreeBsdHostNet {
                     {
                         first_del_err = Some(err);
                     }
-                    next_v4.push(entry);
+                    if !same_if || desired_v4.iter().any(|d| d.net == entry.net) {
+                        let pending = (rm_if.clone(), entry);
+                        if !next_pending_v4.contains(&pending) {
+                            next_pending_v4.push(pending);
+                        }
+                    } else {
+                        next_v4.push(entry);
+                    }
                 }
             }
         }
@@ -1157,19 +1217,25 @@ impl FreeBsdHostNet {
                     {
                         first_del_err = Some(err);
                     }
-                    next_v6.push(entry);
+                    if !same_if || desired_v6.iter().any(|d| d.net == entry.net) {
+                        let pending = (rm_if.clone(), entry);
+                        if !next_pending_v6.contains(&pending) {
+                            next_pending_v6.push(pending);
+                        }
+                    } else {
+                        next_v6.push(entry);
+                    }
                 }
             }
         }
 
         self.installed_routes_v4 = next_v4;
         self.installed_routes_v6 = next_v6;
+        self.pending_rm_v4 = next_pending_v4;
+        self.pending_rm_v6 = next_pending_v6;
         self.if_name.clear();
         self.if_name.push_str(if_name);
-        if let Some(err) = first_del_err {
-            return Err(err);
-        }
-        Ok(())
+        Ok(first_del_err)
     }
 }
 
@@ -1249,23 +1315,26 @@ impl HostNet for FreeBsdHostNet {
             );
             return Err(e);
         }
-        if let Err(e) = self.reconcile_routes_with(
+        match self.reconcile_routes_with(
             &routes.if_name,
             &desired_v4,
             &desired_v6,
             run_route_verb_v4,
             run_route_verb_v6,
         ) {
-            self.restore_addresses_on_error(
-                &routes.if_name,
-                prev_self_v4,
-                changed_v4,
-                prev_self_v6,
-                changed_v6,
-            );
-            return Err(e);
+            Ok(None) => Ok(()),
+            Ok(Some(del_err)) => Err(del_err),
+            Err(e) => {
+                self.restore_addresses_on_error(
+                    &routes.if_name,
+                    prev_self_v4,
+                    changed_v4,
+                    prev_self_v6,
+                    changed_v6,
+                );
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     fn install_pre_tun_exit_killswitch(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
@@ -1291,7 +1360,7 @@ impl HostNet for FreeBsdHostNet {
         if let Some(fib) = underlay_fib {
             verify_freebsd_underlay_fib_usable(fib)?;
         }
-        self.reconcile_routes_with(
+        let post_del_err = self.reconcile_routes_with(
             &pre_routes.if_name,
             &desired_v4,
             &desired_v6,
@@ -1303,6 +1372,9 @@ impl HostNet for FreeBsdHostNet {
         }
         if let Some(old_v6) = self.installed_self_v6.take() {
             run_ifconfig_ignore(&ifconfig_v6_del_argv(&pre_routes.if_name, old_v6.addr()));
+        }
+        if let Some(err) = post_del_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1419,6 +1491,14 @@ impl HostNet for FreeBsdHostNet {
                 .installed_routes_v6
                 .iter()
                 .any(|r| r.net.prefix_len() <= 1)
+            || self
+                .pending_rm_v4
+                .iter()
+                .any(|(_, r)| r.net.prefix_len() <= 1)
+            || self
+                .pending_rm_v6
+                .iter()
+                .any(|(_, r)| r.net.prefix_len() <= 1)
         {
             return true;
         }
@@ -1444,11 +1524,25 @@ impl HostNet for FreeBsdHostNet {
             || self
                 .installed_routes_v6
                 .iter()
-                .any(|r| r.net.prefix_len() <= 1);
+                .any(|r| r.net.prefix_len() <= 1)
+            || self
+                .pending_rm_v4
+                .iter()
+                .any(|(_, r)| r.net.prefix_len() <= 1)
+            || self
+                .pending_rm_v6
+                .iter()
+                .any(|(_, r)| r.net.prefix_len() <= 1);
         if !had_exit_routes && let Some(prev_if) = self.resolvconf_if.take() {
             run_resolvconf_del_ignore(&prev_if);
         }
         let if_name = self.if_name.clone();
+        self.pending_rm_v6.retain(|(old_if, entry)| {
+            !route_delete_succeeded_or_absent(run_route_verb_v6("delete", old_if, *entry))
+        });
+        self.pending_rm_v4.retain(|(old_if, entry)| {
+            !route_delete_succeeded_or_absent(run_route_verb_v4("delete", old_if, *entry))
+        });
         self.installed_routes_v6.retain(|&entry| {
             !route_delete_succeeded_or_absent(run_route_verb_v6("delete", &if_name, entry))
         });
@@ -1761,17 +1855,20 @@ mod tests {
             target: RouteTarget::Interface,
         };
         let mut ops = Vec::new();
-        host.reconcile_routes_with(
-            "keel0",
-            &[low_if, high_if, old_sub],
-            &[],
-            |verb, ifn, r| {
-                ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
-                Ok(())
-            },
-            |_, _, _| Ok(()),
-        )
-        .unwrap();
+        assert!(
+            host.reconcile_routes_with(
+                "keel0",
+                &[low_if, high_if, old_sub],
+                &[],
+                |verb, ifn, r| {
+                    ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
         ops.clear();
 
         // Transition `/1` halves to Blackhole + add `10.20.0.0/16` + drop `10.10.0.0/16`:
@@ -1788,17 +1885,20 @@ mod tests {
             net: "10.20.0.0/16".parse().unwrap(),
             target: RouteTarget::Interface,
         };
-        host.reconcile_routes_with(
-            "keel0",
-            &[low_bh, high_bh, new_sub],
-            &[],
-            |verb, ifn, r| {
-                ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
-                Ok(())
-            },
-            |_, _, _| Ok(()),
-        )
-        .unwrap();
+        assert!(
+            host.reconcile_routes_with(
+                "keel0",
+                &[low_bh, high_bh, new_sub],
+                &[],
+                |verb, ifn, r| {
+                    ops.push(format!("{verb}:{ifn}:{}:{:?}", r.net, r.target));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(
             ops,
             vec![
@@ -1962,19 +2062,88 @@ mod tests {
                 },
                 |_, _, _| Ok(()),
             )
-            .unwrap_err();
+            .unwrap()
+            .unwrap();
         assert!(err.to_string().contains("permission denied"));
         assert_eq!(host.installed_routes_v4, vec![r4]);
 
         // "not in table" is treated as already removed and succeeds cleanly.
-        host.reconcile_routes_with(
-            "keelcustom0",
-            &[],
-            &[],
-            |_, _, _| Err(HostNetError::Route("not in table".to_owned())),
-            |_, _, _| Ok(()),
-        )
-        .unwrap();
+        assert!(
+            host.reconcile_routes_with(
+                "keelcustom0",
+                &[],
+                &[],
+                |_, _, _| Err(HostNetError::Route("not in table".to_owned())),
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
         assert!(host.installed_routes_v4.is_empty());
+    }
+
+    #[test]
+    fn post_e7ead44_freebsd_post_commit_delete_error_tracks_pending_rm_and_commits_if_name() {
+        let mut host = FreeBsdHostNet::new();
+        let old_if_route = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Blackhole,
+        };
+        host.if_name = "keel_old0".to_owned();
+        host.installed_routes_v4.push(old_if_route);
+
+        let new_route = TrackedRouteV4 {
+            net: IPV4_LOW_HALF,
+            target: RouteTarget::Interface,
+        };
+        // Interface switch where obsolete route deletion on `keel_old0` fails after commit:
+        // must return `Ok(Some(err))` (not `Err`), commit `new_route` + `keel_new0`, and track
+        // `(keel_old0, old_if_route)` in `pending_rm_v4` for retry.
+        let del_err = host
+            .reconcile_routes_with(
+                "keel_new0",
+                &[new_route],
+                &[],
+                |op, ifn, _| {
+                    if op == "delete" && ifn == "keel_old0" {
+                        Err(HostNetError::Route("ebusy".to_owned()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .expect("post-commit delete failure must be returned in Ok(Some(..))");
+        assert!(del_err.to_string().contains("ebusy"));
+        assert_eq!(host.if_name, "keel_new0");
+        assert_eq!(host.installed_routes_v4, vec![new_route]);
+        assert_eq!(
+            host.pending_rm_v4,
+            vec![("keel_old0".to_owned(), old_if_route)]
+        );
+        assert!(host.has_active_exit_killswitch());
+
+        // Next reconcile retries `pending_rm_v4` and clears it once deletion succeeds.
+        let mut retried = Vec::new();
+        assert!(
+            host.reconcile_routes_with(
+                "keel_new0",
+                &[new_route],
+                &[],
+                |op, ifn, r| {
+                    retried.push((op.to_owned(), ifn.to_owned(), r));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            retried,
+            vec![("delete".to_owned(), "keel_old0".to_owned(), old_if_route)]
+        );
+        assert!(host.pending_rm_v4.is_empty());
     }
 }

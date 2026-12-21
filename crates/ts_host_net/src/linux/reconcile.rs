@@ -2263,21 +2263,28 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
 
     pub(crate) fn has_active_exit_killswitch(&mut self) -> bool {
         let mut active = self.exit_killswitch_armed;
-        let mut check_v6 = true;
         for family in [IpFamily::V4, IpFamily::V6] {
-            if family == IpFamily::V6 && (!check_v6 || !self.probe.kernel_ipv6_enabled()) {
+            if family == IpFamily::V6
+                && (self.v6_rules_unsupported || !self.probe.kernel_ipv6_enabled())
+            {
                 continue;
             }
             let rules = match self.backend.list_rules(family) {
                 Ok(RuleDump::Supported(rules)) => rules,
                 Ok(RuleDump::Unsupported) => {
                     if family == IpFamily::V6 {
-                        check_v6 = false;
+                        self.v6_rules_unsupported = true;
                     }
                     continue;
                 }
                 Err(_) => {
                     active = true;
+                    self.table_initialized = true;
+                    self.exit_killswitch_armed = true;
+                    match family {
+                        IpFamily::V4 => self.rules_v4_installed = true,
+                        IpFamily::V6 => self.rules_v6_installed = true,
+                    }
                     continue;
                 }
             };

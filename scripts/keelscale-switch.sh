@@ -93,12 +93,11 @@ cleanup_keel_net() {
     default_state="/etc/keelscale"
   fi
   local state_dir="${KEEL_STATE_DIR:-$default_state}"
+  local sock_path="${KEEL_SOCKET:-/var/run/keelscale/keelscaled.sock}"
   if [ -x /usr/local/bin/keelscaled ] && /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
-    if /usr/local/bin/keelscaled cleanup-net --tun "$iface" --state-dir "$state_dir"; then
-      return 0
-    fi
-  fi
-  if command -v ip >/dev/null 2>&1; then
+    # Never fall through to raw `ip rule del` when `cleanup-net` refuses fail-closed.
+    /usr/local/bin/keelscaled cleanup-net --socket "$sock_path" --tun "$iface" --state-dir "$state_dir" || true
+  elif command -v ip >/dev/null 2>&1; then
     for p in 5267 5266 5265 5260 5245 5240; do
       while ip -4 rule del pref "$p" 2>/dev/null; do :; done
       while ip -6 rule del pref "$p" 2>/dev/null; do :; done
@@ -184,13 +183,15 @@ PLATFORM=$(detect_platform)
 case "$PLATFORM" in
   procd)
     GO_STATE="/etc/tailscale/tailscaled.state"
-    KEEL_STATE_DIR="/etc/keelscale"
+    KEEL_STATE_DIR="${KEEL_STATE_DIR:-/etc/keelscale}"
+    KEEL_SOCKET="${KEEL_SOCKET:-/var/run/keelscale/keelscaled.sock}"
     DEFAULT_TUN="tailscale0"
     GO_SERVICE="tailscale"
     ;;
   systemd|openrc)
     GO_STATE="/var/lib/tailscale/tailscaled.state"
-    KEEL_STATE_DIR="/var/lib/keelscale"
+    KEEL_STATE_DIR="${KEEL_STATE_DIR:-/var/lib/keelscale}"
+    KEEL_SOCKET="${KEEL_SOCKET:-/var/run/keelscale/keelscaled.sock}"
     DEFAULT_TUN="keel0"
     GO_SERVICE="tailscaled"
     ;;

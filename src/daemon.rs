@@ -191,11 +191,24 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         match crate::daemon_socket::bind_unix_socket_with_inode(&ctx.args.socket_path) {
             Ok(pair) => pair,
             Err(err) => {
-                if !ctx
-                    .exit_guard
-                    .teardown_and_probe_active(ctx.args.tun_name.as_deref())
+                if should_auto_boot
+                    && crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, &boot_prefs)
+                        .is_some()
                 {
-                    crate::daemon_exit_guard::reconcile_standby_dns(&ctx.args, None);
+                    // Preserve persisted standby exit kill-switch and DNS across transient socket
+                    // bind errors / service restarts instead of tearing them down via `Drop`.
+                    ctx.exit_guard.disarm_handoff_to_running_device();
+                } else {
+                    let active = ctx
+                        .exit_guard
+                        .teardown_and_probe_active(ctx.args.tun_name.as_deref());
+                    crate::daemon_exit_guard::reconcile_standby_dns_fail_closed(
+                        &ctx.args,
+                        active.then_some(&boot_prefs),
+                        active,
+                        boot_prefs.accept_dns,
+                    );
+                    ctx.exit_guard.disarm_handoff_to_running_device();
                 }
                 return Err(err);
             }
@@ -1439,10 +1452,16 @@ async fn start_or_replace_device_with_prefs(
         cfg = cfg.use_tun(Some(tun.clone()), Some(ctx.args.tun_mtu));
     }
 
-    let transition_standby = {
+    let (transition_standby, prev_accept_dns) = {
         let running_guard = ctx.device.read().await;
+        let prev_dns = running_guard
+            .as_ref()
+            .map(|r| r.accept_dns)
+            .unwrap_or_else(|| ctx.state.lock().ok().is_some_and(|st| st.prefs.accept_dns));
         let offline_prev_prefs = (running_guard.is_none()
-            && ctx.exit_guard.has_active_killswitch())
+            && ctx
+                .exit_guard
+                .has_active_killswitch_for(ctx.args.tun_name.as_deref()))
         .then(|| {
             ctx.state.lock().ok().and_then(|st| {
                 (!st.prefs.advertise_exit_node)
@@ -1481,7 +1500,10 @@ async fn start_or_replace_device_with_prefs(
                         (ex.as_str(), *allow_lan, *dns, routes.as_slice())
                     })
             });
-        crate::daemon_exit_guard::transition_standby_prefs(prev_exit, &prefs)
+        (
+            crate::daemon_exit_guard::transition_standby_prefs(prev_exit, &prefs),
+            prev_dns,
+        )
     };
     // `[H-14]` Do NOT overwrite a still-running TunActor's live `table 5280` routes with a standby
     // blackhole prior to shutdown; let `shutdown_device_preserving` downgrade them in place.
@@ -1505,7 +1527,7 @@ async fn start_or_replace_device_with_prefs(
             &ctx.args,
             active.then_some(&prefs),
             active,
-            prefs.accept_dns,
+            prev_accept_dns || prefs.accept_dns,
         );
     }
 

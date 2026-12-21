@@ -1003,7 +1003,7 @@ impl MagicSock {
         // Upstream builds the DERP source as `netip.AddrPortFrom(DerpMagicIPAddr,
         // uint16(regionID))`, truncating the region id to the port width; so do we.
         let pong_src = SocketAddr::from((DERP_MAGIC_IP, src.region_id as u16));
-        match disco::seal_pong_with_box(self.our_disco.public_key(), &bx, tx_id, pong_src) {
+        match disco::seal_pong_with_box(self.our_disco_pub, &bx, tx_id, pong_src) {
             Ok(frame) => RelayedDisco::Reply {
                 to: src.node_key,
                 frame,

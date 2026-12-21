@@ -157,13 +157,11 @@ impl Message<InspectPeerPath> for DirectManager {
         }
 
         let mut tailscale_ips = Vec::new();
-        let v4 = IpAddr::V4(target_node.tailnet_address.ipv4.addr());
-        if !v4.is_unspecified() {
-            tailscale_ips.push(v4);
+        if ts_control::is_valid_self_v4_prefix(target_node.tailnet_address.ipv4) {
+            tailscale_ips.push(IpAddr::V4(target_node.tailnet_address.ipv4.addr()));
         }
-        let v6 = IpAddr::V6(target_node.tailnet_address.ipv6.addr());
-        if !v6.is_unspecified() {
-            tailscale_ips.push(v6);
+        if ts_control::is_valid_self_v6_prefix(target_node.tailnet_address.ipv6) {
+            tailscale_ips.push(IpAddr::V6(target_node.tailnet_address.ipv6.addr()));
         }
         let dns_name = match target_node.tailnet.as_deref() {
             Some(sfx) if !sfx.is_empty() && !target_node.hostname.contains('.') => {

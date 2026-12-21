@@ -461,6 +461,16 @@ impl Env {
         &self,
         peers: impl Iterator<Item = &'a ts_control::Node>,
     ) -> Option<ts_control::StableNodeId> {
+        self.resolve_exit_node_in_tailnet(peers, None)
+    }
+
+    /// Tailnet-scoped variant of [`resolve_exit_node`](Self::resolve_exit_node) restricting bare
+    /// [`ExitNodeSelector::Name`] lookups to `local_tailnet` when known.
+    pub fn resolve_exit_node_in_tailnet<'a>(
+        &self,
+        peers: impl Iterator<Item = &'a ts_control::Node>,
+        local_tailnet: Option<&str>,
+    ) -> Option<ts_control::StableNodeId> {
         match self.exit_node()? {
             ts_control::ExitNodeSelector::Auto => {
                 let all: Vec<&'a ts_control::Node> = peers.collect();
@@ -473,7 +483,7 @@ impl Env {
                 }
                 ts_control::ExitNodeSelector::Auto.resolve(all.into_iter())
             }
-            sel => sel.resolve(peers),
+            sel => sel.resolve_in_tailnet(peers, local_tailnet),
         }
     }
 

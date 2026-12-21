@@ -105,7 +105,7 @@ if [ -x /etc/init.d/keelscaled ]; then
   /etc/init.d/keelscaled disable 2>/dev/null || true
 fi
 _i=0
-while pidof keelscaled >/dev/null 2>&1 && [ "$$_i" -lt 5 ]; do
+while pidof keelscaled >/dev/null 2>&1 && [ "$$_i" -lt 15 ]; do
   sleep 1
   _i=$$((_i + 1))
 done

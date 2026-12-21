@@ -47,9 +47,10 @@ impl SourceFilterUpdater {
 
         // Resolve the exit-node selector against the live peer set once via `Env::resolve_exit_node`
         // so `ExitNodeSelector::Auto` reads `RouteUpdater`'s exact `auto_exit_rx` choice.
-        let exit_node_id = self
-            .env
-            .resolve_exit_node(state_update.peers.peers().values());
+        let exit_node_id = self.env.resolve_exit_node_in_tailnet(
+            state_update.peers.peers().values(),
+            state_update.peers.local_tailnet(),
+        );
 
         for (id, node) in state_update.peers.peers() {
             if node.expired || node.unsigned_peer_api_only {

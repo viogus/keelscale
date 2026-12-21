@@ -455,19 +455,19 @@ impl Device {
     /// caller's system resolver remains responsible for them. IPv6 is intentionally not resolved —
     /// this fork operates IPv4-only on the tailnet.
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
+        // Resolve our own name before peers so an external shared-in peer cannot shadow self.
+        let me = self.self_node().await?;
+        if me.matches_name(name) {
+            let ip = me.tailnet_address.ipv4;
+            return Ok(ts_control::is_valid_self_v4_prefix(ip).then_some(ip.addr()));
+        }
+
         if let Some(peer) = self.peer_by_name(name).await?
             && !peer.expired
             && !peer.unsigned_peer_api_only
         {
-            let ip = peer.tailnet_address.ipv4.addr();
-            return Ok((!ip.is_unspecified()).then_some(ip));
-        }
-
-        // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
-        let me = self.self_node().await?;
-        if me.matches_name(name) {
-            let ip = me.tailnet_address.ipv4.addr();
-            return Ok((!ip.is_unspecified()).then_some(ip));
+            let ip = peer.tailnet_address.ipv4;
+            return Ok(ts_control::is_valid_self_v4_prefix(ip).then_some(ip.addr()));
         }
 
         Ok(None)
@@ -749,6 +749,16 @@ impl Device {
             let control = control.clone();
             let peer_tracker = peer_tracker.clone();
             Box::pin(async move {
+                // Resolve our own name before peers so an external shared-in peer cannot shadow self.
+                let me = control
+                    .ask(ts_runtime::control_runner::SelfNode)
+                    .await
+                    .map_err(ts_runtime::Error::from)?
+                    .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+                if me.matches_name(&name) {
+                    let ip = me.tailnet_address.ipv4;
+                    return Ok(ts_control::is_valid_self_v4_prefix(ip).then_some(ip.addr()));
+                }
                 let pt = peer_tracker
                     .upgrade()
                     .ok_or(Error::Internal(InternalErrorKind::Actor))?;
@@ -760,18 +770,8 @@ impl Device {
                     && !peer.expired
                     && !peer.unsigned_peer_api_only
                 {
-                    let ip = peer.tailnet_address.ipv4.addr();
-                    return Ok((!ip.is_unspecified()).then_some(ip));
-                }
-                // tsnet's dnsMap also resolves our own name; fall back to self.
-                let me = control
-                    .ask(ts_runtime::control_runner::SelfNode)
-                    .await
-                    .map_err(ts_runtime::Error::from)?
-                    .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-                if me.matches_name(&name) {
-                    let ip = me.tailnet_address.ipv4.addr();
-                    Ok((!ip.is_unspecified()).then_some(ip))
+                    let ip = peer.tailnet_address.ipv4;
+                    Ok(ts_control::is_valid_self_v4_prefix(ip).then_some(ip.addr()))
                 } else {
                     Ok(None)
                 }

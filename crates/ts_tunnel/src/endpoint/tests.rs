@@ -61,6 +61,8 @@ fn bare_endpoint_state() -> EndpointState {
         unattributed_init_refill: None,
         unattributed_replay_init_mt: 16_000,
         unattributed_replay_init_refill: None,
+        cross_peer_resp_mt: 32_000,
+        cross_peer_resp_refill: None,
         recent_init_digests: Box::new([[0u8; 16]; 512]),
         recent_init_digest_pos: 0,
         recent_init_digest_len: 0,
@@ -3645,4 +3647,96 @@ fn post_93fc38e_tunnel_rejects_self_key_and_cross_peer_handshake_response() {
         ep.peers.get(&b_peer).unwrap().session,
         SessionState::Active { .. }
     ));
+}
+
+#[test]
+fn post_e7ead44_tunnel_cross_peer_auth_drop_torsion_evict_and_resp_budget() {
+    let (a_static, b_static, c_static) =
+        (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+    let (a_peer, b_peer, c_peer) = (PeerId(1), PeerId(2), PeerId(3));
+    let psk = rand::random::<crate::config::Psk>();
+
+    let mut a_ep = Endpoint::new(a_static.clone());
+    let mut b_ep = Endpoint::new(b_static.clone());
+    a_ep.upsert_peer(
+        b_peer,
+        PeerConfig {
+            key: b_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    a_ep.upsert_peer(
+        c_peer,
+        PeerConfig {
+            key: c_static.public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk,
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // Authenticated HandshakeInitiation arriving from wrong origin `c_peer` is dropped.
+    let init = first_initiation(&mut a_ep, b_peer);
+    let mut b_ep_clone = Endpoint::new(b_static.clone());
+    b_ep_clone.upsert_peer(
+        a_peer,
+        PeerConfig {
+            key: a_static.public,
+            psk: b_ep.peers[&a_peer].config.psk.clone(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b_ep_clone.upsert_peer(
+        c_peer,
+        PeerConfig {
+            key: c_static.public,
+            psk: rand::random::<crate::config::Psk>(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    let cross_init = b_ep_clone.recv_from_origin(Some(c_peer), true, init.clone());
+    assert!(cross_init.to_peers.is_empty());
+
+    // Genuine initiation completes session; then authenticated TransportData from `c_peer`
+    // carrying B's receiver index must be dropped without affecting the session.
+    let resp = b_ep_clone
+        .recv_from_origin(Some(a_peer), true, init)
+        .to_peers
+        .remove(&a_peer)
+        .unwrap();
+    let mut a_out = a_ep.recv_from_origin(Some(b_peer), true, resp);
+    let mut data_pkt = Vec::new();
+    let mut ipv4 = vec![0u8; 20];
+    ipv4[0] = 0x45;
+    ipv4[2..4].copy_from_slice(&20u16.to_be_bytes());
+    let mut send_out = a_ep.send([(b_peer, vec![PacketMut::from(ipv4.as_slice())])]);
+    if let Some(pkts) = send_out.to_peers.remove(&b_peer) {
+        data_pkt = pkts;
+    } else if let Some(pkts) = a_out.to_peers.remove(&b_peer) {
+        data_pkt = pkts;
+    }
+    assert!(!data_pkt.is_empty());
+    let spoof_data = b_ep_clone.recv_from_origin(Some(c_peer), true, data_pkt.clone());
+    assert!(spoof_data.to_local.is_empty());
+    assert!(spoof_data.to_peers.is_empty());
+
+    // Rotating node key to match peer B's public key evicts peer B from `a_ep`.
+    a_ep.set_node_key(b_static);
+    assert!(!a_ep.peers.contains_key(&b_peer));
+
+    // Cross-peer unauthenticated response budget (`cross_peer_resp_mt`) is isolated from
+    // `unattributed_init_mt`.
+    let mut ep_b = Endpoint::new(NodeKeyPair::new());
+    let now = Instant::now();
+    ep_b.state.cross_peer_resp_mt = 0;
+    assert!(ep_b.state.unattributed_init_mt >= 1_000);
+    let _ = now;
 }

@@ -72,6 +72,9 @@ pub struct PeerDb {
     peers: HashMap<PeerId, Node>,
     index_state: IndexState,
     next_id: u32,
+    /// Normalized tailnet domain of `self_node`, scoping bare-hostname indexing so external
+    /// shared-in peers cannot hijack short-name lookups.
+    local_tailnet: Option<String>,
 }
 
 impl Debug for PeerDb {
@@ -123,6 +126,65 @@ struct IndexState {
 }
 
 impl PeerDb {
+    /// Normalized tailnet domain of the local node, if known.
+    pub fn local_tailnet(&self) -> Option<&str> {
+        self.local_tailnet.as_deref()
+    }
+
+    /// Update the local node's tailnet domain, rebuilding `name_idx` when it changes so bare
+    /// hostnames only resolve peers from the local tailnet (or peers with no tailnet suffix).
+    pub fn set_local_tailnet(&mut self, tailnet: Option<String>) {
+        let norm = tailnet.map(|t| canon_name(&t)).filter(|t| !t.is_empty());
+        if self.local_tailnet == norm {
+            return;
+        }
+        self.local_tailnet = norm;
+        self.rebuild_name_idx();
+    }
+
+    fn bare_hostname_allowed(local_tailnet: Option<&str>, node: &Node) -> bool {
+        local_tailnet.is_none_or(|tn| {
+            node.tailnet
+                .as_deref()
+                .is_none_or(|pt| pt.eq_ignore_ascii_case(tn))
+        })
+    }
+
+    fn rebuild_name_idx(&mut self) {
+        self.index_state.name_idx.clear();
+        let mut ordered: Vec<(PeerId, &Node)> = self.peers.iter().map(|(&id, n)| (id, n)).collect();
+        ordered.sort_by(|a, b| {
+            let ta = if a.1.unsigned_peer_api_only {
+                2
+            } else if a.1.expired {
+                1
+            } else {
+                0
+            };
+            let tb = if b.1.unsigned_peer_api_only {
+                2
+            } else if b.1.expired {
+                1
+            } else {
+                0
+            };
+            (ta, a.1.stable_id.0.as_str()).cmp(&(tb, b.1.stable_id.0.as_str()))
+        });
+        for (id, node) in ordered {
+            if node.unsigned_peer_api_only {
+                continue;
+            }
+            if Self::bare_hostname_allowed(self.local_tailnet.as_deref(), node) {
+                let host_key = canon_name(&node.hostname);
+                self.index_state.name_idx.entry(host_key).or_insert(id);
+            }
+            if let Some(fqdn) = node.fqdn_opt(false) {
+                let fqdn_key = canon_name(&fqdn);
+                self.index_state.name_idx.entry(fqdn_key).or_insert(id);
+            }
+        }
+    }
+
     /// Upsert a node into the peer db.
     ///
     /// The [`StableNodeId`] is used as the primary key to identify the node.
@@ -263,13 +325,22 @@ impl PeerDb {
             }
         }
         if !new.unsigned_peer_api_only {
-            let host_key = canon_name(&new.hostname);
-            if can_claim_unique(
-                self.index_state.name_idx.get(&host_key).copied(),
-                &self.peers,
-                new,
-            ) {
-                self.index_state.name_idx.insert(host_key, id);
+            if Self::bare_hostname_allowed(self.local_tailnet.as_deref(), new) {
+                let host_key = canon_name(&new.hostname);
+                let allow_host_claim = match self.index_state.name_idx.get(&host_key).copied() {
+                    None => true,
+                    Some(owner) if owner == id => true,
+                    Some(owner) => match self.peers.get(&owner) {
+                        None => true,
+                        Some(owner_node) if is_live(new) && is_live(owner_node) => {
+                            new.stable_id < owner_node.stable_id
+                        }
+                        Some(owner_node) => is_live(new) || !is_live(owner_node),
+                    },
+                };
+                if allow_host_claim {
+                    self.index_state.name_idx.insert(host_key, id);
+                }
             }
             if let Some(fqdn) = new.fqdn_opt(false) {
                 let fqdn_key = canon_name(&fqdn);
@@ -491,7 +562,11 @@ impl PeerDb {
                 return;
             }
             idx.inactive_disco.insert(id, key);
-            idx.inactive_disco_idx.insert(key, id);
+            if let Some(prev_owner) = idx.inactive_disco_idx.insert(key, id)
+                && prev_owner != id
+            {
+                idx.inactive_disco.remove(&prev_owner);
+            }
         }
     }
 
@@ -601,21 +676,23 @@ impl PeerDb {
             }
         }
 
-        let mut vacated_names = Vec::with_capacity(2);
+        let mut vacated_names: Vec<(String, bool)> = Vec::with_capacity(2);
         let host_key = canon_name(&departed.hostname);
-        vacated_names.push(host_key);
+        vacated_names.push((host_key, true));
         if let Some(fqdn) = departed.fqdn_opt(false) {
             let fqdn_key = canon_name(&fqdn);
-            if !vacated_names.contains(&fqdn_key) {
-                vacated_names.push(fqdn_key);
+            if !vacated_names.iter().any(|(k, _)| k == &fqdn_key) {
+                vacated_names.push((fqdn_key, false));
             }
         }
-        for key in vacated_names {
+        let local_tn = self.local_tailnet.as_deref();
+        for (key, is_bare_host) in vacated_names {
             let (need_name, live_only) =
                 needs_rehome(&self.peers, self.index_state.name_idx.get(&key).copied());
             if need_name
                 && let Some(cand) = pick_candidate(&self.peers, live_only, &|n| {
-                    canon_name(&n.hostname) == key
+                    (canon_name(&n.hostname) == key
+                        && (!is_bare_host || Self::bare_hostname_allowed(local_tn, n)))
                         || n.fqdn_opt(false).is_some_and(|f| canon_name(&f) == key)
                 })
             {

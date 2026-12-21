@@ -44,9 +44,9 @@ impl MagicSock {
             return false;
         }
         let m = crate::metrics::metrics();
-        if !ts_keys::is_contributory_x25519_public(&endpoint.server_disco.to_bytes())
-            || endpoint.server_disco == self.our_disco.public_key()
-            || !endpoint.is_for_pair(&self.our_disco.public_key(), &peer)
+        if !self.is_valid_peer_disco_key(&peer)
+            || !self.is_valid_peer_disco_key(&endpoint.server_disco)
+            || !endpoint.is_for_pair(&self.our_disco_pub, &peer)
         {
             tracing::debug!(
                 %peer,
@@ -262,7 +262,7 @@ impl MagicSock {
         let candidate = {
             let relay = lock(&self.relay_paths);
             let peer = challenge.remote_key;
-            if peer == self.our_disco.public_key() {
+            if peer == self.our_disco_pub {
                 tracing::debug!(%from, "dropping relay challenge naming self as remote_key");
                 return Ok(());
             }
@@ -270,7 +270,7 @@ impl MagicSock {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
-            if owner_peer == self.our_disco.public_key() {
+            if owner_peer == self.our_disco_pub {
                 return Ok(());
             }
             let Some(path) = relay.get_slot(&owner_peer, &server, vni) else {
@@ -407,7 +407,7 @@ impl MagicSock {
 
         m.disco_ping_recv.inc();
         let pong = match self.get_or_cache_disco_box(sender, false) {
-            Some(bx) => disco::seal_pong_with_box(self.our_disco.public_key(), &bx, tx_id, from)?,
+            Some(bx) => disco::seal_pong_with_box(self.our_disco_pub, &bx, tx_id, from)?,
             None => disco::seal_pong(&self.our_disco, &sender, tx_id, from)?,
         };
         let wire = disco::geneve_encap_disco(vni, false, &pong);
@@ -972,13 +972,7 @@ impl MagicSock {
         peer: DiscoPublicKey,
         rate_limit_uncached_udp: bool,
     ) -> Option<Arc<ts_disco_protocol::SalsaBox>> {
-        if !ts_keys::is_contributory_x25519_public(&peer.to_bytes())
-            || peer == self.our_disco.public_key()
-            || ts_keys::is_same_x25519_shared_secret_as_self(
-                &self.our_disco.to_bytes(),
-                &peer.to_bytes(),
-            )
-        {
+        if !self.is_plausible_peer_disco_wire(&peer) {
             return None;
         }
         let stamp = self.disco_box_clock.fetch_add(1, Ordering::Relaxed);
@@ -995,6 +989,9 @@ impl MagicSock {
             if !Self::refill_and_take_mt(&mut dh, now, 128_000, 64) {
                 return None;
             }
+        }
+        if !self.is_valid_peer_disco_key(&peer) {
+            return None;
         }
         let computed = Arc::new(disco::precompute_box(&self.our_disco, &peer));
         let mut protected = if lock(&self.disco_boxes).len() >= Self::MAX_DISCO_AUX_ENTRIES {
@@ -1277,9 +1274,7 @@ impl MagicSock {
             return None;
         }
         let claimed_sender = disco::peek_sender_pub(datagram)?;
-        if claimed_sender == self.our_disco.public_key()
-            || !ts_keys::is_contributory_x25519_public(&claimed_sender.to_bytes())
-        {
+        if !self.is_plausible_peer_disco_wire(&claimed_sender) {
             return None;
         }
         let mut rx_nonce = [0u8; 24];
@@ -1347,9 +1342,7 @@ impl MagicSock {
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
             return Err(crate::error::DiscoError::Malformed);
         };
-        if claimed_sender == self.our_disco.public_key()
-            || !ts_keys::is_contributory_x25519_public(&claimed_sender.to_bytes())
-        {
+        if !self.is_plausible_peer_disco_wire(&claimed_sender) {
             return Err(crate::error::DiscoError::Malformed);
         }
         let mut rx_nonce = [0u8; 24];
@@ -1394,7 +1387,10 @@ impl MagicSock {
             if !allowed {
                 return Err(crate::error::DiscoError::Malformed);
             }
-            disco::open(&self.our_disco, frame)?
+            let Some(bx) = self.get_or_cache_disco_box(claimed_sender, false) else {
+                return Err(crate::error::DiscoError::Malformed);
+            };
+            disco::open_with_box(&bx, frame)?
         };
         Ok((msg, rx_nonce))
     }
@@ -2053,9 +2049,7 @@ impl MagicSock {
                     }
                 }
                 let pong = match self.get_or_cache_disco_box(sender, false) {
-                    Some(bx) => {
-                        disco::seal_pong_with_box(self.our_disco.public_key(), &bx, tx_id, from)?
-                    }
+                    Some(bx) => disco::seal_pong_with_box(self.our_disco_pub, &bx, tx_id, from)?,
                     None => disco::seal_pong(&self.our_disco, &sender, tx_id, from)?,
                 };
                 // A pong is UDP like any other disco frame, so the TCP-443-only gate refuses it —

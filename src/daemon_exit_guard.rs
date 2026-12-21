@@ -141,16 +141,17 @@ pub(crate) fn reconcile_standby_dns(args: &DaemonArgs, prefs: Option<&PersistedP
     }
 }
 
-/// Keep standby DNS pinned fail-closed whenever a kernel exit kill-switch remains stuck active and
-/// `accept_dns` is enabled on `prefs` (or `accept_dns_fallback` when `prefs` has no exit plan).
-pub(crate) fn reconcile_standby_dns_fail_closed(
+/// Pure helper returning the effective standby DNS prefs to reconcile when `killswitch_stuck` is
+/// observed, merging `accept_dns_fallback` so partial transitions clearing `accept_dns` never drop
+/// the fail-closed standby DNS pin while a kernel exit kill-switch remains active.
+pub(crate) fn fail_closed_standby_dns_prefs(
     args: &DaemonArgs,
     prefs: Option<&PersistedPrefs>,
     killswitch_stuck: bool,
     accept_dns_fallback: bool,
-) {
-    if killswitch_stuck && prefs.is_none_or(|p| standby_exit_host_routes(args, p).is_none()) {
-        let keep_dns = prefs.map(|p| p.accept_dns).unwrap_or(accept_dns_fallback);
+) -> Option<PersistedPrefs> {
+    if killswitch_stuck {
+        let keep_dns = prefs.is_some_and(|p| p.accept_dns) || accept_dns_fallback;
         if keep_dns && args.tun_name.is_some() {
             let mut synth = prefs.cloned().unwrap_or_default();
             synth.want_running = true;
@@ -159,11 +160,22 @@ pub(crate) fn reconcile_standby_dns_fail_closed(
             if synth.exit_node.is_none() {
                 synth.exit_node = Some("standby".to_owned());
             }
-            reconcile_standby_dns(args, Some(&synth));
-            return;
+            return Some(synth);
         }
     }
-    reconcile_standby_dns(args, prefs);
+    prefs.cloned()
+}
+
+/// Keep standby DNS pinned fail-closed whenever a kernel exit kill-switch remains stuck active and
+/// `accept_dns` is enabled on `prefs` (or `accept_dns_fallback` when `prefs` has no exit plan).
+pub(crate) fn reconcile_standby_dns_fail_closed(
+    args: &DaemonArgs,
+    prefs: Option<&PersistedPrefs>,
+    killswitch_stuck: bool,
+    accept_dns_fallback: bool,
+) {
+    let eff = fail_closed_standby_dns_prefs(args, prefs, killswitch_stuck, accept_dns_fallback);
+    reconcile_standby_dns(args, eff.as_ref());
 }
 
 /// Pre-pin `/etc/resolv.conf` (Linux / non-openresolv FreeBSD), OpenWrt `keelscale-standby.conf`,
@@ -336,11 +348,6 @@ impl DaemonExitGuard {
         Ok(())
     }
 
-    /// Whether the daemon-held `HostNet` currently has active exit-node kill-switch rules.
-    pub(crate) fn has_active_killswitch(&self) -> bool {
-        self.has_active_killswitch_for(None)
-    }
-
     /// Whether exit-node kill-switch rules are active, probing a fresh `HostNet` with `tun_name`
     /// hint when no guard handle is held (failing closed `true` on error).
     pub(crate) fn has_active_killswitch_for(&self, tun_name: Option<&str>) -> bool {
@@ -376,6 +383,10 @@ impl DaemonExitGuard {
             return tun_name.is_some();
         };
         if let Some(mut host) = guard.take() {
+            if let Some(if_name) = tun_name {
+                host.adopt_exit_killswitch_hint(if_name);
+            }
+            let _ = host.has_active_exit_killswitch();
             host.teardown();
             let active = host.has_active_exit_killswitch();
             if active {
@@ -452,10 +463,6 @@ impl DaemonExitGuard {
     ) -> Result<(), String> {
         drop(standby_exit_host_routes(args, prefs));
         Ok(())
-    }
-
-    pub(crate) fn has_active_killswitch(&self) -> bool {
-        false
     }
 
     #[allow(dead_code)]

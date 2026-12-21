@@ -527,35 +527,61 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const MAX_CACHE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WATERMARK_FILE_BYTES: usize = 128;
 
-fn is_sane_loaded_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
-    let year = chrono::Datelike::year(&dt);
-    let epoch = crate::flag_expired_peers_epoch();
-    (1970..=2100).contains(&year) && dt >= epoch
-}
-
-fn is_sane_stored_watermark(
-    dt: chrono::DateTime<chrono::Utc>,
-    prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
-) -> bool {
-    if !is_sane_loaded_watermark(dt) {
-        return false;
-    }
-    let epoch = crate::flag_expired_peers_epoch();
-    let local_now = std::time::SystemTime::now()
+fn current_utc_now() -> chrono::DateTime<chrono::Utc> {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| {
             let secs = i64::try_from(d.as_secs()).ok()?;
             chrono::DateTime::<chrono::Utc>::from_timestamp(secs, d.subsec_nanos())
         })
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+}
+
+fn is_sane_loaded_watermark_at(
+    dt: chrono::DateTime<chrono::Utc>,
+    local_now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let year = chrono::Datelike::year(&dt);
+    let epoch = crate::flag_expired_peers_epoch();
+    if !(1970..=2100).contains(&year) || dt < epoch {
+        return false;
+    }
+    if local_now >= epoch + chrono::TimeDelta::days(365)
+        && dt > local_now + chrono::TimeDelta::days(365)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_sane_loaded_watermark(dt: chrono::DateTime<chrono::Utc>) -> bool {
+    is_sane_loaded_watermark_at(dt, current_utc_now())
+}
+
+fn is_sane_stored_watermark_at(
+    dt: chrono::DateTime<chrono::Utc>,
+    prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
+    local_now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if !is_sane_loaded_watermark_at(dt, local_now) {
+        return false;
+    }
+    let epoch = crate::flag_expired_peers_epoch();
     let local_trusted = local_now >= epoch + chrono::TimeDelta::days(365)
         && prev_on_disk.is_none_or(|p| local_now + chrono::TimeDelta::days(1) >= p);
     if local_trusted {
         dt <= local_now + chrono::TimeDelta::days(30)
     } else {
-        true
+        prev_on_disk.is_some_and(|p| dt <= p + chrono::TimeDelta::days(30))
     }
+}
+
+fn is_sane_stored_watermark(
+    dt: chrono::DateTime<chrono::Utc>,
+    prev_on_disk: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    is_sane_stored_watermark_at(dt, prev_on_disk, current_utc_now())
 }
 
 #[cfg(unix)]
@@ -1308,5 +1334,36 @@ mod tests {
         assert!(!is_sane_loaded_watermark(wm_2101));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn post_e7ead44_watermark_rejects_pre_ntp_unanchored_and_poisoned_2099() {
+        let local_2026 = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pre_epoch = crate::flag_expired_peers_epoch() - chrono::TimeDelta::days(30);
+        let poisoned_2099 = chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Trusted local clock rejects poisoned 2099 watermark on load (> local + 365d).
+        assert!(!is_sane_loaded_watermark_at(poisoned_2099, local_2026));
+        assert!(is_sane_loaded_watermark_at(
+            local_2026 + chrono::TimeDelta::days(30),
+            local_2026
+        ));
+        // Unanchored pre-NTP clock rejects storing without a prior watermark on disk.
+        assert!(!is_sane_stored_watermark_at(local_2026, None, pre_epoch));
+        // Unanchored pre-NTP clock allows storing within +30d of existing disk watermark.
+        let prev = local_2026;
+        assert!(is_sane_stored_watermark_at(
+            prev + chrono::TimeDelta::days(10),
+            Some(prev),
+            pre_epoch
+        ));
+        assert!(!is_sane_stored_watermark_at(
+            prev + chrono::TimeDelta::days(31),
+            Some(prev),
+            pre_epoch
+        ));
     }
 }

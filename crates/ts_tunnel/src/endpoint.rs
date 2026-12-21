@@ -1118,6 +1118,10 @@ struct EndpointState {
     /// Rate limiter for replayed unattributed (`from == None`) initiation DH attempts (`[H-10]`).
     unattributed_replay_init_mt: u32,
     unattributed_replay_init_refill: Option<Instant>,
+    /// Dedicated rate limiter for unverified cross-peer `HandshakeResponse` frames so cross-peer
+    /// `Some(origin_id)` floods cannot starve genuinely unattributed `from == None` traffic.
+    cross_peer_resp_mt: u32,
+    cross_peer_resp_refill: Option<Instant>,
     /// Ring buffer of the last 512 accepted initiation BLAKE2s digests covering
     /// `(my_pub, ephemeral_pub, static_pub_sealed, timestamp_sealed)` — excluding malleable
     /// `sender_id` so exact replays with mutated `sender_id` are dropped pre-DH (`[H-06]`).
@@ -1173,6 +1177,21 @@ impl EndpointState {
 
     fn take_unattributed_replay_init_token(&mut self) {
         self.unattributed_replay_init_mt = self.unattributed_replay_init_mt.saturating_sub(1_000);
+    }
+
+    fn has_cross_peer_resp_token(&mut self, now: Instant) -> bool {
+        refill_mt(
+            &mut self.cross_peer_resp_mt,
+            &mut self.cross_peer_resp_refill,
+            now,
+            32_000,
+            16,
+        );
+        self.cross_peer_resp_mt >= 1_000
+    }
+
+    fn take_cross_peer_resp_token(&mut self) {
+        self.cross_peer_resp_mt = self.cross_peer_resp_mt.saturating_sub(1_000);
     }
 
     fn init_replay_digest(&self, init: &crate::messages::HandshakeInitiation) -> [u8; 16] {
@@ -1231,6 +1250,8 @@ impl Endpoint {
                 unattributed_init_refill: None,
                 unattributed_replay_init_mt: 16_000,
                 unattributed_replay_init_refill: None,
+                cross_peer_resp_mt: 32_000,
+                cross_peer_resp_refill: None,
                 recent_init_digests: Box::new([[0u8; 16]; 512]),
                 recent_init_digest_pos: 0,
                 recent_init_digest_len: 0,
@@ -1262,6 +1283,22 @@ impl Endpoint {
         }
         if let Some(colliding_id) = self.state.ids.get_by_nodekey(&my_key.public) {
             self.remove_peer(colliding_id);
+        }
+        let my_secret = my_key.private.to_bytes();
+        let torsion_or_invalid: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter_map(|(&pid, peer)| {
+                let kb = peer.config.key.to_bytes();
+                (!ts_keys::is_canonical_x25519_public(&kb)
+                    || !ts_keys::is_contributory_x25519_public(&kb)
+                    || peer.config.key == my_key.public
+                    || ts_keys::is_same_x25519_shared_secret_as_self(&my_secret, &kb))
+                .then_some(pid)
+            })
+            .collect();
+        for pid in torsion_or_invalid {
+            self.remove_peer(pid);
         }
         self.state.my_cookie = MACReceiver::new(&my_key.public);
         self.state.cookies = CookieGenerator::new(&my_key.public);
@@ -1613,7 +1650,18 @@ impl Endpoint {
                 tracing::trace!("dropping invalid packet");
                 false
             }
-            Ok(Message::TransportDataHeader(_)) => true,
+            Ok(Message::TransportDataHeader(_)) => {
+                if authenticated_origin && from.is_some_and(|origin_id| origin_id != target_peer_id)
+                {
+                    tracing::trace!(
+                        ?from,
+                        ?target_peer_id,
+                        "dropping cross-peer authenticated transport data"
+                    );
+                    return false;
+                }
+                true
+            }
             Ok(Message::HandshakeResponse(_)) => {
                 resp_packets.push(packet.clone());
                 false
@@ -1772,7 +1820,7 @@ impl Endpoint {
                         .peers
                         .get_mut(&origin_id)
                         .is_some_and(|p| p.has_bad_resp_token(false, authenticated_origin, now))
-                        || (is_cross_peer && !self.state.has_unattributed_init_token(now)))
+                        || (is_cross_peer && !self.state.has_cross_peer_resp_token(now)))
                 {
                     let binding = cookie_binding(origin_id, authenticated_origin);
                     if !self
@@ -1831,7 +1879,7 @@ impl Endpoint {
                         origin.take_bad_resp_token(verified_mac2, authenticated_origin);
                     }
                     if is_cross_peer && !verified_mac2 {
-                        self.state.take_unattributed_init_token();
+                        self.state.take_cross_peer_resp_token();
                     }
                 }
                 None => {
@@ -1980,6 +2028,9 @@ impl Endpoint {
                 let Some(peer_id) = ids.get_by_nodekey(peer_static) else {
                     return PreSsLookup::UnknownOrInvalid;
                 };
+                if authenticated_origin && from.is_some_and(|origin_id| origin_id != peer_id) {
+                    return PreSsLookup::UnknownOrInvalid;
+                }
                 let Some(peer) = peers.get_mut(&peer_id) else {
                     return PreSsLookup::UnknownOrInvalid;
                 };
