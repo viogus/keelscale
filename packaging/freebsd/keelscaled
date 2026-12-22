@@ -202,11 +202,11 @@ keelscaled_poststop()
             rm -f "${pidfile}"
             return 0
         fi
-        grep -q '"prefs"' "${_state_clean}/state.json" 2>/dev/null || {
+        grep -Eq '(^|[{,])[[:space:]]*"prefs"[[:space:]]*:' "${_state_clean}/state.json" 2>/dev/null || {
             rm -f "${pidfile}"
             return 0
         }
-        grep -q '"wg_port"' "${_state_clean}/state.json" 2>/dev/null || {
+        grep -Eq '(^|[{,])[[:space:]]*"wg_port"[[:space:]]*:' "${_state_clean}/state.json" 2>/dev/null || {
             rm -f "${pidfile}"
             return 0
         }
@@ -214,8 +214,8 @@ keelscaled_poststop()
             rm -f "${pidfile}"
             return 0
         }
-        if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "${_state_clean}/state.json" 2>/dev/null \
-            && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "${_state_clean}/state.json" 2>/dev/null; then
+        if grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "${_state_clean}/state.json" 2>/dev/null \
+            && grep -Eq '(^|[{,])[[:space:]]*"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "${_state_clean}/state.json" 2>/dev/null; then
             rm -f "${pidfile}"
             return 0
         fi

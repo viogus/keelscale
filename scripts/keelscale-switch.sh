@@ -152,8 +152,8 @@ keelscaled_daemon_running() {
     if [ -z "$exe" ]; then
       [ -d "$pdir" ] || continue
       if [ -L "$pdir/exe" ] && [ -r "$pdir/status" ] \
-          && ! grep -q '^VmSize:' "$pdir/status" 2>/dev/null \
-          && [ -r "$pdir/cmdline" ] && [ ! -s "$pdir/cmdline" ]; then
+          && awk '/^Name:/{ok=1} /^VmSize:/{vm=1} END{exit (ok && !vm)?0:1}' "$pdir/status" 2>/dev/null \
+          && [ -r "$pdir/cmdline" ] && [ "$(wc -c < "$pdir/cmdline" 2>/dev/null)" -eq 0 ]; then
         continue
       fi
       return 0
@@ -263,14 +263,14 @@ cleanup_keel_net() {
         [ "$strict" = "1" ] && return 1 || return 0
       fi
     else
-      if ! grep -q '"prefs"' "$state_dir/state.json" 2>/dev/null \
-        || ! grep -q '"wg_port"' "$state_dir/state.json" 2>/dev/null \
+      if ! grep -Eq '(^|[{,])[[:space:]]*"prefs"[[:space:]]*:' "$state_dir/state.json" 2>/dev/null \
+        || ! grep -Eq '(^|[{,])[[:space:]]*"wg_port"[[:space:]]*:' "$state_dir/state.json" 2>/dev/null \
         || ! awk 'NF{last=$0} END{exit(last ~ /}[[:space:]]*$/ ? 0 : 1)}' "$state_dir/state.json" 2>/dev/null; then
         echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
         [ "$strict" = "1" ] && return 1 || return 0
       fi
-      if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
-        && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
+      if grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+        && grep -Eq '(^|[{,])[[:space:]]*"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
         echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
         [ "$strict" = "1" ] && return 1 || return 0
       fi
@@ -347,12 +347,16 @@ wait_proc_gone() {
     else
       local proc_alive=0 _p
       for _p in $(pidof "$proc" 2>/dev/null || true); do
+        if [ -d "/proc/$_p" ] && [ ! -r "/proc/$_p/status" ]; then
+          proc_alive=1
+          break
+        fi
         if awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$_p/status" 2>/dev/null; then
           proc_alive=1
           break
         fi
       done
-      if [ "$proc_alive" = "0" ] && ! pgrep -u 0 -x "$proc" >/dev/null 2>&1 && [ ! -e "/sys/class/net/$iface" ]; then
+      if [ "$proc_alive" = "0" ] && [ ! -e "/sys/class/net/$iface" ]; then
         return 0
       fi
     fi

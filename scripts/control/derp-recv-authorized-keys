@@ -36,6 +36,67 @@ case "$SERVICE" in
     ""|-*|*[!A-Za-z0-9._@-]*) echo "Invalid service name '$SERVICE'" >&2; exit 2 ;;
 esac
 
+case "$INIT_SYS" in
+    systemd|openrc)
+        case "$SERVICE" in
+            *derp*) ;;
+            *) echo "Refusing non-DERP service '$SERVICE' for init system '$INIT_SYS'" >&2; exit 2 ;;
+        esac
+        ;;
+esac
+
+check_root_owned_dir() {
+    _crod_path="$1"
+    _crod_st=$(stat -c '%u %a' "$_crod_path" 2>/dev/null || true)
+    _crod_uid=""
+    _crod_mode=""
+    if [ -n "$_crod_st" ]; then
+        _crod_uid=${_crod_st%% *}
+        _crod_mode=${_crod_st#* }
+    fi
+    if [ -z "$_crod_st" ] || [ -z "$_crod_mode" ] || [ "$_crod_uid" != "0" ]; then
+        echo "Refusing ancestor not owned by root: $_crod_path" >&2
+        exit 1
+    fi
+    case "$_crod_mode" in
+        *[2367]|*[2367]?)
+            echo "Refusing group/world-writable destination ancestor ($_crod_mode): $_crod_path" >&2
+            exit 1
+            ;;
+    esac
+}
+
+validate_secure_dir() {
+    _vsd_label="$1"
+    _vsd_dir="$2"
+    if [ -L "/" ] || [ ! -d "/" ]; then
+        echo "Invalid root directory for ${_vsd_label}" >&2
+        exit 1
+    fi
+    check_root_owned_dir "/"
+    _vsd_cur=""
+    _vsd_old_ifs="$IFS"
+    IFS='/'
+    set -f
+    for _vsd_seg in $_vsd_dir; do
+        [ -n "$_vsd_seg" ] || continue
+        _vsd_cur="${_vsd_cur}/${_vsd_seg}"
+        if [ -L "$_vsd_cur" ] || [ ! -d "$_vsd_cur" ]; then
+            set +f; IFS="$_vsd_old_ifs"
+            echo "Missing or symlinked destination ancestor (${_vsd_label}): $_vsd_cur" >&2
+            exit 1
+        fi
+        check_root_owned_dir "$_vsd_cur"
+    done
+    set +f
+    IFS="$_vsd_old_ifs"
+}
+
+dest_stat_is() {
+    _dsi_got=$(stat -c '%u:%h:%a' "$1" 2>/dev/null || true)
+    [ "$_dsi_got" = "$2" ]
+}
+
 DST_DIR=$(dirname "$DST_PATH")
 DST_BASE=$(basename "$DST_PATH")
 case "$DST_DIR" in
@@ -46,37 +107,9 @@ case "$DST_BASE" in
     *authorized*keys*) ;;
     *) echo "Refusing destination filename outside authorized_keys allowlist: $DST_BASE" >&2; exit 2 ;;
 esac
-# Walk every ancestor component of DST_DIR rejecting non-directory, symlink, non-root, or writable dirs.
-_cur=""
-_old_ifs="$IFS"
-IFS='/'
-set -f
-for _seg in $DST_DIR; do
-    [ -n "$_seg" ] || continue
-    _cur="${_cur}/${_seg}"
-    if [ -L "$_cur" ] || [ ! -d "$_cur" ]; then
-        set +f; IFS="$_old_ifs"
-        echo "Missing or symlinked destination ancestor: $_cur" >&2
-        exit 1
-    fi
-    _st=$(stat -c '%u %a' "$_cur" 2>/dev/null || true)
-    _uid=${_st%% *}
-    _mode=${_st#* }
-    if [ -z "$_uid" ] || [ "$_uid" != "0" ] || [ -z "$_mode" ]; then
-        set +f; IFS="$_old_ifs"
-        echo "Refusing ancestor not owned by root: $_cur" >&2
-        exit 1
-    fi
-    case "$_mode" in
-        *[2367]|*[2367]?)
-            set +f; IFS="$_old_ifs"
-            echo "Refusing group/world-writable destination ancestor ($_mode): $_cur" >&2
-            exit 1
-            ;;
-    esac
-done
-set +f
-IFS="$_old_ifs"
+# Walk every ancestor component of DST_DIR (including /) rejecting non-directory, symlink,
+# non-root, or group/world-writable dirs.
+validate_secure_dir "dst_path" "$DST_DIR"
 [ ! -L "$DST_PATH" ] && [ ! -d "$DST_PATH" ] || { echo "Refusing symlink/directory destination: $DST_PATH" >&2; exit 1; }
 if [ -e "$DST_PATH" ]; then
     _duid=$(stat -c '%u' "$DST_PATH" 2>/dev/null || true)
@@ -85,6 +118,11 @@ if [ -e "$DST_PATH" ]; then
         exit 1
     fi
 fi
+
+revalidate_destinations() {
+    [ ! -L "$DST_PATH" ] && [ ! -d "$DST_PATH" ] || { echo "Refusing symlink/directory destination: $DST_PATH" >&2; exit 1; }
+    validate_secure_dir "dst_path" "$DST_DIR"
+}
 
 SAFE_SVC=$(printf '%s' "$SERVICE" | tr -c 'A-Za-z0-9._-' '_')
 HAS_LOCK=0
@@ -153,20 +191,21 @@ COUNT=$(wc -l < "$TMP_NORM" | tr -d ' ')
 NEW_SHA=$(sha256sum "$TMP_NORM" | awk '{print $1}')
 
 if [ -f "$DST_PATH" ]; then
+    revalidate_destinations
     OLD_SHA=$(sha256sum "$DST_PATH" | awk '{print $1}')
-    MODE_INFO=$(ls -ld "$DST_PATH" 2>/dev/null || true)
-    case "$OLD_SHA:$MODE_INFO" in
-        "${NEW_SHA}:-rw-------"*)
-            printf 'UNCHANGED count=%s\n' "$COUNT"
-            exit 0
-            ;;
-    esac
+    if [ "$OLD_SHA" = "$NEW_SHA" ] && dest_stat_is "$DST_PATH" "0:1:600"; then
+        printf 'UNCHANGED count=%s\n' "$COUNT"
+        exit 0
+    fi
 fi
 
+revalidate_destinations
 TMP_DST=$(mktemp "${DST_DIR}/.$(basename "$DST_PATH").tmp.XXXXXX")
 cp "$TMP_NORM" "$TMP_DST"
-chown 0:0 "$TMP_DST" 2>/dev/null || true
+chown 0:0 "$TMP_DST"
 chmod 0600 "$TMP_DST"
+revalidate_destinations
+dest_stat_is "$TMP_DST" "0:1:600" || { echo "Temp authorized keys file ownership/mode/nlink check failed: $TMP_DST" >&2; exit 1; }
 mv -f "$TMP_DST" "$DST_PATH"
 TMP_DST=""
 

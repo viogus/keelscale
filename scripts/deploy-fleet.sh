@@ -731,9 +731,9 @@ with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as
         elif k == "datahash":
             datahash = v
     expected_ctrl_shas = {
-        ".post-install": {"7d3b6f421dc23aa74dd3d350c08bb80e2cab5e412390946d6b521381ff354606"},
-        ".post-upgrade": {"eb3eaaf4960ac1ebe129c5848a125904551292dd16f28a3104dd2ec958f709b3"},
-        ".pre-deinstall": {"3747f59ce55935cc1d9293412035604ab79935e78c1132c8ffcc6074ee785ab9"},
+        ".post-install": {"b8426a9702e1d2b42168738364b41a85e3875703805b3424285287bc9cb7080c"},
+        ".post-upgrade": {"9e8b7175e1284ed415d0f4835874beaa0f844119a56923f7079dcf2cb0933191"},
+        ".pre-deinstall": {"d0eb34c5d3ca5b84732fed9c8f2796ed2e32b5c0a55f7edc31cb79ac17abda9a"},
     }
     for cname, ok_shas in expected_ctrl_shas.items():
         csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
@@ -837,7 +837,7 @@ with tarfile.open(fileobj=io.BytesIO(data_bytes), mode="r:") as dtf:
                 raise SystemExit(f"APK missing/mismatched PAX SHA1 for {norm}")
             if norm == "etc/uci-defaults/99-keelscale":
                 uci_sha = hashlib.sha256(body).hexdigest()
-                if uci_sha != "2d677aa6a88190ac1f99f598f28de5504a252f68269fb4ebee56d7dd81b023d8":
+                if uci_sha != "3eb6d3a84a3a43eb6f602019c1593208cb8863766c381663c2a975c8f1e6cc33":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
             if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
                 raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")
@@ -1091,7 +1091,18 @@ deploy_one() {
     fi
     GO_TS=0
     for p in \$(pidof tailscaled 2>/dev/null || true); do
-      if awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null; then
+      _uid=\"\"
+      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+        _uid=\"0\"
+      elif [ -r \"/proc/\$p/status\" ]; then
+        while read -r _k _v _rest; do
+          if [ \"\$_k\" = \"Uid:\" ]; then
+            _uid=\"\$_v\"
+            break
+          fi
+        done < \"/proc/\$p/status\"
+      fi
+      if [ \"\$_uid\" = \"0\" ]; then
         GO_TS=1
         break
       fi
@@ -1248,7 +1259,18 @@ deploy_one() {
       /etc/init.d/keelscaled enable
       OLD_PID=\"\"
       for p in \$(pidof keelscaled 2>/dev/null || true); do
-        awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null || continue
+        _uid=\"\"
+        if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+          _uid=\"0\"
+        elif [ -r \"/proc/\$p/status\" ]; then
+          while read -r _k _v _rest; do
+            if [ \"\$_k\" = \"Uid:\" ]; then
+              _uid=\"\$_v\"
+              break
+            fi
+          done < \"/proc/\$p/status\"
+        fi
+        [ \"\$_uid\" = \"0\" ] || continue
         cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
         case \"\$cmdline\" in
           /usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
@@ -1434,7 +1456,18 @@ deploy_one() {
     $procd_extra
     OLD_PID=\"\"
     for p in \$(pidof keelscaled 2>/dev/null || true); do
-      awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null || continue
+      _uid=\"\"
+      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+        _uid=\"0\"
+      elif [ -r \"/proc/\$p/status\" ]; then
+        while read -r _k _v _rest; do
+          if [ \"\$_k\" = \"Uid:\" ]; then
+            _uid=\"\$_v\"
+            break
+          fi
+        done < \"/proc/\$p/status\"
+      fi
+      [ \"\$_uid\" = \"0\" ] || continue
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
         /usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
@@ -1569,7 +1602,18 @@ deploy_derp_one() {
     esac
     DPID=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
-      awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null || continue
+      _uid=\"\"
+      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+        _uid=\"0\"
+      elif [ -r \"/proc/\$p/status\" ]; then
+        while read -r _k _v _rest; do
+          if [ \"\$_k\" = \"Uid:\" ]; then
+            _uid=\"\$_v\"
+            break
+          fi
+        done < \"/proc/\$p/status\"
+      fi
+      [ \"\$_uid\" = \"0\" ] || continue
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
         /usr/local/bin/keel-derper\\ *|keel-derper\\ *) DPID=\"\$p\"; break ;;
@@ -1577,7 +1621,18 @@ deploy_derp_one() {
     done
     GO_DERPER=0
     for p in \$(pidof derper 2>/dev/null || true); do
-      if awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null; then
+      _uid=\"\"
+      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+        _uid=\"0\"
+      elif [ -r \"/proc/\$p/status\" ]; then
+        while read -r _k _v _rest; do
+          if [ \"\$_k\" = \"Uid:\" ]; then
+            _uid=\"\$_v\"
+            break
+          fi
+        done < \"/proc/\$p/status\"
+      fi
+      if [ \"\$_uid\" = \"0\" ]; then
         GO_DERPER=1
         break
       fi
@@ -1663,7 +1718,18 @@ deploy_derp_one() {
     TMP_BIN=\"\"
     OLD_PID=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
-      awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null || continue
+      _uid=\"\"
+      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+        _uid=\"0\"
+      elif [ -r \"/proc/\$p/status\" ]; then
+        while read -r _k _v _rest; do
+          if [ \"\$_k\" = \"Uid:\" ]; then
+            _uid=\"\$_v\"
+            break
+          fi
+        done < \"/proc/\$p/status\"
+      fi
+      [ \"\$_uid\" = \"0\" ] || continue
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
         /usr/local/bin/keel-derper\\ *|keel-derper\\ *) OLD_PID=\"\$p\"; break ;;
@@ -1674,7 +1740,18 @@ deploy_derp_one() {
     while [ \"\$i\" -lt 20 ]; do
       NEW_PID=\"\"
       for p in \$(pidof keel-derper 2>/dev/null || true); do
-        awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null || continue
+        _uid=\"\"
+        if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+          _uid=\"0\"
+        elif [ -r \"/proc/\$p/status\" ]; then
+          while read -r _k _v _rest; do
+            if [ \"\$_k\" = \"Uid:\" ]; then
+              _uid=\"\$_v\"
+              break
+            fi
+          done < \"/proc/\$p/status\"
+        fi
+        [ \"\$_uid\" = \"0\" ] || continue
         cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
         case \"\$cmdline\" in
           /usr/local/bin/keel-derper\\ *|keel-derper\\ *)

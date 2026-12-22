@@ -708,7 +708,18 @@ cmd_failback() {
       while :; do
         hs_alive=0
         for p in $(pidof headscale 2>/dev/null || true); do
-          if awk -v hu="$hs_uid" '\''BEGIN{rc=1} /^Uid:/{rc=($2=="0"||(hu!=""&&$2==hu)?0:1); exit} END{exit rc}'\'' "/proc/$p/status" 2>/dev/null; then
+          _uid=""
+          if [ -d "/proc/$p" ] && [ ! -r "/proc/$p/status" ]; then
+            _uid="0"
+          elif [ -r "/proc/$p/status" ]; then
+            while read -r _k _v _rest; do
+              if [ "$_k" = "Uid:" ]; then
+                _uid="$_v"
+                break
+              fi
+            done < "/proc/$p/status"
+          fi
+          if [ "$_uid" = "0" ] || { [ -n "$hs_uid" ] && [ "$_uid" = "$hs_uid" ]; }; then
             hs_alive=1
             break
           fi
@@ -886,7 +897,18 @@ cmd_failback() {
     while :; do
       hs_alive=0
       for p in \$(pidof headscale 2>/dev/null || true); do
-        if awk -v hu=\"\$hs_uid\" 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"||(hu!=\"\"&&\$2==hu)?0:1); exit} END{exit rc}' \"/proc/\$p/status\" 2>/dev/null; then
+        _uid=\"\"
+        if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+          _uid=\"0\"
+        elif [ -r \"/proc/\$p/status\" ]; then
+          while read -r _k _v _rest; do
+            if [ \"\$_k\" = \"Uid:\" ]; then
+              _uid=\"\$_v\"
+              break
+            fi
+          done < \"/proc/\$p/status\"
+        fi
+        if [ \"\$_uid\" = \"0\" ] || { [ -n \"\$hs_uid\" ] && [ \"\$_uid\" = \"\$hs_uid\" ]; }; then
           hs_alive=1
           break
         fi
@@ -1025,7 +1047,18 @@ probe_derp_auth_keys_path() {
   ssh_run_n "$r_host" "${sudo_prefix}sh -eu -c '
     found=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
-      awk '\''BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}'\'' \"/proc/\$p/status\" 2>/dev/null || continue
+      _uid=\"\"
+      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
+        _uid=\"0\"
+      elif [ -r \"/proc/\$p/status\" ]; then
+        while read -r _k _v _rest; do
+          if [ \"\$_k\" = \"Uid:\" ]; then
+            _uid=\"\$_v\"
+            break
+          fi
+        done < \"/proc/\$p/status\"
+      fi
+      [ \"\$_uid\" = \"0\" ] || continue
       exe=\$(readlink \"/proc/\$p/exe\" 2>/dev/null || true)
       case \"\$exe\" in
         \"/usr/local/bin/keel-derper\"|\"/usr/local/bin/keel-derper (deleted)\") ;;
@@ -1033,23 +1066,44 @@ probe_derp_auth_keys_path() {
       esac
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
-        /usr/local/bin/keel-derper\\ *)
-          cand=\$(tr \"\\0\" \"\\n\" 2>/dev/null < \"/proc/\$p/cmdline\" | awk '\''
-            want_ak { print \$0; exit }
-            \$0 == \"--authorized-keys-file\" { want_ak = 1; next }
-            /^--authorized-keys-file=/ { print substr(\$0, 24); exit }
-          '\'')
-          if [ -n \"\$cand\" ]; then
-            if [ -n \"\$found\" ] && [ \"\$found\" != \"\$cand\" ]; then
-              exit 1
-            fi
-            found=\"\$cand\"
-          fi
-          ;;
+        /usr/local/bin/keel-derper\\ *|/usr/local/bin/keel-derper|keel-derper\\ *|keel-derper) ;;
+        *) continue ;;
       esac
+      cand=\$(tr \"\\0\" \"\\n\" 2>/dev/null < \"/proc/\$p/cmdline\" | (
+        _next=0
+        _cand=\"\"
+        while IFS= read -r _arg; do
+          if [ \"\$_arg\" = \"--\" ]; then
+            break
+          fi
+          if [ \"\$_next\" = \"1\" ]; then
+            _cand=\"\$_arg\"
+            _next=0
+            continue
+          fi
+          case \"\$_arg\" in
+            --authorized-keys-file)
+              _cand=\"\"
+              _next=1
+              ;;
+            --authorized-keys-file=*) _cand=\${_arg#--authorized-keys-file=} ;;
+          esac
+        done
+        case \"\$_cand\" in
+          [Nn][Oo][Nn][Ee]|[Oo][Ff][Ff]) _cand=\"\" ;;
+        esac
+        printf \"%s\\n\" \"\$_cand\"
+      ))
+      if [ -n \"\$cand\" ]; then
+        if [ -n \"\$found\" ] && [ \"\$found\" != \"\$cand\" ]; then
+          echo \"Conflicting --authorized-keys-file values across keel-derper processes\" >&2
+          exit 1
+        fi
+        found=\"\$cand\"
+      fi
     done
     [ -n \"\$found\" ] && printf \"%s\\n\" \"\$found\"
-  '" 2>/dev/null | tail -n 1 || true
+  '"
 }
 
 sync_derp_keys_impl() {
@@ -1167,7 +1221,12 @@ sync_derp_keys_impl() {
     fi
 
     if [ -z "$r_ak_path" ]; then
-      r_ak_path=$(probe_derp_auth_keys_path "$r_host" "$r_sudo")
+      if ! r_ak_path=$(probe_derp_auth_keys_path "$r_host" "$r_sudo"); then
+        warn "$r_host ($r_init/$r_svc): probe for authorized_keys path failed (refusing sync)"
+        fail_count=$((fail_count + 1))
+        set -f
+        continue
+      fi
     fi
     if [ -z "$r_ak_path" ]; then
       warn "$r_host ($r_init/$r_svc): missing authorized_keys path (set 8th field in FLEET_DERP_RELAYS or pass --authorized-keys-file)"

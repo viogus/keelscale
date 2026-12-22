@@ -949,9 +949,9 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
         elif k == "datahash":
             datahash = v
     expected_ctrl_shas = {
-        ".post-install": {"7d3b6f421dc23aa74dd3d350c08bb80e2cab5e412390946d6b521381ff354606"},
-        ".post-upgrade": {"eb3eaaf4960ac1ebe129c5848a125904551292dd16f28a3104dd2ec958f709b3"},
-        ".pre-deinstall": {"3747f59ce55935cc1d9293412035604ab79935e78c1132c8ffcc6074ee785ab9"},
+        ".post-install": {"b8426a9702e1d2b42168738364b41a85e3875703805b3424285287bc9cb7080c"},
+        ".post-upgrade": {"9e8b7175e1284ed415d0f4835874beaa0f844119a56923f7079dcf2cb0933191"},
+        ".pre-deinstall": {"d0eb34c5d3ca5b84732fed9c8f2796ed2e32b5c0a55f7edc31cb79ac17abda9a"},
     }
     for cname, ok_shas in expected_ctrl_shas.items():
         csha = hashlib.sha256(ctf.extractfile(cname).read()).hexdigest()
@@ -1059,7 +1059,7 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as dtf:
             seen_files.add(norm)
             if norm == "etc/uci-defaults/99-keelscale":
                 uci_sha = hashlib.sha256(body).hexdigest()
-                if uci_sha != "2d677aa6a88190ac1f99f598f28de5504a252f68269fb4ebee56d7dd81b023d8":
+                if uci_sha != "3eb6d3a84a3a43eb6f602019c1593208cb8863766c381663c2a975c8f1e6cc33":
                     raise SystemExit(f"APK etc/uci-defaults/99-keelscale SHA-256 {uci_sha} mismatch")
             if norm == "lib/upgrade/keep.d/keelscale" and body != b"/etc/keelscale/\n":
                 raise SystemExit("APK lib/upgrade/keep.d/keelscale content mismatch")
@@ -1345,7 +1345,21 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     while :; do
       _ts=0
       for _p in \$(pidof tailscaled 2>/dev/null || true); do
-        awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$_p/status\" 2>/dev/null && { _ts=1; break; }
+        _uid=\"\"
+        if [ -d \"/proc/\$_p\" ] && [ ! -r \"/proc/\$_p/status\" ]; then
+          _uid=\"0\"
+        elif [ -r \"/proc/\$_p/status\" ]; then
+          while read -r _k _v _rest; do
+            if [ \"\$_k\" = \"Uid:\" ]; then
+              _uid=\"\$_v\"
+              break
+            fi
+          done < \"/proc/\$_p/status\"
+        fi
+        if [ \"\$_uid\" = \"0\" ]; then
+          _ts=1
+          break
+        fi
       done
       [ \"\$_ts\" = \"1\" ] || break
       [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
@@ -1452,7 +1466,21 @@ else
       while :; do
         _ts=0
         for _p in \$(pidof tailscaled 2>/dev/null || true); do
-          awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$_p/status\" 2>/dev/null && { _ts=1; break; }
+          _uid=\"\"
+          if [ -d \"/proc/\$_p\" ] && [ ! -r \"/proc/\$_p/status\" ]; then
+            _uid=\"0\"
+          elif [ -r \"/proc/\$_p/status\" ]; then
+            while read -r _k _v _rest; do
+              if [ \"\$_k\" = \"Uid:\" ]; then
+                _uid=\"\$_v\"
+                break
+              fi
+            done < \"/proc/\$_p/status\"
+          fi
+          if [ \"\$_uid\" = \"0\" ]; then
+            _ts=1
+            break
+          fi
         done
         [ \"\$_ts\" = \"1\" ] || break
         [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }
@@ -1502,7 +1530,21 @@ else
       while :; do
         _ts=0
         for _p in \$(pidof tailscaled 2>/dev/null || true); do
-          awk 'BEGIN{rc=1} /^Uid:/{rc=(\$2==\"0\"?0:1); exit} END{exit rc}' \"/proc/\$_p/status\" 2>/dev/null && { _ts=1; break; }
+          _uid=\"\"
+          if [ -d \"/proc/\$_p\" ] && [ ! -r \"/proc/\$_p/status\" ]; then
+            _uid=\"0\"
+          elif [ -r \"/proc/\$_p/status\" ]; then
+            while read -r _k _v _rest; do
+              if [ \"\$_k\" = \"Uid:\" ]; then
+                _uid=\"\$_v\"
+                break
+              fi
+            done < \"/proc/\$_p/status\"
+          fi
+          if [ \"\$_uid\" = \"0\" ]; then
+            _ts=1
+            break
+          fi
         done
         [ \"\$_ts\" = \"1\" ] || break
         [ \"\$j\" -lt 12 ] || { echo \"Timed out waiting for legacy tailscaled to exit\" >&2; exit 1; }

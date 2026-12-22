@@ -32,6 +32,58 @@ validate_abs_path() {
     esac
 }
 
+check_root_owned_dir() {
+    _crod_path="$1"
+    _crod_st=$(stat -c '%u %a' "$_crod_path" 2>/dev/null || true)
+    _crod_uid=""
+    _crod_mode=""
+    if [ -n "$_crod_st" ]; then
+        _crod_uid=${_crod_st%% *}
+        _crod_mode=${_crod_st#* }
+    fi
+    if [ -z "$_crod_st" ] || [ -z "$_crod_mode" ] || [ "$_crod_uid" != "0" ]; then
+        echo "Refusing ancestor not owned by root: $_crod_path" >&2
+        exit 1
+    fi
+    case "$_crod_mode" in
+        *[2367]|*[2367]?)
+            echo "Refusing group/world-writable destination ancestor ($_crod_mode): $_crod_path" >&2
+            exit 1
+            ;;
+    esac
+}
+
+validate_secure_dir() {
+    _vsd_label="$1"
+    _vsd_dir="$2"
+    if [ -L "/" ] || [ ! -d "/" ]; then
+        echo "Invalid root directory for ${_vsd_label}" >&2
+        exit 1
+    fi
+    check_root_owned_dir "/"
+    _vsd_cur=""
+    _vsd_old_ifs="$IFS"
+    IFS='/'
+    set -f
+    for _vsd_seg in $_vsd_dir; do
+        [ -n "$_vsd_seg" ] || continue
+        _vsd_cur="${_vsd_cur}/${_vsd_seg}"
+        if [ -L "$_vsd_cur" ] || [ ! -d "$_vsd_cur" ]; then
+            set +f; IFS="$_vsd_old_ifs"
+            echo "Missing or symlinked destination ancestor (${_vsd_label}): $_vsd_cur" >&2
+            exit 1
+        fi
+        check_root_owned_dir "$_vsd_cur"
+    done
+    set +f
+    IFS="$_vsd_old_ifs"
+}
+
+dest_stat_is() {
+    _dsi_got=$(stat -c '%u:%h:%a' "$1" 2>/dev/null || true)
+    [ "$_dsi_got" = "$2" ]
+}
+
 validate_abs_path "dst_crt_path" "$DST_CRT"
 validate_abs_path "dst_key_path" "$DST_KEY"
 if [ "$DST_CRT" = "$DST_KEY" ]; then
@@ -48,17 +100,171 @@ case "$SERVICE" in
     ""|-*|*[!A-Za-z0-9._@-]*) echo "Invalid service name '$SERVICE'" >&2; exit 2 ;;
 esac
 
+case "$INIT_SYS" in
+    systemd|openrc)
+        case "$SERVICE" in
+            *derp*) ;;
+            *) echo "Refusing non-DERP service '$SERVICE' for init system '$INIT_SYS'" >&2; exit 2 ;;
+        esac
+        ;;
+esac
+
 CRT_DIR=$(dirname "$DST_CRT")
 KEY_DIR=$(dirname "$DST_KEY")
-[ -d "$CRT_DIR" ] && [ ! -L "$CRT_DIR" ] || { echo "Missing or symlinked cert directory: $CRT_DIR" >&2; exit 1; }
-[ -d "$KEY_DIR" ] && [ ! -L "$KEY_DIR" ] || { echo "Missing or symlinked key directory: $KEY_DIR" >&2; exit 1; }
+case "$CRT_DIR" in
+    /etc/derper|/etc/derper/*|/etc/keelscale|/etc/keelscale/*|/var/lib/derper|/var/lib/derper/*|/var/lib/keelscale|/var/lib/keelscale/*) ;;
+    *) echo "Refusing cert directory outside DERP allowlist: $CRT_DIR" >&2; exit 2 ;;
+esac
+case "$KEY_DIR" in
+    /etc/derper|/etc/derper/*|/etc/keelscale|/etc/keelscale/*|/var/lib/derper|/var/lib/derper/*|/var/lib/keelscale|/var/lib/keelscale/*) ;;
+    *) echo "Refusing key directory outside DERP allowlist: $KEY_DIR" >&2; exit 2 ;;
+esac
+case "$(basename "$DST_CRT")" in
+    *.crt|*.pem) ;;
+    *) echo "Refusing cert filename outside allowlist: $DST_CRT" >&2; exit 2 ;;
+esac
+case "$(basename "$DST_KEY")" in
+    *.key|*.pem) ;;
+    *) echo "Refusing key filename outside allowlist: $DST_KEY" >&2; exit 2 ;;
+esac
+validate_secure_dir "dst_crt_path" "$CRT_DIR"
+validate_secure_dir "dst_key_path" "$KEY_DIR"
 [ ! -L "$DST_CRT" ] && [ ! -d "$DST_CRT" ] || { echo "Refusing symlink/directory destination: $DST_CRT" >&2; exit 1; }
 [ ! -L "$DST_KEY" ] && [ ! -d "$DST_KEY" ] || { echo "Refusing symlink/directory destination: $DST_KEY" >&2; exit 1; }
+for _dst in "$DST_CRT" "$DST_KEY"; do
+    if [ -e "$_dst" ]; then
+        _duid=$(stat -c '%u' "$_dst" 2>/dev/null || true)
+        [ "$_duid" = "0" ] || { echo "Refusing existing destination not owned by root: $_dst" >&2; exit 1; }
+    fi
+done
+
+revalidate_destinations() {
+    [ ! -L "$DST_CRT" ] && [ ! -d "$DST_CRT" ] || { echo "Refusing symlink/directory destination: $DST_CRT" >&2; exit 1; }
+    [ ! -L "$DST_KEY" ] && [ ! -d "$DST_KEY" ] || { echo "Refusing symlink/directory destination: $DST_KEY" >&2; exit 1; }
+    validate_secure_dir "dst_crt_path" "$CRT_DIR"
+    validate_secure_dir "dst_key_path" "$KEY_DIR"
+}
 
 command -v openssl >/dev/null 2>&1 || { echo "Missing required command: openssl" >&2; exit 1; }
 command -v gzip >/dev/null 2>&1 || { echo "Missing required command: gzip" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "Missing required command: tar" >&2; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || { echo "Missing required command: sha256sum" >&2; exit 1; }
+
+normalize_cert_pem() {
+    _ncp_in="$1"
+    _ncp_out="$2"
+    LC_ALL=C awk '
+    BEGIN { in_block = 0; blocks = 0; body = 0; failed = 0 }
+    {
+        line = $0
+        if (line == "-----BEGIN CERTIFICATE-----") {
+            if (in_block) {
+                print "Nested PEM certificate block at line " NR > "/dev/stderr"
+                failed = 1
+                exit 1
+            }
+            in_block = 1
+            body = 0
+            print line
+            next
+        }
+        if (line == "-----END CERTIFICATE-----") {
+            if (!in_block || body == 0) {
+                print "Unexpected PEM certificate END boundary at line " NR > "/dev/stderr"
+                failed = 1
+                exit 1
+            }
+            in_block = 0
+            blocks++
+            print line
+            next
+        }
+        if (!in_block) {
+            print "Unexpected content outside PEM certificate block at line " NR > "/dev/stderr"
+            failed = 1
+            exit 1
+        }
+        if (line == "" || line !~ /^[A-Za-z0-9+\/]+=*$/) {
+            print "Invalid PEM certificate body at line " NR > "/dev/stderr"
+            failed = 1
+            exit 1
+        }
+        body++
+        print line
+    }
+    END {
+        if (failed) exit 1
+        if (in_block) {
+            print "Unterminated PEM certificate block" > "/dev/stderr"
+            exit 1
+        }
+        if (blocks == 0) {
+            print "No PEM certificate blocks found" > "/dev/stderr"
+            exit 1
+        }
+    }' "$_ncp_in" > "$_ncp_out"
+}
+
+normalize_private_key_pem() {
+    _nkp_in="$1"
+    _nkp_out="$2"
+    LC_ALL=C awk '
+    BEGIN { in_block = 0; blocks = 0; body = 0; failed = 0; label = ""; out = "" }
+    {
+        line = $0
+        if (!in_block) {
+            if (line ~ /^-----BEGIN ((RSA |EC |DSA )?PRIVATE KEY)-----$/) {
+                label = line
+                sub(/^-----BEGIN /, "", label)
+                sub(/-----$/, "", label)
+                in_block = 1
+                body = 0
+                out = line "\n"
+                next
+            }
+            print "Unexpected content outside PEM private key block at line " NR > "/dev/stderr"
+            failed = 1
+            exit 1
+        }
+        if (line == "-----END " label "-----") {
+            if (body == 0) {
+                print "Empty PEM private key block at line " NR > "/dev/stderr"
+                failed = 1
+                exit 1
+            }
+            out = out line "\n"
+            blocks++
+            if (blocks > 1) {
+                print "Multiple PEM private key blocks are forbidden" > "/dev/stderr"
+                failed = 1
+                exit 1
+            }
+            printf "%s", out
+            in_block = 0
+            label = ""
+            out = ""
+            next
+        }
+        if (line == "" || line !~ /^[A-Za-z0-9+\/]+=*$/) {
+            print "Invalid PEM private key body at line " NR > "/dev/stderr"
+            failed = 1
+            exit 1
+        }
+        body++
+        out = out line "\n"
+    }
+    END {
+        if (failed) exit 1
+        if (in_block) {
+            print "Unterminated PEM private key block" > "/dev/stderr"
+            exit 1
+        }
+        if (blocks != 1) {
+            print "Expected exactly one PEM private key block" > "/dev/stderr"
+            exit 1
+        }
+    }' "$_nkp_in" > "$_nkp_out"
+}
 
 SAFE_SVC=$(printf '%s' "$SERVICE" | tr -c 'A-Za-z0-9._-' '_')
 HAS_LOCK=0
@@ -290,19 +496,49 @@ cmp -s "$STAGE_DIR/sums.names" "$STAGE_DIR/sums.expected" || {
     exit 1
 }
 
-openssl x509 -checkend 0 -noout -in "$STAGE_DIR/unpack/fullchain.pem" >/dev/null 2>&1 || {
+NORM_CRT="$STAGE_DIR/fullchain.norm.pem"
+NORM_KEY="$STAGE_DIR/privkey.norm.pem"
+normalize_cert_pem "$STAGE_DIR/unpack/fullchain.pem" "$NORM_CRT" || {
+    echo "Certificate PEM failed strict normalization" >&2
+    exit 1
+}
+normalize_private_key_pem "$STAGE_DIR/unpack/privkey.pem" "$NORM_KEY" || {
+    echo "Private key PEM failed strict normalization" >&2
+    exit 1
+}
+[ -s "$NORM_CRT" ] && [ -s "$NORM_KEY" ] || { echo "Normalized PEM artifacts are empty" >&2; exit 1; }
+
+mkdir -m 0700 "$STAGE_DIR/certblocks"
+LC_ALL=C awk -v outdir="$STAGE_DIR/certblocks" '
+/^-----BEGIN CERTIFICATE-----$/ {
+    _f = sprintf("%s/%03d.pem", outdir, ++_n)
+    print > _f
+    _in = 1
+    next
+}
+_in { print > _f }
+/^-----END CERTIFICATE-----$/ { close(_f); _in = 0 }
+' "$NORM_CRT"
+for _cb in "$STAGE_DIR"/certblocks/*.pem; do
+    [ -f "$_cb" ] || continue
+    openssl x509 -noout -in "$_cb" >/dev/null 2>&1 || {
+        echo "Certificate block failed X.509 validation" >&2
+        exit 1
+    }
+done
+openssl x509 -checkend 0 -noout -in "$NORM_CRT" >/dev/null 2>&1 || {
     echo "Certificate failed X.509 validation or is already expired" >&2
     exit 1
 }
-CERT_PUB=$(openssl x509 -noout -pubkey -in "$STAGE_DIR/unpack/fullchain.pem" 2>/dev/null || true)
-KEY_PUB=$(openssl pkey -pubout -in "$STAGE_DIR/unpack/privkey.pem" 2>/dev/null || true)
+CERT_PUB=$(openssl x509 -noout -pubkey -in "$NORM_CRT" 2>/dev/null || true)
+KEY_PUB=$(openssl pkey -pubout -in "$NORM_KEY" 2>/dev/null || true)
 [ -n "$CERT_PUB" ] && [ -n "$KEY_PUB" ] && [ "$CERT_PUB" = "$KEY_PUB" ] || {
     echo "Certificate public key does not match private key" >&2
     exit 1
 }
 
-NEW_CRT_SHA=$(sha256sum "$STAGE_DIR/unpack/fullchain.pem" | awk '{print $1}')
-NEW_KEY_SHA=$(sha256sum "$STAGE_DIR/unpack/privkey.pem" | awk '{print $1}')
+NEW_CRT_SHA=$(sha256sum "$NORM_CRT" | awk '{print $1}')
+NEW_KEY_SHA=$(sha256sum "$NORM_KEY" | awk '{print $1}')
 
 SVC_ACTIVE=0
 case "$INIT_SYS" in
@@ -312,25 +548,28 @@ case "$INIT_SYS" in
 esac
 
 if [ "$SVC_ACTIVE" -eq 1 ] && [ -f "$DST_CRT" ] && [ -f "$DST_KEY" ]; then
+    revalidate_destinations
     OLD_CRT_SHA=$(sha256sum "$DST_CRT" | awk '{print $1}')
     OLD_KEY_SHA=$(sha256sum "$DST_KEY" | awk '{print $1}')
-    CRT_MODE=$(ls -ld "$DST_CRT" 2>/dev/null || true)
-    KEY_MODE=$(ls -ld "$DST_KEY" 2>/dev/null || true)
-    case "${OLD_CRT_SHA}:${OLD_KEY_SHA}:${CRT_MODE}:${KEY_MODE}" in
-        "${NEW_CRT_SHA}:${NEW_KEY_SHA}:-rw-r--r--"*":-rw-------"*)
-            printf 'UNCHANGED\n'
-            exit 0
-            ;;
-    esac
+    if [ "$OLD_CRT_SHA" = "$NEW_CRT_SHA" ] && [ "$OLD_KEY_SHA" = "$NEW_KEY_SHA" ] \
+        && dest_stat_is "$DST_CRT" "0:1:644" \
+        && dest_stat_is "$DST_KEY" "0:1:600"; then
+        printf 'UNCHANGED\n'
+        exit 0
+    fi
 fi
 
+revalidate_destinations
 TMP_CRT=$(mktemp "${CRT_DIR}/.$(basename "$DST_CRT").tmp.XXXXXX")
 TMP_KEY=$(mktemp "${KEY_DIR}/.$(basename "$DST_KEY").tmp.XXXXXX")
-cp "$STAGE_DIR/unpack/fullchain.pem" "$TMP_CRT"
-cp "$STAGE_DIR/unpack/privkey.pem" "$TMP_KEY"
-chown 0:0 "$TMP_CRT" "$TMP_KEY" 2>/dev/null || true
+cp "$NORM_CRT" "$TMP_CRT"
+cp "$NORM_KEY" "$TMP_KEY"
+chown 0:0 "$TMP_CRT" "$TMP_KEY"
 chmod 0644 "$TMP_CRT"
 chmod 0600 "$TMP_KEY"
+revalidate_destinations
+dest_stat_is "$TMP_CRT" "0:1:644" || { echo "Temp cert file ownership/mode/nlink check failed: $TMP_CRT" >&2; exit 1; }
+dest_stat_is "$TMP_KEY" "0:1:600" || { echo "Temp key file ownership/mode/nlink check failed: $TMP_KEY" >&2; exit 1; }
 mv -f "$TMP_KEY" "$DST_KEY"
 TMP_KEY=""
 mv -f "$TMP_CRT" "$DST_CRT"

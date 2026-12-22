@@ -104,10 +104,8 @@ impl<const N_WORDS: usize> Bitset<N_WORDS> {
 }
 
 /// Computes the u64 word at index `word_idx` for the rank mask of width `n`.
-const fn mask_word(word_idx: usize, mut n: usize) -> u64 {
-    // Want the nth bit to also be set / "up to and including"
-    n += 1;
-
+const fn mask_word(word_idx: usize, n: usize) -> u64 {
+    // Want the nth bit to also be set / "up to and including".
     let target_word = n / 64;
 
     if target_word > word_idx {
@@ -115,7 +113,7 @@ const fn mask_word(word_idx: usize, mut n: usize) -> u64 {
     } else if target_word < word_idx {
         0
     } else {
-        (1 << (n % 64)) - 1
+        u64::MAX >> (63 - (n % 64))
     }
 }
 
@@ -159,5 +157,16 @@ mod test {
         assert_eq!(10, TEST_BITSET.rank(150));
         assert_eq!(10, TEST_BITSET.rank(254));
         assert_eq!(11, TEST_BITSET.rank(255));
+    }
+
+    #[test]
+    fn post_644bda6_rank_max_word_index_no_overflow() {
+        const TEST_BITSET: Bitset256 =
+            Bitset256::EMPTY.with_bits(&[0, 3, 5, 7, 11, 62, 63, 64, 70, 150, 255]);
+
+        assert_eq!(11, TEST_BITSET.rank(usize::MAX));
+
+        let all_bits = Bitset256::build_rank_mask(255);
+        assert_eq!(256, all_bits.rank(usize::MAX));
     }
 }

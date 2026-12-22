@@ -283,11 +283,16 @@ pub(crate) fn rollback_offline_standby(
     let res = exit_guard.ensure_standby(args, prev_prefs);
     let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
     let prev_has_exit = standby_exit_host_routes(args, prev_prefs).is_some();
-    match (&res, stuck) {
-        (Ok(()), false) => {
+    match (&res, stuck, prev_has_exit) {
+        (Ok(()), false, _) => {
             reconcile_standby_dns(args, prev_has_exit.then_some(prev_prefs));
         }
-        (Err(_), true) | (Ok(()), true) => {
+        (Ok(()), true, true) => {
+            // Normal rollback to a standby exit-node state: the active kill-switch is expected,
+            // so restore DNS using the previous preferences and keep their `accept_dns` value.
+            reconcile_standby_dns(args, Some(prev_prefs));
+        }
+        (Err(_), true, _) | (Ok(()), true, false) => {
             let dns_prefs = if prev_has_exit {
                 prev_prefs
             } else {
@@ -299,13 +304,13 @@ pub(crate) fn rollback_offline_standby(
                 true,
                 prev_prefs.accept_dns || attempted_prefs.accept_dns,
             );
-            if res.is_ok() && !prev_has_exit {
+            if res.is_ok() {
                 return Err(
                     "exit-node kill-switch remained active after standby rollback".to_string(),
                 );
             }
         }
-        (Err(_), false) => {
+        (Err(_), false, _) => {
             reconcile_standby_dns(args, None);
         }
     }

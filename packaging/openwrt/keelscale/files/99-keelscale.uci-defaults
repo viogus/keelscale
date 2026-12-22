@@ -8,6 +8,9 @@ for _d in /etc/keelscale /var/run/keelscale; do
   [ -d "$_d" ] && [ ! -L "$_d" ] && chmod 0700 "$_d" || exit 1
 done
 for _p in $(pidof tailscaled 2>/dev/null || true); do
+  if [ -d "/proc/$_p" ] && [ ! -r "/proc/$_p/status" ]; then
+    exit 0
+  fi
   if awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$_p/status" 2>/dev/null; then
     exit 0
   fi

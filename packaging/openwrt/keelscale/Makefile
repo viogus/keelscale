@@ -79,6 +79,9 @@ for _d in /etc/keelscale /var/run/keelscale; do
   [ -d "$$_d" ] && [ ! -L "$$_d" ] && chmod 0700 "$$_d" || exit 1
 done
 for _p in $$(pidof tailscaled 2>/dev/null || true); do
+  if [ -d "/proc/$$_p" ] && [ ! -r "/proc/$$_p/status" ]; then
+    exit 0
+  fi
   if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
     exit 0
   fi
@@ -113,6 +116,10 @@ _i=0
 while [ "$$_i" -lt 15 ]; do
   _ka=0
   for _p in $$(pidof keelscaled 2>/dev/null || true); do
+    if [ -d "/proc/$$_p" ] && [ ! -r "/proc/$$_p/status" ]; then
+      _ka=1
+      break
+    fi
     if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
       _ka=1
       break
@@ -124,13 +131,17 @@ while [ "$$_i" -lt 15 ]; do
 done
 _ts=0
 for _p in $$(pidof tailscaled 2>/dev/null || true); do
+  if [ -d "/proc/$$_p" ] && [ ! -r "/proc/$$_p/status" ]; then
+    _ts=1
+    break
+  fi
   if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
     _ts=1
     break
   fi
 done
 if [ -x /usr/local/bin/keelscaled ] && [ "$$_ts" = "0" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
-  /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
+  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
 fi
 exit 0
 endef

@@ -57,8 +57,8 @@ keelscaled_daemon_running() {
         if [ -z "$exe" ]; then
             [ -d "$pdir" ] || continue
             if [ -L "$pdir/exe" ] && [ -r "$pdir/status" ] \
-                && ! grep -q '^VmSize:' "$pdir/status" 2>/dev/null \
-                && [ -r "$pdir/cmdline" ] && [ ! -s "$pdir/cmdline" ]; then
+                && awk '/^Name:/{ok=1} /^VmSize:/{vm=1} END{exit (ok && !vm)?0:1}' "$pdir/status" 2>/dev/null \
+                && [ -r "$pdir/cmdline" ] && [ "$(wc -c < "$pdir/cmdline" 2>/dev/null)" -eq 0 ]; then
                 continue
             fi
             return 0
@@ -104,11 +104,11 @@ stop_post() {
     fi
     if [ -f "$_sd/state.json" ]; then
         [ -r "$_sd/state.json" ] || return 0
-        grep -q '"prefs"' "$_sd/state.json" 2>/dev/null || return 0
-        grep -q '"wg_port"' "$_sd/state.json" 2>/dev/null || return 0
+        grep -Eq '(^|[{,])[[:space:]]*"prefs"[[:space:]]*:' "$_sd/state.json" 2>/dev/null || return 0
+        grep -Eq '(^|[{,])[[:space:]]*"wg_port"[[:space:]]*:' "$_sd/state.json" 2>/dev/null || return 0
         awk 'NF{last=$0} END{exit(last ~ /}[[:space:]]*$/ ? 0 : 1)}' "$_sd/state.json" 2>/dev/null || return 0
-        if grep -Eq '"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
-            && grep -Eq '"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
+        if grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "$_sd/state.json" 2>/dev/null \
+            && grep -Eq '(^|[{,])[[:space:]]*"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$_sd/state.json" 2>/dev/null; then
             return 0
         fi
     fi
