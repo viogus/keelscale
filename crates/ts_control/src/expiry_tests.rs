@@ -1606,7 +1606,7 @@ fn post_dc9425c_dedup_evict_queues_and_three_tier_dwell_broken_propagation() {
     let mut em2 = ExpiryManager::new();
     let sid = StableId("dwelt".to_string());
     let old = now.checked_sub(super::LIVE_DWELL_PROTECT).unwrap_or(now);
-    em2.note_active_live_peer(&sid, cid, old);
+    em2.note_active_live_peer(&sid, cid, broken, old);
     em2.latch_wire_expired_key(cid, broken);
     let expected_tier = if old < now { 2 } else { 1 };
     assert_eq!(
@@ -1740,11 +1740,21 @@ fn post_644bda6_active_live_lru_layered_promotes_and_protects_dwelt() {
     let mut em = ExpiryManager::new();
     for i in 0..cap {
         let sid = StableId(format!("dwelt-{i}"));
-        em.note_active_live_peer(&sid, post_644bda6_cid(i as u64), old);
+        em.note_active_live_peer(
+            &sid,
+            post_644bda6_cid(i as u64),
+            NodePublicKey::from([i as u8; 32]),
+            old,
+        );
     }
     assert_eq!(em.active_live_peers.len(), cap);
     let transient_sid = StableId("transient".to_string());
-    em.note_active_live_peer(&transient_sid, post_644bda6_cid(0xffff_0003), now);
+    em.note_active_live_peer(
+        &transient_sid,
+        post_644bda6_cid(0xffff_0003),
+        NodePublicKey::from([3u8; 32]),
+        now,
+    );
     assert_eq!(em.active_live_peers.len(), cap);
     assert_eq!(em.active_live_lru.len(), cap);
     assert!(!em.active_live_peers.contains_key(&transient_sid));
@@ -1757,17 +1767,27 @@ fn post_644bda6_active_live_lru_layered_promotes_and_protects_dwelt() {
     let mut em2 = ExpiryManager::new();
     let target = StableId("promote-target".to_string());
     let target_cid = post_644bda6_cid(0xffff_0004);
-    em2.note_active_live_peer(&target, target_cid, now);
+    em2.note_active_live_peer(&target, target_cid, NodePublicKey::from([0x4u8; 32]), now);
     assert!(em2.active_live_lru.contains(&(false, 1, target.clone())));
     if let Some(entry) = em2.active_live_peers.get_mut(&target) {
-        entry.1 = old;
+        entry.2 = old;
     }
     for i in 1..cap {
         let sid = StableId(format!("dwelt2-{i}"));
-        em2.note_active_live_peer(&sid, post_644bda6_cid(0x1000 + i as u64), old);
+        em2.note_active_live_peer(
+            &sid,
+            post_644bda6_cid(0x1000 + i as u64),
+            NodePublicKey::from([i as u8; 32]),
+            old,
+        );
     }
     let transient2 = StableId("transient2".to_string());
-    em2.note_active_live_peer(&transient2, post_644bda6_cid(0xffff_0005), now);
+    em2.note_active_live_peer(
+        &transient2,
+        post_644bda6_cid(0xffff_0005),
+        NodePublicKey::from([5u8; 32]),
+        now,
+    );
     assert!(em2.active_live_peers.contains_key(&target));
     assert!(em2.active_live_lru.contains(&(true, 1, target.clone())));
     assert!(!em2.active_live_peers.contains_key(&transient2));
@@ -1812,7 +1832,7 @@ fn post_644bda6_renewal_keeps_dwelt_residency_and_transient_not_tier2() {
         "dwelt renewal must remain Tier 2 immediately"
     );
     assert_eq!(
-        em.active_live_peers.get(&dwelt_sid).map(|e| e.3),
+        em.active_live_peers.get(&dwelt_sid).map(|e| e.4),
         Some(true)
     );
 
@@ -1863,4 +1883,189 @@ fn post_644bda6_broken_wire_key_latches_pristine_cofactor_and_clears_local() {
     assert!(em.wire_expired_broken.contains(&broken));
     assert!(em.protected_expired_cofactors.contains_key(&cid));
     assert!(!em.local_expired_keys.contains_key(&cid));
+}
+
+/// `[post-0758be6 S1-1]`: wire-expired peers with `node_key_expiry <= control_now` or an
+/// unusable/pre-epoch clock must latch the canonical broken key + cofactor id, normalize the
+/// pristine memo to the broken key, and clear any local latch for the same cofactor.
+#[test]
+fn post_0758be6_wire_expired_pre_epoch_latches_cid_and_normalizes_memo() {
+    use super::canonical_broken;
+
+    let pre_epoch = crate::flag_expired_peers_epoch() - TimeDelta::days(1);
+    let mut em = ExpiryManager::new();
+
+    let real_key = ts_keys::NodePrivateKey::random().public_key();
+    let cid = ts_keys::x25519_cofactor_id(&real_key.to_bytes()).unwrap();
+    let broken = canonical_broken(real_key);
+    let sid = StableId("pre-epoch-wire".to_string());
+
+    // Pass 1: wire-expired peer carrying the canonical key (cofactor id derivable) on a
+    // pre-epoch clock. The pristine memo must be normalized to the canonical broken key.
+    let mut wp = peer("pre-epoch-wire", 7, Some(pre_epoch - TimeDelta::minutes(5)));
+    wp.node_key = real_key;
+    wp.expired = true;
+    let san = em
+        .flag_expired_peer(&wp, pre_epoch)
+        .expect("wire-expired peer must be sanitized pre-epoch");
+    assert!(san.peer.expired);
+    assert_eq!(san.peer.node_key, broken);
+    let memo = em
+        .previously_expired
+        .get(&sid)
+        .expect("wire-expired peer must be memoized");
+    assert!(memo.wire_expired);
+    assert_eq!(memo.node_key, broken, "memo must pin canonical broken key");
+    assert!(memo.underlay_addresses.is_empty());
+    assert_eq!(memo.key_cofactor_id, Some(cid));
+    assert!(em.wire_expired_keys.contains(&cid));
+    assert!(em.wire_expired_broken.contains(&broken));
+
+    // Pass 2: unflagged original key with a future expiry must not revive the peer.
+    let mut revived = peer("pre-epoch-wire", 7, Some(pre_epoch + TimeDelta::hours(24)));
+    revived.node_key = real_key;
+    let resan = em
+        .flag_expired_peer(&revived, pre_epoch)
+        .expect("wire-expired key must stay latched pre-epoch");
+    assert!(resan.peer.expired);
+    assert_eq!(resan.peer.node_key, broken);
+}
+
+/// `[post-0758be6 S1-1 / RT1-2]`: an active, never-locally-expired peer that receives a broken
+/// wire key must latch the cofactor id resolved from its active-live record even though the
+/// broken key itself yields no cofactor id, and a later un-expiry of the original key must not
+/// revive it.
+#[test]
+fn post_0758be6_active_peer_broken_wire_key_latches_even_without_cid() {
+    use std::time::Instant;
+
+    let t0 = now();
+    let mut em = ExpiryManager::new();
+    em.on_control_time(t0, t0);
+
+    let real_key = ts_keys::NodePrivateKey::random().public_key();
+    let cid = ts_keys::x25519_cofactor_id(&real_key.to_bytes()).unwrap();
+    let broken = super::canonical_broken(real_key);
+    let sid = StableId("active-wire".to_string());
+
+    // Peer is active (never locally expired).
+    em.note_active_live_peer(&sid, cid, broken, Instant::now());
+    assert!(em.active_live_peers.contains_key(&sid));
+
+    // Wire revokes the key in broken form; no cofactor id is derivable from the wire key.
+    let mut wp = peer("active-wire", 7, Some(t0 - TimeDelta::minutes(5)));
+    wp.node_key = broken;
+    wp.expired = true;
+    let san = em
+        .flag_expired_peer(&wp, t0)
+        .expect("broken wire key must be sanitized");
+    assert_eq!(san.peer.node_key, broken);
+    assert!(
+        em.wire_expired_keys.contains(&cid),
+        "cofactor id resolved from the active-live record must be latched"
+    );
+    assert!(em.wire_expired_broken.contains(&broken));
+
+    // The original key arriving unflagged with a future expiry must remain expired.
+    let mut revived = peer("active-wire", 7, Some(t0 + TimeDelta::hours(24)));
+    revived.node_key = real_key;
+    let resan = em
+        .flag_expired_peer(&revived, t0)
+        .expect("un-expiry of the original key must not revive the peer");
+    assert!(resan.peer.expired);
+    assert_eq!(resan.peer.node_key, broken);
+}
+
+/// `[post-0758be6 S1-1 / RT1-2]`: a broken wire key for a peer with no active record and no
+/// cofactor id is still latched in broken form, and the pristine memo matches the original key
+/// by its canonical broken form so an un-expiry cannot clear the memo.
+#[test]
+fn post_0758be6_broken_wire_key_no_cid_memo_matches_original_key() {
+    let t0 = now();
+    let mut em = ExpiryManager::new();
+    em.on_control_time(t0, t0);
+
+    let real_key = ts_keys::NodePrivateKey::random().public_key();
+    let broken = super::canonical_broken(real_key);
+    let sid = StableId("ghost-wire".to_string());
+
+    let mut wp = peer("ghost-wire", 7, Some(t0 - TimeDelta::minutes(5)));
+    wp.node_key = broken;
+    wp.expired = true;
+    let san = em
+        .flag_expired_peer(&wp, t0)
+        .expect("broken wire key must be sanitized");
+    assert_eq!(san.peer.node_key, broken);
+    assert!(em.wire_expired_broken.contains(&broken));
+    let memo = em
+        .previously_expired
+        .get(&sid)
+        .expect("wire-expired peer must be memoized");
+    assert_eq!(memo.node_key, broken);
+    assert_eq!(memo.key_cofactor_id, None);
+
+    // Unflagged original key with a future expiry must not revive the peer.
+    let mut revived = peer("ghost-wire", 7, Some(t0 + TimeDelta::hours(24)));
+    revived.node_key = real_key;
+    let resan = em
+        .flag_expired_peer(&revived, t0)
+        .expect("un-expiry must not clear the broken-key memo");
+    assert!(resan.peer.expired);
+    assert_eq!(resan.peer.node_key, broken);
+}
+
+/// `[post-0758be6 S1-1]`: when a peer already has a locally-expired pristine memo and control
+/// then wire-expires the key, the memo is normalized to the canonical broken key, and the wire
+/// latch replaces the local latch.
+#[test]
+fn post_0758be6_wire_expiry_normalizes_existing_pristine_and_clears_local_latch() {
+    let t0 = now();
+    let mut em = ExpiryManager::new();
+    em.on_control_time(t0, t0);
+
+    let real_key = ts_keys::NodePrivateKey::random().public_key();
+    let cid = ts_keys::x25519_cofactor_id(&real_key.to_bytes()).unwrap();
+    let broken = super::canonical_broken(real_key);
+    let sid = StableId("loc-then-wire".to_string());
+
+    // Locally expire the peer: local latch created, pristine memo stores the canonical key.
+    let mut lp = peer("loc-then-wire", 7, Some(t0 - TimeDelta::minutes(5)));
+    lp.node_key = real_key;
+    let local = em
+        .flag_expired_peer_from_patch(&lp, t0)
+        .expect("local expiry must flag the peer");
+    assert!(local.peer.expired);
+    assert!(em.local_expired_keys.contains_key(&cid));
+
+    // Control now wire-expires the same key in broken form: the memo is normalized to the
+    // broken key and the local latch is cleared.
+    let mut wp = peer("loc-then-wire", 7, Some(t0 - TimeDelta::minutes(5)));
+    wp.node_key = broken;
+    wp.expired = true;
+    let san = em
+        .flag_expired_peer(&wp, t0)
+        .expect("wire expiry must sanitize");
+    assert_eq!(san.peer.node_key, broken);
+    let memo = em
+        .previously_expired
+        .get(&sid)
+        .expect("memo must exist");
+    assert!(memo.wire_expired);
+    assert_eq!(memo.node_key, broken, "memo must pin canonical broken key");
+    assert_eq!(memo.key_cofactor_id, Some(cid));
+    assert!(em.wire_expired_keys.contains(&cid));
+    assert!(em.wire_expired_broken.contains(&broken));
+    assert!(
+        !em.local_expired_keys.contains_key(&cid),
+        "wire latch must replace the local latch"
+    );
+
+    // A future un-expiry of the original key must not revive the peer.
+    let mut revived = peer("loc-then-wire", 7, Some(t0 + TimeDelta::hours(24)));
+    revived.node_key = real_key;
+    let resan = em
+        .flag_expired_peer(&revived, t0)
+        .expect("wire-expired key must stay latched");
+    assert!(resan.peer.expired);
+    assert_eq!(resan.peer.node_key, broken);
 }

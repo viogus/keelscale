@@ -257,8 +257,10 @@ pub struct ExpiryManager {
     previously_live_lru: BTreeSet<(bool, u64, [u8; 32])>,
     next_live_seq: u64,
     /// Currently-live peers indexed by `StableId` and cofactor so untouched peers stay protected
-    /// across delta churn (`RT1 M-2`).
-    active_live_peers: HashMap<StableId, ([u8; 32], std::time::Instant, u64, bool)>,
+    /// across delta churn (`RT1 M-2`). Each entry also keeps the canonical broken form of the
+    /// live key so a broken wire-revoked key can be resolved back to its cofactor id before the
+    /// active entry is discarded (`post-0758be6` Slice 1, RT1-2).
+    active_live_peers: HashMap<StableId, ([u8; 32], NodePublicKey, std::time::Instant, u64, bool)>,
     active_live_lru: BTreeSet<(bool, u64, StableId)>,
     active_live_cofactors: HashMap<[u8; 32], (usize, std::time::Instant)>,
     /// Bounded 3-tier priority-LRU revoked cofactors surviving `retain_peers`/`remove_peer`:
@@ -504,13 +506,16 @@ impl ExpiryManager {
         &mut self,
         id: &StableId,
         cid: [u8; 32],
+        broken: NodePublicKey,
         mono_now: std::time::Instant,
     ) {
         self.next_live_seq = self.next_live_seq.wrapping_add(1).max(1);
         let seq = self.next_live_seq;
         let now = std::time::Instant::now();
         let dwelt = now.saturating_duration_since(mono_now) >= LIVE_DWELL_PROTECT;
-        if let Some(&(old_cid, old_first, old_seq, old_dwelt)) = self.active_live_peers.get(id) {
+        if let Some(&(old_cid, old_broken, old_first, old_seq, old_dwelt)) =
+            self.active_live_peers.get(id)
+        {
             if old_cid == cid {
                 let first = old_first.min(mono_now);
                 let eff_dwelt = old_dwelt
@@ -520,7 +525,7 @@ impl ExpiryManager {
                     .remove(&(old_dwelt, old_seq, id.clone()));
                 self.active_live_lru.insert((eff_dwelt, seq, id.clone()));
                 self.active_live_peers
-                    .insert(id.clone(), (cid, first, seq, eff_dwelt));
+                    .insert(id.clone(), (cid, old_broken, first, seq, eff_dwelt));
                 if let Some((_, cf_first)) = self.active_live_cofactors.get_mut(&cid) {
                     *cf_first = (*cf_first).min(first);
                 }
@@ -529,7 +534,7 @@ impl ExpiryManager {
             self.clear_active_live_peer(id);
         }
         self.active_live_peers
-            .insert(id.clone(), (cid, mono_now, seq, dwelt));
+            .insert(id.clone(), (cid, broken, mono_now, seq, dwelt));
         self.active_live_lru.insert((dwelt, seq, id.clone()));
         self.active_live_cofactors
             .entry(cid)
@@ -543,14 +548,14 @@ impl ExpiryManager {
                 break;
             };
             if !flag
-                && let Some(&(_, first_seen, _, _)) = self.active_live_peers.get(&oldest_id)
+                && let Some(&(_, _, first_seen, _, _)) = self.active_live_peers.get(&oldest_id)
                 && std::time::Instant::now().saturating_duration_since(first_seen)
                     >= LIVE_DWELL_PROTECT
             {
                 // Promote the dwelt entry in place rather than evicting a resident active node
                 // for a transient one.
                 if let Some(entry) = self.active_live_peers.get_mut(&oldest_id) {
-                    entry.3 = true;
+                    entry.4 = true;
                 }
                 self.active_live_lru.insert((true, oldest_seq, oldest_id));
                 continue;
@@ -560,7 +565,7 @@ impl ExpiryManager {
     }
 
     fn clear_active_live_peer(&mut self, id: &StableId) {
-        let Some((cid, first_seen, seq, dwelt)) = self.active_live_peers.remove(id) else {
+        let Some((cid, _broken, first_seen, seq, dwelt)) = self.active_live_peers.remove(id) else {
             return;
         };
         self.active_live_lru.remove(&(dwelt, seq, id.clone()));
@@ -705,9 +710,31 @@ impl ExpiryManager {
             .insert((tier, seq, broken));
     }
 
+    fn latch_wire_expired_broken(&mut self, broken: NodePublicKey, tier: u8) {
+        self.protect_expired_broken(broken, tier);
+        if self.wire_expired_broken.insert(broken) {
+            if self.wire_expired_broken_queued.insert(broken) {
+                self.wire_expired_broken_order.push_back(broken);
+            }
+            while self.wire_expired_broken.len() > MAX_LATCHED_EXPIRED_KEYS {
+                let Some(cand) = self.wire_expired_broken_order.pop_front() else {
+                    break;
+                };
+                self.wire_expired_broken_queued.remove(&cand);
+                if !self.wire_expired_broken.contains(&cand)
+                    || self.pinned_broken_counts.contains_key(&cand)
+                    || self.protected_expired_broken.contains_key(&cand)
+                {
+                    continue;
+                }
+                self.wire_expired_broken.remove(&cand);
+            }
+        }
+    }
+
     fn latch_wire_expired_key(&mut self, cid: [u8; 32], broken: NodePublicKey) {
         let eff_tier = self.protect_expired_cofactor(cid);
-        self.protect_expired_broken(broken, eff_tier);
+        self.latch_wire_expired_broken(broken, eff_tier);
         if self.wire_expired_keys.insert(cid) {
             if self.wire_expired_queued.insert(cid) {
                 self.wire_expired_order.push_back(cid);
@@ -726,23 +753,18 @@ impl ExpiryManager {
                 self.wire_expired_keys.remove(&cand);
             }
         }
-        if self.wire_expired_broken.insert(broken) {
-            if self.wire_expired_broken_queued.insert(broken) {
-                self.wire_expired_broken_order.push_back(broken);
+    }
+
+    /// Latch a wire-revoked key: prefer the cofactor id (canonical, rotation-proof, clears any
+    /// competing local latch so the wire verdict wins), falling back to the broken representation
+    /// alone when no cofactor can be resolved (`post-0758be6` Slice 1).
+    fn latch_wire_expired(&mut self, cid: Option<[u8; 32]>, broken: NodePublicKey) {
+        match cid {
+            Some(cid) => {
+                self.latch_wire_expired_key(cid, broken);
+                self.remove_local_expired_key(&cid);
             }
-            while self.wire_expired_broken.len() > MAX_LATCHED_EXPIRED_KEYS {
-                let Some(cand) = self.wire_expired_broken_order.pop_front() else {
-                    break;
-                };
-                self.wire_expired_broken_queued.remove(&cand);
-                if !self.wire_expired_broken.contains(&cand)
-                    || self.pinned_broken_counts.contains_key(&cand)
-                    || self.protected_expired_broken.contains_key(&cand)
-                {
-                    continue;
-                }
-                self.wire_expired_broken.remove(&cand);
-            }
+            None => self.latch_wire_expired_broken(broken, 0),
         }
     }
 
@@ -1503,6 +1525,16 @@ impl ExpiryManager {
         if !is_wire_node && peer_node_key == broken_memo {
             return true;
         }
+        // A wire-expired memo without a cofactor id only records the canonical broken key;
+        // match the peer against that broken form so an un-expiry of the original key cannot
+        // clear the memo (`post-0758be6` Slice 1, audit RT1-2).
+        if is_wire_node
+            && memo.wire_expired
+            && memo.key_cofactor_id.is_none()
+            && broken_memo == canonical_broken(peer_node_key)
+        {
+            return true;
+        }
         match (peer_cofactor_id, memo.key_cofactor_id) {
             (Some(a), Some(b)) => a == b,
             _ => peer_canon == canonical_bytes(memo.node_key),
@@ -1529,12 +1561,28 @@ impl ExpiryManager {
             peer.node_key
         };
         let broken_peer = canonical_broken(peer.node_key);
-        if is_wire_node
-            && peer.expired
-            && let Some(cid) = peer_cofactor_id
-        {
-            self.latch_wire_expired_key(cid, broken_peer);
-        }
+        // Resolve the wire-revoked cofactor id from the peer's own key, its last-known active
+        // live key (canonical broken form match), or the memoized pristine entry, then latch the
+        // canonical broken key so a later un-expiry of the same key can never revive it — even
+        // under `StableId` rotation or when the wire key is already broken (`post-0758be6` Slice 1,
+        // audit Dual-1B/RT1-1/RT1-2).
+        let wire_latch_cid = if is_wire_node && peer.expired {
+            let resolved = peer_cofactor_id
+                .or_else(|| {
+                    self.active_live_peers.get(&peer.stable_id).and_then(
+                        |&(cid, active_broken, ..)| (active_broken == broken_peer).then_some(cid),
+                    )
+                })
+                .or_else(|| {
+                    self.previously_expired
+                        .get(&peer.stable_id)
+                        .and_then(|memo| memo.key_cofactor_id)
+                });
+            self.latch_wire_expired(resolved, broken_peer);
+            resolved
+        } else {
+            None
+        };
         let key_wire_latched = if is_wire_node {
             peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid))
         } else {
@@ -1555,7 +1603,9 @@ impl ExpiryManager {
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.node_key = broken_peer;
-                        if is_wire_node && let Some(cid) = peer_cofactor_id {
+                        if is_wire_node
+                            && let Some(cid) = wire_latch_cid.or(peer_cofactor_id)
+                        {
                             memo.key_cofactor_id = Some(cid);
                         }
                     },
@@ -1565,7 +1615,7 @@ impl ExpiryManager {
                         derp_region: None,
                         expired_at_expiry: peer.node_key_expiry,
                         wire_expired: true,
-                        key_cofactor_id: peer_cofactor_id,
+                        key_cofactor_id: wire_latch_cid.or(peer_cofactor_id),
                         pristine_gen: 0,
                     },
                 );
@@ -1638,7 +1688,7 @@ impl ExpiryManager {
                 if is_wire_node && let Some(cid) = peer_cofactor_id {
                     let mono_now = std::time::Instant::now();
                     self.record_previously_live(cid, false);
-                    self.note_active_live_peer(&peer.stable_id, cid, mono_now);
+                    self.note_active_live_peer(&peer.stable_id, cid, broken_peer, mono_now);
                 }
                 return None;
             }
@@ -1656,25 +1706,44 @@ impl ExpiryManager {
                         memo,
                     );
                     if !same_key && peer_canon_contributory {
-                        memo.node_key = stored_peer_key;
+                        memo.node_key = if is_wire_node {
+                            broken_peer
+                        } else {
+                            stored_peer_key
+                        };
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.wire_expired = is_wire_node;
                         memo.key_cofactor_id = peer_cofactor_id;
                     } else if is_wire_node {
                         memo.wire_expired = true;
-                        if let Some(cid) = peer_cofactor_id {
+                        if let Some(cid) = wire_latch_cid.or(peer_cofactor_id) {
                             memo.key_cofactor_id = Some(cid);
                         }
                     }
+                    if is_wire_node {
+                        // Wire-expired memos always pin the canonical broken key so pin
+                        // accounting matches `wire_expired_broken` (`post-0758be6` Slice 1).
+                        memo.node_key = broken_peer;
+                        memo.underlay_addresses.clear();
+                        memo.derp_region = None;
+                    }
                 },
                 || PristinePeer {
-                    node_key: stored_peer_key,
+                    node_key: if is_wire_node {
+                        broken_peer
+                    } else {
+                        stored_peer_key
+                    },
                     underlay_addresses: Vec::new(),
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry,
                     wire_expired: is_wire_node,
-                    key_cofactor_id: peer_cofactor_id,
+                    key_cofactor_id: if is_wire_node {
+                        wire_latch_cid.or(peer_cofactor_id)
+                    } else {
+                        peer_cofactor_id
+                    },
                     pristine_gen: 0,
                 },
             );
@@ -1706,7 +1775,9 @@ impl ExpiryManager {
                     memo.underlay_addresses.clear();
                     memo.derp_region = None;
                     memo.node_key = broken_peer;
-                    if is_wire_node && let Some(cid) = peer_cofactor_id {
+                    if is_wire_node
+                        && let Some(cid) = wire_latch_cid.or(peer_cofactor_id)
+                    {
                         memo.key_cofactor_id = Some(cid);
                     }
                     memo.expired_at_expiry = match (memo.expired_at_expiry, peer.node_key_expiry) {
@@ -1720,7 +1791,7 @@ impl ExpiryManager {
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                     wire_expired: true,
-                    key_cofactor_id: peer_cofactor_id,
+                    key_cofactor_id: wire_latch_cid.or(peer_cofactor_id),
                     pristine_gen: 0,
                 },
             );
@@ -1792,7 +1863,7 @@ impl ExpiryManager {
                             } else {
                                 mono_now
                             };
-                            self.note_active_live_peer(&peer.stable_id, cid, active_mono);
+                            self.note_active_live_peer(&peer.stable_id, cid, broken_peer, active_mono);
                         }
                         let pristine = self
                             .remove_pristine(&peer.stable_id)
@@ -1820,6 +1891,15 @@ impl ExpiryManager {
                             peer.stable_id.clone(),
                             |memo| {
                                 memo.wire_expired = true;
+                                memo.node_key = broken_peer;
+                                memo.underlay_addresses.clear();
+                                memo.derp_region = None;
+                                if let Some(cid) = wire_latch_cid
+                                    .or(pristine_cid)
+                                    .or(peer_cofactor_id)
+                                {
+                                    memo.key_cofactor_id = Some(cid);
+                                }
                                 memo.expired_at_expiry =
                                     match (memo.expired_at_expiry, peer.node_key_expiry) {
                                         (Some(old_exp), Some(new_exp)) => {
@@ -1831,16 +1911,18 @@ impl ExpiryManager {
                                     };
                             },
                             || PristinePeer {
-                                node_key: broken_pristine,
+                                node_key: broken_peer,
                                 underlay_addresses: Vec::new(),
                                 derp_region: None,
                                 expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                                 wire_expired: true,
-                                key_cofactor_id: peer_cofactor_id,
+                                key_cofactor_id: wire_latch_cid.or(peer_cofactor_id),
                                 pristine_gen: 0,
                             },
                         );
-                        if let Some(cid) = pristine_cid {
+                        if let Some(cid) =
+                            wire_latch_cid.or(pristine_cid).or(peer_cofactor_id)
+                        {
                             self.latch_wire_expired_key(cid, broken_pristine);
                             self.remove_local_expired_key(&cid);
                         }
@@ -1885,7 +1967,7 @@ impl ExpiryManager {
                     } else {
                         mono_now
                     };
-                    self.note_active_live_peer(&peer.stable_id, cid, active_mono);
+                    self.note_active_live_peer(&peer.stable_id, cid, broken_peer, active_mono);
                 } else {
                     if !self.previously_expired.contains_key(&peer.stable_id) {
                         self.upsert_pristine(
@@ -1925,7 +2007,7 @@ impl ExpiryManager {
                 if let Some(cid) = peer_cofactor_id {
                     let mono_now = std::time::Instant::now();
                     self.record_previously_live(cid, false);
-                    self.note_active_live_peer(&peer.stable_id, cid, mono_now);
+                    self.note_active_live_peer(&peer.stable_id, cid, broken_peer, mono_now);
                 }
                 return None;
             }
@@ -1946,16 +2028,27 @@ impl ExpiryManager {
                         memo,
                     );
                     if !same_key && peer_canon_contributory {
-                        memo.node_key = stored_peer_key;
+                        memo.node_key = if is_wire_node {
+                            broken_peer
+                        } else {
+                            stored_peer_key
+                        };
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.wire_expired = is_wire_node;
                         memo.key_cofactor_id = peer_cofactor_id;
                     } else if is_wire_node {
                         memo.wire_expired = true;
-                        if let Some(cid) = peer_cofactor_id {
+                        if let Some(cid) = wire_latch_cid.or(peer_cofactor_id) {
                             memo.key_cofactor_id = Some(cid);
                         }
+                    }
+                    if is_wire_node {
+                        // Wire-expired memos always pin the canonical broken key so pin
+                        // accounting matches `wire_expired_broken` (`post-0758be6` Slice 1).
+                        memo.node_key = broken_peer;
+                        memo.underlay_addresses.clear();
+                        memo.derp_region = None;
                     }
                     if memo.wire_expired {
                         memo.expired_at_expiry =
@@ -1966,12 +2059,20 @@ impl ExpiryManager {
                     }
                 },
                 || PristinePeer {
-                    node_key: stored_peer_key,
+                    node_key: if is_wire_node {
+                        broken_peer
+                    } else {
+                        stored_peer_key
+                    },
                     underlay_addresses: Vec::new(),
                     derp_region: None,
                     expired_at_expiry: peer.node_key_expiry.or(Some(control_now)),
                     wire_expired: is_wire_node,
-                    key_cofactor_id: peer_cofactor_id,
+                    key_cofactor_id: if is_wire_node {
+                        wire_latch_cid.or(peer_cofactor_id)
+                    } else {
+                        peer_cofactor_id
+                    },
                     pristine_gen: 0,
                 },
             );
