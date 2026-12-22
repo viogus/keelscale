@@ -56,7 +56,11 @@ impl Bitset256 {
     pub(super) const fn rank_mask256(n: usize) -> Self {
         cfg_if::cfg_if! {
             if #[cfg(feature = "lut")] {
-               RANK_MASK[n]
+                if n < 256 {
+                    RANK_MASK[n]
+                } else {
+                    Self::FULL
+                }
             } else {
                 Self::build_rank_mask(n)
             }
@@ -168,5 +172,22 @@ mod test {
 
         let all_bits = Bitset256::build_rank_mask(255);
         assert_eq!(256, all_bits.rank(usize::MAX));
+    }
+
+    /// With `lut` enabled, `rank256` indexes `RANK_MASK[n]` directly: indices
+    /// `>= 256` must fall back to the full mask instead of panicking with an
+    /// out-of-bounds access, and the result must equal the generic `rank`.
+    #[test]
+    fn rank256_lut_guard_indices_ge_256() {
+        const TEST_BITSET: Bitset256 =
+            Bitset256::EMPTY.with_bits(&[0, 3, 5, 7, 11, 62, 63, 64, 70, 150, 255]);
+
+        for i in [256usize, 300, 1024, usize::MAX] {
+            assert_eq!(11, TEST_BITSET.rank256(i));
+            assert_eq!(TEST_BITSET.rank(i), TEST_BITSET.rank256(i));
+        }
+
+        let all_bits = Bitset256::FULL;
+        assert_eq!(256, all_bits.rank256(usize::MAX));
     }
 }

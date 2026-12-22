@@ -136,7 +136,7 @@ check_no_symlink_path() {
 }
 
 keelscaled_daemon_running() {
-  local pdir p exe uid_line is_daemon
+  local pdir p exe uid_line is_daemon cmdsz
   [ -d "/proc/$$" ] && [ -r "/proc/$$/status" ] && [ -r "/proc/$$/cmdline" ] || return 0
   for pdir in /proc/[0-9]*; do
     [ -d "$pdir" ] || continue
@@ -146,14 +146,21 @@ keelscaled_daemon_running() {
       [ -d "$pdir" ] && return 0
       continue
     fi
-    uid_line=$(awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); if(rc==0)print $2; exit} END{exit rc}' "$pdir/status" 2>/dev/null || true)
+    # Fail closed: unreadable status (EACCES/TOCTOU) for a live pid means
+    # "assume a root keelscaled" so cleanup never runs under a live daemon.
+    if ! uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null); then
+      [ -d "$pdir" ] && return 0
+      continue
+    fi
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
     if [ -z "$exe" ]; then
       [ -d "$pdir" ] || continue
+      cmdsz=$(wc -c < "$pdir/cmdline" 2>/dev/null || true)
+      cmdsz=$(printf '%s' "$cmdsz" | tr -d ' ' 2>/dev/null || true)
       if [ -L "$pdir/exe" ] && [ -r "$pdir/status" ] \
           && awk '/^Name:/{ok=1} /^VmSize:/{vm=1} END{exit (ok && !vm)?0:1}' "$pdir/status" 2>/dev/null \
-          && [ -r "$pdir/cmdline" ] && [ "$(wc -c < "$pdir/cmdline" 2>/dev/null)" -eq 0 ]; then
+          && [ -r "$pdir/cmdline" ] && [ "$cmdsz" = "0" ]; then
         continue
       fi
       return 0
@@ -182,8 +189,12 @@ keelscaled_daemon_running() {
         if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
         exit
       }
-      END { print ((!seen || skip) ? "0" : "1") }
-    ')
+      END { if (!seen) exit 3; print (skip ? "0" : "1") }
+    ') || {
+      # Fail closed when cmdline cannot be read (EACCES/TOCTOU).
+      [ -d "$pdir" ] && return 0
+      continue
+    }
     [ "$is_daemon" = "0" ] || return 0
   done
   return 1
@@ -338,32 +349,62 @@ cleanup_keel_net() {
 wait_proc_gone() {
   local proc="$1"
   local iface="$2"
-  local i=0
+  local go_iface="${3:-tailscale0}"
+  local i=0 proc_alive=0 _p _uid _pdir _cmdline
   while [ "$i" -lt 12 ]; do
+    proc_alive=0
     if [ "$proc" = "keelscaled" ]; then
-      if ! keelscaled_daemon_running && [ ! -e "/sys/class/net/$iface" ]; then
-        return 0
+      if keelscaled_daemon_running; then
+        proc_alive=1
       fi
-    else
-      local proc_alive=0 _p
+    elif command -v pidof >/dev/null 2>&1; then
       for _p in $(pidof "$proc" 2>/dev/null || true); do
-        if [ -d "/proc/$_p" ] && [ ! -r "/proc/$_p/status" ]; then
-          proc_alive=1
-          break
+        if [ ! -r "/proc/$_p/status" ]; then
+          [ -d "/proc/$_p" ] && proc_alive=1
+          [ "$proc_alive" = "0" ] || break
+          continue
         fi
-        if awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$_p/status" 2>/dev/null; then
-          proc_alive=1
-          break
+        if ! _uid=$(awk '/^Uid:/{print $2; exit}' "/proc/$_p/status" 2>/dev/null); then
+          [ -d "/proc/$_p" ] && proc_alive=1
+          [ "$proc_alive" = "0" ] || break
+          continue
         fi
+        [ "$_uid" = "0" ] && proc_alive=1
+        [ "$proc_alive" = "0" ] || break
       done
-      if [ "$proc_alive" = "0" ] && [ ! -e "/sys/class/net/$iface" ]; then
-        return 0
-      fi
+    else
+      # pidof unavailable (minimal systemd/openrc): scan /proc for a matching
+      # root-owned cmdline instead of failing open.
+      for _pdir in /proc/[0-9]*; do
+        [ -d "$_pdir" ] || continue
+        _p="${_pdir##*/}"
+        _cmdline=$(tr '\0' ' ' < "$_pdir/cmdline" 2>/dev/null || true)
+        case "$_cmdline" in
+          *"/$proc"|*"/$proc "*|"$proc"|"$proc "*) ;;
+          *) continue ;;
+        esac
+        if [ ! -r "$_pdir/status" ]; then
+          [ -d "$_pdir" ] && proc_alive=1
+          [ "$proc_alive" = "0" ] || break
+          continue
+        fi
+        if ! _uid=$(awk '/^Uid:/{print $2; exit}' "$_pdir/status" 2>/dev/null); then
+          [ -d "$_pdir" ] && proc_alive=1
+          [ "$proc_alive" = "0" ] || break
+          continue
+        fi
+        [ "$_uid" = "0" ] && proc_alive=1
+        [ "$proc_alive" = "0" ] || break
+      done
+    fi
+    if [ "$proc_alive" = "0" ] && [ ! -e "/sys/class/net/$iface" ] && [ ! -e "/sys/class/net/$go_iface" ]; then
+      return 0
     fi
     i=$((i + 1))
     sleep 1
   done
-  echo "Warning: $proc / $iface did not finish stopping within 12s" >&2
+  echo "Warning: $proc / $iface / $go_iface did not finish stopping within 12s" >&2
+  return 1
 }
 
 wait_keel_running() {

@@ -709,15 +709,20 @@ cmd_failback() {
         hs_alive=0
         for p in $(pidof headscale 2>/dev/null || true); do
           _uid=""
-          if [ -d "/proc/$p" ] && [ ! -r "/proc/$p/status" ]; then
-            _uid="0"
-          elif [ -r "/proc/$p/status" ]; then
+          if [ ! -r "/proc/$p/status" ]; then
+            [ -d "/proc/$p" ] && _uid="0" || true
+            [ -n "$_uid" ] || continue
+          else
             while read -r _k _v _rest; do
               if [ "$_k" = "Uid:" ]; then
                 _uid="$_v"
                 break
               fi
-            done < "/proc/$p/status"
+            done < "/proc/$p/status" 2>/dev/null || true
+            if [ -z "$_uid" ]; then
+              [ -d "/proc/$p" ] && _uid="0" || true
+              [ -n "$_uid" ] || continue
+            fi
           fi
           if [ "$_uid" = "0" ] || { [ -n "$hs_uid" ] && [ "$_uid" = "$hs_uid" ]; }; then
             hs_alive=1
@@ -898,15 +903,20 @@ cmd_failback() {
       hs_alive=0
       for p in \$(pidof headscale 2>/dev/null || true); do
         _uid=\"\"
-        if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
-          _uid=\"0\"
-        elif [ -r \"/proc/\$p/status\" ]; then
+        if [ ! -r \"/proc/\$p/status\" ]; then
+          [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+          [ -n \"\$_uid\" ] || continue
+        else
           while read -r _k _v _rest; do
             if [ \"\$_k\" = \"Uid:\" ]; then
               _uid=\"\$_v\"
               break
             fi
-          done < \"/proc/\$p/status\"
+          done < \"/proc/\$p/status\" 2>/dev/null || true
+          if [ -z \"\$_uid\" ]; then
+            [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+            [ -n \"\$_uid\" ] || continue
+          fi
         fi
         if [ \"\$_uid\" = \"0\" ] || { [ -n \"\$hs_uid\" ] && [ \"\$_uid\" = \"\$hs_uid\" ]; }; then
           hs_alive=1
@@ -1048,31 +1058,38 @@ probe_derp_auth_keys_path() {
     found=\"\"
     for p in \$(pidof keel-derper 2>/dev/null || true); do
       _uid=\"\"
-      if [ -d \"/proc/\$p\" ] && [ ! -r \"/proc/\$p/status\" ]; then
-        _uid=\"0\"
-      elif [ -r \"/proc/\$p/status\" ]; then
+      if [ ! -r \"/proc/\$p/status\" ]; then
+        [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+        [ -n \"\$_uid\" ] || continue
+      else
         while read -r _k _v _rest; do
           if [ \"\$_k\" = \"Uid:\" ]; then
             _uid=\"\$_v\"
             break
           fi
-        done < \"/proc/\$p/status\"
+        done < \"/proc/\$p/status\" 2>/dev/null || true
+        if [ -z \"\$_uid\" ]; then
+          [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+          [ -n \"\$_uid\" ] || continue
+        fi
       fi
       [ \"\$_uid\" = \"0\" ] || continue
       exe=\$(readlink \"/proc/\$p/exe\" 2>/dev/null || true)
       case \"\$exe\" in
-        \"/usr/local/bin/keel-derper\"|\"/usr/local/bin/keel-derper (deleted)\") ;;
+        /usr/local/bin/keel-derper) ;;
+        \"/usr/local/bin/keel-derper (deleted)\") ;;
         *) continue ;;
       esac
       cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
       case \"\$cmdline\" in
-        /usr/local/bin/keel-derper\\ *|/usr/local/bin/keel-derper|keel-derper\\ *|keel-derper) ;;
+        /usr/local/bin/keel-derper\\ *|/usr/local/bin/keel-derper) ;;
+        keel-derper\\ *|keel-derper) ;;
         *) continue ;;
       esac
       cand=\$(tr \"\\0\" \"\\n\" 2>/dev/null < \"/proc/\$p/cmdline\" | (
         _next=0
         _cand=\"\"
-        while IFS= read -r _arg; do
+        while IFS= read -r _arg || [ -n \"\$_arg\" ]; do
           if [ \"\$_arg\" = \"--\" ]; then
             break
           fi
@@ -1102,7 +1119,10 @@ probe_derp_auth_keys_path() {
         found=\"\$cand\"
       fi
     done
-    [ -n \"\$found\" ] && printf \"%s\\n\" \"\$found\"
+    if [ -n \"\$found\" ]; then
+      printf \"%s\\n\" \"\$found\"
+    fi
+    exit 0
   '"
 }
 

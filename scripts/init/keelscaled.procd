@@ -42,14 +42,21 @@ keelscaled_daemon_running() {
       [ -d "$pdir" ] && return 0
       continue
     fi
-    uid_line=$(awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); if(rc==0)print $2; exit} END{exit rc}' "$pdir/status" 2>/dev/null || true)
+    # Fail closed: unreadable status (EACCES/TOCTOU) for a live pid means
+    # "assume a root keelscaled" so cleanup never runs under a live daemon.
+    if ! uid_line=$(awk '/^Uid:/{print $2; exit}' "$pdir/status" 2>/dev/null); then
+      [ -d "$pdir" ] && return 0
+      continue
+    fi
     [ "$uid_line" = "0" ] || continue
     exe=$(readlink "$pdir/exe" 2>/dev/null || true)
     if [ -z "$exe" ]; then
       [ -d "$pdir" ] || continue
+      cmdsz=$(wc -c < "$pdir/cmdline" 2>/dev/null || true)
+      cmdsz=$(printf '%s' "$cmdsz" | tr -d ' ' 2>/dev/null || true)
       if [ -L "$pdir/exe" ] && [ -r "$pdir/status" ] \
           && awk '/^Name:/{ok=1} /^VmSize:/{vm=1} END{exit (ok && !vm)?0:1}' "$pdir/status" 2>/dev/null \
-          && [ -r "$pdir/cmdline" ] && [ "$(wc -c < "$pdir/cmdline" 2>/dev/null)" -eq 0 ]; then
+          && [ -r "$pdir/cmdline" ] && [ "$cmdsz" = "0" ]; then
         continue
       fi
       return 0
@@ -78,8 +85,12 @@ keelscaled_daemon_running() {
         if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
         exit
       }
-      END { print ((!seen || skip) ? "0" : "1") }
-    ')
+      END { if (!seen) exit 3; print (skip ? "0" : "1") }
+    ') || {
+      # Fail closed when cmdline cannot be read (EACCES/TOCTOU).
+      [ -d "$pdir" ] && return 0
+      continue
+    }
     [ "$_is_daemon" = "0" ] || return 0
   done
   return 1

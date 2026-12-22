@@ -271,9 +271,92 @@ pub(crate) fn arm_standby_and_reconcile_dns_with_fallback(
     }
 }
 
+/// DNS reconciliation action chosen for a standby rollback by
+/// [`plan_rollback_standby`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RollbackStandbyDns {
+    /// Restore normal DNS (no standby pin).
+    None,
+    /// Reconcile with `prev_prefs` (a standby exit state with kill-switch is active).
+    PrevPrefs,
+    /// Fail-closed reconcile with `prev_prefs` (kill-switch stuck while `prev_prefs` still plans an exit).
+    FailClosedPrev,
+    /// Fail-closed reconcile with `attempted_prefs` (kill-switch stuck while only the attempted prefs planned an exit).
+    FailClosedAttempted,
+}
+
+/// Outcome (success/failure) of a standby rollback decided by
+/// [`plan_rollback_standby`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RollbackStandbyOutcome {
+    Ok,
+    /// `ensure_standby` failed (its error is returned as-is).
+    ErrRollbackFailed,
+    /// `ensure_standby` reported success but the previous exit kill-switch is no longer active.
+    ErrKillswitchGone,
+    /// `ensure_standby` reported success while the kill-switch remains stuck active.
+    ErrKillswitchStuck,
+}
+
+/// Pure decision helper for [`rollback_offline_standby`] covering all 8
+/// `(res_ok, stuck, prev_has_exit)` combinations.
+///
+/// `accept_dns_fallback` is only armed when `prev_prefs.accept_dns` is set or
+/// the attempted prefs actually planned a standby exit (`attempted_has_exit &&
+/// attempted_accept_dns`): a rollback to a state without any exit kill-switch
+/// must never pin `/etc/resolv.conf` to `100.100.100.100`.
+pub(crate) fn plan_rollback_standby(
+    res_ok: bool,
+    stuck: bool,
+    prev_has_exit: bool,
+    attempted_has_exit: bool,
+    prev_accept_dns: bool,
+    attempted_accept_dns: bool,
+) -> (RollbackStandbyDns, RollbackStandbyOutcome, bool) {
+    let accept_dns_fallback = prev_accept_dns || (attempted_has_exit && attempted_accept_dns);
+    match (res_ok, stuck, prev_has_exit) {
+        (true, false, false) => (
+            RollbackStandbyDns::None,
+            RollbackStandbyOutcome::Ok,
+            accept_dns_fallback,
+        ),
+        (true, false, true) => (
+            RollbackStandbyDns::None,
+            RollbackStandbyOutcome::ErrKillswitchGone,
+            accept_dns_fallback,
+        ),
+        (true, true, true) => (
+            RollbackStandbyDns::PrevPrefs,
+            RollbackStandbyOutcome::Ok,
+            accept_dns_fallback,
+        ),
+        (false, true, true) => (
+            RollbackStandbyDns::FailClosedPrev,
+            RollbackStandbyOutcome::ErrRollbackFailed,
+            accept_dns_fallback,
+        ),
+        (true, true, false) => (
+            RollbackStandbyDns::FailClosedAttempted,
+            RollbackStandbyOutcome::ErrKillswitchStuck,
+            accept_dns_fallback,
+        ),
+        (false, true, false) => (
+            RollbackStandbyDns::FailClosedAttempted,
+            RollbackStandbyOutcome::ErrRollbackFailed,
+            accept_dns_fallback,
+        ),
+        (false, false, _) => (
+            RollbackStandbyDns::None,
+            RollbackStandbyOutcome::ErrRollbackFailed,
+            accept_dns_fallback,
+        ),
+    }
+}
+
 /// Roll back standby exit/DNS isolation after a failed offline rebuild or `set` update while
 /// preserving `attempted_prefs.accept_dns` whenever a kill-switch remains active (`Dual 4A #2`,
-/// `RT4 #1`).
+/// `RT4 #1`). Fail closed (never pin DNS) when the previous exit kill-switch is expected but no
+/// longer active, and never treat a rollback that left a stuck kill-switch as success.
 pub(crate) fn rollback_offline_standby(
     exit_guard: &DaemonExitGuard,
     args: &DaemonArgs,
@@ -283,38 +366,38 @@ pub(crate) fn rollback_offline_standby(
     let res = exit_guard.ensure_standby(args, prev_prefs);
     let stuck = exit_guard.has_active_killswitch_for(args.tun_name.as_deref());
     let prev_has_exit = standby_exit_host_routes(args, prev_prefs).is_some();
-    match (&res, stuck, prev_has_exit) {
-        (Ok(()), false, _) => {
-            reconcile_standby_dns(args, prev_has_exit.then_some(prev_prefs));
+    let attempted_has_exit = standby_exit_host_routes(args, attempted_prefs).is_some();
+    let (dns_action, outcome, accept_dns_fallback) = plan_rollback_standby(
+        res.is_ok(),
+        stuck,
+        prev_has_exit,
+        attempted_has_exit,
+        prev_prefs.accept_dns,
+        attempted_prefs.accept_dns,
+    );
+    match dns_action {
+        RollbackStandbyDns::None => reconcile_standby_dns(args, None),
+        RollbackStandbyDns::PrevPrefs => reconcile_standby_dns(args, Some(prev_prefs)),
+        RollbackStandbyDns::FailClosedPrev => {
+            reconcile_standby_dns_fail_closed(args, Some(prev_prefs), true, accept_dns_fallback)
         }
-        (Ok(()), true, true) => {
-            // Normal rollback to a standby exit-node state: the active kill-switch is expected,
-            // so restore DNS using the previous preferences and keep their `accept_dns` value.
-            reconcile_standby_dns(args, Some(prev_prefs));
+        RollbackStandbyDns::FailClosedAttempted => reconcile_standby_dns_fail_closed(
+            args,
+            Some(attempted_prefs),
+            true,
+            accept_dns_fallback,
+        ),
+    }
+    match outcome {
+        RollbackStandbyOutcome::Ok => Ok(()),
+        RollbackStandbyOutcome::ErrRollbackFailed => res,
+        RollbackStandbyOutcome::ErrKillswitchGone => {
+            Err("exit-node kill-switch not active after standby rollback".to_string())
         }
-        (Err(_), true, _) | (Ok(()), true, false) => {
-            let dns_prefs = if prev_has_exit {
-                prev_prefs
-            } else {
-                attempted_prefs
-            };
-            reconcile_standby_dns_fail_closed(
-                args,
-                Some(dns_prefs),
-                true,
-                prev_prefs.accept_dns || attempted_prefs.accept_dns,
-            );
-            if res.is_ok() {
-                return Err(
-                    "exit-node kill-switch remained active after standby rollback".to_string(),
-                );
-            }
-        }
-        (Err(_), false, _) => {
-            reconcile_standby_dns(args, None);
+        RollbackStandbyOutcome::ErrKillswitchStuck => {
+            Err("exit-node kill-switch remained active after standby rollback".to_string())
         }
     }
-    res
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -560,5 +643,180 @@ mod tests {
         prefs.want_running = true;
         prefs.exit_node = None;
         assert!(standby_exit_host_routes(&tun_args(Some("keel0")), &prefs).is_none());
+    }
+
+    fn plan(
+        res_ok: bool,
+        stuck: bool,
+        prev_has_exit: bool,
+        attempted_has_exit: bool,
+        prev_accept_dns: bool,
+        attempted_accept_dns: bool,
+    ) -> (RollbackStandbyDns, RollbackStandbyOutcome, bool) {
+        plan_rollback_standby(
+            res_ok,
+            stuck,
+            prev_has_exit,
+            attempted_has_exit,
+            prev_accept_dns,
+            attempted_accept_dns,
+        )
+    }
+
+    #[test]
+    fn rollback_plan_all_8_combinations_attempted_without_exit() {
+        // attempted prefs never armed an exit: fallback must never force a DNS pin.
+        use RollbackStandbyDns::*;
+        use RollbackStandbyOutcome::*;
+
+        assert_eq!(
+            plan(true, false, false, false, false, true),
+            (None, Ok, false)
+        );
+        assert_eq!(
+            plan(true, false, true, false, false, true),
+            (None, ErrKillswitchGone, false)
+        );
+        assert_eq!(
+            plan(true, true, true, false, false, true),
+            (PrevPrefs, Ok, false)
+        );
+        assert_eq!(
+            plan(true, true, false, false, false, true),
+            (FailClosedAttempted, ErrKillswitchStuck, false)
+        );
+        assert_eq!(
+            plan(false, false, false, false, false, true),
+            (None, ErrRollbackFailed, false)
+        );
+        assert_eq!(
+            plan(false, false, true, false, false, true),
+            (None, ErrRollbackFailed, false)
+        );
+        assert_eq!(
+            plan(false, true, false, false, false, true),
+            (FailClosedAttempted, ErrRollbackFailed, false)
+        );
+        assert_eq!(
+            plan(false, true, true, false, false, true),
+            (FailClosedPrev, ErrRollbackFailed, false)
+        );
+    }
+
+    #[test]
+    fn rollback_plan_all_8_combinations_attempted_with_exit_and_dns() {
+        use RollbackStandbyDns::*;
+        use RollbackStandbyOutcome::*;
+
+        assert_eq!(
+            plan(true, false, false, true, false, true),
+            (None, Ok, true)
+        );
+        assert_eq!(
+            plan(true, false, true, true, false, true),
+            (None, ErrKillswitchGone, true)
+        );
+        assert_eq!(
+            plan(true, true, true, true, false, true),
+            (PrevPrefs, Ok, true)
+        );
+        assert_eq!(
+            plan(true, true, false, true, false, true),
+            (FailClosedAttempted, ErrKillswitchStuck, true)
+        );
+        assert_eq!(
+            plan(false, false, false, true, false, true),
+            (None, ErrRollbackFailed, true)
+        );
+        assert_eq!(
+            plan(false, false, true, true, false, true),
+            (None, ErrRollbackFailed, true)
+        );
+        assert_eq!(
+            plan(false, true, false, true, false, true),
+            (FailClosedAttempted, ErrRollbackFailed, true)
+        );
+        assert_eq!(
+            plan(false, true, true, true, false, true),
+            (FailClosedPrev, ErrRollbackFailed, true)
+        );
+    }
+
+    #[test]
+    fn rollback_plan_all_8_combinations_attempted_with_exit_without_dns() {
+        use RollbackStandbyDns::*;
+        use RollbackStandbyOutcome::*;
+
+        assert_eq!(
+            plan(true, false, false, true, false, false),
+            (None, Ok, false)
+        );
+        assert_eq!(
+            plan(true, false, true, true, false, false),
+            (None, ErrKillswitchGone, false)
+        );
+        assert_eq!(
+            plan(true, true, true, true, false, false),
+            (PrevPrefs, Ok, false)
+        );
+        assert_eq!(
+            plan(true, true, false, true, false, false),
+            (FailClosedAttempted, ErrKillswitchStuck, false)
+        );
+        assert_eq!(
+            plan(false, false, false, true, false, false),
+            (None, ErrRollbackFailed, false)
+        );
+        assert_eq!(
+            plan(false, false, true, true, false, false),
+            (None, ErrRollbackFailed, false)
+        );
+        assert_eq!(
+            plan(false, true, false, true, false, false),
+            (FailClosedAttempted, ErrRollbackFailed, false)
+        );
+        assert_eq!(
+            plan(false, true, true, true, false, false),
+            (FailClosedPrev, ErrRollbackFailed, false)
+        );
+    }
+
+    #[test]
+    fn rollback_plan_all_8_combinations_prev_accept_dns() {
+        use RollbackStandbyDns::*;
+        use RollbackStandbyOutcome::*;
+
+        assert_eq!(
+            plan(true, false, false, false, true, false),
+            (None, Ok, true)
+        );
+        assert_eq!(
+            plan(true, false, true, false, true, false),
+            (None, ErrKillswitchGone, true)
+        );
+        assert_eq!(
+            plan(true, true, true, false, true, false),
+            (PrevPrefs, Ok, true)
+        );
+        assert_eq!(
+            plan(true, true, false, false, true, false),
+            (FailClosedAttempted, ErrKillswitchStuck, true)
+        );
+        assert_eq!(
+            plan(false, false, false, false, true, false),
+            (None, ErrRollbackFailed, true)
+        );
+        assert_eq!(
+            plan(false, false, true, false, true, false),
+            (None, ErrRollbackFailed, true)
+        );
+        assert_eq!(
+            plan(false, true, false, false, true, false),
+            (FailClosedAttempted, ErrRollbackFailed, true)
+        );
+        assert_eq!(
+            plan(false, true, true, false, true, false),
+            (FailClosedPrev, ErrRollbackFailed, true)
+        );
     }
 }

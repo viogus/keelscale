@@ -8,12 +8,16 @@ for _d in /etc/keelscale /var/run/keelscale; do
   [ -d "$_d" ] && [ ! -L "$_d" ] && chmod 0700 "$_d" || exit 1
 done
 for _p in $(pidof tailscaled 2>/dev/null || true); do
-  if [ -d "/proc/$_p" ] && [ ! -r "/proc/$_p/status" ]; then
-    exit 0
+  if [ ! -r "/proc/$_p/status" ]; then
+    # Fail closed: assume an active root tailscaled if status cannot be read.
+    [ -d "/proc/$_p" ] && exit 0
+    continue
   fi
-  if awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$_p/status" 2>/dev/null; then
-    exit 0
+  if ! _uid=$(awk '/^Uid:/{print $2; exit}' "/proc/$_p/status" 2>/dev/null); then
+    [ -d "/proc/$_p" ] && exit 0
+    continue
   fi
+  [ "$_uid" = "0" ] && exit 0
 done
 if [ -f /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; then
   if [ -x /etc/init.d/tailscale ]; then

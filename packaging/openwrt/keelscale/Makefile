@@ -79,12 +79,15 @@ for _d in /etc/keelscale /var/run/keelscale; do
   [ -d "$$_d" ] && [ ! -L "$$_d" ] && chmod 0700 "$$_d" || exit 1
 done
 for _p in $$(pidof tailscaled 2>/dev/null || true); do
-  if [ -d "/proc/$$_p" ] && [ ! -r "/proc/$$_p/status" ]; then
-    exit 0
+  if [ ! -r "/proc/$$_p/status" ]; then
+    [ -d "/proc/$$_p" ] && exit 0
+    continue
   fi
-  if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
-    exit 0
+  if ! _uid=$$(awk '/^Uid:/{print $$2; exit}' "/proc/$$_p/status" 2>/dev/null); then
+    [ -d "/proc/$$_p" ] && exit 0
+    continue
   fi
+  [ "$$_uid" = "0" ] && exit 0
 done
 if [ -f /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; then
   if [ -x /etc/init.d/tailscale ]; then
@@ -116,31 +119,62 @@ _i=0
 while [ "$$_i" -lt 15 ]; do
   _ka=0
   for _p in $$(pidof keelscaled 2>/dev/null || true); do
-    if [ -d "/proc/$$_p" ] && [ ! -r "/proc/$$_p/status" ]; then
-      _ka=1
+    if [ ! -r "/proc/$$_p/status" ]; then
+      [ -d "/proc/$$_p" ] && _ka=1
+      [ "$$_ka" = "1" ] || continue
       break
     fi
-    if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
-      _ka=1
+    if ! _uid=$$(awk '/^Uid:/{print $$2; exit}' "/proc/$$_p/status" 2>/dev/null); then
+      [ -d "/proc/$$_p" ] && _ka=1
+      [ "$$_ka" = "1" ] || continue
       break
     fi
+    [ "$$_uid" = "0" ] && { _ka=1; break; }
   done
   [ "$$_ka" = "1" ] || break
   sleep 1
   _i=$$((_i + 1))
 done
+if [ "$$_ka" = "1" ]; then
+  echo 'keelscaled still running after stop timeout; sending SIGKILL' >&2
+  for _p in $$(pidof keelscaled 2>/dev/null || true); do
+    kill -9 "$$_p" 2>/dev/null || true
+  done
+  sleep 1
+  _ka=0
+  for _p in $$(pidof keelscaled 2>/dev/null || true); do
+    if [ ! -r "/proc/$$_p/status" ]; then
+      [ -d "/proc/$$_p" ] && _ka=1
+      [ "$$_ka" = "1" ] || continue
+      break
+    fi
+    if ! _uid=$$(awk '/^Uid:/{print $$2; exit}' "/proc/$$_p/status" 2>/dev/null); then
+      [ -d "/proc/$$_p" ] && _ka=1
+      [ "$$_ka" = "1" ] || continue
+      break
+    fi
+    [ "$$_uid" = "0" ] && { _ka=1; break; }
+  done
+fi
+if [ "$$_ka" = "1" ]; then
+  echo 'keelscaled unkillable; aborting uninstall (kill-switch protects binary and network)' >&2
+  exit 1
+fi
 _ts=0
 for _p in $$(pidof tailscaled 2>/dev/null || true); do
-  if [ -d "/proc/$$_p" ] && [ ! -r "/proc/$$_p/status" ]; then
-    _ts=1
+  if [ ! -r "/proc/$$_p/status" ]; then
+    [ -d "/proc/$$_p" ] && _ts=1
+    [ "$$_ts" = "1" ] || continue
     break
   fi
-  if awk 'BEGIN{rc=1} /^Uid:/{rc=($$2=="0"?0:1); exit} END{exit rc}' "/proc/$$_p/status" 2>/dev/null; then
-    _ts=1
+  if ! _uid=$$(awk '/^Uid:/{print $$2; exit}' "/proc/$$_p/status" 2>/dev/null); then
+    [ -d "/proc/$$_p" ] && _ts=1
+    [ "$$_ts" = "1" ] || continue
     break
   fi
+  [ "$$_uid" = "0" ] && { _ts=1; break; }
 done
-if [ -x /usr/local/bin/keelscaled ] && [ "$$_ts" = "0" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
+if [ "$$_ka" = "0" ] && [ -x /usr/local/bin/keelscaled ] && [ "$$_ts" = "0" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
   /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
 fi
 exit 0

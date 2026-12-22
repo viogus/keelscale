@@ -80,7 +80,7 @@ validate_secure_dir() {
 }
 
 dest_stat_is() {
-    _dsi_got=$(stat -c '%u:%h:%a' "$1" 2>/dev/null || true)
+    _dsi_got=$(stat -c '%u:%g:%h:%a' "$1" 2>/dev/null || true)
     [ "$_dsi_got" = "$2" ]
 }
 
@@ -99,12 +99,28 @@ esac
 case "$SERVICE" in
     ""|-*|*[!A-Za-z0-9._@-]*) echo "Invalid service name '$SERVICE'" >&2; exit 2 ;;
 esac
-
+case "$SERVICE" in
+    *@*@*) echo "Refusing multiple '@' in service name '$SERVICE'" >&2; exit 2 ;;
+esac
+_SVC_BASE=${SERVICE%%@*}
 case "$INIT_SYS" in
     systemd|openrc)
-        case "$SERVICE" in
+        case "$_SVC_BASE" in
             *derp*) ;;
             *) echo "Refusing non-DERP service '$SERVICE' for init system '$INIT_SYS'" >&2; exit 2 ;;
+        esac
+        case "$SERVICE" in
+            *@*)
+                [ "$INIT_SYS" = "systemd" ] || {
+                    echo "Refusing template unit '@' with init system '$INIT_SYS'" >&2
+                    exit 2
+                }
+                ;;
+        esac
+        ;;
+    none)
+        case "$SERVICE" in
+            *@*) echo "Refusing template unit '@' with init system 'none'" >&2; exit 2 ;;
         esac
         ;;
 esac
@@ -120,10 +136,14 @@ case "$KEY_DIR" in
     *) echo "Refusing key directory outside DERP allowlist: $KEY_DIR" >&2; exit 2 ;;
 esac
 case "$(basename "$DST_CRT")" in
+    .*|derper.key|*-noise.key|noise_private.key|*.key)
+        echo "Refusing cert filename outside allowlist: $DST_CRT" >&2; exit 2 ;;
     *.crt|*.pem) ;;
     *) echo "Refusing cert filename outside allowlist: $DST_CRT" >&2; exit 2 ;;
 esac
 case "$(basename "$DST_KEY")" in
+    .*|derper.key|*-noise.key|noise_private.key)
+        echo "Refusing identity-key filename: $DST_KEY" >&2; exit 2 ;;
     *.key|*.pem) ;;
     *) echo "Refusing key filename outside allowlist: $DST_KEY" >&2; exit 2 ;;
 esac
@@ -139,10 +159,17 @@ for _dst in "$DST_CRT" "$DST_KEY"; do
 done
 
 revalidate_destinations() {
-    [ ! -L "$DST_CRT" ] && [ ! -d "$DST_CRT" ] || { echo "Refusing symlink/directory destination: $DST_CRT" >&2; exit 1; }
-    [ ! -L "$DST_KEY" ] && [ ! -d "$DST_KEY" ] || { echo "Refusing symlink/directory destination: $DST_KEY" >&2; exit 1; }
     validate_secure_dir "dst_crt_path" "$CRT_DIR"
     validate_secure_dir "dst_key_path" "$KEY_DIR"
+    for _rvd in "$DST_CRT" "$DST_KEY"; do
+        if [ -e "$_rvd" ] || [ -L "$_rvd" ]; then
+            _rvd_st=$(stat -c '%F:%u' "$_rvd" 2>/dev/null || true)
+            [ "$_rvd_st" = "regular file:0" ] || {
+                echo "Refusing symlink/directory/non-root destination: $_rvd" >&2
+                exit 1
+            }
+        fi
+    done
 }
 
 command -v openssl >/dev/null 2>&1 || { echo "Missing required command: openssl" >&2; exit 1; }
@@ -157,6 +184,8 @@ normalize_cert_pem() {
     BEGIN { in_block = 0; blocks = 0; body = 0; failed = 0 }
     {
         line = $0
+        sub(/\r$/, "", line)
+        if (line == "") { next }
         if (line == "-----BEGIN CERTIFICATE-----") {
             if (in_block) {
                 print "Nested PEM certificate block at line " NR > "/dev/stderr"
@@ -212,6 +241,8 @@ normalize_private_key_pem() {
     BEGIN { in_block = 0; blocks = 0; body = 0; failed = 0; label = ""; out = "" }
     {
         line = $0
+        sub(/\r$/, "", line)
+        if (line == "") { next }
         if (!in_block) {
             if (line ~ /^-----BEGIN ((RSA |EC |DSA )?PRIVATE KEY)-----$/) {
                 label = line
@@ -245,7 +276,7 @@ normalize_private_key_pem() {
             out = ""
             next
         }
-        if (line == "" || line !~ /^[A-Za-z0-9+\/]+=*$/) {
+        if (line !~ /^[A-Za-z0-9+\/]+=*$/) {
             print "Invalid PEM private key body at line " NR > "/dev/stderr"
             failed = 1
             exit 1
@@ -266,15 +297,19 @@ normalize_private_key_pem() {
     }' "$_nkp_in" > "$_nkp_out"
 }
 
-SAFE_SVC=$(printf '%s' "$SERVICE" | tr -c 'A-Za-z0-9._-' '_')
+if command -v sha256sum >/dev/null 2>&1; then
+    LOCK_KEY=$(printf '%s|%s' "$DST_CRT" "$DST_KEY" | sha256sum | awk '{print substr($1,1,16)}')
+else
+    LOCK_KEY=$(printf '%s|%s' "$DST_CRT" "$DST_KEY" | cksum | awk '{print $1}')
+fi
 HAS_LOCK=0
 if command -v flock >/dev/null 2>&1; then
-    exec 8>"/run/derp-cert-${SAFE_SVC}.lock"
+    exec 8>"/run/derp-cert-${LOCK_KEY}.lock"
     _w=0
     while ! flock -n 8; do
         _w=$((_w + 1))
         if [ "$_w" -ge 120 ]; then
-            echo "Timed out waiting for lock /run/derp-cert-${SAFE_SVC}.lock" >&2
+            echo "Timed out waiting for lock /run/derp-cert-${LOCK_KEY}.lock" >&2
             exit 1
         fi
         sleep 1
@@ -300,7 +335,11 @@ chmod 0700 "$STAGE_DIR"
 
 TAR_GZ="$STAGE_DIR/cert.tgz"
 head -c 131073 > "$TAR_GZ"
-RAW_BYTES=$(wc -c < "$TAR_GZ" | tr -d ' ')
+RAW_BYTES=$(wc -c < "$TAR_GZ" 2>/dev/null || true)
+RAW_BYTES=$(printf '%s' "$RAW_BYTES" | tr -d ' ' 2>/dev/null || true)
+case "$RAW_BYTES" in
+    ''|*[!0-9]*) echo "Cannot determine certificate archive size" >&2; exit 1 ;;
+esac
 if [ "$RAW_BYTES" -eq 0 ] || [ "$RAW_BYTES" -gt 131072 ]; then
     echo "Certificate archive payload empty or exceeds 131072 byte limit (${RAW_BYTES}B)" >&2
     exit 1
@@ -308,7 +347,11 @@ fi
 
 TAR_FILE="$STAGE_DIR/cert.tar"
 gzip -dc "$TAR_GZ" | head -c 524289 > "$TAR_FILE"
-TAR_BYTES=$(wc -c < "$TAR_FILE" | tr -d ' ')
+TAR_BYTES=$(wc -c < "$TAR_FILE" 2>/dev/null || true)
+TAR_BYTES=$(printf '%s' "$TAR_BYTES" | tr -d ' ' 2>/dev/null || true)
+case "$TAR_BYTES" in
+    ''|*[!0-9]*) echo "Cannot determine decompressed archive size" >&2; exit 1 ;;
+esac
 if [ "$TAR_BYTES" -eq 0 ] || [ "$TAR_BYTES" -gt 524288 ]; then
     echo "Decompressed certificate archive empty or exceeds 524288 byte limit (${TAR_BYTES}B)" >&2
     exit 1
@@ -467,7 +510,11 @@ for _f in fullchain.pem privkey.pem SHA256SUMS; do
         echo "Missing or invalid unpacked file: $_f" >&2
         exit 1
     }
-    _fbytes=$(wc -c < "$STAGE_DIR/unpack/$_f" | tr -d ' ')
+    _fbytes=$(wc -c < "$STAGE_DIR/unpack/$_f" 2>/dev/null || true)
+    _fbytes=$(printf '%s' "$_fbytes" | tr -d ' ' 2>/dev/null || true)
+    case "$_fbytes" in
+        ''|*[!0-9]*) echo "Cannot determine size of unpacked artifact: $_f" >&2; exit 1 ;;
+    esac
     if [ "$_fbytes" -eq 0 ] || [ "$_fbytes" -gt 524288 ]; then
         echo "Unpacked certificate artifact $_f exceeds 524288 byte limit (${_fbytes}B)" >&2
         exit 1
@@ -481,7 +528,9 @@ done
 _rc=0
 LC_ALL=C grep -Eqv '^[0-9a-f]{64}  (fullchain\.pem|privkey\.pem)$' "$STAGE_DIR/unpack/SHA256SUMS" || _rc=$?
 [ "$_rc" -eq 1 ] || { echo "Malformed SHA256SUMS entry in certificate archive" >&2; exit 1; }
-[ "$(wc -l < "$STAGE_DIR/unpack/SHA256SUMS" | tr -d ' ')" -eq 2 ] || {
+_SUMS_LINES=$(wc -l < "$STAGE_DIR/unpack/SHA256SUMS" 2>/dev/null || true)
+_SUMS_LINES=$(printf '%s' "$_SUMS_LINES" | tr -d ' ' 2>/dev/null || true)
+[ "$_SUMS_LINES" = "2" ] || {
     echo "Unexpected SHA256SUMS line count" >&2
     exit 1
 }
@@ -530,15 +579,30 @@ openssl x509 -checkend 0 -noout -in "$NORM_CRT" >/dev/null 2>&1 || {
     echo "Certificate failed X.509 validation or is already expired" >&2
     exit 1
 }
-CERT_PUB=$(openssl x509 -noout -pubkey -in "$NORM_CRT" 2>/dev/null || true)
-KEY_PUB=$(openssl pkey -pubout -in "$NORM_KEY" 2>/dev/null || true)
+
+CANON_CRT="$STAGE_DIR/fullchain.canon.pem"
+CANON_KEY="$STAGE_DIR/privkey.canon.pem"
+openssl x509 -in "$NORM_CRT" -outform PEM -out "$CANON_CRT" >/dev/null 2>&1 || {
+    echo "Certificate canonicalization failed" >&2
+    exit 1
+}
+openssl pkey -in "$NORM_KEY" -outform PEM -out "$CANON_KEY" >/dev/null 2>&1 || {
+    echo "Private key canonicalization failed" >&2
+    exit 1
+}
+[ -s "$CANON_CRT" ] && [ -s "$CANON_KEY" ] || {
+    echo "Canonicalized PEM artifacts are empty" >&2
+    exit 1
+}
+CERT_PUB=$(openssl x509 -noout -pubkey -in "$CANON_CRT" 2>/dev/null || true)
+KEY_PUB=$(openssl pkey -pubout -in "$CANON_KEY" 2>/dev/null || true)
 [ -n "$CERT_PUB" ] && [ -n "$KEY_PUB" ] && [ "$CERT_PUB" = "$KEY_PUB" ] || {
     echo "Certificate public key does not match private key" >&2
     exit 1
 }
 
-NEW_CRT_SHA=$(sha256sum "$NORM_CRT" | awk '{print $1}')
-NEW_KEY_SHA=$(sha256sum "$NORM_KEY" | awk '{print $1}')
+NEW_CRT_SHA=$(sha256sum "$CANON_CRT" | awk '{print $1}')
+NEW_KEY_SHA=$(sha256sum "$CANON_KEY" | awk '{print $1}')
 
 SVC_ACTIVE=0
 case "$INIT_SYS" in
@@ -552,8 +616,8 @@ if [ "$SVC_ACTIVE" -eq 1 ] && [ -f "$DST_CRT" ] && [ -f "$DST_KEY" ]; then
     OLD_CRT_SHA=$(sha256sum "$DST_CRT" | awk '{print $1}')
     OLD_KEY_SHA=$(sha256sum "$DST_KEY" | awk '{print $1}')
     if [ "$OLD_CRT_SHA" = "$NEW_CRT_SHA" ] && [ "$OLD_KEY_SHA" = "$NEW_KEY_SHA" ] \
-        && dest_stat_is "$DST_CRT" "0:1:644" \
-        && dest_stat_is "$DST_KEY" "0:1:600"; then
+        && dest_stat_is "$DST_CRT" "0:0:1:644" \
+        && dest_stat_is "$DST_KEY" "0:0:1:600"; then
         printf 'UNCHANGED\n'
         exit 0
     fi
@@ -562,14 +626,14 @@ fi
 revalidate_destinations
 TMP_CRT=$(mktemp "${CRT_DIR}/.$(basename "$DST_CRT").tmp.XXXXXX")
 TMP_KEY=$(mktemp "${KEY_DIR}/.$(basename "$DST_KEY").tmp.XXXXXX")
-cp "$NORM_CRT" "$TMP_CRT"
-cp "$NORM_KEY" "$TMP_KEY"
+cp "$CANON_CRT" "$TMP_CRT"
+cp "$CANON_KEY" "$TMP_KEY"
 chown 0:0 "$TMP_CRT" "$TMP_KEY"
 chmod 0644 "$TMP_CRT"
 chmod 0600 "$TMP_KEY"
 revalidate_destinations
-dest_stat_is "$TMP_CRT" "0:1:644" || { echo "Temp cert file ownership/mode/nlink check failed: $TMP_CRT" >&2; exit 1; }
-dest_stat_is "$TMP_KEY" "0:1:600" || { echo "Temp key file ownership/mode/nlink check failed: $TMP_KEY" >&2; exit 1; }
+dest_stat_is "$TMP_CRT" "0:0:1:644" || { echo "Temp cert file ownership/mode/nlink check failed: $TMP_CRT" >&2; exit 1; }
+dest_stat_is "$TMP_KEY" "0:0:1:600" || { echo "Temp key file ownership/mode/nlink check failed: $TMP_KEY" >&2; exit 1; }
 mv -f "$TMP_KEY" "$DST_KEY"
 TMP_KEY=""
 mv -f "$TMP_CRT" "$DST_CRT"
