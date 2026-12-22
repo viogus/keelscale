@@ -587,12 +587,12 @@ pub(super) async fn up_pump(
         // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
         // TUN uplink: packets still forward.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if let Some(outbound_track) = outbound_track.as_ref() {
-            if let Ok(mut track) = outbound_track.lock() {
-                let now = std::time::Instant::now();
-                for pkt in outbound.iter() {
-                    track.record(pkt.as_ref(), now);
-                }
+        if let Some(outbound_track) = outbound_track.as_ref()
+            && let Ok(mut track) = outbound_track.lock()
+        {
+            let now = std::time::Instant::now();
+            for pkt in outbound.iter() {
+                track.record(pkt.as_ref(), now);
             }
         }
         up.send(core::mem::take(outbound)).is_ok()
