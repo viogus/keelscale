@@ -547,11 +547,12 @@ fn resolve_region_skips_region_without_live_transport() {
         None,
         "a home region with no live transport must not be returned"
     );
-    // Even an observed route is gated on liveness (a region whose task died/not-yet-spawned).
+    // A stale observed route (region no longer live) must not mask a live home fallback:
+    // observed is filtered for liveness first, then home (`[3B-9]`).
     assert_eq!(
         resolve_region_for_peer(Some(rid(7)), Some(rid(19)), |r| r == rid(19)),
-        None,
-        "an observed region without a live transport is skipped even if home is live-but-not-chosen"
+        Some(rid(19)),
+        "a stale observed region must fall back to the live home region instead of masking it"
     );
     // The observed route is returned when it is the live one.
     assert_eq!(
@@ -570,18 +571,18 @@ fn relay_codes_for_peers_maps_peer_to_region_code() {
 
     let p_observed = PeerId(1); // has an observed route to a live, coded region
     let p_home = PeerId(2); // falls back to the home region
-    let p_dead_region = PeerId(3); // observes a region whose transport isn't live → omitted
+    let p_stale_observed = PeerId(3); // observes a dead region, falls back to live home (`[3B-9]`)
     let p_no_code = PeerId(4); // resolves a live region, but that region has no code → omitted
 
     let home = Some(rid(50)); // the home region (coded "home")
     let observed = |id: PeerId| match id {
         id if id == p_observed => Some(rid(7)),
-        id if id == p_dead_region => Some(rid(8)), // region 8 is NOT live (see `live`)
+        id if id == p_stale_observed => Some(rid(8)), // region 8 is NOT live (see `live`)
         id if id == p_no_code => Some(rid(99)),
         _ => None,
     };
-    // Regions 7, 50, 99 are live; region 8 is NOT (so p_dead_region's observed route is skipped,
-    // and with no home fallback distinct from it, it resolves to nothing). Only 7 and 50 have codes.
+    // Regions 7, 50, 99 are live; region 8 is NOT: its stale observed route is filtered out and
+    // the live home region takes over for p_stale_observed. Only 7 and 50 have codes.
     let live = |r: RegionId| r == rid(7) || r == rid(50) || r == rid(99);
     let code = |r: RegionId| match r {
         r if r == rid(7) => Some("nyc".to_string()),
@@ -590,7 +591,7 @@ fn relay_codes_for_peers_maps_peer_to_region_code() {
     };
 
     let got = relay_codes_for_peers(
-        &[p_observed, p_home, p_dead_region, p_no_code],
+        &[p_observed, p_home, p_stale_observed, p_no_code],
         observed,
         home,
         live,
@@ -603,15 +604,16 @@ fn relay_codes_for_peers_maps_peer_to_region_code() {
         Some("home"),
         "a peer with no observed route falls back to the home region's code"
     );
-    assert!(
-        !got.contains_key(&p_dead_region),
-        "an observed region with no live transport → omitted"
+    assert_eq!(
+        got.get(&p_stale_observed).map(String::as_str),
+        Some("home"),
+        "a stale observed region falls back to the live home region's code"
     );
     assert!(
         !got.contains_key(&p_no_code),
         "region without a code → omitted"
     );
-    assert_eq!(got.len(), 2);
+    assert_eq!(got.len(), 3);
 }
 
 /// Observed routes are pruned to the live peer set: a peer that left the netmap must not keep
@@ -763,4 +765,26 @@ fn derp_non_home_backoff_caps_at_30s() {
     let d = probe.next_delay_capped(DERP_NON_HOME_BACKOFF_MAX, &mut rng);
     assert!(d >= DERP_NON_HOME_BACKOFF_MAX.mul_f64(0.5));
     assert!(d <= DERP_NON_HOME_BACKOFF_MAX.mul_f64(1.5));
+}
+
+/// `[3B-9]`: when a DERPMap update removes the region an observed route points at, the stale
+/// observed entry must not shadow the home fallback — the resolver filters observed for liveness
+/// first and only then falls back to home.
+#[test]
+fn post_644bda6_stale_observed_region_falls_back_to_live_home() {
+    // Observed region 7 is gone from the map (not live); home 19 is live → home wins.
+    assert_eq!(
+        resolve_region_for_peer(Some(rid(7)), Some(rid(19)), |r| r == rid(19)),
+        Some(rid(19))
+    );
+    // Both dead → nothing to offer.
+    assert_eq!(
+        resolve_region_for_peer(Some(rid(7)), Some(rid(19)), |_| false),
+        None
+    );
+    // Observed still live → observed wins as before.
+    assert_eq!(
+        resolve_region_for_peer(Some(rid(7)), Some(rid(19)), |r| r == rid(7)),
+        Some(rid(7))
+    );
 }

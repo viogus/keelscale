@@ -2107,6 +2107,17 @@ impl Message<Arc<PeerState>> for DirectManager {
             self.peer_db_gen.fetch_add(1, Ordering::Release);
             previous
         };
+        if let Some(ref sock) = self.sock {
+            // Revalidate DERP relay sessions against the freshly swapped netmap, before the
+            // awaited reconcile to the sock: the revalidation must never observe a generation
+            // that lags the one the sock is about to converge to (`[3B-9]`).
+            relay_driver::revalidate_relay_server_sessions(
+                sock,
+                &self.peer_db,
+                &self.self_node,
+                &self.cap_grants_rx,
+            );
+        }
         if live_self && let Some(sock) = self.sock.as_ref() {
             reconcile_peer_db_to_sock(sock, msg.silent_disco, previous.as_deref(), &msg.peers)
                 .await;
@@ -2118,14 +2129,6 @@ impl Message<Arc<PeerState>> for DirectManager {
                 !n.expired && !n.unsigned_peer_api_only && msg.peers.is_tunnel_peer_owner(peer)
             })
         });
-        if let Some(ref sock) = self.sock {
-            relay_driver::revalidate_relay_server_sessions(
-                sock,
-                &self.peer_db,
-                &self.self_node,
-                &self.cap_grants_rx,
-            );
-        }
         // The first peer is a reason to (re)establish the port mapping now.
         #[cfg(feature = "portmapper")]
         if live_self

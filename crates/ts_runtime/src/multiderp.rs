@@ -812,7 +812,12 @@ fn resolve_region_for_peer(
     home: Option<RegionId>,
     region_is_live: impl Fn(RegionId) -> bool,
 ) -> Option<RegionId> {
-    observed.or(home).filter(|r| region_is_live(*r))
+    // A stale `observed` route (e.g. recorded on a region a later DERPMap removed) must not mask
+    // the `home` fallback: filter observed for liveness first, and only then fall back to home
+    // (`[3B-9]`).
+    observed
+        .filter(|r| region_is_live(*r))
+        .or_else(|| home.filter(|r| region_is_live(*r)))
 }
 
 /// Resolve each peer to the DERP region **code** it relays through, composing
@@ -847,6 +852,11 @@ fn record_observed_route_checked(
     peer: PeerId,
     region: RegionId,
 ) -> bool {
+    // Read fast-path: a steady stream of frames on an already-recorded region must not churn the
+    // write lock (`[3A-9]`). Re-check under the write lock to keep the change detection race-free.
+    if poisoned_read(routes).get(&peer) == Some(&region) {
+        return false;
+    }
     let mut routes = poisoned_write(routes);
     if routes.get(&peer) == Some(&region) {
         return false;
