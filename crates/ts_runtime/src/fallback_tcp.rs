@@ -35,7 +35,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex, Weak,
@@ -84,6 +84,46 @@ fn fallback_src_bucket(ip: Ipv4Addr) -> Ipv4Addr {
     } else {
         Ipv4Addr::new(o[0], o[1], o[2], 0)
     }
+}
+
+/// Per-source bucket for in-flight flow accounting. Mirrors
+/// `ts_netstack_smoltcp::netcore::socket_impl::tcp::listener::tcp_backlog_src_bucket`:
+/// Tailscale ULA `/128`, other IPv6 `/64`, CGNAT `/32`, other IPv4 `/24`.
+fn fallback_src_bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => fallback_src_bucket(v4).into(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                IpAddr::V6(v6)
+            } else {
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+fn port_unvalidated(accepted_flows: &std::sync::atomic::AtomicU64) -> bool {
+    accepted_flows.load(Ordering::Acquire) == 0
+}
+
+/// Choose the oldest unvalidated port from the source bucket holding the most unvalidated ports.
+fn select_unvalidated_victim(
+    entries: impl IntoIterator<Item = (u16, Ipv4Addr, Instant)>,
+) -> Option<u16> {
+    let entries: Vec<(u16, Ipv4Addr, Instant)> = entries.into_iter().collect();
+    let mut counts: HashMap<Ipv4Addr, usize> = HashMap::new();
+    for (_, owner, _) in &entries {
+        *counts.entry(*owner).or_insert(0) += 1;
+    }
+    let (&victim_bucket, _) = counts
+        .iter()
+        .max_by_key(|(bucket, count)| (**count, core::cmp::Reverse(**bucket)))?;
+    entries
+        .into_iter()
+        .filter(|(_, owner, _)| *owner == victim_bucket)
+        .min_by_key(|(port, _, last)| (*last, *port))
+        .map(|(port, _, _)| port)
 }
 
 /// Max concurrent in-flight handled flows per fallback port listener. Bounds the per-flow spawn
@@ -255,8 +295,7 @@ async fn run_observer(
         let g = arc.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&g.global_inflight)
     };
-    let per_src_inflight: Arc<Mutex<HashMap<Ipv4Addr, usize>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let per_src_inflight: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<Ipv4Addr, usize> = HashMap::new();
@@ -284,18 +323,33 @@ async fn run_observer(
                     tracing::warn!(%port, %src_ip, "fallback-tcp: per-source port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
                 }
-                let (unval_total, unval_src) = ports.values().fold((0usize, 0usize), |(tot, src), e| {
-                    if e.last_accepted_flows == 0 {
-                        (tot + 1, src + usize::from(e.owner_src == src_bucket))
-                    } else {
-                        (tot, src)
-                    }
-                });
-                if unval_total >= MAX_UNVALIDATED_PORTS
-                    || unval_src >= MAX_UNVALIDATED_PORTS_PER_SRC
-                {
-                    tracing::warn!(%port, %src_ip, unval_total, unval_src, "fallback-tcp: unvalidated port cap reached");
+                let unval_entries: Vec<(u16, Ipv4Addr, Instant)> = ports
+                    .iter()
+                    .filter(|(_, e)| port_unvalidated(&e.accepted_flows))
+                    .map(|(&port, e)| (port, e.owner_src, e.last))
+                    .collect();
+                let unval_total = unval_entries.len();
+                let unval_src = unval_entries
+                    .iter()
+                    .filter(|(_, owner, _)| *owner == src_bucket)
+                    .count();
+                if unval_src >= MAX_UNVALIDATED_PORTS_PER_SRC {
+                    tracing::warn!(%port, %src_ip, unval_total, unval_src, "fallback-tcp: per-source unvalidated port cap reached");
                     continue;
+                }
+                if unval_total >= MAX_UNVALIDATED_PORTS {
+                    let Some(victim) = select_unvalidated_victim(unval_entries) else {
+                        continue;
+                    };
+                    if let Some(removed) = ports.remove(&victim) {
+                        if let Some(cnt) = src_counts.get_mut(&removed.owner_src) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                src_counts.remove(&removed.owner_src);
+                            }
+                        }
+                        tracing::debug!(%victim, "fallback-tcp: evicted oldest unvalidated port");
+                    }
                 }
                 // Cold path only: skip ports an explicit listener already owns so a fallback
                 // listener never competes with a real one. Read-only registry query.
@@ -308,7 +362,7 @@ async fn run_observer(
                     }
                 }
                 let (unval_total2, unval_src2) = ports.values().fold((0usize, 0usize), |(tot, src), e| {
-                    if e.last_accepted_flows == 0 {
+                    if port_unvalidated(&e.accepted_flows) {
                         (tot + 1, src + usize::from(e.owner_src == src_bucket))
                     } else {
                         (tot, src)
@@ -390,7 +444,7 @@ async fn run_observer(
                         e.last = now;
                         return true;
                     }
-                    let idle_limit = if e.last_accepted_flows == 0 {
+                    let idle_limit = if cur_acc == 0 {
                         UNVALIDATED_PORT_IDLE
                     } else {
                         PORT_IDLE
@@ -420,13 +474,13 @@ async fn run_port(
     port: u16,
     inner: Arc<Mutex<Inner>>,
     global_inflight: Arc<Semaphore>,
-    per_src_inflight: Arc<Mutex<HashMap<Ipv4Addr, usize>>>,
+    per_src_inflight: Arc<Mutex<HashMap<IpAddr, usize>>>,
     live_flows: Arc<AtomicUsize>,
     accepted_flows: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(), netstack::netcore::Error> {
     struct SrcInflightGuard {
-        map: Arc<Mutex<HashMap<Ipv4Addr, usize>>>,
-        bucket: Ipv4Addr,
+        map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+        bucket: IpAddr,
     }
     impl Drop for SrcInflightGuard {
         fn drop(&mut self) {
@@ -465,10 +519,7 @@ async fn run_port(
             );
             continue;
         };
-        let src_bucket = match overlay.remote_addr().ip().to_canonical() {
-            core::net::IpAddr::V4(v4) => fallback_src_bucket(v4),
-            core::net::IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
-        };
+        let src_bucket = fallback_src_bucket_ip(overlay.remote_addr().ip());
         let src_guard = {
             let mut m = per_src_inflight.lock().unwrap_or_else(|e| e.into_inner());
             let cnt = m.entry(src_bucket).or_insert(0);
@@ -549,7 +600,7 @@ fn dispatch(handlers: &[Handler], src: SocketAddr, dst: SocketAddr) -> Option<Fa
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
 fn syn_src_and_dst_port(packet: &[u8]) -> Option<(Ipv4Addr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
+    if ip.frag_offset() != 0 || ip.more_frags() || ip.next_header() != IpProtocol::Tcp {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
@@ -688,5 +739,68 @@ mod tests {
             }),
         ];
         assert!(dispatch(&handlers, addr(1), addr(8443)).is_some());
+    }
+
+    #[test]
+    fn post_644bda6_fallback_tcp_ipv6_source_buckets() {
+        let ula: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        assert_eq!(fallback_src_bucket_ip(ula), ula);
+        assert_ne!(
+            fallback_src_bucket_ip(ula),
+            fallback_src_bucket_ip("fd7a:115c:a1e0::2".parse().unwrap())
+        );
+        let v6a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6b: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        assert_eq!(fallback_src_bucket_ip(v6a), fallback_src_bucket_ip(v6b));
+        assert_eq!(
+            fallback_src_bucket_ip(v6a),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+        let cgnat_1: IpAddr = "100.64.0.1".parse().unwrap();
+        let cgnat_2: IpAddr = "100.64.0.2".parse().unwrap();
+        assert_ne!(
+            fallback_src_bucket_ip(cgnat_1),
+            fallback_src_bucket_ip(cgnat_2)
+        );
+        assert_eq!(
+            fallback_src_bucket_ip("198.51.100.1".parse().unwrap()),
+            "198.51.100.0".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            fallback_src_bucket_ip("198.51.100.200".parse().unwrap()),
+            "198.51.100.0".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn post_644bda6_fallback_tcp_unvalidated_eviction_and_live_count() {
+        let now = Instant::now();
+        let a: Ipv4Addr = "198.51.100.0".parse().unwrap();
+        let b: Ipv4Addr = "203.0.113.0".parse().unwrap();
+        // Bucket B holds three unvalidated ports and A holds one (older). The victim must come
+        // from B (most unvalidated), choosing B's oldest entry.
+        let victim = select_unvalidated_victim([
+            (1000, a, now - Duration::from_secs(100)),
+            (2000, b, now - Duration::from_secs(30)),
+            (2001, b, now - Duration::from_secs(5)),
+            (2002, b, now - Duration::from_secs(10)),
+        ]);
+        assert_eq!(victim, Some(2000));
+
+        let accepted = std::sync::atomic::AtomicU64::new(0);
+        assert!(port_unvalidated(&accepted));
+        accepted.store(1, Ordering::Release);
+        assert!(!port_unvalidated(&accepted));
+    }
+
+    #[test]
+    fn post_644bda6_fallback_tcp_more_fragments_rejected() {
+        let payload = tcp_segment(8443, true, false);
+        let mut pkt = ipv4(IpProtocol::Tcp, &payload);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+            ip.set_more_frags(true);
+        }
+        assert_eq!(syn_dst_port(&pkt), None);
     }
 }

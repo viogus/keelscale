@@ -1345,9 +1345,15 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // the lazily-started DNS-over-TCP service netstack on first quad-100 TCP/53 packet).
         let dns_channel = self.channel.clone();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let peerapi_self_v6 = self.self_node.as_ref().and_then(|node| {
+            let v6 = node.tailnet_address.ipv6.addr();
+            (!v6.is_unspecified()).then_some(v6)
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let peerapi_in_datapath = self.env.peerapi_port.map(|port| {
             (
                 port,
+                peerapi_self_v6,
                 up.clone(),
                 self_v4_rx.clone(),
                 self.dns_view.subscribe(),
@@ -1377,6 +1383,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             let mut peerapi_tasks: JoinSet<()> = JoinSet::new();
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let mut peerapi_tx: Option<netstack::WakingPipeSender> = None;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let mut peerapi_datapath = PeerApiDatapathTable::new();
             const MAX_DOWN_COALESCED_PKTS: usize = 128;
             const IDLE_TRIM_AFTER: std::time::Duration = ts_packet::pool::POOL_IDLE_TRIM;
             let mut idle_wait: Option<std::time::Duration> = None;
@@ -1420,6 +1428,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 if let Some((
                     port,
+                    self_v6,
                     ref up_for_peerapi,
                     ref self_v4_rx,
                     ref view_rx,
@@ -1432,42 +1441,48 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 )) = peerapi_in_datapath
                 {
                     let allowed = self_v4_rx.borrow().clone();
+                    let now = std::time::Instant::now();
                     let mut to_tun = Vec::with_capacity(bufs.len());
                     for pkt in bufs {
-                        if is_ipv4_tun_peerapi_tcp(pkt.as_ref(), &allowed, port) {
-                            let tx = match &peerapi_tx {
-                                Some(tx) => tx,
-                                None => {
-                                    let (up_tx, mut down_rx) = spawn_tun_peerapi_netstack(
-                                        &mut peerapi_tasks,
-                                        mtu,
-                                        port,
-                                        self_v4_rx.clone(),
-                                        view_rx.clone(),
-                                        filter_rx.clone(),
-                                        fwd_ch.clone(),
-                                        fwd_exit,
-                                        host_res,
-                                        exit_proxy.clone(),
-                                    )
-                                    .await;
-                                    let up_reply = up_for_peerapi.clone();
-                                    peerapi_tasks.spawn(async move {
-                                        while let Some(buf) = down_rx.recv_async().await {
-                                            if up_reply
-                                                .send(vec![ts_packet::PacketMut::from(&buf[..])])
-                                                .is_err()
-                                            {
-                                                break;
+                        match peerapi_datapath.classify(pkt.as_ref(), &allowed, self_v6, port, now)
+                        {
+                            PeerApiDatapathAction::Pass => to_tun.push(pkt),
+                            PeerApiDatapathAction::Drop => {}
+                            PeerApiDatapathAction::Divert => {
+                                let tx = match &peerapi_tx {
+                                    Some(tx) => tx,
+                                    None => {
+                                        let (up_tx, mut down_rx) = spawn_tun_peerapi_netstack(
+                                            &mut peerapi_tasks,
+                                            mtu,
+                                            port,
+                                            self_v4_rx.clone(),
+                                            view_rx.clone(),
+                                            filter_rx.clone(),
+                                            fwd_ch.clone(),
+                                            fwd_exit,
+                                            host_res,
+                                            exit_proxy.clone(),
+                                        )
+                                        .await;
+                                        let up_reply = up_for_peerapi.clone();
+                                        peerapi_tasks.spawn(async move {
+                                            while let Some(buf) = down_rx.recv_async().await {
+                                                if up_reply
+                                                    .send(vec![ts_packet::PacketMut::from(
+                                                        &buf[..],
+                                                    )])
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
                                             }
-                                        }
-                                    });
-                                    peerapi_tx.insert(up_tx)
-                                }
-                            };
-                            let _ = tx.try_send(pkt.as_ref());
-                        } else {
-                            to_tun.push(pkt);
+                                        });
+                                        peerapi_tx.insert(up_tx)
+                                    }
+                                };
+                                let _ = tx.try_send(pkt.as_ref());
+                            }
                         }
                     }
                     bufs = to_tun;

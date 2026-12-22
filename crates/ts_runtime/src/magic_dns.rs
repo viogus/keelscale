@@ -1533,6 +1533,8 @@ fn is_safe_exit_recursive_ip_v4(view: &DnsView, ip: Ipv4Addr) -> bool {
         && !ip.is_unspecified()
         && !ip.is_broadcast()
         && !ip.is_multicast()
+        && !ts_control::is_reserved_infra_ip(IpAddr::V4(ip))
+        && !(is_tailnet_cgnat(ip) && !view.is_overlay_routed_v4(ip, true))
         && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
         && view
             .self_node

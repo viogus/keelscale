@@ -1787,18 +1787,10 @@ impl Actor for DirectManager {
                         if !db_ref.is_tunnel_peer_owner(peer_id) {
                             continue;
                         }
-                        if let Some((_, node)) = db_ref.get(&peer_id)
-                            && let Some(dk) = node.disco_key
-                        {
+                        let primary = db_ref.get(&peer_id).and_then(|(_, node)| node.disco_key);
+                        if let Some(dk) = primary.or_else(|| db_ref.inactive_disco_key(peer_id)) {
                             hook_sock.confirm_authenticated_udp_rx(
                                 &dk,
-                                confirmed_src,
-                                confirmed_local_ip,
-                            );
-                        }
-                        if let Some(inact) = db_ref.inactive_disco_key(peer_id) {
-                            hook_sock.confirm_authenticated_udp_rx(
-                                &inact,
                                 confirmed_src,
                                 confirmed_local_ip,
                             );
@@ -2107,8 +2099,15 @@ impl Message<Arc<PeerState>> for DirectManager {
             return;
         }
         let live_self = self.live_self_node_seen.load(Ordering::Acquire);
+        let had_peers = stun_probe_should_run(&self.peer_db);
+        let previous = {
+            let mut db = poisoned_write(&self.peer_db);
+            let previous = db.clone();
+            *db = Some(msg.peers.clone());
+            self.peer_db_gen.fetch_add(1, Ordering::Release);
+            previous
+        };
         if live_self && let Some(sock) = self.sock.as_ref() {
-            let previous = poisoned_read(&self.peer_db).clone();
             reconcile_peer_db_to_sock(sock, msg.silent_disco, previous.as_deref(), &msg.peers)
                 .await;
         }
@@ -2119,13 +2118,6 @@ impl Message<Arc<PeerState>> for DirectManager {
                 !n.expired && !n.unsigned_peer_api_only && msg.peers.is_tunnel_peer_owner(peer)
             })
         });
-
-        let had_peers = stun_probe_should_run(&self.peer_db);
-        {
-            let mut db = poisoned_write(&self.peer_db);
-            *db = Some(msg.peers.clone());
-            self.peer_db_gen.fetch_add(1, Ordering::Release);
-        }
         if let Some(ref sock) = self.sock {
             relay_driver::revalidate_relay_server_sessions(
                 sock,

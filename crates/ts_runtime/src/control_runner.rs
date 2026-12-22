@@ -1070,7 +1070,58 @@ impl Actor for ControlRunner {
     }
 }
 
+/// Whether a mid-session auth URL should trigger an automatic, circuit-breaker-bounded re-auth
+/// instead of surfacing an interactive [`DeviceState::NeedsLogin`] prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthUrlAction {
+    Ignore,
+    AutoReauth,
+    NeedsLogin,
+}
+
+pub(crate) fn auth_url_action(
+    has_url: bool,
+    can_auto_reauth: bool,
+    already_reauthing: bool,
+    cooldown_active: bool,
+) -> AuthUrlAction {
+    if !has_url || (already_reauthing || cooldown_active) && can_auto_reauth {
+        return AuthUrlAction::Ignore;
+    }
+    if !can_auto_reauth {
+        return AuthUrlAction::NeedsLogin;
+    }
+    AuthUrlAction::AutoReauth
+}
+
+pub(crate) fn can_auto_reauth_state(
+    has_reauth_key: bool,
+    reauth_exhausted: bool,
+    reauth_on_expiry: bool,
+    reauth_attempts: u32,
+) -> bool {
+    has_reauth_key && !reauth_exhausted && reauth_on_expiry && reauth_attempts < MAX_REAUTH_ATTEMPTS
+}
+
+/// A persisted needs-login prompt or an in-flight reauth must not be cleared by the untrusted
+/// clock latch recovery path; keepalive/stream frames cannot steal those states.
+pub(crate) fn untrusted_latch_recovery_state_allowed(state: &crate::DeviceState) -> bool {
+    !matches!(
+        state,
+        crate::DeviceState::NeedsLogin(_) | crate::DeviceState::Reauthenticating
+    )
+}
+
 impl ControlRunner {
+    fn can_auto_reauth(&self) -> bool {
+        can_auto_reauth_state(
+            self.has_reauth_key,
+            self.reauth_exhausted,
+            self.params.config.reauth_on_expiry,
+            self.reauth_attempts,
+        )
+    }
+
     async fn evaluate_self_node_expiry(
         &mut self,
         node: &Node,
@@ -1545,6 +1596,26 @@ async fn revoke_cached_netmap(
     }
 }
 
+/// Drop cached peers and patches carrying finite `node_key_expiry` on a pre-epoch clock.
+pub(crate) fn filter_pre_epoch_peer_expiry(update: &mut StateUpdate) {
+    fn drop_expiry(peers: &mut Vec<Node>, label: &str) {
+        let before = peers.len();
+        peers.retain(|p| p.node_key_expiry.is_none());
+        if peers.len() < before {
+            tracing::warn!(
+                dropped = before - peers.len(),
+                "dropping cached {label} peers with finite key expiry on pre-epoch clock"
+            );
+        }
+    }
+    match update.peer_update.as_mut() {
+        Some(ts_control::PeerUpdate::Full(peers)) => drop_expiry(peers, "full"),
+        Some(ts_control::PeerUpdate::Delta { upsert, .. }) => drop_expiry(upsert, "delta"),
+        None => {}
+    }
+    update.peer_patches.retain(|p| p.node_key_expiry.is_none());
+}
+
 /// Publish the cached netmap (and persisted monotonic `ControlTime` watermark) if valid against
 /// `active_key` and current/persisted time (`Dual 3A H-1`, `RT3 #4`).
 async fn replay_cached_netmap(
@@ -1573,7 +1644,7 @@ async fn replay_cached_netmap(
     let local_now = local_now_utc();
     let check_now = floor.map_or(local_now, |f| f.max(local_now));
     let active_bytes = active_key.to_bytes();
-    let Some(n) = update.node.as_ref() else {
+    let Some(n) = update.node.clone() else {
         tracing::warn!("skipping cached netmap replay without self node");
         return (floor, None);
     };
@@ -1595,31 +1666,9 @@ async fn replay_cached_netmap(
     if pre_epoch {
         // Without a trusted post-epoch clock, never admit cached peers carrying finite key expiry
         // (even when the self node is tagged with `KeyExpiry: null`).
-        match update.peer_update.as_mut() {
-            Some(ts_control::PeerUpdate::Full(peers)) => {
-                let before = peers.len();
-                peers.retain(|p| p.node_key_expiry.is_none());
-                if peers.len() < before {
-                    tracing::warn!(
-                        dropped = before - peers.len(),
-                        "dropping cached peers with finite key expiry on pre-epoch clock"
-                    );
-                }
-            }
-            Some(ts_control::PeerUpdate::Delta { upsert, .. }) => {
-                let before = upsert.len();
-                upsert.retain(|p| p.node_key_expiry.is_none());
-                if upsert.len() < before {
-                    tracing::warn!(
-                        dropped = before - upsert.len(),
-                        "dropping cached delta peers with finite key expiry on pre-epoch clock"
-                    );
-                }
-            }
-            None => {}
-        }
+        filter_pre_epoch_peer_expiry(&mut update);
     }
-    let cached_self = n.clone();
+    let cached_self = n;
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
         _ => 0,
@@ -1781,7 +1830,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                                 && n.node_key_expiry.is_some_and(|exp| {
                                     exp > self.control_clock.now_utc(mono_now, local_now)
                                 })
-                        });
+                        })
+                        && untrusted_latch_recovery_state_allowed(&self.params.state_tx.borrow());
                     if (!in_reauth_or_expired || retry_ready || untrusted_latch_recoverable)
                         && let Some(node) = cached
                         && (control_time_changed
@@ -2002,7 +2052,48 @@ impl Message<ReauthBridgeSignal> for ControlRunner {
                 bridge_reauth_url_to_state(&self.params.state_tx, pending_url.as_ref());
             }
             ReauthBridgeSignal::AuthUrl(url) => {
-                bridge_reauth_url_to_state(&self.params.state_tx, url.as_ref());
+                let already_reauthing = matches!(
+                    &*self.params.state_tx.borrow(),
+                    crate::DeviceState::Reauthenticating
+                );
+                let cooldown_active = self
+                    .reauth_cooldown_until
+                    .is_some_and(|until| Instant::now() < until);
+                match auth_url_action(
+                    url.is_some(),
+                    self.can_auto_reauth(),
+                    already_reauthing,
+                    cooldown_active,
+                ) {
+                    AuthUrlAction::Ignore => {}
+                    AuthUrlAction::NeedsLogin => {
+                        bridge_reauth_url_to_state(&self.params.state_tx, url.as_ref());
+                    }
+                    AuthUrlAction::AutoReauth => {
+                        let step = reauth_circuit_step(
+                            ExpiryAction::Reauthenticate,
+                            false,
+                            self.reauth_attempts,
+                        );
+                        self.reauth_attempts = step.attempts;
+                        let next = match step.next {
+                            ReauthState::Running => crate::DeviceState::Running,
+                            ReauthState::Reauthenticating => crate::DeviceState::Reauthenticating,
+                            ReauthState::Expired => crate::DeviceState::Expired,
+                        };
+                        let changed = self.params.state_tx.send_if_modified(|current| {
+                            let differs = *current != next;
+                            if differs {
+                                *current = next.clone();
+                            }
+                            differs
+                        });
+                        if changed && step.fire_reauth {
+                            tracing::info!("headless auth URL: starting bounded automatic re-auth");
+                            self.client.reauth().await;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2171,70 +2262,6 @@ fn best_recent(
         }
     }
     best
-}
-
-/// Choose the DERP home region id, applying Go's selection hysteresis
-/// (`netcheck.addReportHistoryAndSetPreferredDERP`). Pure so the decision is unit-testable.
-///
-/// `measurements` is the current cycle sorted by latency ascending (so `measurements[0]` is the
-/// raw-current best). `best_recent` is each region's smoothed (5-min-min) latency. Matching Go's
-/// **asymmetric** comparison exactly: the new best candidate is chosen by the *smoothed* `best_recent`
-/// latency (`bestAny`), while the old/home region is compared using its *current-cycle* (raw)
-/// latency (`oldRegionCurLatency`). Smoothing the best damps oscillation of the best region across
-/// the switch boundary that the raw-vs-raw comparison (the prior impl) would still flap on.
-///
-/// Keeps the `current` home region unless the new best is *meaningfully* lower-latency — switching
-/// only when BOTH the current region's raw latency exceeds the smoothed-best by at least
-/// `PREFERRED_DERP_ABSOLUTE_DIFF` (10ms) AND the smoothed-best is at most two-thirds of the current
-/// region's raw latency (a >~33% improvement). On the first selection (`current` is `None`), when the
-/// smoothed-best already IS the current region, or when the current region dropped out of the
-/// measurements, returns the best directly. `None` only if `measurements` is empty.
-#[cfg(test)]
-fn select_home_region(
-    current: Option<ts_derp::RegionId>,
-    measurements: &[ts_netcheck::RegionResult],
-    best_recent: &HashMap<ts_derp::RegionId, Duration>,
-) -> Option<ts_derp::RegionId> {
-    /// Go `netcheck.preferredDERPAbsoluteDiff`.
-    const PREFERRED_DERP_ABSOLUTE_DIFF: Duration = Duration::from_millis(10);
-
-    // The smoothed latency for a region: its `best_recent` if present, else its current sample (a
-    // region seen only this cycle has a 1-sample history, so its min == its current latency anyway).
-    let smoothed = |m: &ts_netcheck::RegionResult| -> Duration {
-        best_recent.get(&m.id).copied().unwrap_or(m.latency)
-    };
-
-    // Pick the best candidate by SMOOTHED latency (Go `bestAny = min over regions of bestRecent`).
-    // `measurements` is sorted by raw latency, but smoothing can reorder, so scan for the smoothed
-    // minimum explicitly rather than trusting `measurements[0]`.
-    let best = measurements.iter().min_by_key(|m| smoothed(m))?;
-    let best_any = smoothed(best);
-
-    let Some(old_id) = current.filter(|id| *id != best.id) else {
-        // First selection, or the smoothed-best already is the current home region.
-        return Some(best.id);
-    };
-
-    // Compare against the old region's CURRENT (raw) latency this cycle, if it is still present —
-    // Go's `oldRegionCurLatency`, deliberately unsmoothed (the asymmetry).
-    match measurements.iter().find(|m| m.id == old_id) {
-        Some(old) => {
-            // Byte-faithful to Go: `oldRegionCurLatency - bestAny < 10ms || bestAny >
-            // oldRegionCurLatency/3*2`. `saturating_sub` matches Go's signed subtraction for the
-            // `< 10ms` test (when `old < best_any` Go is negative → `< 10ms` true; saturating_sub
-            // floors to 0 → also true). The two-thirds rule uses INTEGER `Duration` division
-            // `(old/3)*2` — NOT float `* 2.0/3.0`: Go computes the threshold in integer nanoseconds
-            // (`oldNs/3` truncates), and float arithmetic diverges from it at the exact 2/3 boundary
-            // with whole-millisecond inputs (e.g. old=36ms, best=24ms: Go's `24ms > 24ms` is false →
-            // switch, but float `0.024 > 0.0239999997` is true → keep). `Duration / u32` truncates
-            // nanos exactly like Go and `* u32` is exact, reproducing `oldRegionCurLatency/3*2`.
-            let keep_old = old.latency.saturating_sub(best_any) < PREFERRED_DERP_ABSOLUTE_DIFF
-                || best_any > (old.latency / 3) * 2;
-            Some(if keep_old { old.id } else { best.id })
-        }
-        // The current region is no longer reachable this cycle: take the new best.
-        None => Some(best.id),
-    }
 }
 
 /// Keelscale Phase 1 DERP home selector:

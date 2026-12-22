@@ -613,7 +613,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
 fn syn_src_and_dst_port(packet: &[u8]) -> Option<(core::net::Ipv4Addr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
+    if ip.frag_offset() != 0 || ip.more_frags() || ip.next_header() != IpProtocol::Tcp {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
@@ -633,7 +633,7 @@ fn syn_dst_port(packet: &[u8]) -> Option<u16> {
 /// Parse a raw IPv4 packet and return its source IP and non-zero UDP destination port.
 fn udp_src_and_dst_port(packet: &[u8]) -> Option<(core::net::Ipv4Addr, u16)> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Udp {
+    if ip.frag_offset() != 0 || ip.more_frags() || ip.next_header() != IpProtocol::Udp {
         return None;
     }
     let udp = UdpPacket::new_checked(ip.payload()).ok()?;
@@ -710,6 +710,17 @@ mod tests {
         let udp = ipv4(IpProtocol::Udp, &udp_datagram(443));
         assert_eq!(syn_dst_port(&udp), None);
         assert_eq!(syn_dst_port(&[0u8; 4]), None);
+    }
+
+    #[test]
+    fn post_644bda6_more_fragments_rejected() {
+        let mut syn = ipv4(IpProtocol::Tcp, &tcp_segment(443, true, false));
+        Ipv4Packet::new_unchecked(&mut syn).set_more_frags(true);
+        assert_eq!(syn_dst_port(&syn), None);
+
+        let mut udp = ipv4(IpProtocol::Udp, &udp_datagram(53));
+        Ipv4Packet::new_unchecked(&mut udp).set_more_frags(true);
+        assert_eq!(udp_dst_port(&udp), None);
     }
 
     #[test]

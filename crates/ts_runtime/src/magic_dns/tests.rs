@@ -4400,3 +4400,43 @@ fn post_d4ccb32_empty_bootstrap_doh_does_not_shadow_exit_doh() {
     );
     assert_eq!(recursive_plan(&v, vec![]), RecursivePlan::Doh(exit_doh));
 }
+
+#[test]
+fn post_644bda6_unrouted_cgnat_does_not_shadow_exit_doh() {
+    let exit_doh: SocketAddr = "100.64.0.9:100".parse().unwrap();
+    let mut expired = test_node();
+    expired.expired = true;
+    expired.addresses = vec!["100.64.0.5/32".parse().unwrap()];
+    expired.tailnet_address.ipv4 = "100.64.0.5/32".parse().unwrap();
+    let mut db = PeerDb::default();
+    db.upsert(&expired);
+
+    let mut v = view_with_routes(
+        std::collections::BTreeMap::new(),
+        vec![
+            udp_exit("100.64.0.5:53"),
+            udp_exit("100.115.92.5:53"),
+            udp_exit("100.100.100.100:53"),
+        ],
+        vec![],
+    );
+    v.exit_node_configured = false;
+    v.exit_doh = Some(exit_doh);
+    v.peers = Some(Arc::new(db));
+
+    for ip in [
+        Ipv4Addr::new(100, 64, 0, 5),
+        Ipv4Addr::new(100, 115, 92, 5),
+        Ipv4Addr::new(100, 100, 100, 100),
+    ] {
+        assert!(
+            !is_safe_exit_recursive_ip_v4(&v, ip),
+            "unrouted CGNAT/reserved {ip} must not be a safe exit-recursive target"
+        );
+    }
+    assert_eq!(
+        recursive_plan(&v, vec![]),
+        RecursivePlan::Doh(exit_doh),
+        "filtered unrouted CGNAT must not shadow the exit node DoH endpoint"
+    );
+}

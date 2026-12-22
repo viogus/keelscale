@@ -487,13 +487,13 @@ impl Netstack {
                 if total < backlog {
                     return;
                 }
-                // Balanced phase-aware shedding: shed over-share `half_open_queue` buckets first,
-                // then shed over-share `accept_queue` buckets so an `accept_queue` hog cannot starve
-                // unrelated half-open handshakes; fall back to `half_open_queue` when no source is
-                // over-share (protecting distributed established connections).
+                // Balanced phase-aware shedding: once half-open sockets exceed half the backlog,
+                // unconditionally shed from the largest half-open source bucket (oldest socket
+                // first). Only when half-open sockets are at or below half the backlog may an
+                // `accept_queue` source be shed, using an accept-bucket-only fair share so a
+                // distributed half-open SYN sweep cannot dilute the established-connection share.
                 let mut ho_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
                 let mut acc_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
-                let mut all_buckets: BTreeMap<IpAddr, usize> = BTreeMap::new();
                 let mut src_oldest_ho: BTreeMap<IpAddr, usize> = BTreeMap::new();
                 let mut src_oldest_acc: BTreeMap<IpAddr, usize> = BTreeMap::new();
                 for (idx, &(h, _)) in listener.half_open_queue.iter().enumerate() {
@@ -503,7 +503,6 @@ impl Netstack {
                     {
                         let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
                         *ho_counts.entry(bucket).or_default() += 1;
-                        *all_buckets.entry(bucket).or_default() += 1;
                         src_oldest_ho.entry(bucket).or_insert(idx);
                     }
                 }
@@ -514,38 +513,37 @@ impl Netstack {
                     {
                         let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
                         *acc_counts.entry(bucket).or_default() += 1;
-                        *all_buckets.entry(bucket).or_default() += 1;
                         src_oldest_acc.entry(bucket).or_insert(idx);
                     }
                 }
-                let picked = if ho_len > 0 {
-                    let ho_fair_share = (ho_len / ho_counts.len().max(1)).max(1);
-                    let total_fair_share = (backlog / all_buckets.len().max(1)).max(1);
+                let picked = if ho_len > backlog / 2 {
                     ho_counts
                         .iter()
-                        .filter(|&(_, &cnt)| {
-                            cnt > ho_fair_share
-                                || (ho_counts.len() == 1 && ho_len > backlog / 2 && cnt == ho_len)
+                        .max_by_key(|&(bucket, &cnt)| {
+                            (cnt, core::cmp::Reverse(src_oldest_ho.get(bucket).copied()))
                         })
-                        .max_by_key(|&(_, &cnt)| cnt)
                         .and_then(|(bucket, _)| src_oldest_ho.get(bucket).copied())
                         .map(|idx| (true, idx))
-                        .or_else(|| {
-                            acc_counts
-                                .iter()
-                                .filter(|&(_, &cnt)| cnt > total_fair_share)
-                                .max_by_key(|&(_, &cnt)| cnt)
-                                .and_then(|(bucket, _)| src_oldest_acc.get(bucket).copied())
-                                .map(|idx| (false, idx))
-                        })
                 } else {
-                    let fair_share = (backlog / acc_counts.len().max(1)).max(1);
-                    acc_counts
-                        .iter()
-                        .filter(|&(_, &cnt)| cnt > fair_share)
-                        .max_by_key(|&(_, &cnt)| cnt)
-                        .and_then(|(bucket, _)| src_oldest_acc.get(bucket).copied())
-                        .map(|idx| (false, idx))
+                    let acc_fair_share = (backlog / acc_counts.len().max(1)).max(1);
+                    let mut picked = None;
+                    if ho_len > 0 {
+                        let ho_fair_share = (ho_len / ho_counts.len().max(1)).max(1);
+                        picked = ho_counts
+                            .iter()
+                            .filter(|&(_, &cnt)| cnt > ho_fair_share)
+                            .max_by_key(|&(_, &cnt)| cnt)
+                            .and_then(|(bucket, _)| src_oldest_ho.get(bucket).copied())
+                            .map(|idx| (true, idx));
+                    }
+                    picked.or_else(|| {
+                        acc_counts
+                            .iter()
+                            .filter(|&(_, &cnt)| cnt > acc_fair_share)
+                            .max_by_key(|&(_, &cnt)| cnt)
+                            .and_then(|(bucket, _)| src_oldest_acc.get(bucket).copied())
+                            .map(|idx| (false, idx))
+                    })
                 };
                 (total, picked)
             };
@@ -599,7 +597,6 @@ impl Netstack {
 
             let mut ho_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
             let mut acc_counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
-            let mut all_buckets: BTreeMap<IpAddr, usize> = BTreeMap::new();
             let mut src_oldest_ho: BTreeMap<IpAddr, (u64, ListenerHandle, SocketId)> =
                 BTreeMap::new();
             let mut src_oldest_acc: BTreeMap<IpAddr, (ListenerHandle, SocketId)> = BTreeMap::new();
@@ -611,7 +608,6 @@ impl Netstack {
                     if let Some(ep) = self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint() {
                         let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
                         *ho_counts.entry(bucket).or_default() += 1;
-                        *all_buckets.entry(bucket).or_default() += 1;
                         if src_oldest_ho
                             .get(&bucket)
                             .is_none_or(|&(old_seq, _, _)| seq < old_seq)
@@ -627,23 +623,33 @@ impl Netstack {
                     if let Some(ep) = self.socket_set.get::<tcp::Socket>(h.slot).remote_endpoint() {
                         let bucket = Self::tcp_backlog_src_bucket(ep.addr.into());
                         *acc_counts.entry(bucket).or_default() += 1;
-                        *all_buckets.entry(bucket).or_default() += 1;
                         src_oldest_acc.entry(bucket).or_insert((lh, h));
                     }
                 }
             }
 
+            let ho_forced = ho_total > global_cap / 2;
             let picked: Option<(ListenerHandle, SocketId)> = {
-                let ho_pick = if ho_total > 0 {
+                let ho_pick = if ho_forced {
+                    ho_counts
+                        .iter()
+                        .max_by_key(|&(b, &cnt)| {
+                            let oldest_seq =
+                                src_oldest_ho.get(b).map_or(u64::MAX, |&(seq, _, _)| seq);
+                            (cnt, core::cmp::Reverse(oldest_seq))
+                        })
+                        .map(|(&b, _)| b)
+                        .and_then(|b| src_oldest_ho.get(&b).copied())
+                        .and_then(|(_, lh, h)| {
+                            let l = self.tcp_listeners.get_mut(&lh)?;
+                            let pos = l.half_open_queue.iter().position(|&(sid, _)| sid == h)?;
+                            l.half_open_queue.remove(pos).map(|(sid, _)| (lh, sid))
+                        })
+                } else if ho_total > 0 {
                     let ho_fair_share = (ho_total / ho_counts.len().max(1)).max(1);
                     let over_ho = ho_counts
                         .iter()
-                        .filter(|&(_, &cnt)| {
-                            cnt > ho_fair_share
-                                || (ho_counts.len() == 1
-                                    && ho_total > global_cap / 2
-                                    && cnt == ho_total)
-                        })
+                        .filter(|&(_, &cnt)| cnt > ho_fair_share)
                         .max_by_key(|&(b, &cnt)| {
                             let oldest_seq =
                                 src_oldest_ho.get(b).map_or(u64::MAX, |&(seq, _, _)| seq);
@@ -661,12 +667,15 @@ impl Netstack {
                     None
                 };
                 ho_pick.or_else(|| {
-                    let total_fair_share = (global_cap / all_buckets.len().max(1)).max(1);
+                    if ho_forced {
+                        return None;
+                    }
+                    let acc_fair_share = (global_cap / acc_counts.len().max(1)).max(1);
                     let over_acc = acc_counts
                         .iter()
                         .filter(|&(_, &cnt)| {
-                            cnt > total_fair_share
-                                || (all_buckets.len() == 1 && ho_total == 0 && cnt > 0)
+                            cnt > acc_fair_share
+                                || (acc_counts.len() == 1 && ho_total == 0 && cnt > 0)
                         })
                         .max_by_key(|&(_, &cnt)| cnt)
                         .map(|(&b, _)| b);
@@ -718,12 +727,13 @@ impl Netstack {
                             return;
                         };
                         v
-                    } else if let Some(lh) = self
-                        .tcp_listeners
-                        .iter()
-                        .filter(|(_, l)| l.accept_queue.len() > total_listener_share)
-                        .max_by_key(|(_, l)| l.accept_queue.len())
-                        .map(|(&lh, _)| lh)
+                    } else if !ho_forced
+                        && let Some(lh) = self
+                            .tcp_listeners
+                            .iter()
+                            .filter(|(_, l)| l.accept_queue.len() > total_listener_share)
+                            .max_by_key(|(_, l)| l.accept_queue.len())
+                            .map(|(&lh, _)| lh)
                     {
                         let Some(v) = self
                             .tcp_listeners
@@ -1284,6 +1294,144 @@ mod tests {
         ));
         stack.drain_tcp_closes(stack.next_orphan_sweep);
         assert!(!stack.socket_set.iter().any(|(h, _)| h == handle.slot));
+    }
+
+    #[test]
+    fn post_644bda6_smoltcp_equal_weight_syn_does_not_kill_accept_queue() {
+        fn connect_from(stack: &mut Netstack, remote: core::net::Ipv4Addr) -> SocketId {
+            let mut sock = stack.new_tcp_socket();
+            sock.connect(stack.iface.context(), (remote, 443), (SERVER, 1000))
+                .unwrap();
+            stack.add_socket(sock)
+        }
+
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 6,
+                max_unaccepted_tcp_sockets: 6,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert!(stack.direct_set_ips([SERVER.into()]));
+        let lh = register_listener(&mut stack, 80);
+        let mut half_open = Vec::new();
+        for ip in [
+            core::net::Ipv4Addr::new(198, 51, 100, 1),
+            core::net::Ipv4Addr::new(198, 51, 101, 1),
+            core::net::Ipv4Addr::new(198, 51, 102, 1),
+            core::net::Ipv4Addr::new(198, 51, 103, 1),
+        ] {
+            let h = connect_from(&mut stack, ip);
+            let seq = stack.next_half_open_seq;
+            stack.next_half_open_seq = stack.next_half_open_seq.wrapping_add(1);
+            stack
+                .tcp_listeners
+                .get_mut(&lh)
+                .unwrap()
+                .half_open_queue
+                .push_back((h, seq));
+            half_open.push(h);
+        }
+        let mut accepted = Vec::new();
+        for ip in [
+            core::net::Ipv4Addr::new(203, 0, 113, 20),
+            core::net::Ipv4Addr::new(203, 0, 113, 21),
+        ] {
+            let h = connect_from(&mut stack, ip);
+            stack
+                .tcp_listeners
+                .get_mut(&lh)
+                .unwrap()
+                .accept_queue
+                .push_back(h);
+            accepted.push(h);
+        }
+        assert_eq!(queue_len(&stack, lh), 6);
+
+        stack.enforce_listen_backlog(lh);
+        assert_eq!(queue_len(&stack, lh), 5);
+        assert!(
+            stack.aborted_tcp_reap.contains(&half_open[0]),
+            "forced half-open eviction must pick the oldest socket in the largest bucket"
+        );
+        assert!(
+            accepted.iter().all(|h| stack
+                .tcp_listeners
+                .get(&lh)
+                .unwrap()
+                .accept_queue
+                .contains(h)),
+            "established accept_queue sockets must survive equal-weight SYN spread"
+        );
+
+        let mut stack2 = Netstack::new(
+            Config {
+                tcp_listen_backlog: 32,
+                max_unaccepted_tcp_sockets: 6,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert!(stack2.direct_set_ips([SERVER.into()]));
+        let lh2 = register_listener(&mut stack2, 81);
+        let mut half_open2 = Vec::new();
+        for ip in [
+            core::net::Ipv4Addr::new(198, 51, 110, 1),
+            core::net::Ipv4Addr::new(198, 51, 111, 1),
+            core::net::Ipv4Addr::new(198, 51, 112, 1),
+            core::net::Ipv4Addr::new(198, 51, 113, 1),
+        ] {
+            let mut sock = stack2.new_tcp_socket();
+            sock.connect(stack2.iface.context(), (ip, 443), (SERVER, 1000))
+                .unwrap();
+            let h = stack2.add_socket(sock);
+            let seq = stack2.next_half_open_seq;
+            stack2.next_half_open_seq = stack2.next_half_open_seq.wrapping_add(1);
+            stack2
+                .tcp_listeners
+                .get_mut(&lh2)
+                .unwrap()
+                .half_open_queue
+                .push_back((h, seq));
+            half_open2.push(h);
+        }
+        let mut accepted2 = Vec::new();
+        for ip in [
+            core::net::Ipv4Addr::new(203, 0, 113, 30),
+            core::net::Ipv4Addr::new(203, 0, 113, 31),
+        ] {
+            let mut sock = stack2.new_tcp_socket();
+            sock.connect(stack2.iface.context(), (ip, 443), (SERVER, 1000))
+                .unwrap();
+            let h = stack2.add_socket(sock);
+            stack2
+                .tcp_listeners
+                .get_mut(&lh2)
+                .unwrap()
+                .accept_queue
+                .push_back(h);
+            accepted2.push(h);
+        }
+        stack2.enforce_global_unaccepted_backlog();
+        assert_eq!(half_open2.len(), 4);
+        assert!(
+            half_open2
+                .iter()
+                .any(|h| stack2.aborted_tcp_reap.contains(h)),
+            "global cap over half must force half-open eviction"
+        );
+        assert!(
+            accepted2.iter().all(|h| stack2
+                .tcp_listeners
+                .get(&lh2)
+                .unwrap()
+                .accept_queue
+                .contains(h)),
+            "global forced half-open eviction must preserve accept_queue"
+        );
+        let _ = &half_open;
+        let _ = &accepted;
     }
 
     /// A client RST during the handshake sends smoltcp's half-open socket back to `LISTEN`. It

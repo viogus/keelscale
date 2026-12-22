@@ -1,5 +1,71 @@
 //! Unit tests for ControlRunner.
 
+use std::{collections::HashMap, time::Duration};
+
+#[allow(dead_code)]
+/// Choose the DERP home region id, applying Go's selection hysteresis
+/// (`netcheck.addReportHistoryAndSetPreferredDERP`). Pure so the decision is unit-testable.
+///
+/// `measurements` is the current cycle sorted by latency ascending (so `measurements[0]` is the
+/// raw-current best). `best_recent` is each region's smoothed (5-min-min) latency. Matching Go's
+/// **asymmetric** comparison exactly: the new best candidate is chosen by the *smoothed* `best_recent`
+/// latency (`bestAny`), while the old/home region is compared using its *current-cycle* (raw)
+/// latency (`oldRegionCurLatency`). Smoothing the best damps oscillation of the best region across
+/// the switch boundary that the raw-vs-raw comparison (the prior impl) would still flap on.
+///
+/// Keeps the `current` home region unless the new best is *meaningfully* lower-latency — switching
+/// only when BOTH the current region's raw latency exceeds the smoothed-best by at least
+/// `PREFERRED_DERP_ABSOLUTE_DIFF` (10ms) AND the smoothed-best is at most two-thirds of the current
+/// region's raw latency (a >~33% improvement). On the first selection (`current` is `None`), when the
+/// smoothed-best already IS the current region, or when the current region dropped out of the
+/// measurements, returns the best directly. `None` only if `measurements` is empty.
+fn select_home_region(
+    current: Option<ts_derp::RegionId>,
+    measurements: &[ts_netcheck::RegionResult],
+    best_recent: &HashMap<ts_derp::RegionId, Duration>,
+) -> Option<ts_derp::RegionId> {
+    /// Go `netcheck.preferredDERPAbsoluteDiff`.
+    const PREFERRED_DERP_ABSOLUTE_DIFF: Duration = Duration::from_millis(10);
+
+    // The smoothed latency for a region: its `best_recent` if present, else its current sample (a
+    // region seen only this cycle has a 1-sample history, so its min == its current latency anyway).
+    let smoothed = |m: &ts_netcheck::RegionResult| -> Duration {
+        best_recent.get(&m.id).copied().unwrap_or(m.latency)
+    };
+
+    // Pick the best candidate by SMOOTHED latency (Go `bestAny = min over regions of bestRecent`).
+    // `measurements` is sorted by raw latency, but smoothing can reorder, so scan for the smoothed
+    // minimum explicitly rather than trusting `measurements[0]`.
+    let best = measurements.iter().min_by_key(|m| smoothed(m))?;
+    let best_any = smoothed(best);
+
+    let Some(old_id) = current.filter(|id| *id != best.id) else {
+        // First selection, or the smoothed-best already is the current home region.
+        return Some(best.id);
+    };
+
+    // Compare against the old region's CURRENT (raw) latency this cycle, if it is still present —
+    // Go's `oldRegionCurLatency`, deliberately unsmoothed (the asymmetry).
+    match measurements.iter().find(|m| m.id == old_id) {
+        Some(old) => {
+            // Byte-faithful to Go: `oldRegionCurLatency - bestAny < 10ms || bestAny >
+            // oldRegionCurLatency/3*2`. `saturating_sub` matches Go's signed subtraction for the
+            // `< 10ms` test (when `old < best_any` Go is negative → `< 10ms` true; saturating_sub
+            // floors to 0 → also true). The two-thirds rule uses INTEGER `Duration` division
+            // `(old/3)*2` — NOT float `* 2.0/3.0`: Go computes the threshold in integer nanoseconds
+            // (`oldNs/3` truncates), and float arithmetic diverges from it at the exact 2/3 boundary
+            // with whole-millisecond inputs (e.g. old=36ms, best=24ms: Go's `24ms > 24ms` is false →
+            // switch, but float `0.024 > 0.0239999997` is true → keep). `Duration / u32` truncates
+            // nanos exactly like Go and `* u32` is exact, reproducing `oldRegionCurLatency/3*2`.
+            let keep_old = old.latency.saturating_sub(best_any) < PREFERRED_DERP_ABSOLUTE_DIFF
+                || best_any > (old.latency / 3) * 2;
+            Some(if keep_old { old.id } else { best.id })
+        }
+        // The current region is no longer reachable this cycle: take the new best.
+        None => Some(best.id),
+    }
+}
+
 #[cfg(test)]
 mod reauth_bridge_tests {
     use tokio::sync::watch;
@@ -543,7 +609,8 @@ mod home_region_hysteresis_tests {
     use ts_derp::RegionId;
     use ts_netcheck::RegionResult;
 
-    use super::super::{DERP_HISTORY_MAX_AGE, best_recent, select_home_region};
+    use super::super::{DERP_HISTORY_MAX_AGE, best_recent};
+    use super::select_home_region;
 
     fn region(id: u32, latency_ms: u64) -> RegionResult {
         RegionResult {
@@ -2326,5 +2393,142 @@ mod h01_m04_control_clock_tests {
             &crate::DeviceState::Reauthenticating
         ));
         assert_eq!(*rx.borrow(), login);
+    }
+}
+
+#[cfg(test)]
+mod post_644bda6_control_runner_regression_tests {
+    use tokio::sync::watch;
+    use ts_control::{PeerChange, PeerUpdate, StateUpdate};
+
+    use super::super::{
+        AuthUrlAction, ExpiryAction, MAX_REAUTH_ATTEMPTS, ReauthState, apply_reauth_step_to_state,
+        auth_url_action, can_auto_reauth_state, filter_pre_epoch_peer_expiry, reauth_circuit_step,
+        untrusted_latch_recovery_state_allowed,
+    };
+    use super::self_node_key_expired_tests::make_self_node;
+    use crate::DeviceState;
+
+    #[test]
+    fn post_644bda6_headless_auth_url_triggers_bounded_auto_reauth() {
+        assert!(can_auto_reauth_state(true, false, true, 0));
+        assert!(can_auto_reauth_state(
+            true,
+            false,
+            true,
+            MAX_REAUTH_ATTEMPTS - 1
+        ));
+        assert!(!can_auto_reauth_state(
+            true,
+            false,
+            true,
+            MAX_REAUTH_ATTEMPTS
+        ));
+        assert!(!can_auto_reauth_state(false, false, true, 0));
+        assert!(!can_auto_reauth_state(true, true, true, 0));
+        assert!(!can_auto_reauth_state(true, false, false, 0));
+
+        assert_eq!(
+            auth_url_action(true, true, false, false),
+            AuthUrlAction::AutoReauth
+        );
+        assert_eq!(
+            auth_url_action(true, true, true, false),
+            AuthUrlAction::Ignore,
+            "an in-flight reauth must not re-fire on another auth URL"
+        );
+        assert_eq!(
+            auth_url_action(true, true, false, true),
+            AuthUrlAction::Ignore,
+            "cooldown suppresses automatic reauth"
+        );
+        assert_eq!(
+            auth_url_action(true, false, false, false),
+            AuthUrlAction::NeedsLogin,
+            "without a usable auth key the URL locks into interactive login"
+        );
+        assert_eq!(
+            auth_url_action(false, true, false, false),
+            AuthUrlAction::Ignore
+        );
+
+        let step = reauth_circuit_step(ExpiryAction::Reauthenticate, false, 0);
+        assert_eq!(step.next, ReauthState::Reauthenticating);
+        assert_eq!(step.attempts, 1);
+        assert!(step.fire_reauth);
+    }
+
+    #[test]
+    fn post_644bda6_needs_login_and_reauth_block_untrusted_latch_recovery() {
+        let login = DeviceState::NeedsLogin(url::Url::parse("https://login.example/auth").unwrap());
+        assert!(!untrusted_latch_recovery_state_allowed(&login));
+        assert!(!untrusted_latch_recovery_state_allowed(
+            &DeviceState::Reauthenticating
+        ));
+        assert!(untrusted_latch_recovery_state_allowed(
+            &DeviceState::Running
+        ));
+        assert!(untrusted_latch_recovery_state_allowed(
+            &DeviceState::Expired
+        ));
+
+        let (tx, rx) = watch::channel(login.clone());
+        assert!(!apply_reauth_step_to_state(
+            &tx,
+            &DeviceState::Reauthenticating
+        ));
+        assert_eq!(*rx.borrow(), login);
+    }
+
+    fn patch(id: i64, expiry: Option<chrono::DateTime<chrono::Utc>>) -> PeerChange {
+        PeerChange {
+            id,
+            derp_region: None,
+            cap: None,
+            cap_map: None,
+            underlay_addresses: None,
+            node_key: None,
+            disco_key: None,
+            node_key_expiry: expiry,
+            online: None,
+            last_seen: None,
+        }
+    }
+
+    #[test]
+    fn post_644bda6_pre_ntp_replay_drops_peer_patches_with_expiry() {
+        let exp = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+        let peer = make_self_node(0x77, None, false);
+        let mut update = StateUpdate {
+            peer_update: Some(PeerUpdate::Delta {
+                upsert: vec![peer.clone()],
+                remove: vec![],
+            }),
+            peer_patches: vec![patch(10, Some(exp)), patch(11, None)],
+            ..Default::default()
+        };
+        filter_pre_epoch_peer_expiry(&mut update);
+        match update.peer_update {
+            Some(PeerUpdate::Delta { upsert, .. }) => {
+                assert_eq!(upsert.len(), 1, "expiry-free delta peer is retained");
+            }
+            _ => panic!("expected delta peer update"),
+        }
+        let patches = update.peer_patches;
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].id, 11);
+        assert!(patches[0].node_key_expiry.is_none());
+
+        let mut full = StateUpdate {
+            peer_update: Some(PeerUpdate::Full(vec![peer])),
+            peer_patches: vec![patch(12, Some(exp))],
+            ..Default::default()
+        };
+        filter_pre_epoch_peer_expiry(&mut full);
+        match full.peer_update {
+            Some(PeerUpdate::Full(peers)) => assert_eq!(peers.len(), 1),
+            _ => panic!("expected full peer update"),
+        }
+        assert!(full.peer_patches.is_empty());
     }
 }

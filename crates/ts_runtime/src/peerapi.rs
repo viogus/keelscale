@@ -279,6 +279,16 @@ async fn serve_on_netstack(
     }
 }
 
+fn require_tun_name(tun_name: Option<&str>) -> std::io::Result<&str> {
+    match tun_name {
+        Some(name) if !name.is_empty() => Ok(name),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "peerapi host listener requires a non-empty TUN interface name",
+        )),
+    }
+}
+
 /// Bind peerAPI directly onto the node's own TUN tailnet IPv4 (`<self_v4>:<port>`) in TUN mode so
 /// clients dialing `http://<exit_v4>:<port>/dns-query` reach DoH without colliding with `Forwarder`.
 #[cfg(feature = "tun")]
@@ -296,7 +306,7 @@ pub(crate) async fn serve_host(
         tracing::error!(%bind_addr, "peerapi host listener refusing unspecified bind address");
         return;
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let bind_res = (|| -> std::io::Result<tokio::net::TcpListener> {
         let domain = match bind_addr {
             SocketAddr::V4(_) => socket2::Domain::IPV4,
@@ -305,12 +315,11 @@ pub(crate) async fn serve_host(
         let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
         sock.set_reuse_address(true)?;
         sock.set_nonblocking(true)?;
+        let tun = require_tun_name(tun_name.as_deref())?;
         #[cfg(target_os = "linux")]
-        if let Some(ref tun) = tun_name {
-            sock.bind_device(Some(tun.as_bytes()))?;
-        }
+        sock.bind_device(Some(tun.as_bytes()))?;
         #[cfg(target_os = "macos")]
-        if let Some(tun) = tun_name.as_deref() {
+        {
             let idx = ts_host_net::interface_index(tun).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -321,14 +330,6 @@ pub(crate) async fn serve_host(
                 SocketAddr::V4(_) => sock.bind_device_by_index_v4(Some(idx))?,
                 SocketAddr::V6(_) => sock.bind_device_by_index_v6(Some(idx))?,
             }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = tun_name;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "peerapi host listener requires OS TUN interface pinning (SO_BINDTODEVICE/IP_BOUND_IF)",
-            ));
         }
         sock.bind(&bind_addr.into())?;
         sock.listen(128)?;
@@ -575,6 +576,19 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    #[test]
+    fn post_644bda6_peerapi_serve_host_tun_name_fail_closed() {
+        assert_eq!(
+            require_tun_name(None).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            require_tun_name(Some("")).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(require_tun_name(Some("utun0")).unwrap(), "utun0");
+    }
 
     /// Build a minimal tailnet `Node` at `ipv4` with the given stable id.
     fn node_at(stable: &str, ipv4: &str) -> ts_control::Node {

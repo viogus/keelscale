@@ -841,15 +841,45 @@ fn relay_codes_for_peers(
 /// caller logs on a genuine change). Extracted from `run_derp_once` so the learn→resolve round-trip
 /// is unit-testable without the async DERP runner: a recorded route is exactly what
 /// [`resolve_region_for_peer`]'s `observed` arm later consumes.
+fn record_observed_route_checked(
+    routes: &RwLock<HashMap<PeerId, RegionId>>,
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    peer: PeerId,
+    region: RegionId,
+) -> bool {
+    let mut routes = poisoned_write(routes);
+    if routes.get(&peer) == Some(&region) {
+        return false;
+    }
+    // Revalidate under the `observed_routes -> peer_db` lock order (same as
+    // `relay_codes_for_peers`) so a peer removed by a concurrent netmap swap cannot be re-added
+    // after `Multiderp::handle` pruned it.
+    let active = {
+        let db = poisoned_read(peer_db);
+        db.as_ref().is_some_and(|db| {
+            db.get(&peer).is_some_and(|(id, node)| {
+                !node.expired && !node.unsigned_peer_api_only && db.is_tunnel_peer_owner(id)
+            })
+        })
+    };
+    if !active {
+        return false;
+    }
+    routes.insert(peer, region);
+    true
+}
+
+#[cfg(test)]
 fn record_observed_route(
     routes: &RwLock<HashMap<PeerId, RegionId>>,
     peer: PeerId,
     region: RegionId,
 ) -> bool {
-    if poisoned_read(routes).get(&peer) == Some(&region) {
+    let mut routes = poisoned_write(routes);
+    if routes.get(&peer) == Some(&region) {
         return false;
     }
-    poisoned_write(routes).insert(peer, region);
+    routes.insert(peer, region);
     true
 }
 
@@ -1062,7 +1092,7 @@ async fn run_derp_once(
 
                     let RelayedDemux { data, replies } = match derp_node_src {
                         Some(node_key) => {
-                            if record_observed_route(observed_routes, peer_id, id) {
+                            if record_observed_route_checked(observed_routes, peer_db, peer_id, id) {
                                 tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
                             }
                             let src = DerpSource { node_key, region_id: id.0.get() };

@@ -2871,7 +2871,6 @@ fn tun_forward_plan_classifies_vpc_cgnat_underlay_and_peer_or_exit_overlay() {
     assert_eq!(
         tun_forward_plan(&view, candidates, true),
         TunForwardPlan::Upstreams(vec![
-            TunUpstreamHop::Overlay("100.100.2.136:53".parse().unwrap()),
             TunUpstreamHop::Overlay("1.1.1.1:53".parse().unwrap()),
             TunUpstreamHop::Overlay("100.64.0.9:53".parse().unwrap()),
         ])
@@ -3140,4 +3139,151 @@ async fn post_d4ccb32_tun_peerapi_netstack_filter_and_in_datapath_serve() {
         other => panic!("expected TCP SYN-ACK, got {other:?}"),
     }
     joinset.abort_all();
+}
+
+#[test]
+fn post_644bda6_tun_peerapi_syn_only_flow_table_and_absorb() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable};
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_v4: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let self_v6: core::net::Ipv6Addr = "fd7a:115c:a1e0::5".parse().unwrap();
+    let other_v6: core::net::Ipv6Addr = "fd7a:115c:a1e0::6".parse().unwrap();
+
+    let mk_tcp = |src: Ipv4Addr,
+                  sport: u16,
+                  dst: Ipv4Addr,
+                  dport: u16,
+                  flags: u8,
+                  id: u16,
+                  frag: u16|
+     -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[4..6].copy_from_slice(&id.to_be_bytes());
+        pkt[6..8].copy_from_slice(&frag.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = flags;
+        pkt
+    };
+    let mut table = PeerApiDatapathTable::new();
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+
+    // Non-SYN to the PeerAPI port with no established inbound flow is not diverted and cannot
+    // trigger stack creation. This includes a SYN+ACK reply to a host-originated outbound
+    // connection whose ephemeral source port happens to equal the PeerAPI port.
+    let syn_ack = mk_tcp(peer_v4, 443, self_v4, 50000, 0x12, 1, 0);
+    assert_eq!(
+        table.classify(&syn_ack, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    let ack = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x10, 2, 0);
+    assert_eq!(
+        table.classify(&ack, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+
+    // Pure SYN to (self_v4, peerapi_port) registers the five-tuple and diverts; subsequent
+    // segments on that exact five-tuple are diverted.
+    let syn = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x02, 3, 0);
+    assert_eq!(
+        table.classify(&syn, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    let ack = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x10, 4, 0);
+    assert_eq!(
+        table.classify(&ack, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    // A different source port (e.g. an outbound reply) still misses the flow table.
+    let syn_ack_other = mk_tcp(peer_v4, 443, self_v4, 50000, 0x12, 5, 0);
+    assert_eq!(
+        table.classify(&syn_ack_other, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    // Wrong port or destination never registers.
+    let syn_wrong_port = mk_tcp(peer_v4, 40001, self_v4, 50001, 0x02, 6, 0);
+    assert_eq!(
+        table.classify(&syn_wrong_port, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    let syn_wrong_dst = mk_tcp(peer_v4, 40002, peer_v4, 50000, 0x02, 7, 0);
+    assert_eq!(
+        table.classify(&syn_wrong_dst, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    // Idle flow eviction: after the idle window the same non-SYN segment passes.
+    let later = now + std::time::Duration::from_secs(121);
+    let ack = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x10, 8, 0);
+    assert_eq!(
+        table.classify(&ack, &allowed, Some(self_v6), 50000, later),
+        PeerApiDatapathAction::Pass
+    );
+
+    // IPv4 fragments targeting self_v4:peerapi_port are absorbed, and the first fragment's
+    // (src, dst, ip_id) tracks subsequent fragments.
+    let first_frag = mk_tcp(peer_v4, 40003, self_v4, 50000, 0x02, 77, 0x2000);
+    assert_eq!(
+        table.classify(&first_frag, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    let cont_frag = mk_tcp(peer_v4, 40003, self_v4, 50000, 0x02, 77, 3);
+    assert_eq!(
+        table.classify(&cont_frag, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    let unrelated_cont = mk_tcp(peer_v4, 40003, self_v4, 50000, 0x02, 78, 3);
+    assert_eq!(
+        table.classify(&unrelated_cont, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    let other_port_frag = mk_tcp(peer_v4, 40003, self_v4, 50001, 0x02, 79, 0x2000);
+    assert_eq!(
+        table.classify(&other_port_frag, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    let other_port_cont = mk_tcp(peer_v4, 40003, self_v4, 50001, 0x02, 79, 3);
+    assert_eq!(
+        table.classify(&other_port_cont, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+
+    // IPv6 TCP packets to self_v6:peerapi_port are absorbed; other ports/destinations pass.
+    let mk_v6_tcp = |src: core::net::Ipv6Addr, dst: core::net::Ipv6Addr, dport: u16| -> Vec<u8> {
+        let mut pkt = vec![0u8; 60];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+        pkt[6] = 6;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..42].copy_from_slice(&40004u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dport.to_be_bytes());
+        pkt[52] = 0x50;
+        pkt[53] = 0x02;
+        pkt
+    };
+    let v6_peerapi = mk_v6_tcp(other_v6, self_v6, 50000);
+    assert_eq!(
+        table.classify(&v6_peerapi, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    let v6_other_port = mk_v6_tcp(other_v6, self_v6, 50001);
+    assert_eq!(
+        table.classify(&v6_other_port, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    let v6_other_dst = mk_v6_tcp(other_v6, other_v6, 50000);
+    assert_eq!(
+        table.classify(&v6_other_dst, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
 }
