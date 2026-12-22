@@ -1471,7 +1471,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 )) = peerapi_in_datapath
                 {
                     let allowed = self_v4_rx.borrow().clone();
-                    let self_v6 = self_v6_rx.borrow().copied();
+                    let self_v6 = *self_v6_rx.borrow();
                     let now = std::time::Instant::now();
                     let mut to_tun = Vec::with_capacity(bufs.len());
                     for pkt in bufs {

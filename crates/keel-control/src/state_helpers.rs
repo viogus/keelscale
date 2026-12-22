@@ -106,6 +106,11 @@ impl SimpleRateBucket {
         self.millitokens
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_refill(&self) -> Instant {
+        self.last_refill
+    }
+
     pub(crate) fn can_acquire(&mut self, now: Instant) -> bool {
         self.refill(now);
         self.millitokens >= 1_000

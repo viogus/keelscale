@@ -2271,8 +2271,14 @@ async fn m02_durable_register_fast_to_slow_consumes_single_token() {
         "re-register must authorize: {resp2:?}"
     );
     // MACHINE_DURABLE_PERSIST_BURST is 16; exactly 1 token was debited so 15 more succeed immediately.
-    let now = std::time::Instant::now();
+    // Pin the drain timestamp to the bucket's own last_refill so wall-clock refill cannot mask the
+    // single debit on slow/sanitizer runs.
     let mut g = state.lock_inner();
+    let now = g
+        .machine_durable_persist_buckets
+        .get(&node.machine_keys.public)
+        .expect("machine durable bucket created by registration")
+        .last_refill();
     let mut remaining = 0usize;
     while g.allow_durable_persist(node.machine_keys.public, now) {
         remaining += 1;

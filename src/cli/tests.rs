@@ -232,10 +232,11 @@ async fn run_cli_cleanup_net_refuses_when_daemon_active() {
         .unwrap_or_default()
         .as_micros()
         % 1_000_000;
+    // Keep the socket parent short: Linux sun_path is 108 bytes, and the atomic-staging
+    // helper reserves extra suffix room below the CI checkout path.
     let sock_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
-        .join("test-tmp")
-        .join(format!("cli_cleanup_{}_{}", std::process::id(), uniq));
+        .join(format!("tc{}_{}", std::process::id(), uniq % 10_000));
     drop(std::fs::remove_dir_all(&sock_dir));
     std::fs::create_dir_all(&sock_dir).unwrap();
     std::fs::set_permissions(
