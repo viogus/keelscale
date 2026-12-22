@@ -38,3 +38,34 @@ pub(crate) fn clear_pending_reauth_on_running(
     *cooldown_until = None;
     *pending_auth_url_reauth = false;
 }
+
+/// Whether a mid-session auth URL should trigger an automatic, circuit-breaker-bounded re-auth
+/// instead of surfacing an interactive [`crate::DeviceState::NeedsLogin`] prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthUrlAction {
+    Ignore,
+    AutoReauth,
+    NeedsLogin,
+}
+
+pub(crate) fn auth_url_action(
+    has_url: bool,
+    can_auto_reauth: bool,
+    already_reauthing: bool,
+    cooldown_active: bool,
+    interactive_login_active: bool,
+) -> AuthUrlAction {
+    if !has_url {
+        return AuthUrlAction::Ignore;
+    }
+    if interactive_login_active {
+        return AuthUrlAction::NeedsLogin;
+    }
+    if (already_reauthing || cooldown_active) && can_auto_reauth {
+        return AuthUrlAction::Ignore;
+    }
+    if !can_auto_reauth {
+        return AuthUrlAction::NeedsLogin;
+    }
+    AuthUrlAction::AutoReauth
+}

@@ -672,7 +672,7 @@ else
       \"\"|0*|*[!0-9]*) echo BAD_MTIME; exit 0 ;;
     esac
     age=\$((now - mtime))
-    if sha256sum -c \"\$newest\" >/dev/null 2>&1; then
+    if sha256sum -c \"\$newest\" >/dev/null 2>&1 || shasum -a 256 -c \"\$newest\" >/dev/null 2>&1 || sha256 -c \"\$newest\" >/dev/null 2>&1; then
       echo \"OK \$age \$count\"
     else
       echo \"BAD_SHA \$age \$count\"

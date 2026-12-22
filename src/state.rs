@@ -1311,12 +1311,10 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
                 fd_meta.uid()
             ));
         }
-        // A state file that an untrusted group or any user can write is attacker-controlled
-        // input; refuse to load it instead of silently trusting its contents.
         let mode = fd_meta.permissions().mode();
-        if mode & 0o7022 != 0 {
+        if mode & 0o7077 != 0 {
             return Err(format!(
-                "refusing unsafe state file {} (mode {:04o} permits group/world writes or carries setuid/setgid bits)",
+                "refusing unsafe state file {} (mode {:04o} must not permit group/world access or carry setuid/setgid/sticky bits)",
                 path.display(),
                 mode & 0o7777
             ));
@@ -2468,7 +2466,10 @@ mod tests {
 
         fs::set_permissions(&f, fs::Permissions::from_mode(0o660)).unwrap();
         let err = load_state_file(&f).unwrap_err();
-        assert!(err.contains("group/world writes"), "got: {err}");
+        assert!(err.contains("group/world"), "got: {err}");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_state_file(&f).unwrap_err();
+        assert!(err.contains("group/world"), "got: {err}");
         fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_state_file(&f).is_ok());
 

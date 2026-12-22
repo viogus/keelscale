@@ -167,9 +167,11 @@ impl Multiderp {
             Ok(val) => val,
             Err(SendError::ActorNotRunning(..) | SendError::ActorStopped) => {
                 if !*shutdown.borrow() {
-                    panic!("dataplane has stopped but we're not shutting down");
+                    tracing::warn!(
+                        region_id = %id,
+                        "multiderp: dataplane stopped while setting up DERP region; skipping"
+                    );
                 }
-
                 return;
             }
             // A transient mailbox-full / timeout (or handler) error must degrade a single region

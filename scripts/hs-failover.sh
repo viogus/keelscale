@@ -1190,9 +1190,9 @@ EOF
   fi
   run_root "$PRIMARY_HOST" '
     if [ -f /etc/crontabs/root ]; then
-      sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root
+      sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root || echo "WARN: failed to unpause sync cron" >&2
     fi
-    rm -f /etc/headscale/SYNC_PAUSED
+    rm -f /etc/headscale/SYNC_PAUSED || echo "WARN: failed to clear SYNC_PAUSED" >&2
     # External standby/DERP sync helper on the control host (optional if sync-derp-keys is invoked directly).
     HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || echo "WARN: immediate standby sync failed; cron will retry" >&2
   '

@@ -748,7 +748,7 @@ impl MagicSock {
         src: DerpSource,
         rx_nonce: [u8; 24],
     ) -> RelayedDisco {
-        if self.only_tcp_443() {
+        if self.only_tcp_443() || generation == 0 {
             return RelayedDisco::Consumed;
         }
         // Relay capability first (it does not emit into the observer stream), then the
@@ -823,7 +823,7 @@ impl MagicSock {
         src: DerpSource,
         rx_nonce: [u8; 24],
     ) {
-        if self.only_tcp_443() {
+        if self.only_tcp_443() || generation == 0 {
             return;
         }
         // Relay capability first (it does not emit into the observer stream), then the
@@ -881,25 +881,25 @@ impl MagicSock {
         if !self.call_me_maybe_sender_allowed(&sender, &src.node_key) {
             return;
         }
-        if self.record_derp_disco_nonce(sender, rx_nonce) {
-            return;
-        }
-        // The relay server sender validated: now charge the allocation target and pop the pending
-        // allocation. (No awaits between the validation above and the pop below, so the pending
-        // entry cannot change hands.)
+        // Charge and validate the allocation target BEFORE consuming the nonce or popping the
+        // pending allocation: a target at its rate limit must not burn this sender's nonce.
         let path_owner = lock(&self.paths)
             .inactive_owner_key(&pending_target)
             .unwrap_or(pending_target);
         if !self.allow_derp_peer_signal(path_owner, 2) {
             return;
         }
+        if !self.disco_key_is_known_member(&pending_target) {
+            return;
+        }
+        if self.record_derp_disco_nonce(sender, rx_nonce) {
+            return;
+        }
+        // All gates passed: pop the pending allocation. (No awaits between validation and pop.)
         let pending = lock(&self.relay_alloc).pending_by_gen.remove(&generation);
         let Some(pending) = pending else {
             return;
         };
-        if !self.disco_key_is_known_member(&pending.target_peer_disco) {
-            return;
-        }
 
         // Start our own 3-way Geneve bind handshake against the allocated relay endpoint first;
         // if local slot admission / tie-break rejected this endpoint, do not announce a phantom

@@ -2431,27 +2431,32 @@ mod post_644bda6_control_runner_regression_tests {
         assert!(!can_auto_reauth_state(true, false, false, 0));
 
         assert_eq!(
-            auth_url_action(true, true, false, false),
+            auth_url_action(true, true, false, false, false),
             AuthUrlAction::AutoReauth
         );
         assert_eq!(
-            auth_url_action(true, true, true, false),
+            auth_url_action(true, true, true, false, false),
             AuthUrlAction::Ignore,
             "an in-flight reauth must not re-fire on another auth URL"
         );
         assert_eq!(
-            auth_url_action(true, true, false, true),
+            auth_url_action(true, true, false, true, false),
             AuthUrlAction::Ignore,
             "cooldown suppresses automatic reauth"
         );
         assert_eq!(
-            auth_url_action(true, false, false, false),
+            auth_url_action(true, false, false, false, false),
             AuthUrlAction::NeedsLogin,
             "without a usable auth key the URL locks into interactive login"
         );
         assert_eq!(
-            auth_url_action(false, true, false, false),
+            auth_url_action(false, true, false, false, false),
             AuthUrlAction::Ignore
+        );
+        assert_eq!(
+            auth_url_action(true, true, false, false, true),
+            AuthUrlAction::NeedsLogin,
+            "an existing interactive login must not be overwritten by automatic reauth"
         );
 
         let step = reauth_circuit_step(ExpiryAction::Reauthenticate, false, 0);

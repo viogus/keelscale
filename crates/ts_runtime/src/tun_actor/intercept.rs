@@ -1321,7 +1321,7 @@ impl PeerApiDatapathTable {
             return PeerApiDatapathAction::Drop;
         }
         let Some(parsed) = parse_ipv4_peerapi(pkt) else {
-            return PeerApiDatapathAction::Pass;
+            return PeerApiDatapathAction::Drop;
         };
         // ANY IPv4 TCP fragment addressed to a self v4 address is dropped fail-closed: a short
         // first fragment carries no TCP header (so the PeerAPI port cannot be checked), an

@@ -691,6 +691,7 @@ async fn drive_relay_alloc_round(
                 if node.expired
                     || node.unsigned_peer_api_only
                     || !db.is_tunnel_peer_owner(*pid)
+                    || !node.in_local_tailnet(db.local_tailnet())
                     || node.online == Some(false)
                     || !node.cap.is_relay_capable()
                 {

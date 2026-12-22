@@ -1102,7 +1102,7 @@ impl UdpRelayServerInner {
                         if slot.recent_bind_nonces.iter().any(|(n, _)| *n == rx_nonce) {
                             return;
                         }
-                        if !slot.ctrl_bucket.try_take(now) {
+                        if !slot.ctrl_bucket.can_take(now) {
                             return;
                         }
                     }
@@ -1112,8 +1112,29 @@ impl UdpRelayServerInner {
                         .or_insert_with(|| {
                             TokenBucket::new(CLIENT_CTRL_BURST, CLIENT_CTRL_REFILL_PER_SEC, now)
                         })
-                        .try_take(now);
-                    if !client_ok || !st.global_ctrl_bucket.try_take(now) {
+                        .can_take(now);
+                    if !client_ok || !st.global_ctrl_bucket.can_take(now) {
+                        return;
+                    }
+                    // All three buckets admit this Bind: debit them together so a client/global
+                    // rejection cannot consume the per-slot token (and vice versa).
+                    {
+                        let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
+                            return;
+                        };
+                        let slot = &mut sess.slots[idx];
+                        if !slot.ctrl_bucket.try_take(now) {
+                            return;
+                        }
+                    }
+                    if !st
+                        .client_ctrl_buckets
+                        .get_mut(&claimed_sender)
+                        .is_some_and(|b| b.try_take(now))
+                    {
+                        return;
+                    }
+                    if !st.global_ctrl_bucket.try_take(now) {
                         return;
                     }
                     let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {

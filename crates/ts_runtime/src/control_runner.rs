@@ -1077,30 +1077,6 @@ impl Actor for ControlRunner {
     }
 }
 
-/// Whether a mid-session auth URL should trigger an automatic, circuit-breaker-bounded re-auth
-/// instead of surfacing an interactive [`DeviceState::NeedsLogin`] prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AuthUrlAction {
-    Ignore,
-    AutoReauth,
-    NeedsLogin,
-}
-
-pub(crate) fn auth_url_action(
-    has_url: bool,
-    can_auto_reauth: bool,
-    already_reauthing: bool,
-    cooldown_active: bool,
-) -> AuthUrlAction {
-    if !has_url || (already_reauthing || cooldown_active) && can_auto_reauth {
-        return AuthUrlAction::Ignore;
-    }
-    if !can_auto_reauth {
-        return AuthUrlAction::NeedsLogin;
-    }
-    AuthUrlAction::AutoReauth
-}
-
 pub(crate) fn can_auto_reauth_state(
     has_reauth_key: bool,
     reauth_exhausted: bool,
@@ -1290,6 +1266,7 @@ pub(crate) fn reauth_cooldown_retry_step(
 }
 
 mod reauth_gate;
+pub(crate) use reauth_gate::{AuthUrlAction, auth_url_action};
 
 /// Apply Go's sticky `PopBrowserURL` semantics to the consent-URL `watch` cell.
 ///
@@ -2128,6 +2105,10 @@ impl Message<ReauthBridgeSignal> for ControlRunner {
                     &*self.params.state_tx.borrow(),
                     crate::DeviceState::Reauthenticating
                 );
+                let interactive_login_active = matches!(
+                    &*self.params.state_tx.borrow(),
+                    crate::DeviceState::NeedsLogin(_)
+                );
                 let cooldown_active = self
                     .reauth_cooldown_until
                     .is_some_and(|until| Instant::now() < until);
@@ -2136,6 +2117,7 @@ impl Message<ReauthBridgeSignal> for ControlRunner {
                     self.can_auto_reauth(),
                     already_reauthing,
                     cooldown_active,
+                    interactive_login_active,
                 ) {
                     AuthUrlAction::Ignore => {}
                     AuthUrlAction::NeedsLogin => {
@@ -2153,13 +2135,7 @@ impl Message<ReauthBridgeSignal> for ControlRunner {
                             ReauthState::Reauthenticating => crate::DeviceState::Reauthenticating,
                             ReauthState::Expired => crate::DeviceState::Expired,
                         };
-                        let changed = self.params.state_tx.send_if_modified(|current| {
-                            let differs = *current != next;
-                            if differs {
-                                *current = next.clone();
-                            }
-                            differs
-                        });
+                        let changed = apply_reauth_step_to_state(&self.params.state_tx, &next);
                         if changed && step.fire_reauth {
                             tracing::info!("headless auth URL: starting bounded automatic re-auth");
                             self.client.reauth().await;

@@ -510,18 +510,25 @@ async fn read_headers<S: tokio::io::AsyncRead + Unpin>(
     let mut scanned = 0usize;
     loop {
         let start = scanned.saturating_sub(3);
-        if let Some(rel) = find_header_end(&buf[start..]) {
-            return Ok(Some((buf, start + rel)));
+        // Only accept a terminator that *ends* within MAX_HEADERS: never let a 16 KiB + terminator
+        // boundary overrun slip past the cap.
+        let limit = buf.len().min(MAX_HEADERS);
+        if start < limit
+            && let Some(rel) = find_header_end(&buf[start..limit])
+        {
+            let end = start + rel;
+            if end <= MAX_HEADERS {
+                return Ok(Some((buf, end)));
+            }
         }
         scanned = buf.len();
-        if buf.len() > MAX_HEADERS {
-            // No terminator within the cap: treat as a malformed/abusive request. Returning the
-            // oversized buffer with header_end past the end lets the caller emit 400 deterministically
-            // — but simpler to signal here by returning an empty header_end sentinel is fragile, so
-            // we just return what we have and let httparse fail (Partial) → 400.
+        if buf.len() >= MAX_HEADERS {
+            // No terminator within the cap: signal malformed/abusive request with header_end 0.
             return Ok(Some((buf, 0)));
         }
-        let n = stream.read(&mut tmp).await?;
+        let remaining = MAX_HEADERS - buf.len();
+        let cap = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..cap]).await?;
         if n == 0 {
             return Ok(if buf.is_empty() { None } else { Some((buf, 0)) });
         }
@@ -755,5 +762,34 @@ mod tests {
             &v
         ));
         assert!(!accept_peer_allowed(&v, "100.64.0.9".parse().unwrap()));
+    }
+    #[tokio::test]
+    async fn read_headers_accepts_terminator_ending_at_cap() {
+        let mut payload = vec![b'a'; MAX_HEADERS - 4];
+        payload.extend_from_slice(b"\r\n\r\n");
+        let (mut client, mut server) = tokio::io::duplex(MAX_HEADERS + 16);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(&payload).await.unwrap();
+        });
+        let (buf, end) = read_headers(&mut server).await.unwrap().unwrap();
+        writer.await.unwrap();
+        assert_eq!(buf.len(), MAX_HEADERS);
+        assert_eq!(end, MAX_HEADERS);
+    }
+
+    #[tokio::test]
+    async fn read_headers_rejects_terminator_crossing_cap() {
+        let mut payload = vec![b'a'; MAX_HEADERS - 2];
+        payload.extend_from_slice(b"\r\n\r\n");
+        let (mut client, mut server) = tokio::io::duplex(MAX_HEADERS + 16);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(&payload).await.unwrap();
+        });
+        let (buf, end) = read_headers(&mut server).await.unwrap().unwrap();
+        writer.await.unwrap();
+        assert_eq!(buf.len(), MAX_HEADERS);
+        assert_eq!(end, 0);
     }
 }

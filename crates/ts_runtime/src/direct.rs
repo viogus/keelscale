@@ -2101,10 +2101,13 @@ impl Message<Arc<PeerState>> for DirectManager {
         let live_self = self.live_self_node_seen.load(Ordering::Acquire);
         let had_peers = stun_probe_should_run(&self.peer_db);
         let previous = {
+            // Publish the new generation before swapping the snapshot: a reader can then observe
+            // the new generation with either the old or new snapshot, never the new generation with
+            // the old snapshot (which would let a stale expiry verdict look current).
+            self.peer_db_gen.fetch_add(1, Ordering::Release);
             let mut db = poisoned_write(&self.peer_db);
             let previous = db.clone();
             *db = Some(msg.peers.clone());
-            self.peer_db_gen.fetch_add(1, Ordering::Release);
             previous
         };
         if let Some(ref sock) = self.sock {

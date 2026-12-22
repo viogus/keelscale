@@ -1951,7 +1951,7 @@ impl DataPlane {
                 } else {
                     self.disco_advertisement
                         .as_ref()
-                        .is_none_or(|adv| adv.self_addrs.contains(&src.ip()))
+                        .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
                 };
                 self.flows
                     .record_outbound_classified(proto, src, dst, is_self_origin);

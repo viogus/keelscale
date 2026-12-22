@@ -787,20 +787,25 @@ impl Netstack {
                         };
                         v
                     } else {
-                        let Some(lh) = self
+                        // No per-listener overflow trigger: shed the globally oldest accepted
+                        // socket (lowest socket generation across all listener accept queues).
+                        let Some((lh, h)) = self
                             .tcp_listeners
                             .iter()
-                            .filter(|(_, l)| !l.accept_queue.is_empty())
-                            .max_by_key(|(_, l)| l.accept_queue.len())
-                            .map(|(&lh, _)| lh)
+                            .filter_map(|(&lh, l)| {
+                                l.accept_queue.front().map(|&h| (h.generation, lh, h))
+                            })
+                            .min_by_key(|&(generation, _, _)| generation)
+                            .map(|(_, lh, h)| (lh, h))
                         else {
                             return;
                         };
-                        let Some(v) = self
-                            .tcp_listeners
-                            .get_mut(&lh)
-                            .and_then(|l| l.accept_queue.pop_front())
-                        else {
+                        let Some(v) = self.tcp_listeners.get_mut(&lh).and_then(|l| {
+                            l.accept_queue
+                                .iter()
+                                .position(|&sid| sid == h)
+                                .and_then(|pos| l.accept_queue.remove(pos))
+                        }) else {
                             return;
                         };
                         v

@@ -211,9 +211,51 @@ static AMBIENT_MAP_BUDGET: MapResponseBudget = MapResponseBudget::new();
 static AMBIENT_MAP_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// Serializes access to the ambient budget. Host builds use a blocking mutex; `no_std` builds
+/// fall back to a short-lived atomic spin lock (parses are synchronous and short).
+#[cfg(feature = "std")]
+mod ambient_scope_lock {
+    pub(super) struct AmbientScopeLock(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(super) fn acquire() -> AmbientScopeLock {
+        AmbientScopeLock(
+            LOCK.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod ambient_scope_lock {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) struct AmbientScopeLock;
+
+    static LOCK: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn acquire() -> AmbientScopeLock {
+        while LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        AmbientScopeLock
+    }
+
+    impl Drop for AmbientScopeLock {
+        fn drop(&mut self) {
+            LOCK.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// RAII guard arming the ambient [`MapResponseBudget`] for one `MapResponse` deserialization.
 pub struct MapResponseBudgetScope {
     armed: bool,
+    _lock: ambient_scope_lock::AmbientScopeLock,
 }
 
 impl Drop for MapResponseBudgetScope {
@@ -226,14 +268,17 @@ impl Drop for MapResponseBudgetScope {
 
 /// Arm the ambient budget with fresh counters; returns a guard that disarms on drop.
 ///
-/// If another scope is already active, this waits for it (spinning) — every parse gets a fresh,
-/// armed budget; a parse that reported the ambient overflow flag is the one that exceeded it.
+/// If another scope is already active, this blocks on a mutex (sleeping instead of spinning) —
+/// every parse gets a fresh, armed budget; a parse that reported the ambient overflow flag is
+/// the one that exceeded it.
 pub(crate) fn begin_map_response_budget_scope() -> MapResponseBudgetScope {
-    while AMBIENT_MAP_ARMED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        core::hint::spin_loop();
-    }
+    let lock = ambient_scope_lock::acquire();
+    AMBIENT_MAP_ARMED.store(true, core::sync::atomic::Ordering::Release);
     AMBIENT_MAP_BUDGET.reset();
-    MapResponseBudgetScope { armed: true }
+    MapResponseBudgetScope {
+        armed: true,
+        _lock: lock,
+    }
 }
 
 /// The ambient budget when a scope is armed.
@@ -245,6 +290,9 @@ pub(crate) fn ambient_map_response_budget() -> Option<&'static MapResponseBudget
 
 /// Whether the most recent ambient parse exceeded its map-response budget.
 pub fn ambient_map_response_budget_overflow() -> bool {
+    if !AMBIENT_MAP_ARMED.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     AMBIENT_MAP_BUDGET
         .overflow
         .load(core::sync::atomic::Ordering::Relaxed)
@@ -948,18 +996,22 @@ where
 ///
 /// Charges the ambient [`MapResponseBudget`] CapMap bucket so cap maps across every node in a
 /// response cannot exceed [`MAX_NETMAP_CAP_MAP_ENTRIES`] combined.
-pub fn node_cap_map_null_to_default<'de, D, K, V>(
-    d: D,
-) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+pub fn node_cap_map_null_to_default<'de, D>(d: D) -> Result<ts_capability::node::Map<'de>, D::Error>
 where
     D: Deserializer<'de>,
-    K: Deserialize<'de> + Ord,
-    V: Deserialize<'de>,
 {
-    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)?;
+    let out = bounded_btreemap_null_to_default::<
+        D,
+        ts_capability::node::NodeCap<'de>,
+        ts_capability::node::Values<'de>,
+        MAX_NODE_SMALL_ITEMS,
+    >(d)?;
     if let Some(budget) = ambient_map_response_budget() {
+        let values = out
+            .values()
+            .fold(0usize, |acc, v| acc.saturating_add(v.0.len()));
         budget
-            .charge_bucket(MapBudgetBucket::CapMap, out.len())
+            .charge_bucket(MapBudgetBucket::CapMap, out.len().saturating_add(values))
             .map_err(serde::de::Error::custom)?;
     }
     Ok(out)
@@ -969,18 +1021,22 @@ where
 ///
 /// Charges the ambient [`MapResponseBudget`] CapMap bucket like
 /// [`node_cap_map_null_to_default`].
-pub fn node_opt_cap_map<'de, D, K, V>(
-    d: D,
-) -> Result<Option<alloc::collections::BTreeMap<K, V>>, D::Error>
+pub fn node_opt_cap_map<'de, D>(d: D) -> Result<Option<ts_capability::node::Map<'de>>, D::Error>
 where
     D: Deserializer<'de>,
-    K: Deserialize<'de> + Ord,
-    V: Deserialize<'de>,
 {
-    let out = bounded_opt_btreemap::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)?;
+    let out = bounded_opt_btreemap::<
+        D,
+        ts_capability::node::NodeCap<'de>,
+        ts_capability::node::Values<'de>,
+        MAX_NODE_SMALL_ITEMS,
+    >(d)?;
     if let (Some(budget), Some(map)) = (ambient_map_response_budget(), &out) {
+        let values = map
+            .values()
+            .fold(0usize, |acc, v| acc.saturating_add(v.0.len()));
         budget
-            .charge_bucket(MapBudgetBucket::CapMap, map.len())
+            .charge_bucket(MapBudgetBucket::CapMap, map.len().saturating_add(values))
             .map_err(serde::de::Error::custom)?;
     }
     Ok(out)
@@ -992,7 +1048,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_DIAL_PLAN_WIRE_CANDIDATES>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_DIAL_PLAN_WIRE_CANDIDATES>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Vec` (`null` -> empty) for `DNSConfig` slices.
@@ -1077,7 +1139,13 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_btreemap_null_to_default::<D, K, V, MAX_DERP_REGIONS>(d)
+    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_DERP_REGIONS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Vec` (`null` -> empty) for `Region.Nodes`.
@@ -1086,7 +1154,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_DERP_NODES_PER_REGION>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_DERP_NODES_PER_REGION>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Option<BTreeMap>` for `NetInfo.DERPLatency`.
@@ -1129,6 +1203,18 @@ where
     }
 
     let raw = bounded_btreemap_null_to_default::<D, K, BoundedIpVec<V>, MAX_VIP_SERVICES>(d)?;
+    let inner_entries = raw
+        .values()
+        .map(|BoundedIpVec(v)| v.len())
+        .fold(0usize, |acc, n| acc.saturating_add(n));
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(
+                MapBudgetBucket::NodeCollections,
+                raw.len().saturating_add(inner_entries),
+            )
+            .map_err(serde::de::Error::custom)?;
+    }
     Ok(raw.into_iter().map(|(k, BoundedIpVec(v))| (k, v)).collect())
 }
 
@@ -1138,7 +1224,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_VIP_DETAIL_ITEMS>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_VIP_DETAIL_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `ServiceAction.attributes`.
@@ -1150,7 +1242,13 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_btreemap_null_to_default::<D, K, V, MAX_VIP_DETAIL_ITEMS>(d)
+    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_VIP_DETAIL_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig` maps.

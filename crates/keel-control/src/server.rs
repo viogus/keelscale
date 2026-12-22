@@ -885,6 +885,7 @@ async fn handle_noise_h2_request(
             if let Some(ref q) = query
                 && let Some(id) = extract_query_param(q, "id")
                 && let Some(tier) = state.can_accept_ha_pong(id, Some(client_machine_key))
+                && auth_tracker.check_rpc_tier(tier)
                 && let Some(reservation) = auth_tracker.try_reserve(tier)
                 && state.record_ha_pong(id, Some(client_machine_key))
                 && auth_tracker.commit(reservation)

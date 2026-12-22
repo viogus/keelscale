@@ -202,6 +202,11 @@ pub const SESSION_ACTIVE_TIMEOUT: Duration = Duration::from_secs(45);
 /// that sends data without pinging, as one under `silent-disco` does.
 pub(crate) const MAX_LEARNED_CANDIDATES_PER_PEER: usize = 32;
 
+/// Hard upper bound on control-netmap-advertised candidates retained for one peer. The control
+/// wire format bounds each node slice to this many items, but a merge with a pre-rotation
+/// `PeerPaths` must enforce the same bound locally as well.
+pub(crate) const MAX_NETMAP_CANDIDATES_PER_PEER: usize = 1024;
+
 /// Where a candidate endpoint came from, which decides how it is reconciled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CandidateSource {
@@ -355,8 +360,8 @@ impl PeerPaths {
     /// a *new* learned endpoint evicts the learned candidate that an authenticated disco message
     /// named least recently, so the set stays bounded and a peer that moved is still learned at its
     /// new address. The current best path is never evicted. Netmap (control-authoritative)
-    /// candidates are never capped or evicted: control is trusted and
-    /// `reconcile_netmap_candidates` already bounds them to the advertised set.
+    /// candidates are bounded by [`MAX_NETMAP_CANDIDATES_PER_PEER`]; new netmap endpoints beyond
+    /// the cap are dropped (and a merge with a pre-rotation `PeerPaths` cannot grow past it).
     ///
     /// Returns the addresses accepted into the candidate set (newly inserted, or already present)
     /// and the learned addresses evicted to make room. The caller uses both to keep the socket's
@@ -372,6 +377,16 @@ impl PeerPaths {
         // list: evicting one named later would only drop its state and re-add it.
         let endpoints: Vec<SocketAddr> = endpoints.into_iter().collect();
         for &ep in &endpoints {
+            if !self.candidates.contains_key(&ep)
+                && matches!(source, CandidateSource::Netmap)
+                && self.netmap_candidate_count() >= MAX_NETMAP_CANDIDATES_PER_PEER
+            {
+                tracing::debug!(
+                    %ep,
+                    "dropping netmap candidate: peer at MAX_NETMAP_CANDIDATES_PER_PEER"
+                );
+                continue;
+            }
             if matches!(
                 source,
                 CandidateSource::Learned
@@ -462,6 +477,13 @@ impl PeerPaths {
                         | CandidateSource::CallMeMaybe
                 )
             })
+            .count()
+    }
+
+    fn netmap_candidate_count(&self) -> usize {
+        self.candidates
+            .values()
+            .filter(|c| c.source == CandidateSource::Netmap)
             .count()
     }
 

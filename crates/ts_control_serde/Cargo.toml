@@ -31,5 +31,9 @@ serde_with.workspace = true
 serde_repr = "0.1"
 url = { workspace = true, features = ["serde"] }
 
+[features]
+default = ["std"]
+std = []
+
 [lints]
 workspace = true
