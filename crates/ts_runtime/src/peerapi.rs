@@ -279,7 +279,13 @@ async fn serve_on_netstack(
     }
 }
 
-#[cfg_attr(not(feature = "tun"), allow(dead_code))]
+#[cfg_attr(
+    any(
+        not(feature = "tun"),
+        not(any(target_os = "linux", target_os = "macos"))
+    ),
+    allow(dead_code)
+)]
 fn require_tun_name(tun_name: Option<&str>) -> std::io::Result<&str> {
     match tun_name {
         Some(name) if !name.is_empty() => Ok(name),
@@ -293,6 +299,7 @@ fn require_tun_name(tun_name: Option<&str>) -> std::io::Result<&str> {
 /// Bind peerAPI directly onto the node's own TUN tailnet IPv4 (`<self_v4>:<port>`) in TUN mode so
 /// clients dialing `http://<exit_v4>:<port>/dns-query` reach DoH without colliding with `Forwarder`.
 #[cfg(feature = "tun")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) async fn serve_host(
     bind_addr: SocketAddr,
     tun_name: Option<String>,

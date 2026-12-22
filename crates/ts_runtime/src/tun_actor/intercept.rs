@@ -948,7 +948,7 @@ fn parse_ipv4_peerapi(pkt: &[u8]) -> Option<ParsedIpv4PeerApi> {
 /// Match an inbound non-fragmented IPv4/TCP packet addressed to one of this node's active TUN
 /// addresses on `port` so non-Linux/macOS TUN mode can terminate PeerAPI inside the WireGuard
 /// datapath rather than on an unpinned host socket (`RT3 S3-5`).
-#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn is_ipv4_tun_peerapi_tcp(pkt: &[u8], allowed_dst_v4: &[Ipv4Addr], port: u16) -> bool {
     let Some(parsed) = parse_ipv4_peerapi(pkt) else {
         return false;
