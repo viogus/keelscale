@@ -981,3 +981,235 @@ fn post_644bda6_peer_db_control_idx_shadow_hijack_prevented() {
     assert!(db.remove(&owner_id).is_some());
     assert_eq!(db.get(&ctl_id).map(|(id, _)| id), Some(duplicate_id));
 }
+
+/// Raw mod-p helpers to construct a genuine X25519 cofactor-collision key: adding the
+/// Curve25519 order-2 point `(0, 0)` maps `u -> u^{-1} mod p`, yielding a torsion variant
+/// `P + T_2` whose `x25519_cofactor_id` equals the canonical key's (`[RT3 #8]`).
+fn cofactor_add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = u128::from(a[i]) + u128::from(b[i]) + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    (out, carry as u64)
+}
+
+fn cofactor_sub_p_if_ge(x: [u64; 4]) -> [u64; 4] {
+    const P: [u64; 4] = [
+        0xffff_ffff_ffff_ffed,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+    ];
+    let mut out = [0u64; 4];
+    let mut borrow = 0i128;
+    for i in 0..4 {
+        let d = i128::from(x[i]) - i128::from(P[i]) - borrow;
+        if d < 0 {
+            out[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    if borrow == 0 { out } else { x }
+}
+
+fn cofactor_mul_mod_p(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut wide = [0u64; 8];
+    for i in 0..4 {
+        let mut c = 0u128;
+        for j in 0..4 {
+            let cur = u128::from(wide[i + j]) + u128::from(a[i]) * u128::from(b[j]) + c;
+            wide[i + j] = cur as u64;
+            c = cur >> 64;
+        }
+        wide[i + 4] = c as u64;
+    }
+    // 2^256 ≡ 38 (mod 2^255 - 19).
+    let mut acc = [0u128; 5];
+    for i in 0..4 {
+        acc[i] = u128::from(wide[i]) + u128::from(wide[i + 4]) * 38;
+    }
+    let mut lo = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = acc[i] + carry;
+        lo[i] = s as u64;
+        carry = s >> 64;
+    }
+    let (lo, ov) = cofactor_add_raw(&lo, &[carry as u64 * 38, 0, 0, 0]);
+    let (lo, _) = cofactor_add_raw(&lo, &[ov * 38, 0, 0, 0]);
+    cofactor_sub_p_if_ge(cofactor_sub_p_if_ge(lo))
+}
+
+fn cofactor_inv_mod_p(u: [u8; 32]) -> [u8; 32] {
+    let mut base = [0u64; 4];
+    for i in 0..4 {
+        base[i] = u64::from_le_bytes(u[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    // p - 2 = 2^255 - 21
+    let exp: [u64; 4] = [
+        0xffff_ffff_ffff_ffeb,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+    ];
+    let mut res = [1u64, 0, 0, 0];
+    for bit in (0..255).rev() {
+        res = cofactor_mul_mod_p(res, res);
+        if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
+            res = cofactor_mul_mod_p(res, base);
+        }
+    }
+    assert_eq!(cofactor_mul_mod_p(res, base), [1, 0, 0, 0]);
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&res[i].to_le_bytes());
+    }
+    out
+}
+
+/// A pair of distinct canonical, contributory node keys sharing one X25519 cofactor id.
+fn cofactor_collision_keypair() -> (NodePublicKey, NodePublicKey) {
+    loop {
+        let k1 = ts_keys::NodePrivateKey::random().public_key().to_bytes();
+        let k2 = cofactor_inv_mod_p(k1);
+        if ts_keys::is_canonical_x25519_public(&k1)
+            && ts_keys::is_canonical_x25519_public(&k2)
+            && ts_keys::x25519_cofactor_id(&k1) == ts_keys::x25519_cofactor_id(&k2)
+        {
+            return (k1.into(), k2.into());
+        }
+    }
+}
+
+#[test]
+fn post_644bda6_peer_db_rehome_keeps_nk_cofactor_pairing_on_collision() {
+    let (k1, k2) = cofactor_collision_keypair();
+    assert_ne!(k1, k2);
+    let cofactor = ts_keys::x25519_cofactor_id(&k1.to_bytes()).expect("contributory");
+
+    let mut db = PeerDb::default();
+    let owner = Node {
+        id: 1,
+        stable_id: StableNodeId("z".into()),
+        node_key: k1,
+        ..rand_node()
+    };
+    let twin = Node {
+        id: 2,
+        stable_id: StableNodeId("m".into()),
+        node_key: k2,
+        ..rand_node()
+    };
+    let shadow = Node {
+        id: 3,
+        stable_id: StableNodeId("p".into()),
+        node_key: k1,
+        ..rand_node()
+    };
+
+    let owner_id = db.upsert(&owner);
+    assert_eq!(db.has(&owner.node_key), Some(owner_id));
+
+    // The torsion twin outranks the owner and takes both slots; the owner's nk slot is vacated.
+    let twin_id = db.upsert(&twin);
+    assert_eq!(db.has(&twin.node_key), Some(twin_id));
+    assert_eq!(
+        db.index_state.nk_cofactor_idx.get(&cofactor),
+        Some(&twin_id)
+    );
+    assert_eq!(db.has(&owner.node_key), None);
+
+    // A lower-ranked shadow record of the owner's key must not claim either slot.
+    let shadow_id = db.upsert(&shadow);
+    assert_eq!(db.has(&owner.node_key), None);
+
+    // Expiring the shadow must not half-insert `nk_idx[K1]` while the live twin holds the
+    // cofactor slot: the nk/cofactor pair moves (or stays) together.
+    let mut expired_shadow = shadow;
+    expired_shadow.expired = true;
+    let expired_id = db.upsert(&expired_shadow);
+    assert_eq!(expired_id, shadow_id);
+    assert_eq!(
+        db.has(&owner.node_key),
+        None,
+        "expired shadow must not half-own nk_idx while a colliding live peer owns the cofactor"
+    );
+    assert_eq!(
+        db.index_state.nk_cofactor_idx.get(&cofactor),
+        Some(&twin_id)
+    );
+    assert_eq!(db.has(&twin.node_key), Some(twin_id));
+
+    db.rebuild_unique_indices();
+    assert_eq!(db.has(&owner.node_key), None);
+    assert_eq!(
+        db.index_state.nk_cofactor_idx.get(&cofactor),
+        Some(&twin_id)
+    );
+    assert_eq!(db.has(&twin.node_key), Some(twin_id));
+}
+
+#[test]
+fn post_644bda6_peer_db_control_idx_rehomes_on_unsigned_id_change() {
+    let ctl_old: ts_control::NodeId = 100;
+    let ctl_new: ts_control::NodeId = 101;
+
+    let mut db = PeerDb::default();
+    let mut p = rand_node();
+    p.id = ctl_old;
+    p.stable_id = StableNodeId("p".into());
+    p.unsigned_peer_api_only = true;
+    let mut b = rand_node();
+    b.id = ctl_old;
+    b.stable_id = StableNodeId("z".into());
+    b.unsigned_peer_api_only = true;
+
+    let p_id = db.upsert(&p);
+    assert_eq!(db.get(&ctl_old).map(|(id, _)| id), Some(p_id));
+    let b_id = db.upsert(&b);
+    assert_eq!(db.get(&ctl_old).map(|(id, _)| id), Some(p_id));
+
+    // The unsigned peer moves to a new control id: the old id's control_idx must be rehomed
+    // to the remaining record instead of being left vacant.
+    let mut moved = p;
+    moved.id = ctl_new;
+    let moved_id = db.upsert(&moved);
+    assert_eq!(moved_id, p_id);
+    assert_eq!(db.get(&ctl_old).map(|(id, _)| id), Some(b_id));
+    assert_eq!(db.get(&ctl_new).map(|(id, _)| id), Some(p_id));
+}
+
+#[test]
+fn post_644bda6_peer_db_control_idx_rehomes_on_unsigned_tailnet_downgrade() {
+    let ctl_id: ts_control::NodeId = 200;
+
+    let mut db = PeerDb::default();
+    assert!(db.set_local_tailnet(Some("example.com".into())));
+    let mut p = rand_node();
+    p.id = ctl_id;
+    p.stable_id = StableNodeId("p".into());
+    p.unsigned_peer_api_only = true;
+    p.tailnet = Some("example.com".into());
+    let mut b = rand_node();
+    b.id = ctl_id;
+    b.stable_id = StableNodeId("z".into());
+    b.unsigned_peer_api_only = true;
+    b.tailnet = Some("example.com".into());
+
+    let p_id = db.upsert(&p);
+    let b_id = db.upsert(&b);
+    assert_eq!(db.get(&ctl_id).map(|(id, _)| id), Some(p_id));
+
+    // Leaving the local tailnet must rehome the control id to the remaining in-tailnet record.
+    let mut downgraded = p;
+    downgraded.tailnet = None;
+    let downgraded_id = db.upsert(&downgraded);
+    assert_eq!(downgraded_id, p_id);
+    assert_eq!(db.get(&ctl_id).map(|(id, _)| id), Some(b_id));
+}

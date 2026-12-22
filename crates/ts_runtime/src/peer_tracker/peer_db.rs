@@ -742,8 +742,13 @@ impl PeerDb {
 
         let old_live_snapshot = old
             .filter(|o| {
-                let dropped_control =
-                    peer_tier(o) > 0 && (peer_tier(new) < peer_tier(o) || o.id != new.id);
+                // Any identity change, tier drop, or in-local-tailnet downgrade vacates the old
+                // record's `control_idx` claim so a better-ranked remaining record with the same
+                // control id can take over (rehomed below); the `peer_tier(o) > 0` gate is gone so
+                // unsigned peers rehome too (`[3A-8]`).
+                let dropped_control = o.id != new.id
+                    || peer_tier(new) < peer_tier(o)
+                    || (o.in_local_tailnet(local_tn) && !new.in_local_tailnet(local_tn));
                 dropped_control
                     || (is_live(o)
                         && (!is_live(new)
@@ -1135,44 +1140,62 @@ impl PeerDb {
             }
         };
 
-        let (need_nk, live_only) = needs_rehome(
+        // `nk_idx` and `nk_cofactor_idx` must move as a pair so the 1:1
+        // `nk_idx[K] <-> nk_cofactor_idx[C]` invariant survives cofactor-collision shadow peers
+        // (`[RT3 #8]`): both slots are re-pointed to ONE canonical candidate matching the departed
+        // key, and only when each slot is vacant or held by the departed/non-live owner. A lone
+        // half-slot is repaired only toward the live owner of the other half.
+        let (need_nk, nk_live_only) = needs_rehome(
             &self.peers,
             self.index_state.nk_idx.get(&departed.node_key).copied(),
         );
-        if need_nk
-            && let Some(cand) = pick_candidate(
+        let dep_cid = Self::node_cofactor(departed);
+        let (need_cof, cof_live_only) = match dep_cid {
+            Some(cid) => needs_rehome(
+                &self.peers,
+                self.index_state.nk_cofactor_idx.get(&cid).copied(),
+            ),
+            None => (true, false),
+        };
+        if need_nk && need_cof {
+            if let Some(cand) = pick_candidate(
                 &self.peers,
                 &self.index_state.nk_idx,
                 &self.index_state.nk_cofactor_idx,
-                live_only,
+                nk_live_only || cof_live_only,
                 false,
                 &|n| {
                     ts_keys::is_canonical_x25519_public(&n.node_key.to_bytes())
                         && n.node_key == departed.node_key
                 },
-            )
-        {
-            self.index_state.nk_idx.insert(departed.node_key, cand);
-        }
-        if let Some(dep_cid) = Self::node_cofactor(departed) {
-            let (need_cof, live_only) = needs_rehome(
-                &self.peers,
-                self.index_state.nk_cofactor_idx.get(&dep_cid).copied(),
-            );
-            if need_cof
-                && let Some(cand) = pick_candidate(
-                    &self.peers,
-                    &self.index_state.nk_idx,
-                    &self.index_state.nk_cofactor_idx,
-                    live_only,
-                    false,
-                    &|n| {
-                        ts_keys::is_canonical_x25519_public(&n.node_key.to_bytes())
-                            && Self::node_cofactor(n) == Some(dep_cid)
-                    },
-                )
+            ) {
+                self.index_state.nk_idx.insert(departed.node_key, cand);
+                if let Some(cid) = dep_cid {
+                    self.index_state.nk_cofactor_idx.insert(cid, cand);
+                }
+            }
+        } else if need_nk {
+            // The cofactor slot is held by a live owner: only that owner may take the nk slot,
+            // and only when its key is the departed key, so a colliding shadow never half-owns.
+            if let Some(cid) = dep_cid
+                && let Some(owner) = self.index_state.nk_cofactor_idx.get(&cid).copied()
+                && self
+                    .peers
+                    .get(&owner)
+                    .is_some_and(|n| n.node_key == departed.node_key)
             {
-                self.index_state.nk_cofactor_idx.insert(dep_cid, cand);
+                self.index_state.nk_idx.insert(departed.node_key, owner);
+            }
+        } else if need_cof && let Some(cid) = dep_cid {
+            // The nk slot is held by a live owner whose key is the departed key: repair the
+            // vacant cofactor half of the pair.
+            if let Some(owner) = self.index_state.nk_idx.get(&departed.node_key).copied()
+                && self
+                    .peers
+                    .get(&owner)
+                    .is_some_and(|n| Self::node_cofactor(n) == Some(cid))
+            {
+                self.index_state.nk_cofactor_idx.insert(cid, owner);
             }
         }
 
