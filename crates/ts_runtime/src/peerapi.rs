@@ -279,6 +279,7 @@ async fn serve_on_netstack(
     }
 }
 
+#[cfg_attr(not(feature = "tun"), allow(dead_code))]
 fn require_tun_name(tun_name: Option<&str>) -> std::io::Result<&str> {
     match tun_name {
         Some(name) if !name.is_empty() => Ok(name),
