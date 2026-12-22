@@ -266,12 +266,11 @@ mod endpoint_serde {
 /// token would NOT match it (the field is written with its full path), which is why each alias
 /// spelling that appears on the struct needs its own rule.
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::netmap_vec_null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::netmap_btreemap_null_to_default")],
     ts_packetfilter::wire::Map => #[serde(default, deserialize_with = "crate::util::bounded_packet_filter_map")],
 )]
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+#[serde(remote = "Self")]
 pub struct MapResponse<'a> {
     /// Optionally specifies a unique opaque handle for this stateful [`MapResponse`] session.
     /// Servers may choose not to send it, and it's only sent on the first [`MapResponse`] in a
@@ -347,7 +346,11 @@ pub struct MapResponse<'a> {
     ///
     /// These are applied after `peers*`, but in practice, the control server should only
     /// send these on their own, without the `peers*` fields also set.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::netmap_patches_null_to_default"
+    )]
     pub peers_changed_patch: Vec<Option<PeerChange<'a>>>,
 
     /// How to update peers' [`last_seen`][crate::Node::last_seen] times (Go `PeerSeenChange`).
@@ -356,9 +359,17 @@ pub struct MapResponse<'a> {
     /// `last_seen` to now; `false` ⇒ clear `last_seen` (its value is unknown), NOT "mark offline".
     /// A peer's online state is driven exclusively by [`online_change`](Self::online_change) —
     /// conflating the two wrongly reports a peer offline merely because its last-seen is unknown.
+    #[serde(
+        default,
+        deserialize_with = "crate::util::netmap_btreemap_null_to_default"
+    )]
     pub peer_seen_change: BTreeMap<NodeId, bool>,
 
     /// Updates to peers' [`online`][crate::Node::online] states.
+    #[serde(
+        default,
+        deserialize_with = "crate::util::netmap_btreemap_null_to_default"
+    )]
     pub online_change: BTreeMap<NodeId, bool>,
 
     /// The DNS settings for the client to use.
@@ -421,6 +432,11 @@ pub struct MapResponse<'a> {
     // --------------------------------------------------------------------------------------------
     /// The [`UserProfile`]s associated with Tailscale nodes in the Tailnet. As of
     /// [`CapabilityVersion::V5`], contains only new or updated profiles.
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::netmap_vec_null_to_default"
+    )]
     pub user_profiles: Vec<UserProfile<'a>>,
 
     // --------------------------------------------------------------------------------------------
@@ -442,7 +458,11 @@ pub struct MapResponse<'a> {
     /// processed. A `nil`/absent map (and, in Go, an empty map) means no change.
     ///
     /// Either this or [`health`][MapResponse::health] is set, but not both.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::util::display_messages_null_to_default"
+    )]
     pub display_messages: BTreeMap<Cow<'a, str>, Option<DisplayMessage<'a>>>,
 
     // --------------------------------------------------------------------------------------------
@@ -476,6 +496,34 @@ pub struct MapResponse<'a> {
     /// control; the auto-update setting doesn't change if the tailnet admin flips the default
     /// after the node registered.
     pub default_auto_update: Option<bool>,
+}
+
+/// `MapResponse` deserializes through a response-wide budget scope: the packet-filter wire
+/// budget is shared by `PacketFilter` + `PacketFilters` (so they cannot stack independent
+/// budgets) and the map-response collection budget caps `Peers*`/`PeersChangedPatch`/
+/// `DNSConfig`/`DisplayMessages`/`CapMap` field families cumulatively. The `remote = "Self"`
+/// derive above emits an inherent `MapResponse::deserialize` (not the trait impl) so this manual
+/// impl can arm the scopes around it and fail the whole response once a budget overflows — the
+/// caller (the map stream) turns that into a fail-closed packet-filter lockdown instead of
+/// keeping a stale permissive filter.
+impl<'de: 'a, 'a> Deserialize<'de> for MapResponse<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let _wire_scope = ts_packetfilter::wire::begin_wire_filter_budget_scope();
+        let _map_scope = crate::util::begin_map_response_budget_scope();
+        let out = MapResponse::deserialize(deserializer)?;
+        if ts_packetfilter::wire::ambient_wire_filter_overflow() {
+            return Err(serde::de::Error::custom(
+                "packet filter wire budget exceeded",
+            ));
+        }
+        if crate::util::ambient_map_response_budget_overflow() {
+            return Err(serde::de::Error::custom("map response budget exceeded"));
+        }
+        Ok(out)
+    }
 }
 
 /// A structured health/display message pushed by the control plane (Go `tailcfg.DisplayMessage`,
@@ -583,6 +631,10 @@ pub struct PeerChange<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use alloc::{
+        format,
+        string::{String, ToString},
+    };
 
     #[test]
     fn endpoint() {
@@ -944,5 +996,203 @@ mod test {
         let absent = serde_json::from_str::<PeerChange>(r#"{ "NodeID": 1 }"#)
             .expect("PeerChange without Cap must decode");
         assert_eq!(absent.cap, None);
+    }
+
+    /// `PacketFilter` and every named `PacketFilters` entry share ONE wire packet-filter budget:
+    /// two rulesets of 20_000 rules each total 40_000 rules, over the 32_768 cumulative cap.
+    /// This used to pass because each ruleset parsed against its own fresh budget.
+    #[test]
+    fn packet_filter_wire_budget_shared_across_fields() {
+        let rule = r#"{"SrcIPs":["*"],"IPProto":[6],"DstPorts":[{"IP":"10.0.0.0/8","Ports":{"First":1,"Last":100}}]}"#;
+        let mut rules = String::from('[');
+        for i in 0..20_000 {
+            if i != 0 {
+                rules.push(',');
+            }
+            rules.push_str(rule);
+        }
+        rules.push(']');
+        let map = format!(r#"{{"Seq":1,"PacketFilter":{rules},"PacketFilters":{{"n1":{rules}}}}}"#);
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("packet filter wire budget exceeded"),
+            "expected wire budget failure, got: {err}"
+        );
+    }
+
+    /// `IPProto` values must charge the wire budget cumulatively (across rules), not per rule:
+    /// 513 rules of 256 protocols each total 131_328, over the 131_072 cumulative cap (the per-rule
+    /// field cap is 256, so each rule is individually valid). This used to pass because `IPProto`
+    /// was an unbudgeted field.
+    #[test]
+    fn ip_proto_wire_budget_cumulative() {
+        let mut protos = String::new();
+        for i in 0..256 {
+            if i != 0 {
+                protos.push(',');
+            }
+            protos.push('6');
+        }
+        let mut rules = String::from('[');
+        for i in 0..513 {
+            if i != 0 {
+                rules.push(',');
+            }
+            rules.push_str(&format!(r#"{{"SrcIPs":["*"],"IPProto":[{protos}]}}"#));
+        }
+        rules.push(']');
+        let map = format!(r#"{{"Seq":1,"PacketFilter":{rules}}}"#);
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("packet filter wire budget exceeded"),
+            "expected wire budget failure, got: {err}"
+        );
+    }
+
+    /// The wire `CapGrant` budget is aligned with the retained-side cap of 16_384: 17 rules of
+    /// 1024 grants each (the per-rule field cap) total 17_408, which must fail the wire budget,
+    /// not just the retained-side truncation.
+    #[test]
+    fn cap_grants_wire_budget_capped_at_16384() {
+        let mut grants = String::from('[');
+        for i in 0..1024 {
+            if i != 0 {
+                grants.push(',');
+            }
+            grants.push_str(r#"{"Dsts":["10.0.0.0/8"],"CapMap":{}}"#);
+        }
+        grants.push(']');
+        let mut rules = String::from('[');
+        for i in 0..17 {
+            if i != 0 {
+                rules.push(',');
+            }
+            rules.push_str(&format!(r#"{{"SrcIPs":["*"],"CapGrant":{grants}}}"#));
+        }
+        rules.push(']');
+        let map = format!(r#"{{"Seq":1,"PacketFilter":{rules}}}"#);
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("packet filter wire budget exceeded")
+                || msg.contains("packet filter sequence exceeds maximum permitted length"),
+            "expected wire budget failure, got: {err}"
+        );
+    }
+
+    /// `DisplayMessages` gets a cumulative budget of 256 entries: 257 must fail the whole
+    /// `MapResponse` decode, not silently truncate.
+    #[test]
+    fn display_messages_map_budget() {
+        let mut msgs = String::new();
+        for i in 0..257 {
+            if i != 0 {
+                msgs.push(',');
+            }
+            msgs.push_str(&format!(r#""k{i}":{{"Title":"t"}}"#));
+        }
+        let map = format!(r#"{{"Seq":1,"DisplayMessages":{{{msgs}}}}}}}"#);
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("map response budget exceeded")
+                || msg.contains("map exceeds maximum permitted entry count"),
+            "expected map budget failure, got: {err}"
+        );
+    }
+
+    /// `PeersChangedPatch` gets a cumulative budget of 4096 patches: 4097 must fail the whole
+    /// `MapResponse` decode.
+    #[test]
+    fn peers_changed_patch_map_budget() {
+        let mut patches = String::from('[');
+        for i in 0..4097 {
+            if i != 0 {
+                patches.push(',');
+            }
+            patches.push_str(&format!(r#"{{"NodeID":{i}}}"#));
+        }
+        patches.push(']');
+        let map = format!(r#"{{"Seq":1,"PeersChangedPatch":{patches}}}"#);
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("map response budget exceeded")
+                || msg.contains("sequence exceeds maximum permitted element count"),
+            "expected map budget failure, got: {err}"
+        );
+    }
+
+    /// DNS fields share one cumulative 32_768-entry budget: `Resolvers` + `FallbackResolvers` +
+    /// `Domains` + `Nameservers` + `CertDomains` (5 × 4096) + `ExtraRecords` (16_384) total 36_864
+    /// entries, which must fail the whole decode instead of silently dropping the tail.
+    #[test]
+    fn dns_config_map_budget_cumulative() {
+        let mut resolvers = String::from('[');
+        for i in 0..4096 {
+            if i != 0 {
+                resolvers.push(',');
+            }
+            resolvers.push_str(r#"{"Addr":"1.1.1.1:53"}"#);
+        }
+        resolvers.push(']');
+        let mut names = String::from('[');
+        for i in 0..4096 {
+            if i != 0 {
+                names.push(',');
+            }
+            names.push_str(&format!(r#""x{i}.example.com""#));
+        }
+        names.push(']');
+        let mut ips = String::from('[');
+        for i in 0..4096 {
+            if i != 0 {
+                ips.push(',');
+            }
+            ips.push_str(r#""1.1.1.1""#);
+        }
+        ips.push(']');
+        let mut extra = String::from('[');
+        for i in 0..16_384 {
+            if i != 0 {
+                extra.push(',');
+            }
+            extra.push_str(&format!(
+                r#"{{"Name":"a{i}.example.com.","Value":"1.2.3.4","Type":"A"}}"#
+            ));
+        }
+        extra.push(']');
+        let map = format!(
+            r#"{{"Seq":1,"DNSConfig":{{"Resolvers":{resolvers},"FallbackResolvers":{resolvers},"Domains":{names},"Nameservers":{ips},"CertDomains":{names},"ExtraRecords":{extra}}}}}"#
+        );
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        assert!(
+            err.to_string().contains("map response budget exceeded"),
+            "expected map budget failure, got: {err}"
+        );
+    }
+
+    /// `MapResponseBudget` charges cumulatively per bucket and latches an overflow flag once a
+    /// bucket's cap is exceeded — the primitive behind every cumulative map budget above.
+    #[test]
+    fn map_budget_charge_latches_overflow() {
+        let budget = crate::util::MapResponseBudget::new();
+        for _ in 0..crate::util::MAX_NETMAP_PEERS {
+            budget
+                .charge_bucket(crate::util::MapBudgetBucket::Peers, 1)
+                .expect("within peers budget");
+        }
+        assert!(budget.overflow_message().is_none());
+        assert!(
+            budget
+                .charge_bucket(crate::util::MapBudgetBucket::Peers, 1)
+                .is_err()
+        );
+        assert_eq!(
+            budget.overflow_message(),
+            Some("map response budget exceeded")
+        );
     }
 }

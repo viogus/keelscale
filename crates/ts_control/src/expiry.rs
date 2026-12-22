@@ -1603,9 +1603,7 @@ impl ExpiryManager {
                         memo.underlay_addresses.clear();
                         memo.derp_region = None;
                         memo.node_key = broken_peer;
-                        if is_wire_node
-                            && let Some(cid) = wire_latch_cid.or(peer_cofactor_id)
-                        {
+                        if is_wire_node && let Some(cid) = wire_latch_cid.or(peer_cofactor_id) {
                             memo.key_cofactor_id = Some(cid);
                         }
                     },
@@ -1775,9 +1773,7 @@ impl ExpiryManager {
                     memo.underlay_addresses.clear();
                     memo.derp_region = None;
                     memo.node_key = broken_peer;
-                    if is_wire_node
-                        && let Some(cid) = wire_latch_cid.or(peer_cofactor_id)
-                    {
+                    if is_wire_node && let Some(cid) = wire_latch_cid.or(peer_cofactor_id) {
                         memo.key_cofactor_id = Some(cid);
                     }
                     memo.expired_at_expiry = match (memo.expired_at_expiry, peer.node_key_expiry) {
@@ -1863,7 +1859,12 @@ impl ExpiryManager {
                             } else {
                                 mono_now
                             };
-                            self.note_active_live_peer(&peer.stable_id, cid, broken_peer, active_mono);
+                            self.note_active_live_peer(
+                                &peer.stable_id,
+                                cid,
+                                broken_peer,
+                                active_mono,
+                            );
                         }
                         let pristine = self
                             .remove_pristine(&peer.stable_id)
@@ -1894,9 +1895,8 @@ impl ExpiryManager {
                                 memo.node_key = broken_peer;
                                 memo.underlay_addresses.clear();
                                 memo.derp_region = None;
-                                if let Some(cid) = wire_latch_cid
-                                    .or(pristine_cid)
-                                    .or(peer_cofactor_id)
+                                if let Some(cid) =
+                                    wire_latch_cid.or(pristine_cid).or(peer_cofactor_id)
                                 {
                                     memo.key_cofactor_id = Some(cid);
                                 }
@@ -1920,9 +1920,7 @@ impl ExpiryManager {
                                 pristine_gen: 0,
                             },
                         );
-                        if let Some(cid) =
-                            wire_latch_cid.or(pristine_cid).or(peer_cofactor_id)
-                        {
+                        if let Some(cid) = wire_latch_cid.or(pristine_cid).or(peer_cofactor_id) {
                             self.latch_wire_expired_key(cid, broken_pristine);
                             self.remove_local_expired_key(&cid);
                         }

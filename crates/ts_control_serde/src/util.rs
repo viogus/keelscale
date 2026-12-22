@@ -51,6 +51,182 @@ pub const MAX_DERP_LATENCY_ENTRIES: usize = 512;
 pub const MAX_VIP_SERVICES: usize = 1024;
 /// Maximum addresses, ports, actions, or attributes on a single `ServiceDetails`.
 pub const MAX_VIP_DETAIL_ITEMS: usize = 256;
+/// Maximum cumulative `PeersChangedPatch` entries across one [`crate::MapResponse`].
+pub const MAX_NETMAP_PATCHES: usize = 4096;
+/// Maximum cumulative DNS-config collection entries across one [`crate::MapResponse`].
+pub const MAX_NETMAP_DNS_ENTRIES: usize = 32_768;
+/// Maximum cumulative `DisplayMessages` entries across one [`crate::MapResponse`].
+pub const MAX_NETMAP_DISPLAY_MESSAGES: usize = 256;
+/// Maximum cumulative node `CapMap` entries across one [`crate::MapResponse`].
+pub const MAX_NETMAP_CAP_MAP_ENTRIES: usize = 16_384;
+
+/// Cumulative deserialization budget shared by every bounded collection inside a single
+/// `MapResponse`.
+///
+/// Per-field caps alone let a hostile frame stack the same collection type across several
+/// fields (e.g. `Peers` + `PeersChanged`, every `DNSConfig` slice, every node `CapMap`) to
+/// amplify into unbounded retained allocations. Each bounded helper charges this budget as it
+/// finishes a collection, so the whole response fails once any field family exceeds its
+/// combined budget — and the failure is flagged so the caller can fail closed instead of
+/// keeping a stale filter.
+pub struct MapResponseBudget {
+    peers: core::sync::atomic::AtomicUsize,
+    patches: core::sync::atomic::AtomicUsize,
+    dns: core::sync::atomic::AtomicUsize,
+    display_messages: core::sync::atomic::AtomicUsize,
+    cap_map: core::sync::atomic::AtomicUsize,
+    overflow: core::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MapBudgetBucket {
+    Peers,
+    Patches,
+    Dns,
+    DisplayMessages,
+    CapMap,
+}
+
+impl MapResponseBudget {
+    /// Create a fresh, empty budget.
+    pub const fn new() -> Self {
+        Self {
+            peers: core::sync::atomic::AtomicUsize::new(0),
+            patches: core::sync::atomic::AtomicUsize::new(0),
+            dns: core::sync::atomic::AtomicUsize::new(0),
+            display_messages: core::sync::atomic::AtomicUsize::new(0),
+            cap_map: core::sync::atomic::AtomicUsize::new(0),
+            overflow: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Reset every counter, e.g. before reusing this budget for a new response.
+    pub fn reset(&self) {
+        self.peers.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.patches.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.dns.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.display_messages
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.cap_map.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.overflow
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn charge(counter: &core::sync::atomic::AtomicUsize, max: usize, n: usize) -> Result<(), ()> {
+        counter
+            .try_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |cur| cur.checked_add(n).filter(|next| *next <= max),
+            )
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    pub(crate) fn charge_bucket(
+        &self,
+        bucket: MapBudgetBucket,
+        n: usize,
+    ) -> Result<(), &'static str> {
+        let (counter, max, kind) = match bucket {
+            MapBudgetBucket::Peers => (
+                &self.peers,
+                MAX_NETMAP_PEERS,
+                "map response budget exceeded for peers",
+            ),
+            MapBudgetBucket::Patches => (
+                &self.patches,
+                MAX_NETMAP_PATCHES,
+                "map response budget exceeded for peers_changed_patch",
+            ),
+            MapBudgetBucket::Dns => (
+                &self.dns,
+                MAX_NETMAP_DNS_ENTRIES,
+                "map response budget exceeded for dns_config",
+            ),
+            MapBudgetBucket::DisplayMessages => (
+                &self.display_messages,
+                MAX_NETMAP_DISPLAY_MESSAGES,
+                "map response budget exceeded for display_messages",
+            ),
+            MapBudgetBucket::CapMap => (
+                &self.cap_map,
+                MAX_NETMAP_CAP_MAP_ENTRIES,
+                "map response budget exceeded for cap_map",
+            ),
+        };
+        match Self::charge(counter, max, n) {
+            Ok(()) => Ok(()),
+            Err(()) => {
+                self.overflow
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+                Err(kind)
+            }
+        }
+    }
+
+    /// Human-readable overflow indicator, set once a charge exceeds a bucket's cap.
+    pub fn overflow_message(&self) -> Option<&'static str> {
+        self.overflow
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .then_some("map response budget exceeded")
+    }
+}
+
+/// Ambient budget armed while a `MapResponse` is being deserialized.
+///
+/// Arming is blocking: a concurrent parse spins until the active scope drops, so every parse is
+/// budgeted and the ambient overflow flag always belongs to the parse that set it.
+static AMBIENT_MAP_BUDGET: MapResponseBudget = MapResponseBudget::new();
+static AMBIENT_MAP_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// RAII guard arming the ambient [`MapResponseBudget`] for one `MapResponse` deserialization.
+pub struct MapResponseBudgetScope {
+    armed: bool,
+}
+
+impl Drop for MapResponseBudgetScope {
+    fn drop(&mut self) {
+        if self.armed {
+            AMBIENT_MAP_ARMED.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Arm the ambient budget with fresh counters; returns a guard that disarms on drop.
+///
+/// If another scope is already active, this waits for it (spinning) — every parse gets a fresh,
+/// armed budget; a parse that reported the ambient overflow flag is the one that exceeded it.
+pub(crate) fn begin_map_response_budget_scope() -> MapResponseBudgetScope {
+    while AMBIENT_MAP_ARMED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        core::hint::spin_loop();
+    }
+    AMBIENT_MAP_BUDGET.reset();
+    MapResponseBudgetScope { armed: true }
+}
+
+/// The ambient budget when a scope is armed.
+pub(crate) fn ambient_map_response_budget() -> Option<&'static MapResponseBudget> {
+    AMBIENT_MAP_ARMED
+        .load(core::sync::atomic::Ordering::Acquire)
+        .then_some(&AMBIENT_MAP_BUDGET)
+}
+
+/// Whether the most recent ambient parse exceeded its map-response budget.
+pub fn ambient_map_response_budget_overflow() -> bool {
+    AMBIENT_MAP_BUDGET
+        .overflow
+        .load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a deserialization error message was produced by a map-response budget rejection.
+/// Unlike [`ambient_map_response_budget_overflow`], this is deterministic: every budget
+/// rejection aborts the parse with one of these messages, so callers can classify the error
+/// without racing another parse that resets the ambient flag.
+pub fn is_map_response_budget_overflow_error(msg: &str) -> bool {
+    msg.contains("map response budget exceeded")
+}
 
 /// Deserialize from a string field containing base64 by first decoding the base64, then
 /// invoking a [`BytesDeserializer`] to produce a `T`.
@@ -475,12 +651,21 @@ where
 }
 
 /// Bounded deserializer for `MapResponse.Peers` / `PeersChanged`.
+///
+/// Charges the ambient [`MapResponseBudget`] Peers bucket, so the two fields combined cannot
+/// exceed [`MAX_NETMAP_PEERS`].
 pub fn netmap_opt_peers<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_opt_vec::<D, T, MAX_NETMAP_PEERS>(d)
+    let out = bounded_opt_vec::<D, T, MAX_NETMAP_PEERS>(d)?;
+    if let (Some(budget), Some(peers)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::Peers, peers.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded deserializer for `MapResponse.PeersRemoved`.
@@ -492,13 +677,58 @@ where
     bounded_opt_vec::<D, T, MAX_NETMAP_PEER_IDS>(d)
 }
 
-/// Bounded `Vec` (`null` -> empty) for `MapResponse` top-level slices (`PeersChangedPatch`, `UserProfiles`).
+/// Bounded `Vec` (`null` -> empty) for `MapResponse.UserProfiles`.
+///
+/// Charges the ambient [`MapResponseBudget`] Peers bucket so profiles share the `Peers*` family
+/// budget.
 pub fn netmap_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_NETMAP_PEERS>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_NETMAP_PEERS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::Peers, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
+}
+
+/// Bounded `Vec` (`null` -> empty) for `MapResponse.PeersChangedPatch`.
+///
+/// Unlike the other top-level slices this uses a dedicated cumulative budget
+/// ([`MAX_NETMAP_PATCHES`]) so a patch stream cannot piggyback on the `Peers*` budget.
+pub fn netmap_patches_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let out = bounded_vec_null_to_default::<D, T, MAX_NETMAP_PATCHES>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::Patches, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
+}
+
+/// Bounded `BTreeMap` (`null` -> empty) for `MapResponse.DisplayMessages`.
+pub fn display_messages_null_to_default<'de, D, K, V>(
+    d: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_NETMAP_DISPLAY_MESSAGES>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::DisplayMessages, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `MapResponse` top-level maps (`OnlineChange`, `PeerSeenChange`).
@@ -517,13 +747,18 @@ where
 ///
 /// Uses a streaming [`ts_packetfilter::wire::WireFilterBudget`] so a ruleset whose per-rule
 /// fields are individually in bounds still aborts as soon as its cumulative allocations exceed
-/// the wire budget.
+/// the wire budget. When a `MapResponse` deserialization is in flight the ambient budget is
+/// used, so `PacketFilter` + `PacketFilters` share one cumulative budget instead of stacking
+/// independent ones.
 pub fn netmap_opt_packet_filter<'a, 'de: 'a, D>(
     d: D,
 ) -> Result<Option<ts_packetfilter::wire::Ruleset<'a>>, D::Error>
 where
     D: Deserializer<'de>,
 {
+    if let Some(budget) = ts_packetfilter::wire::ambient_wire_filter_budget() {
+        return serde::de::DeserializeSeed::deserialize(budget.ruleset_seed(), d);
+    }
     let budget = ts_packetfilter::wire::WireFilterBudget::new();
     serde::de::DeserializeSeed::deserialize(budget.ruleset_seed(), d)
 }
@@ -596,9 +831,10 @@ where
         }
     }
 
-    let budget = ts_packetfilter::wire::WireFilterBudget::new();
+    let local_budget = ts_packetfilter::wire::WireFilterBudget::new();
+    let budget = ts_packetfilter::wire::ambient_wire_filter_budget().unwrap_or(&local_budget);
     deserializer.deserialize_option(FilterMapVisitor {
-        budget: &budget,
+        budget,
         _marker: core::marker::PhantomData,
     })
 }
@@ -640,6 +876,9 @@ where
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `Node.CapMap`.
+///
+/// Charges the ambient [`MapResponseBudget`] CapMap bucket so cap maps across every node in a
+/// response cannot exceed [`MAX_NETMAP_CAP_MAP_ENTRIES`] combined.
 pub fn node_cap_map_null_to_default<'de, D, K, V>(
     d: D,
 ) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
@@ -648,10 +887,19 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_btreemap_null_to_default::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)
+    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::CapMap, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Option<BTreeMap>` for `PeerChange.CapMap`.
+///
+/// Charges the ambient [`MapResponseBudget`] CapMap bucket like
+/// [`node_cap_map_null_to_default`].
 pub fn node_opt_cap_map<'de, D, K, V>(
     d: D,
 ) -> Result<Option<alloc::collections::BTreeMap<K, V>>, D::Error>
@@ -660,7 +908,13 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_opt_btreemap::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)
+    let out = bounded_opt_btreemap::<D, K, V, MAX_NODE_SMALL_ITEMS>(d)?;
+    if let (Some(budget), Some(map)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::CapMap, map.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Vec` (`null` -> empty) for `ControlDialPlan.Candidates`.
@@ -673,21 +927,38 @@ where
 }
 
 /// Bounded `Vec` (`null` -> empty) for `DNSConfig` slices.
+///
+/// Charges the ambient [`MapResponseBudget`] Dns bucket so every DNS collection in one response
+/// cannot exceed [`MAX_NETMAP_DNS_ENTRIES`] combined.
 pub fn dns_vec_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_DNS_ITEMS>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_DNS_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::Dns, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Vec` (`null` -> empty) for `DNSConfig.ExtraRecords`.
+///
+/// Charges the ambient [`MapResponseBudget`] Dns bucket like [`dns_vec_null_to_default`].
 pub fn dns_extra_records_null_to_default<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_DNS_EXTRA_RECORDS>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_DNS_EXTRA_RECORDS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::Dns, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig.Routes`, capping both outer keys
@@ -712,6 +983,11 @@ where
     }
 
     let raw = bounded_btreemap_null_to_default::<D, K, BoundedResolvers<V>, MAX_DNS_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::Dns, raw.len())
+            .map_err(serde::de::Error::custom)?;
+    }
     Ok(raw
         .into_iter()
         .map(|(k, BoundedResolvers(v))| (k, v))
@@ -798,6 +1074,8 @@ where
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `DNSConfig` maps.
+///
+/// Charges the ambient [`MapResponseBudget`] Dns bucket like [`dns_vec_null_to_default`].
 pub fn dns_btreemap_null_to_default<'de, D, K, V>(
     d: D,
 ) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
@@ -806,5 +1084,11 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_btreemap_null_to_default::<D, K, V, MAX_DNS_ITEMS>(d)
+    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_DNS_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::Dns, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }

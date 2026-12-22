@@ -26,8 +26,14 @@ pub const MAX_WIRE_FILTER_RULES: usize = 32_768;
 pub const MAX_WIRE_FILTER_SRC_IPS: usize = 262_144;
 /// Maximum number of `DstPorts` entries accepted across one field.
 pub const MAX_WIRE_FILTER_DST_PORTS: usize = 131_072;
+/// Maximum number of `IpProtos` entries accepted across one field.
+pub const MAX_WIRE_FILTER_IP_PROTOS: usize = 131_072;
 /// Maximum number of `CapGrant` entries accepted across one field.
-pub const MAX_WIRE_FILTER_CAP_GRANTS: usize = 32_768;
+///
+/// Aligned with `MAX_RETAINED_CAP_GRANTS` (16 384): a larger wire limit only lets a
+/// 4x-amplified `CapGrant` map reach the control plane before the retained-side budget
+/// rejects it.
+pub const MAX_WIRE_FILTER_CAP_GRANTS: usize = 16_384;
 /// Maximum number of nested entries inside all `CapGrant`s accepted across one field.
 pub const MAX_WIRE_FILTER_CAP_ENTRIES: usize = 131_072;
 
@@ -36,13 +42,20 @@ pub const MAX_WIRE_FILTER_CAP_ENTRIES: usize = 131_072;
 /// Per-rule limits alone allow a frame with thousands of rules to amplify into an unbounded
 /// number of retained allocations. This budget is charged as serde visits each element so an
 /// oversized frame aborts before the offending element (and the rest of the frame) is materialized.
+///
+/// The counters are atomic so one budget can be shared by every bounded collection inside a
+/// single `MapResponse` (the two `PacketFilter`/`PacketFilters` fields must not stack separate
+/// budgets). The ambient instance is armed while such a response is being deserialized; outside
+/// an armed scope every field falls back to its own local budget.
 #[derive(Debug, Default)]
 pub struct WireFilterBudget {
-    rules: core::cell::Cell<usize>,
-    src_ips: core::cell::Cell<usize>,
-    dst_ports: core::cell::Cell<usize>,
-    cap_grants: core::cell::Cell<usize>,
-    cap_entries: core::cell::Cell<usize>,
+    rules: core::sync::atomic::AtomicUsize,
+    src_ips: core::sync::atomic::AtomicUsize,
+    dst_ports: core::sync::atomic::AtomicUsize,
+    ip_protos: core::sync::atomic::AtomicUsize,
+    cap_grants: core::sync::atomic::AtomicUsize,
+    cap_entries: core::sync::atomic::AtomicUsize,
+    overflow: core::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -50,88 +63,184 @@ pub(crate) enum BudgetBucket {
     Rules,
     SrcIps,
     DstPorts,
+    IpProtos,
     CapGrants,
     CapEntries,
-    Unbudgeted,
+}
+
+/// Ambient budget armed while a `MapResponse` is being deserialized.
+///
+/// Arming is blocking: a concurrent parse spins until the active scope drops, so every parse is
+/// budgeted and the ambient overflow flag always belongs to the parse that set it. Map decodes are
+/// single-flight in practice; the spin exists to keep the guarantee under test parallelism.
+static AMBIENT_BUDGET: WireFilterBudget = WireFilterBudget::new();
+static AMBIENT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// RAII guard arming the ambient [`WireFilterBudget`] for one `MapResponse` deserialization.
+pub struct WireFilterBudgetScope {
+    armed: bool,
+}
+
+impl Drop for WireFilterBudgetScope {
+    fn drop(&mut self) {
+        if self.armed {
+            AMBIENT_ARMED.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Arm the ambient budget with fresh counters; returns a guard that disarms on drop.
+///
+/// If another scope is already active, this waits for it (spinning) — every parse gets a fresh,
+/// armed budget; a parse that reported the ambient overflow flag is the one that exceeded it.
+pub fn begin_wire_filter_budget_scope() -> WireFilterBudgetScope {
+    while AMBIENT_ARMED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        core::hint::spin_loop();
+    }
+    AMBIENT_BUDGET.reset();
+    WireFilterBudgetScope { armed: true }
+}
+
+/// The ambient budget when a scope is armed.
+pub fn ambient_wire_filter_budget() -> Option<&'static WireFilterBudget> {
+    AMBIENT_ARMED
+        .load(core::sync::atomic::Ordering::Acquire)
+        .then_some(&AMBIENT_BUDGET)
+}
+
+/// Whether the most recent ambient parse exceeded its packet-filter wire budget.
+pub fn ambient_wire_filter_overflow() -> bool {
+    AMBIENT_BUDGET.overflow_message().is_some()
+}
+
+/// Whether a deserialization error message was produced by a packet-filter wire budget
+/// rejection. Unlike [`ambient_wire_filter_overflow`], this is deterministic: every budget
+/// rejection aborts the parse with one of these messages, so callers can classify the error
+/// without racing another parse that resets the ambient flag.
+pub fn is_wire_filter_budget_overflow_error(msg: &str) -> bool {
+    msg.contains("packet filter wire budget exceeded")
 }
 
 impl WireFilterBudget {
     /// Create a fresh, empty budget.
     pub const fn new() -> Self {
         Self {
-            rules: core::cell::Cell::new(0),
-            src_ips: core::cell::Cell::new(0),
-            dst_ports: core::cell::Cell::new(0),
-            cap_grants: core::cell::Cell::new(0),
-            cap_entries: core::cell::Cell::new(0),
+            rules: core::sync::atomic::AtomicUsize::new(0),
+            src_ips: core::sync::atomic::AtomicUsize::new(0),
+            dst_ports: core::sync::atomic::AtomicUsize::new(0),
+            ip_protos: core::sync::atomic::AtomicUsize::new(0),
+            cap_grants: core::sync::atomic::AtomicUsize::new(0),
+            cap_entries: core::sync::atomic::AtomicUsize::new(0),
+            overflow: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Reset every counter, e.g. before reusing this budget for a new payload.
+    pub fn reset(&self) {
+        self.rules.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.src_ips.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.dst_ports
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.ip_protos
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.cap_grants
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.cap_entries
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.overflow
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+
     fn charge(
-        counter: &core::cell::Cell<usize>,
+        counter: &core::sync::atomic::AtomicUsize,
         max: usize,
         n: usize,
         kind: &'static str,
     ) -> Result<(), &'static str> {
-        let next = counter.get().checked_add(n).ok_or(kind)?;
-        if next > max {
-            return Err(kind);
-        }
-        counter.set(next);
-        Ok(())
+        counter
+            .try_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |cur| cur.checked_add(n).filter(|next| *next <= max),
+            )
+            .map(|_| ())
+            .map_err(|_| kind)
     }
 
     pub(crate) fn charge_bucket(&self, bucket: BudgetBucket, n: usize) -> Result<(), &'static str> {
-        match bucket {
-            BudgetBucket::Rules => Self::charge(
+        let (counter, max, kind) = match bucket {
+            BudgetBucket::Rules => (
                 &self.rules,
                 MAX_WIRE_FILTER_RULES,
-                n,
                 "packet filter wire budget exceeded for rules",
             ),
-            BudgetBucket::SrcIps => Self::charge(
+            BudgetBucket::SrcIps => (
                 &self.src_ips,
                 MAX_WIRE_FILTER_SRC_IPS,
-                n,
                 "packet filter wire budget exceeded for src_ips",
             ),
-            BudgetBucket::DstPorts => Self::charge(
+            BudgetBucket::DstPorts => (
                 &self.dst_ports,
                 MAX_WIRE_FILTER_DST_PORTS,
-                n,
                 "packet filter wire budget exceeded for dst_ports",
             ),
-            BudgetBucket::CapGrants => Self::charge(
+            BudgetBucket::IpProtos => (
+                &self.ip_protos,
+                MAX_WIRE_FILTER_IP_PROTOS,
+                "packet filter wire budget exceeded for ip_protos",
+            ),
+            BudgetBucket::CapGrants => (
                 &self.cap_grants,
                 MAX_WIRE_FILTER_CAP_GRANTS,
-                n,
                 "packet filter wire budget exceeded for cap_grants",
             ),
-            BudgetBucket::CapEntries => Self::charge(
+            BudgetBucket::CapEntries => (
                 &self.cap_entries,
                 MAX_WIRE_FILTER_CAP_ENTRIES,
-                n,
                 "packet filter wire budget exceeded for cap_entries",
             ),
-            BudgetBucket::Unbudgeted => Ok(()),
+        };
+        match Self::charge(counter, max, n, kind) {
+            Ok(()) => Ok(()),
+            Err(k) => {
+                self.overflow
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+                Err(k)
+            }
         }
     }
 
+    /// Human-readable overflow indicator, set once a charge fails or a sequence probe
+    /// exhausts the remaining budget.
+    pub fn overflow_message(&self) -> Option<&'static str> {
+        self.overflow
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .then_some("packet filter wire budget exceeded")
+    }
+
+    pub(crate) fn mark_overflow(&self) {
+        self.overflow
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn remaining_bucket(&self, bucket: BudgetBucket) -> usize {
-        match bucket {
-            BudgetBucket::Rules => MAX_WIRE_FILTER_RULES.saturating_sub(self.rules.get()),
-            BudgetBucket::SrcIps => MAX_WIRE_FILTER_SRC_IPS.saturating_sub(self.src_ips.get()),
-            BudgetBucket::DstPorts => {
-                MAX_WIRE_FILTER_DST_PORTS.saturating_sub(self.dst_ports.get())
-            }
-            BudgetBucket::CapGrants => {
-                MAX_WIRE_FILTER_CAP_GRANTS.saturating_sub(self.cap_grants.get())
-            }
-            BudgetBucket::CapEntries => {
-                MAX_WIRE_FILTER_CAP_ENTRIES.saturating_sub(self.cap_entries.get())
-            }
-            BudgetBucket::Unbudgeted => usize::MAX,
-        }
+        let counter = match bucket {
+            BudgetBucket::Rules => &self.rules,
+            BudgetBucket::SrcIps => &self.src_ips,
+            BudgetBucket::DstPorts => &self.dst_ports,
+            BudgetBucket::IpProtos => &self.ip_protos,
+            BudgetBucket::CapGrants => &self.cap_grants,
+            BudgetBucket::CapEntries => &self.cap_entries,
+        };
+        let max = match bucket {
+            BudgetBucket::Rules => MAX_WIRE_FILTER_RULES,
+            BudgetBucket::SrcIps => MAX_WIRE_FILTER_SRC_IPS,
+            BudgetBucket::DstPorts => MAX_WIRE_FILTER_DST_PORTS,
+            BudgetBucket::IpProtos => MAX_WIRE_FILTER_IP_PROTOS,
+            BudgetBucket::CapGrants => MAX_WIRE_FILTER_CAP_GRANTS,
+            BudgetBucket::CapEntries => MAX_WIRE_FILTER_CAP_ENTRIES,
+        };
+        max.saturating_sub(counter.load(core::sync::atomic::Ordering::Relaxed))
     }
 
     /// Deserialize an optional ruleset (`null` -> `None`) while charging this budget.
@@ -190,10 +299,19 @@ impl<'de: 'a, 'a, 'b> serde::de::DeserializeSeed<'de> for RulesetSeed<'a, 'b> {
                 let budget = self.budget;
                 let cap_limit =
                     MAX_WIRE_FILTER_RULES.min(budget.remaining_bucket(BudgetBucket::Rules));
-                let rules =
-                    deserialize_seq_with_seed(seq, MAX_WIRE_FILTER_RULES, cap_limit, || {
-                        FilterRuleSeed::new(budget)
-                    })?;
+                let rules = deserialize_seq_with_seed(
+                    seq,
+                    MAX_WIRE_FILTER_RULES,
+                    cap_limit,
+                    budget,
+                    || FilterRuleSeed::new(budget),
+                )?;
+                // Charge the cumulative rules bucket so `PacketFilter` + `PacketFilters` share
+                // one budget (succeeds by construction: `cap_limit` respected the remaining
+                // budget).
+                budget
+                    .charge_bucket(BudgetBucket::Rules, rules.len())
+                    .map_err(serde::de::Error::custom)?;
                 Ok(Some(rules))
             }
         }
@@ -242,12 +360,14 @@ pub(crate) fn deserialize_seq_with_seed<'de, A, S>(
     mut seq: A,
     limit: usize,
     cap_limit: usize,
+    budget: &WireFilterBudget,
     make_seed: impl Fn() -> S,
 ) -> Result<alloc::vec::Vec<S::Value>, A::Error>
 where
     A: serde::de::SeqAccess<'de>,
     S: serde::de::DeserializeSeed<'de>,
 {
+    debug_assert!(cap_limit <= limit);
     let mut out = alloc::vec::Vec::with_capacity(
         seq.size_hint()
             .unwrap_or(0)
@@ -255,13 +375,21 @@ where
             .min(cap_limit)
             .min(64),
     );
-    while let Some(item) = seq.next_element_seed(make_seed())? {
-        if out.len() >= limit {
-            return Err(serde::de::Error::custom(
-                "packet filter sequence exceeds maximum permitted length",
-            ));
-        }
-        push_bounded(&mut out, item, limit);
+    while out.len() < cap_limit {
+        let Some(item) = seq.next_element_seed(make_seed())? else {
+            break;
+        };
+        push_bounded(&mut out, item, cap_limit);
+    }
+    // We stopped because the cap was reached, not because the sequence ended. If it continues,
+    // reject it — probing with `IgnoredAny` so the offending element is never materialized.
+    if out.len() >= cap_limit && seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+        // Either way this is budget exhaustion at the wire cap: flag it so the caller can fail
+        // closed instead of keeping a stale filter.
+        budget.mark_overflow();
+        return Err(serde::de::Error::custom(
+            "packet filter wire budget exceeded",
+        ));
     }
     Ok(out)
 }

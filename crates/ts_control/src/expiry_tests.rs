@@ -2046,10 +2046,7 @@ fn post_0758be6_wire_expiry_normalizes_existing_pristine_and_clears_local_latch(
         .flag_expired_peer(&wp, t0)
         .expect("wire expiry must sanitize");
     assert_eq!(san.peer.node_key, broken);
-    let memo = em
-        .previously_expired
-        .get(&sid)
-        .expect("memo must exist");
+    let memo = em.previously_expired.get(&sid).expect("memo must exist");
     assert!(memo.wire_expired);
     assert_eq!(memo.node_key, broken, "memo must pin canonical broken key");
     assert_eq!(memo.key_cofactor_id, Some(cid));

@@ -524,11 +524,33 @@ fn map_frames_inner(
 /// it when it arrived. `None` on a frame that is not decodable as a `MapResponse`, which the live
 /// stream turns into "end the stream and reconnect".
 pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
-    let map_response: MapResponse = serde_json::from_slice(decoded)
-        .inspect_err(|e| {
+    let map_response: MapResponse = match serde_json::from_slice(decoded) {
+        Ok(map_response) => map_response,
+        Err(e) => {
             tracing::error!(error = %e, "deserializing netmap");
-        })
-        .ok()?;
+            // A wire-level budget overflow aborts deserialization *before* a `MapResponse`
+            // exists, so the normal overflow channels below never run. Classify the parse error
+            // itself (deterministic — the ambient flags can be reset by a concurrent parse) and
+            // broadcast a fail-closed update so the runtime latches lockdown instead of keeping
+            // the last (possibly permissive) filter ([H-02] / RT1-4).
+            let msg = e.to_string();
+            let wire_overflow = pf::wire::is_wire_filter_budget_overflow_error(&msg);
+            let map_overflow = ts_control_serde::util::is_map_response_budget_overflow_error(&msg);
+            if wire_overflow || map_overflow {
+                tracing::warn!(
+                    wire_overflow,
+                    map_overflow,
+                    "netmap budget overflow: failing packet filter closed"
+                );
+                return Some(StateUpdate {
+                    packetfilter_overflow: true,
+                    cap_grants_overflow: true,
+                    ..Default::default()
+                });
+            }
+            return None;
+        }
+    };
 
     tracing::trace!(?map_response);
 
@@ -1598,5 +1620,86 @@ mod tests {
                 .get("z-keep")
                 .is_some_and(Option::is_some)
         );
+    }
+
+    /// A frame whose packet-filter wire budget overflows aborts deserialization *before* a
+    /// `MapResponse` exists, so the normal overflow channels never run. `state_update_from_frame`
+    /// must recognize the ambient overflow sentinel and broadcast a fail-closed update so the
+    /// runtime latches lockdown instead of keeping the last (possibly permissive) filter.
+    #[test]
+    fn state_update_from_frame_fails_closed_on_wire_budget_overflow() {
+        let rule = r#"{"SrcIPs":["*"],"IPProto":[6],"DstPorts":[{"IP":"10.0.0.0/8","Ports":{"First":1,"Last":100}}]}"#;
+        let mut rules = String::from('[');
+        for i in 0..20_000 {
+            if i != 0 {
+                rules.push(',');
+            }
+            rules.push_str(rule);
+        }
+        rules.push(']');
+        let map = format!(r#"{{"Seq":1,"PacketFilter":{rules},"PacketFilters":{{"n1":{rules}}}}}"#);
+
+        let update = state_update_from_frame(map.as_bytes())
+            .expect("a wire-budget overflow must still produce a StateUpdate");
+        assert!(
+            update.packetfilter_overflow,
+            "overflow frame must set packetfilter_overflow (fail closed)"
+        );
+        assert!(
+            update.cap_grants_overflow,
+            "overflow frame must set cap_grants_overflow (fail closed)"
+        );
+        assert!(!update.from_cache);
+    }
+
+    /// The same fail-closed path must trigger for a map-response budget overflow. DNS fields
+    /// share one cumulative 32_768-entry budget; `Resolvers` + `FallbackResolvers` + `Domains` +
+    /// `Nameservers` + `CertDomains` (5 × 4096) + `ExtraRecords` (16_384) total 36_864 entries,
+    /// which aborts the parse with a map-budget error before a `MapResponse` exists.
+    #[test]
+    fn state_update_from_frame_fails_closed_on_map_budget_overflow() {
+        let mut resolvers = String::from('[');
+        for i in 0..4096 {
+            if i != 0 {
+                resolvers.push(',');
+            }
+            resolvers.push_str(r#"{"Addr":"1.1.1.1:53"}"#);
+        }
+        resolvers.push(']');
+        let mut names = String::from('[');
+        for i in 0..4096 {
+            if i != 0 {
+                names.push(',');
+            }
+            names.push_str(&format!(r#""x{i}.example.com""#));
+        }
+        names.push(']');
+        let mut ips = String::from('[');
+        for i in 0..4096 {
+            if i != 0 {
+                ips.push(',');
+            }
+            ips.push_str(r#""1.1.1.1""#);
+        }
+        ips.push(']');
+        let mut extra = String::from('[');
+        for i in 0..16_384 {
+            if i != 0 {
+                extra.push(',');
+            }
+            extra.push_str(&format!(
+                r#"{{"Name":"a{i}.example.com.","Value":"1.2.3.4","Type":"A"}}"#
+            ));
+        }
+        extra.push(']');
+        let map = format!(
+            r#"{{"Seq":1,"DNSConfig":{{"Resolvers":{resolvers},"FallbackResolvers":{resolvers},"Domains":{names},"Nameservers":{ips},"CertDomains":{names},"ExtraRecords":{extra}}}}}"#
+        );
+
+        let update = state_update_from_frame(map.as_bytes())
+            .expect("a map-budget overflow must still produce a StateUpdate");
+        assert!(update.packetfilter_overflow);
+        assert!(update.cap_grants_overflow);
+        assert!(!update.from_cache);
     }
 }
