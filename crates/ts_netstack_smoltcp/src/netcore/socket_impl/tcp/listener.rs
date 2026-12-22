@@ -525,25 +525,38 @@ impl Netstack {
                         .and_then(|(bucket, _)| src_oldest_ho.get(bucket).copied())
                         .map(|idx| (true, idx))
                 } else {
-                    let acc_fair_share = (backlog / acc_counts.len().max(1)).max(1);
+                    // The half-open fair share is half the backlog divided by ALL source buckets
+                    // (half-open + accepted) so a single attacker bucket can never ride a
+                    // per-class share that lets it consume the whole backlog; a lone legitimate
+                    // SYN spread across buckets is protected. Established sockets are only shed
+                    // when a single source bucket hogs more than half the backlog, so an
+                    // accept-queue hog can never evict a legitimate half-open entry.
+                    let total_buckets = (ho_counts.len() + acc_counts.len()).max(1);
+                    let ho_fair_share = ((backlog / 2) / total_buckets).max(1);
                     let mut picked = None;
                     if ho_len > 0 {
-                        let ho_fair_share = (ho_len / ho_counts.len().max(1)).max(1);
                         picked = ho_counts
                             .iter()
                             .filter(|&(_, &cnt)| cnt > ho_fair_share)
-                            .max_by_key(|&(_, &cnt)| cnt)
+                            .max_by_key(|&(bucket, &cnt)| {
+                                (cnt, core::cmp::Reverse(src_oldest_ho.get(bucket).copied()))
+                            })
                             .and_then(|(bucket, _)| src_oldest_ho.get(bucket).copied())
                             .map(|idx| (true, idx));
                     }
-                    picked.or_else(|| {
-                        acc_counts
+                    if picked.is_none()
+                        && acc_counts.values().copied().max().unwrap_or(0) > backlog / 2
+                    {
+                        picked = acc_counts
                             .iter()
-                            .filter(|&(_, &cnt)| cnt > acc_fair_share)
-                            .max_by_key(|&(_, &cnt)| cnt)
+                            .filter(|&(_, &cnt)| cnt > 1)
+                            .max_by_key(|&(bucket, &cnt)| {
+                                (cnt, core::cmp::Reverse(src_oldest_acc.get(bucket).copied()))
+                            })
                             .and_then(|(bucket, _)| src_oldest_acc.get(bucket).copied())
-                            .map(|idx| (false, idx))
-                    })
+                            .map(|idx| (false, idx));
+                    }
+                    picked
                 };
                 (total, picked)
             };
@@ -646,7 +659,8 @@ impl Netstack {
                             l.half_open_queue.remove(pos).map(|(sid, _)| (lh, sid))
                         })
                 } else if ho_total > 0 {
-                    let ho_fair_share = (ho_total / ho_counts.len().max(1)).max(1);
+                    let total_buckets = (ho_counts.len() + acc_counts.len()).max(1);
+                    let ho_fair_share = ((global_cap / 2) / total_buckets).max(1);
                     let over_ho = ho_counts
                         .iter()
                         .filter(|&(_, &cnt)| cnt > ho_fair_share)
@@ -668,6 +682,16 @@ impl Netstack {
                 };
                 ho_pick.or_else(|| {
                     if ho_forced {
+                        return None;
+                    }
+                    let max_acc_cnt = acc_counts.values().copied().max().unwrap_or(0);
+                    // Shed an established connection only when a single source bucket hogs more
+                    // than half the global cap, or when a single bucket holds every accepted
+                    // socket while no half-open socket exists; otherwise fall through to
+                    // listener-level shedding, which prefers half-open sockets.
+                    if max_acc_cnt <= global_cap / 2
+                        && !(acc_counts.len() == 1 && ho_total == 0 && max_acc_cnt > 0)
+                    {
                         return None;
                     }
                     let acc_fair_share = (global_cap / acc_counts.len().max(1)).max(1);
@@ -698,14 +722,18 @@ impl Netstack {
                         .filter(|l| !l.half_open_queue.is_empty())
                         .count()
                         .max(1);
-                    let active_listeners = self
+                    let acc_holding_listeners = self
                         .tcp_listeners
                         .values()
-                        .filter(|l| !l.half_open_queue.is_empty() || !l.accept_queue.is_empty())
-                        .count()
-                        .max(1);
+                        .filter(|l| !l.accept_queue.is_empty())
+                        .count();
                     let ho_listener_share = (ho_total / active_ho_listeners).max(1);
-                    let total_listener_share = (global_cap / active_listeners).max(1);
+                    // Accept-queue capacity is shared among listeners actually holding
+                    // established sockets (plus one slot for the half-open side), so listeners
+                    // that only hold SYNs cannot dilute the established-connection share.
+                    let total_listener_share = (global_cap
+                        / (acc_holding_listeners + usize::from(ho_total > 0)).max(1))
+                    .max(1);
                     let over_ho_lh = (ho_total > 0)
                         .then(|| {
                             self.tcp_listeners
@@ -1728,6 +1756,358 @@ mod tests {
         assert!(
             !stack.socket_set.iter().any(|(s, _)| s == dead_h.slot),
             "closed socket in accept_queue must be removed immediately"
+        );
+    }
+
+    /// Connect a fresh socket from `(remote, port)` and queue it on `lh`'s half-open queue,
+    /// returning its handle. Unlike `fill_half_open`, the socket has a real remote endpoint so
+    /// backlog shedding can bucket it by source address; distinct `port`s keep same-IP sockets
+    /// from colliding on one 4-tuple while sharing a source bucket.
+    fn connect_half_open(
+        stack: &mut Netstack,
+        lh: ListenerHandle,
+        remote: core::net::Ipv4Addr,
+        port: u16,
+    ) -> SocketId {
+        let mut sock = stack.new_tcp_socket();
+        sock.connect(stack.iface.context(), (remote, port), (SERVER, 1000))
+            .unwrap();
+        let h = stack.add_socket(sock);
+        let seq = stack.next_half_open_seq;
+        stack.next_half_open_seq = stack.next_half_open_seq.wrapping_add(1);
+        stack
+            .tcp_listeners
+            .get_mut(&lh)
+            .unwrap()
+            .half_open_queue
+            .push_back((h, seq));
+        h
+    }
+
+    /// Connect a fresh socket from `(remote, port)` and queue it on `lh`'s accept queue, returning
+    /// its handle, so backlog shedding can bucket established connections by source address.
+    fn connect_accepted(
+        stack: &mut Netstack,
+        lh: ListenerHandle,
+        remote: core::net::Ipv4Addr,
+        port: u16,
+    ) -> SocketId {
+        let mut sock = stack.new_tcp_socket();
+        sock.connect(stack.iface.context(), (remote, port), (SERVER, 1000))
+            .unwrap();
+        let h = stack.add_socket(sock);
+        stack
+            .tcp_listeners
+            .get_mut(&lh)
+            .unwrap()
+            .accept_queue
+            .push_back(h);
+        h
+    }
+
+    /// A single attacker source bucket of 2 half-open sockets plus 5 established in one /24
+    /// bucket and 1 in another: the old code's `ho_fair_share = ho_len` (2) never sheds ho while
+    /// its `acc_fair_share = 8/2 = 4` sheds the 5-bucket of established connections; the fixed
+    /// share `(8/2)/(1+2) = 1` sheds the attacker instead.
+    #[test]
+    fn single_listener_ho_bucket_over_total_bucket_share_sheds_attacker_not_established() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 8,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert!(stack.direct_set_ips([SERVER.into()]));
+        let lh = register_listener(&mut stack, 9300);
+        let ho = connect_half_open(
+            &mut stack,
+            lh,
+            core::net::Ipv4Addr::new(198, 51, 120, 1),
+            2000,
+        );
+        let ho2 = connect_half_open(
+            &mut stack,
+            lh,
+            core::net::Ipv4Addr::new(198, 51, 120, 1),
+            2001,
+        );
+        // 5 established in one source /24 bucket (same IP, distinct ports) + 1 in another /24.
+        let mut acc = Vec::new();
+        for port in 3000..3005 {
+            acc.push(connect_accepted(
+                &mut stack,
+                lh,
+                core::net::Ipv4Addr::new(203, 0, 113, 40),
+                port,
+            ));
+        }
+        acc.push(connect_accepted(
+            &mut stack,
+            lh,
+            core::net::Ipv4Addr::new(203, 0, 114, 40),
+            3005,
+        ));
+        assert_eq!(queue_len(&stack, lh), 8);
+
+        stack.enforce_listen_backlog(lh);
+
+        assert_eq!(
+            stack.tcp_listeners[&lh].half_open_queue.len(),
+            1,
+            "the attacker half-open bucket (2 > fair share 1) must be shed"
+        );
+        assert!(
+            stack.aborted_tcp_reap.contains(&ho) || stack.aborted_tcp_reap.contains(&ho2),
+            "the shed socket must come from the over-share half-open bucket"
+        );
+        assert!(
+            acc.iter()
+                .all(|h| stack.tcp_listeners[&lh].accept_queue.contains(h)),
+            "established connections must survive a below-half half-open backlog"
+        );
+    }
+
+    /// With a single accept-queue hog (`max_acc_cnt > backlog/2`), the backlog sheds the hog's
+    /// established sockets instead of a legitimate lone SYN: a legit half-open entry must never be
+    /// evicted by an accept hog that holds more than half the backlog in one source bucket.
+    #[test]
+    fn single_listener_accept_queue_hog_sheds_accepted_not_legit_syn() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 6,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert!(stack.direct_set_ips([SERVER.into()]));
+        let lh = register_listener(&mut stack, 9301);
+        let syn = connect_half_open(
+            &mut stack,
+            lh,
+            core::net::Ipv4Addr::new(198, 51, 130, 1),
+            4000,
+        );
+        let mut acc = Vec::new();
+        for port in 5000..5005 {
+            acc.push(connect_accepted(
+                &mut stack,
+                lh,
+                core::net::Ipv4Addr::new(203, 0, 113, 50),
+                port,
+            ));
+        }
+        assert_eq!(queue_len(&stack, lh), 6);
+
+        stack.enforce_listen_backlog(lh);
+
+        assert_eq!(
+            stack.tcp_listeners[&lh].half_open_queue.len(),
+            1,
+            "a lone legitimate SYN must not be evicted by an accept-queue hog"
+        );
+        assert_eq!(
+            stack.tcp_listeners[&lh]
+                .half_open_queue
+                .front()
+                .map(|&(h, _)| h),
+            Some(syn),
+            "the surviving half-open entry must be the original SYN"
+        );
+        assert_eq!(
+            stack.tcp_listeners[&lh].accept_queue.len(),
+            4,
+            "the hog (5 of 6 slots in one bucket) must shed one established socket"
+        );
+        assert!(
+            acc.iter().any(|h| stack.aborted_tcp_reap.contains(h)),
+            "the shed socket must come from the hog's accept bucket"
+        );
+    }
+
+    /// With `0 < ho_len <= backlog/2` spread evenly and no accept hog, the backlog sheds the
+    /// oldest half-open socket and never touches established connections.
+    #[test]
+    fn single_listener_below_half_no_hog_sheds_oldest_ho_and_protects_all_accepted() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 6,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert!(stack.direct_set_ips([SERVER.into()]));
+        let lh = register_listener(&mut stack, 9302);
+        let ho0 = connect_half_open(
+            &mut stack,
+            lh,
+            core::net::Ipv4Addr::new(198, 51, 140, 1),
+            6000,
+        );
+        let _ho1 = connect_half_open(
+            &mut stack,
+            lh,
+            core::net::Ipv4Addr::new(198, 51, 141, 1),
+            6001,
+        );
+        let mut acc = Vec::new();
+        for (ip, port) in [
+            (core::net::Ipv4Addr::new(203, 0, 113, 60), 7000),
+            (core::net::Ipv4Addr::new(203, 0, 114, 60), 7001),
+            (core::net::Ipv4Addr::new(203, 0, 115, 60), 7002),
+            (core::net::Ipv4Addr::new(203, 0, 116, 60), 7003),
+        ] {
+            acc.push(connect_accepted(&mut stack, lh, ip, port));
+        }
+        assert_eq!(queue_len(&stack, lh), 6);
+
+        stack.enforce_listen_backlog(lh);
+
+        assert_eq!(
+            stack.tcp_listeners[&lh].half_open_queue.len(),
+            1,
+            "below-half spread: shed the oldest half-open"
+        );
+        assert!(
+            stack.aborted_tcp_reap.contains(&ho0),
+            "the oldest half-open socket is the victim"
+        );
+        assert!(
+            acc.iter()
+                .all(|h| stack.tcp_listeners[&lh].accept_queue.contains(h)),
+            "no accept hog: established connections must all survive"
+        );
+    }
+
+    /// Multi-listener dilution: half-open-only listeners must not count toward the per-listener
+    /// accept share. With 6 half-open-only listeners and 2 accept-holding listeners under a global
+    /// cap of 16, the accept share is 16/(2+1) = 5, so listeners holding 5 established connections
+    /// are at (not above) share and the globally-oldest half-open SYN is shed instead.
+    #[test]
+    fn global_backlog_ho_only_listeners_do_not_dilute_accept_listener_share() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 32,
+                max_unaccepted_tcp_sockets: 16,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let ho_listeners: Vec<ListenerHandle> = (0..6u16)
+            .map(|i| register_listener(&mut stack, 9400 + i))
+            .collect();
+        for &lh in &ho_listeners {
+            fill_half_open(&mut stack, lh, 1);
+        }
+        let acc_listeners: Vec<ListenerHandle> = (0..2u16)
+            .map(|i| register_listener(&mut stack, 9500 + i))
+            .collect();
+        let mut acc = Vec::new();
+        for &lh in &acc_listeners {
+            for _ in 0..5 {
+                let s = stack.new_tcp_socket();
+                let h = stack.add_socket(s);
+                stack
+                    .tcp_listeners
+                    .get_mut(&lh)
+                    .unwrap()
+                    .accept_queue
+                    .push_back(h);
+                acc.push((lh, h));
+            }
+        }
+        let total: usize = stack
+            .tcp_listeners
+            .values()
+            .map(|l| l.half_open_queue.len() + l.accept_queue.len())
+            .sum();
+        assert_eq!(total, 16);
+
+        stack.enforce_global_unaccepted_backlog();
+
+        for (lh, h) in &acc {
+            assert!(
+                stack.tcp_listeners[lh].accept_queue.contains(h),
+                "established connections must survive a half-open-only listener sweep"
+            );
+        }
+        assert_eq!(
+            ho_listeners
+                .iter()
+                .map(|&lh| stack.tcp_listeners[&lh].half_open_queue.len())
+                .sum::<usize>(),
+            5,
+            "the shed socket must be a half-open SYN, not an established connection"
+        );
+    }
+
+    /// Global bucket-level share: a single attacker bucket of 4 half-open sockets (at a global cap
+    /// of 16) exceeds its total-bucket fair share of 2 and is shed instead of any of the 12
+    /// established connections spread across three buckets.
+    #[test]
+    fn global_backlog_ho_bucket_share_sheds_attacker_not_established() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_listen_backlog: 32,
+                max_unaccepted_tcp_sockets: 16,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        assert!(stack.direct_set_ips([SERVER.into()]));
+        let lh = register_listener(&mut stack, 9600);
+        let mut ho = Vec::new();
+        for port in 8000..8004 {
+            ho.push(connect_half_open(
+                &mut stack,
+                lh,
+                core::net::Ipv4Addr::new(198, 51, 150, 1),
+                port,
+            ));
+        }
+        // 12 established: 7 + 3 + 2 across three source /24 buckets.
+        let mut acc = Vec::new();
+        for port in 9000..9007 {
+            acc.push(connect_accepted(
+                &mut stack,
+                lh,
+                core::net::Ipv4Addr::new(203, 0, 113, 70),
+                port,
+            ));
+        }
+        for port in 9000..9003 {
+            acc.push(connect_accepted(
+                &mut stack,
+                lh,
+                core::net::Ipv4Addr::new(203, 0, 114, 70),
+                port,
+            ));
+        }
+        for port in 9000..9002 {
+            acc.push(connect_accepted(
+                &mut stack,
+                lh,
+                core::net::Ipv4Addr::new(203, 0, 115, 70),
+                port,
+            ));
+        }
+        assert_eq!(queue_len(&stack, lh), 16);
+
+        stack.enforce_global_unaccepted_backlog();
+
+        assert_eq!(
+            stack.tcp_listeners[&lh].half_open_queue.len(),
+            3,
+            "the attacker half-open bucket (4 > share 2) must be shed"
+        );
+        assert!(
+            ho.iter().any(|h| stack.aborted_tcp_reap.contains(h)),
+            "the shed socket must come from the attacker's half-open bucket"
+        );
+        assert!(
+            acc.iter()
+                .all(|h| stack.tcp_listeners[&lh].accept_queue.contains(h)),
+            "established connections must all survive"
         );
     }
 
