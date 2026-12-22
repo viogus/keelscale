@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "keel-control"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bart"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_bitset"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_capability"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_control"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_control_serde"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_derp"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_host_net"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "if-addrs",
  "ipnet",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_http_util"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "bytes",
  "futures",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "crypto_box",
  "serde",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packetfilter"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "hashbrown 0.17.1",
  "ipnet",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_transport"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "keelscale_packet",
 ]
