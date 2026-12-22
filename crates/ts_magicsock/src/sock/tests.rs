@@ -1554,7 +1554,11 @@ impl LanFixture {
         )
         .await
         .unwrap()
-        .with_binding_verifier(verifier_for(peer_disco.public_key(), peer_node));
+        .with_binding_verifier(verifier_for(peer_disco.public_key(), peer_node))
+        .with_member_verifier({
+            let peer_key = peer_disco.public_key();
+            Arc::new(move |d| *d == peer_key)
+        });
         Self {
             node,
             node_disco: node_disco.public_key(),
@@ -1676,7 +1680,8 @@ async fn moved_peer_is_learned_past_a_full_set_of_stale_sources() {
     )
     .await
     .unwrap()
-    .with_binding_verifier(verifier);
+    .with_binding_verifier(verifier)
+    .with_member_verifier(Arc::new(move |d| *d == old_pub || *d == new_pub));
     let ping = |from: &DiscoPrivateKey| {
         disco::seal_ping(
             from,
@@ -4572,7 +4577,8 @@ async fn binding_verifier_allows_bound_ping() {
         MagicSock::bind(localhost(), b_disco.clone(), b_node)
             .await
             .unwrap()
-            .with_binding_verifier(verifier),
+            .with_binding_verifier(verifier)
+            .with_member_verifier(Arc::new(move |d| *d == bound_disco)),
     );
     let b_addr = b.local_addr().unwrap();
 
@@ -4629,7 +4635,8 @@ async fn self_endpoints_does_not_learn_loopback_pong_src() {
         MagicSock::bind(localhost(), a_disco.clone(), a_node)
             .await
             .unwrap()
-            .with_binding_verifier(allow_all()),
+            .with_binding_verifier(allow_all())
+            .with_member_verifier(Arc::new(|_| true)),
     );
     // B answers A's pings, so it needs a verifier (fail-closed otherwise). Allow-all: the
     // binding check is covered elsewhere; here we exercise reflexive-address learning.
@@ -4637,7 +4644,8 @@ async fn self_endpoints_does_not_learn_loopback_pong_src() {
         MagicSock::bind(localhost(), b_disco.clone(), b_node)
             .await
             .unwrap()
-            .with_binding_verifier(allow_all()),
+            .with_binding_verifier(allow_all())
+            .with_member_verifier(Arc::new(|_| true)),
     );
     let a_addr = a.local_addr().unwrap();
     let b_addr = b.local_addr().unwrap();
@@ -8092,6 +8100,9 @@ async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poiso
         .await
         .unwrap()
         .with_binding_verifier(verifier)
+        .with_member_verifier(Arc::new(move |d| {
+            *d == real_srv_pub || *d == rogue_pub || *d == target_pub
+        }))
         .with_peer_cap_version(all_relay_capable());
 
     let req_bytes = sock
@@ -8229,7 +8240,8 @@ async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejec
     let mut sock = MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco.clone(), our_node)
         .await
         .unwrap()
-        .with_binding_verifier(verifier);
+        .with_binding_verifier(verifier)
+        .with_member_verifier(Arc::new(move |d| *d == honest_pub || *d == noisy_pub));
     sock.enable_ipv6 = true;
 
     // [D-H01] 2,500 unauthenticated off-tailnet `TS💬` frames + 200 frames from `noisy_disco`
@@ -8313,6 +8325,7 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
             .await
             .unwrap()
             .with_binding_verifier(verifier)
+            .with_member_verifier(Arc::new(move |d| *d == peer_pub || *d == server_pub))
             .with_peer_cap_version(all_relay_capable()),
     );
     sock.allow_loopback_relay();
@@ -8564,7 +8577,7 @@ async fn h08_replayed_udp_disco_ping_does_not_drain_sender_bucket() {
         .udp_disco_sender_buckets
         .lock()
         .unwrap()
-        .get(&sock.disco_replay_key(&peer_pub))
+        .get(&peer_pub.to_bytes())
         .map(|(mt, _)| *mt)
         .unwrap_or(32_000);
     assert!(
@@ -10350,6 +10363,9 @@ async fn post_644bda6_spoofed_0x09_drains_only_the_sender_bucket() {
         .await
         .unwrap()
         .with_binding_verifier(verifier)
+        .with_member_verifier(Arc::new(move |d| {
+            *d == real_srv_pub || *d == rogue_pub || *d == target_pub
+        }))
         .with_peer_cap_version(all_relay_capable());
 
     let req_bytes = sock

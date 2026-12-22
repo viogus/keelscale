@@ -604,20 +604,28 @@ cmd_failover() {
     fi
   fi
 
-  local cf_now
+  local cf_now cf_active_ip="" _cf_line
   cf_now=$(cf_api_with_fallback "$target" read "") || die "Cloudflare API read check failed"
-  log "  pre-flight OK ($target svc=$svc nodes=$nodes_cnt cf=[$(printf '%s' "$cf_now" | tr '\n' ' ')])"
+  while IFS= read -r _cf_line; do
+    case "$_cf_line" in
+      content=*) cf_active_ip="${_cf_line#content=}" ;;
+    esac
+  done <<EOF
+$cf_now
+EOF
+  [ "$cf_active_ip" = "$PRIMARY_IP" ] \
+    || die "Refusing failover: Cloudflare active A record is '${cf_active_ip:-unknown}', not $PRIMARY_HOST ($PRIMARY_IP); this would split-brain the control plane"
+  log "  pre-flight OK ($target svc=$svc nodes=$nodes_cnt, cf active=$cf_active_ip)"
 
   if [ "$dry_run" = "1" ]; then
     log "[DRY-RUN] Planned failover actions:"
-    log "  1. (best-effort) on $PRIMARY_HOST: create /etc/headscale/SYNC_PAUSED & comment headscale-sync-standby in /etc/crontabs/root"
-    log "  2. Mark $target (and best-effort other standby) with /etc/headscale/PROMOTED_PRIMARY"
-    log "  3. Cloudflare PUT $DOMAIN A -> $target_ip (ttl=300, proxied=false)"
-    log "  4. Restart dnsmasq on routers (${ROUTER_DNSMASQ_HOSTS:-none})"
-    log "  5. Poll dig +short $DOMAIN @1.1.1.1 for $target_ip"
-    if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
-      log "  6. Sync DERP authorized node keys from $target to relays"
-    fi
+    log "  1. On $PRIMARY_HOST: create /etc/headscale/SYNC_PAUSED & comment headscale-sync-standby in /etc/crontabs/root"
+    log "  2. Mark only $target with /etc/headscale/PROMOTED_PRIMARY (clear stale marker on other standby)"
+    log "  3. Sync DERP authorized node keys from $target to relays (if configured)"
+    log "  4. Stop headscale on $PRIMARY_HOST (single-writer fence) and verify it is inactive"
+    log "  5. Cloudflare PUT $DOMAIN A -> $target_ip (ttl=300, proxied=false)"
+    log "  6. Restart dnsmasq on routers (${ROUTER_DNSMASQ_HOSTS:-none})"
+    log "  7. Poll dig +short $DOMAIN @1.1.1.1 for $target_ip"
     return 0
   fi
 
@@ -632,9 +640,9 @@ cmd_failover() {
 
   local other_standby="$STANDBY_INTL_HOST"
   [ "$target" = "$STANDBY_INTL_HOST" ] && other_standby="$STANDBY_CN_HOST"
-  log "Marking $target (and best-effort $other_standby) as promoted primary (/etc/headscale/PROMOTED_PRIMARY)..."
+  log "Marking only $target as promoted primary (/etc/headscale/PROMOTED_PRIMARY)..."
   run_root "$target" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY'
-  run_root "$other_standby" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null || true
+  run_root "$other_standby" 'rm -f /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null || true
 
   if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
     log "Syncing DERP authorized node keys from $target before DNS cutover..."
@@ -642,14 +650,44 @@ cmd_failover() {
       || die "DERP key sync from $target failed; refusing failover (DNS unchanged)"
   fi
 
+  local primary_was_active=0
+  if is_systemd_host "$PRIMARY_HOST"; then
+    if run_root "$PRIMARY_HOST" 'systemctl is-active --quiet headscale' 2>/dev/null; then primary_was_active=1; fi
+  else
+    if run_root "$PRIMARY_HOST" 'rc-service headscale status >/dev/null 2>&1' 2>/dev/null; then primary_was_active=1; fi
+  fi
+  log "Stopping headscale on $PRIMARY_HOST before DNS cutover (single-writer fence)..."
+  if is_systemd_host "$PRIMARY_HOST"; then
+    run_root "$PRIMARY_HOST" 'systemctl stop headscale' \
+      || die "Failed to stop headscale on $PRIMARY_HOST; refusing failover (DNS unchanged)"
+    run_root "$PRIMARY_HOST" '! systemctl is-active --quiet headscale' \
+      || die "headscale still active on $PRIMARY_HOST after stop; refusing failover (DNS unchanged)"
+  else
+    run_root "$PRIMARY_HOST" 'rc-service headscale stop >/dev/null 2>&1 || true' \
+      || die "Failed to stop headscale on $PRIMARY_HOST; refusing failover (DNS unchanged)"
+    run_root "$PRIMARY_HOST" '! rc-service headscale status >/dev/null 2>&1' \
+      || die "headscale still active on $PRIMARY_HOST after stop; refusing failover (DNS unchanged)"
+  fi
+  log "  $PRIMARY_HOST headscale fenced (inactive)"
+
   log "Updating Cloudflare A record $DOMAIN -> $target_ip..."
   local cf_upd
-  cf_upd=$(cf_api_with_fallback "$target" update "$target_ip") || die "Cloudflare DNS update failed"
+  if ! cf_upd=$(cf_api_with_fallback "$target" update "$target_ip"); then
+    if [ "$primary_was_active" = "1" ]; then
+      warn "Cloudflare DNS update failed; restarting headscale on $PRIMARY_HOST..."
+      if is_systemd_host "$PRIMARY_HOST"; then
+        run_root "$PRIMARY_HOST" 'systemctl start headscale' || warn "failed to restart headscale on $PRIMARY_HOST"
+      else
+        run_root "$PRIMARY_HOST" 'rc-service headscale start' || warn "failed to restart headscale on $PRIMARY_HOST"
+      fi
+    fi
+    die "Cloudflare DNS update failed"
+  fi
   log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
 
   flush_router_dnsmasq
   if ! poll_dns_1111 "$target_ip"; then
-    die "Failover DNS change to $target ($target_ip) not confirmed via @1.1.1.1; investigate propagation/status"
+    die "Failover DNS change to $target ($target_ip) not confirmed via @1.1.1.1; $PRIMARY_HOST remains fenced; investigate propagation/status"
   fi
   log "Failover to $target ($target_ip) complete."
 }

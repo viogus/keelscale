@@ -163,7 +163,7 @@ fn read_private_key_limited(
         };
         validate_direct_parent(parent, label)?;
     }
-    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7027, true)
+    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7077, true)
 }
 
 fn read_regular_limited_checked(

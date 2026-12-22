@@ -1182,7 +1182,10 @@ impl MagicSock {
     pub(super) fn disco_key_is_known_member(&self, sender: &DiscoPublicKey) -> bool {
         match self.member_verifier.as_ref() {
             Some(verify) => verify(sender),
-            None => self.disco_sender_is_member(sender),
+            None => {
+                self.warn_no_verifier_once();
+                false
+            }
         }
     }
 
@@ -2208,6 +2211,8 @@ impl MagicSock {
             .chain(live_relay_servers.iter())
             .copied()
             .collect();
+        let keep_senders: std::collections::HashSet<[u8; 32]> =
+            all_keep_keys.iter().map(|k| k.to_bytes()).collect();
         for k in all_keep_keys {
             let cached = lock(&self.key_cofactors).get(&k).copied();
             if let Some(cid) = cached {
@@ -2234,7 +2239,7 @@ impl MagicSock {
         lock(&self.pre_aead_disco_boxes).retain(|k, _| keep_aux(k));
         {
             let mut sb = lock(&self.udp_disco_sender_buckets);
-            sb.retain(|cid, _| keep_cids.contains(cid));
+            sb.retain(|sender, _| keep_senders.contains(sender));
         }
         {
             let mut dsb = lock(&self.derp_signal_buckets);

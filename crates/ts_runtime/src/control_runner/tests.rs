@@ -2504,6 +2504,17 @@ mod post_644bda6_control_runner_regression_tests {
     }
 
     #[test]
+    fn post_21074fa_running_clears_pending_reauth_episode_guard() {
+        let mut cooldown = Some(std::time::Instant::now());
+        let mut pending = true;
+        super::super::reauth_gate::clear_pending_reauth_on_running(&mut cooldown, &mut pending);
+        assert!(!pending);
+        assert!(cooldown.is_none());
+        // The gate must now allow cached self-node re-evaluation again (no stuck episode).
+        assert!(cached_self_reeval_allowed(false, false, false, pending));
+    }
+
+    #[test]
     fn post_644bda6_needs_login_and_reauth_block_untrusted_latch_recovery() {
         let login = DeviceState::NeedsLogin(url::Url::parse("https://login.example/auth").unwrap());
         assert!(!untrusted_latch_recovery_state_allowed(&login));

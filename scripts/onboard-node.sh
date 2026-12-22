@@ -56,6 +56,7 @@ SKIP_DERP_SYNC=0
 DRY_RUN=0
 TMPD=""
 RESOLVED_ASSET=""
+SNAP_DIR=""
 
 log()  { printf '[onboard] %s\n' "$*"; }
 warn() { printf '[onboard] WARN: %s\n' "$*" >&2; }
@@ -64,6 +65,9 @@ die()  { printf '[onboard] ERROR: %s\n' "$*" >&2; exit 1; }
 cleanup_tmp() {
   if [ -n "$TMPD" ] && [ -d "$TMPD" ]; then
     rm -rf "$TMPD"
+  fi
+  if [ -n "$SNAP_DIR" ] && [ -d "$SNAP_DIR" ]; then
+    rm -rf "$SNAP_DIR"
   fi
 }
 trap cleanup_tmp EXIT
@@ -586,6 +590,10 @@ R_INIT="$2"
 R_UID="$3"
 R_SUDO_OK="$4"
 R_STATE="$5"
+
+if [ "$R_STATE" = "Running" ]; then
+  die "Target '$TARGET_SSH_RAW' already has keelscaled Running; refusing re-onboard/overwrite (use deploy-fleet.sh to upgrade, or stop keelscaled first)"
+fi
 
 [ "$R_SUDO_OK" = "1" ] || die "Target user uid=$R_UID lacks passwordless sudo -n"
 T_SUDO=""
@@ -1233,7 +1241,6 @@ if [ "$R_INIT" = "procd+apk" ]; then
       ARTIFACT_PATH="$RESOLVED_ASSET"
     fi
   fi
-  [ -z "$ARTIFACT_PATH" ] || verify_apk_pkg "$ARTIFACT_PATH" "$OW_ARCH"
 else
   if [ -n "$BIN_OVERRIDE" ]; then
     ARTIFACT_PATH="$BIN_OVERRIDE"
@@ -1253,11 +1260,23 @@ else
       ARTIFACT_PATH="$RESOLVED_ASSET"
     fi
   fi
-  [ -z "$ARTIFACT_PATH" ] || verify_elf_bin "$ARTIFACT_PATH" "$R_ARCH" "$R_INIT"
 fi
 
 WANT_SHA="will-fetch-${REL_TAG}"
 if [ -n "$ARTIFACT_PATH" ]; then
+  # Snapshot the artifact into a private 0700 directory and verify/hash/stream only
+  # that snapshot, closing the verify/stream TOCTOU window.
+  SNAP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/.keelscale-onboard-src.XXXXXX")
+  chmod 0700 "$SNAP_DIR"
+  SNAP_PATH="$SNAP_DIR/artifact"
+  cp -f -- "$ARTIFACT_PATH" "$SNAP_PATH"
+  chmod 0400 "$SNAP_PATH"
+  ARTIFACT_PATH="$SNAP_PATH"
+  if [ "$ARTIFACT_KIND" = "apk" ]; then
+    verify_apk_pkg "$ARTIFACT_PATH" "$OW_ARCH"
+  else
+    verify_elf_bin "$ARTIFACT_PATH" "$R_ARCH" "$R_INIT"
+  fi
   WANT_SHA=$(sha256_local "$ARTIFACT_PATH")
   is_hex64 "$WANT_SHA" || die "Unexpected local SHA-256 '$WANT_SHA'"
 fi
@@ -1560,6 +1579,11 @@ else
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
+    if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
+      APPLIED=1
+      echo \"keelscaled already Running; skipping activation/restart\"
+      exit 0
+    fi
     if [ \"\$1\" = \"systemd\" ]; then
       if systemctl is-active --quiet tailscaled.service 2>/dev/null; then TS_WAS_RUNNING=1; fi
       if systemctl is-enabled --quiet tailscaled.service 2>/dev/null; then TS_WAS_ENABLED=1; fi

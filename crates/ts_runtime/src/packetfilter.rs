@@ -394,6 +394,7 @@ impl PacketfilterUpdater {
                     .pfxs
                     .len()
                     .saturating_add(rule.src.caps.len())
+                    .saturating_add(rule.protos.len())
                     .saturating_add(rule.dst.iter().map(|d| d.ips.len()).sum())
             })
             .sum();

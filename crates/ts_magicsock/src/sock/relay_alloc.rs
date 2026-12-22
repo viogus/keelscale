@@ -761,15 +761,10 @@ impl MagicSock {
         let path_owner = lock(&self.paths)
             .inactive_owner_key(&sender)
             .unwrap_or(sender);
-        if self.has_seen_derp_disco_nonce(sender, rx_nonce)
-            || !self.allow_derp_peer_signal(path_owner, 3)
-        {
+        if self.has_seen_derp_disco_nonce(sender, rx_nonce) {
             return RelayedDisco::Consumed;
         }
         if !self.call_me_maybe_sender_allowed(&sender, &src.node_key) {
-            return RelayedDisco::Consumed;
-        }
-        if self.record_derp_disco_nonce(sender, rx_nonce) {
             return RelayedDisco::Consumed;
         }
         let [a, b] = client_disco;
@@ -795,6 +790,12 @@ impl MagicSock {
             return RelayedDisco::Consumed;
         }
         if !self.disco_key_is_known_member(&other) {
+            return RelayedDisco::Consumed;
+        }
+        if !self.allow_derp_peer_signal(path_owner, 3) {
+            return RelayedDisco::Consumed;
+        }
+        if self.record_derp_disco_nonce(sender, rx_nonce) {
             return RelayedDisco::Consumed;
         }
         let Some(endpoint) = srv.allocate_endpoint(client_disco) else {

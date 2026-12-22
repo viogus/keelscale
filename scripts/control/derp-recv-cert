@@ -574,6 +574,10 @@ for _cb in "$STAGE_DIR"/certblocks/*.pem; do
         echo "Certificate block failed X.509 validation" >&2
         exit 1
     }
+    openssl x509 -checkend 0 -noout -in "$_cb" >/dev/null 2>&1 || {
+        echo "Certificate block is already expired: $_cb" >&2
+        exit 1
+    }
 done
 openssl x509 -checkend 0 -noout -in "$STAGE_DIR/certblocks/001.pem" >/dev/null 2>&1 || {
     echo "Leaf certificate failed X.509 validation or is already expired" >&2
@@ -647,9 +651,19 @@ chmod 0600 "$TMP_KEY"
 revalidate_destinations
 dest_stat_is "$TMP_CRT" "0:0:1:644" || { echo "Temp cert file ownership/mode/nlink check failed: $TMP_CRT" >&2; exit 1; }
 dest_stat_is "$TMP_KEY" "0:0:1:600" || { echo "Temp key file ownership/mode/nlink check failed: $TMP_KEY" >&2; exit 1; }
-mv -f "$TMP_KEY" "$DST_KEY"
+# Keep a rollback copy of the currently installed pair; two renames are not a single
+# atomic operation, so restore the old key if the cert rename fails.
+if [ -f "$DST_KEY" ]; then cp -p "$DST_KEY" "$STAGE_DIR/prev.privkey.pem"; fi
+if [ -f "$DST_CRT" ]; then cp -p "$DST_CRT" "$STAGE_DIR/prev.fullchain.pem"; fi
+mv -f "$TMP_KEY" "$DST_KEY" || { echo "Failed to install private key" >&2; exit 1; }
 TMP_KEY=""
-mv -f "$TMP_CRT" "$DST_CRT"
+if ! mv -f "$TMP_CRT" "$DST_CRT"; then
+    if [ -f "$STAGE_DIR/prev.privkey.pem" ]; then
+        cp -p "$STAGE_DIR/prev.privkey.pem" "$DST_KEY" 2>/dev/null || true
+    fi
+    echo "Failed to install certificate; restored previous private key" >&2
+    exit 1
+fi
 TMP_CRT=""
 
 rm -rf "$STAGE_DIR"

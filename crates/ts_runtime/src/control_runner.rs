@@ -1171,7 +1171,10 @@ impl ControlRunner {
         let step = reauth_circuit_step(action, already_reauthing, self.reauth_attempts);
         self.reauth_attempts = step.attempts;
         if step.next == ReauthState::Running {
-            self.reauth_cooldown_until = None;
+            reauth_gate::clear_pending_reauth_on_running(
+                &mut self.reauth_cooldown_until,
+                &mut self.pending_auth_url_reauth,
+            );
             self.reauth_cooldown_timer.replace(None);
         }
         if step.next == ReauthState::Expired
@@ -1865,10 +1868,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                         matches!(*self.params.state_tx.borrow(), crate::DeviceState::Expired)
                             && self.has_reauth_key
                             && !self.reauth_exhausted
-                            && self.reauth_attempts < MAX_REAUTH_ATTEMPTS
-                            && self
-                                .reauth_cooldown_until
-                                .is_some_and(|until| mono_now >= until);
+                            && self.reauth_attempts < MAX_REAUTH_ATTEMPTS;
                     let active_nk = self.params.env.active_node_key_rx.borrow().public;
                     let untrusted_latch_recoverable = (self
                         .local_expired_self
@@ -2192,10 +2192,7 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
         let retry_ready = matches!(*self.params.state_tx.borrow(), crate::DeviceState::Expired)
             && self.has_reauth_key
             && !self.reauth_exhausted
-            && self.reauth_attempts < MAX_REAUTH_ATTEMPTS
-            && self
-                .reauth_cooldown_until
-                .is_some_and(|until| mono_now >= until);
+            && self.reauth_attempts < MAX_REAUTH_ATTEMPTS;
         if (!in_reauth_or_expired || retry_ready)
             && let Some(node) = node
         {

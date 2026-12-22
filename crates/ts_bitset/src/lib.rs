@@ -221,8 +221,11 @@ impl<const N_WORDS: usize> Bitset<N_WORDS> {
     }
 
     /// Retrieve the index of the next set bit that is greater than or equal to
-    /// `bit`.
+    /// `bit`, or `None` when `bit` is out of range or no later bit is set.
     pub const fn next_set(&self, bit: usize) -> Option<usize> {
+        if bit >= Self::N_BITS {
+            return None;
+        }
         let word = word_idx(bit);
 
         let first = self.0[word].unbounded_shr((bit & 63) as _);
@@ -864,6 +867,14 @@ mod test {
     #[should_panic]
     fn with_bits_upto_overflow() {
         Bitset256::with_bits_upto(321);
+    }
+
+    #[test]
+    fn next_set_out_of_range_returns_none() {
+        let bs = Bitset256::EMPTY.with_bit(255);
+        assert_eq!(None, bs.next_set(Bitset256::N_BITS));
+        assert_eq!(None, bs.next_set(Bitset256::N_BITS + 64));
+        assert_eq!(Some(255), bs.next_set(255));
     }
 
     #[test]

@@ -347,7 +347,9 @@ cleanup() {
   if [ "$_rc" -ne 0 ] || [ "$DRILL_FAILED" -ne 0 ]; then
     if docker inspect "$CTR_NAME" >/dev/null 2>&1; then
       echo "----- $CTR_NAME (last 40 log lines) -----" >&2
-      docker logs --tail 40 "$CTR_NAME" 2>&1 | sed -E 's/(authkey|nodekey|privkey|key)["'"'"'=: ]+[A-Za-z0-9_+/=:-]{16,}/\1=<redacted>/gi' >&2 || true
+      # Redact every long token-like run instead of matching only a few key names; the
+      # previous GNU-only `gi` sed flag also failed on BSD/macOS. POSIX sed -E is portable.
+      docker logs --tail 40 "$CTR_NAME" 2>&1 | sed -E 's/[A-Za-z0-9_+\/=:-]{16,}/<redacted>/g' >&2 || true
     fi
   fi
   docker rm -f "$CTR_NAME" >/dev/null 2>&1 || true

@@ -1816,7 +1816,8 @@ async fn post_644bda6_peer_sync_retains_rotated_inactive_disco_replay_sets() {
         MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco, our_node)
             .await
             .expect("the test underlay socket must bind")
-            .with_binding_verifier(allow_all),
+            .with_binding_verifier(allow_all)
+            .with_member_verifier(Arc::new(|_| true)),
     );
     let sock_addr = sock.local_addr().expect("bound socket address");
     let pump_sock = sock.clone();

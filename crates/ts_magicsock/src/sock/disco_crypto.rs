@@ -620,11 +620,15 @@ impl MagicSock {
         const GLOBAL_BURST_MT: u64 = 2_048_000;
         const GLOBAL_REFILL_PER_SEC: u64 = 1024;
         let now = Instant::now();
-        let cid = self.disco_replay_key(&sender);
+        // Key the per-sender bucket by the full public key, not its cofactor class: eight
+        // torsion-equivalent keys share one cofactor id, so a noisy member could otherwise drain
+        // the bucket of an unrelated peer with probability 1/8 (`RT2-1`). Replay sets remain
+        // cofactor-keyed on purpose (cross-key replay dedup).
+        let sender_key = sender.to_bytes();
         {
             let mut senders = lock(&self.udp_disco_sender_buckets);
             if senders.len() >= Self::MAX_DISCO_AUX_ENTRIES
-                && !senders.contains_key(&cid)
+                && !senders.contains_key(&sender_key)
                 && let Some(evict) = senders
                     .iter()
                     .min_by_key(|(_, (_, ts))| *ts)
@@ -632,7 +636,7 @@ impl MagicSock {
             {
                 senders.remove(&evict);
             }
-            let entry = senders.entry(cid).or_insert((SENDER_BURST_MT, now));
+            let entry = senders.entry(sender_key).or_insert((SENDER_BURST_MT, now));
             if !Self::refill_and_take_mt(entry, now, SENDER_BURST_MT, SENDER_REFILL_PER_SEC) {
                 return false;
             }

@@ -1392,8 +1392,15 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Outbound five-tuple tracking shared between `up_pump` (records locally-originated
         // ephemeral flows) and the PeerAPI datapath (rejects spoofed stale SYNs targeting them)
         // ([3B-3], [RT3-4]).
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let peerapi_outbound =
             std::sync::Arc::new(std::sync::Mutex::new(PeerApiOutboundTable::new()));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let up_outbound_track = Some(peerapi_outbound.clone());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let up_outbound_track: Option<
+            std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
+        > = None;
         self._joinset.spawn(up_pump(
             dev_up,
             up,
@@ -1401,7 +1408,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             dns_channel,
             device_config.mtu.get(),
             self_v4_rx,
-            peerapi_outbound.clone(),
+            up_outbound_track,
         ));
 
         // DOWN: dataplane -> device (diverting PeerAPI TCP into an in-datapath netstack on

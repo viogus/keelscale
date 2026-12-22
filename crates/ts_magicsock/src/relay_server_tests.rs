@@ -204,6 +204,7 @@ async fn derp_0x08_0x09_allocation_and_smart_failover_from_lossy_direct_to_peer_
             .await
             .unwrap()
             .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
             .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT)))
             .with_relay_alloc_authorizer(Arc::new(move |req_node, _| {
                 *req_node == authorized_requester
@@ -216,6 +217,7 @@ async fn derp_0x08_0x09_allocation_and_smart_failover_from_lossy_direct_to_peer_
             .await
             .unwrap()
             .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
             .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
     );
     let sock_b = Arc::new(
@@ -223,6 +225,7 @@ async fn derp_0x08_0x09_allocation_and_smart_failover_from_lossy_direct_to_peer_
             .await
             .unwrap()
             .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
             .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
     );
     sock_a.allow_loopback_relay();

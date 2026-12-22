@@ -189,7 +189,7 @@ fn read_private_key_limited(
         };
         crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
     }
-    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7027, true)
+    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7077, true)
 }
 
 fn read_regular_limited_checked(

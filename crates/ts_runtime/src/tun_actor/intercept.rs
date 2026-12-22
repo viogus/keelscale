@@ -555,7 +555,7 @@ pub(super) async fn up_pump(
     dns_channel: LazyForwarderChannel,
     mtu: u16,
     self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
-    outbound_track: std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
+    outbound_track: Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
 ) {
     // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
     // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
@@ -577,6 +577,8 @@ pub(super) async fn up_pump(
     // three background tasks. Owned here so tasks abort automatically if `up_pump` exits.
     let mut dns_tcp_tasks: JoinSet<()> = JoinSet::new();
     let mut dns_tcp_tx: Option<netstack::WakingPipeSender> = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _ = &outbound_track;
     let flush_outbound = |outbound: &mut Vec<ts_packet::PacketMut>| -> bool {
         if outbound.is_empty() {
             return true;
@@ -584,10 +586,13 @@ pub(super) async fn up_pump(
         // Record locally-originated ephemeral flows so the PeerAPI datapath can reject spoofed
         // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
         // TUN uplink: packets still forward.
-        if let Ok(mut track) = outbound_track.lock() {
-            let now = std::time::Instant::now();
-            for pkt in outbound.iter() {
-                track.record(pkt.as_ref(), now);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if let Some(outbound_track) = outbound_track.as_ref() {
+            if let Ok(mut track) = outbound_track.lock() {
+                let now = std::time::Instant::now();
+                for pkt in outbound.iter() {
+                    track.record(pkt.as_ref(), now);
+                }
             }
         }
         up.send(core::mem::take(outbound)).is_ok()
@@ -948,7 +953,7 @@ fn parse_ipv4_peerapi(pkt: &[u8]) -> Option<ParsedIpv4PeerApi> {
 /// Match an inbound non-fragmented IPv4/TCP packet addressed to one of this node's active TUN
 /// addresses on `port` so non-Linux/macOS TUN mode can terminate PeerAPI inside the WireGuard
 /// datapath rather than on an unpinned host socket (`RT3 S3-5`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn is_ipv4_tun_peerapi_tcp(pkt: &[u8], allowed_dst_v4: &[Ipv4Addr], port: u16) -> bool {
     let Some(parsed) = parse_ipv4_peerapi(pkt) else {
         return false;

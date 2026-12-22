@@ -230,8 +230,9 @@ pub struct MagicSock {
     /// the pre-binding ping/pong behavior install an explicit allow-all verifier.
     binding_verifier: Option<BindingVerifier>,
     /// Read-only disco membership check without `DiscoKeyObserved` side effects (used pre-AEAD and
-    /// for third-party `0x08` relay `other` validation). Falls back to `binding_verifier(k, None)`
-    /// when unset so standalone unit tests keep working.
+    /// for third-party `0x08` relay `other` validation). When unset we fail closed; the production
+    /// route layer always installs one via [`with_member_verifier`](Self::with_member_verifier),
+    /// and tests that exercise this path install an explicit allow-all member verifier as well.
     member_verifier: Option<MemberVerifier>,
     /// Optional netmap capability-version lookup (see [`PeerCapVersionLookup`]), wired by the
     /// netmap-owning route layer.
