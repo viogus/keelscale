@@ -8509,29 +8509,33 @@ async fn h07_known_ip_pre_aead_bucket_caps_single_source_without_starving_global
     let peer_b = DiscoPrivateKey::random().public_key();
     let attacker_ip: IpAddr = "198.51.100.10".parse().unwrap();
     let other_ip: IpAddr = "203.0.113.20".parse().unwrap();
+    let now = std::time::Instant::now();
     for i in 0..1_024 {
         assert!(
-            sock.try_take_udp_pre_aead_disco_token(
+            sock.try_take_udp_pre_aead_disco_token_at(
                 attacker_ip,
                 peer_a,
-                crate::relay::PreAeadAddrTier::ConfirmedAddr
+                crate::relay::PreAeadAddrTier::ConfirmedAddr,
+                now
             ),
             "known IP token {i} within 1024 burst must pass"
         );
     }
     assert!(
-        !sock.try_take_udp_pre_aead_disco_token(
+        !sock.try_take_udp_pre_aead_disco_token_at(
             attacker_ip,
             peer_a,
-            crate::relay::PreAeadAddrTier::ConfirmedAddr
+            crate::relay::PreAeadAddrTier::ConfirmedAddr,
+            now
         ),
         "known IP 1025th token must be rate-limited"
     );
     assert!(
-        sock.try_take_udp_pre_aead_disco_token(
+        sock.try_take_udp_pre_aead_disco_token_at(
             other_ip,
             peer_b,
-            crate::relay::PreAeadAddrTier::ConfirmedAddr
+            crate::relay::PreAeadAddrTier::ConfirmedAddr,
+            now
         ),
         "single known IP must not drain the global 32,768/s pre-AEAD bucket"
     );
@@ -8812,12 +8816,14 @@ async fn post_b654850_only_tcp_443_blocks_ping_now_sender_buckets_and_self_key()
 
     // Pre-AEAD sender bucket isolates a flooding `claimed_sender` from other senders.
     let src_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let now = std::time::Instant::now();
     let mut denied = false;
     for _ in 0..2_100 {
-        if !sock.try_take_udp_pre_aead_disco_token(
+        if !sock.try_take_udp_pre_aead_disco_token_at(
             src_ip,
             peer_a,
             crate::relay::PreAeadAddrTier::ConfirmedAddr,
+            now,
         ) {
             denied = true;
             break;
@@ -8825,10 +8831,11 @@ async fn post_b654850_only_tcp_443_blocks_ping_now_sender_buckets_and_self_key()
     }
     assert!(denied, "flooded claimed_sender must hit per-sender cap");
     assert!(
-        sock.try_take_udp_pre_aead_disco_token(
+        sock.try_take_udp_pre_aead_disco_token_at(
             "198.51.100.11".parse().unwrap(),
             peer_b,
             crate::relay::PreAeadAddrTier::ConfirmedAddr,
+            now,
         ),
         "distinct sender/source must retain independent pre-AEAD budget"
     );
@@ -9117,20 +9124,23 @@ async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor
         .unwrap()
         .with_member_verifier(Arc::new(|_| true));
     let ip: IpAddr = "198.51.100.33".parse().unwrap();
+    let now = std::time::Instant::now();
     // CandidateKnown flood cannot drain ConfirmedAddr's isolated bucket.
     {
         let mut kb = sock.udp_pre_aead_known_buckets.lock().unwrap();
-        kb[sock.disco_src_slot(ip)].0 = 0;
+        kb[sock.disco_src_slot(ip)] = (0, now);
     }
-    assert!(!sock.try_take_udp_pre_aead_disco_token(
+    assert!(!sock.try_take_udp_pre_aead_disco_token_at(
         ip,
         peer_pub,
-        crate::relay::PreAeadAddrTier::CandidateKnown
+        crate::relay::PreAeadAddrTier::CandidateKnown,
+        now
     ));
-    assert!(sock.try_take_udp_pre_aead_disco_token(
+    assert!(sock.try_take_udp_pre_aead_disco_token_at(
         ip,
         peer_pub,
-        crate::relay::PreAeadAddrTier::ConfirmedAddr
+        crate::relay::PreAeadAddrTier::ConfirmedAddr,
+        now
     ));
 
     // Repeated forged UDP frames hit `pre_aead_disco_boxes` without draining global DH further.

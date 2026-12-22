@@ -53,10 +53,7 @@ impl Datagram {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, not(any(target_vendor = "apple", target_os = "linux")))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plain(data: ts_packet::PacketMut, from: SocketAddr) -> Self {
         Self::new(data, from, None)
     }

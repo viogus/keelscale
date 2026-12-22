@@ -232,8 +232,18 @@ async fn run_cli_cleanup_net_refuses_when_daemon_active() {
         .unwrap_or_default()
         .as_micros()
         % 1_000_000;
-    let sock_path = std::env::temp_dir().join(format!("kc-{}-{}.sock", std::process::id(), uniq));
-    drop(std::fs::remove_file(&sock_path));
+    let sock_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join(format!("cli_cleanup_{}_{}", std::process::id(), uniq));
+    drop(std::fs::remove_dir_all(&sock_dir));
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(
+        &sock_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let sock_path = sock_dir.join("kc.sock");
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
     let server = tokio::spawn(async move {
         let (_stream, _) = listener.accept().await.unwrap();
@@ -252,6 +262,7 @@ async fn run_cli_cleanup_net_refuses_when_daemon_active() {
     assert!(err.contains("while keelscaled is active"), "got: {err}");
     server.await.unwrap();
     drop(std::fs::remove_file(&sock_path));
+    drop(std::fs::remove_dir_all(&sock_dir));
 }
 
 #[test]

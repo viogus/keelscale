@@ -411,6 +411,17 @@ impl MagicSock {
         claimed_sender: DiscoPublicKey,
         tier: crate::relay::PreAeadAddrTier,
     ) -> bool {
+        self.try_take_udp_pre_aead_disco_token_at(from_ip, claimed_sender, tier, Instant::now())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn try_take_udp_pre_aead_disco_token_at(
+        &self,
+        from_ip: IpAddr,
+        claimed_sender: DiscoPublicKey,
+        tier: crate::relay::PreAeadAddrTier,
+        now: Instant,
+    ) -> bool {
         use crate::relay::PreAeadAddrTier;
         const SRC_BURST_MT: u64 = 256_000;
         const SRC_REFILL_PER_SEC: u64 = 128;
@@ -424,7 +435,6 @@ impl MagicSock {
         const CANDIDATE_KNOWN_RESERVE_MT: u64 = 2_048_000;
         const KNOWN_GLOBAL_RESERVE_MT: u64 = 4_096_000;
         const UNCONTESTED_GLOBAL_RESERVE_MT: u64 = 12_288_000;
-        let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
         let sender_slot = self.disco_key_slot(&claimed_sender);
         match tier {

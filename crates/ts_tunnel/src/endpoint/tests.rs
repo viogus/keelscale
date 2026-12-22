@@ -3436,6 +3436,10 @@ fn h05_cookie_replies_capped_per_batch_under_load() {
         let init = first_initiation(&mut a_ep, a_peer);
         batch.push(init[0].clone());
     }
+    // Keep the endpoint under load deterministically: on slow/sanitizer builds the pre-DH
+    // `unverified_bad_init_mt` budget (8 mt/ms) can refill during the test body above.
+    b_ep.state.loads[0].under_load_until =
+        Some(std::time::Instant::now() + StdDuration::from_secs(300));
     let out = b_ep.recv_from(Some(b_peer), batch);
     let replies = out
         .to_peers

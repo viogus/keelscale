@@ -213,11 +213,15 @@ nameserver 223.5.5.5
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let tmp_state = std::env::temp_dir().join(format!(
-        "ks_exit_dns_{}_{}",
-        std::process::id(),
-        nanos % 10_000
-    ));
+    let tmp_state = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join(format!(
+            "ks_exit_dns_{}_{}",
+            std::process::id(),
+            nanos % 10_000
+        ));
+    drop(std::fs::remove_dir_all(&tmp_state));
     std::fs::create_dir_all(&tmp_state).unwrap();
     std::fs::write(
         tmp_state.join(crate::resolv::BACKUP_FILENAME),

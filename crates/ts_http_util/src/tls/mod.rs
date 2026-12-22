@@ -222,7 +222,7 @@ fn load_pem_certs(
         // The resolved DIRECT parent directory gets no sticky/shared exemption: a sticky,
         // group- or world-writable direct parent (e.g. `/tmp`) would let another user swap
         // the PEM file between validation and open.
-        let first = true;
+        let mut first = true;
         for anc in canon_parent.ancestors() {
             if anc.as_os_str().is_empty() {
                 break;
@@ -243,9 +243,7 @@ fn load_pem_certs(
                     ),
                 ));
             }
-            if first {
-                let _ = first;
-            }
+            first = false;
         }
 
         // Pin the validated parent directory and open the PEM relative to it with `openat`
@@ -511,6 +509,36 @@ mod tests {
             server_name(&v6).is_some(),
             "bracketed IPv6 literal URL must parse to a rustls IpAddr ServerName"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_pem_certs_allows_sticky_root_owned_ancestor() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["ca.ancestor".to_owned()])
+            .expect("generate self-signed cert");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::path::Path::new("/tmp").join(format!(
+            "keel_ca_ancestor_{}_{}",
+            std::process::id(),
+            nanos % 1_000_000
+        ));
+        std::fs::create_dir_all(&root).expect("create private test dir under /tmp");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pem = root.join("ca.pem");
+        std::fs::write(&pem, cert.cert.pem()).unwrap();
+        std::fs::set_permissions(&pem, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (certs, errors) =
+            load_pem_certs(pem.to_str().expect("utf8 path")).expect("load under /tmp");
+        assert_eq!(certs.len(), 1);
+        assert_eq!(errors, 0);
+
+        drop(std::fs::remove_dir_all(&root));
     }
 
     #[cfg(unix)]

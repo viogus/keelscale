@@ -654,11 +654,30 @@ impl ClientSet {
         dst: NodePublicKey,
         data: &[u8],
     ) -> bool {
+        self.route_packet_from_conn_at(
+            src,
+            src_open_ip_bucket,
+            src_ctrl_tx,
+            dst,
+            data,
+            std::time::Instant::now(),
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn route_packet_from_conn_at(
+        &mut self,
+        src: NodePublicKey,
+        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
+        src_ctrl_tx: &mpsc::Sender<ControlFrame>,
+        dst: NodePublicKey,
+        data: &[u8],
+        now: std::time::Instant,
+    ) -> bool {
         if data.is_empty() {
             return false;
         }
         let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(data);
-        let now = std::time::Instant::now();
 
         let target = {
             if is_disco {

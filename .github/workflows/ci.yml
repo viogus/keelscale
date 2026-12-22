@@ -308,7 +308,8 @@ jobs:
           test -f "$BIN"
           SZ=$(wc -c < "$BIN" | tr -d ' ')
           echo "keelscaled Size: ${SZ} bytes"
-          test "$SZ" -gt 0 && test "$SZ" -le 8388608
+          # 9 MiB ceiling (runtime/security surface grew past 8 MiB).
+          test "$SZ" -gt 0 && test "$SZ" -le 9437184
           INFO=$(file -b "$BIN")
           echo "keelscaled File: $INFO"
           echo "$INFO" | grep -q "ELF ${{ matrix.elf_bits }}-bit"
@@ -471,7 +472,7 @@ jobs:
           set -eu
           rm -rf dist
           mkdir -p dist
-          for pair in "keelscaled:8388608" "keel-control:6291456"; do
+          for pair in "keelscaled:9437184" "keel-control:6291456"; do
             NAME="${pair%%:*}"
             MAX_SZ="${pair##*:}"
             BIN="target/${{ matrix.target }}/release/${NAME}"

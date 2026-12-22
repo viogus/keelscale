@@ -326,15 +326,17 @@ fn post_7f7a06a_route_packet_two_phase_does_not_drain_shared_buckets() {
     let mut disco_bytes = vec![0u8; 64];
     disco_bytes[..6].copy_from_slice(&ts_disco_protocol::Header::MAGIC);
     let disco = Bytes::from(disco_bytes);
-    // Exhaust `src_a` sender bucket while leaving shared IP/`/48` buckets intact.
+    // Exhaust `src_a` sender bucket while leaving shared IP/`/48` buckets intact. Use one fixed
+    // timestamp so refills cannot mask the accounting on slow/sanitizer builds.
+    let now = std::time::Instant::now();
     for _ in 0..24 {
-        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, &disco);
+        set.route_packet_from_conn_at(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, &disco, now);
     }
     let ip_after_first = set.disco_ip_rates[&ip6].0;
     let s48_after_first = set.disco_s48_rates[&s48].0;
     // Further drops from throttled `src_a` must NOT debit `ip` or `/48` buckets.
     for _ in 0..10 {
-        set.route_packet_from_conn(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, &disco);
+        set.route_packet_from_conn_at(src_a, Some((ip6, Some(s48))), &ctrl_a, dst, &disco, now);
     }
     assert_eq!(set.disco_ip_rates[&ip6].0, ip_after_first);
     assert_eq!(set.disco_s48_rates[&s48].0, s48_after_first);
