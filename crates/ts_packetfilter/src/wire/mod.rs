@@ -167,39 +167,28 @@ impl WireFilterBudget {
             .map_err(|_| kind)
     }
 
+    pub(crate) fn bucket_kind(&self, bucket: BudgetBucket) -> &'static str {
+        let _ = self;
+        match bucket {
+            BudgetBucket::Rules => "packet filter wire budget exceeded for rules",
+            BudgetBucket::SrcIps => "packet filter wire budget exceeded for src_ips",
+            BudgetBucket::DstPorts => "packet filter wire budget exceeded for dst_ports",
+            BudgetBucket::IpProtos => "packet filter wire budget exceeded for ip_protos",
+            BudgetBucket::CapGrants => "packet filter wire budget exceeded for cap_grants",
+            BudgetBucket::CapEntries => "packet filter wire budget exceeded for cap_entries",
+        }
+    }
+
     pub(crate) fn charge_bucket(&self, bucket: BudgetBucket, n: usize) -> Result<(), &'static str> {
-        let (counter, max, kind) = match bucket {
-            BudgetBucket::Rules => (
-                &self.rules,
-                MAX_WIRE_FILTER_RULES,
-                "packet filter wire budget exceeded for rules",
-            ),
-            BudgetBucket::SrcIps => (
-                &self.src_ips,
-                MAX_WIRE_FILTER_SRC_IPS,
-                "packet filter wire budget exceeded for src_ips",
-            ),
-            BudgetBucket::DstPorts => (
-                &self.dst_ports,
-                MAX_WIRE_FILTER_DST_PORTS,
-                "packet filter wire budget exceeded for dst_ports",
-            ),
-            BudgetBucket::IpProtos => (
-                &self.ip_protos,
-                MAX_WIRE_FILTER_IP_PROTOS,
-                "packet filter wire budget exceeded for ip_protos",
-            ),
-            BudgetBucket::CapGrants => (
-                &self.cap_grants,
-                MAX_WIRE_FILTER_CAP_GRANTS,
-                "packet filter wire budget exceeded for cap_grants",
-            ),
-            BudgetBucket::CapEntries => (
-                &self.cap_entries,
-                MAX_WIRE_FILTER_CAP_ENTRIES,
-                "packet filter wire budget exceeded for cap_entries",
-            ),
+        let (counter, max) = match bucket {
+            BudgetBucket::Rules => (&self.rules, MAX_WIRE_FILTER_RULES),
+            BudgetBucket::SrcIps => (&self.src_ips, MAX_WIRE_FILTER_SRC_IPS),
+            BudgetBucket::DstPorts => (&self.dst_ports, MAX_WIRE_FILTER_DST_PORTS),
+            BudgetBucket::IpProtos => (&self.ip_protos, MAX_WIRE_FILTER_IP_PROTOS),
+            BudgetBucket::CapGrants => (&self.cap_grants, MAX_WIRE_FILTER_CAP_GRANTS),
+            BudgetBucket::CapEntries => (&self.cap_entries, MAX_WIRE_FILTER_CAP_ENTRIES),
         };
+        let kind = self.bucket_kind(bucket);
         match Self::charge(counter, max, n, kind) {
             Ok(()) => Ok(()),
             Err(k) => {
@@ -304,6 +293,7 @@ impl<'de: 'a, 'a, 'b> serde::de::DeserializeSeed<'de> for RulesetSeed<'a, 'b> {
                     MAX_WIRE_FILTER_RULES,
                     cap_limit,
                     budget,
+                    BudgetBucket::Rules,
                     || FilterRuleSeed::new(budget),
                 )?;
                 // Charge the cumulative rules bucket so `PacketFilter` + `PacketFilters` share
@@ -361,6 +351,7 @@ pub(crate) fn deserialize_seq_with_seed<'de, A, S>(
     limit: usize,
     cap_limit: usize,
     budget: &WireFilterBudget,
+    bucket: BudgetBucket,
     make_seed: impl Fn() -> S,
 ) -> Result<alloc::vec::Vec<S::Value>, A::Error>
 where
@@ -387,9 +378,7 @@ where
         // Either way this is budget exhaustion at the wire cap: flag it so the caller can fail
         // closed instead of keeping a stale filter.
         budget.mark_overflow();
-        return Err(serde::de::Error::custom(
-            "packet filter wire budget exceeded",
-        ));
+        return Err(serde::de::Error::custom(budget.bucket_kind(bucket)));
     }
     Ok(out)
 }

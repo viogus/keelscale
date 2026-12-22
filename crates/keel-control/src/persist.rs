@@ -19,7 +19,9 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
-use crate::sys::{ensure_safe_key_parent, write_private_file_atomic};
+use crate::sys::{
+    ensure_safe_key_parent_fd_upg, ensure_safe_key_parent_upg, write_private_file_atomic,
+};
 
 pub const PERSISTED_STATE_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_STATE_FILENAME: &str = "control-state.json";
@@ -151,14 +153,17 @@ pub fn parse_persisted_state_bytes(raw: &[u8]) -> Result<PersistedControlState, 
 }
 pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>, String> {
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let abs_path = crate::sys::absolutize_checked_path(path, "control state path")?;
     let path = abs_path.as_path();
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure_safe_key_parent(path, false)?;
+            #[cfg(unix)]
+            let (_resolved, dir_fd) = ensure_safe_key_parent_fd_upg(path, false)?;
+            #[cfg(not(unix))]
+            ensure_safe_key_parent_upg(path, false)?;
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "refusing symlinked control state file {}",
@@ -179,13 +184,22 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
                 ));
             }
 
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            let file = opts
-                .open(path)
-                .map_err(|e| format!("open control state file {}: {e}", path.display()))?;
+            let file = {
+                use std::os::fd::AsFd as _;
+                let name = path.file_name().ok_or_else(|| {
+                    format!("control state path {} has no file name", path.display())
+                })?;
+                crate::sys::open_regular_file_at(dir_fd.as_fd(), name)
+                    .map_err(|e| format!("open control state file {}: {e}", path.display()))?
+            };
+            #[cfg(not(unix))]
+            let file = {
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                opts.open(path)
+                    .map_err(|e| format!("open control state file {}: {e}", path.display()))?
+            };
             let fd_meta = file
                 .metadata()
                 .map_err(|e| format!("stat open control state file {}: {e}", path.display()))?;
@@ -246,7 +260,7 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
             Ok(Some(parsed))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ensure_safe_key_parent(path, true)?;
+            ensure_safe_key_parent_upg(path, true)?;
             Ok(None)
         }
         Err(e) => Err(format!("stat control state file {}: {e}", path.display())),
@@ -255,7 +269,7 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
 
 /// Atomically persist `state` to `path` (`0600`, `O_NOFOLLOW`, `sync_all` + `rename` + dir sync).
 pub fn save_persisted_state(path: &Path, state: &PersistedControlState) -> Result<(), String> {
-    let abs_path = ensure_safe_key_parent(path, true)?;
+    let abs_path = ensure_safe_key_parent_upg(path, true)?;
     let path = abs_path.as_path();
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()

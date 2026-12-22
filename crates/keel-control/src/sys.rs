@@ -42,6 +42,93 @@ pub fn current_egid() -> u32 {
     unsafe { libc::getegid() }
 }
 
+#[cfg(unix)]
+/// True when `gid` names a group whose NSS-reported supplementary membership (`getgrgid_r`
+/// `gr_mem`) contains no user other than `euid`. A group's primary member is implicit and is
+/// typically NOT listed in `gr_mem`, so an empty or self-only member list, combined with the
+/// directory being owned by `euid` and carrying the user's own primary gid, identifies a genuine
+/// single-user-per-group (UPG) layout. This replaces the old `euid == egid` inference, which
+/// wrongly accepted shared primary groups such as macOS `staff` (gid 20).
+pub(crate) fn is_single_user_group(euid: u32, gid: u32) -> bool {
+    use std::ffi::{CStr, CString};
+
+    /// `getpwuid_r` user name lookup with dynamic ERANGE retry.
+    fn user_name_for_uid(uid: u32) -> Option<CString> {
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: zero-initializing a POD C struct has no preconditions.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        loop {
+            // SAFETY: `pwd` is writable, `buf` supplies `buf.len()` writable bytes, and
+            // `result` is writable; `getpwuid_r` requires no other preconditions.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    &mut pwd,
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: `result` points at `pwd` whose strings are valid NUL-terminated C strings
+            // owned by `buf` for as long as we use them.
+            return unsafe { CString::new(CStr::from_ptr(pwd.pw_name).to_bytes()) }.ok();
+        }
+    }
+
+    let Some(uname) = user_name_for_uid(euid) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: zero-initializing a POD C struct has no preconditions.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    loop {
+        // SAFETY: `grp` is writable, `buf` supplies `buf.len()` writable bytes, and `result`
+        // is writable; `getgrgid_r` requires no other preconditions.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                &mut grp,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return false;
+        }
+        break;
+    }
+    // SAFETY: `grp.gr_mem` is a NULL-terminated array of C string pointers owned by `buf`.
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `grp.gr_mem.add(i)` dereferences one element of the NULL-terminated array
+        // filled by `getgrgid_r`; the loop terminates at the NULL sentinel.
+        let ptr = unsafe { *grp.gr_mem.add(i) };
+        if ptr.is_null() {
+            return true;
+        }
+        // SAFETY: `ptr` is a valid NUL-terminated member name owned by `buf`.
+        let member = unsafe { CStr::from_ptr(ptr) };
+        if member.to_bytes() != uname.as_bytes() {
+            return false;
+        }
+        i += 1;
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn verify_keel_daemon_pid(pid: i32) -> Result<(), String> {
     unsafe extern "C" {
@@ -582,14 +669,9 @@ fn validate_ancestor_stat(
         && uid == 0
         && gid == 1
         && (mode & 0o002) == 0;
-    let is_root_group = uid == 0 && gid == 0;
-    let is_single_user_upg = uid == euid && gid == egid && euid == egid;
-    if mode & 0o020 != 0
-        && !is_root_sticky
-        && !is_macos_sip_var_run
-        && !is_root_group
-        && !is_single_user_upg
-    {
+    let is_single_user_upg =
+        uid == euid && gid == egid && euid == egid && is_single_user_group(euid, gid);
+    if mode & 0o020 != 0 && !is_root_sticky && !is_macos_sip_var_run && !is_single_user_upg {
         return Err(format!(
             "refusing unsafe writable ancestor directory {} (mode {:04o})",
             cur.display(),
@@ -692,6 +774,7 @@ pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
 fn walk_verified_key_dir_fd(
     dir: &Path,
     create_if_missing: bool,
+    allow_upg_group_write: bool,
 ) -> Result<std::os::fd::OwnedFd, String> {
     use std::ffi::CString;
     use std::os::fd::{FromRawFd as _, OwnedFd};
@@ -867,9 +950,12 @@ fn walk_verified_key_dir_fd(
                     mode_u32 & 0o7777
                 ));
             }
-            let is_root_group = st.st_uid == 0 && st.st_gid == 0;
-            let is_single_user_upg = st.st_uid == euid && st.st_gid == egid && euid == egid;
-            if !created && (mode_u32 & 0o020) != 0 && !is_root_group && !is_single_user_upg {
+            let is_single_user_upg = allow_upg_group_write
+                && st.st_uid == euid
+                && st.st_gid == egid
+                && euid == egid
+                && is_single_user_group(euid, st.st_gid);
+            if !created && (mode_u32 & 0o020) != 0 && !is_single_user_upg {
                 return Err(format!(
                     "refusing unsafe group-writable key directory {} (mode {:04o}, gid {})",
                     cur.display(),
@@ -877,7 +963,7 @@ fn walk_verified_key_dir_fd(
                     st.st_gid
                 ));
             }
-            if created || (create_if_missing && is_keel_owned_dir_name(&cur)) {
+            if created || (is_keel_owned_dir_name(&cur) && st.st_uid == euid) {
                 // SAFETY: `next_fd.0` is a valid directory fd owned by `euid` or root, pinned
                 // without following symlinks.
                 if unsafe { libc::fchmod(next_fd.0, 0o700) } != 0 {
@@ -899,6 +985,35 @@ fn walk_verified_key_dir_fd(
     unreachable!("non-empty path components always return on last element")
 }
 
+/// Open a regular file by `name` under the pinned, verified directory fd `dir_fd` using
+/// `openat(2)` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, so no path component is
+/// re-resolved and a symlink or directory swap cannot redirect the open.
+#[cfg(unix)]
+pub(crate) fn open_regular_file_at(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
+    })?;
+    // SAFETY: `dir_fd` is an open directory fd and `c_name` is a valid NUL-terminated component.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+    Ok(unsafe { fs::File::from_raw_fd(raw_fd) })
+}
+
 fn resolve_key_path(path: &Path) -> Result<PathBuf, String> {
     let abs_path = absolutize_checked_path(path, "key path")?;
     if abs_path.file_name().is_none() {
@@ -917,22 +1032,37 @@ fn key_parent(path: &Path) -> &Path {
 }
 
 #[cfg(unix)]
-pub(crate) fn ensure_safe_key_parent_fd(
+pub(crate) fn ensure_safe_key_parent_fd_upg(
     path: &Path,
     create_if_missing: bool,
 ) -> Result<(PathBuf, std::os::fd::OwnedFd), String> {
     let abs_path = resolve_key_path(path)?;
     let parent = key_parent(&abs_path);
-    let dir_fd = walk_verified_key_dir_fd(parent, create_if_missing)?;
+    let dir_fd = walk_verified_key_dir_fd(parent, create_if_missing, true)?;
     Ok((abs_path, dir_fd))
 }
 
 pub fn ensure_safe_key_parent(path: &Path, create_if_missing: bool) -> Result<PathBuf, String> {
+    ensure_safe_key_parent_mode(path, create_if_missing, false)
+}
+
+/// Like [`ensure_safe_key_parent`] but also accepts a strictly single-user-per-group private
+/// group (verified via `getgrgid_r` supplementary membership) on the final directory, for
+/// control-state and key paths that legitimately live in the user's UPG home directory.
+pub fn ensure_safe_key_parent_upg(path: &Path, create_if_missing: bool) -> Result<PathBuf, String> {
+    ensure_safe_key_parent_mode(path, create_if_missing, true)
+}
+
+fn ensure_safe_key_parent_mode(
+    path: &Path,
+    create_if_missing: bool,
+    allow_upg_group_write: bool,
+) -> Result<PathBuf, String> {
     let abs_path = resolve_key_path(path)?;
     let parent = key_parent(&abs_path);
     #[cfg(unix)]
     {
-        let _dir_fd = walk_verified_key_dir_fd(parent, create_if_missing)?;
+        let _dir_fd = walk_verified_key_dir_fd(parent, create_if_missing, allow_upg_group_write)?;
     }
     #[cfg(not(unix))]
     {
@@ -1155,7 +1285,7 @@ pub(crate) fn write_private_file_atomic(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        let (resolved, dir_fd) = ensure_safe_key_parent_fd(abs_path, true)?;
+        let (resolved, dir_fd) = ensure_safe_key_parent_fd_upg(abs_path, true)?;
         let name = resolved.file_name().ok_or_else(|| {
             format!(
                 "refusing directory or root path {} as key file",

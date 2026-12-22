@@ -124,11 +124,69 @@ pub(crate) struct ReloadableAuthorizedKeys {
 pub(crate) fn pin_verify_socket_path(path: &Path) -> Result<PathBuf, DerperError> {
     let abs = crate::state::absolutize_checked_path(path, "verify-socket path")
         .map_err(DerperError::Policy)?;
+    if abs == Path::new("/") {
+        return Err(DerperError::Policy(
+            "refusing root directory / as verify-socket path".to_string(),
+        ));
+    }
     let parent = abs
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("/"));
+        .ok_or_else(|| DerperError::Policy("verify-socket path has no parent".to_string()))?;
+    if parent == Path::new("/") {
+        return Err(DerperError::Policy(
+            "refusing root directory / as verify-socket parent".to_string(),
+        ));
+    }
+    if crate::state::is_forbidden_shared_state_dir(parent) {
+        return Err(DerperError::Policy(format!(
+            "refusing shared system directory {} as verify-socket parent",
+            parent.display()
+        )));
+    }
     crate::state::check_no_symlink_ancestors(parent).map_err(DerperError::Policy)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // The socket itself must never be a symlink; `check_no_symlink_ancestors` only covers
+        // directories, so pin the leaf explicitly.
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(DerperError::Policy(format!(
+                    "refusing symlinked verify-socket path {}",
+                    abs.display()
+                )));
+            }
+            Ok(_) | Err(_) => {}
+        }
+        let pmeta = std::fs::symlink_metadata(parent).map_err(|source| DerperError::Io {
+            context: "stat verify-socket parent",
+            source,
+        })?;
+        let mode = pmeta.permissions().mode();
+        if mode & 0o002 != 0 || (mode & 0o1000 != 0 && pmeta.uid() != 0) {
+            return Err(DerperError::Policy(format!(
+                "refusing world-writable or shared sticky verify-socket parent {} (mode {:04o})",
+                parent.display(),
+                mode & 0o7777
+            )));
+        }
+        let euid = crate::ipc::current_euid();
+        let egid = crate::ipc::current_egid();
+        let single_user_upg = pmeta.uid() == euid
+            && pmeta.gid() == egid
+            && euid == egid
+            && crate::state::is_single_user_group(euid, pmeta.gid());
+        if (mode & 0o020) != 0 && !single_user_upg {
+            return Err(DerperError::Policy(format!(
+                "refusing group-writable verify-socket parent {} (mode {:04o}, gid {})",
+                parent.display(),
+                mode & 0o7777,
+                pmeta.gid()
+            )));
+        }
+    }
     Ok(abs)
 }
 

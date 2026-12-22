@@ -170,7 +170,7 @@ pub fn read_regular_limited(
         };
         crate::sys::validate_ancestor_chain(parent).map_err(TlsError::Policy)?;
     }
-    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7002, true)
+    read_regular_limited_checked(path, stamp, max_bytes, label, 0o7022, true)
 }
 
 fn read_private_key_limited(
@@ -206,30 +206,62 @@ fn read_regular_limited_checked(
             path.display()
         )));
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).map_err(|source| TlsError::Io {
-        context: "open regular file",
-        source,
-    })?;
-    let fd_meta = file.metadata().map_err(|source| TlsError::Io {
-        context: "stat open regular file",
-        source,
-    })?;
-    if !fd_meta.is_file() {
-        return Err(TlsError::Policy(format!(
-            "open {label} path {} is not a regular file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let file = {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("/"),
+        };
+        // Pin the (already validated) parent directory and open the file relative to it with
+        // `openat` instead of re-opening by path, so no directory swap can redirect the read.
+        let pmeta = fs::symlink_metadata(parent).map_err(|source| TlsError::Io {
+            context: "stat parent directory",
+            source,
+        })?;
+        let dir_fd = {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            opts.open(parent).map_err(|source| TlsError::Io {
+                context: "open parent directory",
+                source,
+            })?
+        };
+        let dmeta = dir_fd.metadata().map_err(|source| TlsError::Io {
+            context: "stat open parent directory",
+            source,
+        })?;
+        if !dmeta.is_dir()
+            || dmeta.file_type().is_symlink()
+            || (dmeta.dev(), dmeta.ino()) != (pmeta.dev(), pmeta.ino())
+        {
+            return Err(TlsError::Policy(format!(
+                "{label} parent directory {} changed while opening",
+                parent.display()
+            )));
+        }
+        let name = path.file_name().ok_or_else(|| {
+            TlsError::Policy(format!("{label} path {} has no file name", path.display()))
+        })?;
+        let file = crate::sys::open_regular_file_at(dir_fd.as_fd(), name).map_err(|source| {
+            TlsError::Io {
+                context: "open regular file",
+                source,
+            }
+        })?;
+        let fd_meta = file.metadata().map_err(|source| TlsError::Io {
+            context: "stat open regular file",
+            source,
+        })?;
+        if !fd_meta.is_file() {
+            return Err(TlsError::Policy(format!(
+                "open {label} path {} is not a regular file",
+                path.display()
+            )));
+        }
         if fd_meta.dev() != stamp.dev || fd_meta.ino() != stamp.ino {
             return Err(TlsError::Policy(format!(
                 "{label} file {} changed while opening",
@@ -245,9 +277,7 @@ fn read_regular_limited_checked(
             )));
         }
         let mode = fd_meta.permissions().mode();
-        let egid = crate::sys::current_egid();
-        let bad_group_write = (mode & 0o020 != 0) && fd_meta.gid() != 0 && fd_meta.gid() != egid;
-        if mode & forbidden_mode_mask != 0 || bad_group_write {
+        if mode & forbidden_mode_mask != 0 {
             return Err(TlsError::Policy(format!(
                 "{label} file {} has unsafe mode {:04o}",
                 path.display(),
@@ -261,9 +291,18 @@ fn read_regular_limited_checked(
                 fd_meta.nlink()
             )));
         }
-    }
+        file
+    };
     #[cfg(not(unix))]
-    let _ = (forbidden_mode_mask, require_single_link);
+    let file = {
+        let _ = (forbidden_mode_mask, require_single_link);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        opts.open(path).map_err(|source| TlsError::Io {
+            context: "open regular file",
+            source,
+        })?
+    };
     let mut out = Vec::with_capacity(stamp.len as usize);
     let n = file
         .take(max_bytes + 1)

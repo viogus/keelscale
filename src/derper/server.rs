@@ -5,7 +5,7 @@ use std::{
     fs,
     io::Read as _,
     net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
     str::FromStr as _,
     sync::{
         Arc, Mutex,
@@ -75,14 +75,18 @@ const SERVER_PING_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLIENT_INFO_CIPHERTEXT: usize = 4096;
 const MAX_KEY_FILE_BYTES: u64 = 1024;
 
+#[cfg(not(unix))]
+use std::path::PathBuf;
+
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
 #[cfg(unix)]
 pub(crate) fn validate_ancestor_chain(dir: &Path) -> Result<(), String> {
     crate::state::check_no_symlink_ancestors(dir)
 }
 
+#[cfg(not(unix))]
 pub(crate) fn ensure_safe_key_parent(
     path: &Path,
     create_if_missing: bool,
@@ -104,7 +108,7 @@ pub(crate) fn ensure_safe_key_parent(
         drop(crate::state::open_verified_private_dir_fd(
             parent,
             create_if_missing,
-            false,
+            true,
         )?);
     }
     #[cfg(not(unix))]
@@ -148,7 +152,29 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
     let path = abs_path.as_path();
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure_safe_key_parent(path, false)?;
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("/"),
+            };
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("server key path {} missing file name", path.display()))?;
+            #[cfg(unix)]
+            let (dir_fd, file) = {
+                use std::os::fd::AsFd as _;
+                let dir_fd = crate::state::open_verified_private_dir_fd(parent, false, true)?;
+                let file = crate::state::open_regular_file_at(dir_fd.as_fd(), file_name)
+                    .map_err(|e| format!("open server key {}: {e}", path.display()))?;
+                (dir_fd, file)
+            };
+            #[cfg(not(unix))]
+            let file = {
+                ensure_safe_key_parent(path, false)?;
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                opts.open(path)
+                    .map_err(|e| format!("open server key {}: {e}", path.display()))?
+            };
             if meta.file_type().is_symlink() {
                 return Err(format!("refusing symlinked server key {}", path.display()));
             }
@@ -166,13 +192,8 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
                 ));
             }
 
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            let file = opts
-                .open(path)
-                .map_err(|e| format!("open server key {}: {e}", path.display()))?;
+            let _ = &dir_fd;
             let fd_meta = file
                 .metadata()
                 .map_err(|e| format!("stat open server key {}: {e}", path.display()))?;
@@ -245,7 +266,7 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
         .ok_or_else(|| format!("server key path {} missing file name", path.display()))?;
     #[cfg(unix)]
     {
-        let dir_fd = crate::state::open_verified_private_dir_fd(parent, true, false)?;
+        let dir_fd = crate::state::open_verified_private_dir_fd(parent, true, true)?;
         crate::state::write_atomic_in_dir_fd(&dir_fd, file_name, encoded.as_bytes(), 0o600, false)
             .map_err(|e| format!("write server key {}: {e}", path.display()))?;
     }

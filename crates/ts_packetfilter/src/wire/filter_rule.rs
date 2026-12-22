@@ -248,9 +248,14 @@ impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for SrcIpsSeed<'a, 'b> {
                 let budget = self.budget;
                 let cap_limit =
                     MAX_FILTER_SRC_IPS.min(budget.remaining_bucket(BudgetBucket::SrcIps));
-                deserialize_seq_with_seed(seq, MAX_FILTER_SRC_IPS, cap_limit, budget, || {
-                    BudgetedItemSeed::<SrcIp<'a>>::new(budget, BudgetBucket::SrcIps)
-                })
+                deserialize_seq_with_seed(
+                    seq,
+                    MAX_FILTER_SRC_IPS,
+                    cap_limit,
+                    budget,
+                    BudgetBucket::SrcIps,
+                    || BudgetedItemSeed::<SrcIp<'a>>::new(budget, BudgetBucket::SrcIps),
+                )
             }
         }
 
@@ -310,6 +315,7 @@ impl<'de, 'b> DeserializeSeed<'de> for OptIpProtoSeed<'b> {
                     MAX_FILTER_IP_PROTOS,
                     cap_limit,
                     budget,
+                    BudgetBucket::IpProtos,
                     || BudgetedItemSeed::new(budget, BudgetBucket::IpProtos),
                 )?;
                 Ok(Some(values))
@@ -371,6 +377,7 @@ impl<'de, 'b> DeserializeSeed<'de> for OptDstPortsSeed<'b> {
                     MAX_FILTER_DST_PORTS,
                     cap_limit,
                     budget,
+                    BudgetBucket::DstPorts,
                     || BudgetedItemSeed::new(budget, BudgetBucket::DstPorts),
                 )?;
                 Ok(Some(values))
@@ -434,6 +441,7 @@ impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for OptCapGrantsSeed<'a, 'b> {
                     MAX_FILTER_CAP_GRANTS,
                     cap_limit,
                     budget,
+                    BudgetBucket::CapGrants,
                     || CapGrantSeed::<'a, 'b>::new(budget),
                 )?;
                 Ok(Some(values))

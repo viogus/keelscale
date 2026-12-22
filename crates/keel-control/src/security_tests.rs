@@ -2432,3 +2432,51 @@ fn post_d4ccb32_ensure_safe_key_parent_rejects_dots_and_forbidden_dirs() {
         crate::sys::ensure_safe_key_parent(Path::new("/private/var/tmp/noise.key"), false).is_err()
     );
 }
+
+#[test]
+fn post_644bda6_group_writable_key_file_and_dir_rejected_without_strict_upg() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let td = SecTempDir::new("post_644bda6_gw");
+    let base = td.path().to_path_buf();
+
+    // A group-writable protected file (0o660) must be rejected by the TLS loader
+    // (`forbidden_mode_mask == 0o7022` now includes the group-write bit 0o020).
+    let protected = base.join("tailnet.hujson");
+    fs::write(&protected, b"{}").unwrap();
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o660)).unwrap();
+    let stamp = crate::tls::read_stamp(&protected, "test-hujson").unwrap();
+    let err = crate::tls::read_regular_limited(&protected, stamp, 64, "test-hujson").unwrap_err();
+    assert!(format!("{err}").contains("unsafe mode"), "got: {err}");
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(crate::tls::read_regular_limited(&protected, stamp, 64, "test-hujson").is_ok());
+
+    // A group-writable key directory (0o775) is allowed only for a strict single-user UPG;
+    // the strict loader must always reject it, and the UPG loader only when gr_mem is clean.
+    let gw_dir = base.join("gw_keys");
+    fs::create_dir_all(&gw_dir).unwrap();
+    fs::set_permissions(&gw_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let key = gw_dir.join("noise.key");
+    assert!(crate::sys::ensure_safe_key_parent(&key, false).is_err());
+    // SAFETY: `libc::getegid()` takes no arguments and is always safe to call.
+    let (euid, egid) = (crate::sys::current_euid(), crate::sys::current_egid());
+    let strict_upg = euid == egid && crate::sys::is_single_user_group(euid, egid);
+    assert_eq!(
+        crate::sys::ensure_safe_key_parent_upg(&key, false).is_ok(),
+        strict_upg,
+        "0o775 key directory must be accepted only for a strict single-user UPG"
+    );
+
+    // A group-writable control state file (0o660) must be rejected by persist load.
+    let state_file = base.join("state.json");
+    fs::write(&state_file, b"{}").unwrap();
+    fs::set_permissions(&state_file, fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(crate::persist::load_persisted_state(&state_file).is_err());
+    fs::set_permissions(&state_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Hardlinked control state file must be rejected too.
+    let hard = base.join("hard.json");
+    fs::hard_link(&state_file, &hard).unwrap();
+    assert!(crate::persist::load_persisted_state(&state_file).is_err());
+    assert!(crate::persist::load_persisted_state(&hard).is_err());
+}

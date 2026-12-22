@@ -431,6 +431,93 @@ fn is_allowed_os_symlink_at(
 }
 
 #[cfg(unix)]
+/// True when `gid` names a group whose NSS-reported supplementary membership (`getgrgid_r`
+/// `gr_mem`) contains no user other than `euid`. A group's primary member is implicit and is
+/// typically NOT listed in `gr_mem`, so an empty or self-only member list, combined with the
+/// directory being owned by `euid` and carrying the user's own primary gid, identifies a genuine
+/// single-user-per-group (UPG) layout. This replaces the old `euid == egid` inference, which
+/// wrongly accepted shared primary groups such as macOS `staff` (gid 20).
+pub(crate) fn is_single_user_group(euid: u32, gid: u32) -> bool {
+    use std::ffi::{CStr, CString};
+
+    /// `getpwuid_r` user name lookup with dynamic ERANGE retry.
+    fn user_name_for_uid(uid: u32) -> Option<CString> {
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: zero-initializing a POD C struct has no preconditions.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        loop {
+            // SAFETY: `pwd` is writable, `buf` supplies `buf.len()` writable bytes, and
+            // `result` is writable; `getpwuid_r` requires no other preconditions.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    &mut pwd,
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: `result` points at `pwd` whose strings are valid NUL-terminated C strings
+            // owned by `buf` for as long as we use them.
+            return unsafe { CString::new(CStr::from_ptr(pwd.pw_name).to_bytes()) }.ok();
+        }
+    }
+
+    let Some(uname) = user_name_for_uid(euid) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: zero-initializing a POD C struct has no preconditions.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    loop {
+        // SAFETY: `grp` is writable, `buf` supplies `buf.len()` writable bytes, and `result`
+        // is writable; `getgrgid_r` requires no other preconditions.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                &mut grp,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return false;
+        }
+        break;
+    }
+    // SAFETY: `grp.gr_mem` is a NULL-terminated array of C string pointers owned by `buf`.
+    let mut i = 0usize;
+    loop {
+        // SAFETY: `grp.gr_mem.add(i)` dereferences one element of the NULL-terminated array
+        // filled by `getgrgid_r`; the loop terminates at the NULL sentinel.
+        let ptr = unsafe { *grp.gr_mem.add(i) };
+        if ptr.is_null() {
+            return true;
+        }
+        // SAFETY: `ptr` is a valid NUL-terminated member name owned by `buf`.
+        let member = unsafe { CStr::from_ptr(ptr) };
+        if member.to_bytes() != uname.as_bytes() {
+            return false;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(unix)]
 fn validate_ancestor_stat(
     cur: &Path,
     uid: u32,
@@ -466,14 +553,9 @@ fn validate_ancestor_stat(
         && uid == 0
         && gid == 1
         && (mode & 0o002) == 0;
-    let is_root_group = uid == 0 && gid == 0;
-    let is_single_user_upg = uid == euid && gid == egid && euid == egid;
-    if mode & 0o020 != 0
-        && !is_root_sticky
-        && !is_macos_sip_var_run
-        && !is_root_group
-        && !is_single_user_upg
-    {
+    let is_single_user_upg =
+        uid == euid && gid == egid && euid == egid && is_single_user_group(euid, gid);
+    if mode & 0o020 != 0 && !is_root_sticky && !is_macos_sip_var_run && !is_single_user_upg {
         return Err(format!(
             "refusing unsafe group-writable state directory ancestor {} (mode {:o}, uid {}, gid {})",
             cur.display(),
@@ -754,11 +836,13 @@ fn walk_verified_dir_fd(
                     mode_u32 & 0o7777
                 ));
             }
-            let is_root_group = st.st_uid == 0 && st.st_gid == 0;
-            let is_single_user_upg = st.st_uid == euid && st.st_gid == egid && euid == egid;
+            let is_single_user_upg = st.st_uid == euid
+                && st.st_gid == egid
+                && euid == egid
+                && is_single_user_group(euid, st.st_gid);
             if !created
                 && (mode_u32 & 0o020) != 0
-                && (!allow_upg_group_write || (!is_root_group && !is_single_user_upg))
+                && (!allow_upg_group_write || !is_single_user_upg)
             {
                 return Err(format!(
                     "refusing unsafe group-writable directory {} (mode {:o}, gid {})",
@@ -767,7 +851,8 @@ fn walk_verified_dir_fd(
                     st.st_gid
                 ));
             }
-            if fchmod_keel_owned && (created || is_keel_owned_dir_name(&cur)) {
+            if fchmod_keel_owned && (created || (is_keel_owned_dir_name(&cur) && st.st_uid == euid))
+            {
                 // SAFETY: `next_fd.0` is a valid directory fd owned by `euid` or root, pinned
                 // without following symlinks.
                 if unsafe { libc::fchmod(next_fd.0, 0o700) } != 0 {
@@ -920,14 +1005,11 @@ pub(crate) fn open_verified_private_dir_fd(
     create_if_missing: bool,
     allow_upg_group_write: bool,
 ) -> Result<std::os::fd::OwnedFd, String> {
-    if create_if_missing {
-        let target = strip_trailing_slashes(dir);
-        if is_forbidden_shared_state_dir(target) {
-            return Err(format!(
-                "refusing shared system directory {} as private state directory",
-                dir.display()
-            ));
-        }
+    if is_forbidden_shared_state_dir(strip_trailing_slashes(dir)) {
+        return Err(format!(
+            "refusing shared system directory {} as private state directory",
+            dir.display()
+        ));
     }
     walk_verified_dir_fd(
         dir,
@@ -961,7 +1043,7 @@ pub(crate) fn try_lock_existing_state_dir(
                 ));
             }
         }
-        let dir_fd = open_verified_private_dir_fd(dir, false, false)
+        let dir_fd = open_verified_private_dir_fd(dir, false, true)
             .map_err(|e| format!("refusing cleanup-net: {e}"))?;
         let euid = crate::ipc::current_euid();
         // SAFETY: static NUL-terminated ASCII filename; `O_NOFOLLOW | O_NONBLOCK` prevent symlink/FIFO hangs.
@@ -1061,7 +1143,7 @@ pub fn acquire_state_dir_lock(state_dir: &Path) -> Result<StateDirLock, String> 
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        let dir_fd = open_verified_private_dir_fd(state_dir, true, false)?;
+        let dir_fd = open_verified_private_dir_fd(state_dir, true, true)?;
         // SAFETY: static NUL-terminated ASCII filename; `O_NOFOLLOW | O_NONBLOCK` prevent symlink/FIFO hangs.
         let raw_lock = unsafe {
             libc::openat(
@@ -1146,6 +1228,35 @@ pub fn load_or_init_state(state_dir: &Path) -> Result<KeelState, String> {
     Ok(state)
 }
 
+/// Open a regular file by `name` under the pinned, verified directory fd `dir_fd` using
+/// `openat(2)` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, so no path component is
+/// re-resolved and a symlink swap cannot redirect the open.
+#[cfg(unix)]
+pub(crate) fn open_regular_file_at(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
+    })?;
+    // SAFETY: `dir_fd` is an open directory fd and `c_name` is a valid NUL-terminated component.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+    Ok(unsafe { fs::File::from_raw_fd(raw_fd) })
+}
+
 pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
     let abs_path = absolutize_checked_path(path, "state file")?;
     let path = abs_path.as_path();
@@ -1154,7 +1265,7 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
         use std::ffi::CString;
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
         use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let parent = path
             .parent()
@@ -1165,7 +1276,7 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
             .ok_or_else(|| format!("state path {} missing file name", path.display()))?;
         let c_name = CString::new(file_name.as_bytes())
             .map_err(|_| format!("invalid state file name {}", path.display()))?;
-        let dir_fd = open_verified_private_dir_fd(parent, false, false)?;
+        let dir_fd = open_verified_private_dir_fd(parent, false, true)?;
         // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a valid NUL-terminated component.
         let raw_fd = unsafe {
             libc::openat(
@@ -1198,6 +1309,23 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
                 "refusing state file {} owned by untrusted uid {} (expected root or uid {euid})",
                 path.display(),
                 fd_meta.uid()
+            ));
+        }
+        // A state file that an untrusted group or any user can write is attacker-controlled
+        // input; refuse to load it instead of silently trusting its contents.
+        let mode = fd_meta.permissions().mode();
+        if mode & 0o7022 != 0 {
+            return Err(format!(
+                "refusing unsafe state file {} (mode {:04o} permits group/world writes or carries setuid/setgid bits)",
+                path.display(),
+                mode & 0o7777
+            ));
+        }
+        if fd_meta.nlink() != 1 {
+            return Err(format!(
+                "refusing state file {} with {} hardlinks (expected 1)",
+                path.display(),
+                fd_meta.nlink()
             ));
         }
         // Tighten permissions via the opened fd (`fchmod`) to avoid path-based TOCTOU races.
@@ -1553,7 +1681,7 @@ pub fn migrate_from_tailscaled_state_with_hostname(
             .ok_or_else(|| format!("Go state path {} missing file name", src.display()))?;
         let c_name = CString::new(file_name.as_bytes())
             .map_err(|_| format!("invalid Go state file name {}", src.display()))?;
-        let dir_fd = open_verified_private_dir_fd(src_parent, false, false)?;
+        let dir_fd = open_verified_private_dir_fd(src_parent, false, true)?;
         // SAFETY: `dir_fd` is a validated directory fd and `c_name` is NUL-terminated.
         let raw_fd = unsafe {
             libc::openat(
@@ -2203,7 +2331,10 @@ mod tests {
         let upg_meta = fs::metadata(&upg_0775).unwrap();
         // SAFETY: `geteuid`/`getegid` take no pointers and are always safe to call.
         let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let is_single_user_upg = upg_meta.uid() == euid && upg_meta.gid() == egid && euid == egid;
+        let is_single_user_upg = upg_meta.uid() == euid
+            && upg_meta.gid() == egid
+            && euid == egid
+            && is_single_user_group(euid, egid);
         assert_eq!(
             open_verified_private_dir_fd(&upg_0775, false, true).is_ok(),
             is_single_user_upg,
@@ -2326,5 +2457,43 @@ mod tests {
         }
 
         drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_644bda6_load_state_file_rejects_group_writable_and_hardlinked() {
+        let dir = temp_dir("post_644bda6_load_state");
+        let state_dir = dir.join("lib");
+        load_or_init_state(&state_dir).unwrap();
+        let f = state_file_path(&state_dir);
+
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o660)).unwrap();
+        let err = load_state_file(&f).unwrap_err();
+        assert!(err.contains("group/world writes"), "got: {err}");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_state_file(&f).is_ok());
+
+        let hard = dir.join("hard.json");
+        fs::hard_link(&f, &hard).unwrap();
+        let err = load_state_file(&f).unwrap_err();
+        assert!(err.contains("hardlinks"), "got: {err}");
+        let err = load_state_file(&hard).unwrap_err();
+        assert!(err.contains("hardlinks"), "got: {err}");
+        drop(fs::remove_file(&hard));
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_644bda6_open_verified_dir_rejects_forbidden_shared_dirs_even_without_create() {
+        // `create_if_missing == false` must still fail-closed on forbidden shared dirs so an
+        // attacker-supplied existing `/etc`-class directory can never be opened for keys/state.
+        assert!(open_verified_private_dir_fd(Path::new("/etc"), false, false).is_err());
+        assert!(
+            open_verified_private_dir_fd(Path::new("/var/lib/keelscale"), false, false).is_err()
+        );
+        assert!(
+            open_verified_private_dir_fd(Path::new("/tmp/keelscale-test"), false, false).is_err()
+        );
+        assert!(open_verified_private_dir_fd(Path::new("/etc"), true, true).is_err());
     }
 }

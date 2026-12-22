@@ -113,9 +113,19 @@ pub(crate) fn validate_or_create_socket_parent(socket_path: &Path) -> Result<(),
                     mode & 0o7777
                 ));
             }
+            let euid = current_euid();
             // SAFETY: `getegid` has no preconditions and never fails.
             let egid = unsafe { libc::getegid() };
-            if (mode & 0o020) != 0 && meta.gid() != 0 && meta.gid() != egid {
+            // A group-writable parent is acceptable only for a genuine single-user-per-group
+            // layout (directory owned by the daemon uid with the daemon's own primary gid, whose
+            // NSS-reported membership contains nobody else). This rejects shared groups such as
+            // macOS `staff` / `wheel` and keeps the check consistent with
+            // `open_verified_private_dir_fd` used by `acquire_socket_lock`.
+            let single_user_upg = meta.uid() == euid
+                && meta.gid() == egid
+                && euid == egid
+                && crate::state::is_single_user_group(euid, meta.gid());
+            if (mode & 0o020) != 0 && !single_user_upg {
                 return Err(format!(
                     "refusing group-writable socket parent {} (mode {:o}, gid {})",
                     parent.display(),
@@ -123,7 +133,6 @@ pub(crate) fn validate_or_create_socket_parent(socket_path: &Path) -> Result<(),
                     meta.gid()
                 ));
             }
-            let euid = current_euid();
             if !is_authorized_ipc_uid(meta.uid(), euid) {
                 return Err(format!(
                     "refusing untrusted socket parent {} owned by uid {} (expected root or uid {})",

@@ -228,9 +228,14 @@ impl<'de, 'b> DeserializeSeed<'de> for CapGrantDstsSeed<'b> {
                 let budget = self.budget;
                 let cap_limit =
                     MAX_CAP_GRANT_DSTS.min(budget.remaining_bucket(BudgetBucket::CapEntries));
-                deserialize_seq_with_seed(seq, MAX_CAP_GRANT_DSTS, cap_limit, budget, || {
-                    BudgetedItemSeed::new(budget, BudgetBucket::CapEntries)
-                })
+                deserialize_seq_with_seed(
+                    seq,
+                    MAX_CAP_GRANT_DSTS,
+                    cap_limit,
+                    budget,
+                    BudgetBucket::CapEntries,
+                    || BudgetedItemSeed::new(budget, BudgetBucket::CapEntries),
+                )
             }
         }
 
@@ -286,9 +291,14 @@ impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for CapGrantCapsSeed<'a, 'b> {
                 let budget = self.budget;
                 let cap_limit =
                     MAX_CAP_GRANT_CAPS.min(budget.remaining_bucket(BudgetBucket::CapEntries));
-                deserialize_seq_with_seed(seq, MAX_CAP_GRANT_CAPS, cap_limit, budget, || {
-                    BudgetedItemSeed::<Name<'a>>::new(budget, BudgetBucket::CapEntries)
-                })
+                deserialize_seq_with_seed(
+                    seq,
+                    MAX_CAP_GRANT_CAPS,
+                    cap_limit,
+                    budget,
+                    BudgetBucket::CapEntries,
+                    || BudgetedItemSeed::<Name<'a>>::new(budget, BudgetBucket::CapEntries),
+                )
             }
         }
 
@@ -423,6 +433,7 @@ impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for CapMapValueSeed<'a, 'b> {
                     MAX_CAP_GRANT_VALUES,
                     cap_limit,
                     budget,
+                    BudgetBucket::CapEntries,
                     || {
                         BudgetedItemSeed::<&'a serde_json::value::RawValue>::new(
                             budget,

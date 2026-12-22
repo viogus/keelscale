@@ -721,6 +721,37 @@ pub(crate) fn current_euid() -> u32 {
 }
 
 #[cfg(unix)]
+/// Open a regular file by `name` under the pinned, verified directory fd `dir_fd` using
+/// `openat(2)` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, so no path component is
+/// re-resolved and a symlink or directory swap cannot redirect the open.
+#[allow(unsafe_code)]
+pub(crate) fn open_regular_file_at(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
+    })?;
+    // SAFETY: `dir_fd` is an open directory fd and `c_name` is a valid NUL-terminated component.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+    Ok(unsafe { std::fs::File::from_raw_fd(raw_fd) })
+}
+
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", all(unix, test)))]
 pub(crate) fn trusted_open_flags() -> i32 {
     // `O_NOFOLLOW | O_NONBLOCK` across Apple, *BSD, and all Linux architectures (including MIPS /
     // OpenWrt, SPARC, ARM/AArch64, PowerPC, m68k, s390x, RISC-V, LoongArch, and x86/x86_64; `[M-09]`).
@@ -843,6 +874,12 @@ fn read_trusted_resolv_file_with_uid(
         io::Read as _,
         os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     };
+
+    // Only absolute, pinned system paths are trusted sources; a relative path must never be
+    // silently resolved against `/` or the process cwd.
+    if !path.is_absolute() {
+        return None;
+    }
 
     const MAX_RESOLV_BYTES: usize = 64 * 1024;
     let systemd_resolve = trusted_systemd_resolve_dir();
@@ -1708,6 +1745,23 @@ mod tests {
                 "169.254.169.253".parse::<core::net::IpAddr>().unwrap(),
                 "198.51.100.42".parse::<core::net::IpAddr>().unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn post_644bda6_read_trusted_resolv_rejects_relative_paths() {
+        let euid = crate::current_euid();
+        assert_eq!(
+            read_trusted_resolv_file_with_uid(std::path::Path::new("etc/resolv.conf"), euid, false),
+            None
+        );
+        assert_eq!(
+            read_trusted_resolv_file_with_uid(std::path::Path::new("resolv.conf"), euid, false),
+            None
+        );
+        assert_eq!(
+            read_trusted_resolv_file_with_uid(std::path::Path::new("./resolv.conf"), euid, false),
+            None
         );
     }
 }

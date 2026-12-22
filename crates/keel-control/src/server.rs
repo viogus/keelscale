@@ -21,7 +21,10 @@ use tokio_rustls::TlsAcceptor;
 use ts_keys::{MachineKeyPair, MachinePrivateKey, MachinePublicKey};
 use zeroize::Zeroizing;
 
-use crate::sys::{PrefixedIo, ensure_safe_key_parent, write_private_file_atomic};
+use crate::sys::{
+    PrefixedIo, ensure_safe_key_parent_fd_upg, ensure_safe_key_parent_upg,
+    write_private_file_atomic,
+};
 
 pub(crate) use super::admission::ConnectionPools;
 #[cfg(test)]
@@ -58,14 +61,17 @@ type RpcBody = BoxBody<Bytes, Infallible>;
 /// accepting both `privkey:<64hex>` (Headscale `noise_private.key` format) and raw `<64hex>`.
 pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let abs_path = crate::sys::absolutize_checked_path(path, "Noise key path")?;
     let path = abs_path.as_path();
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure_safe_key_parent(path, false)?;
+            #[cfg(unix)]
+            let (_resolved, dir_fd) = ensure_safe_key_parent_fd_upg(path, false)?;
+            #[cfg(not(unix))]
+            ensure_safe_key_parent_upg(path, false)?;
             if meta.file_type().is_symlink() {
                 return Err(format!("refusing symlinked Noise key {}", path.display()));
             }
@@ -83,13 +89,22 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
                 ));
             }
 
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
             #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            let file = opts
-                .open(path)
-                .map_err(|e| format!("open Noise key {}: {e}", path.display()))?;
+            let file = {
+                use std::os::fd::AsFd as _;
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| format!("Noise key path {} has no file name", path.display()))?;
+                crate::sys::open_regular_file_at(dir_fd.as_fd(), name)
+                    .map_err(|e| format!("open Noise key {}: {e}", path.display()))?
+            };
+            #[cfg(not(unix))]
+            let file = {
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                opts.open(path)
+                    .map_err(|e| format!("open Noise key {}: {e}", path.display()))?
+            };
             let fd_meta = file
                 .metadata()
                 .map_err(|e| format!("stat open Noise key {}: {e}", path.display()))?;
@@ -159,7 +174,7 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
             Ok(MachineKeyPair::from(priv_key))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ensure_safe_key_parent(path, true)?;
+            ensure_safe_key_parent_upg(path, true)?;
             let keypair = MachineKeyPair::new();
             let serialized = Zeroizing::new(format!("{}\n", keypair.private));
             write_private_file_atomic(path, serialized.as_bytes(), false)

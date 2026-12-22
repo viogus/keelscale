@@ -219,13 +219,21 @@ fn load_pem_certs(
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("/"));
         let canon_parent = std::fs::canonicalize(parent)?;
+        // The resolved DIRECT parent directory gets no sticky/shared exemption: a sticky,
+        // group- or world-writable direct parent (e.g. `/tmp`) would let another user swap
+        // the PEM file between validation and open.
+        let first = true;
         for anc in canon_parent.ancestors() {
             if anc.as_os_str().is_empty() {
                 break;
             }
             let ameta = std::fs::symlink_metadata(anc)?;
             let amode = ameta.permissions().mode();
-            let writable_ok = (amode & 0o022) == 0 || ((amode & 0o1000) != 0 && ameta.uid() == 0);
+            let writable_ok = if first {
+                (amode & 0o022) == 0
+            } else {
+                (amode & 0o022) == 0 || ((amode & 0o1000) != 0 && ameta.uid() == 0)
+            };
             if !ameta.is_dir() || !owner_ok(ameta.uid()) || !writable_ok {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -235,15 +243,38 @@ fn load_pem_certs(
                     ),
                 ));
             }
+            if first {
+                let _ = first;
+            }
         }
 
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        let flags = crate::trusted_open_flags();
-        if flags != 0 {
-            opts.custom_flags(flags);
+        // Pin the validated parent directory and open the PEM relative to it with `openat`
+        // instead of re-opening by path, so no directory swap can redirect the read.
+        let dir_fd = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            opts.open(&canon_parent)?
+        };
+        let dmeta = dir_fd.metadata()?;
+        let cmeta = std::fs::symlink_metadata(&canon_parent)?;
+        if !dmeta.is_dir()
+            || dmeta.file_type().is_symlink()
+            || (dmeta.dev(), dmeta.ino()) != (cmeta.dev(), cmeta.ino())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("extra CA PEM '{path}' parent directory changed while opening"),
+            ));
         }
-        let f = opts.open(&abs)?;
+        let file_name = abs.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("extra CA PEM '{path}' has no file name"),
+            )
+        })?;
+        use std::os::fd::AsFd as _;
+        let f = crate::open_regular_file_at(dir_fd.as_fd(), file_name)?;
         let fmeta = f.metadata()?;
         if !fmeta.is_file()
             || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino())
@@ -374,12 +405,35 @@ pub fn server_name(url: &Url) -> Option<ServerName<'_>> {
 mod tests {
     use super::*;
 
+    /// A private `0o700` subdirectory under the temp dir. `load_pem_certs` rejects PEMs whose
+    /// DIRECT parent is group/world-writable or a sticky shared directory (e.g. `/tmp` itself),
+    /// so tests must not place files directly in the temp root.
+    fn temp_pem_dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "keel_http_util_tests_{}_{}",
+            std::process::id(),
+            nanos % 1_000_000
+        ));
+        std::fs::create_dir_all(&dir).expect("create private test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod private test dir");
+        }
+        dir
+    }
+
     fn temp_pem_path(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_nanos();
-        std::env::temp_dir().join(format!(
+        temp_pem_dir().join(format!(
             "keel_http_util_{tag}_{}_{}.pem",
             std::process::id(),
             nanos % 100_000
@@ -533,12 +587,11 @@ mod tests {
         std::fs::set_permissions(&in_sticky, std::fs::Permissions::from_mode(0o600)).unwrap();
         let euid = crate::current_euid();
         let result = load_pem_certs(in_sticky.to_str().unwrap());
-        if euid == 0 {
-            assert_eq!(result.unwrap().0.len(), 1);
-        } else {
-            let err = result.expect_err("non-root sticky ancestor must be rejected");
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        }
+        // The direct parent gets no sticky/shared exemption (even for root): a sticky
+        // group/world-writable direct parent can be swapped, so it is always rejected.
+        let err = result.expect_err("sticky shared direct parent must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let _ = euid;
 
         drop(std::fs::remove_dir_all(&root));
     }
