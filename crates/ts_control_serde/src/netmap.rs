@@ -1257,14 +1257,14 @@ mod test {
         entries.push('}');
         let json = format!(r#"{{"DERPLatency":{entries}}}"#);
         let _scope = crate::util::begin_map_response_budget_scope();
-        for _ in 0..128 {
+        for _ in 0..512 {
             serde_json::from_str::<crate::net_info::NetInfo>(&json)
-                .expect("within node collection budget");
+                .expect("within DERPLatency budget");
         }
         let err = serde_json::from_str::<crate::net_info::NetInfo>(&json).unwrap_err();
         assert!(
             err.to_string()
-                .contains("map response budget exceeded for node_collections"),
+                .contains("map response budget exceeded for derp_latency"),
             "expected DERPLatency budget failure, got: {err}"
         );
     }

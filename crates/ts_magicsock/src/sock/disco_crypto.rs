@@ -264,17 +264,33 @@ impl MagicSock {
             .any(|p| p.relay_server_disco == *server)
     }
 
-    pub(super) fn try_take_udp_pre_verifier_token(&self, from_ip: IpAddr) -> bool {
+    pub(super) fn try_take_udp_pre_verifier_token(
+        &self,
+        from_ip: IpAddr,
+        tier: crate::relay::PreAeadAddrTier,
+    ) -> bool {
         const GLOBAL_BURST_MT: u64 = 1_024_000;
         const GLOBAL_REFILL_PER_SEC: u64 = 512;
         let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
         let mut buckets = lock(&self.udp_pre_verifier_src_buckets);
-        if !Self::refill_and_take_mt(&mut buckets[slot], now, 128_000, 64) {
+        let src = &mut buckets[slot];
+        Self::refill_mt(src, now, 128_000, 64);
+        if src.0 < 1_000 {
             return false;
         }
-        let mut global = lock(&self.udp_pre_verifier_global_bucket);
-        Self::refill_and_take_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC)
+        if tier == crate::relay::PreAeadAddrTier::Unknown {
+            let mut global = lock(&self.udp_pre_verifier_global_bucket);
+            Self::refill_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC);
+            if global.0 < 1_000 {
+                return false;
+            }
+            src.0 -= 1_000;
+            global.0 -= 1_000;
+        } else {
+            src.0 -= 1_000;
+        }
+        true
     }
 
     pub(super) fn clear_udp_state_for_only_tcp_443(&self) {
@@ -578,13 +594,7 @@ impl MagicSock {
         }
     }
 
-    fn refill_and_take_mt_with_reserve(
-        entry: &mut (u64, Instant),
-        now: Instant,
-        burst_mt: u64,
-        refill_per_sec: u64,
-        reserve_mt: u64,
-    ) -> bool {
+    fn refill_mt(entry: &mut (u64, Instant), now: Instant, burst_mt: u64, refill_per_sec: u64) {
         let (ref mut mt, ref mut last) = *entry;
         *mt = (*mt).min(burst_mt);
         let raw_ms = now.saturating_duration_since(*last).as_millis();
@@ -598,10 +608,20 @@ impl MagicSock {
                 *last += Duration::from_millis(elapsed_ms);
             }
         }
-        if *mt < reserve_mt.saturating_add(1_000) {
+    }
+
+    fn refill_and_take_mt_with_reserve(
+        entry: &mut (u64, Instant),
+        now: Instant,
+        burst_mt: u64,
+        refill_per_sec: u64,
+        reserve_mt: u64,
+    ) -> bool {
+        Self::refill_mt(entry, now, burst_mt, refill_per_sec);
+        if entry.0 < reserve_mt.saturating_add(1_000) {
             return false;
         }
-        *mt -= 1_000;
+        entry.0 -= 1_000;
         true
     }
 
@@ -698,17 +718,15 @@ impl MagicSock {
             };
             (known_in_paths, tier)
         };
-        // Charge the source-only pre-verifier bucket for every UDP disco frame, including frames
-        // whose sender is known in `paths`. Without this, any known peer's public disco key lets an
-        // attacker drive AEAD (and uncached DH) work from an arbitrary source IP without limit
-        // (2A-1). This bucket is per source IP and has no shared/global aggregate, so forged
-        // sources cannot starve other sources' budgets.
-        if !self.try_take_udp_pre_verifier_token(from_ip) {
-            return None;
-        }
         let allowed_pre_dh = known_in_paths || self.disco_key_is_known_member(&claimed_sender);
         if !allowed_pre_dh {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
+            return None;
+        }
+        // Charge the per-source pre-verifier bucket only after the membership pre-DH gate, so
+        // off-tailnet traffic cannot drain the shared global bucket (2A-1). Unknown addresses also
+        // charge the global bucket; known/confirmed paths only charge their own source bucket.
+        if !self.try_take_udp_pre_verifier_token(from_ip, tier) {
             return None;
         }
         // Always defer `disco_boxes` promotion and bucket charges until strictly AFTER AEAD

@@ -1233,7 +1233,7 @@ deploy_one() {
       RB=/var/run/keelscale-rollback
       if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
-        exit 1
+        exit 75
       fi
       rm -rf \"\$RB\"
       [ -d /var/run/keelscale-deploy ] && [ ! -L /var/run/keelscale-deploy ]
@@ -1356,6 +1356,10 @@ deploy_one() {
       exit 1
     " || up_rc=$?
 
+    if [ "$up_rc" -eq 75 ]; then
+      die "[$stage] $node: previous rollback pending; restore or remove /var/run/keelscale-rollback manually before retrying"
+    fi
+    interrupted_exit
     if [ "$up_rc" -ne 0 ]; then
       warn "[$stage] $node: apk deployment failed; checking whether rollback is needed..."
       local apk_rb_rc=0
@@ -1443,10 +1447,22 @@ deploy_one() {
             rm -f /usr/local/sbin/keelscale-switch.sh || RESTORE_OK=0
             if [ -e /usr/local/sbin/keelscale-switch.sh ] || [ -L /usr/local/sbin/keelscale-switch.sh ]; then RESTORE_OK=0; fi
           fi
-          SVC_EN=\$(cat \"\$RB/svc.enabled\" 2>/dev/null || echo 0)
-          SVC_RUN=\$(cat \"\$RB/svc.running\" 2>/dev/null || echo 0)
-          TS_EN=\$(cat \"\$RB/ts.enabled\" 2>/dev/null || echo 0)
-          TS_RUN=\$(cat \"\$RB/ts.running\" 2>/dev/null || echo 0)
+          SVC_EN=\"\"
+          SVC_RUN=\"\"
+          TS_EN=\"\"
+          TS_RUN=\"\"
+          if [ \"\$RESTORE_OK\" = \"1\" ] && [ -f \"\$RB/svc.enabled\" ] && [ ! -L \"\$RB/svc.enabled\" ] && [ -f \"\$RB/svc.running\" ] && [ ! -L \"\$RB/svc.running\" ] && [ -f \"\$RB/ts.enabled\" ] && [ ! -L \"\$RB/ts.enabled\" ] && [ -f \"\$RB/ts.running\" ] && [ ! -L \"\$RB/ts.running\" ]; then
+            SVC_EN=\$(cat \"\$RB/svc.enabled\")
+            SVC_RUN=\$(cat \"\$RB/svc.running\")
+            TS_EN=\$(cat \"\$RB/ts.enabled\")
+            TS_RUN=\$(cat \"\$RB/ts.running\")
+            case \"\$SVC_EN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+            case \"\$SVC_RUN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+            case \"\$TS_EN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+            case \"\$TS_RUN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+          else
+            RESTORE_OK=0
+          fi
           if [ \"\$RESTORE_OK\" = \"1\" ]; then
             if [ \"\$SVC_EN\" = \"1\" ] && [ -x /etc/init.d/keelscaled ]; then /etc/init.d/keelscaled enable || exit 1; else /etc/init.d/keelscaled disable 2>/dev/null || true; fi
             if [ \"\$SVC_RUN\" = \"1\" ]; then
@@ -1457,6 +1473,7 @@ deploy_one() {
             if [ \"\$TS_EN\" = \"1\" ] && [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale enable >/dev/null 2>&1 || true; fi
             if [ \"\$TS_RUN\" = \"1\" ] && [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale start >/dev/null 2>&1 || true; fi
             if [ \"\$RB_DB_INCOMPLETE\" = \"1\" ]; then
+              rm -f \"\$RB/applied\"
               echo \"APK_ROLLBACK_DB_INCOMPLETE\" >&2
               exit 2
             fi
@@ -1563,7 +1580,7 @@ deploy_one() {
     RB=/var/run/keelscale-rollback
     if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
       echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
-      exit 1
+      exit 75
     fi
     rm -rf \"\$RB\"
     mkdir -m 0700 \"\$RB\"
@@ -1691,6 +1708,10 @@ deploy_one() {
     exit 1
   " || up_rc=$?
 
+  if [ "$up_rc" -eq 75 ]; then
+    die "[$stage] $node: previous rollback pending; restore or remove /var/run/keelscale-rollback manually before retrying"
+  fi
+  interrupted_exit
   local stop_cmd=""
   case "$init_sys" in
     systemd) stop_cmd="systemctl stop keelscaled" ;;
@@ -1756,10 +1777,24 @@ deploy_one() {
           $rb_reload || RESTORE_OK=0
         fi
         if [ \"\$RESTORE_OK\" = \"1\" ]; then
-          SVC_EN=\$(cat \"\$RB/svc.enabled\" 2>/dev/null || echo 0)
-          SVC_RUN=\$(cat \"\$RB/svc.running\" 2>/dev/null || echo 0)
-          TS_EN=\$(cat \"\$RB/ts.enabled\" 2>/dev/null || echo 0)
-          TS_RUN=\$(cat \"\$RB/ts.running\" 2>/dev/null || echo 0)
+          SVC_EN=\"\"
+          SVC_RUN=\"\"
+          TS_EN=\"\"
+          TS_RUN=\"\"
+          if [ -f \"\$RB/svc.enabled\" ] && [ ! -L \"\$RB/svc.enabled\" ] && [ -f \"\$RB/svc.running\" ] && [ ! -L \"\$RB/svc.running\" ] && [ -f \"\$RB/ts.enabled\" ] && [ ! -L \"\$RB/ts.enabled\" ] && [ -f \"\$RB/ts.running\" ] && [ ! -L \"\$RB/ts.running\" ]; then
+            SVC_EN=\$(cat \"\$RB/svc.enabled\")
+            SVC_RUN=\$(cat \"\$RB/svc.running\")
+            TS_EN=\$(cat \"\$RB/ts.enabled\")
+            TS_RUN=\$(cat \"\$RB/ts.running\")
+            case \"\$SVC_EN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+            case \"\$SVC_RUN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+            case \"\$TS_EN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+            case \"\$TS_RUN\" in 0|1) ;; *) RESTORE_OK=0 ;; esac
+          else
+            RESTORE_OK=0
+          fi
+        fi
+        if [ \"\$RESTORE_OK\" = \"1\" ]; then
           if [ \"\$SVC_EN\" = \"1\" ]; then $enable_cmd >/dev/null 2>&1 || RESTORE_OK=0; else $disable_cmd >/dev/null 2>&1 || true; fi
           if [ \"\$TS_EN\" = \"1\" ]; then $ts_enable_cmd >/dev/null 2>&1 || true; else $ts_disable_cmd >/dev/null 2>&1 || true; fi
           if [ \"\$TS_RUN\" = \"1\" ]; then $ts_start_cmd >/dev/null 2>&1 || true; else $ts_stop_cmd >/dev/null 2>&1 || true; fi
@@ -2028,7 +2063,7 @@ deploy_derp_one() {
     RB=/var/run/keel-derper-rollback
     if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
       echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted keel-derper deployment; restore or remove it manually before retrying\" >&2
-      exit 1
+      exit 75
     fi
     rm -rf \"\$RB\"
     [ -d /var/run/keel-derper-deploy ] && [ ! -L /var/run/keel-derper-deploy ]
@@ -2118,6 +2153,10 @@ deploy_derp_one() {
     exit 1
   " || up_rc=$?
 
+  if [ "$up_rc" -eq 75 ]; then
+    die "[derp] $host: previous rollback pending; restore or remove /var/run/keel-derper-rollback manually before retrying"
+  fi
+  interrupted_exit
   if [ "$up_rc" -ne 0 ]; then
     warn "[derp] $host: failed health check within 20s; checking whether rollback is needed..."
     local derp_rb_rc=0

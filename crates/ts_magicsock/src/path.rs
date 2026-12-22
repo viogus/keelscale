@@ -1321,9 +1321,16 @@ impl PeerPaths {
         let _ = from;
         let InFlight { to, sent, .. } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
-
+        let source_matches =
+            (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port());
+        // A contested inbound ping can be answered before its source is in our netmap candidate
+        // set. Only a source-verified pong may materialize that candidate, and it goes through
+        // `add_candidates` so the learned-candidate bound still applies (RT2 contested pong).
+        if source_matches && !self.candidates.contains_key(&to) {
+            drop(self.add_candidates([to], CandidateSource::InboundPing, now));
+        }
         if let Some(cand) = self.candidates.get_mut(&to) {
-            if (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port()) {
+            if source_matches {
                 cand.source_verified = true;
                 if matches!(
                     cand.source,
@@ -1366,9 +1373,12 @@ impl PeerPaths {
         now: Instant,
         sender: DiscoPublicKey,
     ) -> Option<Duration> {
-        if self.inactive_disco == Some(sender)
-            && self.confirmed_by != Some(sender)
-            && self.in_flight.contains_key(&tx_id)
+        let will_confirm = self.in_flight.get(&tx_id).is_some_and(|inflight| {
+            self.candidates.contains_key(&inflight.to)
+                || (from.ip().to_canonical(), from.port())
+                    == (inflight.to.ip().to_canonical(), inflight.to.port())
+        });
+        if self.inactive_disco == Some(sender) && self.confirmed_by != Some(sender) && will_confirm
         {
             self.best = None;
             self.best_source_verified = false;

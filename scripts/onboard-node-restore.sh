@@ -45,6 +45,24 @@ fi
 rc=0
 incomplete=0
 
+keelscaled_running() {
+    if pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -d /proc ]; then
+        for p in $(pidof keelscaled 2>/dev/null || true); do
+            [ -r "/proc/$p/status" ] || continue
+            uid=""
+            while read -r k v _rest; do
+                if [ "$k" = "Uid:" ]; then uid="$v"; break; fi
+            done < "/proc/$p/status" 2>/dev/null || true
+            if [ "$uid" = "0" ]; then return 0; fi
+        done
+        return 1
+    fi
+    ps -ax -o pid=,user=,comm= 2>/dev/null | awk '$2=="root" && $3=="keelscaled"{found=1} END{exit found?0:1}'
+}
+
 # Always stop/remove any newly activated keelscaled service before restoring.
 case "$INIT_KIND" in
     systemd)
@@ -55,7 +73,7 @@ case "$INIT_KIND" in
         ;;
     freebsd-rc)
         if { [ -x /usr/local/etc/rc.d/keelscaled ] || [ -x /etc/rc.d/keelscaled ]; } && \
-           pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+           keelscaled_running; then
             service keelscaled onestop 2>/dev/null || rc=1
         fi
         if command -v sysrc >/dev/null 2>&1; then
@@ -70,13 +88,13 @@ case "$INIT_KIND" in
         fi
         ;;
     openrc)
-        if [ -x /etc/init.d/keelscaled ] && pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+        if [ -x /etc/init.d/keelscaled ] && keelscaled_running; then
             rc-service keelscaled stop 2>/dev/null || rc=1
         fi
         rc-update del keelscaled default 2>/dev/null || true
         ;;
     *)
-        if [ -x /etc/init.d/keelscaled ] && pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+        if [ -x /etc/init.d/keelscaled ] && keelscaled_running; then
             /etc/init.d/keelscaled stop 2>/dev/null || rc=1
         fi
         if [ -x /etc/init.d/keelscaled ]; then
@@ -219,17 +237,20 @@ if [ "$rc" = "0" ]; then
             fi
             ;;
     esac
-    if [ "$SVC_RUN" = "0" ] && pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+    if [ "$SVC_RUN" = "0" ] && keelscaled_running; then
         echo "ONBOARD_KEELSCALED_STILL_RUNNING" >&2
         rc=1
     fi
-    if [ "$SVC_RUN" = "1" ] && ! pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+    if [ "$SVC_RUN" = "1" ] && ! keelscaled_running; then
         echo "ONBOARD_KEELSCALED_NOT_RESTARTED" >&2
         rc=1
     fi
 fi
 
-if [ "$rc" = "0" ] && [ -f "$RB" ] && [ ! -L "$RB" ]; then
+if [ -f "$RB" ] && [ ! -L "$RB" ]; then
+  if keelscaled_running; then
+    echo "ONBOARD_TAILSCALE_RESTORE_SKIPPED: keelscaled still running; not starting tailscale" >&2
+  else
     case "$BRANCH" in
         apk)
             if [ -x /etc/init.d/tailscale ]; then
@@ -271,6 +292,7 @@ if [ "$rc" = "0" ] && [ -f "$RB" ] && [ ! -L "$RB" ]; then
             rc=1
             ;;
     esac
+  fi
 fi
 
 if [ "$rc" = "0" ] && [ "$incomplete" = "0" ]; then

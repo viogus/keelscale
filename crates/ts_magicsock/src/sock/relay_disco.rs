@@ -195,9 +195,10 @@ impl MagicSock {
             }
             return;
         }
-        // Geneve-relayed frames share the same pre-AEAD source budget as naked UDP disco; charge
-        // it before any cached/scratch box use, not after AEAD (2A-1).
-        if !self.try_take_udp_pre_verifier_token(from.ip()) {
+        // Charge the per-source pre-verifier budget before cached/scratch box use, but only for
+        // frames that matched a relay path; Unknown relay sources additionally charge the global
+        // bucket inside the helper so off-tailnet traffic cannot exhaust it (2A-1).
+        if !self.try_take_udp_pre_verifier_token(from.ip(), tier) {
             return;
         }
         let msg = match self.open_inbound_udp_disco_box(claimed_sender, from.ip(), tier, frame) {

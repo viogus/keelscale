@@ -269,9 +269,12 @@ fn main() {
                     expiration_secs,
                     json,
                 ),
-                ControlCommand::PreauthkeysList { manifest, json } => {
-                    execute_preauthkeys_list(&manifest, json)
-                }
+                ControlCommand::PreauthkeysList {
+                    manifest,
+                    state_file,
+                    noise_key,
+                    json,
+                } => execute_preauthkeys_list(&manifest, state_file.as_deref(), &noise_key, json),
                 ControlCommand::NodesList {
                     manifest,
                     state_file,

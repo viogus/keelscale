@@ -1446,7 +1446,7 @@ fn post_8878c1c_note_ping_sent_tracked_does_not_create_candidate() {
 }
 
 #[test]
-fn post_641447d_note_pong_does_not_create_candidate() {
+fn note_pong_source_verified_creates_bounded_learned_candidate() {
     let mut p: PeerPaths = PeerPaths::default();
     let absent: SocketAddr = "203.0.113.79:41641".parse().unwrap();
     let now = Instant::now();
@@ -1455,6 +1455,19 @@ fn post_641447d_note_pong_does_not_create_candidate() {
         p.note_pong(tx(1), absent, now + Duration::from_millis(5))
             .is_some()
     );
-    assert!(!p.has_candidate(absent));
-    assert_eq!(p.candidates.len(), 0);
+    assert!(p.has_candidate(absent));
+    let cand = &p.candidates[&absent];
+    assert!(cand.source_verified);
+    assert_eq!(cand.source, CandidateSource::Learned);
+    assert_eq!(p.candidates.len(), 1);
+
+    // A matched tx id from a different source must not materialize the pinged address.
+    let other: SocketAddr = "203.0.113.80:41641".parse().unwrap();
+    let absent2: SocketAddr = "203.0.113.81:41641".parse().unwrap();
+    p.note_ping_sent(tx(2), absent2, now);
+    assert!(
+        p.note_pong(tx(2), other, now + Duration::from_millis(5))
+            .is_some()
+    );
+    assert!(!p.has_candidate(absent2));
 }

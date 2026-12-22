@@ -72,19 +72,15 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub relay_cost_permille: Option<u32>,
 }
-
 fn default_control_url() -> String {
     DEFAULT_CONTROL_URL.to_string()
 }
-
 fn default_tun_name() -> String {
     DEFAULT_TUN_NAME.to_string()
 }
-
 fn default_wg_port() -> u16 {
     DEFAULT_WG_PORT
 }
-
 fn default_true() -> bool {
     true
 }
@@ -126,7 +122,6 @@ pub struct KeelState {
     #[serde(default)]
     pub prefs: PersistedPrefs,
 }
-
 fn default_version() -> u32 {
     STATE_VERSION
 }
@@ -171,11 +166,9 @@ pub struct MigratedSummary {
     pub snat_subnet_routes: bool,
     pub shields_up: bool,
 }
-
 pub fn state_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_FILENAME)
 }
-
 fn normalized_lexical_path(path: &Path) -> PathBuf {
     let mut parts: Vec<Component<'_>> = Vec::new();
     let mut has_root = false;
@@ -227,7 +220,6 @@ pub(crate) fn strip_trailing_slashes(path: &Path) -> &Path {
         path
     }
 }
-
 pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
     let dir = strip_trailing_slashes(dir);
     const FORBIDDEN_SHARED_DIRS: &[&str] = &[
@@ -285,7 +277,6 @@ pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
     }
     false
 }
-
 pub(crate) fn is_keel_owned_dir_name(dir: &Path) -> bool {
     dir.file_name()
         .and_then(|n| n.to_str())
@@ -334,7 +325,6 @@ pub(crate) fn absolutize_checked_path(path: &Path, label: &str) -> Result<PathBu
         Ok(trimmed.to_path_buf())
     }
 }
-
 pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
     validate_no_dot_components(dir, "directory")?;
     let dir = strip_trailing_slashes(dir);
@@ -372,7 +362,6 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
         .set_permissions(fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))
 }
-
 #[cfg(unix)]
 fn is_allowed_os_symlink_target(cur: &Path, link_target: &Path) -> bool {
     let depth = cur.components().count();
@@ -381,7 +370,6 @@ fn is_allowed_os_symlink_target(cur: &Path, link_target: &Path) -> bool {
         && (link_target == Path::new("/run") || link_target == Path::new("../run"));
     is_std_top || is_var_run_symlink
 }
-
 #[cfg(unix)]
 fn is_allowed_os_symlink(cur: &Path, uid: u32) -> bool {
     if uid != 0 {
@@ -391,7 +379,6 @@ fn is_allowed_os_symlink(cur: &Path, uid: u32) -> bool {
     // `/run` at depth 2) or Debian/Ubuntu/Alpine `/var/run -> /run` (`[M-16]`).
     fs::read_link(cur).is_ok_and(|target| is_allowed_os_symlink_target(cur, &target))
 }
-
 #[cfg(unix)]
 fn is_allowed_os_symlink_at(
     cur: &Path,
@@ -429,7 +416,6 @@ fn is_allowed_os_symlink_at(
     let target = Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize]));
     is_allowed_os_symlink_target(cur, target)
 }
-
 #[cfg(unix)]
 /// True when `gid` names a group whose NSS-reported supplementary membership (`getgrgid_r`
 /// `gr_mem`) contains no user other than `euid`. A group's primary member is implicit and is
@@ -516,7 +502,6 @@ pub(crate) fn is_single_user_group(euid: u32, gid: u32) -> bool {
         i += 1;
     }
 }
-
 #[cfg(unix)]
 fn validate_ancestor_stat(
     cur: &Path,
@@ -566,7 +551,6 @@ fn validate_ancestor_stat(
     }
     Ok(())
 }
-
 #[cfg(unix)]
 fn validate_ancestor_component(
     cur: &Path,
@@ -1312,12 +1296,19 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
             ));
         }
         let mode = fd_meta.permissions().mode();
-        if mode & 0o7077 != 0 {
+        if mode & 0o7022 != 0 {
             return Err(format!(
-                "refusing unsafe state file {} (mode {:04o} must not permit group/world access or carry setuid/setgid/sticky bits)",
+                "refusing unsafe state file {} (mode {:04o} must not permit group/world write or carry setuid/setgid/sticky bits)",
                 path.display(),
                 mode & 0o7777
             ));
+        }
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format_args!("{:04o}", mode & 0o7777),
+                "state file has group/world read bits; tightening to 0600"
+            );
         }
         if fd_meta.nlink() != 1 {
             return Err(format!(
@@ -2467,9 +2458,18 @@ mod tests {
         fs::set_permissions(&f, fs::Permissions::from_mode(0o660)).unwrap();
         let err = load_state_file(&f).unwrap_err();
         assert!(err.contains("group/world"), "got: {err}");
-        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o664)).unwrap();
         let err = load_state_file(&f).unwrap_err();
-        assert!(err.contains("group/world"), "got: {err}");
+        assert!(
+            err.contains("group/world write") || err.contains("setuid"),
+            "got: {err}"
+        );
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_state_file(&f).is_ok());
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_state_file(&f).is_ok());
 

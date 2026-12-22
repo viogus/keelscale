@@ -236,6 +236,7 @@ has_openwrt_standby_dropin() {
 cleanup_keel_net() {
   local iface="$1"
   local strict="${2:-0}"
+  local allow_exit_node="${3:-0}"
   local default_state="/var/lib/keelscale"
   if [ -f /etc/rc.common ] && [ -x /sbin/procd ]; then
     default_state="/etc/keelscale"
@@ -267,8 +268,10 @@ cleanup_keel_net() {
       local py_rc=0
       python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=d.get("prefs") if isinstance(d, dict) else None; sys.exit(2 if not isinstance(p, dict) else (3 if p.get("want_running") is True and isinstance(p.get("exit_node"), str) and bool(p.get("exit_node")) else 0))' "$state_dir/state.json" >/dev/null 2>&1 || py_rc=$?
       if [ "$py_rc" -eq 3 ]; then
-        echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
-        [ "$strict" = "1" ] && return 1 || return 0
+        if [ "$allow_exit_node" != "1" ]; then
+          echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
+          [ "$strict" = "1" ] && return 1 || return 0
+        fi
       elif [ "$py_rc" -ne 0 ]; then
         echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
         [ "$strict" = "1" ] && return 1 || return 0
@@ -280,7 +283,7 @@ cleanup_keel_net() {
         echo "Refusing cleanup with corrupt/incomplete state.json in $state_dir" >&2
         [ "$strict" = "1" ] && return 1 || return 0
       fi
-      if grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+      if [ "$allow_exit_node" != "1" ] && grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
         && grep -Eq '(^|[{,])[[:space:]]*"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
         echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
         [ "$strict" = "1" ] && return 1 || return 0
@@ -293,7 +296,11 @@ cleanup_keel_net() {
   fi
   if [ -x "$kbin" ] && "$kbin" cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
     # Never fall through to raw `ip rule del` when `cleanup-net` refuses fail-closed.
-    if ! "$kbin" cleanup-net --socket "$sock_path" --tun "$iface" --state-dir "$state_dir"; then
+    # Pre-start to-keel allows an active exit-node state because keelscaled re-arms its own
+    # kill-switch on startup; rollback keeps the strict guard.
+    local kforce=""
+    [ "$allow_exit_node" = "1" ] && kforce="--force"
+    if ! "$kbin" cleanup-net --socket "$sock_path" --tun "$iface" --state-dir "$state_dir" $kforce; then
       if [ "$strict" = "1" ]; then
         return 1
       fi
@@ -513,7 +520,7 @@ case "$ACTION" in
           start_go_service || true
           exit 1
         fi
-        if ! cleanup_keel_net "$IFACE" 1; then
+        if ! cleanup_keel_net "$IFACE" 1 1; then
           echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
           start_go_service || true
           exit 1
@@ -540,7 +547,7 @@ case "$ACTION" in
           start_go_service || true
           exit 1
         fi
-        if ! cleanup_keel_net "$IFACE" 1; then
+        if ! cleanup_keel_net "$IFACE" 1 1; then
           echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
           start_go_service || true
           exit 1
@@ -567,7 +574,7 @@ case "$ACTION" in
           start_go_service || true
           exit 1
         fi
-        if ! cleanup_keel_net "$IFACE" 1; then
+        if ! cleanup_keel_net "$IFACE" 1 1; then
           echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
           start_go_service || true
           exit 1

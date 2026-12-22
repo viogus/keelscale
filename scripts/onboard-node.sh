@@ -555,6 +555,9 @@ if [ -n "$BIN_OVERRIDE" ] || [ -n "$APK_OVERRIDE" ]; then
 else
   [ -z "$EXPECTED_SHA" ] || die "--sha256 requires --bin or --apk"
 fi
+if [ -n "$EXPECTED_SHA" ]; then
+  EXPECTED_SHA=$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')
+fi
 
 TARGET_SSH=$(ssh_target_for "$TARGET_SSH_RAW")
 validate_ssh_target "$TARGET_SSH"
@@ -1309,7 +1312,7 @@ if [ -n "$ARTIFACT_PATH" ]; then
   else
     verify_elf_bin "$ARTIFACT_PATH" "$R_ARCH" "$R_INIT"
   fi
-  WANT_SHA=$(sha256_local "$ARTIFACT_PATH")
+  WANT_SHA=$(sha256_local "$ARTIFACT_PATH" | tr 'A-F' 'a-f')
   is_hex64 "$WANT_SHA" || die "Unexpected local SHA-256 '$WANT_SHA'"
   [ "$WANT_SHA" = "$EXPECTED_SHA" ] || die "Artifact SHA-256 mismatch: expected $EXPECTED_SHA, got $WANT_SHA"
 fi

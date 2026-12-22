@@ -208,7 +208,20 @@ impl NodeRecord {
         self.pinned_machine_key.or(self.bound_machine_key)
     }
 
+    fn effective_static_approved_routes(&self, manifest: &ValidatedManifest) -> Vec<IpNet> {
+        let mut routes = self.static_approved_routes.clone();
+        if let Some(extra) = manifest.raw.route_approvals.get(&self.id) {
+            for r in extra {
+                if !routes.contains(r) {
+                    routes.push(*r);
+                }
+            }
+        }
+        routes
+    }
+
     pub(crate) fn candidate_approved_routes(&self, manifest: &ValidatedManifest) -> Vec<IpNet> {
+        let static_approved = self.effective_static_approved_routes(manifest);
         let base_pn = PolicyNode {
             id: self.id,
             is_static: self.is_static,
@@ -218,12 +231,12 @@ impl NodeRecord {
             ipv4: self.ipv4,
             ipv6: self.ipv6,
             tags: self.tags.clone(),
-            approved_routes: self.static_approved_routes.clone(),
+            approved_routes: static_approved.clone(),
         };
         let approved = compute_approved_routes(
             manifest,
             &base_pn,
-            &self.static_approved_routes,
+            &static_approved,
             &self.advertised_routes,
         );
         if self.has_reported_hostinfo || !self.is_static {
@@ -281,6 +294,7 @@ pub(crate) struct InnerState {
     pub(crate) register_machine_buckets: HashMap<MachinePublicKey, SimpleRateBucket>,
     pub(crate) register_bk_buckets: HashMap<[u8; 32], SimpleRateBucket>,
     pub(crate) recent_single_node_revs: [(u64, i64); 32],
+    pub(crate) consumed_bootstrap_digests: BTreeSet<String>,
     pub(crate) next_stream_id: u64,
     pub(crate) revision: u64,
 }
@@ -566,6 +580,7 @@ pub(crate) fn allocate_next_node_id(
 /// renewal/rotation, while rejecting a second distinct node enrolling with the same single-use key.
 pub(crate) fn validate_bootstrap_key_usable(
     nodes: &BTreeMap<i64, NodeRecord>,
+    consumed: &BTreeSet<String>,
     bk: &ResolvedBootstrapKey,
     now: DateTime<Utc>,
     allow_existing_id: Option<i64>,
@@ -576,12 +591,14 @@ pub(crate) fn validate_bootstrap_key_usable(
         return Err("bootstrap auth key expired");
     }
     if !bk.reusable {
+        let digest = format_sha256_hex(&bk.digest);
         let already_used = nodes.values().any(|n| {
             Some(n.id) != allow_existing_id
                 && n.bootstrap_key_digest == Some(bk.digest)
                 && !n.expired
         });
-        if already_used {
+        let durably_used = allow_existing_id.is_none() && consumed.contains(&digest);
+        if already_used || durably_used {
             return Err("bootstrap auth key is single-use and already consumed");
         }
     }
@@ -965,6 +982,7 @@ pub(crate) fn filter_advertised_routes_for_record(
         return valid_deduped;
     }
 
+    let static_approved = rec.effective_static_approved_routes(manifest);
     let base_pn = PolicyNode {
         id: rec.id,
         is_static: false,
@@ -974,14 +992,10 @@ pub(crate) fn filter_advertised_routes_for_record(
         ipv4: rec.ipv4,
         ipv6: rec.ipv6,
         tags: rec.tags.clone(),
-        approved_routes: rec.static_approved_routes.clone(),
+        approved_routes: static_approved.clone(),
     };
-    let approved_set = compute_approved_routes(
-        manifest,
-        &base_pn,
-        &rec.static_approved_routes,
-        &valid_deduped,
-    );
+    let approved_set =
+        compute_approved_routes(manifest, &base_pn, &static_approved, &valid_deduped);
     let max_approved = dynamic_approved_budget.min(MAX_ADVERTISED_ROUTES_PER_NODE);
     let mut out = Vec::new();
     let mut approved_kept = 0usize;
@@ -2103,6 +2117,7 @@ pub(crate) fn build_persisted_state(inner: &InnerState) -> PersistedControlState
 
 pub(crate) fn build_persisted_state_from_nodes(
     nodes: &BTreeMap<i64, NodeRecord>,
+    consumed_bootstrap_digests: &BTreeSet<String>,
 ) -> PersistedControlState {
     let mut static_machine_bindings = BTreeMap::new();
     let mut dynamic_nodes = Vec::new();
@@ -2113,6 +2128,7 @@ pub(crate) fn build_persisted_state_from_nodes(
         version: PERSISTED_STATE_VERSION,
         static_machine_bindings,
         dynamic_nodes,
+        consumed_bootstrap_digests: consumed_bootstrap_digests.clone(),
     }
 }
 
@@ -2148,6 +2164,7 @@ pub(crate) fn build_persisted_state_with_override(
         version: PERSISTED_STATE_VERSION,
         static_machine_bindings,
         dynamic_nodes,
+        consumed_bootstrap_digests: inner.consumed_bootstrap_digests.clone(),
     }
 }
 

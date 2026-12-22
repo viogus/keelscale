@@ -222,7 +222,10 @@ impl ControlState {
             if !(1..=MAX_SAFE_ENTITY_ID).contains(&dyn_rec.id)
                 || new_nodes.contains_key(&dyn_rec.id)
             {
-                while next_id <= MAX_SAFE_ENTITY_ID && new_nodes.contains_key(&next_id) {
+                while next_id <= MAX_SAFE_ENTITY_ID
+                    && (new_nodes.contains_key(&next_id)
+                        || next_arc.raw.revoked_node_ids.contains(&next_id))
+                {
                     let Some(bumped) = next_id.checked_add(1) else {
                         next_id = MAX_SAFE_ENTITY_ID + 1;
                         break;
@@ -231,6 +234,7 @@ impl ControlState {
                 }
                 let assigned = if (1..=MAX_SAFE_ENTITY_ID).contains(&next_id)
                     && !new_nodes.contains_key(&next_id)
+                    && !next_arc.raw.revoked_node_ids.contains(&next_id)
                 {
                     next_id = next_id.saturating_add(1);
                     next_id - 1
@@ -306,7 +310,8 @@ impl ControlState {
         };
 
         let persist_candidate = if self.state_path.is_some() {
-            let next_doc = build_persisted_state_from_nodes(&new_nodes);
+            let next_doc =
+                build_persisted_state_from_nodes(&new_nodes, &guard.consumed_bootstrap_digests);
             let cur_doc = build_persisted_state(&guard);
             (!self.is_persist_healthy() || next_doc != cur_doc).then_some(next_doc)
         } else {

@@ -63,6 +63,8 @@ pub const MAX_NETMAP_CAP_MAP_ENTRIES: usize = 16_384;
 pub const MAX_NETMAP_PEER_ID_ENTRIES: usize = 65_536;
 /// Maximum cumulative per-node collection entries across one [`crate::MapResponse`].
 pub const MAX_NETMAP_NODE_COLLECTION_ENTRIES: usize = 65_536;
+/// Maximum cumulative `NetInfo.DERPLatency` entries across one [`crate::MapResponse`].
+pub const MAX_NETMAP_DERP_LATENCY_ENTRIES: usize = 262_144;
 
 /// Cumulative deserialization budget shared by every bounded collection inside a single
 /// `MapResponse`.
@@ -81,6 +83,7 @@ pub struct MapResponseBudget {
     cap_map: core::sync::atomic::AtomicUsize,
     peer_ids: core::sync::atomic::AtomicUsize,
     node_collections: core::sync::atomic::AtomicUsize,
+    derp_latency: core::sync::atomic::AtomicUsize,
     overflow: core::sync::atomic::AtomicBool,
 }
 
@@ -93,6 +96,7 @@ pub(crate) enum MapBudgetBucket {
     CapMap,
     PeerIds,
     NodeCollections,
+    DerpLatency,
 }
 
 impl Default for MapResponseBudget {
@@ -112,6 +116,7 @@ impl MapResponseBudget {
             cap_map: core::sync::atomic::AtomicUsize::new(0),
             peer_ids: core::sync::atomic::AtomicUsize::new(0),
             node_collections: core::sync::atomic::AtomicUsize::new(0),
+            derp_latency: core::sync::atomic::AtomicUsize::new(0),
             overflow: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -127,6 +132,8 @@ impl MapResponseBudget {
         self.peer_ids
             .store(0, core::sync::atomic::Ordering::Relaxed);
         self.node_collections
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.derp_latency
             .store(0, core::sync::atomic::Ordering::Relaxed);
         self.overflow
             .store(false, core::sync::atomic::Ordering::Relaxed);
@@ -183,6 +190,11 @@ impl MapResponseBudget {
                 &self.node_collections,
                 MAX_NETMAP_NODE_COLLECTION_ENTRIES,
                 "map response budget exceeded for node_collections",
+            ),
+            MapBudgetBucket::DerpLatency => (
+                &self.derp_latency,
+                MAX_NETMAP_DERP_LATENCY_ENTRIES,
+                "map response budget exceeded for derp_latency",
             ),
         };
         match Self::charge(counter, max, n) {
@@ -261,9 +273,43 @@ pub struct MapResponseBudgetScope {
 impl Drop for MapResponseBudgetScope {
     fn drop(&mut self) {
         if self.armed {
+            set_ambient_thread_armed(false);
             AMBIENT_MAP_ARMED.store(false, core::sync::atomic::Ordering::Release);
         }
     }
+}
+
+#[cfg(feature = "std")]
+mod ambient_thread {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn set(armed: bool) {
+        ARMED.with(|slot| slot.set(armed));
+    }
+
+    pub(super) fn is_armed() -> bool {
+        ARMED.with(Cell::get)
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod ambient_thread {
+    pub(super) fn set(_armed: bool) {}
+    pub(super) fn is_armed() -> bool {
+        true
+    }
+}
+
+fn set_ambient_thread_armed(armed: bool) {
+    ambient_thread::set(armed);
+}
+
+fn ambient_thread_is_armed() -> bool {
+    ambient_thread::is_armed()
 }
 
 /// Arm the ambient budget with fresh counters; returns a guard that disarms on drop.
@@ -273,6 +319,7 @@ impl Drop for MapResponseBudgetScope {
 /// the one that exceeded it.
 pub(crate) fn begin_map_response_budget_scope() -> MapResponseBudgetScope {
     let lock = ambient_scope_lock::acquire();
+    set_ambient_thread_armed(true);
     AMBIENT_MAP_ARMED.store(true, core::sync::atomic::Ordering::Release);
     AMBIENT_MAP_BUDGET.reset();
     MapResponseBudgetScope {
@@ -283,14 +330,17 @@ pub(crate) fn begin_map_response_budget_scope() -> MapResponseBudgetScope {
 
 /// The ambient budget when a scope is armed.
 pub(crate) fn ambient_map_response_budget() -> Option<&'static MapResponseBudget> {
-    AMBIENT_MAP_ARMED
-        .load(core::sync::atomic::Ordering::Acquire)
-        .then_some(&AMBIENT_MAP_BUDGET)
+    if ambient_thread_is_armed() && AMBIENT_MAP_ARMED.load(core::sync::atomic::Ordering::Acquire) {
+        Some(&AMBIENT_MAP_BUDGET)
+    } else {
+        None
+    }
 }
 
 /// Whether the most recent ambient parse exceeded its map-response budget.
 pub fn ambient_map_response_budget_overflow() -> bool {
-    if !AMBIENT_MAP_ARMED.load(core::sync::atomic::Ordering::Acquire) {
+    if !ambient_thread_is_armed() || !AMBIENT_MAP_ARMED.load(core::sync::atomic::Ordering::Acquire)
+    {
         return false;
     }
     AMBIENT_MAP_BUDGET
@@ -303,10 +353,11 @@ pub fn ambient_map_response_budget_overflow() -> bool {
 /// rejection aborts the parse with one of these messages, so callers can classify the error
 /// without racing another parse that resets the ambient flag.
 pub fn is_map_response_budget_overflow_error(msg: &str) -> bool {
+    // Only cumulative map-response budget charges are policy-relevant for fail-closed
+    // packet-filter lockdown. Generic per-field cap errors (e.g. an oversized peer Hostinfo,
+    // NetInfo, or endpoint list) abort just that map decode and must not latch a permanent
+    // filter lockdown (RT1-3).
     msg.contains("map response budget exceeded")
-        || msg.contains("sequence exceeds maximum permitted element count")
-        || msg.contains("map exceeds maximum permitted entry count")
-        || msg.contains("CapMap exceeds maximum permitted entry count")
 }
 
 /// Deserialize from a string field containing base64 by first decoding the base64, then
@@ -1175,7 +1226,7 @@ where
     let out = bounded_opt_btreemap::<D, K, V, MAX_DERP_LATENCY_ENTRIES>(d)?;
     if let (Some(budget), Some(latency)) = (ambient_map_response_budget(), &out) {
         budget
-            .charge_bucket(MapBudgetBucket::NodeCollections, latency.len())
+            .charge_bucket(MapBudgetBucket::DerpLatency, latency.len())
             .map_err(serde::de::Error::custom)?;
     }
     Ok(out)

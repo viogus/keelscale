@@ -955,7 +955,9 @@ impl TailnetManifest {
             let id = match n.id {
                 Some(id) => id,
                 None => {
-                    while used_ids.contains(&next_auto_id) {
+                    while used_ids.contains(&next_auto_id)
+                        || manifest.revoked_node_ids.contains(&next_auto_id)
+                    {
                         next_auto_id = next_auto_id
                             .checked_add(1)
                             .filter(|&v| v <= MAX_SAFE_ENTITY_ID)

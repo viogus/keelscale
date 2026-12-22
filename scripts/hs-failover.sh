@@ -36,7 +36,6 @@ STANDBY_INTL_IP=""
 FAILBACK_TMPD=""
 FAILBACK_STOPPED_SRC=""
 FAILBACK_STARTED_PRIMARY=""
-FAILBACK_PAUSED_PRIMARY=""
 FAILOVER_PAUSED_PRIMARY=""
 FAILOVER_PROMOTED_TARGET=""
 FAILOVER_OTHER_STANDBY=""
@@ -249,7 +248,7 @@ require_fleet_env() {
 }
 
 cleanup_failover() {
-  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" fb_paused="$FAILBACK_PAUSED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
+  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
   local fo_paused="$FAILOVER_PAUSED_PRIMARY" fo_target="$FAILOVER_PROMOTED_TARGET" fo_other="$FAILOVER_OTHER_STANDBY" fo_restart="$FAILOVER_RESTART_PRIMARY"
   FAILBACK_TMPD=""
   FAILBACK_STOPPED_SRC=""
@@ -320,11 +319,6 @@ cleanup_failover() {
       run_root "$fo_restart" 'rc-service headscale start' 2>/dev/null \
         || warn "failed to restart headscale on $fo_restart"
     fi
-  fi
-  if [ -n "$fb_paused" ]; then
-    warn "failback aborted before DNS cutover; removing SYNC_PAUSED on $fb_paused..."
-    run_root "$fb_paused" 'rm -f /etc/headscale/SYNC_PAUSED' 2>/dev/null \
-      || warn "failed to remove SYNC_PAUSED on $fb_paused"
   fi
 }
 trap cleanup_failover EXIT
@@ -846,7 +840,6 @@ EOF
   chmod 0700 "$FAILBACK_TMPD"
 
   log "Ensuring $PRIMARY_HOST standby sync stays paused..."
-  FAILBACK_PAUSED_PRIMARY="$PRIMARY_HOST"
   run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED'
 
   log "Quiescing headscale on $src before authoritative SQLite snapshot..."
@@ -1172,7 +1165,6 @@ EOF
   fi
   FAILBACK_STOPPED_SRC=""
   FAILBACK_STARTED_PRIMARY=""
-  FAILBACK_PAUSED_PRIMARY=""
   log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
 
   flush_router_dnsmasq

@@ -101,14 +101,20 @@ pub(crate) fn restore_persisted_dynamic_nodes(
             next_id = next_id.max(pd.id.saturating_add(1));
             pd.id
         } else {
-            while next_id <= MAX_SAFE_ENTITY_ID && nodes.contains_key(&next_id) {
+            while next_id <= MAX_SAFE_ENTITY_ID
+                && (nodes.contains_key(&next_id)
+                    || manifest_arc.raw.revoked_node_ids.contains(&next_id))
+            {
                 let Some(bumped) = next_id.checked_add(1) else {
                     next_id = MAX_SAFE_ENTITY_ID + 1;
                     break;
                 };
                 next_id = bumped;
             }
-            if (1..=MAX_SAFE_ENTITY_ID).contains(&next_id) && !nodes.contains_key(&next_id) {
+            if (1..=MAX_SAFE_ENTITY_ID).contains(&next_id)
+                && !nodes.contains_key(&next_id)
+                && !manifest_arc.raw.revoked_node_ids.contains(&next_id)
+            {
                 let assigned = next_id;
                 next_id = next_id.saturating_add(1);
                 assigned

@@ -18,15 +18,60 @@ use crate::{
         PersistedControlState, default_state_path_for_noise_key, format_sha256_hex,
         load_persisted_state,
     },
+    policy::{PolicyNode, compute_approved_routes, user_logins_for},
     state_helpers::sha256_auth_secret,
     sys::{ensure_safe_key_parent, write_private_file_atomic},
-    tls::{read_regular_limited, read_stamp},
+    tls::{FileStamp, read_regular_limited, read_stamp},
 };
 
+#[cfg(target_os = "freebsd")]
+pub const DEFAULT_ADMIN_MANIFEST: &str = "/usr/local/etc/keelscale/tailnet.hujson";
+#[cfg(not(target_os = "freebsd"))]
 pub const DEFAULT_ADMIN_MANIFEST: &str = "/etc/keelscale/tailnet.hujson";
+#[cfg(target_os = "freebsd")]
+pub const DEFAULT_ADMIN_NOISE_KEY: &str = "/var/db/keelscale/control-noise.key";
+#[cfg(not(target_os = "freebsd"))]
 pub const DEFAULT_ADMIN_NOISE_KEY: &str = "/var/lib/keelscale/control-noise.key";
 
-fn load_manifest_raw(path: &Path) -> Result<TailnetManifest, String> {
+struct ManifestLock {
+    _file: fs::File,
+}
+
+impl Drop for ManifestLock {
+    fn drop(&mut self) {
+        if self._file.unlock().is_err() {
+            // Closing the descriptor also releases the lock.
+        }
+    }
+}
+
+fn lock_manifest(path: &Path) -> Result<ManifestLock, String> {
+    let abs = ensure_safe_key_parent(path, true)?;
+    let mut name = abs
+        .file_name()
+        .ok_or_else(|| format!("manifest path has no file name: {}", abs.display()))?
+        .to_os_string();
+    name.push(".lock");
+    let lock_path = abs.with_file_name(name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open manifest lock {}: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock manifest {}: {e}", lock_path.display()))?;
+    Ok(ManifestLock { _file: file })
+}
+
+fn parse_manifest_with_users(text: &str) -> Result<TailnetManifest, String> {
+    let mut validated = TailnetManifest::parse_and_validate(text)?;
+    validated.raw.users = std::mem::take(&mut validated.users);
+    Ok(validated.raw)
+}
+
+fn load_manifest_raw_stamped(path: &Path) -> Result<(TailnetManifest, FileStamp), String> {
     let stamp = read_stamp(path, "tailnet manifest").map_err(|e| e.to_string())?;
     let bytes = read_regular_limited(path, stamp, MAX_MANIFEST_BYTES, "tailnet manifest")
         .map_err(|e| e.to_string())?;
@@ -36,7 +81,11 @@ fn load_manifest_raw(path: &Path) -> Result<TailnetManifest, String> {
             path.display()
         )
     })?;
-    Ok(TailnetManifest::parse_and_validate(text)?.raw)
+    Ok((parse_manifest_with_users(text)?, stamp))
+}
+
+fn load_manifest_raw(path: &Path) -> Result<TailnetManifest, String> {
+    load_manifest_raw_stamped(path).map(|(manifest, _)| manifest)
 }
 
 fn save_manifest(path: &Path, manifest: &TailnetManifest) -> Result<(), String> {
@@ -51,7 +100,43 @@ fn save_manifest(path: &Path, manifest: &TailnetManifest) -> Result<(), String> 
     {
         return Err(format!("refusing symbolic link manifest {}", abs.display()));
     }
+    if abs.exists() {
+        let old = fs::read(&abs)
+            .map_err(|e| format!("read existing manifest {} for backup: {e}", abs.display()))?;
+        if old != rendered.as_bytes() {
+            let mut name = abs
+                .file_name()
+                .ok_or_else(|| format!("manifest path has no file name: {}", abs.display()))?
+                .to_os_string();
+            name.push(".bak");
+            let backup = abs.with_file_name(name);
+            if let Ok(meta) = fs::symlink_metadata(&backup)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "refusing symbolic link manifest backup {}",
+                    backup.display()
+                ));
+            }
+            write_private_file_atomic(&backup, &old, true)?;
+        }
+    }
     write_private_file_atomic(&abs, rendered.as_bytes(), true)
+}
+
+fn save_manifest_checked(
+    path: &Path,
+    manifest: &TailnetManifest,
+    stamp: FileStamp,
+) -> Result<(), String> {
+    let current = read_stamp(path, "tailnet manifest").map_err(|e| e.to_string())?;
+    if current != stamp {
+        return Err(format!(
+            "tailnet manifest {} changed concurrently; retry the command",
+            path.display()
+        ));
+    }
+    save_manifest(path, manifest)
 }
 
 fn lookup_user(manifest: &TailnetManifest, spec: &str) -> Result<i64, String> {
@@ -64,18 +149,29 @@ fn lookup_user(manifest: &TailnetManifest, spec: &str) -> Result<i64, String> {
     {
         return Ok(id);
     }
-    manifest
+    let exact: Vec<&ManifestUser> = manifest
         .users
         .iter()
-        .find(|u| {
-            u.login_name.eq_ignore_ascii_case(raw)
-                || u.login_name
-                    .split('@')
-                    .next()
-                    .is_some_and(|lhs| lhs.eq_ignore_ascii_case(raw))
+        .filter(|u| u.login_name.eq_ignore_ascii_case(raw))
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].id);
+    }
+    let lhs: Vec<&ManifestUser> = manifest
+        .users
+        .iter()
+        .filter(|u| {
+            u.login_name
+                .split('@')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(raw))
         })
-        .map(|u| u.id)
-        .ok_or_else(|| format!("unknown user '{spec}' in manifest"))
+        .collect();
+    match lhs.as_slice() {
+        [u] => Ok(u.id),
+        [] => Err(format!("unknown user '{spec}' in manifest")),
+        _ => Err(format!("ambiguous user '{spec}' in manifest")),
+    }
 }
 
 fn next_user_id(manifest: &TailnetManifest) -> Result<i64, String> {
@@ -139,17 +235,27 @@ pub fn execute_users_create(
     id: Option<i64>,
     as_json: bool,
 ) -> Result<String, String> {
-    let mut manifest = load_manifest_raw(manifest_path)?;
+    let _lock = lock_manifest(manifest_path)?;
+    let (mut manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
     let login = name.trim();
     if login.is_empty() || login.chars().any(char::is_whitespace) {
         return Err("user name must be non-empty and contain no whitespace".to_string());
     }
-    if manifest
-        .users
-        .iter()
-        .any(|u| u.login_name.eq_ignore_ascii_case(login))
-    {
-        return Err(format!("user '{login}' already exists"));
+    let login_lc = login.to_ascii_lowercase();
+    let new_lhs = login_lc.split('@').next().unwrap_or(&login_lc);
+    for u in &manifest.users {
+        let existing_lc = u.login_name.trim().to_ascii_lowercase();
+        let existing_lhs = existing_lc.split('@').next().unwrap_or(&existing_lc);
+        if existing_lc == login_lc
+            || existing_lhs == login_lc
+            || existing_lhs == new_lhs
+            || existing_lc == new_lhs
+        {
+            return Err(format!(
+                "user '{login}' conflicts with existing user '{}' (duplicate or ambiguous local part)",
+                u.login_name
+            ));
+        }
     }
     let assigned_id = match id {
         Some(id) => {
@@ -167,7 +273,7 @@ pub fn execute_users_create(
         display_name: display_name.map(str::to_string),
     };
     manifest.users.push(user.clone());
-    save_manifest(manifest_path, &manifest)?;
+    save_manifest_checked(manifest_path, &manifest, stamp)?;
     let value = json!({"id": user.id, "name": user.login_name, "displayName": user.display_name});
     json_out(
         &value,
@@ -197,12 +303,20 @@ pub fn execute_preauthkeys_create(
     expiration_secs: Option<i64>,
     as_json: bool,
 ) -> Result<String, String> {
-    let mut manifest = load_manifest_raw(manifest_path)?;
+    let _lock = lock_manifest(manifest_path)?;
+    let (mut manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
     let user_id = lookup_user(&manifest, user_spec)?;
     let tags = validate_tag_list(tags)?;
     let now = Utc::now();
     let expiration = match expiration_secs {
-        Some(secs) if secs > 0 => Some(now + chrono::Duration::seconds(secs)),
+        Some(secs) if secs > 0 => {
+            let delta = chrono::Duration::try_seconds(secs)
+                .ok_or_else(|| "expiration is out of range".to_string())?;
+            Some(
+                now.checked_add_signed(delta)
+                    .ok_or_else(|| "expiration is out of range".to_string())?,
+            )
+        }
         Some(_) => return Err("expiration must be a positive number of seconds".to_string()),
         None => None,
     };
@@ -226,7 +340,7 @@ pub fn execute_preauthkeys_create(
         allowed_node_keys: Vec::new(),
     };
     manifest.bootstrap_keys.push(bk);
-    save_manifest(manifest_path, &manifest)?;
+    save_manifest_checked(manifest_path, &manifest, stamp)?;
     let value = json!({
         "id": id,
         "key": secret,
@@ -255,8 +369,31 @@ pub fn execute_preauthkeys_create(
     )
 }
 
-pub fn execute_preauthkeys_list(manifest_path: &Path, as_json: bool) -> Result<String, String> {
+pub fn execute_preauthkeys_list(
+    manifest_path: &Path,
+    state_file: Option<&Path>,
+    noise_key: &Path,
+    as_json: bool,
+) -> Result<String, String> {
     let manifest = load_manifest_raw(manifest_path)?;
+    let state = load_optional_state(state_file, noise_key)?;
+    let consumed = state.as_ref().map(|s| &s.consumed_bootstrap_digests);
+    let is_used = |k: &ManifestBootstrapKey| {
+        if k.reusable {
+            return false;
+        }
+        let hex = k
+            .key_sha256
+            .strip_prefix("sha256:")
+            .unwrap_or(&k.key_sha256);
+        consumed.is_some_and(|set| {
+            set.iter().any(|d| {
+                d.strip_prefix("sha256:")
+                    .unwrap_or(d)
+                    .eq_ignore_ascii_case(hex)
+            })
+        })
+    };
     let rows: Vec<Value> = manifest
         .bootstrap_keys
         .iter()
@@ -269,6 +406,7 @@ pub fn execute_preauthkeys_list(manifest_path: &Path, as_json: bool) -> Result<S
                 "user": k.user,
                 "reusable": k.reusable,
                 "ephemeral": k.ephemeral,
+                "used": is_used(k),
                 "tags": k.tags,
                 "aclTags": k.tags,
                 "expiration": k.expiration,
@@ -279,14 +417,15 @@ pub fn execute_preauthkeys_list(manifest_path: &Path, as_json: bool) -> Result<S
     if as_json {
         return json_out(&json!({"preauthKeys": rows}), true, String::new());
     }
-    let mut out = String::from("ID\tDIGEST\tREUSABLE\tEPHEMERAL\tEXPIRATION\tTAGS\n");
+    let mut out = String::from("ID\tDIGEST\tREUSABLE\tEPHEMERAL\tUSED\tEXPIRATION\tTAGS\n");
     for (i, k) in manifest.bootstrap_keys.iter().enumerate() {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             i + 1,
             k.key_sha256,
             k.reusable,
             k.ephemeral,
+            is_used(k),
             k.expiration
                 .map(|e| e.to_rfc3339())
                 .unwrap_or_else(|| "never".to_string()),
@@ -313,7 +452,18 @@ fn state_node_rows(
 ) -> Vec<Value> {
     let mut rows = Vec::new();
     for sn in &manifest.nodes {
+        if manifest.raw.revoked_node_ids.contains(&sn.id) {
+            continue;
+        }
         let bound = state.and_then(|st| st.static_machine_bindings.get(&sn.node_key).copied());
+        let mut approved_routes = sn.approved_routes.clone();
+        if let Some(extra) = manifest.raw.route_approvals.get(&sn.id) {
+            for r in extra {
+                if !approved_routes.contains(r) {
+                    approved_routes.push(*r);
+                }
+            }
+        }
         rows.push(json!({
             "id": sn.id,
             "name": sn.name,
@@ -321,7 +471,7 @@ fn state_node_rows(
             "machineKey": sn.machine_key.or(bound),
             "ipAddresses": std::iter::once(sn.ipv4.to_string()).chain(sn.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
             "addresses": std::iter::once(sn.ipv4.to_string()).chain(sn.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
-            "approvedRoutes": sn.approved_routes,
+            "approvedRoutes": approved_routes,
             "tags": sn.tags,
             "user": sn.user_id,
             "static": true,
@@ -330,6 +480,46 @@ fn state_node_rows(
     }
     if let Some(st) = state {
         for n in &st.dynamic_nodes {
+            if manifest.raw.revoked_node_ids.contains(&n.id) {
+                continue;
+            }
+            let stored_digest = n
+                .bootstrap_key_sha256
+                .strip_prefix("sha256:")
+                .unwrap_or(&n.bootstrap_key_sha256);
+            let bk = manifest.bootstrap_keys.iter().find(|b| {
+                let hex = format_sha256_hex(&b.digest);
+                let hex = hex.strip_prefix("sha256:").unwrap_or(&hex);
+                hex.eq_ignore_ascii_case(stored_digest)
+            });
+            let tags: Vec<String> = bk.map(|b| b.tags.clone()).unwrap_or_default();
+            let user_id = bk.map(|b| b.user_id).unwrap_or(0);
+            let mut static_approved: Vec<IpNet> = bk
+                .map(|b| b.auto_approve_routes.clone())
+                .unwrap_or_default();
+            if let Some(extra) = manifest.raw.route_approvals.get(&n.id) {
+                for r in extra {
+                    if !static_approved.contains(r) {
+                        static_approved.push(*r);
+                    }
+                }
+            }
+            let pn = PolicyNode {
+                id: n.id,
+                is_static: false,
+                name: n.name.clone(),
+                user_id,
+                user_logins: user_logins_for(manifest, user_id),
+                ipv4: n.ipv4,
+                ipv6: n.ipv6,
+                tags: tags.clone(),
+                approved_routes: static_approved.clone(),
+            };
+            let approved_routes: Vec<IpNet> =
+                compute_approved_routes(manifest, &pn, &static_approved, &n.advertised_routes)
+                    .into_iter()
+                    .filter(|r| n.advertised_routes.contains(r))
+                    .collect();
             let routes = &n.advertised_routes;
             rows.push(json!({
                 "id": n.id,
@@ -339,9 +529,9 @@ fn state_node_rows(
                 "ipAddresses": std::iter::once(n.ipv4.to_string()).chain(n.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
                 "addresses": std::iter::once(n.ipv4.to_string()).chain(n.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
                 "advertisedRoutes": routes,
-                "approvedRoutes": routes,
-                "tags": n.cap,
-                "user": 0,
+                "approvedRoutes": approved_routes,
+                "tags": tags,
+                "user": user_id,
                 "static": false,
                 "expired": n.expired,
                 "lastSeen": n.last_seen,
@@ -397,7 +587,8 @@ pub fn execute_nodes_delete(manifest_path: &Path, ids: &[i64]) -> Result<String,
     if ids.is_empty() {
         return Err("at least one node id is required".to_string());
     }
-    let mut manifest = load_manifest_raw(manifest_path)?;
+    let _lock = lock_manifest(manifest_path)?;
+    let (mut manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
     let mut removed_static = Vec::new();
     let mut kept = Vec::new();
     for node in manifest.nodes.drain(..) {
@@ -429,7 +620,7 @@ pub fn execute_nodes_delete(manifest_path: &Path, ids: &[i64]) -> Result<String,
     if removed_static.is_empty() {
         // Allowed for dynamic nodes persisted in state; revoke anyway.
     }
-    save_manifest(manifest_path, &validated.raw)?;
+    save_manifest_checked(manifest_path, &validated.raw, stamp)?;
     Ok(format!(
         "revoked node id(s): {}\n",
         ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
@@ -447,7 +638,8 @@ pub fn execute_nodes_approve_routes(
     if routes.len() > 4096 {
         return Err("too many routes".to_string());
     }
-    let mut manifest = load_manifest_raw(manifest_path)?;
+    let _lock = lock_manifest(manifest_path)?;
+    let (mut manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
     let mut parsed = Vec::new();
     for raw in routes {
         let net: IpNet = raw
@@ -458,7 +650,7 @@ pub fn execute_nodes_approve_routes(
         }
     }
     manifest.route_approvals.insert(node_id, parsed.clone());
-    save_manifest(manifest_path, &manifest)?;
+    save_manifest_checked(manifest_path, &manifest, stamp)?;
     Ok(format!(
         "approved routes for node {node_id}: {}\n",
         parsed
@@ -483,7 +675,8 @@ pub fn execute_policy_set(manifest_path: &Path, policy_path: &Path) -> Result<St
     let raw_policy = fs::read_to_string(policy_path)
         .map_err(|e| format!("read policy {}: {e}", policy_path.display()))?;
     let policy = parse_policy_json(&raw_policy)?;
-    let manifest = load_manifest_raw(manifest_path)?;
+    let _lock = lock_manifest(manifest_path)?;
+    let (manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
     let mut manifest_value =
         serde_json::to_value(&manifest).map_err(|e| format!("serialize manifest to value: {e}"))?;
     let obj = manifest_value
@@ -528,7 +721,26 @@ pub fn execute_policy_set(manifest_path: &Path, policy_path: &Path) -> Result<St
     }
     let updated: TailnetManifest = serde_json::from_value(manifest_value)
         .map_err(|e| format!("apply policy to manifest: {e}"))?;
-    save_manifest(manifest_path, &updated)?;
+    if let Some(bad_key) = updated.unsupported_fields.keys().next() {
+        return Err(format!("unsupported policy field '{bad_key}'"));
+    }
+    for (idx, rule) in updated.acls.iter().enumerate() {
+        if let Some(bad_key) = rule.unsupported_fields.keys().next() {
+            return Err(format!(
+                "ACL rule #{}: unsupported field '{bad_key}' (refusing to silently strip policy constraint)",
+                idx + 1
+            ));
+        }
+    }
+    for (idx, grant) in updated.grants.iter().enumerate() {
+        if let Some(bad_key) = grant.unsupported_fields.keys().next() {
+            return Err(format!(
+                "grant #{}: unsupported field '{bad_key}' (refusing to silently strip policy constraint)",
+                idx + 1
+            ));
+        }
+    }
+    save_manifest_checked(manifest_path, &updated, stamp)?;
     Ok(format!("policy updated from {}\n", policy_path.display()))
 }
 
@@ -587,7 +799,7 @@ pub fn execute_health(
         "status": "ok",
         "domain": manifest.raw.domain,
         "manifestValid": true,
-        "stateReadable": state.is_some() || state_file.is_none(),
+        "stateReadable": state.is_some(),
         "dynamicNodes": state.as_ref().map(|s| s.dynamic_nodes.len()).unwrap_or(0),
     });
     Ok(serde_json::to_string_pretty(&value).map_err(|e| format!("serialize health: {e}"))? + "\n")
@@ -668,7 +880,8 @@ mod tests {
             format_sha256_hex(&sha256_auth_secret(secret))
         );
         assert!(!out.contains(&format!("sha256:{}", bk.key_sha256)));
-        let list = execute_preauthkeys_list(&path, true).unwrap();
+        let list =
+            execute_preauthkeys_list(&path, None, &dir.join("missing-noise.key"), true).unwrap();
         let value: Value = serde_json::from_str(&list).unwrap();
         assert_eq!(value["preauthKeys"].as_array().unwrap().len(), 1);
         drop(fs::remove_dir_all(&dir));
@@ -695,6 +908,120 @@ mod tests {
         assert_eq!(manifest.acls.len(), 1);
         fs::write(&policy, r#"{"ssh": []}"#).unwrap();
         assert!(execute_policy_set(&path, &policy).is_err());
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn preauthkeys_list_reports_durable_used_status() {
+        let (dir, path) = temp_manifest("preauth_used");
+        let out = execute_preauthkeys_create(
+            &path,
+            "alice@test.internal",
+            false,
+            false,
+            &[],
+            Some(3600),
+            true,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&out).unwrap();
+        let _secret = value["key"].as_str().unwrap();
+        let manifest = load_manifest_raw(&path).unwrap();
+        let digest = manifest.bootstrap_keys[0].key_sha256.clone();
+        let mut state = crate::persist::PersistedControlState::default();
+        state.consumed_bootstrap_digests.insert(digest);
+        let state_path = dir.join("control-state.json");
+        crate::persist::save_persisted_state(&state_path, &state).unwrap();
+        let list = execute_preauthkeys_list(
+            &path,
+            Some(&state_path),
+            &dir.join("missing-noise.key"),
+            true,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&list).unwrap();
+        let entry = &value["preauthKeys"][0];
+        assert_eq!(entry["used"], true);
+
+        let out = execute_preauthkeys_create(
+            &path,
+            "alice@test.internal",
+            true,
+            false,
+            &[],
+            Some(3600),
+            true,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["used"], false);
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn policy_set_rejects_restricting_constraints() {
+        let (dir, path) = temp_manifest("policy_reject");
+        let before = fs::read(&path).unwrap();
+        let policy = dir.join("policy.hujson");
+        fs::write(
+            &policy,
+            r#"{"grants":[{"src":["group:ops"],"dst":["tag:router"],"via":["tag:gw"]}]}"#,
+        )
+        .unwrap();
+        let err = execute_policy_set(&path, &policy).unwrap_err();
+        assert!(err.contains("via"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(
+            &policy,
+            r#"{"acls":[{"action":"accept","src":["*"],"dst":["*:*"],"srcPosture":["posture:dev"]}]}"#,
+        )
+        .unwrap();
+        let err = execute_policy_set(&path, &policy).unwrap_err();
+        assert!(err.contains("srcPosture"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn users_create_keeps_implicit_admin_id_1() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        let dir = base.join(format!(
+            "admin_no_users_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let path = dir.join("tailnet.hujson");
+        let manifest = TailnetManifest::parse_and_validate(
+            r#"{"domain":"test.internal","nodes":[],"bootstrap_keys":[]}"#,
+        )
+        .unwrap()
+        .raw;
+        save_manifest(&path, &manifest).unwrap();
+        let out = execute_users_create(&path, "bob@test.internal", None, None, true).unwrap();
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["id"], 2);
+        let list = execute_users_list(&path, true).unwrap();
+        let value: Value = serde_json::from_str(&list).unwrap();
+        let users = value["users"].as_array().unwrap();
+        assert!(users.iter().any(|u| u["id"] == 1));
+        assert!(users.iter().any(|u| u["id"] == 2));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn preauthkey_expiration_overflow_is_rejected() {
+        let (dir, path) = temp_manifest("preauth_exp");
+        let err = execute_preauthkeys_create(
+            &path,
+            "alice@test.internal",
+            false,
+            false,
+            &[],
+            Some(i64::MAX),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("out of range"), "unexpected error: {err}");
         drop(fs::remove_dir_all(&dir));
     }
 

@@ -7,7 +7,7 @@
 //! written to disk.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read as _,
     net::{Ipv4Addr, Ipv6Addr},
@@ -85,6 +85,9 @@ pub struct PersistedControlState {
     /// Non-ephemeral dynamic nodes onboarded via `bootstrap_keys`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_nodes: Vec<PersistedDynamicNode>,
+    /// Digests of single-use bootstrap keys that have already consumed their enrollment.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub consumed_bootstrap_digests: BTreeSet<String>,
 }
 
 impl Default for PersistedControlState {
@@ -93,6 +96,7 @@ impl Default for PersistedControlState {
             version: PERSISTED_STATE_VERSION,
             static_machine_bindings: BTreeMap::new(),
             dynamic_nodes: Vec::new(),
+            consumed_bootstrap_digests: BTreeSet::new(),
         }
     }
 }

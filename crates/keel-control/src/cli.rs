@@ -116,6 +116,9 @@ fn parse_bool_flag(flag: &str, inline: Option<&str>) -> Result<bool, CliParseErr
 }
 
 const DEFAULT_CONTROL_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8443);
+#[cfg(target_os = "freebsd")]
+const DEFAULT_NOISE_KEY_PATH: &str = "/var/db/keelscale/control-noise.key";
+#[cfg(not(target_os = "freebsd"))]
 const DEFAULT_NOISE_KEY_PATH: &str = "/var/lib/keelscale/control-noise.key";
 const DEFAULT_EXPORT_DOMAIN: &str = "keel.internal";
 const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
@@ -223,6 +226,8 @@ pub enum ControlCommand {
     },
     PreauthkeysList {
         manifest: PathBuf,
+        state_file: Option<PathBuf>,
+        noise_key: PathBuf,
         json: bool,
     },
     NodesList {
@@ -674,6 +679,8 @@ fn parse_preauthkeys_args(slice: &[String]) -> Result<ControlCommand, CliParseEr
         ));
     };
     let mut manifest = default_admin_manifest();
+    let mut state_file: Option<PathBuf> = None;
+    let mut noise_key = PathBuf::from(DEFAULT_NOISE_KEY_PATH);
     let mut json = false;
     let mut user: Option<String> = None;
     let mut reusable = false;
@@ -690,6 +697,12 @@ fn parse_preauthkeys_args(slice: &[String]) -> Result<ControlCommand, CliParseEr
         match flag {
             "--manifest" | "-m" => {
                 manifest = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--state-file" => {
+                state_file = Some(PathBuf::from(take_value(slice, &mut idx, flag, inline)?));
+            }
+            "--noise-key-path" => {
+                noise_key = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
             }
             "--json" => json = parse_bool_flag("--json", inline)?,
             "--user" | "-u" => {
@@ -719,7 +732,12 @@ fn parse_preauthkeys_args(slice: &[String]) -> Result<ControlCommand, CliParseEr
         idx += 1;
     }
     match sub {
-        "list" => Ok(ControlCommand::PreauthkeysList { manifest, json }),
+        "list" => Ok(ControlCommand::PreauthkeysList {
+            manifest,
+            state_file,
+            noise_key,
+            json,
+        }),
         "create" => {
             let Some(user) = user else {
                 return Err(CliParseError::invalid(
