@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{Read as _, Write as _},
+    io::Read as _,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr as _,
@@ -100,7 +100,14 @@ pub(crate) fn ensure_safe_key_parent(
         _ => Path::new("/"),
     };
     #[cfg(unix)]
-    validate_ancestor_chain(parent)?;
+    {
+        drop(crate::state::open_verified_private_dir_fd(
+            parent,
+            create_if_missing,
+            false,
+        )?);
+    }
+    #[cfg(not(unix))]
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -118,31 +125,6 @@ pub(crate) fn ensure_safe_key_parent(
                     parent.display()
                 ));
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-
-                let mode = meta.permissions().mode();
-                if mode & 0o022 != 0 {
-                    return Err(format!(
-                        "refusing group- or world-writable key directory {} (mode {:04o})",
-                        parent.display(),
-                        mode & 0o7777
-                    ));
-                }
-                let euid = crate::ipc::current_euid();
-                if meta.uid() != 0 && meta.uid() != euid {
-                    return Err(format!(
-                        "refusing key directory {} owned by untrusted uid {} (expected root or uid {})",
-                        parent.display(),
-                        meta.uid(),
-                        euid
-                    ));
-                }
-                if create_if_missing && crate::state::is_keel_owned_dir_name(parent) {
-                    drop(crate::state::fchmod_private_dir(parent));
-                }
-            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
             if crate::state::is_forbidden_shared_state_dir(parent) {
@@ -151,19 +133,10 @@ pub(crate) fn ensure_safe_key_parent(
                     parent.display()
                 ));
             }
-            #[cfg(unix)]
-            {
-                crate::state::create_dirs_private_stepwise(parent)?;
-                crate::state::fchmod_private_dir(parent)?;
-                validate_ancestor_chain(parent)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .create(parent)
-                    .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
-            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .create(parent)
+                .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
         }
         Err(e) => return Err(format!("stat key directory {}: {e}", parent.display())),
     }
@@ -261,79 +234,31 @@ pub(crate) fn load_or_init_server_key(path: &Path) -> Result<DerpServerKeyPair, 
         Err(e) => return Err(format!("stat server key {}: {e}", path.display())),
     }
 
-    ensure_safe_key_parent(path, true)?;
-
     let keypair = DerpServerKeyPair::new();
     let encoded = Zeroizing::new(format!("{}\n", keypair.private));
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut rand_bytes = [0u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
-        .map_err(|_| "OS CSPRNG unavailable for temp server key".to_string())?;
-    let nonce = u64::from_ne_bytes(rand_bytes);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}.{:016x}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("derper.key"),
-        std::process::id(),
-        seq,
-        nonce
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("open temp server key {}: {e}", tmp_path.display()))?;
-
-    let write_res = (|| -> Result<(), String> {
-        file.write_all(encoded.as_bytes())
-            .map_err(|e| format!("write temp server key {}: {e}", tmp_path.display()))?;
-        #[cfg(unix)]
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod 0600 temp server key {}: {e}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("fsync temp server key {}: {e}", tmp_path.display()))?;
-        Ok(())
-    })();
-    drop(file);
-    drop(encoded);
-    if let Err(e) = write_res {
-        drop(fs::remove_file(&tmp_path));
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        drop(fs::remove_file(&tmp_path));
-        return Err(format!("rename server key {}: {e}", path.display()));
-    }
-    let sync_parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("/"),
-    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("server key path {} missing file name", path.display()))?;
     #[cfg(unix)]
     {
-        let mut dir_opts = fs::OpenOptions::new();
-        dir_opts.read(true);
-        dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let dir = dir_opts
-            .open(sync_parent)
-            .map_err(|e| format!("open parent dir {}: {e}", sync_parent.display()))?;
-        if let Err(err) = dir.sync_all()
-            && err.raw_os_error() != Some(libc::EINVAL)
-        {
-            return Err(format!("fsync parent dir {}: {err}", sync_parent.display()));
-        }
+        let dir_fd = crate::state::open_verified_private_dir_fd(parent, true, false)?;
+        crate::state::write_atomic_in_dir_fd(&dir_fd, file_name, encoded.as_bytes(), 0o600, false)
+            .map_err(|e| format!("write server key {}: {e}", path.display()))?;
     }
     #[cfg(not(unix))]
-    if let Ok(dir) = fs::File::open(sync_parent) {
-        drop(dir.sync_all());
+    {
+        ensure_safe_key_parent(path, true)?;
+        let tmp_path = path.with_extension("tmp");
+        fs::write(&tmp_path, encoded.as_bytes())
+            .map_err(|e| format!("write temp server key {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename server key {}: {e}", path.display()))?;
     }
+    drop(encoded);
     Ok(keypair)
 }
 

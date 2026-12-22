@@ -1697,3 +1697,170 @@ fn post_d4ccb32_no_zero_ms_tier2_escalation_and_local_expired_evict_cleanup() {
         1
     );
 }
+
+fn post_644bda6_cid(i: u64) -> [u8; 32] {
+    let mut cid = [0x5au8; 32];
+    cid[..8].copy_from_slice(&i.to_le_bytes());
+    cid
+}
+
+#[test]
+fn post_644bda6_previously_live_lru_layered_never_evicts_dwelt_for_transient() {
+    let mut em = ExpiryManager::new();
+    let cap = super::MAX_PREVIOUSLY_EXPIRED_PEERS;
+    for i in 0..cap {
+        em.record_previously_live(post_644bda6_cid(i as u64), true);
+    }
+    assert_eq!(em.previously_live_seq.len(), cap);
+    let transient = post_644bda6_cid(0xffff_0001);
+    em.record_previously_live(transient, false);
+    assert_eq!(em.previously_live_seq.len(), cap);
+    assert_eq!(em.previously_live_lru.len(), cap);
+    assert!(!em.previously_live_seq.contains_key(&transient));
+    assert!(em.previously_live_seq.contains_key(&post_644bda6_cid(0)));
+
+    // A dwelt newcomer may evict the oldest dwelt entry.
+    let dwelt_new = post_644bda6_cid(0xffff_0002);
+    em.record_previously_live(dwelt_new, true);
+    assert!(em.previously_live_seq.contains_key(&dwelt_new));
+    assert!(!em.previously_live_seq.contains_key(&post_644bda6_cid(0)));
+    assert_eq!(em.previously_live_lru.len(), cap);
+    assert_eq!(em.previously_live_seq.len(), cap);
+}
+
+#[test]
+fn post_644bda6_active_live_lru_layered_promotes_and_protects_dwelt() {
+    let cap = super::MAX_PREVIOUSLY_EXPIRED_PEERS;
+    let now = std::time::Instant::now();
+    let old = now
+        .checked_sub(super::LIVE_DWELL_PROTECT + std::time::Duration::from_secs(1))
+        .unwrap_or(now);
+
+    // Resident dwelt nodes are never evicted by a transient newcomer.
+    let mut em = ExpiryManager::new();
+    for i in 0..cap {
+        let sid = StableId(format!("dwelt-{i}"));
+        em.note_active_live_peer(&sid, post_644bda6_cid(i as u64), old);
+    }
+    assert_eq!(em.active_live_peers.len(), cap);
+    let transient_sid = StableId("transient".to_string());
+    em.note_active_live_peer(&transient_sid, post_644bda6_cid(0xffff_0003), now);
+    assert_eq!(em.active_live_peers.len(), cap);
+    assert_eq!(em.active_live_lru.len(), cap);
+    assert!(!em.active_live_peers.contains_key(&transient_sid));
+    assert!(
+        em.active_live_peers
+            .contains_key(&StableId("dwelt-0".to_string()))
+    );
+
+    // Popping a (false, seq, id) whose peer has since dwelt promotes it in place.
+    let mut em2 = ExpiryManager::new();
+    let target = StableId("promote-target".to_string());
+    let target_cid = post_644bda6_cid(0xffff_0004);
+    em2.note_active_live_peer(&target, target_cid, now);
+    assert!(em2.active_live_lru.contains(&(false, 1, target.clone())));
+    if let Some(entry) = em2.active_live_peers.get_mut(&target) {
+        entry.1 = old;
+    }
+    for i in 1..cap {
+        let sid = StableId(format!("dwelt2-{i}"));
+        em2.note_active_live_peer(&sid, post_644bda6_cid(0x1000 + i as u64), old);
+    }
+    let transient2 = StableId("transient2".to_string());
+    em2.note_active_live_peer(&transient2, post_644bda6_cid(0xffff_0005), now);
+    assert!(em2.active_live_peers.contains_key(&target));
+    assert!(em2.active_live_lru.contains(&(true, 1, target.clone())));
+    assert!(!em2.active_live_peers.contains_key(&transient2));
+    assert_eq!(em2.active_live_peers.len(), cap);
+}
+
+#[test]
+fn post_644bda6_renewal_keeps_dwelt_residency_and_transient_not_tier2() {
+    let t_now = now();
+    let mut em = ExpiryManager::new();
+    em.on_control_time(t_now, t_now);
+
+    let mut dwelt_peer = peer("renew-dwelt", 0x41, Some(t_now - TimeDelta::seconds(1)));
+    let dwelt_cid = ts_keys::x25519_cofactor_id(&dwelt_peer.node_key.to_bytes()).unwrap();
+    let dwelt_sid = dwelt_peer.stable_id.clone();
+    assert!(
+        em.flag_expired_peer_from_patch(&dwelt_peer, t_now)
+            .is_some()
+    );
+    em.record_previously_live(dwelt_cid, true);
+    assert_eq!(
+        em.previously_live_seq.get(&dwelt_cid).map(|&(_, d)| d),
+        Some(true)
+    );
+    dwelt_peer.node_key_expiry = Some(t_now + TimeDelta::seconds(60));
+    let ext = em
+        .flag_expired_peer(&dwelt_peer, t_now)
+        .expect("dwelt pristine extension restores peer");
+    assert!(ext.first_transition);
+    let mono_now = std::time::Instant::now();
+    let (_, active_first) = em
+        .active_live_cofactors
+        .get(&dwelt_cid)
+        .expect("active live cofactor recorded");
+    assert!(
+        mono_now.saturating_duration_since(*active_first) >= super::LIVE_DWELL_PROTECT,
+        "dwelt renewal must backdate active residency"
+    );
+    assert_eq!(
+        em.live_tier_for(&dwelt_cid, mono_now),
+        2,
+        "dwelt renewal must remain Tier 2 immediately"
+    );
+    assert_eq!(
+        em.active_live_peers.get(&dwelt_sid).map(|e| e.3),
+        Some(true)
+    );
+
+    let mut fresh_peer = peer("renew-fresh", 0x42, Some(t_now - TimeDelta::seconds(1)));
+    let fresh_cid = ts_keys::x25519_cofactor_id(&fresh_peer.node_key.to_bytes()).unwrap();
+    assert!(
+        em.flag_expired_peer_from_patch(&fresh_peer, t_now)
+            .is_some()
+    );
+    fresh_peer.node_key_expiry = Some(t_now + TimeDelta::seconds(60));
+    assert!(em.flag_expired_peer(&fresh_peer, t_now).is_some());
+    let fresh_now = std::time::Instant::now();
+    let (_, fresh_first) = em
+        .active_live_cofactors
+        .get(&fresh_cid)
+        .expect("fresh active live cofactor recorded");
+    assert!(
+        fresh_now.saturating_duration_since(*fresh_first) < super::LIVE_DWELL_PROTECT,
+        "non-dwelt renewal must not backdate residency"
+    );
+    assert_eq!(em.live_tier_for(&fresh_cid, fresh_now), 1);
+}
+
+#[test]
+fn post_644bda6_broken_wire_key_latches_pristine_cofactor_and_clears_local() {
+    let t_now = now();
+    let mut em = ExpiryManager::new();
+    em.on_control_time(t_now, t_now);
+
+    let local_peer = peer("broken-latch", 0x43, Some(t_now - TimeDelta::seconds(1)));
+    let cid = ts_keys::x25519_cofactor_id(&local_peer.node_key.to_bytes()).unwrap();
+    let broken = super::canonical_broken(local_peer.node_key);
+    assert!(
+        em.flag_expired_peer_from_patch(&local_peer, t_now)
+            .is_some()
+    );
+    assert!(em.local_expired_keys.contains_key(&cid));
+    assert!(em.wire_expired_keys.is_empty());
+
+    let mut wire_peer = peer("broken-latch", 0x43, Some(t_now + TimeDelta::seconds(60)));
+    wire_peer.expired = true;
+    wire_peer.node_key = broken;
+    wire_peer.underlay_addresses.clear();
+    wire_peer.derp_region = None;
+    em.flag_expired_peer(&wire_peer, t_now);
+
+    assert!(em.wire_expired_keys.contains(&cid));
+    assert!(em.wire_expired_broken.contains(&broken));
+    assert!(em.protected_expired_cofactors.contains_key(&cid));
+    assert!(!em.local_expired_keys.contains_key(&cid));
+}

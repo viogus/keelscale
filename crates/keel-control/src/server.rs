@@ -2,14 +2,8 @@
 //! inner authenticated HTTP/2 server (`/machine/register`, `/machine/map`, `/machine/ping-response`).
 
 use std::{
-    collections::BTreeSet,
-    convert::Infallible,
-    fs,
-    io::{Read as _, Write as _},
-    net::IpAddr,
-    path::Path,
-    sync::Arc,
-    time::Duration,
+    collections::BTreeSet, convert::Infallible, fs, io::Read as _, net::IpAddr, path::Path,
+    sync::Arc, time::Duration,
 };
 
 use bytes::Bytes;
@@ -27,7 +21,7 @@ use tokio_rustls::TlsAcceptor;
 use ts_keys::{MachineKeyPair, MachinePrivateKey, MachinePublicKey};
 use zeroize::Zeroizing;
 
-use crate::sys::{PrefixedIo, atomic_sibling_tmp_path, ensure_safe_key_parent};
+use crate::sys::{PrefixedIo, ensure_safe_key_parent, write_private_file_atomic};
 
 pub(crate) use super::admission::ConnectionPools;
 #[cfg(test)]
@@ -168,46 +162,20 @@ pub fn load_or_init_noise_key(path: &Path) -> Result<MachineKeyPair, String> {
             ensure_safe_key_parent(path, true)?;
             let keypair = MachineKeyPair::new();
             let serialized = Zeroizing::new(format!("{}\n", keypair.private));
-            let tmp_path = atomic_sibling_tmp_path(path, super::random_tmp_nonce())?;
-            drop(fs::remove_file(&tmp_path));
-
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600);
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|err| format!("create temp Noise key {}: {err}", tmp_path.display()))?;
-            if let Err(err) = file
-                .write_all(serialized.as_bytes())
-                .and_then(|()| file.sync_all())
-            {
-                drop(file);
-                drop(fs::remove_file(&tmp_path));
-                return Err(format!(
-                    "write temp Noise key {}: {err}",
-                    tmp_path.display()
-                ));
-            }
-            drop(file);
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                drop(fs::remove_file(&tmp_path));
-                return Err(format!("rename Noise key {}: {err}", path.display()));
-            }
-            sync_parent_dir(path)?;
+            write_private_file_atomic(path, serialized.as_bytes(), false)
+                .map_err(|err| format!("write Noise key {}: {err}", path.display()))?;
             Ok(keypair)
         }
         Err(e) => Err(format!("stat Noise key {}: {e}", path.display())),
     }
 }
 
+#[cfg(not(unix))]
 pub(crate) fn sync_parent_dir(target_path: &Path) -> Result<(), String> {
-    let sync_parent = match target_path.parent() {
+    let abs_target = crate::sys::absolutize_checked_path(target_path, "sync target path")?;
+    let sync_parent = match abs_target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+        _ => Path::new("/"),
     };
     #[cfg(unix)]
     {

@@ -102,6 +102,31 @@ fn load_pem_certs(
     use std::io::Read as _;
     use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
+    let raw_path = std::path::Path::new(path);
+    let has_dot_component = raw_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    });
+    #[cfg(unix)]
+    let has_raw_dot_component = {
+        use std::os::unix::ffi::OsStrExt as _;
+        raw_path
+            .as_os_str()
+            .as_bytes()
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
+    };
+    #[cfg(not(unix))]
+    let has_raw_dot_component = false;
+    if has_dot_component || has_raw_dot_component {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("extra CA PEM '{path}' must not contain '.' or '..' path components"),
+        ));
+    }
+
     // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and verify owner (`root` or `geteuid()`), safe
     // non-writable permissions (`mode & 0o022 == 0`), non-symlinked trusted ancestor directories,
     // and TOCTOU-free `fstat` regular-file identity (`[M-09]`).
@@ -111,7 +136,24 @@ fn load_pem_certs(
 
         let euid = crate::current_euid();
         let owner_ok = |uid: u32| uid == 0 || uid == euid;
-        let p = std::path::Path::new(path);
+        let is_standard_os_symlink = |cur: &std::path::Path, target: &std::path::Path| -> bool {
+            let Some(cur_str) = cur.to_str() else {
+                return false;
+            };
+            match cur_str {
+                "/var" | "/tmp" | "/etc" | "/run" => {
+                    let name = &cur_str[1..];
+                    target == std::path::Path::new("private").join(name)
+                        || target == std::path::Path::new("/private").join(name)
+                }
+                "/var/run" => {
+                    target == std::path::Path::new("/run")
+                        || target == std::path::Path::new("../run")
+                }
+                _ => false,
+            }
+        };
+        let p = raw_path;
         let abs = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -147,12 +189,13 @@ fn load_pem_certs(
             }
             let ameta = std::fs::symlink_metadata(anc)?;
             if ameta.file_type().is_symlink() {
-                // Allow only root-owned OS directory symlinks (e.g., macOS `/etc -> private/etc`).
-                if ameta.uid() != 0 {
+                // Allow only root-owned standard OS directory symlinks (e.g., macOS `/etc -> private/etc`).
+                let link_target = std::fs::read_link(anc)?;
+                if ameta.uid() != 0 || !is_standard_os_symlink(anc, &link_target) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
-                            "extra CA PEM '{path}' traverses non-root symlinked directory '{}'",
+                            "extra CA PEM '{path}' traverses non-standard or non-root symlinked directory '{}'",
                             anc.display()
                         ),
                     ));
@@ -160,10 +203,8 @@ fn load_pem_certs(
                 continue;
             }
             let amode = ameta.permissions().mode();
-            if !ameta.is_dir()
-                || !owner_ok(ameta.uid())
-                || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
-            {
+            let writable_ok = (amode & 0o022) == 0 || ((amode & 0o1000) != 0 && ameta.uid() == 0);
+            if !ameta.is_dir() || !owner_ok(ameta.uid()) || !writable_ok {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
@@ -184,10 +225,8 @@ fn load_pem_certs(
             }
             let ameta = std::fs::symlink_metadata(anc)?;
             let amode = ameta.permissions().mode();
-            if !ameta.is_dir()
-                || !owner_ok(ameta.uid())
-                || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
-            {
+            let writable_ok = (amode & 0o022) == 0 || ((amode & 0o1000) != 0 && ameta.uid() == 0);
+            if !ameta.is_dir() || !owner_ok(ameta.uid()) || !writable_ok {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
@@ -210,6 +249,7 @@ fn load_pem_certs(
             || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino())
             || fmeta.uid() != lmeta.uid()
             || (fmeta.permissions().mode() & 0o022) != 0
+            || fmeta.nlink() != 1
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -450,6 +490,55 @@ mod tests {
             load_pem_certs(link_file.to_str().unwrap()).is_err(),
             "[M-09] symlinked CA PEM must be rejected"
         );
+
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_644bda6_load_pem_certs_rejects_dot_components_hardlinks_and_nonroot_sticky_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["ca.post".to_owned()])
+            .expect("generate self-signed cert");
+        let root = std::env::temp_dir().join(format!("ts-ca-post-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let good = root.join("good.pem");
+        std::fs::write(&good, cert.cert.pem()).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dot_path = format!("{}/./good.pem", root.display());
+        let err = load_pem_certs(&dot_path).expect_err("'.' path component must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let dotdot_path = root.join("sub/../good.pem");
+        let err = load_pem_certs(dotdot_path.to_str().unwrap())
+            .expect_err("'..' path component must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let hard = root.join("hard.pem");
+        std::fs::hard_link(&good, &hard).unwrap();
+        let err =
+            load_pem_certs(hard.to_str().unwrap()).expect_err("multi-link CA PEM must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(std::fs::remove_file(&hard));
+
+        let sticky = root.join("sticky");
+        std::fs::create_dir_all(&sticky).unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let in_sticky = sticky.join("ca.pem");
+        std::fs::write(&in_sticky, cert.cert.pem()).unwrap();
+        std::fs::set_permissions(&in_sticky, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let euid = crate::current_euid();
+        let result = load_pem_certs(in_sticky.to_str().unwrap());
+        if euid == 0 {
+            assert_eq!(result.unwrap().0.len(), 1);
+        } else {
+            let err = result.expect_err("non-root sticky ancestor must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
 
         drop(std::fs::remove_dir_all(&root));
     }

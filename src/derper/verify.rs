@@ -119,6 +119,19 @@ pub(crate) struct ReloadableAuthorizedKeys {
     last_stamp: Mutex<FileStamp>,
 }
 
+/// Pin `--verify-socket` to an absolute path and verify no ancestor is a symlink or unsafe
+/// writable directory before admission IPC connects to it.
+pub(crate) fn pin_verify_socket_path(path: &Path) -> Result<PathBuf, DerperError> {
+    let abs = crate::state::absolutize_checked_path(path, "verify-socket path")
+        .map_err(DerperError::Policy)?;
+    let parent = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    crate::state::check_no_symlink_ancestors(parent).map_err(DerperError::Policy)?;
+    Ok(abs)
+}
+
 impl ReloadableAuthorizedKeys {
     pub(crate) fn load(path: PathBuf) -> Result<Self, DerperError> {
         let path = crate::state::absolutize_checked_path(&path, "authorized-keys path")

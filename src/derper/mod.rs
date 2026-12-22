@@ -88,7 +88,14 @@ fn fallback_v4_addr(port: u16) -> SocketAddr {
 }
 
 /// Run the built-in DERP + STUN relay server until `SIGINT` or `SIGTERM`.
-pub async fn run_derper(cfg: DerperConfig) -> Result<(), String> {
+pub async fn run_derper(mut cfg: DerperConfig) -> Result<(), String> {
+    cfg.verify_socket = cfg
+        .verify_socket
+        .as_deref()
+        .map(verify::pin_verify_socket_path)
+        .transpose()
+        .map_err(|e| format!("validate --verify-socket: {e}"))?;
+
     #[cfg(unix)]
     let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
         Ok(sig) => Some(sig),

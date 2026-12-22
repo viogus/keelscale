@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    sys::ensure_safe_key_parent,
+    sys::{ensure_safe_key_parent, write_private_file_atomic},
     tls::{read_regular_limited, read_stamp},
 };
 
@@ -574,9 +574,6 @@ pub fn execute_export_headscale(
     domain: &str,
     out_path: Option<&Path>,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let nodes_raw = read_input_text(nodes_json_path, "Headscale nodes JSON")?;
     let policy_raw = match policy_path {
         Some(p) => Some(read_input_text(p, "Headscale policy")?),
@@ -611,28 +608,8 @@ pub fn execute_export_headscale(
                     target.display()
                 ));
             }
-            let tmp = crate::sys::atomic_sibling_tmp_path(target, super::random_tmp_nonce())?;
-            drop(fs::remove_file(&tmp));
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600);
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut f = opts
-                .open(&tmp)
-                .map_err(|e| format!("create temp manifest {}: {e}", tmp.display()))?;
-            if let Err(e) = f.write_all(rendered.as_bytes()).and_then(|()| f.sync_all()) {
-                drop(f);
-                drop(fs::remove_file(&tmp));
-                return Err(format!("write temp manifest {}: {e}", tmp.display()));
-            }
-            drop(f);
-            if let Err(e) = fs::rename(&tmp, target) {
-                drop(fs::remove_file(&tmp));
-                return Err(format!("rename manifest {}: {e}", target.display()));
-            }
+            write_private_file_atomic(target, rendered.as_bytes(), true)
+                .map_err(|e| format!("write manifest {}: {e}", target.display()))?;
         }
     }
     Ok(())

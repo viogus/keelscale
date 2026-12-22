@@ -857,15 +857,16 @@ fn read_trusted_resolv_file_with_uid(
         let parent = cur
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
+            .unwrap_or_else(|| std::path::Path::new("/"));
         let pmeta = std::fs::symlink_metadata(parent).ok()?;
         let pmode = pmeta.permissions().mode();
-        let allow_sticky_now = hop > 0 && allow_sticky_after_symlink;
+        let allow_sticky_now = hop > 0 && allow_sticky_after_symlink && pmeta.uid() == 0;
         let parent_is_resolved = resolved_dir_match(&pmeta);
+        let writable_ok = (pmode & 0o022) == 0 || (allow_sticky_now && (pmode & 0o1000) != 0);
         if !pmeta.is_dir()
             || pmeta.file_type().is_symlink()
             || !(owner_ok(pmeta.uid()) || parent_is_resolved)
-            || ((pmode & 0o022) != 0 && !(allow_sticky_now && (pmode & 0o1000) != 0))
+            || !writable_ok
         {
             return None;
         }
@@ -899,14 +900,13 @@ fn read_trusted_resolv_file_with_uid(
     let final_parent = cur
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("/"));
     let canon_parent = std::fs::canonicalize(final_parent).ok()?;
     for anc in canon_parent.ancestors() {
         let ameta = std::fs::symlink_metadata(anc).ok()?;
         let amode = ameta.permissions().mode();
-        if !ameta.is_dir()
-            || !(owner_ok(ameta.uid()) || resolved_dir_match(&ameta))
-            || ((amode & 0o022) != 0 && (amode & 0o1000) == 0)
+        let writable_ok = (amode & 0o022) == 0 || ((amode & 0o1000) != 0 && ameta.uid() == 0);
+        if !ameta.is_dir() || !(owner_ok(ameta.uid()) || resolved_dir_match(&ameta)) || !writable_ok
         {
             return None;
         }
@@ -1543,10 +1543,17 @@ mod tests {
         assert!(read_trusted_resolv_file_with_uid(&in_sticky, uid, false).is_none());
         let link_sticky = dir.join("link_sticky");
         symlink(&in_sticky, &link_sticky).unwrap();
-        assert_eq!(
-            read_trusted_resolv_file_with_uid(&link_sticky, uid, true).as_deref(),
-            Some("nameserver 9.9.9.9\n")
-        );
+        if uid == 0 {
+            assert_eq!(
+                read_trusted_resolv_file_with_uid(&link_sticky, uid, true).as_deref(),
+                Some("nameserver 9.9.9.9\n")
+            );
+        } else {
+            assert!(
+                read_trusted_resolv_file_with_uid(&link_sticky, uid, true).is_none(),
+                "non-root sticky parent dir must not be trusted even after a symlink hop"
+            );
+        }
 
         // Symlink to special device (/dev/null or /dev/zero) rejected cleanly.
         let dev_link = dir.join("dev_link");

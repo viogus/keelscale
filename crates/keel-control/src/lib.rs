@@ -4,7 +4,6 @@
 
 use std::{
     fs,
-    io::Write as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,7 +14,10 @@ use tokio::sync::watch;
 use ts_keys::{MachinePublicKey, NodePublicKey};
 
 use crate::{
-    sys::{atomic_sibling_tmp_path, bind_tcp_listener, ensure_safe_key_parent},
+    sys::{
+        absolutize_checked_path, bind_tcp_listener, ensure_safe_key_parent,
+        write_private_file_atomic,
+    },
     tls::{
         FileStamp, ReloadableCertResolver, build_tls_acceptor, read_regular_limited, read_stamp,
         read_trusted_pid_file,
@@ -60,6 +62,7 @@ mod tests;
 pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PID_FILE_BYTES: u64 = 64;
 
+#[cfg(not(unix))]
 pub(crate) fn random_tmp_nonce() -> u64 {
     use ring::rand::{SecureRandom as _, SystemRandom};
     let mut b = [0u8; 8];
@@ -130,9 +133,6 @@ pub fn sync_authorized_keys_file(
     keys: &[NodePublicKey],
     derper_pid_file: Option<&Path>,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let abs_out = ensure_safe_key_parent(out_path, true)?;
     let out_path = abs_out.as_path();
     if let Ok(meta) = fs::symlink_metadata(out_path)
@@ -154,41 +154,8 @@ pub fn sync_authorized_keys_file(
         }
     }
 
-    let tmp_path = atomic_sibling_tmp_path(out_path, random_tmp_nonce())?;
-    drop(fs::remove_file(&tmp_path));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp_path).map_err(|e| {
-        format!(
-            "create temp authorized-keys file {}: {e}",
-            tmp_path.display()
-        )
-    })?;
-    if let Err(e) = file
-        .write_all(rendered.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        drop(fs::remove_file(&tmp_path));
-        return Err(format!(
-            "write temp authorized-keys file {}: {e}",
-            tmp_path.display()
-        ));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp_path, out_path) {
-        drop(fs::remove_file(&tmp_path));
-        return Err(format!(
-            "rename authorized-keys file {}: {e}",
-            out_path.display()
-        ));
-    }
-    server::sync_parent_dir(out_path)?;
+    write_private_file_atomic(out_path, rendered.as_bytes(), true)
+        .map_err(|e| format!("write authorized-keys file {}: {e}", out_path.display()))?;
 
     #[cfg(unix)]
     if let Some(pid_path) = derper_pid_file {
@@ -293,7 +260,25 @@ pub(crate) fn validate_public_url(pub_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlHandle, String> {
+pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningControlHandle, String> {
+    cfg.noise_key_path = absolutize_checked_path(&cfg.noise_key_path, "Noise key path")?;
+    cfg.manifest_path = absolutize_checked_path(&cfg.manifest_path, "manifest path")?;
+    cfg.state_path = cfg
+        .state_path
+        .as_deref()
+        .map(|path| absolutize_checked_path(path, "control state path"))
+        .transpose()?;
+    cfg.authorized_keys_out = cfg
+        .authorized_keys_out
+        .as_deref()
+        .map(|path| absolutize_checked_path(path, "authorized keys output path"))
+        .transpose()?;
+    cfg.derper_pid_file = cfg
+        .derper_pid_file
+        .as_deref()
+        .map(|path| absolutize_checked_path(path, "DERP PID file path"))
+        .transpose()?;
+
     if cfg.tls_cert_and_key.is_none() && !cfg.allow_insecure_http {
         return Err(
             "TLS certificate/key required (--cert-path and --key-path), or pass --allow-insecure-http for loopback/reverse-proxy/LAN HTTP".to_string(),

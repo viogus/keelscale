@@ -1118,8 +1118,21 @@ async fn ensure_socket_available_allows_owner_0775_parent_and_rejects_untrusted_
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
     let sock = dir.join("k.sock");
 
-    // Group-writable (0o775, non-world-writable) parent owned by euid must remain valid (CI umask 0002).
-    ensure_socket_available(&sock).await.unwrap();
+    // Group-writable (0o775, non-world-writable) parent is accepted only for a true single-user
+    // UPG (euid == egid == owner uid == owner gid); shared-group (e.g. staff/users) dirs are rejected.
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(&dir).unwrap();
+    let euid = current_euid();
+    let egid = crate::ipc::current_egid();
+    let is_single_user_upg = meta.uid() == euid && meta.gid() == egid && euid == egid;
+    if is_single_user_upg {
+        ensure_socket_available(&sock).await.unwrap();
+    } else {
+        let err = ensure_socket_available(&sock).await.unwrap_err();
+        assert!(err.contains("group-writable"), "got: {err}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_socket_available(&sock).await.unwrap();
+    }
     let listener = UnixListener::bind(&sock).unwrap();
     assert!(is_trusted_existing_ipc_socket(&sock).unwrap());
     drop(listener);

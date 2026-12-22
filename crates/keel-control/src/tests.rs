@@ -1275,6 +1275,39 @@ fn state_file_none_cli_flag_disables_persistence_for_pure_in_memory_mode() {
 }
 
 #[test]
+fn post_644bda6_bare_relative_noise_key_path_default_state_path_has_no_dot_prefix() {
+    assert_eq!(
+        super::persist::default_state_path_for_noise_key(Path::new("control-noise.key")),
+        PathBuf::from("control-state.json")
+    );
+    assert_eq!(
+        super::persist::default_state_path_for_noise_key(Path::new("alpha.key")),
+        PathBuf::from("alpha.state.json")
+    );
+
+    let parsed = ControlCommand::try_parse_from([
+        "keel-control",
+        "serve",
+        "--manifest",
+        "/etc/keelscale/tailnet.hujson",
+        "--allow-insecure-http",
+        "--noise-key-path",
+        "control-noise.key",
+    ])
+    .expect("parse bare relative --noise-key-path");
+    match parsed {
+        ControlCommand::Serve { config, .. } => {
+            assert_eq!(
+                config.state_path,
+                Some(PathBuf::from("control-state.json")),
+                "bare relative --noise-key-path must derive a bare relative default state path"
+            );
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+}
+
+#[test]
 fn token_bucket_rate_limiter_throttles_rapid_connect_close_loops_and_refills() {
     use std::sync::Arc;
     use std::time::Instant;

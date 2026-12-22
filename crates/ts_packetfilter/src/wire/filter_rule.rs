@@ -1,8 +1,14 @@
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 
-use serde::de::Error;
+use serde::Deserializer;
+use serde::de::DeserializeSeed;
 
-use crate::wire::{CapGrant, DstPort, IpProto, SrcIp};
+use crate::wire::{
+    BudgetBucket, BudgetedItemSeed, CapGrant, CapGrantSeed, DstPort, IpProto,
+    MAX_FILTER_CAP_GRANTS, MAX_FILTER_DST_PORTS, MAX_FILTER_IP_PROTOS, MAX_FILTER_SRC_IPS, SrcIp,
+    WireFilterBudget, deserialize_seq_with_seed,
+};
 
 /// A filter rule delivered in `MapResponse::packet_filters`.
 ///
@@ -26,55 +32,154 @@ pub enum FilterRule<'a> {
     Application(AppRule<'a>),
 }
 
+pub(crate) struct FilterRuleSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'a, 'b> FilterRuleSeed<'a, 'b> {
+    pub(crate) fn new(budget: &'b WireFilterBudget) -> Self {
+        Self {
+            budget,
+            _marker: PhantomData,
+        }
+    }
+}
+
 // Provide a custom deserialize to avoid the hard-to-predict guessing behavior from
 // #[serde(untagged)]
+impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for FilterRuleSeed<'a, 'b> {
+    type Value = FilterRule<'a>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.budget
+            .charge_bucket(BudgetBucket::Rules, 1)
+            .map_err(serde::de::Error::custom)?;
+        deserializer.deserialize_map(FilterRuleMapVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
+    }
+}
+
 impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct DeserFilterRule<'a> {
-            // shared field:
-            #[serde(
-                rename = "SrcIPs",
-                borrow,
-                default,
-                deserialize_with = "crate::wire::bounded_filter_src_ips"
-            )]
-            src_ips: Vec<SrcIp<'a>>,
+        let budget = WireFilterBudget::new();
+        FilterRuleSeed::new(&budget).deserialize(deserializer)
+    }
+}
 
-            // network fields:
-            #[serde(
-                rename = "IPProto",
-                default,
-                deserialize_with = "crate::wire::bounded_filter_opt_protos"
-            )]
-            ip_proto: Option<Vec<IpProto>>,
-            #[serde(
-                default,
-                deserialize_with = "crate::wire::bounded_filter_opt_dst_ports"
-            )]
-            dst_ports: Option<Vec<DstPort>>,
+enum FilterRuleField {
+    SrcIps,
+    IpProto,
+    DstPorts,
+    CapGrant,
+    Ignore,
+}
 
-            // app field:
-            #[serde(
-                borrow,
-                default,
-                deserialize_with = "crate::wire::bounded_filter_opt_cap_grants"
-            )]
-            cap_grant: Option<Vec<CapGrant<'a>>>,
+impl<'de> serde::Deserialize<'de> for FilterRuleField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FilterRuleFieldVisitor;
+
+        impl serde::de::Visitor<'_> for FilterRuleFieldVisitor {
+            type Value = FilterRuleField;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a filter rule field name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value {
+                    "SrcIPs" => FilterRuleField::SrcIps,
+                    "IPProto" => FilterRuleField::IpProto,
+                    "DstPorts" => FilterRuleField::DstPorts,
+                    "CapGrant" => FilterRuleField::CapGrant,
+                    _ => FilterRuleField::Ignore,
+                })
+            }
         }
 
-        let DeserFilterRule {
-            src_ips,
-            ip_proto,
-            dst_ports,
-            cap_grant,
-        } = DeserFilterRule::deserialize(deserializer)?;
+        deserializer.deserialize_identifier(FilterRuleFieldVisitor)
+    }
+}
 
-        match (cap_grant, dst_ports, ip_proto) {
+struct FilterRuleMapVisitor<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for FilterRuleMapVisitor<'a, 'b> {
+    type Value = FilterRule<'a>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a filter rule map")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut src_ips: Option<Vec<SrcIp<'a>>> = None;
+        let mut ip_proto: Option<Option<Vec<IpProto>>> = None;
+        let mut dst_ports: Option<Option<Vec<DstPort>>> = None;
+        let mut cap_grant: Option<Option<Vec<CapGrant<'a>>>> = None;
+
+        while let Some(field) = map.next_key::<FilterRuleField>()? {
+            match field {
+                FilterRuleField::SrcIps => {
+                    if src_ips.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `SrcIPs`"));
+                    }
+                    src_ips = Some(map.next_value_seed(SrcIpsSeed {
+                        budget: self.budget,
+                        _marker: PhantomData,
+                    })?);
+                }
+                FilterRuleField::IpProto => {
+                    if ip_proto.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `IPProto`"));
+                    }
+                    ip_proto = Some(map.next_value_seed(OptIpProtoSeed {
+                        budget: self.budget,
+                    })?);
+                }
+                FilterRuleField::DstPorts => {
+                    if dst_ports.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `DstPorts`"));
+                    }
+                    dst_ports = Some(map.next_value_seed(OptDstPortsSeed {
+                        budget: self.budget,
+                    })?);
+                }
+                FilterRuleField::CapGrant => {
+                    if cap_grant.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `CapGrant`"));
+                    }
+                    cap_grant = Some(map.next_value_seed(OptCapGrantsSeed {
+                        budget: self.budget,
+                        _marker: PhantomData,
+                    })?);
+                }
+                FilterRuleField::Ignore => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+
+        let src_ips = src_ips.unwrap_or_default();
+        match (cap_grant.flatten(), dst_ports.flatten(), ip_proto.flatten()) {
             (Some(cap_grant), None, None) => {
                 Ok(FilterRule::Application(AppRule { src_ips, cap_grant }))
             }
@@ -92,8 +197,244 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
                 }))
             }
 
-            (Some(_), _, _) => Err(D::Error::custom("ambiguous filter rule")),
+            (Some(_), _, _) => Err(serde::de::Error::custom("ambiguous filter rule")),
         }
+    }
+}
+
+struct SrcIpsSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for SrcIpsSeed<'a, 'b> {
+    type Value = Vec<SrcIp<'a>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SrcIpsVisitor<'a, 'b> {
+            budget: &'b WireFilterBudget,
+            _marker: PhantomData<&'a ()>,
+        }
+
+        impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for SrcIpsVisitor<'a, 'b> {
+            type Value = Vec<SrcIp<'a>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of source IPs")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let cap_limit =
+                    MAX_FILTER_SRC_IPS.min(budget.remaining_bucket(BudgetBucket::SrcIps));
+                deserialize_seq_with_seed(seq, MAX_FILTER_SRC_IPS, cap_limit, || {
+                    BudgetedItemSeed::<SrcIp<'a>>::new(budget, BudgetBucket::SrcIps)
+                })
+            }
+        }
+
+        deserializer.deserialize_option(SrcIpsVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
+    }
+}
+
+struct OptIpProtoSeed<'b> {
+    budget: &'b WireFilterBudget,
+}
+
+impl<'de, 'b> DeserializeSeed<'de> for OptIpProtoSeed<'b> {
+    type Value = Option<Vec<IpProto>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptIpProtoVisitor<'b> {
+            budget: &'b WireFilterBudget,
+        }
+
+        impl<'de, 'b> serde::de::Visitor<'de> for OptIpProtoVisitor<'b> {
+            type Value = Option<Vec<IpProto>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of IP protocols")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let values = deserialize_seq_with_seed(
+                    seq,
+                    MAX_FILTER_IP_PROTOS,
+                    MAX_FILTER_IP_PROTOS,
+                    || BudgetedItemSeed::new(budget, BudgetBucket::Unbudgeted),
+                )?;
+                Ok(Some(values))
+            }
+        }
+
+        deserializer.deserialize_option(OptIpProtoVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct OptDstPortsSeed<'b> {
+    budget: &'b WireFilterBudget,
+}
+
+impl<'de, 'b> DeserializeSeed<'de> for OptDstPortsSeed<'b> {
+    type Value = Option<Vec<DstPort>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptDstPortsVisitor<'b> {
+            budget: &'b WireFilterBudget,
+        }
+
+        impl<'de, 'b> serde::de::Visitor<'de> for OptDstPortsVisitor<'b> {
+            type Value = Option<Vec<DstPort>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of destination ports")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let cap_limit =
+                    MAX_FILTER_DST_PORTS.min(budget.remaining_bucket(BudgetBucket::DstPorts));
+                let values =
+                    deserialize_seq_with_seed(seq, MAX_FILTER_DST_PORTS, cap_limit, || {
+                        BudgetedItemSeed::new(budget, BudgetBucket::DstPorts)
+                    })?;
+                Ok(Some(values))
+            }
+        }
+
+        deserializer.deserialize_option(OptDstPortsVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct OptCapGrantsSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for OptCapGrantsSeed<'a, 'b> {
+    type Value = Option<Vec<CapGrant<'a>>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptCapGrantsVisitor<'a, 'b> {
+            budget: &'b WireFilterBudget,
+            _marker: PhantomData<&'a ()>,
+        }
+
+        impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for OptCapGrantsVisitor<'a, 'b> {
+            type Value = Option<Vec<CapGrant<'a>>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of capability grants")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let cap_limit =
+                    MAX_FILTER_CAP_GRANTS.min(budget.remaining_bucket(BudgetBucket::CapGrants));
+                let values =
+                    deserialize_seq_with_seed(seq, MAX_FILTER_CAP_GRANTS, cap_limit, || {
+                        CapGrantSeed::<'a, 'b>::new(budget)
+                    })?;
+                Ok(Some(values))
+            }
+        }
+
+        deserializer.deserialize_option(OptCapGrantsVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
     }
 }
 
@@ -467,5 +808,41 @@ mod test {
             serde_json::to_string(&protos).unwrap()
         );
         assert!(serde_json::from_str::<NetworkRule<'_>>(&json).is_err());
+    }
+
+    #[test]
+    fn post_644bda6_wire_filter_budget_aborts_across_rules_and_cap_entries() {
+        use alloc::string::ToString;
+        use serde::de::DeserializeSeed;
+
+        use crate::wire::{BudgetBucket, MAX_WIRE_FILTER_CAP_ENTRIES, MAX_WIRE_FILTER_SRC_IPS};
+
+        // The first rule consumes the last remaining `SrcIPs` slot; the second rule must abort
+        // during parsing instead of being materialized.
+        let src_budget = crate::wire::WireFilterBudget::new();
+        src_budget
+            .charge_bucket(BudgetBucket::SrcIps, MAX_WIRE_FILTER_SRC_IPS - 1)
+            .unwrap();
+        let mut src_de =
+            serde_json::Deserializer::from_str(r#"[{"SrcIPs":["*"]},{"SrcIPs":["*"]}]"#);
+        let src_err = src_budget
+            .ruleset_seed()
+            .deserialize(&mut src_de)
+            .unwrap_err();
+        assert!(src_err.to_string().contains("src_ips"), "{src_err}");
+
+        // Nested cap-grant entries share one cumulative budget across rules and grants.
+        let cap_budget = crate::wire::WireFilterBudget::new();
+        cap_budget
+            .charge_bucket(BudgetBucket::CapEntries, MAX_WIRE_FILTER_CAP_ENTRIES - 1)
+            .unwrap();
+        let mut cap_de = serde_json::Deserializer::from_str(
+            r#"[{"SrcIPs":[],"CapGrant":[{"Dsts":["10.0.0.0/8","10.1.0.0/16"],"CapMap":{"a":[1]}}]}]"#,
+        );
+        let cap_err = cap_budget
+            .ruleset_seed()
+            .deserialize(&mut cap_de)
+            .unwrap_err();
+        assert!(cap_err.to_string().contains("cap_entries"), "{cap_err}");
     }
 }

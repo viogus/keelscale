@@ -37,15 +37,10 @@ pub(crate) struct FileStamp {
     pub(crate) ino: u64,
 }
 
-pub(crate) fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, DerperError> {
-    let abs_path =
-        crate::state::absolutize_checked_path(path, label).map_err(DerperError::Policy)?;
-    let path = abs_path.as_path();
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("/"),
-    };
-    #[cfg(unix)]
+#[cfg(unix)]
+fn validate_direct_parent(parent: &Path, label: &'static str) -> Result<(), DerperError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
     super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
     let pmeta = fs::symlink_metadata(parent).map_err(|source| DerperError::Io {
         context: "stat parent directory",
@@ -63,6 +58,41 @@ pub(crate) fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, 
             parent.display()
         )));
     }
+    if crate::state::is_forbidden_shared_state_dir(parent) {
+        return Err(DerperError::Policy(format!(
+            "refusing shared system directory {} as {label} parent",
+            parent.display()
+        )));
+    }
+    let mode = pmeta.permissions().mode();
+    if (mode & 0o022) != 0 {
+        return Err(DerperError::Policy(format!(
+            "refusing group- or world-writable {label} directory {} (mode {:04o})",
+            parent.display(),
+            mode & 0o7777
+        )));
+    }
+    let euid = crate::ipc::current_euid();
+    if pmeta.uid() != 0 && pmeta.uid() != euid {
+        return Err(DerperError::Policy(format!(
+            "refusing {label} directory {} owned by untrusted uid {} (expected root or uid {euid})",
+            parent.display(),
+            pmeta.uid()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_stamp(path: &Path, label: &'static str) -> Result<FileStamp, DerperError> {
+    let abs_path =
+        crate::state::absolutize_checked_path(path, label).map_err(DerperError::Policy)?;
+    let path = abs_path.as_path();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("/"),
+    };
+    #[cfg(unix)]
+    validate_direct_parent(parent, label)?;
 
     let meta = fs::symlink_metadata(path).map_err(|source| DerperError::Io {
         context: "stat regular file",
@@ -111,7 +141,7 @@ pub(crate) fn read_regular_limited(
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("/"),
         };
-        super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
+        validate_direct_parent(parent, label)?;
     }
     read_regular_limited_checked(path, stamp, max_bytes, label, 0o7002, true)
 }
@@ -131,7 +161,7 @@ fn read_private_key_limited(
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("/"),
         };
-        super::server::validate_ancestor_chain(parent).map_err(DerperError::Policy)?;
+        validate_direct_parent(parent, label)?;
     }
     read_regular_limited_checked(path, stamp, max_bytes, label, 0o7027, true)
 }

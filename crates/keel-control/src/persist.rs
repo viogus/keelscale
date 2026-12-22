@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read as _, Write as _},
+    io::Read as _,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
@@ -19,7 +19,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
-use crate::sys::{atomic_sibling_tmp_path, ensure_safe_key_parent};
+use crate::sys::{ensure_safe_key_parent, write_private_file_atomic};
 
 pub const PERSISTED_STATE_VERSION: u32 = 1;
 pub const DEFAULT_CONTROL_STATE_FILENAME: &str = "control-state.json";
@@ -30,10 +30,9 @@ pub const MAX_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// `alpha.state.json`) so multiple `keel-control` instances sharing a directory never overwrite
 /// each other's dynamic nodes or TOFU bindings.
 pub fn default_state_path_for_noise_key(noise_key_path: &Path) -> PathBuf {
-    let parent = match noise_key_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = noise_key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
     let derived_name = match noise_key_path.file_name().and_then(|n| n.to_str()) {
         Some(name) => {
             if let Some(prefix) = name.strip_suffix("-noise.key")
@@ -50,7 +49,10 @@ pub fn default_state_path_for_noise_key(noise_key_path: &Path) -> PathBuf {
         }
         None => DEFAULT_CONTROL_STATE_FILENAME.to_string(),
     };
-    let candidate = parent.join(derived_name);
+    let candidate = match parent {
+        Some(parent) => parent.join(&derived_name),
+        None => PathBuf::from(derived_name),
+    };
     if candidate == noise_key_path {
         let mut alt = noise_key_path.as_os_str().to_os_string();
         alt.push(".state.json");
@@ -253,9 +255,6 @@ pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedControlState>
 
 /// Atomically persist `state` to `path` (`0600`, `O_NOFOLLOW`, `sync_all` + `rename` + dir sync).
 pub fn save_persisted_state(path: &Path, state: &PersistedControlState) -> Result<(), String> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let abs_path = ensure_safe_key_parent(path, true)?;
     let path = abs_path.as_path();
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -278,33 +277,6 @@ pub fn save_persisted_state(path: &Path, state: &PersistedControlState) -> Resul
         ));
     }
 
-    let tmp_path = atomic_sibling_tmp_path(path, super::random_tmp_nonce())?;
-    drop(fs::remove_file(&tmp_path));
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("create temp control state file {}: {e}", tmp_path.display()))?;
-    if let Err(e) = file.write_all(&rendered).and_then(|()| file.sync_all()) {
-        drop(file);
-        drop(fs::remove_file(&tmp_path));
-        return Err(format!(
-            "write temp control state file {}: {e}",
-            tmp_path.display()
-        ));
-    }
-    drop(file);
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        drop(fs::remove_file(&tmp_path));
-        return Err(format!("rename control state file {}: {e}", path.display()));
-    }
-    super::server::sync_parent_dir(path)?;
-    Ok(())
+    write_private_file_atomic(path, &rendered, true)
+        .map_err(|e| format!("write control state file {}: {e}", path.display()))
 }

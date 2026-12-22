@@ -1,8 +1,15 @@
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::marker::PhantomData;
 
 use ipnet::IpNet;
 use serde::Deserializer;
+use serde::de::DeserializeSeed;
 use ts_capability::peer::Name;
+
+use crate::wire::{
+    BudgetBucket, BudgetedItemSeed, MAX_CAP_GRANT_CAPS, MAX_CAP_GRANT_DSTS, MAX_CAP_GRANT_VALUES,
+    WireFilterBudget, deserialize_seq_with_seed,
+};
 
 /// Grants application capabilities for a set of destination IP prefixes in a
 /// [`FilterRule`][crate::wire::FilterRule].
@@ -19,44 +26,147 @@ pub struct CapGrant<'a> {
     pub peer_caps: ts_capability::peer::Map<'a>,
 }
 
+pub(crate) struct CapGrantSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'a, 'b> CapGrantSeed<'a, 'b> {
+    pub(crate) fn new(budget: &'b WireFilterBudget) -> Self {
+        Self {
+            budget,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'de: 'a, 'a, 'b> serde::de::DeserializeSeed<'de> for CapGrantSeed<'a, 'b> {
+    type Value = CapGrant<'a>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.budget
+            .charge_bucket(BudgetBucket::CapGrants, 1)
+            .map_err(serde::de::Error::custom)?;
+        deserializer.deserialize_map(CapGrantMapVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
+    }
+}
+
 impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct DeserCapGrant<'a> {
-            #[serde(default, deserialize_with = "crate::wire::bounded_cap_grant_dsts")]
-            dsts: Vec<IpNet>,
+        let budget = WireFilterBudget::new();
+        CapGrantSeed::new(&budget).deserialize(deserializer)
+    }
+}
 
-            #[serde(
-                borrow,
-                default,
-                deserialize_with = "crate::wire::bounded_cap_grant_caps"
-            )]
-            caps: Vec<Name<'a>>,
+enum CapGrantField {
+    Dsts,
+    Caps,
+    CapMap,
+    Ignore,
+}
 
-            #[serde(
-                borrow,
-                default,
-                deserialize_with = "crate::wire::bounded_cap_map_null_to_default"
-            )]
-            cap_map: BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>,
+impl<'de> serde::Deserialize<'de> for CapGrantField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CapGrantFieldVisitor;
+
+        impl serde::de::Visitor<'_> for CapGrantFieldVisitor {
+            type Value = CapGrantField;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a capability grant field name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value {
+                    "Dsts" => CapGrantField::Dsts,
+                    "Caps" => CapGrantField::Caps,
+                    "CapMap" => CapGrantField::CapMap,
+                    _ => CapGrantField::Ignore,
+                })
+            }
         }
 
-        let DeserCapGrant {
-            caps,
-            cap_map,
-            dsts,
-        } = DeserCapGrant::deserialize(deserializer)?;
+        deserializer.deserialize_identifier(CapGrantFieldVisitor)
+    }
+}
+
+struct CapGrantMapVisitor<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for CapGrantMapVisitor<'a, 'b> {
+    type Value = CapGrant<'a>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a capability grant map")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut dsts: Option<Vec<IpNet>> = None;
+        let mut caps: Option<Vec<Name<'a>>> = None;
+        let mut cap_map: Option<BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>> =
+            None;
+
+        while let Some(field) = map.next_key::<CapGrantField>()? {
+            match field {
+                CapGrantField::Dsts => {
+                    if dsts.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `Dsts`"));
+                    }
+                    dsts = Some(map.next_value_seed(CapGrantDstsSeed {
+                        budget: self.budget,
+                    })?);
+                }
+                CapGrantField::Caps => {
+                    if caps.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `Caps`"));
+                    }
+                    caps = Some(map.next_value_seed(CapGrantCapsSeed {
+                        budget: self.budget,
+                        _marker: PhantomData,
+                    })?);
+                }
+                CapGrantField::CapMap => {
+                    if cap_map.is_some() {
+                        return Err(serde::de::Error::custom("duplicate field `CapMap`"));
+                    }
+                    cap_map = Some(map.next_value_seed(CapMapSeed {
+                        budget: self.budget,
+                        _marker: PhantomData,
+                    })?);
+                }
+                CapGrantField::Ignore => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
 
         // Seed bare legacy `Caps` first so richer `CapMap` entries with the same capability name
         // overwrite the empty argument list rather than being clobbered (`[M-25]`).
         let peer_caps = caps
+            .unwrap_or_default()
             .into_iter()
             .map(|cap| (cap, Vec::new()))
-            .chain(cap_map.into_iter().map(|(cap, val)| {
+            .chain(cap_map.unwrap_or_default().into_iter().map(|(cap, val)| {
                 (
                     cap,
                     val.unwrap_or_default()
@@ -67,7 +177,262 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
             }))
             .collect::<BTreeMap<_, _>>();
 
-        Ok(Self { dsts, peer_caps })
+        Ok(CapGrant {
+            dsts: dsts.unwrap_or_default(),
+            peer_caps,
+        })
+    }
+}
+
+struct CapGrantDstsSeed<'b> {
+    budget: &'b WireFilterBudget,
+}
+
+impl<'de, 'b> DeserializeSeed<'de> for CapGrantDstsSeed<'b> {
+    type Value = Vec<IpNet>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DstsVisitor<'b> {
+            budget: &'b WireFilterBudget,
+        }
+
+        impl<'de, 'b> serde::de::Visitor<'de> for DstsVisitor<'b> {
+            type Value = Vec<IpNet>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of destination prefixes")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let cap_limit =
+                    MAX_CAP_GRANT_DSTS.min(budget.remaining_bucket(BudgetBucket::CapEntries));
+                deserialize_seq_with_seed(seq, MAX_CAP_GRANT_DSTS, cap_limit, || {
+                    BudgetedItemSeed::new(budget, BudgetBucket::CapEntries)
+                })
+            }
+        }
+
+        deserializer.deserialize_option(DstsVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct CapGrantCapsSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for CapGrantCapsSeed<'a, 'b> {
+    type Value = Vec<Name<'a>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CapsVisitor<'a, 'b> {
+            budget: &'b WireFilterBudget,
+            _marker: PhantomData<&'a ()>,
+        }
+
+        impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for CapsVisitor<'a, 'b> {
+            type Value = Vec<Name<'a>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of capability names")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let cap_limit =
+                    MAX_CAP_GRANT_CAPS.min(budget.remaining_bucket(BudgetBucket::CapEntries));
+                deserialize_seq_with_seed(seq, MAX_CAP_GRANT_CAPS, cap_limit, || {
+                    BudgetedItemSeed::<Name<'a>>::new(budget, BudgetBucket::CapEntries)
+                })
+            }
+        }
+
+        deserializer.deserialize_option(CapsVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
+    }
+}
+
+struct CapMapSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for CapMapSeed<'a, 'b> {
+    type Value = BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CapMapVisitor<'a, 'b> {
+            budget: &'b WireFilterBudget,
+            _marker: PhantomData<&'a ()>,
+        }
+
+        impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for CapMapVisitor<'a, 'b> {
+            type Value = BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded capability map")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BTreeMap::new())
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_map(self)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let budget = self.budget;
+                let mut out = BTreeMap::new();
+                let mut visited = 0usize;
+                while let Some(k) = map.next_key_seed(BudgetedItemSeed::<Name<'a>>::new(
+                    budget,
+                    BudgetBucket::CapEntries,
+                ))? {
+                    visited += 1;
+                    if visited > MAX_CAP_GRANT_CAPS {
+                        return Err(serde::de::Error::custom(
+                            "CapMap exceeds maximum permitted entry count",
+                        ));
+                    }
+                    let v = map.next_value_seed(CapMapValueSeed {
+                        budget,
+                        _marker: PhantomData,
+                    })?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_option(CapMapVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
+    }
+}
+
+struct CapMapValueSeed<'a, 'b> {
+    budget: &'b WireFilterBudget,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'de: 'a, 'a, 'b> DeserializeSeed<'de> for CapMapValueSeed<'a, 'b> {
+    type Value = Option<Vec<&'a serde_json::value::RawValue>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CapMapValueVisitor<'a, 'b> {
+            budget: &'b WireFilterBudget,
+            _marker: PhantomData<&'a ()>,
+        }
+
+        impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for CapMapValueVisitor<'a, 'b> {
+            type Value = Option<Vec<&'a serde_json::value::RawValue>>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("null or a bounded sequence of capability values")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                d.deserialize_seq(self)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let budget = self.budget;
+                let cap_limit =
+                    MAX_CAP_GRANT_VALUES.min(budget.remaining_bucket(BudgetBucket::CapEntries));
+                let values =
+                    deserialize_seq_with_seed(seq, MAX_CAP_GRANT_VALUES, cap_limit, || {
+                        BudgetedItemSeed::<&'a serde_json::value::RawValue>::new(
+                            budget,
+                            BudgetBucket::CapEntries,
+                        )
+                    })?;
+                Ok(Some(values))
+            }
+        }
+
+        deserializer.deserialize_option(CapMapValueVisitor {
+            budget: self.budget,
+            _marker: PhantomData,
+        })
     }
 }
 

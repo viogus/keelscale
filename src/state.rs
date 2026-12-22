@@ -257,6 +257,7 @@ pub(crate) fn is_forbidden_shared_state_dir(dir: &Path) -> bool {
         "/sys",
         "/private/etc",
         "/private/var",
+        "/private/var/lib",
         "/private/var/run",
         "/private/var/tmp",
         "/private/var/db",
@@ -373,17 +374,60 @@ pub(crate) fn fchmod_private_dir(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn is_allowed_os_symlink_target(cur: &Path, link_target: &Path) -> bool {
+    let depth = cur.components().count();
+    let is_std_top = depth == 2 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc" | "/run"));
+    let is_var_run_symlink = cur == Path::new("/var/run")
+        && (link_target == Path::new("/run") || link_target == Path::new("../run"));
+    is_std_top || is_var_run_symlink
+}
+
+#[cfg(unix)]
 fn is_allowed_os_symlink(cur: &Path, uid: u32) -> bool {
     if uid != 0 {
         return false;
     }
     // Allow only root-owned OS-standard top-level symlinks (`/var`, `/tmp`, `/etc`,
     // `/run` at depth 2) or Debian/Ubuntu/Alpine `/var/run -> /run` (`[M-16]`).
+    fs::read_link(cur).is_ok_and(|target| is_allowed_os_symlink_target(cur, &target))
+}
+
+#[cfg(unix)]
+fn is_allowed_os_symlink_at(
+    cur: &Path,
+    uid: u32,
+    dir_fd: libc::c_int,
+    name: *const libc::c_char,
+) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if uid != 0 {
+        return false;
+    }
     let depth = cur.components().count();
     let is_std_top = depth == 2 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc" | "/run"));
-    let is_var_run_symlink = cur == Path::new("/var/run")
-        && fs::read_link(cur).is_ok_and(|t| t == Path::new("/run") || t == Path::new("../run"));
-    is_std_top || is_var_run_symlink
+    if is_std_top {
+        return true;
+    }
+    if cur != Path::new("/var/run") {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    // SAFETY: `dir_fd` is an open directory fd, `name` is a valid NUL-terminated component,
+    // and `buf` is a writable stack buffer of `buf.len()` bytes.
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            name,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if n < 0 || n as usize >= buf.len() {
+        return false;
+    }
+    let target = Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize]));
+    is_allowed_os_symlink_target(cur, target)
 }
 
 #[cfg(unix)]
@@ -422,7 +466,14 @@ fn validate_ancestor_stat(
         && uid == 0
         && gid == 1
         && (mode & 0o002) == 0;
-    if mode & 0o020 != 0 && !is_root_sticky && gid != 0 && gid != egid && !is_macos_sip_var_run {
+    let is_root_group = uid == 0 && gid == 0;
+    let is_single_user_upg = uid == euid && gid == egid && euid == egid;
+    if mode & 0o020 != 0
+        && !is_root_sticky
+        && !is_macos_sip_var_run
+        && !is_root_group
+        && !is_single_user_upg
+    {
         return Err(format!(
             "refusing unsafe group-writable state directory ancestor {} (mode {:o}, uid {}, gid {})",
             cur.display(),
@@ -458,7 +509,15 @@ fn validate_ancestor_component(
                 cur.display()
             ));
         }
-        return Ok(());
+        return validate_ancestor_stat(
+            cur,
+            target_meta.uid(),
+            target_meta.gid(),
+            target_meta.is_dir(),
+            target_meta.permissions().mode(),
+            euid,
+            egid,
+        );
     }
     validate_ancestor_stat(
         cur,
@@ -624,7 +683,7 @@ fn walk_verified_dir_fd(
                         libc::fstatat(cur_fd.0, name.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
                     } != 0
                         || (lst.st_mode & libc::S_IFMT) != libc::S_IFLNK
-                        || !is_allowed_os_symlink(&cur, lst.st_uid)
+                        || !is_allowed_os_symlink_at(&cur, lst.st_uid, cur_fd.0, name.as_ptr())
                     {
                         return Err(format!(
                             "refusing symlinked or non-directory component {}",
@@ -695,9 +754,11 @@ fn walk_verified_dir_fd(
                     mode_u32 & 0o7777
                 ));
             }
+            let is_root_group = st.st_uid == 0 && st.st_gid == 0;
+            let is_single_user_upg = st.st_uid == euid && st.st_gid == egid && euid == egid;
             if !created
                 && (mode_u32 & 0o020) != 0
-                && (!allow_upg_group_write || (st.st_gid != 0 && st.st_gid != egid))
+                && (!allow_upg_group_write || (!is_root_group && !is_single_user_upg))
             {
                 return Err(format!(
                     "refusing unsafe group-writable directory {} (mode {:o}, gid {})",
@@ -1178,7 +1239,189 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
         .map_err(|e| format!("parse state file {}: {e}", path.display()))
 }
 
+/// Atomically write `bytes` as `file_name` inside pinned directory `dir_fd` with final permissions
+/// `mode`, fsyncing file data and directory metadata. When `replace_existing` is false, the final
+/// name is installed with `linkat` + `unlinkat` so a concurrent creator cannot be overwritten.
+#[cfg(unix)]
+pub(crate) fn write_atomic_in_dir_fd(
+    dir_fd: &std::os::fd::OwnedFd,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+    mode: u32,
+    replace_existing: bool,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let name_bytes = file_name.as_bytes();
+    if name_bytes.is_empty()
+        || name_bytes == b"."
+        || name_bytes == b".."
+        || name_bytes.contains(&b'/')
+        || name_bytes.contains(&0)
+    {
+        return Err(format!(
+            "refusing unsafe file name {:?}",
+            Path::new(file_name)
+        ));
+    }
+    let c_name = CString::new(name_bytes)
+        .map_err(|_| format!("invalid file name {}", Path::new(file_name).display()))?;
+    let dir_raw = dir_fd.as_raw_fd();
+    let mut st: libc::stat =
+        // SAFETY: `libc::stat` is a plain-old-data C struct where all-zero bytes are a valid value.
+        unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_raw` is an open directory fd, `c_name` is NUL-terminated, `st` is writable.
+    let stat_rc =
+        unsafe { libc::fstatat(dir_raw, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if stat_rc == 0 {
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return Err(format!(
+                "refusing symlinked output file {}",
+                Path::new(file_name).display()
+            ));
+        }
+        if kind != libc::S_IFREG {
+            return Err(format!(
+                "refusing non-regular output file {}",
+                Path::new(file_name).display()
+            ));
+        }
+        if !replace_existing {
+            return Err(format!(
+                "destination {} already exists",
+                Path::new(file_name).display()
+            ));
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!(
+                "stat output file {}: {err}",
+                Path::new(file_name).display()
+            ));
+        }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
+        .map_err(|_| "CSPRNG failure generating temp suffix".to_string())?;
+    let mut tmp_bytes = Vec::with_capacity(name_bytes.len() + 48);
+    tmp_bytes.extend_from_slice(name_bytes);
+    tmp_bytes.extend_from_slice(
+        format!(
+            ".tmp.{}.{seq}.{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(rand_bytes)
+        )
+        .as_bytes(),
+    );
+    let c_tmp = CString::new(tmp_bytes)
+        .map_err(|_| format!("invalid temp name for {}", Path::new(file_name).display()))?;
+    // SAFETY: `dir_raw` is an open directory fd, `c_tmp` is a NUL-terminated component, and
+    // `O_CREAT | O_EXCL | O_NOFOLLOW` creates a fresh regular file in that directory.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_raw,
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "open temp file for {}: {}",
+            Path::new(file_name).display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+    let mut file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(bytes).map_err(|e| {
+            format!(
+                "write temp file for {}: {e}",
+                Path::new(file_name).display()
+            )
+        })?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                format!(
+                    "chmod {mode:04o} temp file for {}: {e}",
+                    Path::new(file_name).display()
+                )
+            })?;
+        file.sync_all().map_err(|e| {
+            format!(
+                "fsync temp file for {}: {e}",
+                Path::new(file_name).display()
+            )
+        })?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        // SAFETY: `dir_raw` is valid and `c_tmp` names the temp file just created.
+        unsafe {
+            libc::unlinkat(dir_raw, c_tmp.as_ptr(), 0);
+        }
+        return Err(e);
+    }
+
+    let install_rc = if replace_existing {
+        // SAFETY: `dir_raw` is valid and both names are validated NUL-terminated components.
+        unsafe { libc::renameat(dir_raw, c_tmp.as_ptr(), dir_raw, c_name.as_ptr()) }
+    } else {
+        // SAFETY: `dir_raw` is valid and both names are validated NUL-terminated components;
+        // `linkat` fails atomically with EEXIST if the destination already exists.
+        let rc = unsafe { libc::linkat(dir_raw, c_tmp.as_ptr(), dir_raw, c_name.as_ptr(), 0) };
+        if rc == 0 {
+            // SAFETY: `dir_raw` is valid and `c_tmp` still names the staging link.
+            unsafe {
+                libc::unlinkat(dir_raw, c_tmp.as_ptr(), 0);
+            }
+        }
+        rc
+    };
+    if install_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `dir_raw` is valid and `c_tmp` names the staging file.
+        unsafe {
+            libc::unlinkat(dir_raw, c_tmp.as_ptr(), 0);
+        }
+        return Err(format!(
+            "install output file {}: {err}",
+            Path::new(file_name).display()
+        ));
+    }
+    // SAFETY: `dir_raw` is an open directory fd; `fsync` flushes directory entry updates.
+    let sync_rc = unsafe { libc::fsync(dir_raw) };
+    if sync_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!(
+                "fsync directory for {}: {err}",
+                Path::new(file_name).display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn save_state_atomic(path: &Path, state: &KeelState) -> Result<(), String> {
+    save_state_atomic_with_replace(path, state, true)
+}
+
+pub(crate) fn save_state_atomic_with_replace(
+    path: &Path,
+    state: &KeelState,
+    replace_existing: bool,
+) -> Result<(), String> {
     let abs_path = absolutize_checked_path(path, "state file")?;
     let path = abs_path.as_path();
     match fs::symlink_metadata(path) {
@@ -1197,62 +1440,34 @@ pub fn save_state_atomic(path: &Path, state: &KeelState) -> Result<(), String> {
         Err(e) => return Err(format!("stat state file {}: {e}", path.display())),
     }
 
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("state path {} missing file name", path.display()))?;
     let mut json = zeroize::Zeroizing::new(
         serde_json::to_string_pretty(state).map_err(|e| format!("serialize state: {e}"))?,
     );
     json.push('\n');
 
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut rand_bytes = [0u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes)
-        .map_err(|_| "CSPRNG failure generating temp state suffix".to_string())?;
-    let rand_u64 = u64::from_le_bytes(rand_bytes);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}.{:016x}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state.json"),
-        std::process::id(),
-        seq,
-        rand_u64
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true).mode(0o600);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("open temp state {}: {e}", tmp_path.display()))?;
-
-    let write_res = (|| -> Result<(), String> {
-        file.write_all(json.as_bytes())
-            .map_err(|e| format!("write temp state {}: {e}", tmp_path.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod 0600 temp state {}: {e}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("fsync temp state {}: {e}", tmp_path.display()))?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(e) = write_res {
-        drop(fs::remove_file(&tmp_path));
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        drop(fs::remove_file(&tmp_path));
-        return Err(format!("rename state file to {}: {e}", path.display()));
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
     {
-        drop(dir.sync_all());
+        let dir_fd = open_verified_private_dir_fd(parent, true, true)?;
+        write_atomic_in_dir_fd(&dir_fd, file_name, json.as_bytes(), 0o600, replace_existing)
+            .map_err(|e| format!("write state file {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        ensure_private_dir(parent)?;
+        let tmp_path = path.with_extension("tmp");
+        fs::write(&tmp_path, json.as_bytes())
+            .map_err(|e| format!("write temp state {}: {e}", tmp_path.display()))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            drop(fs::remove_file(&tmp_path));
+            return Err(format!("rename state file to {}: {e}", path.display()));
+        }
     }
     Ok(())
 }
@@ -1278,17 +1493,23 @@ pub fn migrate_from_tailscaled_state_with_hostname(
     let abs_dst = absolutize_checked_path(dst, "keelscale destination state path")?;
     let src = abs_src.as_path();
     let dst = abs_dst.as_path();
+    let src_parent = match src.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("/"),
+    };
+    let dst_parent = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("/"),
+    };
     #[cfg(unix)]
     {
-        let src_parent = match src.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("/"),
-        };
         check_no_symlink_ancestors(src_parent)?;
-        let dst_parent = match dst.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("/"),
-        };
+        if is_forbidden_shared_state_dir(src_parent) {
+            return Err(format!(
+                "refusing shared system directory {} as Go state parent",
+                src_parent.display()
+            ));
+        }
         check_no_symlink_ancestors(dst_parent)?;
     }
     match fs::symlink_metadata(dst) {
@@ -1320,23 +1541,78 @@ pub fn migrate_from_tailscaled_state_with_hostname(
     }
 
     const MAX_GO_STATE_BYTES: u64 = 4 * 1024 * 1024;
-    let mut go_opts = fs::OpenOptions::new();
-    go_opts.read(true);
     #[cfg(unix)]
-    go_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let go_file = go_opts
+    let go_file = {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| format!("Go state path {} missing file name", src.display()))?;
+        let c_name = CString::new(file_name.as_bytes())
+            .map_err(|_| format!("invalid Go state file name {}", src.display()))?;
+        let dir_fd = open_verified_private_dir_fd(src_parent, false, false)?;
+        // SAFETY: `dir_fd` is a validated directory fd and `c_name` is NUL-terminated.
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                return Err(format!(
+                    "refusing symlinked or non-regular Go state {}: {err}",
+                    src.display()
+                ));
+            }
+            return Err(format!("read Go tailscaled state {}: {err}", src.display()));
+        }
+        // SAFETY: `raw_fd` was just returned >= 0 by `openat(2)`.
+        let go_file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let fd_meta = go_file
+            .metadata()
+            .map_err(|e| format!("stat opened Go state {}: {e}", src.display()))?;
+        if !fd_meta.is_file() {
+            return Err(format!(
+                "opened Go state path {} is not a regular file",
+                src.display()
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if !crate::ipc::is_authorized_ipc_uid(fd_meta.uid(), euid) {
+            return Err(format!(
+                "refusing Go state {} owned by untrusted uid {} (expected root or uid {euid})",
+                src.display(),
+                fd_meta.uid()
+            ));
+        }
+        let mode = fd_meta.permissions().mode();
+        if (mode & 0o022) != 0 {
+            return Err(format!(
+                "refusing group- or world-writable Go state {} (mode {:04o})",
+                src.display(),
+                mode & 0o7777
+            ));
+        }
+        if fd_meta.nlink() != 1 {
+            return Err(format!(
+                "refusing Go state {} with {} hardlinks (expected 1)",
+                src.display(),
+                fd_meta.nlink()
+            ));
+        }
+        go_file
+    };
+    #[cfg(not(unix))]
+    let go_file = fs::OpenOptions::new()
+        .read(true)
         .open(src)
         .map_err(|e| format!("read Go tailscaled state {}: {e}", src.display()))?;
-    if !go_file
-        .metadata()
-        .map_err(|e| format!("stat opened Go state {}: {e}", src.display()))?
-        .is_file()
-    {
-        return Err(format!(
-            "opened Go state path {} is not a regular file",
-            src.display()
-        ));
-    }
     let mut raw = zeroize::Zeroizing::new(String::new());
     go_file
         .take(MAX_GO_STATE_BYTES + 1)
@@ -1478,7 +1754,7 @@ pub fn migrate_from_tailscaled_state_with_hostname(
         },
     };
 
-    save_state_atomic(dst, &state)?;
+    save_state_atomic_with_replace(dst, &state, force)?;
     Ok(summary)
 }
 
@@ -1924,7 +2200,15 @@ mod tests {
         let upg_0775 = dir.join("upg_sock");
         fs::create_dir_all(&upg_0775).unwrap();
         fs::set_permissions(&upg_0775, fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(open_verified_private_dir_fd(&upg_0775, false, true).is_ok());
+        let upg_meta = fs::metadata(&upg_0775).unwrap();
+        // SAFETY: `geteuid`/`getegid` take no pointers and are always safe to call.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let is_single_user_upg = upg_meta.uid() == euid && upg_meta.gid() == egid && euid == egid;
+        assert_eq!(
+            open_verified_private_dir_fd(&upg_0775, false, true).is_ok(),
+            is_single_user_upg,
+            "0o775 directory is allowed only for a true single-user UPG (uid == euid == gid == egid)"
+        );
         assert!(open_verified_private_dir_fd(&upg_0775, false, false).is_err());
 
         let world_0777 = dir.join("world_bad");
@@ -1948,6 +2232,99 @@ mod tests {
                 .unwrap()
                 .is_absolute()
         );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_644bda6_pinned_dir_fd_write_atomic_enforces_replace_and_rejects_symlink() {
+        let dir = temp_dir("post_644bda6_dirfd");
+        let dir_fd = open_verified_private_dir_fd(&dir, false, false).unwrap();
+        let name = std::ffi::OsStr::new("state.json");
+
+        write_atomic_in_dir_fd(&dir_fd, name, b"one\n", 0o600, false).unwrap();
+        let target = dir.join("state.json");
+        assert_eq!(fs::read(&target).unwrap(), b"one\n");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+
+        let err = write_atomic_in_dir_fd(&dir_fd, name, b"two\n", 0o600, false).unwrap_err();
+        assert!(err.contains("already exists"), "got: {err}");
+        assert_eq!(fs::read(&target).unwrap(), b"one\n");
+
+        write_atomic_in_dir_fd(&dir_fd, name, b"two\n", 0o600, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"two\n");
+
+        let real = dir.join("real.json");
+        fs::write(&real, b"real\n").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link.json")).unwrap();
+        let err = write_atomic_in_dir_fd(
+            &dir_fd,
+            std::ffi::OsStr::new("link.json"),
+            b"attacker\n",
+            0o600,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("symlinked output file"), "got: {err}");
+        assert_eq!(fs::read(&real).unwrap(), b"real\n");
+
+        drop(dir_fd);
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn post_644bda6_migrate_rejects_hardlinked_or_writable_source_and_no_force_overwrite() {
+        let dir = temp_dir("post_644bda6_migrate");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mk = MachinePrivateKey::random();
+        let nk = NodePrivateKey::random();
+        let profile_json = serde_json::json!({
+            "ControlURL": "https://hs.example.com",
+            "Config": { "PrivateNodeKey": nk.to_string() }
+        });
+        let mut go_map = BTreeMap::new();
+        go_map.insert("_machinekey".to_string(), b64.encode(mk.to_string()));
+        go_map.insert("_current-profile".to_string(), b64.encode(b"p1"));
+        go_map.insert(
+            "p1".to_string(),
+            b64.encode(serde_json::to_vec(&profile_json).unwrap()),
+        );
+        let go_path = dir.join("tailscaled.state");
+        fs::write(&go_path, serde_json::to_vec(&go_map).unwrap()).unwrap();
+        fs::set_permissions(&go_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let hard = dir.join("hardlinked.state");
+        fs::hard_link(&go_path, &hard).unwrap();
+        let dst = dir.join("keelscale").join("state.json");
+        let err = migrate_from_tailscaled_state(&hard, &dst, false).unwrap_err();
+        assert!(err.contains("hardlinks"), "got: {err}");
+        drop(fs::remove_file(&hard));
+
+        fs::set_permissions(&go_path, fs::Permissions::from_mode(0o666)).unwrap();
+        let err = migrate_from_tailscaled_state(&go_path, &dst, false).unwrap_err();
+        assert!(err.contains("group- or world-writable"), "got: {err}");
+        fs::set_permissions(&go_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        migrate_from_tailscaled_state(&go_path, &dst, false).unwrap();
+        let before = fs::read(&dst).unwrap();
+        let err = save_state_atomic_with_replace(&dst, &KeelState::default(), false).unwrap_err();
+        assert!(err.contains("already exists"), "got: {err}");
+        assert_eq!(fs::read(&dst).unwrap(), before);
+        let err = migrate_from_tailscaled_state(&go_path, &dst, false).unwrap_err();
+        assert!(err.contains("already exists"), "got: {err}");
+        assert_eq!(fs::read(&dst).unwrap(), before);
+
+        #[cfg(unix)]
+        {
+            let forbidden_dst = dir.join("keelscale_forbidden").join("state.json");
+            let err = migrate_from_tailscaled_state(
+                Path::new("/private/var/lib/tailscaled.state"),
+                &forbidden_dst,
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("shared system directory"), "got: {err}");
+        }
+
         drop(fs::remove_dir_all(&dir));
     }
 }

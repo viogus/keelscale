@@ -514,37 +514,37 @@ where
 }
 
 /// Bounded deserializer for `MapResponse.PacketFilter` (`Option<Ruleset>`).
-pub fn netmap_opt_packet_filter<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+///
+/// Uses a streaming [`ts_packetfilter::wire::WireFilterBudget`] so a ruleset whose per-rule
+/// fields are individually in bounds still aborts as soon as its cumulative allocations exceed
+/// the wire budget.
+pub fn netmap_opt_packet_filter<'a, 'de: 'a, D>(
+    d: D,
+) -> Result<Option<ts_packetfilter::wire::Ruleset<'a>>, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
 {
-    bounded_opt_vec::<D, T, MAX_PACKET_FILTER_RULES>(d)
+    let budget = ts_packetfilter::wire::WireFilterBudget::new();
+    serde::de::DeserializeSeed::deserialize(budget.ruleset_seed(), d)
 }
 
 /// Bounded deserializer for `MapResponse.PacketFilters` (`BTreeMap<&str, Option<Ruleset>>`)
 /// enforcing both [`MAX_PACKET_FILTER_SETS`] keys and [`MAX_PACKET_FILTER_RULES`] total rules.
+///
+/// A single [`ts_packetfilter::wire::WireFilterBudget`] is shared across every ruleset in the map
+/// so cross-set rule amplification aborts during parsing rather than after materialization.
 pub fn bounded_packet_filter_map<'a, 'de: 'a, D>(
     deserializer: D,
 ) -> Result<ts_packetfilter::wire::Map<'a>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct RulesetOpt<'a>(Option<ts_packetfilter::wire::Ruleset<'a>>);
-
-    impl<'de: 'a, 'a> Deserialize<'de> for RulesetOpt<'a> {
-        fn deserialize<D2>(d: D2) -> Result<Self, D2::Error>
-        where
-            D2: Deserializer<'de>,
-        {
-            bounded_opt_vec::<D2, ts_packetfilter::wire::FilterRule<'a>, MAX_PACKET_FILTER_RULES>(d)
-                .map(RulesetOpt)
-        }
+    struct FilterMapVisitor<'a, 'b> {
+        budget: &'b ts_packetfilter::wire::WireFilterBudget,
+        _marker: core::marker::PhantomData<&'a ()>,
     }
 
-    struct FilterMapVisitor<'a>(core::marker::PhantomData<&'a ()>);
-
-    impl<'de: 'a, 'a> serde::de::Visitor<'de> for FilterMapVisitor<'a> {
+    impl<'de: 'a, 'a, 'b> serde::de::Visitor<'de> for FilterMapVisitor<'a, 'b> {
         type Value = ts_packetfilter::wire::Map<'a>;
 
         fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -573,13 +573,15 @@ where
             let mut out: ts_packetfilter::wire::Map<'a> = alloc::collections::BTreeMap::new();
             let mut visited_sets = 0usize;
             let mut visited_rules = 0usize;
-            while let Some((k, RulesetOpt(v))) = map.next_entry::<&'a str, RulesetOpt<'a>>()? {
+            while let Some(k) = map.next_key::<&'a str>()? {
                 visited_sets += 1;
                 if visited_sets > MAX_PACKET_FILTER_SETS {
                     return Err(serde::de::Error::custom(
                         "PacketFilters map exceeds maximum named ruleset count",
                     ));
                 }
+                let v: Option<ts_packetfilter::wire::Ruleset<'a>> =
+                    map.next_value_seed(self.budget.ruleset_seed())?;
                 if let Some(ref rules) = v {
                     visited_rules = visited_rules.saturating_add(rules.len());
                     if visited_rules > MAX_PACKET_FILTER_RULES {
@@ -594,7 +596,11 @@ where
         }
     }
 
-    deserializer.deserialize_option(FilterMapVisitor(core::marker::PhantomData))
+    let budget = ts_packetfilter::wire::WireFilterBudget::new();
+    deserializer.deserialize_option(FilterMapVisitor {
+        budget: &budget,
+        _marker: core::marker::PhantomData,
+    })
 }
 
 /// Bounded `Vec` (`null` -> empty) for per-`Node` slices (`Addresses`, `Endpoints`, etc.).
