@@ -358,3 +358,55 @@ impl Message<Logout> for ControlRunner {
         self.logout(ctx)
     }
 }
+
+/// Re-advertise this node's routable IP prefixes (`Hostinfo.RoutableIPs`) to control — the wire
+/// half of a runtime [`Runtime::set_advertise_routes`](crate::Runtime::set_advertise_routes). Sent
+/// as a direct `ask` from the runtime (not over the bus), so the route change reaches the live
+/// map-poll client. `routes` is the final advertised set the caller wants control to grant.
+#[derive(Debug)]
+pub struct SetAdvertiseRoutes {
+    /// The prefixes to advertise to control (already filtered to the final set).
+    pub routes: Vec<ipnet::IpNet>,
+}
+
+impl Message<SetAdvertiseRoutes> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetAdvertiseRoutes, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(n_routes = msg.routes.len(), "advertising routes to control");
+        self.client.set_routable_ips(msg.routes).await;
+    }
+}
+
+/// Update this node's `Hostinfo.Hostname` at control — the wire half of a runtime
+/// [`Runtime::set_hostname`](crate::Runtime::set_hostname). A direct `ask` from the runtime, so the
+/// change reaches the live map-poll client.
+#[derive(Debug)]
+pub struct SetHostname {
+    /// The new hostname to report to control.
+    pub hostname: String,
+}
+
+impl Message<SetHostname> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetHostname, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!("updating hostname at control");
+        self.client.set_hostname(msg.hostname).await;
+    }
+}
+
+/// Update `Hostinfo.PeerRelay` at control mid-session (`keel set --relay-server-port`).
+#[derive(Debug)]
+pub struct SetPeerRelay {
+    pub enabled: bool,
+}
+
+impl Message<SetPeerRelay> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetPeerRelay, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(enabled = msg.enabled, "updating peer_relay at control");
+        self.client.set_peer_relay(msg.enabled).await;
+    }
+}
