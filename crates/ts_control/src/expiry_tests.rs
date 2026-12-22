@@ -2066,3 +2066,41 @@ fn post_0758be6_wire_expiry_normalizes_existing_pristine_and_clears_local_latch(
     assert!(resan.peer.expired);
     assert_eq!(resan.peer.node_key, broken);
 }
+
+#[test]
+fn post_v093_wire_expired_broken_key_stays_latched_after_peer_removal() {
+    use super::canonical_broken;
+
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-07-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut em = ExpiryManager::new();
+    let valid_k = ts_keys::NodePrivateKey::random().public_key();
+    let mut wp = peer("wire-broken", 71, Some(t0 - TimeDelta::minutes(5)));
+    wp.node_key = valid_k;
+    wp.expired = true;
+    let first = em
+        .flag_expired_peer(&wp, t0)
+        .expect("wire-expired peer must be sanitized");
+    let broken = canonical_broken(valid_k);
+    assert_eq!(first.peer.node_key, broken);
+
+    // Removing the peer clears its pristine memo but must not clear key tombstones.
+    let mut extra = peer("wire-broken", 71, Some(t0 + TimeDelta::hours(24)));
+    extra.node_key = valid_k;
+    extra.expired = false;
+    drop(em.flag_expired_peer(&extra, t0));
+    let sid = extra.stable_id.clone();
+    em.remove_peer(&sid);
+
+    // Re-add the peer already carrying the sanitized broken key, unflagged and with a future
+    // expiry. The wire branch must still recognize the broken-key tombstone and re-expire it.
+    let mut resurrect = peer("wire-broken", 71, Some(t0 + TimeDelta::hours(48)));
+    resurrect.node_key = broken;
+    resurrect.expired = false;
+    let caught = em
+        .flag_expired_peer(&resurrect, t0)
+        .expect("broken wire key must remain latched after remove_peer");
+    assert!(caught.peer.expired);
+    assert_eq!(caught.peer.node_key, broken);
+}

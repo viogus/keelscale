@@ -359,11 +359,12 @@ impl RelayPath {
     ) -> Option<(SocketAddr, Duration)> {
         let (to, sent) = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
-        match self.confirmed {
+        match self.confirmed.filter(|c| c.trust_until > now) {
             // A pong from a *different*, no-faster address of the same endpoint is a rival: it
             // neither takes over nor refreshes the address currently in use. (The direct path
             // holds the same rule — a rival pong must not extend the trust of the held best, or a
-            // dead best would be kept alive by a live rival.)
+            // dead best would be kept alive by a live rival.) An expired incumbent is ignored so
+            // it cannot block a slower rival from taking over after trust lapses.
             Some(c) if c.addr != to && latency >= c.latency => {}
             // Otherwise this address becomes (or stays) the one in use: the first to answer, a
             // faster rival, or the same address re-confirming and refreshing its trust.
@@ -1314,12 +1315,19 @@ impl RelayPaths {
                 {
                     continue;
                 }
-                if let Some(addr) = path.confirmed.map(|c| c.addr).or(path.answered_addr) {
+                let live_confirmed = path.confirmed.filter(|c| c.trust_until > now);
+                let addr = live_confirmed
+                    .map(|c| c.addr)
+                    .or(path.answered_addr)
+                    .or_else(|| path.confirmed.map(|c| c.addr));
+                if let Some(addr) = addr {
                     out.push((
                         *peer,
                         path.endpoint.server_disco,
                         addr,
                         path.endpoint.vni,
+                        // Keep "confirmed slot" for the caller's idle gating; a lapsed slot still
+                        // has a confirmed record for that purpose even though its trust is stale.
                         path.confirmed.is_some(),
                     ));
                 }
@@ -1475,6 +1483,73 @@ mod tests {
             Some((b, Duration::from_millis(10)))
         );
         assert_eq!(path.usable(later + Duration::from_millis(10)), Some((b, 7)));
+    }
+
+    #[test]
+    fn post_v093_expired_confirmed_addr_does_not_block_rival_or_new_target() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let a: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let b: SocketAddr = "192.0.2.11:41641".parse().unwrap();
+        assert!(path.note_ping_sent([1u8; 12], a, now));
+        assert!(
+            path.note_pong([1u8; 12], now + Duration::from_millis(100))
+                .is_some()
+        );
+        let expired = now + Duration::from_millis(100) + TRUST_DURATION + Duration::from_millis(1);
+        assert_eq!(path.usable(expired), None);
+        assert!(path.wants_ping(expired, Duration::from_secs(1)));
+
+        // An expired incumbent must not suppress a slower rival pong: once `a`'s trust lapsed,
+        // `b` is the only live answer and must be confirmed.
+        assert!(path.note_ping_sent([2u8; 12], b, expired));
+        assert!(
+            path.note_pong([2u8; 12], expired + Duration::from_millis(300))
+                .is_some()
+        );
+        assert_eq!(
+            path.usable(expired + Duration::from_millis(300)),
+            Some((b, 7))
+        );
+
+        // `wanting_ping` must prefer a fresh answered target over an expired confirmed one, and
+        // report it as unconfirmed so the bind answer is re-emitted; if no answered target exists
+        // it still wakes the lapsed confirmed address so the path can refresh.
+        let mut paths = RelayPaths::default();
+        let peer = key(2);
+        let t0 = now + TRUST_DURATION + Duration::from_secs(10);
+        assert!(paths.insert_at(peer, endpoint(1, 7, "192.0.2.10:41641"), 1, t0));
+        {
+            let slot = paths.get_by_vni_mut(&peer, 7).unwrap();
+            slot.confirmed = Some(ConfirmedRelay {
+                addr: a,
+                latency: Duration::from_millis(100),
+                trust_until: t0 - Duration::from_secs(1),
+            });
+            slot.answered_addr = Some(b);
+        }
+        let wake: Vec<_> = paths
+            .wanting_ping(t0, Duration::from_secs(1))
+            .into_iter()
+            .filter(|(p, _, _, _, _)| *p == peer)
+            .collect();
+        assert!(
+            wake.iter().any(|(_, _, addr, _, _)| *addr == b),
+            "wanting_ping must target answered_addr after confirmed trust lapses: {wake:?}"
+        );
+        {
+            let slot = paths.get_by_vni_mut(&peer, 7).unwrap();
+            slot.answered_addr = None;
+        }
+        let wake: Vec<_> = paths
+            .wanting_ping(t0, Duration::from_secs(1))
+            .into_iter()
+            .filter(|(p, _, _, _, _)| *p == peer)
+            .collect();
+        assert!(
+            wake.iter().any(|(_, _, addr, _, _)| *addr == a),
+            "wanting_ping must still wake a lapsed confirmed address: {wake:?}"
+        );
     }
 
     #[test]

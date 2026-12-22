@@ -1583,12 +1583,9 @@ impl ExpiryManager {
         } else {
             None
         };
-        let key_wire_latched = if is_wire_node {
-            peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid))
-        } else {
-            (is_already_broken && self.wire_expired_broken.contains(&peer.node_key))
-                || peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid))
-        };
+        let key_wire_latched = (is_already_broken
+            && self.wire_expired_broken.contains(&peer.node_key))
+            || peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid));
         let usable_now = self.usable_control_now(local_now);
         let Some(control_now) = usable_now else {
             if key_wire_latched {

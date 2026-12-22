@@ -3525,12 +3525,11 @@ async fn a_losing_rival_pong_leaves_the_confirmed_attribution_alone() {
 /// A relayed pong whose transaction id matches is a *solicited* pong, and must be counted as
 /// one even when the endpoint it belongs to holds no trusted address.
 ///
-/// `note_pong` decides a rival on latency alone: if the incumbent's trust has already lapsed
-/// and a slower rival answers, the incumbent is kept, so `usable` still reports `None`. The
-/// pong is nonetheless the answer to a ping we sent. Deriving "solicited" from `usable`
-/// instead of from the match dropped that event out of `disco_pong_recv_solicited` — and out
-/// of the trace — which is precisely the case an operator debugging a relay path that will
-/// not come back needs to see: pongs are arriving and matching, they are just not winning.
+/// The pong is the answer to a ping we sent. Deriving "solicited" from `usable` instead of
+/// from the match dropped that event out of `disco_pong_recv_solicited` — and out of the
+/// trace — which is precisely the case an operator debugging a relay path that will not come
+/// back needs to see: pongs are arriving and matching. Here the incumbent's trust has already
+/// lapsed, so the slower rival is the only live answer and must take the path over.
 #[tokio::test]
 async fn a_matched_relayed_pong_is_counted_when_no_address_is_trusted() {
     // The counter is process-global, so serialize with the other counter tests and read it
@@ -3586,13 +3585,13 @@ async fn a_matched_relayed_pong_is_counted_when_no_address_is_trusted() {
     );
     assert_eq!(
         a.relay_path(&peer),
-        None,
-        "a slower rival still does not take the path over"
+        Some((rival, fx.vni)),
+        "an expired incumbent must not block a slower rival from taking over"
     );
     assert_eq!(
         lock(&a.relay_paths).peer_for_addr(rival_src, fx.vni),
-        None,
-        "the source of a losing pong carries no data and must not be attributed"
+        Some(peer),
+        "the winning pong attributes its observed source for inbound relayed data"
     );
 }
 
@@ -9058,8 +9057,32 @@ async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor
     let end = forged.len() - 1;
     forged[end] ^= 0xff;
     let src_a: IpAddr = "198.51.100.20".parse().unwrap();
+    let src_slot = sock.disco_src_slot(src_a);
+    let src_before = sock.udp_pre_aead_src_buckets.lock().unwrap()[src_slot];
+    let global_before = sock.udp_pre_aead_disco_bucket.lock().unwrap().0;
     assert!(sock.open_udp_disco_prechecked(&mut forged, src_a).is_none());
+    for _ in 0..50 {
+        assert!(
+            sock.open_udp_disco_prechecked(&mut forged.clone(), src_a)
+                .is_none()
+        );
+    }
+    // Invalid-AEAD frames must not charge any shared/source disco bucket: only authenticated
+    // frames reach the post-AEAD charge (post-44e71b3 audit M13).
+    assert_eq!(
+        sock.udp_pre_aead_src_buckets.lock().unwrap()[src_slot],
+        src_before,
+        "forged pre-AEAD frames must not charge the source disco bucket"
+    );
+    assert_eq!(
+        sock.udp_pre_aead_disco_bucket.lock().unwrap().0,
+        global_before,
+        "forged pre-AEAD frames must not drain the global disco bucket"
+    );
     assert!(!sock.disco_boxes.lock().unwrap().contains_key(&peer_pub));
+    // A valid frame from the same source still authenticates and is not starved by the flood.
+    let mut valid = disco::seal_ping(&peer_sk, peer_node, &our_pub, [0x13; 12]).unwrap();
+    assert!(sock.open_udp_disco_prechecked(&mut valid, src_a).is_some());
 
     // Inactive disco key in `paths` is still accepted by `open_derp_disco_cached` even when
     // `member_verifier` rejects unknown keys.

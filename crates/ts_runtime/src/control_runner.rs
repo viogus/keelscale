@@ -1283,6 +1283,8 @@ pub(crate) fn reauth_cooldown_retry_step(
     }
 }
 
+mod reauth_gate;
+
 /// Apply Go's sticky `PopBrowserURL` semantics to the consent-URL `watch` cell.
 ///
 /// Control sends `MapResponse.PopBrowserURL` empty on nearly every netmap update, so the cell is
@@ -1886,8 +1888,12 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                                 })
                         })
                         && untrusted_latch_recovery_state_allowed(&self.params.state_tx.borrow());
-                    if (!in_reauth_or_expired || retry_ready || untrusted_latch_recoverable)
-                        && let Some(node) = cached
+                    if reauth_gate::cached_self_reeval_allowed(
+                        in_reauth_or_expired,
+                        retry_ready,
+                        untrusted_latch_recoverable,
+                        self.pending_auth_url_reauth,
+                    ) && let Some(node) = cached
                         && (control_time_changed
                             || node.node_key_expiry.is_some()
                             || self.local_expired_self.is_some()

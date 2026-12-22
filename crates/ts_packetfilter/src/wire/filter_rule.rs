@@ -828,6 +828,34 @@ mod test {
     }
 
     #[test]
+    fn post_v093_rules_budget_counts_each_rule_once_and_shared_limit_is_32768() {
+        use crate::wire::{MAX_WIRE_FILTER_RULES, WireFilterBudget};
+        use alloc::string::ToString;
+        use serde::de::DeserializeSeed;
+
+        let rule = r#"{"SrcIPs":[]}"#;
+        let json = alloc::format!("[{}]", alloc::vec![rule; MAX_WIRE_FILTER_RULES].join(","));
+        let budget = WireFilterBudget::new();
+        let mut de = serde_json::Deserializer::from_str(&json);
+        let parsed = budget
+            .ruleset_seed()
+            .deserialize(&mut de)
+            .expect("exactly MAX_WIRE_FILTER_RULES rules must fit the shared rules budget")
+            .expect("ruleset");
+        assert_eq!(parsed.len(), MAX_WIRE_FILTER_RULES);
+        assert!(budget.overflow_message().is_none());
+
+        // The same shared budget is now exhausted: even one more rule must abort.
+        let mut over_de = serde_json::Deserializer::from_str(r#"[{"SrcIPs":[]}]"#);
+        let err = budget
+            .ruleset_seed()
+            .deserialize(&mut over_de)
+            .expect_err("rule beyond MAX_WIRE_FILTER_RULES must fail");
+        assert!(err.to_string().contains("rules"), "{err}");
+        assert!(budget.overflow_message().is_some());
+    }
+
+    #[test]
     fn post_644bda6_wire_filter_budget_aborts_across_rules_and_cap_entries() {
         use alloc::string::ToString;
         use serde::de::DeserializeSeed;

@@ -35,6 +35,7 @@ STANDBY_INTL_HOST=""
 STANDBY_INTL_IP=""
 FAILBACK_TMPD=""
 FAILBACK_STOPPED_SRC=""
+FAILBACK_STARTED_PRIMARY=""
 DERP_SYNC_TMPD=""
 
 load_fleet_env() {
@@ -47,8 +48,8 @@ load_fleet_env() {
     *)   fe_path="./$FLEET_ENV" ;;
   esac
   if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$fe_path" ] || [ -L "$fe_path" ]; then
-    if [ -L "$fe_path" ] && [ ! -e "$fe_path" ]; then
-      echo "ERROR: Broken fleet.env symlink: ${FLEET_ENV}" >&2
+    if [ -L "$fe_path" ]; then
+      echo "ERROR: Fleet inventory must not be a symlink: ${FLEET_ENV}" >&2
       exit 2
     fi
     if [ ! -f "$fe_path" ]; then
@@ -62,7 +63,10 @@ load_fleet_env() {
     fe_mode=$(ls -ldL "$fe_path" 2>/dev/null | awk '{print $1}' || true)
     case "$fe_mode" in
       ""|????------*) ;;
-      *) warn "Fleet inventory '${FLEET_ENV}' has permissive mode (${fe_mode}); run: chmod 0600 '${FLEET_ENV}'" ;;
+      *)
+        echo "ERROR: Fleet inventory '${FLEET_ENV}' has permissive mode (${fe_mode}); run: chmod 0600 '${FLEET_ENV}'" >&2
+        exit 2
+        ;;
     esac
     # shellcheck disable=SC1090
     . "$fe_path"
@@ -240,15 +244,32 @@ require_fleet_env() {
 }
 
 cleanup_failover() {
-  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" derp_tmpd="$DERP_SYNC_TMPD"
+  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
   FAILBACK_TMPD=""
   FAILBACK_STOPPED_SRC=""
+  FAILBACK_STARTED_PRIMARY=""
   DERP_SYNC_TMPD=""
   if [ -n "$tmpd" ]; then
     rm -rf "$tmpd"
   fi
   if [ -n "$derp_tmpd" ]; then
     rm -rf "$derp_tmpd"
+  fi
+  if [ -n "$started" ]; then
+    # Failback aborted after replacing/starting the primary DB but before DNS cutover:
+    # stop the promoted primary before restarting the still-active source standby.
+    warn "failback aborted before DNS switch; stopping headscale on $started..."
+    if is_systemd_host "$started"; then
+      if is_sudo_host "$started"; then
+        ssh_run_n "$started" 'sudo -n systemctl stop headscale' 2>/dev/null || true
+      else
+        ssh_run_n "$started" 'systemctl stop headscale' 2>/dev/null || true
+      fi
+    elif is_sudo_host "$started"; then
+      ssh_run_n "$started" 'sudo -n rc-service headscale stop' 2>/dev/null || true
+    else
+      ssh_run_n "$started" 'rc-service headscale stop' 2>/dev/null || true
+    fi
   fi
   if [ -n "$stopped" ]; then
     warn "failback interrupted before DNS switch; restarting headscale on $stopped..."
@@ -489,7 +510,7 @@ poll_dns_1111() {
     sleep 1
   done
   warn "DNS @1.1.1.1 returned '${got:-empty}' after 15s (expected $want; TTL=300 may still be expiring in upstream caches)"
-  return 0
+  return 1
 }
 
 cmd_status() {
@@ -600,12 +621,13 @@ cmd_failover() {
     return 0
   fi
 
-  log "Pausing $PRIMARY_HOST standby sync (best-effort)..."
+  log "Pausing $PRIMARY_HOST standby sync (fail-closed: require SYNC_PAUSED to be created)..."
   if ssh_run_n "$PRIMARY_HOST" 'true' 2>/dev/null; then
-    run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED && if [ -f /etc/crontabs/root ]; then sed -i "/^[[:space:]]*[^#].*headscale-sync-standby/s/^/# PAUSED_BY_FAILOVER # /" /etc/crontabs/root; fi'
+    run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED && if [ -f /etc/crontabs/root ]; then sed -i "/^[[:space:]]*[^#].*headscale-sync-standby/s/^/# PAUSED_BY_FAILOVER # /" /etc/crontabs/root; fi' \
+      || die "Failed to create /etc/headscale/SYNC_PAUSED on $PRIMARY_HOST; refusing failover"
     log "  $PRIMARY_HOST SYNC_PAUSED + cron guard enabled"
   else
-    warn "$PRIMARY_HOST unreachable; proceeding with DNS failover (remember to create SYNC_PAUSED before bringing $PRIMARY_HOST back!)"
+    die "$PRIMARY_HOST unreachable; cannot confirm SYNC_PAUSED. Pause standby sync manually and retry failover."
   fi
 
   local other_standby="$STANDBY_INTL_HOST"
@@ -614,15 +636,20 @@ cmd_failover() {
   run_root "$target" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY'
   run_root "$other_standby" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null || true
 
+  if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
+    log "Syncing DERP authorized node keys from $target before DNS cutover..."
+    sync_derp_keys_impl "$target" 0 \
+      || die "DERP key sync from $target failed; refusing failover (DNS unchanged)"
+  fi
+
   log "Updating Cloudflare A record $DOMAIN -> $target_ip..."
   local cf_upd
   cf_upd=$(cf_api_with_fallback "$target" update "$target_ip") || die "Cloudflare DNS update failed"
   log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
 
   flush_router_dnsmasq
-  poll_dns_1111 "$target_ip"
-  if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
-    sync_derp_keys_impl "$target" 0 || warn "DERP key sync from $target reported errors; retry with '$0 sync-derp-keys --from $target'"
+  if ! poll_dns_1111 "$target_ip"; then
+    die "Failover DNS change to $target ($target_ip) not confirmed via @1.1.1.1; investigate propagation/status"
   fi
   log "Failover to $target ($target_ip) complete."
 }
@@ -677,6 +704,18 @@ cmd_failback() {
   [ "$nodes_cnt" -ge "$FLEET_MIN_NODES_ONLINE" ] 2>/dev/null || die "Source $src node count too low: $nodes_cnt"
 
   cf_now=$(cf_api_with_fallback "$PRIMARY_HOST" read "") || die "Cloudflare API read check failed"
+  local cf_active_ip="" _cf_line
+  while IFS= read -r _cf_line; do
+    case "$_cf_line" in
+      content=*) cf_active_ip="${_cf_line#content=}" ;;
+    esac
+  done <<EOF
+$cf_now
+EOF
+  local src_ip
+  src_ip=$(host_ip "$src")
+  [ "$cf_active_ip" = "$src_ip" ] \
+    || die "Refusing failback: Cloudflare active A record is '${cf_active_ip:-unknown}', not $src ($src_ip); this would split-brain the control plane"
   log "  pre-flight OK ($src nodes=$nodes_cnt db=$db_ok, $PRIMARY_HOST certs/key OK, cf=[$(printf '%s' "$cf_now" | tr '\n' ' ')])"
 
   if [ "$dry_run" = "1" ]; then
@@ -959,6 +998,7 @@ cmd_failback() {
     $primary_start_cmd
   "
 
+  FAILBACK_STARTED_PRIMARY="$PRIMARY_HOST"
   local health_primary health_cn _hi=0
   health_primary=""
   while [ "$_hi" -lt 15 ]; do
@@ -988,10 +1028,13 @@ cmd_failback() {
   local cf_upd
   cf_upd=$(cf_api_with_fallback "$PRIMARY_HOST" update "$PRIMARY_IP") || die "Cloudflare DNS failback update failed"
   FAILBACK_STOPPED_SRC=""
+  FAILBACK_STARTED_PRIMARY=""
   log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
 
   flush_router_dnsmasq
-  poll_dns_1111 "$PRIMARY_IP"
+  if ! poll_dns_1111 "$PRIMARY_IP"; then
+    die "Failback DNS change to $PRIMARY_HOST ($PRIMARY_IP) not confirmed via @1.1.1.1; investigate propagation/status"
+  fi
 
   log "Clearing PROMOTED_PRIMARY flags on standbys, restarting $src headscale, and re-enabling $PRIMARY_HOST standby sync..."
   run_root "$STANDBY_CN_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || true

@@ -2401,6 +2401,7 @@ mod post_644bda6_control_runner_regression_tests {
     use tokio::sync::watch;
     use ts_control::{PeerChange, PeerUpdate, StateUpdate};
 
+    use super::super::reauth_gate::cached_self_reeval_allowed;
     use super::super::{
         AuthUrlAction, ExpiryAction, MAX_REAUTH_ATTEMPTS, ReauthState, aborted_reauth_bridges_url,
         apply_reauth_step_to_state, auth_url_action, can_auto_reauth_state,
@@ -2490,6 +2491,16 @@ mod post_644bda6_control_runner_regression_tests {
             .is_none()
         );
         assert!(reauth_cooldown_retry_step(&DeviceState::Reauthenticating, 0).is_none());
+
+        // Pending cooldown ownership suppresses cached-self re-evaluation even when the state is
+        // Expired and the retry window elapsed (StreamMessage::Next must not resurrect Running).
+        assert!(!cached_self_reeval_allowed(true, true, false, true));
+        assert!(!cached_self_reeval_allowed(true, false, true, true));
+        assert!(!cached_self_reeval_allowed(false, false, false, true));
+        assert!(cached_self_reeval_allowed(true, true, false, false));
+        assert!(!cached_self_reeval_allowed(true, false, false, false));
+        assert!(cached_self_reeval_allowed(true, false, true, false));
+        assert!(cached_self_reeval_allowed(false, false, false, false));
     }
 
     #[test]

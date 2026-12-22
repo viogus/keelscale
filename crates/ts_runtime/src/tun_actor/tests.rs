@@ -3217,12 +3217,12 @@ fn post_644bda6_tun_peerapi_syn_only_flow_table_and_absorb() {
         table.classify(&syn_wrong_dst, &allowed, Some(self_v6), 50000, now),
         PeerApiDatapathAction::Pass
     );
-    // Wrong port pure SYN to a self address: an ephemeral-range port with no tracked outbound
-    // flow drops fail-closed ([3B-3]).
+    // Wrong port pure SYN to a self address: an untracked high port must pass so inbound
+    // services stay reachable on non-Linux/macOS hosts; the host kernel rejects closed ports.
     let syn_wrong_port = mk_tcp(peer_v4, 40001, self_v4, 50001, 0x02, 6, 0);
     assert_eq!(
         table.classify(&syn_wrong_port, &allowed, Some(self_v6), 50000, now),
-        PeerApiDatapathAction::Drop
+        PeerApiDatapathAction::Pass
     );
     // Idle flow eviction: after the idle window the same non-SYN segment passes.
     let later = now + std::time::Duration::from_secs(121);
@@ -3528,13 +3528,13 @@ fn post_644bda6_outbound_ephemeral_port_protection() {
         table.classify(&spoof, &allowed, None, 50000, now),
         PeerApiDatapathAction::Drop
     );
-    // A pure SYN to an untracked ephemeral local port misses the outbound table and drops
-    // fail-closed ([3B-3]); a non-SYN segment to an untracked port passes (late replies after
-    // table expiry must not wedge host traffic).
-    let stale_syn = mk_tcp(peer_v4, 40000, self_v4, 25000, 0x02, 4);
+    // A pure SYN to an untracked ephemeral local port passes through to the host stack so
+    // inbound services on non-Linux/macOS targets remain reachable; a non-SYN segment to an
+    // untracked port also passes (late replies after table expiry must not wedge host traffic).
+    let untracked_syn = mk_tcp(peer_v4, 40000, self_v4, 25000, 0x02, 4);
     assert_eq!(
-        table.classify(&stale_syn, &allowed, None, 50000, now),
-        PeerApiDatapathAction::Drop
+        table.classify(&untracked_syn, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
     );
     let late_reply = mk_tcp(peer_v4, 40000, self_v4, 25000, 0x10, 5);
     assert_eq!(

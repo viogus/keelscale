@@ -195,9 +195,6 @@ impl MagicSock {
             }
             return;
         }
-        if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, tier) {
-            return;
-        }
         let msg = match self.open_inbound_udp_disco_box(claimed_sender, from.ip(), tier, frame) {
             Ok(msg) => msg,
             Err(e) => {
@@ -206,6 +203,11 @@ impl MagicSock {
             }
         };
         if self.has_seen_disco_nonce(claimed_sender, rx_nonce) {
+            return;
+        }
+        // Charge authenticated relayed disco frames only after AEAD + nonce replay checks so
+        // forged frames targeting a VNI/sender cannot drain its/global buckets.
+        if !self.try_take_udp_pre_aead_disco_token(from.ip(), claimed_sender, tier) {
             return;
         }
         // Charge `try_take_udp_disco_token_for` and commit `record_disco_nonce` strictly AFTER

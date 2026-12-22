@@ -147,8 +147,8 @@ case "$FLEET_ENV" in
   *)   _fe_path="./$FLEET_ENV" ;;
 esac
 if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; then
-  if [ -L "$_fe_path" ] && [ ! -e "$_fe_path" ]; then
-    echo "ERROR: Broken fleet.env symlink: ${FLEET_ENV}" >&2
+  if [ -L "$_fe_path" ]; then
+    echo "ERROR: Fleet inventory must not be a symlink: ${FLEET_ENV}" >&2
     exit 2
   fi
   if [ ! -f "$_fe_path" ]; then
@@ -162,7 +162,10 @@ if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; 
   _fe_mode=$(ls -ldL "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
   case "$_fe_mode" in
     ""|????------*) ;;
-    *) warn "Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" ;;
+    *)
+      echo "ERROR: Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" >&2
+      exit 2
+      ;;
   esac
   # shellcheck disable=SC1090
   . "$_fe_path"
@@ -1201,7 +1204,9 @@ deploy_one() {
   restart_cmd=$(restart_service_cmd "$init_sys")
   if [ "$init_sys" = "systemd" ]; then
     reload_cmd="systemctl daemon-reload"
-    rb_reload="systemctl daemon-reload || true"
+    rb_reload="systemctl daemon-reload"
+  else
+    rb_reload="true"
   fi
 
   if [ "$use_apk" = "1" ]; then
@@ -1444,10 +1449,12 @@ deploy_one() {
     RB=/var/run/keelscale-rollback
     rm -rf \"\$RB\"
     mkdir -m 0700 \"\$RB\"
-    if [ -f \"$init_dst\" ] && [ ! -L \"$init_dst\" ]; then cp -fp \"$init_dst\" \"\$RB/init\"; fi
-    if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\"; fi
+    if [ -f \"$init_dst\" ] && [ ! -L \"$init_dst\" ]; then cp -fp \"$init_dst\" \"\$RB/init\"; else : > \"\$RB/init.absent\"; fi
+    if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\"; else : > \"\$RB/switch.absent\"; fi
     if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then
       ln -f /usr/local/bin/keelscaled /usr/local/bin/keelscaled.prev 2>/dev/null || cp -fp /usr/local/bin/keelscaled /usr/local/bin/keelscaled.prev
+    else
+      : > \"\$RB/bin.absent\"
     fi
     TMP_BIN=\$(mktemp /usr/local/bin/.keelscaled.tmp.XXXXXX)
     cp -f /var/run/keelscale-deploy/keelscaled.new \"\$TMP_BIN\"
@@ -1523,24 +1530,98 @@ deploy_one() {
     exit 1
   " || up_rc=$?
 
+  local stop_cmd=""
+  case "$init_sys" in
+    systemd) stop_cmd="systemctl stop keelscaled" ;;
+    openrc) stop_cmd="rc-service keelscaled stop" ;;
+    procd) stop_cmd="/etc/init.d/keelscaled stop" ;;
+    *) die "Unknown init type: $init_sys" ;;
+  esac
+
   if [ "$up_rc" -ne 0 ]; then
-    warn "[$stage] $node: failed to reach Running within 30s; attempting automatic rollback to .prev..."
+    warn "[$stage] $node: failed to reach Running within 30s; attempting automatic rollback to previous state..."
+    local rollback_rc=0
     run_node_root_cmd "$node" "$use_sudo" "
       RB=/var/run/keelscale-rollback
+      TMP_INIT=\"\"
+      TMP_SW=\"\"
+      cleanup_rb() { [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
+      trap cleanup_rb EXIT
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
-        if [ -f /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
-          mv -f /usr/local/bin/keelscaled.prev /usr/local/bin/keelscaled
+        RESTORE_OK=1
+        HAVE_BIN=1
+        if [ -f \"\$RB/bin.absent\" ] && [ ! -L \"\$RB/bin.absent\" ]; then
+          HAVE_BIN=0
+          rm -f /usr/local/bin/keelscaled /usr/local/bin/keel /usr/local/bin/keelscaled.prev || RESTORE_OK=0
+        elif [ -f /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
+          mv -f /usr/local/bin/keelscaled.prev /usr/local/bin/keelscaled || RESTORE_OK=0
+          ln -sf keelscaled /usr/local/bin/keel || RESTORE_OK=0
+        else
+          RESTORE_OK=0
         fi
-        if [ -f \"\$RB/init\" ] && [ ! -L \"\$RB/init\" ] && [ ! -L \"$init_dst\" ] && [ ! -d \"$init_dst\" ]; then cp -fp \"\$RB/init\" \"$init_dst\"; fi
-        if [ -f \"\$RB/switch\" ] && [ ! -L \"\$RB/switch\" ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]; then cp -fp \"\$RB/switch\" /usr/local/sbin/keelscale-switch.sh; fi
-        rm -rf \"\$RB\"
-        $rb_reload
-        $restart_cmd || true
+        if [ -f \"\$RB/init\" ] && [ ! -L \"\$RB/init\" ] && [ ! -L \"$init_dst\" ] && [ ! -d \"$init_dst\" ]; then
+          TMP_INIT=\$(mktemp \"${init_dst}.tmp.XXXXXX\" 2>/dev/null || true)
+          if [ -n \"\$TMP_INIT\" ] && cp -fp \"\$RB/init\" \"\$TMP_INIT\" && chmod $init_mode \"\$TMP_INIT\" && mv -f \"\$TMP_INIT\" \"$init_dst\"; then
+            TMP_INIT=\"\"
+          else
+            [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; TMP_INIT=\"\"
+            RESTORE_OK=0
+          fi
+        elif [ -f \"\$RB/init.absent\" ] && [ ! -L \"\$RB/init.absent\" ] && [ ! -L \"$init_dst\" ] && [ ! -d \"$init_dst\" ]; then
+          rm -f \"$init_dst\" || RESTORE_OK=0
+        else
+          RESTORE_OK=0
+        fi
+        if [ -f \"\$RB/switch\" ] && [ ! -L \"\$RB/switch\" ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]; then
+          mkdir -p /usr/local/sbin
+          TMP_SW=\$(mktemp /usr/local/sbin/.keelscale-switch.rb.XXXXXX 2>/dev/null || true)
+          if [ -n \"\$TMP_SW\" ] && cp -fp \"\$RB/switch\" \"\$TMP_SW\" && chmod 0755 \"\$TMP_SW\" && mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh; then
+            TMP_SW=\"\"
+          else
+            [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; TMP_SW=\"\"
+            RESTORE_OK=0
+          fi
+        elif [ -f \"\$RB/switch.absent\" ] && [ ! -L \"\$RB/switch.absent\" ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]; then
+          rm -f /usr/local/sbin/keelscale-switch.sh || RESTORE_OK=0
+        else
+          RESTORE_OK=0
+        fi
+        if [ \"\$RESTORE_OK\" = \"1\" ]; then
+          $rb_reload || RESTORE_OK=0
+        fi
+        if [ \"\$RESTORE_OK\" = \"1\" ]; then
+          if [ \"\$HAVE_BIN\" = \"1\" ]; then
+            $restart_cmd || RESTORE_OK=0
+            if [ \"\$RESTORE_OK\" = \"1\" ]; then
+              i=0
+              while [ \"\$i\" -lt 20 ]; do
+                if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then break; fi
+                i=\$((i + 1))
+                if [ \"\$i\" -lt 20 ]; then sleep 1; fi
+              done
+              if [ \"\$i\" -ge 20 ] && ! /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
+                RESTORE_OK=0
+              fi
+            fi
+          else
+            $stop_cmd 2>/dev/null || true
+          fi
+        fi
+        if [ \"\$RESTORE_OK\" = \"1\" ]; then
+          rm -rf \"\$RB\"
+          exit 0
+        fi
+        echo \"ROLLBACK_INCOMPLETE\" >&2
+        exit 1
       else
         rm -rf \"\$RB\"
+        exit 0
       fi
-    " || true
-    die "[$stage] $node: deployment failed and stopped before continuing"
+    " || rollback_rc=$?
+    if [ "$rollback_rc" -ne 0 ]; then
+      die "[$stage] $node: deployment failed; automatic rollback FAILED (inspect /var/run/keelscale-rollback on node); stopping before continuing"
+    fi
+    die "[$stage] $node: deployment failed; previous state restored (stopped before continuing)"
   fi
   printf '  [%-7s] %-7s: UPDATED OK (%s, Running)\n' "$stage" "$node" "$want_short"
 }

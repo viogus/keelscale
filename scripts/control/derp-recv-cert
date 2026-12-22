@@ -575,15 +575,28 @@ for _cb in "$STAGE_DIR"/certblocks/*.pem; do
         exit 1
     }
 done
-openssl x509 -checkend 0 -noout -in "$NORM_CRT" >/dev/null 2>&1 || {
-    echo "Certificate failed X.509 validation or is already expired" >&2
+openssl x509 -checkend 0 -noout -in "$STAGE_DIR/certblocks/001.pem" >/dev/null 2>&1 || {
+    echo "Leaf certificate failed X.509 validation or is already expired" >&2
     exit 1
 }
 
 CANON_CRT="$STAGE_DIR/fullchain.canon.pem"
 CANON_KEY="$STAGE_DIR/privkey.canon.pem"
-openssl x509 -in "$NORM_CRT" -outform PEM -out "$CANON_CRT" >/dev/null 2>&1 || {
-    echo "Certificate canonicalization failed" >&2
+# Canonicalize every certificate block, not just the first: `openssl x509 -in` reads only the
+# leaf and would silently truncate a fullchain (e.g. Let's Encrypt leaf + intermediate),
+# breaking TLS clients. Preserve chain order (leaf first).
+: > "$CANON_CRT"
+for _cb in "$STAGE_DIR"/certblocks/*.pem; do
+    [ -f "$_cb" ] || continue
+    openssl x509 -in "$_cb" -outform PEM >> "$CANON_CRT" 2>/dev/null || {
+        echo "Certificate chain canonicalization failed" >&2
+        exit 1
+    }
+done
+_orig_blocks=$(find "$STAGE_DIR/certblocks" -type f -name '*.pem' | wc -l | tr -d ' ')
+_canon_blocks=$(grep -c '^-----BEGIN CERTIFICATE-----$' "$CANON_CRT" 2>/dev/null || true)
+[ -n "$_orig_blocks" ] && [ "$_canon_blocks" = "$_orig_blocks" ] || {
+    echo "Canonical fullchain lost certificate blocks" >&2
     exit 1
 }
 openssl pkey -in "$NORM_KEY" -outform PEM -out "$CANON_KEY" >/dev/null 2>&1 || {

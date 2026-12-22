@@ -1340,16 +1340,17 @@ impl PeerApiDatapathTable {
 
     /// Inbound TCP to a local port other than the PeerAPI port. Local ports in the ephemeral
     /// range are protected by the outbound five-tuple table: a segment matching a tracked
-    /// outbound flow passes; a pure SYN that misses the table (spoofed, stale, or a scan) is
-    /// dropped fail-closed, as is any segment from the wrong source targeting a local port a
-    /// tracked outbound flow currently uses ([3B-3], [RT3-4]).
+    /// outbound flow passes; a segment from the wrong source targeting a local port a tracked
+    /// outbound flow currently uses is dropped. Untracked ports pass so inbound services on
+    /// non-Linux/macOS hosts (where the datapath owns all local-port traffic) are not denied;
+    /// the kernel rejects unsolicited SYNs to closed host ports itself.
     fn classify_local_port(
         &self,
         src: Ipv4Addr,
         src_port: u16,
         dst: Ipv4Addr,
         dst_port: u16,
-        flags: u8,
+        _flags: u8,
         now: std::time::Instant,
     ) -> PeerApiDatapathAction {
         if dst_port < PEERAPI_EPHEMERAL_PORT_MIN {
@@ -1381,10 +1382,10 @@ impl PeerApiDatapathTable {
             // spoofed segment targeting it ([3B-3]).
             return PeerApiDatapathAction::Drop;
         }
-        if (flags & 0x17) == 0x02 {
-            // Untracked pure SYN to an ephemeral local port: fail-closed miss drop ([3B-3]).
-            return PeerApiDatapathAction::Drop;
-        }
+        // Untracked local port: pass through to the host stack. This datapath is only installed
+        // on non-Linux/macOS targets, where `classify_local_port` handles every inbound segment
+        // aimed at the TUN address; dropping untracked SYNs would block inbound services on
+        // high ports. Tracked outbound-port hijacks remain dropped above.
         PeerApiDatapathAction::Pass
     }
 

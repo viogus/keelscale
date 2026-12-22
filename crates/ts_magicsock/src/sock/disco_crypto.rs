@@ -405,6 +405,9 @@ impl MagicSock {
         eff >= min_mt
     }
 
+    /// Charge the UDP/Geneve disco buckets for an **authenticated** sender/source (called strictly
+    /// after AEAD + nonce-replay verification). The legacy `pre_aead` name is retained for the
+    /// bucket families' existing tests.
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,
         from_ip: IpAddr,
@@ -697,10 +700,10 @@ impl MagicSock {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
             return None;
         }
-        if !self.try_take_udp_pre_aead_disco_token(from_ip, claimed_sender, tier) {
-            return None;
-        }
-        // Always defer `disco_boxes` promotion until strictly AFTER AEAD verifies (`post-44e71b3`).
+        // Always defer `disco_boxes` promotion and bucket charges until strictly AFTER AEAD
+        // verifies (`post-44e71b3`); charging the shared pre-AEAD tiers before authentication let
+        // forged frames drain a victim's/global bucket. Charge the authenticated sender/source
+        // after the nonce replay check so replays do not spend tokens either.
         let msg = match self.open_inbound_udp_disco_box(claimed_sender, from_ip, tier, datagram) {
             Ok(msg) => msg,
             Err(e) => {
@@ -709,6 +712,9 @@ impl MagicSock {
             }
         };
         if self.has_seen_disco_nonce(claimed_sender, rx_nonce) {
+            return None;
+        }
+        if !self.try_take_udp_pre_aead_disco_token(from_ip, claimed_sender, tier) {
             return None;
         }
         Some((msg, rx_nonce))

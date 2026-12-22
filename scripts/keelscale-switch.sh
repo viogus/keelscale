@@ -453,19 +453,19 @@ stop_keel_service() {
   case "$PLATFORM" in
     systemd)
       systemctl disable --now keelscaled.service 2>/dev/null || true
-      wait_proc_gone keelscaled "$IFACE"
       ;;
     openrc)
       rc-service keelscaled stop 2>/dev/null || true
       rc-update del keelscaled default 2>/dev/null || true
-      wait_proc_gone keelscaled "$IFACE"
       ;;
     procd)
       /etc/init.d/keelscaled stop 2>/dev/null || true
       /etc/init.d/keelscaled disable 2>/dev/null || true
-      wait_proc_gone keelscaled "$IFACE"
       ;;
   esac
+  # `set -e` is active: propagate failure explicitly so callers can run rollback instead of
+  # aborting the script mid-way (previously wait_proc_gone exited before cleanup/start_go).
+  wait_proc_gone keelscaled "$IFACE" || return 1
 }
 
 PLATFORM=$(detect_platform)
@@ -508,10 +508,17 @@ case "$ACTION" in
     case "$PLATFORM" in
       systemd)
         systemctl disable --now tailscaled.service 2>/dev/null || true
-        wait_proc_gone tailscaled "$IFACE"
+        if ! wait_proc_gone tailscaled "$IFACE"; then
+          echo "tailscaled did not stop; restarting it and aborting switch" >&2
+          start_go_service || true
+          exit 1
+        fi
         if ! systemctl enable --now keelscaled.service || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
-          stop_keel_service
+          if ! stop_keel_service; then
+            echo "Refusing auto-rollback start of $GO_SERVICE because keelscaled did not stop" >&2
+            exit 1
+          fi
           if cleanup_keel_net "$IFACE" 1; then
             start_go_service || true
           else
@@ -523,10 +530,17 @@ case "$ACTION" in
       openrc)
         rc-service tailscaled stop 2>/dev/null || true
         rc-update del tailscaled default 2>/dev/null || true
-        wait_proc_gone tailscaled "$IFACE"
+        if ! wait_proc_gone tailscaled "$IFACE"; then
+          echo "tailscaled did not stop; restarting it and aborting switch" >&2
+          start_go_service || true
+          exit 1
+        fi
         if ! rc-update add keelscaled default || ! rc-service keelscaled start || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
-          stop_keel_service
+          if ! stop_keel_service; then
+            echo "Refusing auto-rollback start of $GO_SERVICE because keelscaled did not stop" >&2
+            exit 1
+          fi
           if cleanup_keel_net "$IFACE" 1; then
             start_go_service || true
           else
@@ -538,11 +552,18 @@ case "$ACTION" in
       procd)
         /etc/init.d/"$GO_SERVICE" stop 2>/dev/null || true
         /etc/init.d/"$GO_SERVICE" disable 2>/dev/null || true
-        wait_proc_gone tailscaled "$IFACE"
-        cleanup_keel_net "$IFACE"
+        if ! wait_proc_gone tailscaled "$IFACE"; then
+          echo "tailscaled did not stop; restarting it and aborting switch" >&2
+          start_go_service || true
+          exit 1
+        fi
+        cleanup_keel_net "$IFACE" || true
         if ! /etc/init.d/keelscaled enable || ! /etc/init.d/keelscaled start || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to $GO_SERVICE" >&2
-          stop_keel_service
+          if ! stop_keel_service; then
+            echo "Refusing auto-rollback start of $GO_SERVICE because keelscaled did not stop" >&2
+            exit 1
+          fi
           if cleanup_keel_net "$IFACE" 1; then
             start_go_service || true
           else
@@ -555,13 +576,18 @@ case "$ACTION" in
     ;;
 
   rollback)
-    stop_keel_service
+    if ! stop_keel_service; then
+      echo "Refusing rollback start of $GO_SERVICE because keelscaled did not stop" >&2
+      exit 1
+    fi
     if ! cleanup_keel_net "$IFACE" 1; then
       echo "Refusing rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
       exit 1
     fi
-    start_go_service
-    wait_go_running
+    if ! start_go_service || ! wait_go_running; then
+      echo "Rollback failed to start $GO_SERVICE" >&2
+      exit 1
+    fi
     ;;
 
   *)

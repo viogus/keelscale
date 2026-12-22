@@ -263,8 +263,8 @@ case "$FLEET_ENV" in
   *)   _fe_path="./$FLEET_ENV" ;;
 esac
 if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; then
-  if [ -L "$_fe_path" ] && [ ! -e "$_fe_path" ]; then
-    echo "ERROR: Broken fleet.env symlink: ${FLEET_ENV}" >&2
+  if [ -L "$_fe_path" ]; then
+    echo "ERROR: Fleet inventory must not be a symlink: ${FLEET_ENV}" >&2
     exit 2
   fi
   if [ ! -f "$_fe_path" ]; then
@@ -278,7 +278,10 @@ if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; 
   _fe_mode=$(ls -ldL "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
   case "$_fe_mode" in
     ""|????------*) ;;
-    *) warn "Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" ;;
+    *)
+      echo "ERROR: Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" >&2
+      exit 2
+      ;;
   esac
   # shellcheck disable=SC1090
   . "$_fe_path"
@@ -1340,7 +1343,32 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     TMP_DIR=\$(mktemp -d /tmp/.keelscale-onboard.XXXXXX)
     chmod 0700 \"\$TMP_DIR\"
     TMP_APK=\"\$TMP_DIR/keelscale.apk\"
-    cleanup() { [ -z \"\${TMP_DIR:-}\" ] || rm -rf \"\$TMP_DIR\"; }
+    TS_WAS_RUNNING=0
+    TS_WAS_ENABLED=0
+    for _ts_link in /etc/rc.d/S*tailscale; do
+      [ -e \"\$_ts_link\" ] && TS_WAS_ENABLED=1
+      break
+    done
+    if /etc/init.d/tailscale running 2>/dev/null; then TS_WAS_RUNNING=1; fi
+    APPLIED=0
+    rollback_tailscale() {
+      [ \"\$APPLIED\" = \"1\" ] && return 0
+      if [ \"\$TS_WAS_RUNNING\" = \"1\" ]; then
+        /etc/init.d/keelscaled stop 2>/dev/null || true
+        /etc/init.d/keelscaled disable 2>/dev/null || true
+        if [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then
+          /etc/init.d/tailscale enable 2>/dev/null || true
+        fi
+        /etc/init.d/tailscale start 2>/dev/null || true
+      elif [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then
+        /etc/init.d/tailscale enable 2>/dev/null || true
+      fi
+    }
+    cleanup() {
+      rc=\$?
+      if [ \"\$rc\" -ne 0 ]; then rollback_tailscale || true; fi
+      [ -z \"\${TMP_DIR:-}\" ] || rm -rf \"\$TMP_DIR\"
+    }
     trap cleanup EXIT
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
@@ -1395,12 +1423,13 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     [ -L /usr/bin/keel ] && [ -f /usr/bin/keel ] && [ -x /usr/bin/keel ]
     rm -rf \"\$TMP_DIR\"
     TMP_DIR=\"\"
-    /etc/init.d/keelscaled enable
+    /etc/init.d/keelscaled enable || exit 1
     if /etc/init.d/keelscaled running 2>/dev/null; then
-      /etc/init.d/keelscaled restart
+      /etc/init.d/keelscaled restart || exit 1
     else
-      /etc/init.d/keelscaled start
+      /etc/init.d/keelscaled start || exit 1
     fi
+    APPLIED=1
   ' _ '$WANT_SHA'" < "$ARTIFACT_PATH" || die "Failed to install .apk on '$TARGET_SSH_RAW'"
 else
   case "$R_INIT" in
@@ -1477,7 +1506,63 @@ else
   ' _ '$SW_SHA'" < "$SWITCH_SRC" || die "Failed to deploy keelscale-switch.sh to '$TARGET_SSH_RAW'"
 
   ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+    INIT_KIND=\"\$1\"
+    APPLIED=0
+    TS_WAS_RUNNING=0
+    TS_WAS_ENABLED=0
+    TS_SVC=\"\"
+    TS_EN_SVC=\"\"
+    rollback_tailscale() {
+      [ \"\$APPLIED\" = \"1\" ] && return 0
+      if [ \"\$INIT_KIND\" = \"systemd\" ]; then
+        systemctl stop keelscaled.service 2>/dev/null || true
+        systemctl disable keelscaled.service 2>/dev/null || true
+        if [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then systemctl enable tailscaled.service 2>/dev/null || true; fi
+        if [ \"\$TS_WAS_RUNNING\" = \"1\" ]; then systemctl start tailscaled.service 2>/dev/null || true; fi
+      elif [ \"\$INIT_KIND\" = \"freebsd-rc\" ]; then
+        service keelscaled onestop 2>/dev/null || true
+        if command -v sysrc >/dev/null 2>&1; then
+          if [ -f /conf/config.xml ] && [ -d /usr/local/etc/rc.syshook.d/start ]; then
+            if [ -f /usr/local/etc/rc.conf.d/keelscaled ] && [ ! -L /usr/local/etc/rc.conf.d/keelscaled ]; then
+              sysrc -f /usr/local/etc/rc.conf.d/keelscaled keelscaled_enable=\"NO\" >/dev/null 2>&1 || true
+            fi
+            rm -f /usr/local/etc/rc.syshook.d/start/90-keelscale 2>/dev/null || true
+          else
+            sysrc keelscaled_enable=\"NO\" >/dev/null 2>&1 || true
+          fi
+          if [ -f /conf/config.xml ]; then
+            if [ \"\$TS_WAS_ENABLED\" = \"1\" ] && [ -f /usr/local/etc/rc.conf.d/tailscaled ] && [ ! -L /usr/local/etc/rc.conf.d/tailscaled ]; then
+              sysrc -f /usr/local/etc/rc.conf.d/tailscaled tailscaled_enable=\"YES\" >/dev/null 2>&1 || true
+            fi
+          elif [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then
+            sysrc tailscaled_enable=\"YES\" >/dev/null 2>&1 || true
+          fi
+        fi
+        if [ \"\$TS_WAS_RUNNING\" = \"1\" ]; then
+          /usr/local/etc/rc.d/tailscaled restart 2>/dev/null || /usr/local/etc/rc.d/tailscaled start 2>/dev/null || true
+        fi
+      else
+        rc-service keelscaled stop 2>/dev/null || true
+        rc-update del keelscaled default 2>/dev/null || true
+        if [ \"\$TS_WAS_ENABLED\" = \"1\" ] && [ -n \"\$TS_EN_SVC\" ]; then
+          rc-update add \"\$TS_EN_SVC\" default 2>/dev/null || true
+        fi
+        if [ \"\$TS_WAS_RUNNING\" = \"1\" ] && [ -n \"\$TS_SVC\" ]; then
+          rc-service \"\$TS_SVC\" start 2>/dev/null || true
+        fi
+      fi
+    }
+    cleanup() {
+      rc=\$?
+      if [ \"\$rc\" -ne 0 ]; then rollback_tailscale || true; fi
+    }
+    trap cleanup EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
     if [ \"\$1\" = \"systemd\" ]; then
+      if systemctl is-active --quiet tailscaled.service 2>/dev/null; then TS_WAS_RUNNING=1; fi
+      if systemctl is-enabled --quiet tailscaled.service 2>/dev/null; then TS_WAS_ENABLED=1; fi
       systemctl stop tailscaled.service 2>/dev/null || true
       systemctl disable tailscaled.service 2>/dev/null || true
       j=0
@@ -1510,10 +1595,18 @@ else
         j=\$((j + 1))
         sleep 1
       done
-      systemctl daemon-reload
-      systemctl enable keelscaled.service
-      systemctl restart keelscaled.service
+      systemctl daemon-reload || exit 1
+      systemctl enable keelscaled.service || exit 1
+      systemctl restart keelscaled.service || exit 1
     elif [ \"\$1\" = \"freebsd-rc\" ]; then
+      if pgrep -u 0 -x tailscaled >/dev/null 2>&1; then TS_WAS_RUNNING=1; fi
+      if command -v sysrc >/dev/null 2>&1; then
+        if [ ! -f /conf/config.xml ]; then
+          if [ \"\$(sysrc -n tailscaled_enable 2>/dev/null || true)\" = \"YES\" ]; then TS_WAS_ENABLED=1; fi
+        elif [ -f /usr/local/etc/rc.conf.d/tailscaled ] && [ ! -L /usr/local/etc/rc.conf.d/tailscaled ]; then
+          if [ \"\$(sysrc -f /usr/local/etc/rc.conf.d/tailscaled -n tailscaled_enable 2>/dev/null || true)\" = \"YES\" ]; then TS_WAS_ENABLED=1; fi
+        fi
+      fi
       service tailscaled onestop 2>/dev/null || true
       if command -v sysrc >/dev/null 2>&1; then
         if [ ! -f /conf/config.xml ]; then
@@ -1541,10 +1634,18 @@ else
       else
         sysrc keelscaled_enable=\"YES\" >/dev/null
       fi
-      /usr/local/etc/rc.d/keelscaled restart || /usr/local/etc/rc.d/keelscaled start
+      /usr/local/etc/rc.d/keelscaled restart || /usr/local/etc/rc.d/keelscaled start || exit 1
     else
       for ts_svc in tailscale tailscaled; do
         if [ -x \"/etc/init.d/\$ts_svc\" ]; then
+          if rc-service \"\$ts_svc\" status >/dev/null 2>&1; then
+            TS_WAS_RUNNING=1
+            TS_SVC=\"\$ts_svc\"
+          fi
+          if rc-update show default 2>/dev/null | grep -Eq \"(^|[[:space:]])\$ts_svc([[:space:]]|\$)\"; then
+            TS_WAS_ENABLED=1
+            [ -n \"\$TS_EN_SVC\" ] || TS_EN_SVC=\"\$ts_svc\"
+          fi
           rc-service \"\$ts_svc\" stop 2>/dev/null || true
           rc-update del \"\$ts_svc\" default 2>/dev/null || true
         fi
@@ -1580,8 +1681,9 @@ else
         sleep 1
       done
       rc-update add keelscaled default >/dev/null 2>&1 || true
-      rc-service keelscaled restart || rc-service keelscaled start
+      rc-service keelscaled restart || rc-service keelscaled start || exit 1
     fi
+    APPLIED=1
   ' _ '$R_INIT'" || die "Failed to activate keelscaled service on '$TARGET_SSH_RAW'"
 fi
 

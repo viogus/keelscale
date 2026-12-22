@@ -288,6 +288,10 @@ impl<'de: 'a, 'a, 'b> serde::de::DeserializeSeed<'de> for RulesetSeed<'a, 'b> {
                 let budget = self.budget;
                 let cap_limit =
                     MAX_WIRE_FILTER_RULES.min(budget.remaining_bucket(BudgetBucket::Rules));
+                // Each `FilterRuleSeed` charges one `Rules` slot, and `cap_limit` is the
+                // remaining shared budget for this ruleset (`PacketFilter` + `PacketFilters`
+                // share one `WireFilterBudget`). Charging `rules.len()` again here would count
+                // every rule twice and halve the effective 32_768-rule cap.
                 let rules = deserialize_seq_with_seed(
                     seq,
                     MAX_WIRE_FILTER_RULES,
@@ -296,12 +300,6 @@ impl<'de: 'a, 'a, 'b> serde::de::DeserializeSeed<'de> for RulesetSeed<'a, 'b> {
                     BudgetBucket::Rules,
                     || FilterRuleSeed::new(budget),
                 )?;
-                // Charge the cumulative rules bucket so `PacketFilter` + `PacketFilters` share
-                // one budget (succeeds by construction: `cap_limit` respected the remaining
-                // budget).
-                budget
-                    .charge_bucket(BudgetBucket::Rules, rules.len())
-                    .map_err(serde::de::Error::custom)?;
                 Ok(Some(rules))
             }
         }
