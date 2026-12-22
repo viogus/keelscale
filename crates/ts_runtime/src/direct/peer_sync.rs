@@ -322,6 +322,22 @@ pub(super) async fn reconcile_peer_db_to_sock(
 ) {
     sock.set_silent_disco(silent_disco);
 
+    // Build the current live active/inactive key sets up front so the early prune for transferred
+    // keys also retains keys newly added or rotated in by this same netmap delta (2B-1).
+    let mut live = HashSet::new();
+    let mut live_inactive = HashSet::new();
+    for (peer_id, node) in current.peers() {
+        if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
+            continue;
+        }
+        if let Some(disco) = node.disco_key {
+            live.insert(disco);
+        }
+        if let Some(inact) = current.inactive_disco_key(*peer_id) {
+            live_inactive.insert(inact);
+        }
+    }
+
     let mut transferred = HashSet::new();
     if let Some(prev) = previous {
         for (peer_id, node) in current.peers() {
@@ -348,8 +364,12 @@ pub(super) async fn reconcile_peer_db_to_sock(
         }
         if !transferred.is_empty() {
             sock.detach_transferred_inactive_disco(&transferred);
-            let mut keep = HashSet::new();
-            let mut keep_inactive = HashSet::new();
+            // Keep every key that is live in the current netmap, not only the surviving keys from
+            // the previous one: an early prune built solely from `prev` wiped the path/relay/replay
+            // state of concurrently-added or freshly-rotated keys before the later reconcile could
+            // rebuild it (2B-1).
+            let mut keep = live.clone();
+            let mut keep_inactive = live_inactive.clone();
             for (oid, n) in prev.peers() {
                 if n.expired || n.unsigned_peer_api_only || !prev.is_tunnel_peer_owner(*oid) {
                     continue;
@@ -386,19 +406,6 @@ pub(super) async fn reconcile_peer_db_to_sock(
         }
     }
 
-    let mut live = HashSet::new();
-    let mut live_inactive = HashSet::new();
-    for (peer_id, node) in current.peers() {
-        if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
-            continue;
-        }
-        if let Some(disco) = node.disco_key {
-            live.insert(disco);
-        }
-        if let Some(inact) = current.inactive_disco_key(*peer_id) {
-            live_inactive.insert(inact);
-        }
-    }
     // Prune departed peers before applying `set_netmap_endpoints` so removed owners never block
     // immediate endpoint reassignment in the same delta. Keep currently valid inactive disco keys
     // (including the old key during a rotation) so their replay sets survive the prune. But apply

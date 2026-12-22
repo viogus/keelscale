@@ -746,6 +746,7 @@ with tarfile.open(fileobj=io.BytesIO(ctrl_bytes + b"\x00" * 1024), mode="r:") as
         ".pre-deinstall": {
             "b6d3c975e3080cac1a4014f91b476170d21595ed2637d0692f532f863bb6d78e",
             "5345c373a7d5c8b05679400de6efd3e7961193d4d7161a92dc0f2c6cc08dd5d5",
+            "48f7de292b52e70418733ebff80dd441fe9d528d055c9254f300efa83da1814d",
         },
     }
     for cname, ok_shas in expected_ctrl_shas.items():
@@ -1224,9 +1225,16 @@ deploy_one() {
       set -- \$(sha256sum /var/run/keelscale-deploy/keelscale.apk)
       [ \"\$1\" = \"$ROUTER_APK_SHA\" ]
       mkdir -m 0700 \"\$RB\"
-      if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then cp -fp /usr/local/bin/keelscaled \"\$RB/keelscaled\"; fi
-      if [ -f /etc/init.d/keelscaled ] && [ ! -L /etc/init.d/keelscaled ]; then cp -fp /etc/init.d/keelscaled \"\$RB/init\"; fi
-      if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\"; fi
+      if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then cp -fp /usr/local/bin/keelscaled \"\$RB/keelscaled\" || exit 1; else : > \"\$RB/keelscaled.absent\" || exit 1; fi
+      if [ -f /etc/init.d/keelscaled ] && [ ! -L /etc/init.d/keelscaled ]; then cp -fp /etc/init.d/keelscaled \"\$RB/init\" || exit 1; else : > \"\$RB/init.absent\" || exit 1; fi
+      if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\" || exit 1; else : > \"\$RB/switch.absent\" || exit 1; fi
+      if apk info -e keelscale >/dev/null 2>&1; then : > \"\$RB/apk.present\" || exit 1; else : > \"\$RB/apk.absent\" || exit 1; fi
+      OLD_KEEL_ENABLED=0
+      OLD_KEEL_RUNNING=0
+      for _kl in /etc/rc.d/S*keelscaled; do [ -e \"\$_kl\" ] && OLD_KEEL_ENABLED=1; done
+      if [ -x /etc/init.d/keelscaled ] && /etc/init.d/keelscaled running 2>/dev/null; then OLD_KEEL_RUNNING=1; fi
+      printf '%s\\n' \"\$OLD_KEEL_ENABLED\" > \"\$RB/svc.enabled\" || exit 1
+      printf '%s\\n' \"\$OLD_KEEL_RUNNING\" > \"\$RB/svc.running\" || exit 1
       : > /var/run/keelscale-deploy/no-restart
       if [ -f /etc/init.d/keelscaled.apk-new ] && [ ! -L /etc/init.d/keelscaled.apk-new ]; then rm -f /etc/init.d/keelscaled.apk-new; fi
       : > \"\$RB/applied\"
@@ -1328,6 +1336,7 @@ deploy_one() {
 
     if [ "$up_rc" -ne 0 ]; then
       warn "[$stage] $node: apk deployment failed; checking whether rollback is needed..."
+      local apk_rb_rc=0
       run_node_root_cmd "$node" "$use_sudo" "
         RB=/var/run/keelscale-rollback
         TMP_RB=\"\"
@@ -1337,6 +1346,19 @@ deploy_one() {
         trap cleanup_rb EXIT
         if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
           RESTORE_OK=1
+          RB_DB_INCOMPLETE=0
+          /etc/init.d/keelscaled stop 2>/dev/null || true
+          /etc/init.d/keelscaled disable 2>/dev/null || true
+          if [ -f \"\$RB/apk.absent\" ] && [ ! -L \"\$RB/apk.absent\" ]; then
+            if apk info -e keelscale >/dev/null 2>&1; then apk del --no-network --no-scripts keelscale >/dev/null 2>&1 || true; fi
+            if apk info -e keelscale >/dev/null 2>&1; then echo \"APK_ROLLBACK_DEL_FAILED\" >&2; exit 1; fi
+          elif [ -f \"\$RB/apk.present\" ] && [ ! -L \"\$RB/apk.present\" ]; then
+            echo \"APK_ROLLBACK_DB_INCOMPLETE: prior keelscale package cannot be restored offline\" >&2
+            RB_DB_INCOMPLETE=1
+          else
+            echo \"APK_ROLLBACK_MANIFEST_MISSING\" >&2
+            exit 1
+          fi
           mkdir -p /usr/local/bin /usr/local/sbin /etc/init.d
           if [ -f \"\$RB/keelscaled\" ] && [ ! -L \"\$RB/keelscaled\" ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
             TMP_RB=\$(mktemp /usr/local/bin/.keelscaled.rb.XXXXXX 2>/dev/null || true)
@@ -1387,15 +1409,42 @@ deploy_one() {
               RESTORE_OK=0
             fi
           fi
-          if [ \"\$RESTORE_OK\" = \"1\" ]; then
-            rm -rf \"\$RB\"
+          if [ -f \"\$RB/keelscaled.absent\" ] && [ ! -L \"\$RB/keelscaled.absent\" ]; then
+            rm -f /usr/local/bin/keelscaled /usr/local/bin/keel /usr/bin/keel || RESTORE_OK=0
+            if [ -e /usr/local/bin/keelscaled ] || [ -L /usr/local/bin/keelscaled ]; then RESTORE_OK=0; fi
           fi
-          $restart_cmd || true
+          if [ -f \"\$RB/init.absent\" ] && [ ! -L \"\$RB/init.absent\" ]; then
+            rm -f /etc/init.d/keelscaled || RESTORE_OK=0
+            if [ -e /etc/init.d/keelscaled ] || [ -L /etc/init.d/keelscaled ]; then RESTORE_OK=0; fi
+          fi
+          if [ -f \"\$RB/switch.absent\" ] && [ ! -L \"\$RB/switch.absent\" ]; then
+            rm -f /usr/local/sbin/keelscale-switch.sh || RESTORE_OK=0
+            if [ -e /usr/local/sbin/keelscale-switch.sh ] || [ -L /usr/local/sbin/keelscale-switch.sh ]; then RESTORE_OK=0; fi
+          fi
+          SVC_EN=\$(cat \"\$RB/svc.enabled\" 2>/dev/null || echo 0)
+          SVC_RUN=\$(cat \"\$RB/svc.running\" 2>/dev/null || echo 0)
+          if [ \"\$RESTORE_OK\" = \"1\" ] && [ \"\$RB_DB_INCOMPLETE\" = \"0\" ]; then
+            if [ \"\$SVC_EN\" = \"1\" ] && [ -x /etc/init.d/keelscaled ]; then /etc/init.d/keelscaled enable || exit 1; else /etc/init.d/keelscaled disable 2>/dev/null || true; fi
+            if [ \"\$SVC_RUN\" = \"1\" ]; then
+              $restart_cmd || { echo \"APK_ROLLBACK_RESTART_FAILED\" >&2; exit 1; }
+            else
+              if [ -n \"\$(pidof keelscaled 2>/dev/null || true)\" ]; then echo \"APK_ROLLBACK_STOP_FAILED\" >&2; exit 1; fi
+            fi
+            rm -rf \"\$RB\" || exit 1
+          else
+            echo \"APK_ROLLBACK_RESTORE_FAILED\" >&2
+            exit 1
+          fi
         else
           rm -rf \"\$RB\"
         fi
-      " || true
-      die "[$stage] $node: apk deployment failed (stopped before continuing; reinstall a known-good .apk to reconcile apk db if rollback ran)"
+      " || apk_rb_rc=$?
+      if [ "$apk_rb_rc" -ne 0 ]; then
+        warn "[$stage] $node: apk rollback failed (rc=$apk_rb_rc); manual recovery required"
+      else
+        warn "[$stage] $node: apk rollback completed; reinstall a known-good .apk to reconcile apk db if needed"
+      fi
+      die "[$stage] $node: apk deployment failed (stopped before continuing)"
     fi
     printf '  [%-7s] %-7s: UPDATED OK via apk (%s, %s, Running)\n' "$stage" "$node" "$want_short" "$ROUTER_APK_PKG"
     return 0
@@ -1816,6 +1865,36 @@ deploy_derp_one() {
     RB=/var/run/keel-derper-rollback
     cleanup_derp_deploy() { rm -rf /var/run/keel-derper-deploy; [ -z \"\$TMP_BIN\" ] || rm -f \"\$TMP_BIN\"; }
     trap cleanup_derp_deploy EXIT
+    listener_owned_by() {
+      _lp_pid=\"\$1\"
+      _lp_port_hex=\$(printf \"%04X\" \"\$2\")
+      _lp_inodes=\" \"
+      for _lp_fd in /proc/\$_lp_pid/fd/*; do
+        _lp_link=\$(readlink \"\$_lp_fd\" 2>/dev/null || true)
+        case \"\$_lp_link\" in
+          socket:\[*\])
+            _lp_inode=\${_lp_link#socket:[}
+            _lp_inode=\${_lp_inode%]}
+            _lp_inodes=\"\$_lp_inodes\$_lp_inode \"
+            ;;
+        esac
+      done
+      for _lp_file in /proc/net/tcp /proc/net/tcp6; do
+        [ -r \"\$_lp_file\" ] || continue
+        while read -r _lp_sl _lp_local _lp_rem _lp_st _lp_rest; do
+          [ \"\$_lp_st\" = \"0A\" ] || continue
+          case \"\$_lp_local\" in
+            *:\"\$_lp_port_hex\") ;;
+            *) continue ;;
+          esac
+          _lp_inode=\$(printf \"%s\\n\" \"\$_lp_rest\" | awk \"{print \\\$6}\")
+          case \"\$_lp_inodes\" in
+            *\" \$_lp_inode \"*) return 0 ;;
+          esac
+        done < \"\$_lp_file\"
+      done
+      return 1
+    }
     rm -rf \"\$RB\"
     [ -d /var/run/keel-derper-deploy ] && [ ! -L /var/run/keel-derper-deploy ]
     [ -f /var/run/keel-derper-deploy/keel-derper.new ] && [ ! -L /var/run/keel-derper-deploy/keel-derper.new ]
@@ -1891,7 +1970,7 @@ deploy_derp_one() {
             ;;
         esac
       done
-      if [ -n \"\$NEW_PID\" ] && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
+      if [ -n \"\$NEW_PID\" ] && listener_owned_by \"\$NEW_PID\" \"$derp_port\" && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
         rm -f /usr/local/bin/keel-derper.prev
         rm -rf \"\$RB\"
         echo \"ACTIVE_OK \$i\"
@@ -1906,19 +1985,49 @@ deploy_derp_one() {
 
   if [ "$up_rc" -ne 0 ]; then
     warn "[derp] $host: failed health check within 20s; checking whether rollback is needed..."
+    local derp_rb_rc=0
     run_node_root_cmd "$host" "$use_sudo" "
       RB=/var/run/keel-derper-rollback
-      if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ]; then
+      if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        rc=0
         if [ -f /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper ] && [ ! -d /usr/local/bin/keel-derper ]; then
-          mv -f /usr/local/bin/keel-derper.prev /usr/local/bin/keel-derper
+          mv -f /usr/local/bin/keel-derper.prev /usr/local/bin/keel-derper || { echo \"DERP_ROLLBACK_RESTORE_FAILED\" >&2; rc=1; }
+        else
+          echo \"DERP_ROLLBACK_MISSING_PREV\" >&2
+          rc=1
         fi
-        $derp_restart_cmd || true
+        if [ \"\$rc\" = \"0\" ]; then
+          $derp_restart_cmd || { echo \"DERP_ROLLBACK_RESTART_FAILED\" >&2; rc=1; }
+        fi
+        if [ \"\$rc\" = \"0\" ]; then
+          rb_ok=0
+          rb_i=0
+          while [ \"\$rb_i\" -lt 20 ]; do
+            if curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
+              rb_ok=1
+              break
+            fi
+            rb_i=\$((rb_i + 1))
+            sleep 1
+          done
+          [ \"\$rb_ok\" = \"1\" ] || { echo \"DERP_ROLLBACK_HEALTH_FAILED\" >&2; rc=1; }
+        fi
+        if [ \"\$rc\" = \"0\" ]; then
+          rm -f /usr/local/bin/keel-derper.prev
+          rm -rf \"\$RB\"
+        else
+          echo \"DERP_ROLLBACK_FAILED\" >&2
+        fi
+        exit \"\$rc\"
       else
         rm -f /usr/local/bin/keel-derper.prev
+        rm -rf \"\$RB\"
       fi
-      rm -rf \"\$RB\"
-    " || true
-    die "[derp] $host: keel-derper deployment failed and stopped before continuing"
+    " || derp_rb_rc=$?
+    if [ "$derp_rb_rc" -ne 0 ]; then
+      die "[derp] $host: keel-derper deployment failed AND rollback failed (rc=$derp_rb_rc); manual recovery required"
+    fi
+    die "[derp] $host: keel-derper deployment failed; previous binary restored and healthy"
   fi
   printf '  [%-7s] %-7s: UPDATED OK (%s, %s, Active)\n' "derp" "$host" "$want_short" "$service"
 }

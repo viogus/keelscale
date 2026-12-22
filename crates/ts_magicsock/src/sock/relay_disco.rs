@@ -195,6 +195,11 @@ impl MagicSock {
             }
             return;
         }
+        // Geneve-relayed frames share the same pre-AEAD source budget as naked UDP disco; charge
+        // it before any cached/scratch box use, not after AEAD (2A-1).
+        if !self.try_take_udp_pre_verifier_token(from.ip()) {
+            return;
+        }
         let msg = match self.open_inbound_udp_disco_box(claimed_sender, from.ip(), tier, frame) {
             Ok(msg) => msg,
             Err(e) => {
@@ -1665,9 +1670,9 @@ impl MagicSock {
                     let probe_tx: disco::TxId = rand::random();
                     let probe_now = Instant::now();
                     // The contested arm records no InboundPing candidate (`Dual 2A-4`), so arm the
-                    // probe directly on the owner: `note_ping_sent_tracked` creates a default
-                    // (source-less) in-flight entry that stays inert for attribution until a pong
-                    // proves the path.
+                    // probe directly on the owner: `note_ping_sent_tracked` records only the
+                    // in-flight probe (it never creates a candidate; see 2B-2), staying inert for
+                    // attribution until a pong proves the path.
                     let armed = {
                         let mut paths = lock(&self.paths);
                         let pp = self.peer_paths_entry(&mut paths, path_owner);

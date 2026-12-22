@@ -1253,9 +1253,12 @@ impl PeerPaths {
             },
         );
         // Stamp the candidate's last-ping time so the per-candidate `DISCO_PING_INTERVAL` discovery
-        // floor measures from send (matching Go's `st.lastPing = now`). A ping to an address not yet
-        // in the candidate set (shouldn't happen on the discovery path) creates a default entry.
-        self.candidates.entry(to).or_default().last_ping = Some(sent);
+        // floor measures from send (matching Go's `st.lastPing = now`). Only update an existing
+        // candidate: implicitly creating one bypassed `MAX_LEARNED_CANDIDATES_PER_PEER` from the
+        // contested relay-ping path (2B-2).
+        if let Some(cand) = self.candidates.get_mut(&to) {
+            cand.last_ping = Some(sent);
+        }
     }
 
     /// Prune in-flight probes older than `PING_TIMEOUT` and attribute losses to their target

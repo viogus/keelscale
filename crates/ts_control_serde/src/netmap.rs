@@ -1195,4 +1195,28 @@ mod test {
             Some("map response budget exceeded")
         );
     }
+
+    /// Peer-ID and per-node collection families each have their own cumulative bucket and latch
+    /// the response-wide overflow flag on the first over-budget entry.
+    #[test]
+    fn map_budget_peer_ids_and_node_collections_latch_overflow() {
+        for (bucket, max) in [
+            (
+                crate::util::MapBudgetBucket::PeerIds,
+                crate::util::MAX_NETMAP_PEER_ID_ENTRIES,
+            ),
+            (
+                crate::util::MapBudgetBucket::NodeCollections,
+                crate::util::MAX_NETMAP_NODE_COLLECTION_ENTRIES,
+            ),
+        ] {
+            let budget = crate::util::MapResponseBudget::new();
+            budget.charge_bucket(bucket, max).expect("at cap");
+            assert!(budget.charge_bucket(bucket, 1).is_err());
+            assert_eq!(
+                budget.overflow_message(),
+                Some("map response budget exceeded")
+            );
+        }
+    }
 }

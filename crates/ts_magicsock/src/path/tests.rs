@@ -1424,3 +1424,23 @@ fn h06_m04_call_me_maybe_and_inbound_ping_promote_to_learned_only_on_pong() {
     assert!(p.has_verified_or_netmap_ip(inbound.ip()));
     assert!(p.has_verified_or_netmap_candidate(inbound));
 }
+
+#[test]
+fn post_8878c1c_note_ping_sent_tracked_does_not_create_candidate() {
+    let mut p = PeerPaths::default();
+    let absent: SocketAddr = "203.0.113.77:41641".parse().unwrap();
+    let now = Instant::now();
+    p.note_ping_sent_tracked(tx(1), absent, now, false);
+    assert!(!p.has_candidate(absent));
+    assert_eq!(p.learned_candidate_count(), 0);
+
+    let present: SocketAddr = "203.0.113.78:41641".parse().unwrap();
+    p.add_netmap_candidates([present]);
+    p.note_ping_sent_tracked(tx(2), present, now + Duration::from_millis(5), false);
+    assert!(p.has_candidate(present));
+    assert_eq!(p.candidates.len(), 1);
+    assert_eq!(
+        p.candidates[&present].last_ping,
+        Some(now + Duration::from_millis(5))
+    );
+}

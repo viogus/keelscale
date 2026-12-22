@@ -365,7 +365,10 @@ apk_pre_deinstall = (
     "  [ \"$_uid\" = \"0\" ] && { _ts=1; break; }\n"
     "done\n"
     "if [ \"$_ka\" = \"0\" ] && [ -x /usr/local/bin/keelscaled ] && [ \"$_ts\" = \"0\" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then\n"
-    "  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true\n"
+    "  if ! /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null; then\n"
+    "    echo 'keelscaled cleanup-net failed; aborting uninstall to avoid leaving kill-switch rules' >&2\n"
+    "    exit 1\n"
+    "  fi\n"
     "fi\n"
     "exit 0\n"
 ).encode("utf-8")
@@ -439,7 +442,10 @@ ipk_prerm = (
     "  [ \"$_uid\" = \"0\" ] && { _ts=1; break; }\n"
     "done\n"
     "if [ \"$_ka\" = \"0\" ] && [ -x /usr/local/bin/keelscaled ] && [ \"$_ts\" = \"0\" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then\n"
-    "  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true\n"
+    "  if ! /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null; then\n"
+    "    echo 'keelscaled cleanup-net failed; aborting uninstall to avoid leaving kill-switch rules' >&2\n"
+    "    exit 1\n"
+    "  fi\n"
     "fi\n"
     "exit 0\n"
 ).encode("utf-8")

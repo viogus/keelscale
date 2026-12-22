@@ -353,6 +353,22 @@ pub(crate) fn plan_rollback_standby(
     }
 }
 
+/// Resolve the DNS policy for the `PrevPrefs` branch of [`rollback_offline_standby`] so a
+/// planned `accept_dns_fallback` (attempted exit preferred `accept_dns=true`) is never silently
+/// dropped while the kill-switch is still stuck active (`RT4-1`).
+pub(crate) fn resolve_rollback_standby_dns(
+    dns_action: RollbackStandbyDns,
+    accept_dns_fallback: bool,
+    prev_accept_dns: bool,
+) -> RollbackStandbyDns {
+    match dns_action {
+        RollbackStandbyDns::PrevPrefs if accept_dns_fallback && !prev_accept_dns => {
+            RollbackStandbyDns::FailClosedPrev
+        }
+        other => other,
+    }
+}
+
 /// Roll back standby exit/DNS isolation after a failed offline rebuild or `set` update while
 /// preserving `attempted_prefs.accept_dns` whenever a kill-switch remains active (`Dual 4A #2`,
 /// `RT4 #1`). Fail closed (never pin DNS) when the previous exit kill-switch is expected but no
@@ -375,6 +391,8 @@ pub(crate) fn rollback_offline_standby(
         prev_prefs.accept_dns,
         attempted_prefs.accept_dns,
     );
+    let dns_action =
+        resolve_rollback_standby_dns(dns_action, accept_dns_fallback, prev_prefs.accept_dns);
     match dns_action {
         RollbackStandbyDns::None => reconcile_standby_dns(args, None),
         RollbackStandbyDns::PrevPrefs => reconcile_standby_dns(args, Some(prev_prefs)),
@@ -818,5 +836,27 @@ mod tests {
             plan(false, true, true, false, true, false),
             (FailClosedPrev, ErrRollbackFailed, true)
         );
+    }
+
+    #[test]
+    fn rollback_prev_prefs_honors_accept_dns_fallback() {
+        use RollbackStandbyDns::*;
+        assert_eq!(
+            resolve_rollback_standby_dns(PrevPrefs, true, false),
+            FailClosedPrev
+        );
+        assert_eq!(
+            resolve_rollback_standby_dns(PrevPrefs, true, true),
+            PrevPrefs
+        );
+        assert_eq!(
+            resolve_rollback_standby_dns(PrevPrefs, false, false),
+            PrevPrefs
+        );
+        assert_eq!(
+            resolve_rollback_standby_dns(FailClosedAttempted, true, false),
+            FailClosedAttempted
+        );
+        assert_eq!(resolve_rollback_standby_dns(None, true, false), None);
     }
 }

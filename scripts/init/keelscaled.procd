@@ -159,7 +159,10 @@ service_stopped() {
     fi
   fi
   if /usr/local/bin/keelscaled cleanup-net --help 2>/dev/null | grep -q 'cleanup-net'; then
-    /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir "$_sd" || true
+    if ! /usr/local/bin/keelscaled cleanup-net --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir "$_sd"; then
+      echo "keelscaled cleanup-net failed; kill-switch rules may remain" >&2
+      return 1
+    fi
   elif command -v ip >/dev/null 2>&1; then
     if keelscaled_daemon_running; then
       return 0

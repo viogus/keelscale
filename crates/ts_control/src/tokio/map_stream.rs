@@ -1702,4 +1702,22 @@ mod tests {
         assert!(update.cap_grants_overflow);
         assert!(!update.from_cache);
     }
+
+    #[test]
+    fn state_update_from_frame_fails_closed_on_empty_packet_filter_ruleset_budget() {
+        let mut sets = String::from('{');
+        for i in 0..257 {
+            if i != 0 {
+                sets.push(',');
+            }
+            sets.push_str(&format!(r#""n{i}":[]"#));
+        }
+        sets.push('}');
+        let map = format!(r#"{{"Seq":1,"PacketFilters":{sets}}}"#);
+        let update = state_update_from_frame(map.as_bytes())
+            .expect("empty ruleset budget overflow must still produce a StateUpdate");
+        assert!(update.packetfilter_overflow);
+        assert!(update.cap_grants_overflow);
+        assert!(!update.from_cache);
+    }
 }

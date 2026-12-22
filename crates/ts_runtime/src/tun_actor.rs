@@ -1490,6 +1490,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                                 let tx = match &peerapi_tx {
                                     Some(tx) => tx,
                                     None => {
+                                        let marker = peerapi_datapath.established_marker();
                                         let (up_tx, mut down_rx) = spawn_tun_peerapi_netstack(
                                             &mut peerapi_tasks,
                                             mtu,
@@ -1501,6 +1502,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                                             fwd_exit,
                                             host_res,
                                             exit_proxy.clone(),
+                                            Some(marker),
                                         )
                                         .await;
                                         let up_reply = up_for_peerapi.clone();

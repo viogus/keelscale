@@ -3116,6 +3116,7 @@ async fn post_d4ccb32_tun_peerapi_netstack_filter_and_in_datapath_serve() {
         false,
         None,
         None,
+        None,
     )
     .await;
     // Feed a valid IPv4 TCP SYN (with checksums) and verify a SYN-ACK comes back out `down_rx`.
@@ -3426,9 +3427,9 @@ fn post_644bda6_strict_pure_syn_and_per_source_cap() {
         );
     }
 
-    // Once every entry from a source is established (non-closing), nothing expendable remains:
-    // a further pure SYN from that source is dropped fail-closed instead of evicting a live
-    // flow ([3A-6]).
+    // A forged ACK without netstack validation must NOT pin the slots as Established: the forged
+    // entries stay expendable SynSeen entries and a new SYN still succeeds by evicting one
+    // ([3B-1]).
     for i in 0..cap {
         let pkt = mk_tcp(
             peer_v4,
@@ -3457,10 +3458,11 @@ fn post_644bda6_strict_pure_syn_and_per_source_cap() {
             PeerApiDatapathAction::Divert
         );
     }
-    let hard = mk_tcp(peer_v4, 45000, self_v4, 50000, 0x02, 900);
+    let forged_after_ack = mk_tcp(peer_v4, 45000, self_v4, 50000, 0x02, 900);
     assert_eq!(
-        table.classify(&hard, &allowed, None, 50000, now),
-        PeerApiDatapathAction::Drop
+        table.classify(&forged_after_ack, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert,
+        "forged ACK must not pin SynSeen slots as unevictable"
     );
     // The cap is per-source: another peer is unaffected.
     let other_syn = mk_tcp(other_v4, 40000, self_v4, 50000, 0x02, 901);
@@ -3468,14 +3470,60 @@ fn post_644bda6_strict_pure_syn_and_per_source_cap() {
         table.classify(&other_syn, &allowed, None, 50000, now),
         PeerApiDatapathAction::Divert
     );
+
+    // Once netstack accept feedback validates every flow from a source, a further pure SYN from
+    // that source is dropped fail-closed instead of evicting a live flow ([3A-6]).
+    let validated_peer: Ipv4Addr = "100.64.0.10".parse().unwrap();
+    let marker = table.established_marker();
+    for i in 0..cap {
+        let pkt = mk_tcp(
+            validated_peer,
+            40000 + i as u16,
+            self_v4,
+            50000,
+            0x02,
+            1000 + i as u16,
+        );
+        assert_eq!(
+            table.classify(&pkt, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert
+        );
+    }
+    for i in 0..cap {
+        marker(
+            std::net::IpAddr::V4(validated_peer),
+            40000 + i as u16,
+            std::net::IpAddr::V4(self_v4),
+            50000,
+        );
+    }
+    for i in 0..cap {
+        let pkt = mk_tcp(
+            validated_peer,
+            40000 + i as u16,
+            self_v4,
+            50000,
+            0x10,
+            1200 + i as u16,
+        );
+        assert_eq!(
+            table.classify(&pkt, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert
+        );
+    }
+    let hard = mk_tcp(validated_peer, 45000, self_v4, 50000, 0x02, 1400);
+    assert_eq!(
+        table.classify(&hard, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Drop
+    );
     // A closing flow is expendable: FIN one of the established flows, then a SYN from the
     // capped source succeeds by evicting it ([3B-3], [RT3-4]).
-    let fin = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x11, 902);
+    let fin = mk_tcp(validated_peer, 40000, self_v4, 50000, 0x11, 1402);
     assert_eq!(
         table.classify(&fin, &allowed, None, 50000, now),
         PeerApiDatapathAction::Divert
     );
-    let syn_again = mk_tcp(peer_v4, 45001, self_v4, 50000, 0x02, 903);
+    let syn_again = mk_tcp(validated_peer, 45001, self_v4, 50000, 0x02, 1403);
     assert_eq!(
         table.classify(&syn_again, &allowed, None, 50000, now),
         PeerApiDatapathAction::Divert

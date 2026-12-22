@@ -59,6 +59,10 @@ pub const MAX_NETMAP_DNS_ENTRIES: usize = 32_768;
 pub const MAX_NETMAP_DISPLAY_MESSAGES: usize = 256;
 /// Maximum cumulative node `CapMap` entries across one [`crate::MapResponse`].
 pub const MAX_NETMAP_CAP_MAP_ENTRIES: usize = 16_384;
+/// Maximum cumulative peer-ID entries across `PeersRemoved`, `PeerSeenChange`, and `OnlineChange`.
+pub const MAX_NETMAP_PEER_ID_ENTRIES: usize = 65_536;
+/// Maximum cumulative per-node collection entries across one [`crate::MapResponse`].
+pub const MAX_NETMAP_NODE_COLLECTION_ENTRIES: usize = 65_536;
 
 /// Cumulative deserialization budget shared by every bounded collection inside a single
 /// `MapResponse`.
@@ -75,6 +79,8 @@ pub struct MapResponseBudget {
     dns: core::sync::atomic::AtomicUsize,
     display_messages: core::sync::atomic::AtomicUsize,
     cap_map: core::sync::atomic::AtomicUsize,
+    peer_ids: core::sync::atomic::AtomicUsize,
+    node_collections: core::sync::atomic::AtomicUsize,
     overflow: core::sync::atomic::AtomicBool,
 }
 
@@ -85,6 +91,8 @@ pub(crate) enum MapBudgetBucket {
     Dns,
     DisplayMessages,
     CapMap,
+    PeerIds,
+    NodeCollections,
 }
 
 impl Default for MapResponseBudget {
@@ -102,6 +110,8 @@ impl MapResponseBudget {
             dns: core::sync::atomic::AtomicUsize::new(0),
             display_messages: core::sync::atomic::AtomicUsize::new(0),
             cap_map: core::sync::atomic::AtomicUsize::new(0),
+            peer_ids: core::sync::atomic::AtomicUsize::new(0),
+            node_collections: core::sync::atomic::AtomicUsize::new(0),
             overflow: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -114,6 +124,10 @@ impl MapResponseBudget {
         self.display_messages
             .store(0, core::sync::atomic::Ordering::Relaxed);
         self.cap_map.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.peer_ids
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        self.node_collections
+            .store(0, core::sync::atomic::Ordering::Relaxed);
         self.overflow
             .store(false, core::sync::atomic::Ordering::Relaxed);
     }
@@ -159,6 +173,16 @@ impl MapResponseBudget {
                 &self.cap_map,
                 MAX_NETMAP_CAP_MAP_ENTRIES,
                 "map response budget exceeded for cap_map",
+            ),
+            MapBudgetBucket::PeerIds => (
+                &self.peer_ids,
+                MAX_NETMAP_PEER_ID_ENTRIES,
+                "map response budget exceeded for peer_ids",
+            ),
+            MapBudgetBucket::NodeCollections => (
+                &self.node_collections,
+                MAX_NETMAP_NODE_COLLECTION_ENTRIES,
+                "map response budget exceeded for node_collections",
             ),
         };
         match Self::charge(counter, max, n) {
@@ -680,7 +704,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_opt_vec::<D, T, MAX_NETMAP_PEER_IDS>(d)
+    let out = bounded_opt_vec::<D, T, MAX_NETMAP_PEER_IDS>(d)?;
+    if let (Some(budget), Some(ids)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::PeerIds, ids.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Vec` (`null` -> empty) for `MapResponse.UserProfiles`.
@@ -746,7 +776,13 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_btreemap_null_to_default::<D, K, V, MAX_NETMAP_PEER_IDS>(d)
+    let out = bounded_btreemap_null_to_default::<D, K, V, MAX_NETMAP_PEER_IDS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::PeerIds, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded deserializer for `MapResponse.PacketFilter` (`Option<Ruleset>`).
@@ -818,7 +854,7 @@ where
                 visited_sets += 1;
                 if visited_sets > MAX_PACKET_FILTER_SETS {
                     return Err(serde::de::Error::custom(
-                        "PacketFilters map exceeds maximum named ruleset count",
+                        "packet filter wire budget exceeded: PacketFilters map exceeds maximum named ruleset count",
                     ));
                 }
                 let v: Option<ts_packetfilter::wire::Ruleset<'a>> =
@@ -827,7 +863,7 @@ where
                     visited_rules = visited_rules.saturating_add(rules.len());
                     if visited_rules > MAX_PACKET_FILTER_RULES {
                         return Err(serde::de::Error::custom(
-                            "PacketFilters total rules exceed maximum permitted count",
+                            "packet filter wire budget exceeded: PacketFilters total rules exceed maximum permitted count",
                         ));
                     }
                 }
@@ -851,7 +887,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_vec_null_to_default::<D, T, MAX_NODE_SLICE_ITEMS>(d)
+    let out = bounded_vec_null_to_default::<D, T, MAX_NODE_SLICE_ITEMS>(d)?;
+    if let Some(budget) = ambient_map_response_budget() {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Option<Vec<T>>` for `Node.AllowedIPs`.
@@ -860,7 +902,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_opt_vec::<D, T, MAX_NODE_ALLOWED_IPS>(d)
+    let out = bounded_opt_vec::<D, T, MAX_NODE_ALLOWED_IPS>(d)?;
+    if let (Some(budget), Some(items)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, items.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Option<Vec<T>>` for `PeerChange.Endpoints` and `HostInfo` slices.
@@ -869,7 +917,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_opt_vec::<D, T, MAX_NODE_SLICE_ITEMS>(d)
+    let out = bounded_opt_vec::<D, T, MAX_NODE_SLICE_ITEMS>(d)?;
+    if let (Some(budget), Some(items)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, items.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `Option<Vec<T>>` for small per-node lists (`Tags`, `Health`).
@@ -878,7 +932,13 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    bounded_opt_vec::<D, T, MAX_NODE_SMALL_ITEMS>(d)
+    let out = bounded_opt_vec::<D, T, MAX_NODE_SMALL_ITEMS>(d)?;
+    if let (Some(budget), Some(items)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, items.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `Node.CapMap`.

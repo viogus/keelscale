@@ -692,14 +692,15 @@ impl MagicSock {
             };
             (known_in_paths, tier)
         };
-        let allowed_pre_dh = if known_in_paths {
-            true
-        } else {
-            if !self.try_take_udp_pre_verifier_token(from_ip) {
-                return None;
-            }
-            self.disco_key_is_known_member(&claimed_sender)
-        };
+        // Charge the source-only pre-verifier bucket for every UDP disco frame, including frames
+        // whose sender is known in `paths`. Without this, any known peer's public disco key lets an
+        // attacker drive AEAD (and uncached DH) work from an arbitrary source IP without limit
+        // (2A-1). This bucket is per source IP and has no shared/global aggregate, so forged
+        // sources cannot starve other sources' budgets.
+        if !self.try_take_udp_pre_verifier_token(from_ip) {
+            return None;
+        }
+        let allowed_pre_dh = known_in_paths || self.disco_key_is_known_member(&claimed_sender);
         if !allowed_pre_dh {
             crate::metrics::metrics().disco_ping_recv_rejected.inc();
             return None;
@@ -722,6 +723,31 @@ impl MagicSock {
             return None;
         }
         Some((msg, rx_nonce))
+    }
+
+    fn try_take_derp_pre_aead_token(&self, derp_src: &NodePublicKey) -> bool {
+        const DERP_PRE_AEAD_BURST_MT: u64 = 128_000;
+        const DERP_PRE_AEAD_REFILL_PER_SEC: u64 = 64;
+        let now = Instant::now();
+        let mut buckets = lock(&self.derp_pre_aead_src_buckets);
+        if buckets.len() >= Self::MAX_DISCO_AUX_ENTRIES
+            && !buckets.contains_key(derp_src)
+            && let Some(evict) = buckets
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            buckets.remove(&evict);
+        }
+        let entry = buckets
+            .entry(*derp_src)
+            .or_insert((DERP_PRE_AEAD_BURST_MT, now));
+        Self::refill_and_take_mt(
+            entry,
+            now,
+            DERP_PRE_AEAD_BURST_MT,
+            DERP_PRE_AEAD_REFILL_PER_SEC,
+        )
     }
 
     fn try_take_derp_uncached_dh_token(&self, derp_src: &NodePublicKey) -> bool {
@@ -775,6 +801,11 @@ impl MagicSock {
         // handles it (`Dual 2B-1` cross-transport replay). Per-arm checks below stay as a
         // second line of defense.
         if self.has_seen_derp_disco_nonce(claimed_sender, rx_nonce) {
+            return Err(crate::error::DiscoError::Malformed);
+        }
+        // Every DERP-relayed disco frame pays a per-DERP-source pre-AEAD token before any cached
+        // or scratch box is used; cache/scratch hits previously skipped all limiting (2A-2).
+        if !self.try_take_derp_pre_aead_token(derp_src) {
             return Err(crate::error::DiscoError::Malformed);
         }
         let existing = {

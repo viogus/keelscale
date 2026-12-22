@@ -398,6 +398,9 @@ pub struct MagicSock {
     udp_disco_sender_buckets: Mutex<HashMap<[u8; 32], (u64, Instant)>>,
     /// Per-DERP-source uncached X25519 DH token buckets throttling bogus `claimed_sender` frames (`[D-L02]`).
     derp_uncached_dh_buckets: Mutex<HashMap<NodePublicKey, (u64, Instant)>>,
+    /// Per-DERP-source pre-AEAD token buckets for every DERP-relayed disco frame, including
+    /// cached-box and scratch hits (2A-2).
+    derp_pre_aead_src_buckets: Mutex<HashMap<NodePublicKey, (u64, Instant)>>,
     /// Cached host interface IPs refreshed during `self_endpoints` to reject self-hairpin peer candidates (`[M-14]`).
     cached_self_ips: Mutex<std::collections::HashSet<IpAddr>>,
     /// Short-TTL (`5s`) cache for `dynamic_relay_ips()` avoiding repeated `getifaddrs()` walks on
@@ -563,6 +566,7 @@ impl MagicSock {
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),
             derp_uncached_dh_buckets: Mutex::default(),
+            derp_pre_aead_src_buckets: Mutex::default(),
             cached_self_ips: Mutex::default(),
             cached_dynamic_relay_ips: Mutex::new(None),
             #[cfg(test)]

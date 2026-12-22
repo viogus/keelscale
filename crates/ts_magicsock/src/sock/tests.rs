@@ -8367,7 +8367,13 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
             fx.challenge(our_disco.public_key(), fx.vni, generation, (i & 0xff) as u8);
         let last = forged_chal.len() - 1;
         forged_chal[last] ^= 0xA5;
-        sock.handle_relay_disco(&mut forged_chal, fx.addr, fx.vni, true)
+        // Spread the spoofed sender_pub flood across several source IPs: the new pre-AEAD
+        // source budget caps each IP independently, and this test is about sender/global buckets.
+        let forged_from = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10 + (i / 100) as u8)),
+            40_000 + i,
+        );
+        sock.handle_relay_disco(&mut forged_chal, forged_from, fx.vni, true)
             .await;
     }
     let mut genuine_chal = fx.challenge(our_disco.public_key(), fx.vni, generation, 0x33);
@@ -9216,6 +9222,49 @@ async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor
     live.insert(peer_pub);
     sock.retain_peers(&live);
     assert!(sock.has_seen_disco_nonce(peer_pub, nonce));
+}
+
+#[tokio::test]
+async fn post_8878c1c_pre_aead_source_budget_covers_known_in_paths_and_cached_derp_disco() {
+    let our_sk = DiscoPrivateKey::random();
+    let our_pub = our_sk.public_key();
+    let our_node = NodePublicKey::from([0x61u8; 32]);
+    let peer_sk = DiscoPrivateKey::random();
+    let peer_pub = peer_sk.public_key();
+    let peer_node = NodePublicKey::from([0x62u8; 32]);
+    let sock = MagicSock::bind(localhost(), our_sk, our_node)
+        .await
+        .unwrap()
+        .with_member_verifier(Arc::new(move |dk| *dk == peer_pub));
+    // Put the peer's active disco key in `paths` so the old code treated it as known and skipped
+    // the pre-AEAD source budget ([2A-1]).
+    sock.set_peer_inactive_disco(peer_pub, None);
+    let src: IpAddr = "198.51.100.88".parse().unwrap();
+    let slot = sock.disco_src_slot(src);
+    let mut forged = disco::seal_ping(&peer_sk, peer_node, &our_pub, [0x31; 12]).unwrap();
+    let last = forged.len() - 1;
+    forged[last] ^= 0x7f;
+    assert!(
+        sock.open_udp_disco_prechecked(&mut forged.clone(), src)
+            .is_none()
+    );
+    let after = sock.udp_pre_verifier_src_buckets.lock().unwrap()[slot].0;
+    assert!(
+        after < 128_000,
+        "known-in-paths frame must charge pre-AEAD source budget"
+    );
+    // Cached/scratch DERP disco hits must charge the per-DERP pre-AEAD bucket before AEAD
+    // ([2A-2]).
+    let derp_src = NodePublicKey::from([0x63u8; 32]);
+    assert!(sock.open_derp_disco_cached(&mut forged, &derp_src).is_err());
+    let derp_after = sock
+        .derp_pre_aead_src_buckets
+        .lock()
+        .unwrap()
+        .get(&derp_src)
+        .map(|e| e.0)
+        .expect("derp pre-AEAD bucket must be charged");
+    assert!(derp_after < 128_000);
 }
 
 #[tokio::test]

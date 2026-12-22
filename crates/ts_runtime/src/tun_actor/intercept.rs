@@ -1100,6 +1100,7 @@ enum PeerApiFlowState {
 #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 struct PeerApiFlowEntry {
     state: PeerApiFlowState,
+    created: std::time::Instant,
     last: std::time::Instant,
     /// A FIN has been seen: the flow is closing but kept for half-close retransmits; it still
     /// expires via the idle sweep. RST removes immediately ([3B-3], [RT3-4]).
@@ -1193,6 +1194,12 @@ pub(super) struct PeerApiDatapathTable {
     src_flow_counts: std::collections::HashMap<Ipv4Addr, u32>,
     fragments: std::collections::HashMap<PeerApiFragmentKey, std::time::Instant>,
     outbound: std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
+    /// Five-tuples accepted by the in-datapath PeerAPI netstack, with the accept timestamp.
+    /// Only a validated flow may become a protected `Established` entry; arbitrary ACK bytes
+    /// from the wire must never pin a table slot ([3B-1]).
+    validated_flows: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<PeerApiFlowKey, std::time::Instant>>,
+    >,
     last_sweep: std::time::Instant,
 }
 
@@ -1204,8 +1211,41 @@ impl PeerApiDatapathTable {
             src_flow_counts: std::collections::HashMap::new(),
             fragments: std::collections::HashMap::new(),
             outbound,
+            validated_flows: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             last_sweep: std::time::Instant::now(),
         }
+    }
+
+    /// A callback the PeerAPI netstack invokes when it accepts a validated TCP connection.
+    /// The flow table uses it to distinguish real handshakes from forged ACK segments ([3B-1]).
+    pub(super) fn established_marker(&self) -> EstablishedMarker {
+        let validated = self.validated_flows.clone();
+        std::sync::Arc::new(
+            move |src: std::net::IpAddr, src_port: u16, dst: std::net::IpAddr, dst_port: u16| {
+                let (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) = (src, dst) else {
+                    return;
+                };
+                if let Ok(mut map) = validated.lock() {
+                    if map.len() >= PEERAPI_FLOW_TABLE_MAX
+                        && let Some(oldest) =
+                            map.iter().min_by_key(|(_, ts)| **ts).map(|(key, _)| *key)
+                    {
+                        map.remove(&oldest);
+                    }
+                    map.insert(
+                        PeerApiFlowKey {
+                            src,
+                            src_port,
+                            dst,
+                            dst_port,
+                        },
+                        std::time::Instant::now(),
+                    );
+                }
+            },
+        )
     }
 
     pub(super) fn classify(
@@ -1325,6 +1365,11 @@ impl PeerApiDatapathTable {
             // attempt ([3A-6], [RT3-4]).
             return self.insert_flow(key, now);
         }
+        let validated_at = self
+            .validated_flows
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied());
         if let Some(entry) = self.flows.get_mut(&key) {
             entry.last = now;
             if (flags & 0x04) != 0 {
@@ -1337,7 +1382,9 @@ impl PeerApiDatapathTable {
                 // the netstack, and the idle sweep reclaims it ([3B-3], [RT3-4]).
                 entry.closing = true;
             }
-            entry.state = PeerApiFlowState::Established;
+            if validated_at.is_some_and(|at| at >= entry.created) {
+                entry.state = PeerApiFlowState::Established;
+            }
             return PeerApiDatapathAction::Divert;
         }
         PeerApiDatapathAction::Pass
@@ -1422,6 +1469,7 @@ impl PeerApiDatapathTable {
             key,
             PeerApiFlowEntry {
                 state: PeerApiFlowState::SynSeen,
+                created: now,
                 last: now,
                 closing: false,
             },
@@ -1459,6 +1507,9 @@ impl PeerApiDatapathTable {
     }
 
     fn remove_flow(&mut self, key: PeerApiFlowKey) {
+        if let Ok(mut validated) = self.validated_flows.lock() {
+            validated.remove(&key);
+        }
         if self.flows.remove(&key).is_some()
             && let Some(count) = self.src_flow_counts.get_mut(&key.src)
         {
@@ -1519,6 +1570,9 @@ impl PeerApiDatapathTable {
     }
 }
 
+type EstablishedMarker =
+    std::sync::Arc<dyn Fn(std::net::IpAddr, u16, std::net::IpAddr, u16) + Send + Sync>;
+
 /// Lazily build an in-datapath `smoltcp` service netstack for PeerAPI on platforms without OS TUN
 /// interface pinning (`SO_BINDTODEVICE` / `IP_BOUND_IF`). Only packets decrypted by WireGuard and
 /// passing the dataplane packet filter ever enter `up_tx`, and replies exit via `down_rx` into the
@@ -1536,6 +1590,7 @@ pub(super) async fn spawn_tun_peerapi_netstack(
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
     exit_proxy: Option<ts_forwarder::ProxyConfig>,
+    established_marker: Option<EstablishedMarker>,
 ) -> (netstack::WakingPipeSender, netstack::WakingPipeReceiver) {
     let config = netstack::netcore::Config {
         mtu: usize::from(mtu),
@@ -1600,6 +1655,7 @@ pub(super) async fn spawn_tun_peerapi_netstack(
                 forward_exit_egress,
                 host_resolver,
                 exit_proxy,
+                established_marker,
             ));
         }
         Err(e) => {

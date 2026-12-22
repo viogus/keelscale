@@ -223,7 +223,11 @@ keelscaled_poststop()
     _sock_clean=$(keelscaled_clean_abs_path "${keelscaled_socket}") || _sock_clean=""
     _bin_clean=$(keelscaled_clean_abs_path "${keelscaled_bin}") || _bin_clean=""
     if [ -n "${_bin_clean}" ] && [ -x "${_bin_clean}" ] && [ -n "${_sock_clean}" ] && keelscaled_valid_tun "${keelscaled_tun}"; then
-        "${_bin_clean}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" --state-dir "${_state_clean}" 2>/dev/null || true
+        if ! "${_bin_clean}" cleanup-net --socket "${_sock_clean}" --tun "${keelscaled_tun}" --state-dir "${_state_clean}" 2>/dev/null; then
+            echo "keelscaled cleanup-net failed; kill-switch rules may remain" >&2
+            rm -f "${pidfile}"
+            return 1
+        fi
     fi
     rm -f "${pidfile}"
 }

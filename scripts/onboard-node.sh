@@ -45,6 +45,7 @@ AUTH_KEY_ENV=0
 REQ_VERSION=""
 BIN_OVERRIDE=""
 APK_OVERRIDE=""
+EXPECTED_SHA=""
 ACCEPT_ROUTES="true"
 ACCEPT_DNS="false"
 ADV_ROUTES=""
@@ -57,18 +58,30 @@ DRY_RUN=0
 TMPD=""
 RESOLVED_ASSET=""
 SNAP_DIR=""
+ONBOARD_ROLLBACK_ARMED=0
 
 log()  { printf '[onboard] %s\n' "$*"; }
 warn() { printf '[onboard] WARN: %s\n' "$*" >&2; }
 die()  { printf '[onboard] ERROR: %s\n' "$*" >&2; exit 1; }
 
 cleanup_tmp() {
+  _rc=$?
+  if [ "$_rc" -ne 0 ] && [ "${ONBOARD_ROLLBACK_ARMED:-0}" = "1" ]; then
+    if command -v rollback_activation_remote >/dev/null 2>&1; then
+      if rollback_activation_remote; then
+        warn "partial onboarding rollback completed on '$TARGET_SSH_RAW'"
+      else
+        warn "partial onboarding rollback FAILED on '$TARGET_SSH_RAW'; manual recovery required"
+      fi
+    fi
+  fi
   if [ -n "$TMPD" ] && [ -d "$TMPD" ]; then
     rm -rf "$TMPD"
   fi
   if [ -n "$SNAP_DIR" ] && [ -d "$SNAP_DIR" ]; then
     rm -rf "$SNAP_DIR"
   fi
+  return "$_rc"
 }
 trap cleanup_tmp EXIT
 trap 'exit 129' HUP
@@ -89,8 +102,9 @@ Usage: $0 --ssh <target> --name <hostname> [options]
   --login-server URL         Headscale HTTPS URL (default: https://\$HS_DOMAIN)
   --auth-key-env             Use KEEL_AUTHKEY or TS_AUTHKEY from environment
   --version TAG              Release tag (v0.9.3 | 0.9.3 | latest; default: Cargo.toml)
-  --bin PATH                 Prebuilt local keelscaled binary (systemd/openrc/freebsd-rc)
-  --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk)
+  --bin PATH                 Prebuilt local keelscaled binary (systemd/openrc/freebsd-rc; requires --sha256)
+  --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk; requires --sha256)
+  --sha256 HEX               Expected SHA-256 for --bin/--apk (required with overrides)
   --accept-routes[=BOOL]     Accept peer subnet routes (default: true)
   --accept-dns[=BOOL]        Enable MagicDNS / native Split-DNS (default: false)
   --advertise-routes CIDRS   Comma-separated LAN CIDRs to advertise
@@ -191,6 +205,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --apk)
       APK_OVERRIDE=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      shift_opt
+      ;;
+    --sha256)
+      EXPECTED_SHA=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
       shift_opt
       ;;
     --accept-routes)
@@ -531,6 +549,12 @@ is_hex64() {
   esac
   [ "${#1}" -eq 64 ]
 }
+
+if [ -n "$BIN_OVERRIDE" ] || [ -n "$APK_OVERRIDE" ]; then
+  is_hex64 "$EXPECTED_SHA" || die "--bin/--apk require --sha256 <64 lowercase/uppercase hex digest>"
+else
+  [ -z "$EXPECTED_SHA" ] || die "--sha256 requires --bin or --apk"
+fi
 
 TARGET_SSH=$(ssh_target_for "$TARGET_SSH_RAW")
 validate_ssh_target "$TARGET_SSH"
@@ -972,6 +996,7 @@ with tarfile.open(fileobj=io.BytesIO(ctrl + b"\x00" * 1024), mode="r:") as ctf:
         ".pre-deinstall": {
             "b6d3c975e3080cac1a4014f91b476170d21595ed2637d0692f532f863bb6d78e",
             "5345c373a7d5c8b05679400de6efd3e7961193d4d7161a92dc0f2c6cc08dd5d5",
+            "48f7de292b52e70418733ebff80dd441fe9d528d055c9254f300efa83da1814d",
         },
     }
     for cname, ok_shas in expected_ctrl_shas.items():
@@ -1263,6 +1288,9 @@ else
 fi
 
 WANT_SHA="will-fetch-${REL_TAG}"
+if [ -n "$BIN_OVERRIDE" ] || [ -n "$APK_OVERRIDE" ]; then
+  [ -f "$ARTIFACT_PATH" ] && [ ! -L "$ARTIFACT_PATH" ] || die "Override artifact must be a regular non-symlink file: $ARTIFACT_PATH"
+fi
 if [ -n "$ARTIFACT_PATH" ]; then
   # Snapshot the artifact into a private 0700 directory and verify/hash/stream only
   # that snapshot, closing the verify/stream TOCTOU window.
@@ -1279,6 +1307,9 @@ if [ -n "$ARTIFACT_PATH" ]; then
   fi
   WANT_SHA=$(sha256_local "$ARTIFACT_PATH")
   is_hex64 "$WANT_SHA" || die "Unexpected local SHA-256 '$WANT_SHA'"
+  if [ -n "$EXPECTED_SHA" ]; then
+    [ "$WANT_SHA" = "$EXPECTED_SHA" ] || die "Artifact SHA-256 mismatch: expected $EXPECTED_SHA, got $WANT_SHA"
+  fi
 fi
 
 # Probe control host status (read-only) before any changes.
@@ -1355,6 +1386,41 @@ else
   [ "${#KEY}" -ge 20 ] || die "Control host returned malformed pre-auth key"
 fi
 
+log "Preflight activation state check on '$TARGET_SSH_RAW'..."
+_pre_state=$(ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -c 'if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"backend_state\":[[:space:]]*\"Running\"; then echo RUNNING; else echo NOT_RUNNING; fi'" 2>/dev/null) \
+  || die "Failed to read keelscaled status on '$TARGET_SSH_RAW'"
+[ "$_pre_state" = "NOT_RUNNING" ] \
+  || die "Target '$TARGET_SSH_RAW' reports keelscaled Running (or unrecognized state); refusing overwrite/activation"
+
+RESTORE_HELPER_SRC="$REPO_ROOT/scripts/onboard-node-restore.sh"
+[ -r "$RESTORE_HELPER_SRC" ] || die "Missing restore helper: $RESTORE_HELPER_SRC"
+rollback_activation_remote() {
+  ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -s" <<'ONBOARD_ROLLBACK_EOF'
+if [ -f /var/run/keelscale-onboard.restore.sh ] && [ ! -L /var/run/keelscale-onboard.restore.sh ]; then
+  exec /bin/sh /var/run/keelscale-onboard.restore.sh
+fi
+if [ -f /var/run/keelscale-onboard.rollback ] || [ -d /var/run/keelscale-onboard.backup ]; then
+  echo "ONBOARD_ROLLBACK_HELPER_MISSING" >&2
+  exit 1
+fi
+exit 0
+ONBOARD_ROLLBACK_EOF
+}
+log "Installing restore helper on '$TARGET_SSH_RAW'..."
+ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+  dst=/var/run/keelscale-onboard.restore.sh
+  [ ! -L "\$dst" ] && [ ! -d "\$dst" ]
+  umask 077
+  tmp=\$(mktemp /var/run/.keelscale-onboard-restore.XXXXXX)
+  cleanup_restore() { [ -z "\${tmp:-}" ] || rm -f "\$tmp"; }
+  trap cleanup_restore EXIT
+  cat > "\$tmp"
+  chmod 0700 "\$tmp"
+  mv -f "\$tmp" "\$dst"
+  tmp=""
+'" < "$RESTORE_HELPER_SRC" || die "Failed to install restore helper on '$TARGET_SSH_RAW'"
+ONBOARD_ROLLBACK_ARMED=1
+
 log "Installing ${ARTIFACT_KIND} (${WANT_SHA}) on '$TARGET_SSH_RAW'..."
 if [ "$ARTIFACT_KIND" = "apk" ]; then
   ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
@@ -1364,37 +1430,58 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     TMP_APK=\"\$TMP_DIR/keelscale.apk\"
     TS_WAS_RUNNING=0
     TS_WAS_ENABLED=0
+    SKIP_ROLLBACK=0
     for _ts_link in /etc/rc.d/S*tailscale; do
       [ -e \"\$_ts_link\" ] && TS_WAS_ENABLED=1
-      break
     done
     if /etc/init.d/tailscale running 2>/dev/null; then TS_WAS_RUNNING=1; fi
     APPLIED=0
     rollback_tailscale() {
       [ \"\$APPLIED\" = \"1\" ] && return 0
-      if [ \"\$TS_WAS_RUNNING\" = \"1\" ]; then
-        /etc/init.d/keelscaled stop 2>/dev/null || true
-        /etc/init.d/keelscaled disable 2>/dev/null || true
-        if [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then
-          /etc/init.d/tailscale enable 2>/dev/null || true
-        fi
-        /etc/init.d/tailscale start 2>/dev/null || true
-      elif [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then
-        /etc/init.d/tailscale enable 2>/dev/null || true
+      if [ -f /var/run/keelscale-onboard.restore.sh ] && [ ! -L /var/run/keelscale-onboard.restore.sh ]; then
+        /bin/sh /var/run/keelscale-onboard.restore.sh || return 1
+      else
+        echo \"ONBOARD_ROLLBACK_HELPER_MISSING\" >&2
+        return 1
       fi
     }
     cleanup() {
       rc=\$?
-      if [ \"\$rc\" -ne 0 ]; then rollback_tailscale || true; fi
+      if [ \"\$rc\" -ne 0 ] && [ \"\$SKIP_ROLLBACK\" != \"1\" ]; then rollback_tailscale || true; fi
       [ -z \"\${TMP_DIR:-}\" ] || rm -rf \"\$TMP_DIR\"
     }
     trap cleanup EXIT
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
+    if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
+      SKIP_ROLLBACK=1
+      echo \"keelscaled already Running; refusing APK activation\" >&2
+      exit 42
+    fi
     cat > \"\$TMP_APK\"
     set -- \$(sha256sum \"\$TMP_APK\")
     [ \"\$1\" = \"\$want_sha\" ] || { echo \"Remote APK SHA-256 mismatch\" >&2; exit 1; }
+    BK=/var/run/keelscale-onboard.backup
+    RB=/var/run/keelscale-onboard.rollback
+    [ ! -e \"\$BK\" ] && [ ! -L \"\$BK\" ] || { echo \"stale onboard backup exists\" >&2; exit 1; }
+    [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ] || { echo \"stale onboard rollback marker exists\" >&2; exit 1; }
+    umask 077
+    mkdir -m 0700 \"\$BK\" || exit 1
+    if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then cp -fp /usr/local/bin/keelscaled \"\$BK/keelscaled\" || exit 1; else : > \"\$BK/keelscaled.absent\" || exit 1; fi
+    if [ -f /etc/init.d/keelscaled ] && [ ! -L /etc/init.d/keelscaled ]; then cp -fp /etc/init.d/keelscaled \"\$BK/init\" || exit 1; else : > \"\$BK/init.absent\" || exit 1; fi
+    if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$BK/switch\" || exit 1; else : > \"\$BK/switch.absent\" || exit 1; fi
+    if apk info -e keelscale >/dev/null 2>&1; then : > \"\$BK/apk.present\" || exit 1; else : > \"\$BK/apk.absent\" || exit 1; fi
+    OLD_KEEL_ENABLED=0
+    OLD_KEEL_RUNNING=0
+    for _kl in /etc/rc.d/S*keelscaled; do [ -e \"\$_kl\" ] && OLD_KEEL_ENABLED=1; done
+    if [ -x /etc/init.d/keelscaled ] && /etc/init.d/keelscaled running 2>/dev/null; then OLD_KEEL_RUNNING=1; fi
+    printf '%s\\n' \"\$OLD_KEEL_ENABLED\" > \"\$BK/svc.enabled\" || exit 1
+    printf '%s\\n' \"\$OLD_KEEL_RUNNING\" > \"\$BK/svc.running\" || exit 1
+    TMP_RB=\$(mktemp /var/run/.keelscale-onboard-rb.XXXXXX) || exit 1
+    printf \"BRANCH=apk\\nINIT_KIND=procd\\nTS_WAS_RUNNING=%s\\nTS_WAS_ENABLED=%s\\n\" \"\$TS_WAS_RUNNING\" \"\$TS_WAS_ENABLED\" > \"\$TMP_RB\" || exit 1
+    chmod 0600 \"\$TMP_RB\" || exit 1
+    mv -f \"\$TMP_RB\" \"\$RB\" || exit 1
     if /etc/init.d/tailscale running 2>/dev/null; then
       /etc/init.d/tailscale stop 2>/dev/null || true
     fi
@@ -1463,6 +1550,11 @@ else
   SW_SHA=$(sha256_local "$SWITCH_SRC")
   is_hex64 "$INIT_SHA" || die "Unexpected init SHA-256 '$INIT_SHA'"
   is_hex64 "$SW_SHA" || die "Unexpected switch script SHA-256 '$SW_SHA'"
+  BACKUP_HELPER_SRC="$REPO_ROOT/scripts/onboard-node-backup.sh"
+  [ -r "$BACKUP_HELPER_SRC" ] || die "Missing backup helper: $BACKUP_HELPER_SRC"
+  log "Backing up existing keelscaled state on '$TARGET_SSH_RAW'..."
+  ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -s -- '$R_INIT' '$INIT_DST'" < "$BACKUP_HELPER_SRC" \
+    || die "Failed to back up existing keelscaled state on '$TARGET_SSH_RAW'"
 
   ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
     want_sha=\"\$1\"
@@ -1527,12 +1619,26 @@ else
   ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c '
     INIT_KIND=\"\$1\"
     APPLIED=0
+    SKIP_ROLLBACK=0
     TS_WAS_RUNNING=0
     TS_WAS_ENABLED=0
     TS_SVC=\"\"
     TS_EN_SVC=\"\"
+    write_marker() {
+      RB=/var/run/keelscale-onboard.rollback
+      [ ! -L \"\$RB\" ] && [ ! -d \"\$RB\" ] || exit 1
+      umask 077
+      TMP_RB=\$(mktemp /var/run/.keelscale-onboard-rb.XXXXXX) || exit 1
+      printf \"BRANCH=bin\\nINIT_KIND=%s\\nTS_WAS_RUNNING=%s\\nTS_WAS_ENABLED=%s\\nTS_SVC=%s\\nTS_EN_SVC=%s\\n\" \"\$INIT_KIND\" \"\$TS_WAS_RUNNING\" \"\$TS_WAS_ENABLED\" \"\$TS_SVC\" \"\$TS_EN_SVC\" > \"\$TMP_RB\" || exit 1
+      chmod 0600 \"\$TMP_RB\" || exit 1
+      mv -f \"\$TMP_RB\" \"\$RB\" || exit 1
+    }
     rollback_tailscale() {
       [ \"\$APPLIED\" = \"1\" ] && return 0
+      if [ -f /var/run/keelscale-onboard.restore.sh ] && [ ! -L /var/run/keelscale-onboard.restore.sh ]; then
+        /bin/sh /var/run/keelscale-onboard.restore.sh || return 1
+        return 0
+      fi
       if [ \"\$INIT_KIND\" = \"systemd\" ]; then
         systemctl stop keelscaled.service 2>/dev/null || true
         systemctl disable keelscaled.service 2>/dev/null || true
@@ -1573,20 +1679,25 @@ else
     }
     cleanup() {
       rc=\$?
-      if [ \"\$rc\" -ne 0 ]; then rollback_tailscale || true; fi
+      if [ \"\$rc\" -ne 0 ] && [ \"\$SKIP_ROLLBACK\" != \"1\" ]; then rollback_tailscale || true; fi
     }
     trap cleanup EXIT
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
+    if [ ! -f /var/run/keelscale-onboard.rollback ] || [ -L /var/run/keelscale-onboard.rollback ]; then
+      echo \"missing onboard rollback marker\" >&2
+      exit 1
+    fi
     if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
-      APPLIED=1
-      echo \"keelscaled already Running; skipping activation/restart\"
-      exit 0
+      SKIP_ROLLBACK=1
+      echo \"keelscaled already Running; refusing activation/restart\" >&2
+      exit 42
     fi
     if [ \"\$1\" = \"systemd\" ]; then
       if systemctl is-active --quiet tailscaled.service 2>/dev/null; then TS_WAS_RUNNING=1; fi
       if systemctl is-enabled --quiet tailscaled.service 2>/dev/null; then TS_WAS_ENABLED=1; fi
+      write_marker
       systemctl stop tailscaled.service 2>/dev/null || true
       systemctl disable tailscaled.service 2>/dev/null || true
       j=0
@@ -1631,6 +1742,7 @@ else
           if [ \"\$(sysrc -f /usr/local/etc/rc.conf.d/tailscaled -n tailscaled_enable 2>/dev/null || true)\" = \"YES\" ]; then TS_WAS_ENABLED=1; fi
         fi
       fi
+      write_marker
       service tailscaled onestop 2>/dev/null || true
       if command -v sysrc >/dev/null 2>&1; then
         if [ ! -f /conf/config.xml ]; then
@@ -1670,6 +1782,11 @@ else
             TS_WAS_ENABLED=1
             [ -n \"\$TS_EN_SVC\" ] || TS_EN_SVC=\"\$ts_svc\"
           fi
+        fi
+      done
+      write_marker
+      for ts_svc in tailscale tailscaled; do
+        if [ -x \"/etc/init.d/\$ts_svc\" ]; then
           rc-service \"\$ts_svc\" stop 2>/dev/null || true
           rc-update del \"\$ts_svc\" default 2>/dev/null || true
         fi
@@ -1704,7 +1821,8 @@ else
         j=\$((j + 1))
         sleep 1
       done
-      rc-update add keelscaled default >/dev/null 2>&1 || true
+      rc-update add keelscaled default >/dev/null 2>&1 || exit 1
+      rc-update show default 2>/dev/null | grep -qw keelscaled || exit 1
       rc-service keelscaled restart || rc-service keelscaled start || exit 1
     fi
     APPLIED=1
@@ -1712,6 +1830,7 @@ else
 fi
 
 log "Registering node '$NODE_NAME' against $LOGIN_SERVER (KEEL_AUTHKEY delivered over stdin)..."
+keel_up_rc=0
 printf '%s\n' "$KEY" | ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
   login_server=\"\$1\" node_name=\"\$2\" adv_tags=\"\$3\"
   accept_routes=\"\$4\" accept_dns=\"\$5\" adv_routes=\"\$6\"
@@ -1742,7 +1861,20 @@ printf '%s\n' "$KEY" | ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
   [ \"\$force_reauth\" != \"1\" ] || set -- \"\$@\" --force-reauth
   exec \"\$@\"
 ' _ '$LOGIN_SERVER' '$NODE_NAME' '$ADV_TAGS' '$ACCEPT_ROUTES' '$ACCEPT_DNS' '$ADV_ROUTES' '$SNAT_ROUTES' '$ADV_EXIT' '$PREF_DERP' '$FORCE_REAUTH'" \
-  || die "keel up failed on '$TARGET_SSH_RAW'"
+  || keel_up_rc=$?
+if [ "$keel_up_rc" -ne 0 ]; then
+  warn "keel up failed on '$TARGET_SSH_RAW'; rolling back activation..."
+  if rollback_activation_remote; then
+    warn "activation rollback completed on '$TARGET_SSH_RAW'"
+  else
+    warn "activation rollback FAILED on '$TARGET_SSH_RAW'; manual recovery required"
+  fi
+  ONBOARD_ROLLBACK_ARMED=0
+  die "keel up failed on '$TARGET_SSH_RAW'"
+fi
+ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c 'rm -f /var/run/keelscale-onboard.rollback /var/run/keelscale-onboard.restore.sh; BK=/var/run/keelscale-onboard.backup; if [ -d \"\$BK\" ] && [ ! -L \"\$BK\" ]; then rm -rf \"\$BK\"; fi'" \
+  || warn "failed to remove onboard rollback state on '$TARGET_SSH_RAW'"
+ONBOARD_ROLLBACK_ARMED=0
 KEY=""
 
 if [ "$SKIP_DERP_SYNC" = "0" ]; then

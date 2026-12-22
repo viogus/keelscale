@@ -175,7 +175,10 @@ for _p in $$(pidof tailscaled 2>/dev/null || true); do
   [ "$$_uid" = "0" ] && { _ts=1; break; }
 done
 if [ "$$_ka" = "0" ] && [ -x /usr/local/bin/keelscaled ] && [ "$$_ts" = "0" ] && { [ -e /etc/keelscale/state.json ] || [ ! -f /etc/tailscale/tailscaled.state ]; }; then
-  /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null || true
+  if ! /usr/local/bin/keelscaled cleanup-net --force --socket /var/run/keelscale/keelscaled.sock --tun tailscale0 --state-dir /etc/keelscale 2>/dev/null; then
+    echo 'keelscaled cleanup-net failed; aborting uninstall to avoid leaving kill-switch rules' >&2
+    exit 1
+  fi
 fi
 exit 0
 endef

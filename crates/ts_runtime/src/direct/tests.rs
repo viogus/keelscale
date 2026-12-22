@@ -1883,3 +1883,46 @@ async fn post_644bda6_peer_sync_retains_rotated_inactive_disco_replay_sets() {
 
     pump.abort();
 }
+
+/// `reconcile_peer_db_to_sock` must keep state for a live peer that is new in the current
+/// netmap even when another peer's disco key was transferred in the same delta ([2B-1]).
+#[tokio::test]
+async fn post_8878c1c_reconcile_transfer_keeps_new_live_peer_state() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = NodePrivateKey::random().public_key();
+    let allow_all: BindingVerifier = Arc::new(|_, _| true);
+    let sock = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco, our_node)
+            .await
+            .expect("bind")
+            .with_binding_verifier(allow_all)
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let transferred = DiscoPrivateKey::random().public_key();
+    let fresh = DiscoPrivateKey::random().public_key();
+    let fresh_addr: SocketAddr = "198.51.100.77:41641".parse().unwrap();
+    sock.set_netmap_endpoints(fresh, [fresh_addr]);
+    assert_eq!(sock.candidate_addrs(&fresh), vec![fresh_addr]);
+
+    let mut previous = PeerDb::default();
+    previous.upsert(&node_with_keys(
+        transferred,
+        NodePrivateKey::random().public_key(),
+        "old-owner",
+    ));
+    let mut current = PeerDb::default();
+    current.upsert(&node_with_keys(
+        transferred,
+        NodePrivateKey::random().public_key(),
+        "new-owner",
+    ));
+    let mut fresh_node = node_with_keys(fresh, NodePrivateKey::random().public_key(), "fresh-peer");
+    fresh_node.underlay_addresses = vec![fresh_addr];
+    current.upsert(&fresh_node);
+    reconcile_peer_db_to_sock(&sock, false, Some(&previous), &current).await;
+    assert_eq!(
+        sock.candidate_addrs(&fresh),
+        vec![fresh_addr],
+        "same-delta new live peer's path must survive the transferred-key prune"
+    );
+}

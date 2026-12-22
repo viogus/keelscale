@@ -13,6 +13,8 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+type EstablishedMarker = Arc<dyn Fn(std::net::IpAddr, u16, std::net::IpAddr, u16) + Send + Sync>;
+
 use netstack::{netcore::Channel, netsock::TcpStream};
 use tokio::{
     io::AsyncReadExt,
@@ -173,6 +175,7 @@ pub(crate) async fn serve(
         forward_exit_egress,
         host_resolver,
         exit_proxy,
+        None,
     )
     .await;
 }
@@ -192,6 +195,7 @@ pub(crate) async fn serve_tun_netstack(
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
     exit_proxy: Option<ts_forwarder::ProxyConfig>,
+    established_marker: Option<EstablishedMarker>,
 ) {
     let overlay_channel = OverlayChannel::Lazy(forward_channel);
     serve_on_netstack(
@@ -203,6 +207,7 @@ pub(crate) async fn serve_tun_netstack(
         forward_exit_egress,
         host_resolver,
         exit_proxy,
+        established_marker,
     )
     .await;
 }
@@ -217,6 +222,7 @@ async fn serve_on_netstack(
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
     exit_proxy: Option<ts_forwarder::ProxyConfig>,
+    established_marker: Option<EstablishedMarker>,
 ) {
     tracing::debug!(%port, "peerapi server accepting");
 
@@ -250,6 +256,12 @@ async fn serve_on_netstack(
             // Dropping `stream` closes the flow; fail-closed.
             continue;
         };
+
+        if let Some(mark) = &established_marker {
+            let remote = stream.remote_addr();
+            let local = stream.local_addr();
+            mark(remote.ip(), remote.port(), local.ip(), local.port());
+        }
 
         let channel = overlay_channel.clone();
         let view_rx = view_rx.clone();
