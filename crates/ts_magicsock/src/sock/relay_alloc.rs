@@ -223,6 +223,31 @@ impl MagicSock {
                 alloc.attempts_by_target.entry(*current).or_insert(win);
             }
         }
+        // Migrate the per-key DERP signal buckets so the rotated-in key keeps the rate state of
+        // the rotated-out key instead of restarting at full burst (which would let a peer
+        // rotation reset its own DERP signal budget) (`Dual 2B-5`). Keep the MINIMUM millitokens
+        // when both keys have a bucket — the surviving budget must not exceed what the
+        // exhausted key had left — and the LATEST timestamp so the refill clock stays monotonic.
+        {
+            let previous_cid = self.disco_replay_key(previous);
+            let current_cid = self.disco_replay_key(current);
+            let mut buckets = lock(&self.derp_signal_buckets);
+            let moved: Vec<(u8, (u32, Instant))> = buckets
+                .iter()
+                .filter(|((cid, _), _)| *cid == previous_cid)
+                .map(|((_, kind), v)| (*kind, *v))
+                .collect();
+            for (kind, v) in moved {
+                buckets.remove(&(previous_cid, kind));
+                buckets
+                    .entry((current_cid, kind))
+                    .and_modify(|(mt, last)| {
+                        *mt = (*mt).min(v.0);
+                        *last = (*last).max(v.1);
+                    })
+                    .or_insert(v);
+            }
+        }
     }
 
     /// All non-loopback, non-unspecified local interface IPs (regardless of
@@ -726,9 +751,11 @@ impl MagicSock {
         if self.only_tcp_443() {
             return RelayedDisco::Consumed;
         }
-        if !self.derp_sender_is_relay_capable(&src.node_key)
-            || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
-        {
+        // Relay capability first (it does not emit into the observer stream), then the
+        // replay/rate gates, then the disco binding, which EMITS `DiscoKeyObserved` (`Dual
+        // 2B-1`), and only then the commit: a binding-rejected delivery must never poison the
+        // nonce replay state for a later legitimate one.
+        if !self.derp_sender_is_relay_capable(&src.node_key) {
             return RelayedDisco::Consumed;
         }
         let path_owner = lock(&self.paths)
@@ -736,8 +763,13 @@ impl MagicSock {
             .unwrap_or(sender);
         if self.has_seen_derp_disco_nonce(sender, rx_nonce)
             || !self.allow_derp_peer_signal(path_owner, 3)
-            || self.record_derp_disco_nonce(sender, rx_nonce)
         {
+            return RelayedDisco::Consumed;
+        }
+        if !self.call_me_maybe_sender_allowed(&sender, &src.node_key) {
+            return RelayedDisco::Consumed;
+        }
+        if self.record_derp_disco_nonce(sender, rx_nonce) {
             return RelayedDisco::Consumed;
         }
         let [a, b] = client_disco;
@@ -793,34 +825,28 @@ impl MagicSock {
         if self.only_tcp_443() {
             return;
         }
-        if !self.derp_sender_is_relay_capable(&src.node_key)
-            || !self.call_me_maybe_sender_allowed(&sender, &src.node_key)
-        {
+        // Relay capability first (it does not emit into the observer stream), then the
+        // replay/rate gates, then the binding, and only then the commit: a binding-rejected
+        // delivery must never poison the nonce replay state for a later legitimate one (`Dual
+        // 2B-1`, and the `0x09` rate-limit fix below).
+        if !self.derp_sender_is_relay_capable(&src.node_key) {
             return;
         }
         if self.has_seen_derp_disco_nonce(sender, rx_nonce) {
             return;
         }
-        let pending_target = {
-            let st = lock(&self.relay_alloc);
-            st.pending_by_gen
-                .get(&generation)
-                .map(|p| p.target_peer_disco)
-        };
-        let path_owner = match pending_target {
-            Some(target) => lock(&self.paths)
-                .inactive_owner_key(&target)
-                .unwrap_or(target),
-            None => sender,
-        };
-        if !self.allow_derp_peer_signal(path_owner, 2)
-            || self.record_derp_disco_nonce(sender, rx_nonce)
-        {
+        // Charge the SENDER's owner, not the allocation target's: a malicious third peer must be
+        // able to burn only its own bucket, never starve the target's 0x09 allowance with
+        // malformed responses (`Dual 2B` 0x09 rate-limit).
+        let sender_owner = lock(&self.paths)
+            .inactive_owner_key(&sender)
+            .unwrap_or(sender);
+        if !self.allow_derp_peer_signal(sender_owner, 2) {
             return;
         }
         let our_pub = self.our_disco_pub;
         let now = Instant::now();
-        let pending = {
+        let pending_target = {
             let mut st = lock(&self.relay_alloc);
             st.prune(now);
             let Some(peeked) = st.pending_by_gen.get(&generation) else {
@@ -831,9 +857,9 @@ impl MagicSock {
                 );
                 return;
             };
-            // Validate sender identity and `[our_pub, target_peer_disco]` pair BEFORE removing the
-            // pending allocation so a malicious third peer cannot cancel in-flight allocations by
-            // guessing `generation` (`[H-03]`).
+            // Validate sender identity and `[our_pub, target_peer_disco]` pair BEFORE committing
+            // the nonce or popping the pending allocation so a malicious third peer cannot cancel
+            // in-flight allocations by guessing `generation` (`[H-03]`).
             if peeked.relay_server_disco != sender || endpoint.server_disco != sender {
                 tracing::debug!(
                     %sender,
@@ -849,8 +875,24 @@ impl MagicSock {
                 );
                 return;
             }
-            st.pending_by_gen.remove(&generation)
+            peeked.target_peer_disco
         };
+        if !self.call_me_maybe_sender_allowed(&sender, &src.node_key) {
+            return;
+        }
+        if self.record_derp_disco_nonce(sender, rx_nonce) {
+            return;
+        }
+        // The relay server sender validated: now charge the allocation target and pop the pending
+        // allocation. (No awaits between the validation above and the pop below, so the pending
+        // entry cannot change hands.)
+        let path_owner = lock(&self.paths)
+            .inactive_owner_key(&pending_target)
+            .unwrap_or(pending_target);
+        if !self.allow_derp_peer_signal(path_owner, 2) {
+            return;
+        }
+        let pending = lock(&self.relay_alloc).pending_by_gen.remove(&generation);
         let Some(pending) = pending else {
             return;
         };

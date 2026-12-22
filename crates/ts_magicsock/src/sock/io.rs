@@ -920,26 +920,40 @@ impl MagicSock {
                     return RelayedDisco::Consumed;
                 }
                 let m = crate::metrics::metrics();
-                if self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
-                    let path_owner = lock(&self.paths)
-                        .inactive_owner_key(&sender)
-                        .unwrap_or(sender);
-                    if self.has_seen_derp_disco_nonce(sender, rx_nonce)
-                        || !self.allow_derp_peer_signal(path_owner, 0)
-                        || self.record_derp_disco_nonce(sender, rx_nonce)
-                    {
-                        return RelayedDisco::Consumed;
-                    }
+                let path_owner = lock(&self.paths)
+                    .inactive_owner_key(&sender)
+                    .unwrap_or(sender);
+                // Replay and rate gates first, then the binding verifier, and only then the
+                // commit: the verifier EMITS `DiscoKeyObserved` into the observer stream and must
+                // never observe a packet the replay/target/rate gates reject, while a packet the
+                // binding rejects must never commit replay state either — a wrong-sender DERP
+                // delivery would otherwise poison the nonce replay state and block the legitimate
+                // redelivery (`Dual 2B-1`).
+                if self.has_seen_derp_disco_nonce(sender, rx_nonce)
+                    || !self.allow_derp_peer_signal(path_owner, 0)
+                {
+                    return RelayedDisco::Consumed;
+                }
+                if !self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+                    m.disco_call_me_maybe_recv_rejected.inc();
+                    return RelayedDisco::Consumed;
+                }
+                if self.record_derp_disco_nonce(sender, rx_nonce) {
+                    return RelayedDisco::Consumed;
+                }
+                {
                     m.disco_call_me_maybe_recv.inc();
-                    self.add_call_me_maybe_endpoints(path_owner, endpoints);
-                    // Force an immediate ping of every candidate, bypassing the 5s discovery floor,
-                    // subject to the per-peer token bucket (`burst = 6`, `1/sec` sustained) checked
-                    // above before committing the nonce or mutating candidate tables (`[M-03]`).
-                    if let Err(e) = self.send_pings_to_owner_now(&path_owner, &sender).await {
+                    // Force an immediate ping of every candidate, bypassing the 5s discovery
+                    // floor, subject to the per-peer token bucket (`burst = 6`, `1/sec`
+                    // sustained) checked above before committing the nonce or mutating candidate
+                    // tables (`[M-03]`). Skip the ping sweep entirely when the member
+                    // revalidation inside `add_call_me_maybe_endpoints` refused the sender
+                    // (`RT3`/Slice-3 item 8).
+                    if self.add_call_me_maybe_endpoints(path_owner, endpoints)
+                        && let Err(e) = self.send_pings_to_owner_now(&path_owner, &sender).await
+                    {
                         tracing::debug!(error = %e, "relayed call-me-maybe immediate ping failed");
                     }
-                } else {
-                    m.disco_call_me_maybe_recv_rejected.inc();
                 }
                 RelayedDisco::Consumed
             }
@@ -947,11 +961,11 @@ impl MagicSock {
                 if self.only_tcp_443() {
                     return RelayedDisco::Consumed;
                 }
-                // Both gates, in Go's order within the Via arm: the sending node must be relay
-                // capable before its disco binding is even looked at.
-                if !self.derp_sender_is_relay_capable(derp_node_src)
-                    || !self.call_me_maybe_sender_allowed(&sender, derp_node_src)
-                {
+                // Both gates, in Go's order within the Via arm: relay capability first (it does
+                // not emit into the observer stream), then the replay/rate gates, then the disco
+                // binding, which EMITS `DiscoKeyObserved` (`Dual 2B-1`), and only then the
+                // commit, so a binding-rejected delivery never poisons the nonce replay state.
+                if !self.derp_sender_is_relay_capable(derp_node_src) {
                     crate::metrics::metrics()
                         .disco_call_me_maybe_via_recv_rejected
                         .inc();
@@ -962,8 +976,16 @@ impl MagicSock {
                     .unwrap_or(sender);
                 if self.has_seen_derp_disco_nonce(sender, rx_nonce)
                     || !self.allow_derp_peer_signal(path_owner, 1)
-                    || self.record_derp_disco_nonce(sender, rx_nonce)
                 {
+                    return RelayedDisco::Consumed;
+                }
+                if !self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+                    crate::metrics::metrics()
+                        .disco_call_me_maybe_via_recv_rejected
+                        .inc();
+                    return RelayedDisco::Consumed;
+                }
+                if self.record_derp_disco_nonce(sender, rx_nonce) {
                     return RelayedDisco::Consumed;
                 }
                 self.start_relay_handshake(path_owner, sender, endpoint)
@@ -1047,6 +1069,22 @@ impl MagicSock {
         rx_nonce: Option<[u8; 24]>,
     ) -> RelayedDisco {
         let m = crate::metrics::metrics();
+        if self.has_seen_ping(sender, tx_id)
+            || rx_nonce.is_some_and(|n| self.has_seen_derp_disco_nonce(sender, n))
+        {
+            return RelayedDisco::Consumed;
+        }
+        let path_owner = lock(&self.paths)
+            .inactive_owner_key(&sender)
+            .unwrap_or(sender);
+        if !self.allow_derp_peer_signal(path_owner, 4) {
+            return RelayedDisco::Consumed;
+        }
+        // Consult the binding verifier before committing any replay state: the verifier EMITS
+        // `DiscoKeyObserved` into the observer stream and must never observe a packet the
+        // replay/target/rate gates rejected, while a packet the binding rejects must never commit
+        // replay state either — a wrong-sender DERP delivery would otherwise poison the nonce
+        // replay state and block the legitimate redelivery (`Dual 2B-1`).
         let bound = match self.binding_verifier.as_ref() {
             Some(verify) => verify(&sender, Some(&src.node_key)),
             None => {
@@ -1063,18 +1101,6 @@ impl MagicSock {
             m.disco_ping_recv_rejected.inc();
             return RelayedDisco::Consumed;
         }
-
-        if self.has_seen_ping(sender, tx_id)
-            || rx_nonce.is_some_and(|n| self.has_seen_derp_disco_nonce(sender, n))
-        {
-            return RelayedDisco::Consumed;
-        }
-        let path_owner = lock(&self.paths)
-            .inactive_owner_key(&sender)
-            .unwrap_or(sender);
-        if !self.allow_derp_peer_signal(path_owner, 4) {
-            return RelayedDisco::Consumed;
-        }
         if self.is_replayed_ping(sender, tx_id) {
             return RelayedDisco::Consumed;
         }
@@ -1083,6 +1109,7 @@ impl MagicSock {
         {
             return RelayedDisco::Consumed;
         }
+
         let Some(bx) = self.get_or_cache_disco_box(sender, false, None) else {
             return RelayedDisco::Consumed;
         };

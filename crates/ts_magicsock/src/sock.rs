@@ -3,6 +3,7 @@
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     collections::{HashMap, VecDeque},
+    hash::BuildHasher,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -713,6 +714,12 @@ impl MagicSock {
         let bound_addr = *lock(&self.bound_addr);
         let invalidated =
             crate::pktinfo::send_to_from(&sock, buf, addr, local_ip, bound_addr).await?;
+        if invalidated {
+            // The kernel refused the pinned `local_ip` for this destination: drop the cached
+            // connected socket so the next send re-selects a working interface instead of
+            // reusing the stale pin (`Dual 2A-5`).
+            lock(&self.connected).remove(addr);
+        }
         self.note_shared_sent(addr, buf.len(), &sock, local_ip);
         Ok((true, invalidated))
     }
@@ -1561,13 +1568,14 @@ impl MagicSock {
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Instant::now();
+        let mut fresh_confirm = false;
         if self.silent_disco.load(Ordering::Relaxed)
             && self.has_pending_udp_rx.load(Ordering::Acquire)
         {
             let mut paths = lock(&self.paths);
             if let Some(pp) = paths.get_mut(peer) {
                 let had_before = pp.has_pending_udp_rx();
-                let _ =
+                fresh_confirm =
                     pp.confirm_pending_udp_rx_with_local_ip(confirmed_src, confirmed_local_ip, now);
                 let has_after = pp.has_pending_udp_rx();
                 paths.note_pending_udp_rx_delta(had_before, has_after);
@@ -1583,18 +1591,46 @@ impl MagicSock {
                 let repair = {
                     let paths = lock(&self.paths);
                     match existing {
-                        None => paths.get(peer).is_some_and(|pp| {
-                            pp.has_verified_or_netmap_candidate(confirmed_src)
-                                || pp.has_return_verified_candidate(confirmed_src)
-                        }),
+                        None => {
+                            // Never attribute the packet to `peer` when another live peer already
+                            // holds a *verified* claim on the address (`Dual 2B-2`): a competing
+                            // return-verified or trusted-best owner keeps it.
+                            let live_other_claims = paths
+                                .candidate_owners_for(&confirmed_src)
+                                .is_some_and(|owners| {
+                                    owners.iter().any(|&other| {
+                                        other != *peer
+                                            && paths.get(&other).is_some_and(|other_pp| {
+                                                other_pp.has_verified_best_addr(confirmed_src, now)
+                                                    || other_pp.has_return_verified_candidate(
+                                                        confirmed_src,
+                                                    )
+                                            })
+                                    })
+                                });
+                            !live_other_claims
+                                && paths.get(peer).is_some_and(|pp| {
+                                    pp.has_verified_or_netmap_candidate(confirmed_src)
+                                        || pp.has_return_verified_candidate(confirmed_src)
+                                        || fresh_confirm
+                                })
+                        }
                         Some(other) => {
-                            let peer_has_return_proof = paths.get(peer).is_some_and(|pp| {
-                                pp.has_return_verified_candidate(confirmed_src)
-                                    || pp.stored_best() == Some(confirmed_src)
-                            });
+                            // A stored best is only proof when it is source-verified under the
+                            // key the peer is currently using; a rotation retains it as a bare
+                            // re-probe hint. The rotating owner keeps its retained best unless
+                            // the challenger holds a fresh verified claim (`Dual 2B-2`).
+                            let peer_has_return_proof = fresh_confirm
+                                || paths.get(peer).is_some_and(|pp| {
+                                    pp.has_return_verified_candidate(confirmed_src)
+                                        || (pp.stored_best() == Some(confirmed_src)
+                                            && pp.stored_best_is_verified())
+                                });
                             let other_protected = paths.get(&other).is_some_and(|other_pp| {
-                                other_pp.best_addr(now) == Some(confirmed_src)
+                                other_pp.has_verified_best_addr(confirmed_src, now)
                                     || other_pp.has_return_verified_candidate(confirmed_src)
+                                    || (other_pp.stored_best() == Some(confirmed_src)
+                                        && other_pp.stored_best_is_verified())
                             });
                             peer_has_return_proof && !other_protected
                         }
@@ -1699,6 +1735,8 @@ impl MagicSock {
                                 && paths.get(&other).is_some_and(|pp| {
                                     pp.has_verified_best_addr(*ep, now)
                                         || pp.has_return_verified_candidate(*ep)
+                                        || (pp.has_netmap_candidate(*ep)
+                                            && pp.has_verified_best_addr(*ep, now))
                                 })
                         })
                     })
@@ -1725,7 +1763,8 @@ impl MagicSock {
             for (ep, other) in a2d_other_owners {
                 if let Some(pp) = paths.get(&other)
                     && (pp.has_verified_best_addr(ep, now)
-                        || pp.has_authenticated_disco_candidate(ep))
+                        || pp.has_authenticated_disco_candidate(ep)
+                        || (pp.has_netmap_candidate(ep) && pp.has_verified_best_addr(ep, now)))
                 {
                     other_claims.insert(ep);
                     holders.insert((ep, other));
@@ -1841,15 +1880,25 @@ impl MagicSock {
         if addrs.is_empty() {
             return out;
         }
+        // Strict tiered ranking with a deterministic tie-break inside each tier
+        // (`disco_src_hasher` over `(addr, key)`), so two equally-strong claimants can never
+        // be resolved by iteration order (`Dual 2B-6`):
+        //   verified_best > return_verified > Netmap > InboundPing
+        fn take_min(slot: &mut Option<(DiscoPublicKey, u64)>, peer: DiscoPublicKey, h: u64) {
+            if slot.as_ref().is_none_or(|(_, best)| h < *best) {
+                *slot = Some((peer, h));
+            }
+        }
         let now = Instant::now();
         let paths = lock(&self.paths);
         for &addr in addrs {
             let Some(owners) = paths.candidate_owners_for(&addr) else {
                 continue;
             };
-            let mut confirmed_owner = None;
-            let mut verified_owner = None;
-            let mut unverified_owner: Option<(DiscoPublicKey, [u8; 32])> = None;
+            let mut confirmed_owner: Option<(DiscoPublicKey, u64)> = None;
+            let mut verified_owner: Option<(DiscoPublicKey, u64)> = None;
+            let mut netmap_owner: Option<(DiscoPublicKey, u64)> = None;
+            let mut inbound_ping_owner: Option<(DiscoPublicKey, u64)> = None;
             for &other_peer in owners {
                 if exclude == Some(&other_peer) {
                     continue;
@@ -1857,29 +1906,25 @@ impl MagicSock {
                 let Some(pp) = paths.get(&other_peer) else {
                     continue;
                 };
+                let h = self
+                    .disco_src_hasher
+                    .hash_one((addr, other_peer.to_bytes()));
                 if pp.has_verified_best_addr(addr, now) {
-                    confirmed_owner = Some(other_peer);
-                    break;
-                }
-                if verified_owner.is_none() && pp.has_return_verified_candidate(addr) {
-                    verified_owner = Some(other_peer);
-                } else if pp.has_netmap_candidate(addr)
-                    || pp.has_authenticated_disco_candidate(addr)
-                {
-                    let key = other_peer.to_bytes();
-                    if unverified_owner
-                        .as_ref()
-                        .is_none_or(|(_, best)| key < *best)
-                    {
-                        unverified_owner = Some((other_peer, key));
-                    }
+                    take_min(&mut confirmed_owner, other_peer, h);
+                } else if pp.has_return_verified_candidate(addr) {
+                    take_min(&mut verified_owner, other_peer, h);
+                } else if pp.has_netmap_candidate(addr) {
+                    take_min(&mut netmap_owner, other_peer, h);
+                } else if pp.has_authenticated_disco_candidate(addr) {
+                    take_min(&mut inbound_ping_owner, other_peer, h);
                 }
             }
             if let Some(owner) = confirmed_owner
                 .or(verified_owner)
-                .or_else(|| unverified_owner.map(|(owner, _)| owner))
+                .or(netmap_owner)
+                .or(inbound_ping_owner)
             {
-                out.insert(addr, owner);
+                out.insert(addr, owner.0);
             }
         }
         out
@@ -2315,14 +2360,24 @@ impl MagicSock {
         }
 
         let orphan_addrs: Vec<SocketAddr> = {
-            let paths = lock(&self.paths);
-            let current_pp = paths.get(current);
-            lock(&self.addr_to_disco)
+            // Snapshot the owning keys under `addr_to_disco` FIRST and release it before taking
+            // `paths`: `endpoint_owners` → disjoint `paths`/`addr_to_disco` is the order
+            // everywhere else, and holding `paths` while locking `addr_to_disco` invites a
+            // deadlock against a thread that holds `addr_to_disco` and waits on `paths`
+            // (`Dual 2B-5`).
+            let owned: Vec<(SocketAddr, DiscoPublicKey)> = lock(&self.addr_to_disco)
                 .iter()
                 .filter_map(|(&addr, owner)| {
-                    ((*owner == *previous || *owner == *current)
-                        && (evicted_set.contains(&addr)
-                            || !current_pp.is_some_and(|pp| pp.has_candidate(addr))))
+                    (*owner == *previous || *owner == *current).then_some((addr, *owner))
+                })
+                .collect();
+            let paths = lock(&self.paths);
+            let current_pp = paths.get(current);
+            owned
+                .into_iter()
+                .filter_map(|(addr, _owner)| {
+                    (evicted_set.contains(&addr)
+                        || !current_pp.is_some_and(|pp| pp.has_candidate(addr)))
                     .then_some(addr)
                 })
                 .collect()

@@ -1007,6 +1007,14 @@ impl RelayPaths {
             let entry = self.by_peer.entry(*current).or_default();
             for mut slot in prev_slots {
                 let key = slot.slot_key();
+                // A slot whose handshake belongs to `previous` must have advertised `previous` in
+                // its client pair; anything else is a torn re-key artifact that would pin a stale
+                // key into `peer_disco`/`client_disco` forever. Drop it rather than carry the
+                // mismatch forward (`Dual 2B-3`).
+                if slot.peer_disco == *previous && !slot.endpoint.client_disco.contains(previous) {
+                    dropped_keys.push(key);
+                    continue;
+                }
                 if entry.len() < MAX_RELAY_SLOTS_PER_PEER
                     && !entry
                         .iter()
@@ -1014,6 +1022,9 @@ impl RelayPaths {
                 {
                     if slot.peer_disco == *previous {
                         slot.peer_disco = *current;
+                        // `client_disco` still names the advertised pair `{us, previous}`: keep
+                        // it untouched so [`resolve_challenge_owner`] can still match a server
+                        // challenge naming the old key after the rekey.
                     }
                     moved_keys.push(key);
                     entry.push(slot);
@@ -1180,6 +1191,75 @@ impl RelayPaths {
         self.forget_addrs(peer);
         self.incumbent_slot.remove(peer);
         self.by_peer.remove(peer);
+    }
+
+    /// Drop every slot whose handshake belongs to one of `dead` peer disco keys, cleaning the
+    /// `(addr, VNI)` reverse attributions and incumbent hysteresis slot-by-slot (`Dual 2B-3`).
+    /// Used when a disco key is detached (transferred to another peer) or revoked, so a dead
+    /// key's relay slots never outlive the key under a still-live owning peer.
+    pub(crate) fn remove_slots_with_peer_disco(
+        &mut self,
+        dead: &std::collections::HashSet<DiscoPublicKey>,
+    ) {
+        if dead.is_empty() {
+            return;
+        }
+        let mut evicted: Vec<RelaySlotKey> = Vec::new();
+        for slots in self.by_peer.values() {
+            for slot in slots {
+                if dead.contains(&slot.peer_disco) {
+                    evicted.push(slot.slot_key());
+                }
+            }
+        }
+        self.drop_slot_keys(&evicted);
+    }
+
+    /// Slot-level pruning for `retain_peers_with_inactive`: drop every slot whose handshake
+    /// belongs to a disco key outside `keep` (live active + retained inactive keys), even when
+    /// the slot's owning peer is still live, keeping `by_addr_vni` and `incumbent_slot` in
+    /// lockstep (`Dual 2B-3`).
+    pub(crate) fn retain_peer_disco_slots(
+        &mut self,
+        keep: &std::collections::HashSet<DiscoPublicKey>,
+    ) {
+        let mut evicted: Vec<RelaySlotKey> = Vec::new();
+        for slots in self.by_peer.values() {
+            for slot in slots {
+                if !keep.contains(&slot.peer_disco) {
+                    evicted.push(slot.slot_key());
+                }
+            }
+        }
+        self.drop_slot_keys(&evicted);
+    }
+
+    /// Shared removal path for slot-level pruning: clear `by_addr_vni` attributions and incumbent
+    /// hysteresis for each `(server_disco, vni)` (unique per slot across peers by construction),
+    /// then drop the matching slots and any peer left without one.
+    fn drop_slot_keys(&mut self, keys: &[RelaySlotKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let dead: std::collections::HashSet<RelaySlotKey> = keys.iter().copied().collect();
+        for &(srv, vni) in keys {
+            let peer = self.by_peer.iter().find_map(|(peer, slots)| {
+                slots
+                    .iter()
+                    .any(|s| s.slot_key() == (srv, vni))
+                    .then_some(*peer)
+            });
+            if let Some(peer) = peer {
+                self.forget_slot_addrs(&peer, &srv, vni);
+                if self.incumbent_slot.get(&peer) == Some(&(srv, vni)) {
+                    self.incumbent_slot.remove(&peer);
+                }
+            }
+        }
+        self.by_peer.retain(|_, slots| {
+            slots.retain(|s| !dead.contains(&s.slot_key()));
+            !slots.is_empty()
+        });
     }
 
     /// Drop every peer-relay path and reverse address mapping (`[H-05]`).

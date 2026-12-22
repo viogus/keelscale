@@ -112,6 +112,10 @@ enum Entry {
         last_used: Instant,
         /// Canonical local IP this socket is actually bound to, if known.
         bound_local_ip: Option<IpAddr>,
+        /// Whether this socket was opened with an expected local IP (interface pin). A pin that
+        /// the caller later clears (`expected_local_ip == None`) means the interface was
+        /// invalidated: the pinned socket must not be reused for the failover path (`Dual 2B-7`).
+        pinned: bool,
         /// Consecutive failed sends on `sock`.
         failures: u32,
         /// Whether at least one single-datagram `send` has completed on `sock`. On macOS with a
@@ -173,11 +177,15 @@ impl ConnectedSockets {
                 sock,
                 last_used,
                 bound_local_ip,
+                pinned,
                 ..
             } => {
-                if expected_local_ip
-                    .is_some_and(|want| *bound_local_ip != Some(want.to_canonical()))
-                {
+                if match expected_local_ip {
+                    Some(want) => *bound_local_ip != Some(want.to_canonical()),
+                    // A cleared pin invalidates the selected interface: the pinned socket must
+                    // not serve the failover path (`Dual 2B-7`).
+                    None => *pinned,
+                } {
                     true
                 } else {
                     *last_used = Instant::now();
@@ -187,7 +195,7 @@ impl ConnectedSockets {
             _ => return None,
         };
         if stale {
-            self.revert(addr, "local_ip changed");
+            self.revert(addr, "local_ip pin cleared or changed");
         }
         None
     }
@@ -205,11 +213,15 @@ impl ConnectedSockets {
                 last_used,
                 warmed,
                 bound_local_ip,
+                pinned,
                 ..
             } => {
-                if expected_local_ip
-                    .is_some_and(|want| *bound_local_ip != Some(want.to_canonical()))
-                {
+                if match expected_local_ip {
+                    Some(want) => *bound_local_ip != Some(want.to_canonical()),
+                    // A cleared pin invalidates the selected interface: the pinned socket must
+                    // not serve the failover path (`Dual 2B-7`).
+                    None => *pinned,
+                } {
                     true
                 } else {
                     *last_used = Instant::now();
@@ -219,7 +231,7 @@ impl ConnectedSockets {
             _ => return None,
         };
         if stale {
-            self.revert(addr, "local_ip changed");
+            self.revert(addr, "local_ip pin cleared or changed");
         }
         None
     }
@@ -271,6 +283,7 @@ impl ConnectedSockets {
                         pump,
                         last_used: now,
                         bound_local_ip,
+                        pinned: expected_local_ip.is_some(),
                         failures: 0,
                         warmed: false,
                         received,
@@ -282,7 +295,17 @@ impl ConnectedSockets {
             }
             Err(e) => {
                 tracing::debug!(%addr, error = %e, "magicsock: connected socket failed; staying on shared socket");
-                self.entries.insert(addr, Entry::Failed);
+                // A pinned `local_ip` that no longer matches the route to `addr` (multihomed
+                // host, non-default WAN path) must not latch `Failed` forever: drop the entry so
+                // the next counted send retries the open, with a freshly route-selected source
+                // once the caller clears the invalidated pin (`Dual 2B-7`). Unpinned failures
+                // (bind/connect refused on the shared socket's own address) keep the `Failed`
+                // latch to bound the retry cost.
+                if expected_local_ip.is_some() {
+                    self.entries.remove(&addr);
+                } else {
+                    self.entries.insert(addr, Entry::Failed);
+                }
             }
         }
     }
@@ -428,8 +451,15 @@ fn open(
     dont_fragment: bool,
     expected_local_ip: Option<IpAddr>,
 ) -> std::io::Result<UdpSocket> {
-    let s = reuse_port_socket(local)?;
-    let mapped_remote = crate::pktinfo::map_dst_for_socket(remote, local.is_ipv6());
+    // When the caller pins an interface, bind the connected socket to it on the shared port so
+    // the kernel sources from the pinned interface directly (`Dual 2B-7`). Unpinned, bind to the
+    // shared socket's address and let the route pick the source.
+    let bind_addr = match expected_local_ip {
+        Some(want) => SocketAddr::new(want.to_canonical(), local.port()),
+        None => local,
+    };
+    let s = reuse_port_socket(bind_addr)?;
+    let mapped_remote = crate::pktinfo::map_dst_for_socket(remote, bind_addr.is_ipv6());
     s.connect(&mapped_remote.into())?;
     if let Some(want) = expected_local_ip {
         let actual = s
@@ -449,11 +479,11 @@ fn open(
             ));
         }
     }
-    if dont_fragment && local.is_ipv4() && remote.is_ipv4() {
+    if dont_fragment && bind_addr.is_ipv4() && remote.is_ipv4() {
         set_dont_fragment(&s)?;
     }
     let sock = UdpSocket::from_std(s.into())?;
-    crate::pktinfo::enable_pktinfo(&sock, local.is_ipv6());
+    crate::pktinfo::enable_pktinfo(&sock, bind_addr.is_ipv6());
     crate::sock::tune_socket_buffers(&sock);
     Ok(sock)
 }
@@ -720,6 +750,7 @@ mod tests {
                     pump,
                     last_used: now,
                     bound_local_ip: Some(local),
+                    pinned: true,
                     failures: 0,
                     warmed: false,
                     received: Arc::new(AtomicBool::new(false)),
@@ -739,5 +770,53 @@ mod tests {
         assert!(c.socket_for_batch(second, Some(other_local)).is_none());
         assert_eq!(c.ready_count(), 0);
         assert!(!c.entries.contains_key(&second));
+    }
+
+    /// A socket opened for a pinned interface must not be reused after the caller clears the
+    /// pin (`expected_local_ip == None`); an unpinned socket serves any caller (`Dual 2B-7`).
+    #[tokio::test]
+    async fn post_644bda6_pinned_socket_reverts_when_pin_cleared() {
+        let (mut c, _rx) = ConnectedSockets::new(on());
+        let pinned = "127.0.0.1:2".parse().unwrap();
+        let plain = "127.0.0.1:3".parse().unwrap();
+        let bound = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = bound.local_addr().unwrap().ip().to_canonical();
+        let now = Instant::now();
+        for (addr, pinned) in [(pinned, true), (plain, false)] {
+            let pump = tokio::spawn(std::future::pending::<()>()).abort_handle();
+            c.entries.insert(
+                addr,
+                Entry::Ready {
+                    sock: bound.clone(),
+                    pump,
+                    last_used: now,
+                    bound_local_ip: Some(local),
+                    pinned,
+                    failures: 0,
+                    warmed: false,
+                    received: Arc::new(AtomicBool::new(false)),
+                    quiet_since: now,
+                },
+            );
+            c.ready += 1;
+        }
+
+        // Clearing the pin invalidates the interface: the pinned socket is reverted, not reused.
+        assert!(c.socket_for(pinned, None).is_none());
+        assert_eq!(c.ready_count(), 1);
+        assert!(!c.entries.contains_key(&pinned));
+
+        // An unpinned socket serves callers that pass no pin.
+        assert!(c.socket_for(plain, None).is_some());
+        assert_eq!(c.ready_count(), 1);
+
+        // And still reverts on a mismatched pin.
+        let other_local = if local.is_ipv4() {
+            IpAddr::V6(core::net::Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(core::net::Ipv4Addr::LOCALHOST)
+        };
+        assert!(c.socket_for(plain, Some(other_local)).is_none());
+        assert_eq!(c.ready_count(), 0);
     }
 }

@@ -401,9 +401,18 @@ pub(super) async fn reconcile_peer_db_to_sock(
     }
     // Prune departed peers before applying `set_netmap_endpoints` so removed owners never block
     // immediate endpoint reassignment in the same delta. Keep currently valid inactive disco keys
-    // (including the old key during a rotation) so their replay sets survive the prune.
-    sock.retain_peers_with_inactive(&live, &live_inactive);
-
+    // (including the old key during a rotation) so their replay sets survive the prune. But apply
+    // every changed/rotated peer's `set_peer_inactive_disco` BEFORE the prune (`Dual 2B-4`): a
+    // rotated-out key must already be demoted from a live `by_active` owner to an inactive slot
+    // when `retain_peers_with_inactive` runs, else the prune keeps phantom `by_active`/relay-path
+    // state for the old key and a later re-addition can bypass `MAX_RELAY_SLOTS` accounting.
+    struct PeerUpdate {
+        disco: DiscoPublicKey,
+        underlay: Vec<SocketAddr>,
+        cur_inact: Option<DiscoPublicKey>,
+        unchanged: bool,
+    }
+    let mut updates = Vec::new();
     for (peer_id, node) in current.peers() {
         if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
             continue;
@@ -422,13 +431,26 @@ pub(super) async fn reconcile_peer_db_to_sock(
                     })
                     && prev.inactive_disco_key(*peer_id) == cur_inact
             });
-        if !unchanged {
-            if sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied())
-                && !needs_probe.contains(&disco)
-            {
-                needs_probe.push(disco);
-            }
-            sock.set_peer_inactive_disco(disco, cur_inact);
+        updates.push(PeerUpdate {
+            disco,
+            underlay: node.underlay_addresses.clone(),
+            cur_inact,
+            unchanged,
+        });
+    }
+    for u in &updates {
+        if !u.unchanged {
+            sock.set_peer_inactive_disco(u.disco, u.cur_inact);
+        }
+    }
+    sock.retain_peers_with_inactive(&live, &live_inactive);
+
+    for u in &updates {
+        if !u.unchanged
+            && sock.set_netmap_endpoints(u.disco, u.underlay.iter().copied())
+            && !needs_probe.contains(&u.disco)
+        {
+            needs_probe.push(u.disco);
         }
     }
 

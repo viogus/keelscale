@@ -750,6 +750,13 @@ impl MagicSock {
         }
         let mut rx_nonce = [0u8; 24];
         rx_nonce.copy_from_slice(&frame[38..62]);
+        // Replay check before any box work, uniform for every DERP-handled disco frame type:
+        // a nonce we have already committed must never be re-opened, regardless of which arm
+        // handles it (`Dual 2B-1` cross-transport replay). Per-arm checks below stay as a
+        // second line of defense.
+        if self.has_seen_derp_disco_nonce(claimed_sender, rx_nonce) {
+            return Err(crate::error::DiscoError::Malformed);
+        }
         let existing = {
             let mut boxes = lock(&self.disco_boxes);
             boxes.get_mut(&claimed_sender).map(|(bx, ts, _)| {

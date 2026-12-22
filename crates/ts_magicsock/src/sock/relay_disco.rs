@@ -405,6 +405,19 @@ impl MagicSock {
             m.disco_ping_recv_rejected.inc();
             return Ok(());
         };
+        // Replay and rate gates first, then the binding verifier, and only then the commit: the
+        // verifier EMITS `DiscoKeyObserved` into the observer stream and must never observe a
+        // packet the replay/target/rate gates reject, while a packet the binding rejects must
+        // never commit replay state either — a wrong-sender delivery would otherwise poison the
+        // nonce replay state and block the legitimate redelivery (`Dual 2B-1`).
+        if self.has_seen_ping(sender, tx_id) {
+            tracing::trace!(%sender, %from, ?tx_id, vni, "dropping replayed relayed disco ping");
+            m.disco_ping_recv_rejected.inc();
+            return Ok(());
+        }
+        if !self.try_take_udp_disco_token_for(sender) {
+            return Ok(());
+        }
         let bound = match self.binding_verifier.as_ref() {
             Some(verify) => verify(&sender, Some(&claimed_node_key)),
             None => {
@@ -415,14 +428,6 @@ impl MagicSock {
         if !bound {
             tracing::debug!(%from, "dropping relayed ping: node key not bound to sender disco key");
             m.disco_ping_recv_rejected.inc();
-            return Ok(());
-        }
-        if self.has_seen_ping(sender, tx_id) {
-            tracing::trace!(%sender, %from, ?tx_id, vni, "dropping replayed relayed disco ping");
-            m.disco_ping_recv_rejected.inc();
-            return Ok(());
-        }
-        if !self.try_take_udp_disco_token_for(sender) {
             return Ok(());
         }
         if self.is_replayed_ping(sender, tx_id) {
@@ -924,17 +929,23 @@ impl MagicSock {
         &self,
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
-    ) {
+    ) -> bool {
+        self.record_path_cofactor(peer);
+        let _owners = lock(&self.endpoint_owners);
+        // RT3/Slice-3 item 8: re-check membership inside the critical section, under the
+        // read-only member verifier, so a peer concurrently removed from the peer DB cannot be
+        // re-inserted through endpoint fan-in. Callers skip the Pong/Ping emission on `false`.
+        if !self.is_known_member_readonly(&peer) {
+            return false;
+        }
         let eps: Vec<SocketAddr> = endpoints
             .into_iter()
             .map(canonical_socket_addr)
             .filter(|ep| self.is_learnable_candidate(ep))
             .collect();
         if eps.is_empty() {
-            return;
+            return true;
         }
-        self.record_path_cofactor(peer);
-        let _owners = lock(&self.endpoint_owners);
         let evicted = {
             let now = Instant::now();
             let mut paths = lock(&self.paths);
@@ -946,7 +957,7 @@ impl MagicSock {
             out
         };
         if evicted.is_empty() {
-            return;
+            return true;
         }
         let fallback_owners = self.find_fallback_owners(&evicted, Some(&peer));
         let mut a2d = lock(&self.addr_to_disco);
@@ -971,6 +982,7 @@ impl MagicSock {
                 connected.remove(ep);
             }
         }
+        true
     }
 
     pub(super) fn disco_src_slot(&self, ip: IpAddr) -> usize {
@@ -1170,6 +1182,18 @@ impl MagicSock {
             Some(verify) => verify(sender),
             None => self.disco_sender_is_member(sender),
         }
+    }
+
+    /// Membership check for use inside the `endpoint_owners` critical section (`RT3`/Slice-3
+    /// item 8): read-only over the installed member verifier, never falling back to the binding
+    /// verifier (which emits `DiscoKeyObserved`) and never emitting. With no member verifier
+    /// installed, the binding verifier already ran as the membership gate on the way in, so this
+    /// reports `true` and lets the pre-existing behavior stand.
+    pub(super) fn is_known_member_readonly(&self, sender: &DiscoPublicKey) -> bool {
+        self.member_verifier
+            .as_ref()
+            .map(|verify| verify(sender))
+            .unwrap_or(true)
     }
 
     pub(super) fn disco_sender_is_member(&self, sender: &DiscoPublicKey) -> bool {
@@ -1544,6 +1568,24 @@ impl MagicSock {
                     m.disco_ping_recv_rejected.inc();
                     return Ok(());
                 };
+                if !self.pong_reply_target_allowed(&from) {
+                    tracing::debug!(%from, "dropping disco ping with disallowed reply target");
+                    m.disco_ping_recv_rejected.inc();
+                    return Ok(());
+                }
+                if self.has_seen_ping(sender, tx_id) {
+                    tracing::trace!(%sender, %from, ?tx_id, "dropping replayed disco ping");
+                    m.disco_ping_recv_rejected.inc();
+                    return Ok(());
+                }
+                if !self.try_take_udp_disco_token_for(sender) {
+                    return Ok(());
+                }
+                // Consult the binding verifier before committing any replay state: the verifier
+                // EMITS `DiscoKeyObserved` into the observer stream and must never observe a
+                // packet the replay/target/rate gates rejected, while a packet the binding rejects
+                // must never commit replay state either — a wrong-sender delivery would otherwise
+                // poison the nonce replay state and block the legitimate redelivery (`Dual 2B-1`).
                 match self.binding_verifier.as_ref() {
                     Some(verify) => {
                         if !verify(&sender, Some(&claimed_node_key)) {
@@ -1564,20 +1606,6 @@ impl MagicSock {
                         m.disco_ping_recv_rejected.inc();
                         return Ok(());
                     }
-                }
-
-                if !self.pong_reply_target_allowed(&from) {
-                    tracing::debug!(%from, "dropping disco ping with disallowed reply target");
-                    m.disco_ping_recv_rejected.inc();
-                    return Ok(());
-                }
-                if self.has_seen_ping(sender, tx_id) {
-                    tracing::trace!(%sender, %from, ?tx_id, "dropping replayed disco ping");
-                    m.disco_ping_recv_rejected.inc();
-                    return Ok(());
-                }
-                if !self.try_take_udp_disco_token_for(sender) {
-                    return Ok(());
                 }
                 if self.is_replayed_ping(sender, tx_id) {
                     tracing::trace!(%sender, %from, ?tx_id, "dropping replayed disco ping");
@@ -1603,8 +1631,17 @@ impl MagicSock {
                 // entry (`RT2 M-2`). Contention test, candidate learning, and attribution all
                 // happen under one `endpoint_owners` critical section so a concurrent netmap
                 // update cannot be overwritten by an unverified InboundPing.
-                let (path_owner, canon_from, contested) =
-                    self.learn_inbound_ping_source(sender, from);
+                let Some((path_owner, canon_from, contested)) =
+                    self.learn_inbound_ping_source(sender, from)
+                else {
+                    tracing::debug!(
+                        %sender,
+                        %from,
+                        "dropping disco ping: sender is no longer a known member"
+                    );
+                    m.disco_ping_recv_rejected.inc();
+                    return Ok(());
+                };
                 if let Some(ip) = local_ip {
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&path_owner) {
@@ -1622,16 +1659,15 @@ impl MagicSock {
                 if contested && self.allow_derp_peer_signal(path_owner, 5) {
                     let probe_tx: disco::TxId = rand::random();
                     let probe_now = Instant::now();
+                    // The contested arm records no InboundPing candidate (`Dual 2A-4`), so arm the
+                    // probe directly on the owner: `note_ping_sent_tracked` creates a default
+                    // (source-less) in-flight entry that stays inert for attribution until a pong
+                    // proves the path.
                     let armed = {
                         let mut paths = lock(&self.paths);
-                        if let Some(pp) = paths.get_mut(&path_owner)
-                            && pp.has_candidate(canon_from)
-                        {
-                            pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
-                            true
-                        } else {
-                            false
-                        }
+                        let pp = self.peer_paths_entry(&mut paths, path_owner);
+                        pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
+                        true
                     };
                     if armed
                         && let Some(bx) = self.get_or_cache_disco_box(sender, false, None)
@@ -1894,15 +1930,22 @@ impl MagicSock {
 
     /// Learn an authenticated inbound ping's source for `sender` under a single
     /// `endpoint_owners` critical section. Returns the resolved active path owner, the
-    /// canonical source address, and whether another peer currently owns that address.
+    /// canonical source address, and whether another peer currently owns that address — or
+    /// `None` when the member revalidation (`RT3`/Slice-3 item 8) finds the sender is no longer a
+    /// known member, in which case the caller drops the ping without ponging or probing.
     fn learn_inbound_ping_source(
         &self,
         sender: DiscoPublicKey,
         from: SocketAddr,
-    ) -> (DiscoPublicKey, SocketAddr, bool) {
+    ) -> Option<(DiscoPublicKey, SocketAddr, bool)> {
         let canon_from = canonical_socket_addr(from);
         let now = Instant::now();
         let _owners = lock(&self.endpoint_owners);
+        // Re-check membership inside the critical section, under the read-only member verifier,
+        // so a peer concurrently removed from the peer DB cannot be re-inserted here.
+        if !self.is_known_member_readonly(&sender) {
+            return None;
+        }
         let path_owner = lock(&self.paths)
             .inactive_owner_key(&sender)
             .unwrap_or(sender);
@@ -1911,43 +1954,14 @@ impl MagicSock {
             Some(other) if other != path_owner
         );
         if !self.is_valid_peer_disco_key(&path_owner) {
-            return (path_owner, canon_from, pre_contested);
+            return Some((path_owner, canon_from, pre_contested));
         }
         if pre_contested {
-            if self.is_learnable_candidate(&canon_from) {
-                let evicted = {
-                    let mut paths = lock(&self.paths);
-                    let evicted = self
-                        .peer_paths_entry(&mut paths, path_owner)
-                        .add_inbound_ping_candidates_at([canon_from], now)
-                        .evicted;
-                    paths.sync_peer_candidates(path_owner);
-                    evicted
-                };
-                self.record_path_cofactor(path_owner);
-                if !evicted.is_empty() {
-                    let fallback_owners = self.find_fallback_owners(&evicted, Some(&path_owner));
-                    let mut a2d = lock(&self.addr_to_disco);
-                    let mut released = Vec::with_capacity(evicted.len());
-                    for ep in &evicted {
-                        if a2d.get(ep) == Some(&path_owner) {
-                            if let Some(&fb) = fallback_owners.get(ep) {
-                                a2d.insert(*ep, fb);
-                            } else {
-                                a2d.remove(ep);
-                                released.push(*ep);
-                            }
-                        }
-                    }
-                    drop(a2d);
-                    if !released.is_empty() {
-                        let mut connected = lock(&self.connected);
-                        for ep in released {
-                            connected.remove(ep);
-                        }
-                    }
-                }
-            }
+            // The address is contested: another peer owns it in `addr_to_disco`. Record NOTHING
+            // here (`Dual 2A-4`): an InboundPing candidate recorded while contested would let an
+            // unverified inbound ping churn the candidate table under the incumbent's feet and
+            // could later win a fallback attribution it never proved. The caller still probes
+            // (rate-limited, kind 5) to measure the path; only a pong can start earning trust.
         } else if self.is_learnable_candidate(&canon_from) {
             self.add_peer_endpoints_locked(path_owner, vec![canon_from], now);
         }
@@ -1955,7 +1969,7 @@ impl MagicSock {
             lock(&self.addr_to_disco).get(&canon_from).copied(),
             Some(other) if other != path_owner
         );
-        (path_owner, canon_from, contested)
+        Some((path_owner, canon_from, contested))
     }
 
     pub(super) fn record_pending_udp_rx_with_local_ip(
@@ -2088,6 +2102,11 @@ impl MagicSock {
         if !paths.has_any_pending_udp_rx() {
             self.has_pending_udp_rx.store(false, Ordering::Release);
         }
+        drop(paths);
+        // Drop any relay slot whose handshake belongs to a transferred key; the slot's owning
+        // peer keeps its other slots and a dead key's relay state cannot outlive the key
+        // (`Dual 2B-3`).
+        lock(&self.relay_paths).remove_slots_with_peer_disco(transferred);
     }
 
     pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
@@ -2157,6 +2176,13 @@ impl MagicSock {
         for peer in dead_relay {
             relay.remove(&peer);
         }
+        // Slot-level pruning (`Dual 2B-3`): drop any remaining slot whose handshake belongs to
+        // a key outside live + retained-inactive (an inactive key that was revoked or
+        // transferred away), even when the slot's owning peer is still live.
+        let mut keep_slots: std::collections::HashSet<DiscoPublicKey> =
+            live.iter().copied().collect();
+        keep_slots.extend(live_inactive.iter().copied());
+        relay.retain_peer_disco_slots(&keep_slots);
         let mut live_relay_peers = std::collections::HashSet::new();
         for peer in relay.peers() {
             live_relay_peers.insert(peer);

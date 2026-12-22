@@ -293,6 +293,12 @@ pub struct PeerPaths {
     candidates: HashMap<SocketAddr, Candidate>,
     in_flight: HashMap<TxId, InFlight>,
     best: Option<SocketAddr>,
+    /// Whether the candidate currently held in [`best`](Self::best) was confirmed by an exact
+    /// source-verified pong under the peer's current active disco key. The stored best survives a
+    /// disco-key rotation ([`invalidate_disco_path`](Self::invalidate_disco_path)) as a bare
+    /// re-probe hint, but the verification does not: an unverified retained best is never proof
+    /// that the peer still owns the path (`Dual 2B-2`).
+    best_source_verified: bool,
     trust_until: Option<Instant>,
     /// When we last full-pinged *every* candidate (the discovery sweep), if ever. Gates the
     /// `UPGRADE_UDP_DIRECT_INTERVAL` periodic re-probe that overrides the `GOOD_ENOUGH_LATENCY`
@@ -546,6 +552,12 @@ impl PeerPaths {
             CandidateSource::CallMeMaybe => 0u8,
         };
 
+        // Every address this merge carries must be protected from eviction while the set is
+        // folded in, exactly like `add_candidates` protects the addresses of one message: evicting
+        // a candidate that a later iteration re-adds would drop its measured state (latency,
+        // local_ip, source_verified) and re-stamp it as brand new (`Dual 2B-8`).
+        let named_now: Vec<SocketAddr> = learned.iter().map(|&(a, _, _, _)| a).collect();
+
         for (addr, src, verified, orig_ts) in learned {
             if let Some(dst) = self.candidates.get_mut(&addr) {
                 if rank(src) > rank(dst.source) {
@@ -561,7 +573,7 @@ impl PeerPaths {
                 continue;
             }
             if self.learned_candidate_count() >= MAX_LEARNED_CANDIDATES_PER_PEER {
-                let Some(stalest) = self.stalest_evictable_learned(&[]) else {
+                let Some(stalest) = self.stalest_evictable_learned(&named_now) else {
                     continue;
                 };
                 let stalest_ts = self.candidates.get(&stalest).and_then(|c| c.last_learned);
@@ -886,6 +898,7 @@ impl PeerPaths {
     /// candidates), the in-flight probes are also cleared since they were sent from the old socket.
     pub fn invalidate_best(&mut self) {
         self.best = None;
+        self.best_source_verified = false;
         self.trust_until = None;
         self.confirmed_by = None;
         self.clear_pending_udp_rx();
@@ -950,6 +963,7 @@ impl PeerPaths {
     pub fn invalidate_disco_path(&mut self) {
         self.trust_until = None;
         self.confirmed_by = None;
+        self.best_source_verified = false;
         self.clear_pending_udp_rx();
         self.in_flight.clear();
         self.last_full_ping = None;
@@ -1003,6 +1017,7 @@ impl PeerPaths {
             && !self.candidates.contains_key(&best)
         {
             self.best = None;
+            self.best_source_verified = false;
             self.trust_until = None;
             self.confirmed_by = None;
             self.clear_pending_udp_rx();
@@ -1331,6 +1346,7 @@ impl PeerPaths {
             && self.in_flight.contains_key(&tx_id)
         {
             self.best = None;
+            self.best_source_verified = false;
             self.trust_until = None;
         }
         let rtt = self.note_pong(tx_id, from, now)?;
@@ -1501,6 +1517,12 @@ impl PeerPaths {
         self.best
     }
 
+    /// Whether the stored best is currently backed by a source-verified confirmation under the
+    /// peer's active disco key (`false` after a rotation retained it as an address hint).
+    pub(crate) fn stored_best_is_verified(&self) -> bool {
+        self.best.is_some() && self.best_source_verified
+    }
+
     /// A candidate's measured latency as stored. Test-only: pins that a disco-key change clears
     /// it ([`invalidate_disco_path`](Self::invalidate_disco_path)).
     #[cfg(test)]
@@ -1516,6 +1538,10 @@ impl PeerPaths {
         };
         let previous = self.best;
         let best_untrusted = self.best_addr(now).is_none();
+        let confirmed_verified = self
+            .candidates
+            .get(&confirmed)
+            .is_some_and(|c| c.source_verified);
         let better = self
             .best
             .and_then(|addr| {
@@ -1527,6 +1553,7 @@ impl PeerPaths {
             .is_none_or(|current| better_addr((confirmed, latency), current));
         if best_untrusted || better {
             self.best = Some(confirmed);
+            self.best_source_verified = confirmed_verified;
         }
         // A rival's pong cannot refresh the held best. Once that trust expires, the first
         // matching pong wins even if the dead best had a much faster RTT.

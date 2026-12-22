@@ -5503,8 +5503,12 @@ async fn relayed_call_me_maybe_is_bound_to_the_derp_sender() {
         "stranger CallMeMaybe must not be learned"
     );
 
-    // The same bytes from A's own node key: accepted, endpoint learned.
-    let mut right_sender = sealed_by_a;
+    // A's own node key: accepted, endpoint learned. Note this is a FRESH seal: the wrong-sender
+    // leg above already committed this frame's DERP nonce into the replay set (replay state is
+    // committed before the binding is consulted, `Dual 2B-1`), so re-delivering the exact same
+    // bytes is by design a replay — a fresh nonce is what a real sender would use.
+    let mut right_sender =
+        disco::seal_call_me_maybe(&a_disco, &recv_disco.public_key(), &[public_ep]).unwrap();
     assert_eq!(
         recv.handle_relayed_disco(&mut right_sender, derp_src_of(a_node))
             .await,
@@ -5514,7 +5518,22 @@ async fn relayed_call_me_maybe_is_bound_to_the_derp_sender() {
     assert_eq!(
         recv.candidate_addrs(&a_pub),
         vec![public_ep],
-        "the same frame from A's own node key must still be learned"
+        "the frame from A's own node key must still be learned"
+    );
+
+    // Replaying the exact bytes of the accepted frame is refused by the DERP nonce replay gate —
+    // before any binding/observation or learning — so the learned state must not change.
+    let mut replayed = right_sender;
+    assert_eq!(
+        recv.handle_relayed_disco(&mut replayed, derp_src_of(a_node))
+            .await,
+        RelayedDisco::Consumed,
+        "replayed frame is disco, must be consumed"
+    );
+    assert_eq!(
+        recv.candidate_addrs(&a_pub),
+        vec![public_ep],
+        "replayed CallMeMaybe must not change learned endpoints"
     );
 }
 
@@ -6345,9 +6364,10 @@ async fn counters_call_me_maybe_accept_vs_reject() {
         "an accepted CallMeMaybe must NOT increment the rejected counter"
     );
 
-    // Rejected: the same frame, but delivered under somebody else's DERP node key.
+    // Rejected: a fresh frame (its own nonce), but delivered under somebody else's DERP node
+    // key — the sender-binding gate fires after the nonce gate, so the rejection counter moves.
     let before = CounterSnapshot::take();
-    let mut frame = sealed.clone();
+    let mut frame = disco::seal_call_me_maybe(&peer_disco, &our_disco.public_key(), &[ep]).unwrap();
     sock.handle_relayed_disco(&mut frame, derp_src_of(other_node))
         .await;
     let after = CounterSnapshot::take();
@@ -9834,7 +9854,9 @@ async fn post_644bda6_relayed_call_me_maybe_uses_inactive_disco_path_owner() {
 }
 
 /// S2-7: fallback attribution prefers a live Netmap candidate and breaks ties between live
-/// candidates deterministically by disco public-key bytes.
+/// candidates deterministically via the `disco_src_hasher` hash of `(addr, key bytes)` — never
+/// by map iteration order. The expectation is computed with the sock's own hasher, since
+/// `RandomState` hash values are per-instance.
 #[tokio::test]
 async fn post_644bda6_find_fallback_owners_prefers_live_netmap_deterministically() {
     let sock = plain_sock().await;
@@ -9844,6 +9866,10 @@ async fn post_644bda6_find_fallback_owners_prefers_live_netmap_deterministically
         .collect();
     keys.sort_by_key(|key| key.to_bytes());
     let [low, mid, owner] = [keys[0], keys[1], keys[2]];
+    use std::hash::BuildHasher;
+    let score = |key: DiscoPublicKey| sock.disco_src_hasher.hash_one((ep, key.to_bytes()));
+    let winner = if score(low) < score(mid) { low } else { mid };
+    let loser = if winner == low { mid } else { low };
 
     sock.set_netmap_endpoints(owner, [ep]);
     sock.set_netmap_endpoints(low, [ep]);
@@ -9853,12 +9879,12 @@ async fn post_644bda6_find_fallback_owners_prefers_live_netmap_deterministically
     sock.set_netmap_endpoints(owner, std::iter::empty::<SocketAddr>());
     assert_eq!(
         lock(&sock.addr_to_disco).get(&ep),
-        Some(&low),
-        "fallback must pick the lexicographically lowest live netmap candidate"
+        Some(&winner),
+        "fallback must pick the deterministic hash winner among live netmap candidates"
     );
-    sock.set_netmap_endpoints(low, std::iter::empty::<SocketAddr>());
-    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&mid));
-    sock.set_netmap_endpoints(mid, std::iter::empty::<SocketAddr>());
+    sock.set_netmap_endpoints(winner, std::iter::empty::<SocketAddr>());
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&loser));
+    sock.set_netmap_endpoints(loser, std::iter::empty::<SocketAddr>());
     assert!(!lock(&sock.addr_to_disco).contains_key(&ep));
 }
 
@@ -9904,4 +9930,473 @@ async fn post_644bda6_set_netmap_reports_historical_contested_claims() {
         "Arm3 rejection with historical proof must report contested_unverified"
     );
     assert!(!lock(&sock.addr_to_disco).contains_key(&ep));
+}
+
+#[tokio::test]
+async fn post_644bda6_binding_observer_emits_only_after_replay_and_allow_gates() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let sender = sender_disco.public_key();
+
+    // The verifier models the netmap observer: it emits exactly when it accepts, so the emission
+    // count is the observable the replay/target/rate gates must not disturb (`Dual 2B-1`).
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let member_ok = Arc::new(AtomicBool::new(true));
+    let verifier: BindingVerifier = {
+        let emitted = emitted.clone();
+        let member_ok = member_ok.clone();
+        Arc::new(move |d: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+            let ok = member_ok.load(Ordering::SeqCst)
+                && *d == sender
+                && claimed.is_none_or(|c| *c == sender_node);
+            if ok {
+                emitted.fetch_add(1, Ordering::SeqCst);
+            }
+            ok
+        })
+    };
+    // Bind wildcard and ping from a non-loopback source: loopback candidates are deliberately
+    // unlearnable on the inbound-ping path (`is_learnable_candidate` excludes them).
+    let sock = MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_enable_ipv6(true)
+        .with_binding_verifier(verifier);
+    let from: SocketAddr = "198.51.100.10:41641".parse().unwrap();
+
+    // Valid UDP ping: gates pass, replay state commits, THEN the observer fires and we learn.
+    let tx1 = disco::random_tx_id();
+    sock.handle_disco(
+        Inbound::Ping {
+            sender,
+            tx_id: tx1,
+            claimed_node_key: Some(sender_node),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+    assert!(!sock.candidate_addrs(&sender).is_empty());
+
+    // Byte-identical replay: dropped at the replay gate, no second emission.
+    sock.handle_disco(
+        Inbound::Ping {
+            sender,
+            tx_id: tx1,
+            claimed_node_key: Some(sender_node),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+
+    // Cross-transport: the same (sender, txid) delivered over DERP is a replay too.
+    let mut derp_ping =
+        disco::seal_ping(&sender_disco, sender_node, &our_disco.public_key(), tx1).unwrap();
+    assert!(matches!(
+        sock.handle_relayed_disco(&mut derp_ping, derp_src_of(sender_node))
+            .await,
+        RelayedDisco::Consumed
+    ));
+    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+
+    // Invalid: a packet whose binding fails never emits and never learns.
+    let intruder = DiscoPrivateKey::random().public_key();
+    sock.handle_disco(
+        Inbound::Ping {
+            sender: intruder,
+            tx_id: disco::random_tx_id(),
+            claimed_node_key: Some(sender_node),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+    assert!(sock.candidate_addrs(&intruder).is_empty());
+
+    // Fresh CallMeMaybe emits once...
+    let mut cmm =
+        disco::seal_call_me_maybe(&sender_disco, &our_disco.public_key(), &[from]).unwrap();
+    assert!(matches!(
+        sock.handle_relayed_disco(&mut cmm, derp_src_of(sender_node))
+            .await,
+        RelayedDisco::Consumed
+    ));
+    assert_eq!(emitted.load(Ordering::SeqCst), 2);
+    // ...and redelivering the SAME sealed frame bytes is dropped as a nonce replay before the
+    // verifier.
+    let mut cmm_replay = cmm.clone();
+    assert!(matches!(
+        sock.handle_relayed_disco(&mut cmm_replay, derp_src_of(sender_node))
+            .await,
+        RelayedDisco::Consumed
+    ));
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        2,
+        "replayed CallMeMaybe must not re-emit"
+    );
+
+    // Invalidated: membership revoked — fresh packets fail the verifier without emitting or
+    // learning.
+    member_ok.store(false, Ordering::SeqCst);
+    let learned_before = sock.candidate_addrs(&sender).len();
+    sock.handle_disco(
+        Inbound::Ping {
+            sender,
+            tx_id: disco::random_tx_id(),
+            claimed_node_key: Some(sender_node),
+        },
+        from,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(emitted.load(Ordering::SeqCst), 2);
+    assert_eq!(sock.candidate_addrs(&sender).len(), learned_before);
+}
+
+#[tokio::test]
+async fn post_644bda6_relay_slot_transfer_and_retain_prune_slots() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(42);
+    let (a, mut sends) = relay_client(&our_disco).await;
+    let peer = fx.peer.public_key();
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(lock(&a.relay_paths).slots(&peer).len(), 1);
+
+    // Transfer/revoke detach must drop the slot, its `by_addr_vni` row, and the attribution.
+    a.detach_transferred_inactive_disco(&std::collections::HashSet::from([peer]));
+    {
+        let rp = lock(&a.relay_paths);
+        assert!(rp.slots(&peer).is_empty());
+        assert!(rp.get_by_vni(&peer, fx.vni).is_none());
+    }
+    assert!(!matches!(
+        lock(&a.addr_to_disco).get(&fx.addr),
+        Some(owner) if *owner == peer
+    ));
+
+    // A re-established live slot is pruned by `retain_peers_with_inactive` when the peer dies.
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(lock(&a.relay_paths).slots(&peer).len(), 1);
+    a.retain_peers_with_inactive(
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+    );
+    let rp = lock(&a.relay_paths);
+    assert!(rp.slots(&peer).is_empty());
+    assert!(rp.get_by_vni(&peer, fx.vni).is_none());
+}
+
+#[tokio::test]
+async fn post_644bda6_rekey_peer_drops_mismatched_client_disco_slots() {
+    let fx = RelayFixture::new(43);
+    let us = DiscoPrivateKey::random().public_key();
+    let mut rp = crate::relay::RelayPaths::default();
+    let now = Instant::now();
+
+    // Torn re-key: the slot's `peer_disco` was never advertised in `client_disco`; the slot must
+    // drop instead of pinning a stale key (`Dual 2B-3`).
+    let prev = DiscoPrivateKey::random().public_key();
+    let cur = DiscoPrivateKey::random().public_key();
+    let mut torn = fx.endpoint(us);
+    torn.client_disco[1] = DiscoPrivateKey::random().public_key();
+    let _ = rp.insert_at_for(prev, prev, torn.clone(), 1, now);
+    assert_eq!(rp.slots(&prev).len(), 1);
+    rp.rekey_peer(&prev, &cur);
+    assert!(rp.slots(&cur).is_empty());
+    assert!(rp.slots(&prev).is_empty());
+    assert!(rp.get_by_vni(&prev, fx.vni).is_none());
+    assert!(rp.get_by_vni(&cur, fx.vni).is_none());
+
+    // Clean re-key: the slot moves to `cur`, `peer_disco` is rewritten, and the advertised pair
+    // still names the old key so server challenges keep resolving.
+    let prev2 = DiscoPrivateKey::random().public_key();
+    let cur2 = DiscoPrivateKey::random().public_key();
+    let mut clean = fx.endpoint(us);
+    clean.client_disco[1] = prev2;
+    clean.vni = fx.vni + 1;
+    let _ = rp.insert_at_for(prev2, prev2, clean.clone(), 2, now);
+    assert_eq!(rp.slots(&prev2).len(), 1);
+    rp.rekey_peer(&prev2, &cur2);
+    let moved = rp.slots(&cur2);
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].peer_disco, cur2);
+    assert!(moved[0].endpoint.client_disco.contains(&prev2));
+}
+
+#[tokio::test]
+async fn post_644bda6_member_revalidation_blocks_removed_peer_learn_and_pong() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = counter_test_guard().await;
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sender_disco = DiscoPrivateKey::random();
+    let sender_node = ts_keys::NodePrivateKey::random().public_key();
+    let sender = sender_disco.public_key();
+    let is_member = Arc::new(AtomicBool::new(true));
+    let member_verifier: MemberVerifier = {
+        let is_member = is_member.clone();
+        Arc::new(move |d: &DiscoPublicKey| is_member.load(Ordering::SeqCst) && *d == sender)
+    };
+    // Wildcard bind + non-loopback source so the learn path is exercisable.
+    let sock = MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_enable_ipv6(true)
+        .with_binding_verifier(verifier_for(sender, sender_node))
+        .with_member_verifier(member_verifier);
+    let from: SocketAddr = "198.51.100.11:41641".parse().unwrap();
+    let ping = || Inbound::Ping {
+        sender,
+        tx_id: disco::random_tx_id(),
+        claimed_node_key: Some(sender_node),
+    };
+
+    // Known member: the ping is accepted (no rejection), learns, and gets ponged.
+    let before = CounterSnapshot::take();
+    sock.handle_disco(ping(), from, None).await.unwrap();
+    let after = CounterSnapshot::take();
+    assert_eq!(sock.candidate_addrs(&sender).len(), 1);
+    assert_eq!(
+        after.ping_recv_rejected, before.ping_recv_rejected,
+        "known member's ping must not be rejected"
+    );
+
+    // Removed member: a fresh valid packet must neither learn nor get a pong (`RT3-8`).
+    is_member.store(false, Ordering::SeqCst);
+    let before = CounterSnapshot::take();
+    sock.handle_disco(ping(), from, None).await.unwrap();
+    let after = CounterSnapshot::take();
+    assert_eq!(sock.candidate_addrs(&sender).len(), 1);
+    assert!(
+        after.ping_recv_rejected > before.ping_recv_rejected,
+        "removed member's ping must be rejected"
+    );
+
+    // Same for CallMeMaybe learning.
+    let mut cmm =
+        disco::seal_call_me_maybe(&sender_disco, &our_disco.public_key(), &[from]).unwrap();
+    assert!(matches!(
+        sock.handle_relayed_disco(&mut cmm, derp_src_of(sender_node))
+            .await,
+        RelayedDisco::Consumed
+    ));
+    assert_eq!(sock.candidate_addrs(&sender).len(), 1);
+}
+
+#[tokio::test]
+async fn post_644bda6_merge_candidates_preserving_source_keeps_state_and_evicts_stalest() {
+    use std::net::IpAddr;
+    use std::net::Ipv4Addr;
+
+    let mk = |p: u16| {
+        SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(10, 0, 0, 1 + (p % 250) as u8),
+            10000 + p,
+        ))
+    };
+    let t0 = Instant::now();
+    let mut pp1 = crate::path::PeerPaths::default();
+    // 32 candidates at capacity; the shared `ep_b` is the oldest.
+    let _added = pp1.add_learned_candidates_at([mk(0)], t0);
+    for i in 1u16..=31 {
+        let _added = pp1.add_learned_candidates_at(
+            [mk(i)],
+            t0 + std::time::Duration::from_millis(u64::from(i)),
+        );
+    }
+    pp1.set_candidate_local_ip(mk(0), Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+    let mut pp2 = crate::path::PeerPaths::default();
+    let _added = pp2.add_learned_candidates_at([mk(0)], t0 - std::time::Duration::from_secs(60));
+    let _added = pp2.add_learned_candidates_at([mk(200)], t0 + std::time::Duration::from_secs(10));
+
+    let evicted =
+        pp1.merge_candidates_preserving_source(&pp2, t0 + std::time::Duration::from_secs(20));
+    assert_eq!(
+        evicted,
+        vec![mk(1)],
+        "stalest non-named candidate is evicted"
+    );
+    assert!(pp1.has_candidate(mk(0)), "named candidate survives");
+    assert!(pp1.has_candidate(mk(200)));
+    assert!(!pp1.has_candidate(mk(1)));
+    assert_eq!(
+        pp1.candidate_local_ip(mk(0)),
+        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        "merged candidate must keep its state (no evict/re-add)"
+    );
+}
+
+#[tokio::test]
+async fn post_644bda6_changed_active_disco_migrates_derp_signal_buckets() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), our_disco, our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all());
+    let ep = "198.51.100.250:41641".parse().unwrap();
+    assert!(
+        !sock.set_netmap_endpoints(old, [ep]),
+        "a clean netmap claim reports no contest (true means contested_unverified)"
+    );
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&old));
+
+    // Drain `old`'s 0x09-response bucket from 6_000 to 4_000 millitokens.
+    for _ in 0..2 {
+        assert!(sock.allow_derp_peer_signal(old, 2));
+    }
+    let cid_old = sock.disco_replay_key(&old);
+    let cid_new = sock.disco_replay_key(&new);
+
+    assert!(sock.changed_active_disco(&old, &new));
+    let buckets = lock(&sock.derp_signal_buckets);
+    assert!(
+        !buckets.contains_key(&(cid_old, 2)),
+        "rotated-away bucket must be dropped"
+    );
+    assert_eq!(
+        buckets.get(&(cid_new, 2)).map(|&(mt, _)| mt),
+        Some(4_000),
+        "the new key inherits min(old, new) millitokens"
+    );
+    drop(buckets);
+    for _ in 0..4 {
+        assert!(sock.allow_derp_peer_signal(new, 2));
+    }
+    assert!(
+        !sock.allow_derp_peer_signal(new, 2),
+        "inherited budget must be capped"
+    );
+}
+
+/// `[Dual 2B]` 0x09 rate-limit: malformed `AllocateUDPRelayEndpointResponse`s charge the
+/// **sender's** bucket, never the allocation target's — a malicious peer can burn only its own
+/// allowance and cannot starve the target's 0x09 budget into dropping the legitimate response
+/// from the real relay server.
+#[tokio::test]
+async fn post_644bda6_spoofed_0x09_drains_only_the_sender_bucket() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let real_srv_disco = DiscoPrivateKey::random();
+    let real_srv_node = ts_keys::NodePrivateKey::random().public_key();
+    let rogue_disco = DiscoPrivateKey::random();
+    let rogue_node = ts_keys::NodePrivateKey::random().public_key();
+    let target_disco = DiscoPrivateKey::random();
+    let target_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let real_srv_pub = real_srv_disco.public_key();
+    let rogue_pub = rogue_disco.public_key();
+    let target_pub = target_disco.public_key();
+
+    let verifier: BindingVerifier = Arc::new(move |d, n| match n {
+        Some(nk) => {
+            (*d == real_srv_pub && *nk == real_srv_node)
+                || (*d == rogue_pub && *nk == rogue_node)
+                || (*d == target_pub && *nk == target_node)
+        }
+        None => *d == real_srv_pub || *d == rogue_pub || *d == target_pub,
+    });
+    let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier)
+        .with_peer_cap_version(all_relay_capable());
+
+    let req_bytes = sock
+        .prepare_relay_alloc_request(real_srv_pub, target_pub, target_node, Some(1))
+        .unwrap()
+        .expect("alloc request");
+    let mut req_copy = req_bytes;
+    let Inbound::AllocateUdpRelayEndpointsRequest { generation, .. } =
+        disco::open(&real_srv_disco, &mut req_copy).unwrap()
+    else {
+        panic!("expected 0x08 request");
+    };
+
+    // A rogue peer floods forged `0x09` responses carrying the exact `generation` but a wrong
+    // relay-server disco key. Each is rejected after charging the ROGUE's own bucket; the target
+    // bucket must stay untouched.
+    let forged_ep = RelayServerEndpoint {
+        server_disco: rogue_pub,
+        client_disco: [our_disco.public_key(), target_pub],
+        lamport_id: 1,
+        vni: 77,
+        bind_lifetime: Duration::from_secs(30),
+        steady_state_lifetime: Duration::from_secs(300),
+        addr_ports: vec!["198.51.100.77:40000".parse().unwrap()],
+    };
+    for _ in 0..6 {
+        let mut forged_resp = disco::seal_allocate_relay_response(
+            &rogue_disco,
+            &our_disco.public_key(),
+            generation,
+            &forged_ep,
+        )
+        .unwrap();
+        sock.handle_relayed_disco(&mut forged_resp, derp_src_of(rogue_node))
+            .await;
+    }
+    assert!(
+        sock.drain_via_announcements().is_empty(),
+        "forged 0x09 must never emit CallMeMaybeVia"
+    );
+    {
+        let buckets = lock(&sock.derp_signal_buckets);
+        assert!(
+            matches!(
+                buckets.get(&(sock.disco_replay_key(&rogue_pub), 2)).map(|b| b.0),
+                Some(mt) if mt < 1_000
+            ),
+            "rogue's own bucket must be drained by its six malformed responses"
+        );
+        assert!(
+            buckets
+                .get(&(sock.disco_replay_key(&target_pub), 2))
+                .is_none(),
+            "the allocation target's bucket must never be charged by a malformed response"
+        );
+    }
+
+    // The real relay server's `0x09` with the same `generation` MUST still succeed: its sender
+    // bucket and the target's bucket were not drained by the flood.
+    let real_ep = RelayServerEndpoint {
+        server_disco: real_srv_pub,
+        client_disco: [our_disco.public_key(), target_pub],
+        lamport_id: 2,
+        vni: 88,
+        bind_lifetime: Duration::from_secs(30),
+        steady_state_lifetime: Duration::from_secs(300),
+        addr_ports: vec!["198.51.100.88:40000".parse().unwrap()],
+    };
+    let mut real_resp = disco::seal_allocate_relay_response(
+        &real_srv_disco,
+        &our_disco.public_key(),
+        generation,
+        &real_ep,
+    )
+    .unwrap();
+    sock.handle_relayed_disco(&mut real_resp, derp_src_of(real_srv_node))
+        .await;
+    assert_eq!(
+        sock.drain_via_announcements().len(),
+        1,
+        "real relay server's 0x09 must find the pending allocation and the target budget intact after the rogue flood"
+    );
 }
