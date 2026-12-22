@@ -2793,6 +2793,93 @@ fn single_use_preauth_key_rejects_distinct_node_via_memory_and_persisted_state()
 }
 
 #[test]
+fn single_use_preauth_is_enforced_for_fast_path_and_static_tofu_without_state_file() {
+    let secret = "kctl-single-use-fast-path-secret";
+    let sha = sha256_hex(secret);
+    let static_a = NodeState::generate();
+    let manifest_json = format!(
+        r#"{{
+  "domain": "fast-preauth.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:edge": ["ops@example.com"]}},
+  "nodes": [
+    {{"id": 1, "name": "static-a", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:edge"]}}
+  ],
+  "bootstrap_keys": [{{
+    "key_sha256": "{}",
+    "tags": ["tag:edge"],
+    "ephemeral": false,
+    "reusable": false
+  }}],
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        static_a.node_keys.public, static_a.machine_keys.public, sha
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_json).unwrap();
+    let state = super::state::ControlState::new_with_state_file(manifest, None, None).unwrap();
+    let secret_req = |node_key: ts_keys::NodePublicKey| super::wire::WireRegisterRequest {
+        node_key: Some(node_key),
+        auth: Some(super::wire::WireRegisterAuth {
+            auth_key: secret.to_string(),
+        }),
+        ..Default::default()
+    };
+
+    // Consume the single-use key on a dynamic node.
+    let dynamic_b = NodeState::generate();
+    let (resp_b, created_b) = state.handle_register(
+        dynamic_b.machine_keys.public,
+        secret_req(dynamic_b.node_keys.public),
+    );
+    assert!(created_b && resp_b.machine_authorized, "{resp_b:?}");
+
+    // A pinned static node hitting the fast path must not bypass the consumed-key check.
+    let (resp_a, created_a) = state.handle_register(
+        static_a.machine_keys.public,
+        secret_req(static_a.node_keys.public),
+    );
+    assert!(!resp_a.machine_authorized, "{resp_a:?}");
+    assert!(!created_a);
+
+    // Unpinned static TOFU without a state file must also record the consumed digest.
+    let tofu_manifest_json = format!(
+        r#"{{
+  "domain": "tofu-preauth.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:edge": ["ops@example.com"]}},
+  "nodes": [
+    {{"id": 1, "name": "tofu", "node_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:edge"]}}
+  ],
+  "bootstrap_keys": [{{
+    "key_sha256": "{}",
+    "tags": ["tag:edge"],
+    "ephemeral": false,
+    "reusable": false
+  }}],
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        static_a.node_keys.public, sha
+    );
+    let tofu_manifest = TailnetManifest::parse_and_validate(&tofu_manifest_json).unwrap();
+    let tofu_state =
+        super::state::ControlState::new_with_state_file(tofu_manifest, None, None).unwrap();
+    let (resp_tofu, _) = tofu_state.handle_register(
+        static_a.machine_keys.public,
+        secret_req(static_a.node_keys.public),
+    );
+    assert!(resp_tofu.machine_authorized, "{resp_tofu:?}");
+    let dynamic_c = NodeState::generate();
+    let (resp_c, created_c) = tofu_state.handle_register(
+        dynamic_c.machine_keys.public,
+        secret_req(dynamic_c.node_keys.public),
+    );
+    assert!(!resp_c.machine_authorized, "{resp_c:?}");
+    assert!(!created_c);
+}
+
+#[test]
 fn route_approvals_are_remapped_when_reload_reallocates_dynamic_node_id() {
     let tmp = TempControlDir::new("route-approval-remap");
     let state_path = tmp.path().join("state.json");
@@ -2814,11 +2901,13 @@ fn route_approvals_are_remapped_when_reload_reallocates_dynamic_node_id() {
   ],
   "bootstrap_keys": [{{"key_sha256": "{}", "tags": ["tag:edge"], "ephemeral": false, "reusable": true}}],
   "route_approvals": {{"2": ["10.20.0.0/16"]}},
+  "route_approval_owners": {{"2": "{}"}},
   "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
 }}"#,
         key_str(&static_a),
         mk_str(&static_a),
-        sha
+        sha,
+        key_str(&dynamic_b)
     );
     let validated_one = TailnetManifest::parse_and_validate(&manifest_one).unwrap();
     let state =
@@ -2866,13 +2955,15 @@ fn route_approvals_are_remapped_when_reload_reallocates_dynamic_node_id() {
   ],
   "bootstrap_keys": [{{"key_sha256": "{}", "tags": ["tag:edge"], "ephemeral": false, "reusable": true}}],
   "route_approvals": {{"2": ["10.20.0.0/16"]}},
+  "route_approval_owners": {{"2": "{}"}},
   "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
 }}"#,
         key_str(&static_a),
         mk_str(&static_a),
         key_str(&static_c),
         mk_str(&static_c),
-        sha
+        sha,
+        key_str(&dynamic_b)
     );
     let validated_two = TailnetManifest::parse_and_validate(&manifest_two).unwrap();
     state

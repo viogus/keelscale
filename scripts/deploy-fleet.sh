@@ -1235,7 +1235,10 @@ deploy_one() {
         echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
         exit 75
       fi
-      rm -rf \"\$RB\"
+      if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
+        echo \"STALE_ROLLBACK_DIR: \$RB exists without an applied marker; remove it manually before retrying\" >&2
+        exit 75
+      fi
       [ -d /var/run/keelscale-deploy ] && [ ! -L /var/run/keelscale-deploy ]
       [ -f /var/run/keelscale-deploy/keelscale.apk ] && [ ! -L /var/run/keelscale-deploy/keelscale.apk ]
       set -- \$(sha256sum /var/run/keelscale-deploy/keelscale.apk)
@@ -1583,7 +1586,10 @@ deploy_one() {
       echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
       exit 75
     fi
-    rm -rf \"\$RB\"
+    if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
+      echo \"STALE_ROLLBACK_DIR: \$RB exists without an applied marker; remove it manually before retrying\" >&2
+      exit 75
+    fi
     mkdir -m 0700 \"\$RB\"
     if [ -f \"$init_dst\" ] && [ ! -L \"$init_dst\" ]; then cp -fp \"$init_dst\" \"\$RB/init\"; else : > \"\$RB/init.absent\"; fi
     if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\"; else : > \"\$RB/switch.absent\"; fi
@@ -2067,7 +2073,10 @@ deploy_derp_one() {
       echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted keel-derper deployment; restore or remove it manually before retrying\" >&2
       exit 75
     fi
-    rm -rf \"\$RB\"
+    if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
+      echo \"STALE_ROLLBACK_DIR: \$RB exists without an applied marker; remove it manually before retrying\" >&2
+      exit 75
+    fi
     [ -d /var/run/keel-derper-deploy ] && [ ! -L /var/run/keel-derper-deploy ]
     [ -f /var/run/keel-derper-deploy/keel-derper.new ] && [ ! -L /var/run/keel-derper-deploy/keel-derper.new ]
     set -- \$(sha256sum /var/run/keel-derper-deploy/keel-derper.new)

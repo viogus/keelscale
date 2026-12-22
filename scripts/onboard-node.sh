@@ -1395,7 +1395,7 @@ else
 fi
 
 log "Preflight activation state check on '$TARGET_SSH_RAW'..."
-_pre_state=$(ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -c 'if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"backend_state\":[[:space:]]*\"Running\"; then echo RUNNING; else echo NOT_RUNNING; fi'" 2>/dev/null) \
+_pre_state=$(ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -c 'if /usr/local/bin/keel status --json 2>/dev/null | grep -Eq \"backend_state\"[[:space:]]*:[[:space:]]*\"Running\"; then echo RUNNING; else echo NOT_RUNNING; fi'" 2>/dev/null) \
   || die "Failed to read keelscaled status on '$TARGET_SSH_RAW'"
 [ "$_pre_state" = "NOT_RUNNING" ] \
   || die "Target '$TARGET_SSH_RAW' reports keelscaled Running (or unrecognized state); refusing overwrite/activation"

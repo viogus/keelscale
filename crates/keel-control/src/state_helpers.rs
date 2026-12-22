@@ -210,11 +210,9 @@ impl NodeRecord {
 
     fn effective_static_approved_routes(&self, manifest: &ValidatedManifest) -> Vec<IpNet> {
         let mut routes = self.static_approved_routes.clone();
-        if let Some(extra) = manifest.raw.route_approvals.get(&self.id) {
-            for r in extra {
-                if r.prefix_len() > 0 && !routes.contains(r) {
-                    routes.push(*r);
-                }
+        for r in manifest.raw.route_approvals_for_owner(&self.node_key) {
+            if r.prefix_len() > 0 && !routes.contains(&r) {
+                routes.push(r);
             }
         }
         routes
@@ -1797,6 +1795,51 @@ pub(crate) fn try_register_existing_fast(
         };
     };
     let manifest = Arc::clone(&guard.manifest);
+    let supplied_auth = match req
+        .auth
+        .as_ref()
+        .map(|a| a.auth_key.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) if s.len() > MAX_REGISTER_AUTH_KEY_BYTES => {
+            return FastRegisterOutcome::Done((
+                super::wire::WireRegisterResponse::rejected(
+                    "RegisterRequest auth key exceeds maximum length",
+                ),
+                false,
+            ));
+        }
+        other => other,
+    };
+    let supplied_digest = supplied_auth.map(sha256_auth_secret);
+    let matched_bk = supplied_digest
+        .as_ref()
+        .and_then(|d| match_bootstrap_key_digest(&manifest, d))
+        .cloned();
+    if let Some(ref bk) = matched_bk {
+        if let Err(msg) = validate_bootstrap_key_usable(
+            &guard.nodes,
+            &guard.consumed_bootstrap_digests,
+            bk,
+            now,
+            Some(existing_id),
+        ) {
+            return FastRegisterOutcome::Done((
+                super::wire::WireRegisterResponse::rejected(msg),
+                false,
+            ));
+        }
+        if !bk.reusable
+            && has_state_path
+            && !guard
+                .consumed_bootstrap_digests
+                .contains(&format_sha256_hex(&bk.digest))
+        {
+            return FastRegisterOutcome::NeedsSlowPath {
+                durable_prechecked: false,
+            };
+        }
+    }
     let route_budget = remaining_dyn_route_budget(guard, Some(existing_id));
     let Some(orig_rec) = guard.nodes.get(&existing_id) else {
         return FastRegisterOutcome::NeedsSlowPath {
@@ -1906,6 +1949,14 @@ pub(crate) fn try_register_existing_fast(
         } else {
             bump_revision_for_node(guard, rev_tx, Some(existing_id));
         }
+    }
+    if let Some(ref bk) = matched_bk
+        && !bk.reusable
+        && !has_state_path
+    {
+        guard
+            .consumed_bootstrap_digests
+            .insert(format_sha256_hex(&bk.digest));
     }
     FastRegisterOutcome::Done((
         super::wire::WireRegisterResponse::authorized(uid, &login, display.as_deref()),

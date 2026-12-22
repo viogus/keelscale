@@ -34,8 +34,7 @@ pub(crate) fn restore_persisted_dynamic_nodes(
     used_names: &mut HashSet<String>,
     max_dynamic_nodes: usize,
     default_node_cap: u16,
-) -> HashMap<i64, i64> {
-    let mut approval_remap = HashMap::new();
+) {
     let active_bk_by_digest: HashMap<[u8; 32], &ResolvedBootstrapKey> = manifest_arc
         .bootstrap_keys
         .iter()
@@ -190,10 +189,8 @@ pub(crate) fn restore_persisted_dynamic_nodes(
         used_names.insert(name);
         key_to_id.insert(rec.node_key, rec.id);
         nodes.insert(rec.id, rec);
-        approval_remap.insert(pd.id, id);
         restored_dynamic += 1;
     }
-    approval_remap
 }
 
 pub(crate) fn assert_invariants_inner(guard: &InnerState) {

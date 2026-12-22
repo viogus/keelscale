@@ -481,11 +481,9 @@ fn state_node_rows(
         }
         let bound = state.and_then(|st| st.static_machine_bindings.get(&sn.node_key).copied());
         let mut approved_routes = sn.approved_routes.clone();
-        if let Some(extra) = manifest.raw.route_approvals.get(&sn.id) {
-            for r in extra {
-                if !approved_routes.contains(r) {
-                    approved_routes.push(*r);
-                }
+        for r in manifest.raw.route_approvals_for_owner(&sn.node_key) {
+            if !approved_routes.contains(&r) {
+                approved_routes.push(r);
             }
         }
         rows.push(json!({
@@ -521,11 +519,9 @@ fn state_node_rows(
             let mut static_approved: Vec<IpNet> = bk
                 .map(|b| b.auto_approve_routes.clone())
                 .unwrap_or_default();
-            if let Some(extra) = manifest.raw.route_approvals.get(&n.id) {
-                for r in extra {
-                    if !static_approved.contains(r) {
-                        static_approved.push(*r);
-                    }
+            for r in manifest.raw.route_approvals_for_owner(&n.node_key) {
+                if !static_approved.contains(&r) {
+                    static_approved.push(r);
                 }
             }
             let pn = PolicyNode {
@@ -625,9 +621,16 @@ pub fn execute_nodes_delete(
     let mut manifest = validated.raw.clone();
     let static_ids: std::collections::HashMap<i64, ts_keys::NodePublicKey> =
         validated.nodes.iter().map(|n| (n.id, n.node_key)).collect();
-    let dynamic_ids: std::collections::HashSet<i64> = state
+    let resolved_id_by_key: std::collections::HashMap<ts_keys::NodePublicKey, i64> =
+        validated.nodes.iter().map(|n| (n.node_key, n.id)).collect();
+    let dynamic_nodes: std::collections::HashMap<i64, ts_keys::NodePublicKey> = state
         .as_ref()
-        .map(|st| st.dynamic_nodes.iter().map(|n| n.id).collect())
+        .map(|st| {
+            st.dynamic_nodes
+                .iter()
+                .map(|n| (n.id, n.node_key))
+                .collect()
+        })
         .unwrap_or_default();
     let mut removed_keys = std::collections::HashSet::new();
     for &id in ids {
@@ -636,8 +639,8 @@ pub fn execute_nodes_delete(
         }
         if let Some(node_key) = static_ids.get(&id) {
             removed_keys.insert(*node_key);
-        } else if dynamic_ids.contains(&id) {
-            // Persisted dynamic node id; revoking it also removes it on next load/reload.
+        } else if let Some(node_key) = dynamic_nodes.get(&id) {
+            removed_keys.insert(*node_key);
         } else {
             return Err(format!("unknown node id {id}"));
         }
@@ -645,9 +648,20 @@ pub fn execute_nodes_delete(
     manifest
         .nodes
         .retain(|node| !removed_keys.contains(&node.node_key));
+    // Materialize explicit IDs for remaining implicit static nodes before revocation so removing
+    // one implicit node cannot renumber its siblings onto a revoked ID.
+    for node in &mut manifest.nodes {
+        if node.id.is_none() {
+            node.id = resolved_id_by_key.get(&node.node_key).copied();
+        }
+    }
     manifest.revoked_node_ids.extend(ids.iter().copied());
+    manifest
+        .route_approval_owners
+        .retain(|_, owner| !removed_keys.contains(owner));
     for id in ids {
         manifest.route_approvals.remove(id);
+        manifest.route_approval_owners.remove(id);
     }
     let rendered = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("serialize manifest: {e}"))?
@@ -690,6 +704,18 @@ pub fn execute_nodes_approve_routes(
     if !static_exists && !dynamic_exists {
         return Err(format!("unknown node id {node_id}"));
     }
+    let node_key = validated
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .map(|n| n.node_key)
+        .or_else(|| {
+            state
+                .as_ref()
+                .and_then(|st| st.dynamic_nodes.iter().find(|n| n.id == node_id))
+                .map(|n| n.node_key)
+        })
+        .ok_or_else(|| format!("unknown node id {node_id}"))?;
     let mut parsed = validated
         .raw
         .route_approvals
@@ -714,6 +740,7 @@ pub fn execute_nodes_approve_routes(
     }
     let mut manifest = validated.raw;
     manifest.route_approvals.insert(node_id, parsed.clone());
+    manifest.route_approval_owners.insert(node_id, node_key);
     save_manifest_checked(manifest_path, &manifest, stamp)?;
     Ok(format!(
         "approved routes for node {node_id}: {}\n",

@@ -228,7 +228,7 @@ impl ControlState {
         }
 
         if let Some(ref ps) = loaded_state {
-            let approval_remap = restore_persisted_dynamic_nodes(
+            restore_persisted_dynamic_nodes(
                 ps,
                 &manifest_arc,
                 &mut nodes,
@@ -239,32 +239,9 @@ impl ControlState {
                 MAX_DYNAMIC_NODES,
                 DEFAULT_NODE_CAP,
             );
-            let old_approvals = manifest_arc.raw.route_approvals.clone();
-            if !old_approvals.is_empty() {
-                let mut remapped = BTreeMap::new();
-                for (&old_id, routes) in &old_approvals {
-                    let target = approval_remap
-                        .get(&old_id)
-                        .copied()
-                        .or_else(|| nodes.contains_key(&old_id).then_some(old_id));
-                    let Some(target) = target else {
-                        continue;
-                    };
-                    if !nodes.contains_key(&target) {
-                        continue;
-                    }
-                    let entry: &mut Vec<ipnet::IpNet> = remapped.entry(target).or_default();
-                    for r in routes {
-                        if !entry.contains(r) {
-                            entry.push(*r);
-                        }
-                    }
-                }
-                if remapped != old_approvals {
-                    let mut updated = (*manifest_arc).clone();
-                    updated.raw.route_approvals = remapped;
-                    manifest_arc = Arc::new(updated);
-                }
+            let mut updated = (*manifest_arc).clone();
+            if updated.raw.remap_route_approvals_by_owner(&key_to_id) {
+                manifest_arc = Arc::new(updated);
             }
         }
 
@@ -1294,6 +1271,9 @@ impl ControlState {
             }
             if let Some(live) = guard.nodes.get_mut(&existing_id) {
                 commit_cand_onto_live(live, cand);
+            }
+            if let Some(digest) = consumed_digest.as_deref() {
+                guard.consumed_bootstrap_digests.insert(digest.to_string());
             }
             if changed {
                 if unexpired || effective_routes_changed {

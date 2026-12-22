@@ -2,7 +2,7 @@
 //! zero-reauth exporter (`keel-control export-headscale`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
@@ -522,6 +522,10 @@ pub struct TailnetManifest {
     pub derp_map: ManifestDerpMap,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_approvals: BTreeMap<i64, Vec<IpNet>>,
+    /// Stable node-key owner for each `route_approvals` entry, so approvals follow the node
+    /// across persisted-state restores and manifest reloads that reassign numeric IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_approval_owners: BTreeMap<i64, NodePublicKey>,
     /// Node IDs explicitly removed through the admin CLI; skipped on startup and manifest reload.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub revoked_node_ids: BTreeSet<i64>,
@@ -715,6 +719,55 @@ fn parse_resolver_entry(
 }
 
 impl TailnetManifest {
+    /// Return the routes approved for the node currently owning `node_key`.
+    pub fn route_approvals_for_owner(&self, node_key: &NodePublicKey) -> Vec<IpNet> {
+        let mut out = Vec::new();
+        for (&id, owner) in &self.route_approval_owners {
+            if owner != node_key {
+                continue;
+            }
+            if let Some(routes) = self.route_approvals.get(&id) {
+                for r in routes {
+                    if !out.contains(r) {
+                        out.push(*r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Re-key approvals by stable node key after restoring state or reloading a manifest.
+    /// Approvals whose owner is no longer present are dropped; returns true if changed.
+    pub fn remap_route_approvals_by_owner(
+        &mut self,
+        key_to_id: &HashMap<NodePublicKey, i64>,
+    ) -> bool {
+        let old_approvals = self.route_approvals.clone();
+        let old_owners = self.route_approval_owners.clone();
+        let mut approvals: BTreeMap<i64, Vec<IpNet>> = BTreeMap::new();
+        let mut owners: BTreeMap<i64, NodePublicKey> = BTreeMap::new();
+        for (&id, routes) in &old_approvals {
+            let Some(owner) = old_owners.get(&id).copied() else {
+                continue;
+            };
+            let Some(&target) = key_to_id.get(&owner) else {
+                continue;
+            };
+            let entry = approvals.entry(target).or_default();
+            for r in routes {
+                if !entry.contains(r) {
+                    entry.push(*r);
+                }
+            }
+            owners.insert(target, owner);
+        }
+        let changed = approvals != old_approvals || owners != old_owners;
+        self.route_approvals = approvals;
+        self.route_approval_owners = owners;
+        changed
+    }
+
     /// Parse and validate a HuJSON `tailnet.hujson` document, including compiling all ACLs, grants,
     /// and running any embedded declarative `tests`.
     pub fn parse_and_validate(hujson: &str) -> Result<ValidatedManifest, String> {
@@ -1007,10 +1060,36 @@ impl TailnetManifest {
                 ));
             }
         }
+        let mut seen_approval_owners = HashSet::new();
+        for (&id, owner) in &manifest.route_approval_owners {
+            if !manifest.route_approvals.contains_key(&id) {
+                return Err(format!(
+                    "route_approval_owners[{id}] has no matching route_approvals entry"
+                ));
+            }
+            if owner.to_bytes().iter().all(|&b| b == 0) {
+                return Err(format!("route_approval_owners[{id}] has all-zero node_key"));
+            }
+            if !ts_keys::is_contributory_x25519_public(&owner.to_bytes()) {
+                return Err(format!(
+                    "route_approval_owners[{id}] has low-order Curve25519 node_key"
+                ));
+            }
+            if !seen_approval_owners.insert(*owner) {
+                return Err(format!(
+                    "route_approval_owners assigns node_key to multiple route_approvals ids (duplicate at id {id})"
+                ));
+            }
+        }
         for (&id, routes) in &manifest.route_approvals {
             if !(1..=MAX_SAFE_ENTITY_ID).contains(&id) {
                 return Err(format!(
                     "route_approvals contains invalid node id {id} (expected 1..={MAX_SAFE_ENTITY_ID})"
+                ));
+            }
+            if !manifest.route_approval_owners.contains_key(&id) {
+                return Err(format!(
+                    "route_approvals[{id}] requires a matching route_approval_owners entry"
                 ));
             }
             if routes.len() > 4096 {
@@ -1662,6 +1741,7 @@ pub fn export_from_headscale(
         bootstrap_keys: Vec::new(),
         derp_map,
         route_approvals: BTreeMap::new(),
+        route_approval_owners: BTreeMap::new(),
         revoked_node_ids: BTreeSet::new(),
         dns: ManifestDnsConfig::default(),
         hosts: policy.hosts,
