@@ -1428,7 +1428,7 @@ impl PeerApiDatapathTable {
     /// optionally restricted to one source. Returns `false` when no such entry exists.
     fn evict_expendable(&mut self, source: Option<Ipv4Addr>) -> bool {
         let pick = |(key, entry): (&PeerApiFlowKey, &PeerApiFlowEntry)| -> Option<(u8, std::time::Instant, PeerApiFlowKey)> {
-            if source.map_or(true, |src| key.src == src) {
+            if source.is_none_or(|src| key.src == src) {
                 let priority = match entry.state {
                     PeerApiFlowState::SynSeen => 0,
                     PeerApiFlowState::Established if entry.closing => 1,
@@ -1464,8 +1464,8 @@ impl PeerApiDatapathTable {
     }
 
     fn record_fragment(&mut self, key: PeerApiFragmentKey, now: std::time::Instant) {
-        if self.fragments.contains_key(&key) {
-            self.fragments.insert(key, now);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.fragments.entry(key) {
+            entry.insert(now);
             return;
         }
         if self.fragments.len() >= PEERAPI_FRAGMENT_TABLE_MAX {

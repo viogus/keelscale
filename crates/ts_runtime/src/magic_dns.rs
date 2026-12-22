@@ -1524,6 +1524,7 @@ pub(crate) enum RecursivePlan {
 /// - Exit node active, no kept-local resolvers => delegate to the exit node's DoH. Recursive DNS
 ///   then egresses from the exit node, not this host (the whole point of routing through an exit
 ///   node: this node's real IP is never used to resolve the peer's public names).
+///
 /// Whether a live, tunnel-owning, non-exit peer currently routes `ip` in the overlay.
 ///
 /// Unlike [`DnsView::is_overlay_routed_v4`], this deliberately ignores `exit_node_configured`: an

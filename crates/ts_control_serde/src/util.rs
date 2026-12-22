@@ -87,6 +87,12 @@ pub(crate) enum MapBudgetBucket {
     CapMap,
 }
 
+impl Default for MapResponseBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MapResponseBudget {
     /// Create a fresh, empty budget.
     pub const fn new() -> Self {

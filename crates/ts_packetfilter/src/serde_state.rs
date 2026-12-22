@@ -761,37 +761,40 @@ mod test {
             "byte budget overflow must fail closed"
         );
 
-        let mut filters = crate::bart::BartFilter::default();
-        let net_rule = pf_serde::FilterRule::Network(NetworkRule {
-            src_ips: vec![SrcIp::from(SRC)],
-            ip_proto: IpProto::NULL_DEFAULTS.to_vec(),
-            dst_ports: vec![DstPort {
-                ports: PORT..=PORT,
-                ip: DST.into(),
-            }],
-        });
-        let pf_rules: pf::Ruleset = rules_to_pf([&net_rule]).collect();
-        let probe = pf::PacketInfo {
-            src: SRC,
-            dst: DST,
-            ip_proto: pf::IpProto::TCP,
-            port: PORT,
-            l4: pf::L4Header::Unknown,
-        };
-        assert!(try_apply_update(
-            &mut filters,
-            Some(pf_rules),
-            &BTreeMap::new(),
-            crate::bart::MAX_BART_BITSET_WORDS,
-        ));
-        use pf::FilterExt as _;
-        assert!(filters.can_access(&probe, []));
-        assert!(try_apply_update(
-            &mut filters,
-            Some(Vec::new()),
-            &BTreeMap::new(),
-            crate::bart::MAX_BART_BITSET_WORDS,
-        ));
-        assert!(!filters.can_access(&probe, []));
+        #[cfg(feature = "bart")]
+        {
+            let mut filters = crate::bart::BartFilter::default();
+            let net_rule = pf_serde::FilterRule::Network(NetworkRule {
+                src_ips: vec![SrcIp::from(SRC)],
+                ip_proto: IpProto::NULL_DEFAULTS.to_vec(),
+                dst_ports: vec![DstPort {
+                    ports: PORT..=PORT,
+                    ip: DST.into(),
+                }],
+            });
+            let pf_rules: pf::Ruleset = rules_to_pf([&net_rule]).collect();
+            let probe = pf::PacketInfo {
+                src: SRC,
+                dst: DST,
+                ip_proto: pf::IpProto::TCP,
+                port: PORT,
+                l4: pf::L4Header::Unknown,
+            };
+            assert!(try_apply_update(
+                &mut filters,
+                Some(pf_rules),
+                &BTreeMap::new(),
+                crate::bart::MAX_BART_BITSET_WORDS,
+            ));
+            use pf::FilterExt as _;
+            assert!(filters.can_access(&probe, []));
+            assert!(try_apply_update(
+                &mut filters,
+                Some(Vec::new()),
+                &BTreeMap::new(),
+                crate::bart::MAX_BART_BITSET_WORDS,
+            ));
+            assert!(!filters.can_access(&probe, []));
+        }
     }
 }

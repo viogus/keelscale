@@ -110,6 +110,7 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// against its own client's family before relaying it onward. Marking the answer here as well would
 /// set `TC` on a reply the peer's client can receive perfectly well, sending it off to a TCP retry
 /// it has no reason to make.
+#[cfg(any(feature = "tun", test))]
 const PEER_CLIENT_TRANSPORT: ClientTransport = ClientTransport::Tcp;
 
 /// Cap on a DoH response body we read into memory from the exit node. A delegated answer is one DNS
