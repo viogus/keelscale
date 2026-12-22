@@ -549,7 +549,7 @@ fn is_blocked_unrouted_overlay_v4(
         return false;
     }
     let Some(peers) = peers else {
-        if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
+        if is_tailnet_cgnat(ip) && !ts_control::is_reserved_infra_ip(ip.into()) {
             return true;
         }
         if accept_routes
@@ -565,7 +565,7 @@ fn is_blocked_unrouted_overlay_v4(
     {
         return false;
     }
-    if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
+    if is_tailnet_cgnat(ip) && !ts_control::is_reserved_infra_ip(ip.into()) {
         return true;
     }
     let in_local_lan = local_subnets_v4.iter().any(|net| net.contains(&ip));
@@ -731,9 +731,7 @@ impl OverlayRouteSnapshot {
             return false;
         }
         if !self.peers_loaded {
-            if ts_control::is_tailscale_ip(ip.into())
-                && !ts_control::is_reserved_infra_ip(ip.into())
-            {
+            if is_tailnet_cgnat(ip) && !ts_control::is_reserved_infra_ip(ip.into()) {
                 return true;
             }
             if self.accept_routes
@@ -747,7 +745,7 @@ impl OverlayRouteSnapshot {
         if self.overlay_prefixes_v4.iter().any(|net| net.contains(&ip)) {
             return false;
         }
-        if ts_control::is_tailscale_ip(ip.into()) && !ts_control::is_reserved_infra_ip(ip.into()) {
+        if is_tailnet_cgnat(ip) && !ts_control::is_reserved_infra_ip(ip.into()) {
             return true;
         }
         let in_local_lan = self.local_subnets_v4.iter().any(|net| net.contains(&ip));
@@ -1526,6 +1524,24 @@ pub(crate) enum RecursivePlan {
 /// - Exit node active, no kept-local resolvers => delegate to the exit node's DoH. Recursive DNS
 ///   then egresses from the exit node, not this host (the whole point of routing through an exit
 ///   node: this node's real IP is never used to resolve the peer's public names).
+/// Whether a live, tunnel-owning, non-exit peer currently routes `ip` in the overlay.
+///
+/// Unlike [`DnsView::is_overlay_routed_v4`], this deliberately ignores `exit_node_configured`: an
+/// exit node's default route must not make tailnet CGNAT look overlay-routed, otherwise the CGNAT
+/// gate in [`is_safe_exit_recursive_ip_v4`] is dead whenever an exit node is active (`Dual 3A H-1`).
+fn live_non_exit_peers_route_v4(view: &DnsView, ip: Ipv4Addr) -> bool {
+    let self_expired_or_unsigned = view
+        .self_node
+        .as_ref()
+        .is_some_and(|n| n.expired || n.unsigned_peer_api_only);
+    if self_expired_or_unsigned {
+        return false;
+    }
+    view.peers.as_ref().is_some_and(|peers| {
+        live_overlay_routed_by_peers_v4(peers, view.accept_routes, view.self_node.as_ref(), ip)
+    })
+}
+
 fn is_safe_exit_recursive_ip_v4(view: &DnsView, ip: Ipv4Addr) -> bool {
     !ip.is_private()
         && !ip.is_link_local()
@@ -1534,7 +1550,12 @@ fn is_safe_exit_recursive_ip_v4(view: &DnsView, ip: Ipv4Addr) -> bool {
         && !ip.is_broadcast()
         && !ip.is_multicast()
         && !ts_control::is_reserved_infra_ip(IpAddr::V4(ip))
-        && !(is_tailnet_cgnat(ip) && !view.is_overlay_routed_v4(ip, true))
+        // Forbidden address space (0/8, 240/4, cloud metadata 168.63.129.16, …) is never a safe
+        // exit-recursive target (`RT3 #1`).
+        && !ts_control::is_forbidden_non_exit_prefix(&ipnet::IpNet::V4(ipnet::Ipv4Net::from(ip)))
+        // Tailnet CGNAT (including ChromeOS's 100.115.92.0/23) is only safe when live non-exit
+        // peers actually route it in the overlay; the exit node's own default route does not count.
+        && !(is_tailnet_cgnat(ip) && !live_non_exit_peers_route_v4(view, ip))
         && !view.local_subnets_v4.iter().any(|net| net.contains(&ip))
         && view
             .self_node

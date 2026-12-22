@@ -4417,10 +4417,16 @@ fn post_644bda6_unrouted_cgnat_does_not_shadow_exit_doh() {
             udp_exit("100.64.0.5:53"),
             udp_exit("100.115.92.5:53"),
             udp_exit("100.100.100.100:53"),
+            udp_exit("0.1.2.3:53"),
+            udp_exit("240.1.2.3:53"),
+            udp_exit("168.63.129.16:53"),
         ],
         vec![],
     );
-    v.exit_node_configured = false;
+    // The realistic state: an exit node IS configured (so `is_overlay_routed_v4` short-circuits
+    // true) and the DoH delegation endpoint is set. The CGNAT/forbidden-prefix gate must still
+    // reject these targets (`Dual 3A H-1`), not be masked by the exit node's default route.
+    v.exit_node_configured = true;
     v.exit_doh = Some(exit_doh);
     v.peers = Some(Arc::new(db));
 
@@ -4428,15 +4434,75 @@ fn post_644bda6_unrouted_cgnat_does_not_shadow_exit_doh() {
         Ipv4Addr::new(100, 64, 0, 5),
         Ipv4Addr::new(100, 115, 92, 5),
         Ipv4Addr::new(100, 100, 100, 100),
+        Ipv4Addr::new(0, 1, 2, 3),
+        Ipv4Addr::new(240, 1, 2, 3),
+        Ipv4Addr::new(168, 63, 129, 16),
     ] {
         assert!(
             !is_safe_exit_recursive_ip_v4(&v, ip),
-            "unrouted CGNAT/reserved {ip} must not be a safe exit-recursive target"
+            "unrouted CGNAT/reserved {ip} must not be a safe exit-recursive target even with an exit node configured"
         );
     }
     assert_eq!(
         recursive_plan(&v, vec![]),
         RecursivePlan::Doh(exit_doh),
         "filtered unrouted CGNAT must not shadow the exit node DoH endpoint"
+    );
+}
+
+#[test]
+fn post_644bda6_cgnat_safe_only_when_live_non_exit_peer_routes() {
+    // A live, tunnel-owning peer at 100.64.0.1 IS a safe exit-recursive target even when an exit
+    // node is configured; CGNAT addresses no live peer routes (ChromeOS CGNAT included) are not.
+    let live = test_node();
+    let mut db = PeerDb::default();
+    db.upsert(&live);
+    let mut v = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+    v.exit_node_configured = true;
+    v.peers = Some(Arc::new(db));
+
+    assert!(
+        is_safe_exit_recursive_ip_v4(&v, Ipv4Addr::new(100, 64, 0, 1)),
+        "CGNAT routed by a live non-exit peer is safe"
+    );
+    for ip in [Ipv4Addr::new(100, 64, 0, 9), Ipv4Addr::new(100, 115, 92, 5)] {
+        assert!(
+            !is_safe_exit_recursive_ip_v4(&v, ip),
+            "{ip} is unrouted CGNAT and must not be safe despite exit_node_configured"
+        );
+    }
+}
+
+#[test]
+fn post_644bda6_chromeos_cgnat_blocked_unrouted() {
+    // ChromeOS's 100.115.92.0/23 is inside 100.64/10 and is not tailnet address space; it must be
+    // caught by the fail-closed unrouted-overlay gate like any other CGNAT (`RT3 #1`).
+    let ip = Ipv4Addr::new(100, 115, 92, 5);
+    let mut v = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+    assert!(
+        v.is_blocked_unrouted_overlay_v4(ip, true),
+        "no peers loaded: ChromeOS CGNAT must be blocked"
+    );
+
+    let expired = {
+        let mut n = test_node();
+        n.expired = true;
+        n
+    };
+    let mut db = PeerDb::default();
+    db.upsert(&expired);
+    v.peers = Some(Arc::new(db));
+    assert!(
+        v.is_blocked_unrouted_overlay_v4(ip, true),
+        "peers loaded but none routes it: ChromeOS CGNAT must be blocked"
+    );
+
+    // A live peer's own tailnet address is routed and must not be blocked.
+    let mut db = PeerDb::default();
+    db.upsert(&test_node());
+    v.peers = Some(Arc::new(db));
+    assert!(
+        !v.is_blocked_unrouted_overlay_v4(Ipv4Addr::new(100, 64, 0, 1), true),
+        "live peer's own address is overlay-routed"
     );
 }
