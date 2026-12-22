@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+
+name="keel-control-ha"
+description="Keelscale automatic quorum HA supervisor for keel-control"
+command="/usr/local/bin/keel-control-ha.sh"
+command_args="daemon"
+command_background="yes"
+pidfile="/run/keel-control-ha.pid"
+output_log="/var/log/keel-control-ha.log"
+error_log="/var/log/keel-control-ha.err"
+
+depend() {
+    need net
+    after keel-control
+}
+
+start_pre() {
+    [ -x "${command}" ] || { eerror "Missing executable ${command}"; return 1; }
+    [ -f /etc/keelscale/ha.env ] && [ ! -L /etc/keelscale/ha.env ] || {
+        eerror "Missing regular /etc/keelscale/ha.env"
+        return 1
+    }
+    checkpath --directory --mode 0700 /var/lib/keelscale/ha || return 1
+}
+
+stop_post() {
+    rm -f "${pidfile}"
+    [ -x "${command}" ] && "${command}" fence-local >/dev/null 2>&1 || true
+}

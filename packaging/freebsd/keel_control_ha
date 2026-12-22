@@ -1,0 +1,56 @@
+#!/bin/sh
+#
+# FreeBSD / OPNsense rc.d service script for the Keelscale automatic
+# keel-control HA supervisor.  Install to /usr/local/etc/rc.d/keel_control_ha
+# (mode 0755); place configuration in /usr/local/etc/keelscale/ha.env (0600).
+# Install scripts/keel-control-ha.sh as /usr/local/bin/keel-control-ha.sh.
+#
+# PROVIDE: keel_control_ha
+# REQUIRE: NETWORKING SERVERS DAEMON keel_control
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="keel_control_ha"
+rcvar="keel_control_ha_enable"
+
+load_rc_config "$name"
+
+: "${keel_control_ha_enable:=NO}"
+: "${keel_control_ha_bin:=/usr/local/bin/keel-control-ha.sh}"
+: "${keel_control_ha_env:=/usr/local/etc/keelscale/ha.env}"
+: "${keel_control_ha_logfile:=/var/log/keel-control-ha.log}"
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+command_args="-f -p \"${pidfile}\" -o \"${keel_control_ha_logfile}\" -- /usr/bin/env KEEL_HA_ENV_FILE=\"${keel_control_ha_env}\" \"${keel_control_ha_bin}\" daemon"
+start_precmd="keel_control_ha_prestart"
+stop_postcmd="keel_control_ha_poststop"
+
+keel_control_ha_prestart()
+{
+    if [ ! -x "${keel_control_ha_bin}" ]; then
+        err 1 "missing executable ${keel_control_ha_bin}"
+    fi
+    if [ ! -f "${keel_control_ha_env}" ] || [ -L "${keel_control_ha_env}" ]; then
+        err 1 "missing regular HA config ${keel_control_ha_env}"
+    fi
+    case "$(stat -f '%Lp' "${keel_control_ha_env}" 2>/dev/null || true)" in
+        600|400|640) ;;
+        *) err 1 "HA config ${keel_control_ha_env} must not be group/world readable (chmod 0600)" ;;
+    esac
+    [ -d /var/db/keelscale/ha ] || install -d -m 0700 -o root -g wheel /var/db/keelscale/ha
+    if [ -f "${keel_control_ha_logfile}" ] && [ ! -L "${keel_control_ha_logfile}" ]; then
+        chmod 0600 "${keel_control_ha_logfile}" 2>/dev/null || true
+    fi
+}
+
+keel_control_ha_poststop()
+{
+    rm -f "${pidfile}"
+    if [ -x "${keel_control_ha_bin}" ] && [ -f "${keel_control_ha_env}" ]; then
+        KEEL_HA_ENV_FILE="${keel_control_ha_env}" "${keel_control_ha_bin}" fence-local >/dev/null 2>&1 || true
+    fi
+}
+
+run_rc_command "$1"

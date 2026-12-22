@@ -1,0 +1,1611 @@
+#!/bin/sh
+# Automatic 3-node quorum HA supervisor for keel-control.
+#
+# Every node runs this supervisor.  A node becomes leader only after winning a
+# majority vote in a new term; leaders renew their lease with a majority of the
+# cluster and self-fence keel-control if quorum is lost.  Only the leader starts
+# keel-control, keeps the Cloudflare A record pointed at itself, and replicates
+# the manifest, Noise key, and control state to the standby nodes.
+#
+# Usage:
+#   keel-control-ha.sh [--node NODE] [--env FILE] status
+#   keel-control-ha.sh [--node NODE] [--env FILE] tick
+#   keel-control-ha.sh [--node NODE] [--env FILE] daemon
+#
+# Configuration is loaded from:
+#   1. KEEL_HA_ENV_FILE (or /etc/keelscale/ha.env, /usr/local/etc/keelscale/ha.env)
+#   2. KEEL_FLEET_ENV (or private/fleet.env, scripts/fleet.env)
+#      KEEL_HA_* variables override the HS_* control-plane variables.
+set -eu
+umask 077
+
+REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+CLI_NODE=""
+CLI_ENV=""
+COMMAND=""
+
+log()  { printf '[keel-control-ha] %s\n' "$*"; }
+warn() { printf '[keel-control-ha] WARN: %s\n' "$*" >&2; }
+die()  { printf '[keel-control-ha] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage:
+  $0 [--node NODE] [--env FILE] status
+  $0 [--node NODE] [--env FILE] tick
+  $0 [--node NODE] [--env FILE] daemon
+  $0 [--node NODE] [--env FILE] fence-local
+EOF
+  exit "${1:-2}"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --node|-n)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_NODE="$2"
+      shift 2
+      ;;
+    --env|-e)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_ENV="$2"
+      shift 2
+      ;;
+    --help|-h)
+      usage 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      if [ -z "$COMMAND" ]; then
+        COMMAND="$1"
+        shift
+        break
+      fi
+      die "unexpected argument: $1"
+      ;;
+  esac
+done
+[ -n "$COMMAND" ] || usage 2
+
+if [ -n "$CLI_ENV" ]; then
+  KEEL_HA_ENV_FILE="$CLI_ENV"
+fi
+
+file_mode_is_private() {
+  _f="$1"
+  _mode=$(ls -ldL "$_f" 2>/dev/null | awk '{print $1}' || true)
+  case "$_mode" in
+    ""|????------*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+load_ha_env_file() {
+  _hp=""
+  if [ -n "${KEEL_HA_ENV_FILE:-}" ]; then
+    _hp="$KEEL_HA_ENV_FILE"
+    [ -f "$_hp" ] && [ ! -L "$_hp" ] && [ -r "$_hp" ] || die "HA env file is missing, symlinked, or unreadable: $_hp"
+  elif [ -f /etc/keelscale/ha.env ] || [ -L /etc/keelscale/ha.env ]; then
+    _hp="/etc/keelscale/ha.env"
+  elif [ -f /usr/local/etc/keelscale/ha.env ] || [ -L /usr/local/etc/keelscale/ha.env ]; then
+    _hp="/usr/local/etc/keelscale/ha.env"
+  else
+    return 0
+  fi
+  [ -f "$_hp" ] && [ ! -L "$_hp" ] || die "HA env file is not a regular file: $_hp"
+  [ -r "$_hp" ] || die "HA env file is not readable: $_hp"
+  file_mode_is_private "$_hp" || die "HA env file '$_hp' has permissive mode; run: chmod 0600 '$_hp'"
+  # shellcheck disable=SC1090
+  . "$_hp"
+}
+
+load_ha_env_file
+
+FLEET_ENV_EXPLICIT=0
+if [ -n "${KEEL_FLEET_ENV:-}" ]; then
+  FLEET_ENV="$KEEL_FLEET_ENV"
+  FLEET_ENV_EXPLICIT=1
+elif [ -e /etc/keelscale/fleet.env ] || [ -L /etc/keelscale/fleet.env ]; then
+  FLEET_ENV="/etc/keelscale/fleet.env"
+elif [ -e /usr/local/etc/keelscale/fleet.env ] || [ -L /usr/local/etc/keelscale/fleet.env ]; then
+  FLEET_ENV="/usr/local/etc/keelscale/fleet.env"
+elif [ -e "$REPO_ROOT/private/fleet.env" ] || [ -L "$REPO_ROOT/private/fleet.env" ]; then
+  FLEET_ENV="$REPO_ROOT/private/fleet.env"
+elif [ -e "$REPO_ROOT/scripts/fleet.env" ] || [ -L "$REPO_ROOT/scripts/fleet.env" ]; then
+  FLEET_ENV="$REPO_ROOT/scripts/fleet.env"
+else
+  FLEET_ENV="$REPO_ROOT/private/fleet.env"
+fi
+
+DOMAIN=""
+ZONE_NAME=""
+PRIMARY_HOST=""
+PRIMARY_IP=""
+STANDBY_CN_HOST=""
+STANDBY_CN_IP=""
+STANDBY_INTL_HOST=""
+STANDBY_INTL_IP=""
+NODE=""
+SELF_IP=""
+SSH_OPTS="-o ConnectTimeout=4 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+
+load_fleet_env() {
+  _fe="$FLEET_ENV"
+  case "$_fe" in
+    */*) ;;
+    *) _fe="./$_fe" ;;
+  esac
+  if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe" ] || [ -L "$_fe" ]; then
+    [ -f "$_fe" ] && [ ! -L "$_fe" ] || die "Fleet inventory is not a regular non-symlink file: $FLEET_ENV"
+    [ -r "$_fe" ] || die "Fleet inventory is not readable: $FLEET_ENV"
+    file_mode_is_private "$_fe" || die "Fleet inventory '$FLEET_ENV' has permissive mode; run: chmod 0600 '$FLEET_ENV'"
+    # shellcheck disable=SC1090
+    . "$_fe"
+  fi
+  DOMAIN="${KEEL_HA_DOMAIN:-${HS_DOMAIN:-}}"
+  ZONE_NAME="${KEEL_HA_ZONE_NAME:-${HS_ZONE_NAME:-}}"
+  PRIMARY_HOST="${KEEL_HA_PRIMARY_HOST:-${HS_PRIMARY_HOST:-}}"
+  PRIMARY_IP="${KEEL_HA_PRIMARY_IP:-${HS_PRIMARY_IP:-}}"
+  STANDBY_CN_HOST="${KEEL_HA_STANDBY_CN_HOST:-${HS_STANDBY_CN_HOST:-}}"
+  STANDBY_CN_IP="${KEEL_HA_STANDBY_CN_IP:-${HS_STANDBY_CN_IP:-}}"
+  STANDBY_INTL_HOST="${KEEL_HA_STANDBY_INTL_HOST:-${HS_STANDBY_INTL_HOST:-}}"
+  STANDBY_INTL_IP="${KEEL_HA_STANDBY_INTL_IP:-${HS_STANDBY_INTL_IP:-}}"
+  if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
+    case "$FLEET_SSH_KNOWN_HOSTS" in
+      /*) ;;
+      *) die "FLEET_SSH_KNOWN_HOSTS must be an absolute path: $FLEET_SSH_KNOWN_HOSTS" ;;
+    esac
+    case "${FLEET_SSH_KNOWN_HOSTS}/" in
+      */../*|*/./*|*//*) die "Invalid FLEET_SSH_KNOWN_HOSTS path: $FLEET_SSH_KNOWN_HOSTS" ;;
+    esac
+    case "$FLEET_SSH_KNOWN_HOSTS" in
+      *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
+    esac
+    [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+    SSH_OPTS="-o ConnectTimeout=4 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$FLEET_SSH_KNOWN_HOSTS"
+  fi
+}
+
+load_fleet_env
+
+validate_clean_abs_path() {
+  _cp="$1"
+  case "$_cp" in
+    /*) ;;
+    *) die "Expected an absolute path: $_cp" ;;
+  esac
+  case "$_cp" in
+    */../*|*/..|*/./*|*/./*|*//*|*[!A-Za-z0-9._/-]*) die "Unsafe path: $_cp" ;;
+  esac
+}
+
+in_word_list() {
+  _want="$1"
+  _had_glob=0
+  case "$-" in *f*) _had_glob=1 ;; esac
+  set -f
+  for _item in $2; do
+    if [ "$_item" = "$_want" ]; then
+      [ "$_had_glob" = "1" ] || set +f
+      return 0
+    fi
+  done
+  [ "$_had_glob" = "1" ] || set +f
+  return 1
+}
+
+ssh_target_for() {
+  _st_node="$1"
+  _st_raw=""
+  while IFS= read -r _st_line || [ -n "$_st_line" ]; do
+    _st_line="${_st_line#"${_st_line%%[![:space:]]*}"}"
+    case "$_st_line" in
+      ""|\#*) continue ;;
+      "${_st_node}":*)
+        _st_raw="${_st_line#*:}"
+        _st_raw="${_st_raw#"${_st_raw%%[![:space:]]*}"}"
+        break
+        ;;
+    esac
+  done <<EOF
+${FLEET_SSH_OVERRIDES:-}
+EOF
+  printf '%s\n' "${_st_raw:-$_st_node}"
+}
+
+validate_ssh_target() {
+  _vs_raw="$1"
+  _vs_want=""
+  _vs_host_seen=0
+  _vs_glob=0
+  case "$_vs_raw" in
+    *[\'\"\\\;\|\&\$\`\<\>\(\)\*\?\[]*|*"]"*)
+      die "Unsafe characters in SSH target: '$_vs_raw'"
+      ;;
+  esac
+  case "$-" in *f*) _vs_glob=1 ;; esac
+  set -f
+  for _vs_tok in $_vs_raw; do
+    if [ -n "$_vs_want" ]; then
+      case "$_vs_want" in
+        port)
+          case "$_vs_tok" in
+            ""|0*|*[!0-9]*) [ "$_vs_glob" = "1" ] || set +f; die "Invalid SSH port '$_vs_tok' in '$_vs_raw'" ;;
+          esac
+          [ "${#_vs_tok}" -le 5 ] && [ "$_vs_tok" -le 65535 ] || { [ "$_vs_glob" = "1" ] || set +f; die "Out-of-range SSH port '$_vs_tok'"; }
+          ;;
+        user)
+          case "$_vs_tok" in
+            ""|-*|*[!a-zA-Z0-9._-]*) [ "$_vs_glob" = "1" ] || set +f; die "Invalid SSH user '$_vs_tok' in '$_vs_raw'" ;;
+          esac
+          ;;
+      esac
+      _vs_want=""
+      continue
+    fi
+    case "$_vs_tok" in
+      -p) _vs_want="port" ;;
+      -l) _vs_want="user" ;;
+      -4|-6) ;;
+      -*) [ "$_vs_glob" = "1" ] || set +f; die "Disallowed SSH option '$_vs_tok' in '$_vs_raw'" ;;
+      *)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "Unexpected extra SSH target token '$_vs_tok'"; }
+        case "$_vs_tok" in
+          *@*@*|*@|*:*|@*|*[!a-zA-Z0-9.@_:-]*)
+            [ "$_vs_glob" = "1" ] || set +f
+            die "Invalid SSH host specification '$_vs_tok'"
+            ;;
+        esac
+        _vs_host_seen=1
+        ;;
+    esac
+  done
+  [ "$_vs_glob" = "1" ] || set +f
+  [ -z "$_vs_want" ] || die "Missing value after SSH flag in '$_vs_raw'"
+  [ "$_vs_host_seen" = "1" ] || die "Missing SSH hostname in '$_vs_raw'"
+}
+
+require_cluster_env() {
+  [ "${FLEET_CONFIGURED:-0}" = "1" ] || die "Fleet inventory not configured (${FLEET_ENV}); set KEEL_FLEET_ENV or copy scripts/fleet.env.example"
+  [ -n "$DOMAIN" ] && [ -n "$ZONE_NAME" ] && [ -n "$PRIMARY_HOST" ] && [ -n "$PRIMARY_IP" ] \
+    && [ -n "$STANDBY_CN_HOST" ] && [ -n "$STANDBY_CN_IP" ] \
+    && [ -n "$STANDBY_INTL_HOST" ] && [ -n "$STANDBY_INTL_IP" ] \
+    || die "fleet.env is missing required control-plane variables"
+  for _rd in "$DOMAIN" "$ZONE_NAME"; do
+    case "$_rd" in
+      ""|.*|*.|*..*|*[!A-Za-z0-9.-]*) die "Invalid domain/zone name '$_rd'" ;;
+    esac
+  done
+  for _ri in "$PRIMARY_IP" "$STANDBY_CN_IP" "$STANDBY_INTL_IP"; do
+    case "$_ri" in
+      ""|*[!0-9A-Fa-f:.]*) die "Invalid control IP '$_ri'" ;;
+    esac
+  done
+  for _rh in "$PRIMARY_HOST" "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
+    case "$_rh" in
+      ""|-*|*@*@*|*@|*:*|@*|*[!A-Za-z0-9.@_:-]*) die "Invalid control host '$_rh'" ;;
+    esac
+    validate_ssh_target "$(ssh_target_for "$_rh")"
+  done
+  [ "$PRIMARY_HOST" != "$STANDBY_CN_HOST" ] && [ "$PRIMARY_HOST" != "$STANDBY_INTL_HOST" ] \
+    && [ "$STANDBY_CN_HOST" != "$STANDBY_INTL_HOST" ] \
+    || die "The three control-plane node hostnames must be distinct"
+  CLUSTER_HOSTS="$PRIMARY_HOST $STANDBY_CN_HOST $STANDBY_INTL_HOST"
+  MAJORITY=2
+  NODE="${CLI_NODE:-${KEEL_HA_NODE:-}}"
+  if [ -z "$NODE" ]; then
+    _hn=$(hostname 2>/dev/null || true)
+    if in_word_list "$_hn" "$CLUSTER_HOSTS"; then
+      NODE="$_hn"
+    fi
+  fi
+  [ -n "$NODE" ] || die "Cannot determine node identity; set KEEL_HA_NODE or pass --node"
+  in_word_list "$NODE" "$CLUSTER_HOSTS" || die "Unknown node '$NODE' (expected one of: $CLUSTER_HOSTS)"
+  SELF_IP="${KEEL_HA_SELF_IP:-}"
+  if [ -z "$SELF_IP" ]; then
+    case "$NODE" in
+      "$PRIMARY_HOST") SELF_IP="$PRIMARY_IP" ;;
+      "$STANDBY_CN_HOST") SELF_IP="$STANDBY_CN_IP" ;;
+      "$STANDBY_INTL_HOST") SELF_IP="$STANDBY_INTL_IP" ;;
+    esac
+  fi
+}
+
+is_sudo_host() {
+  in_word_list "$1" "${KEEL_HA_SUDO_HOSTS:-${HS_SUDO_HOSTS:-}}"
+}
+
+is_systemd_host() {
+  in_word_list "$1" "${KEEL_HA_SYSTEMD_HOSTS:-${HS_SYSTEMD_HOSTS:-}}"
+}
+
+setup_runtime_paths() {
+  KEEL_HA_STATE_DIR="${KEEL_HA_STATE_DIR:-}"
+  if [ -z "$KEEL_HA_STATE_DIR" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ]; then
+      KEEL_HA_STATE_DIR="/var/db/keelscale/ha"
+    else
+      KEEL_HA_STATE_DIR="/var/lib/keelscale/ha"
+    fi
+  fi
+  validate_clean_abs_path "$KEEL_HA_STATE_DIR"
+  if [ -L "$KEEL_HA_STATE_DIR" ] || { [ -e "$KEEL_HA_STATE_DIR" ] && [ ! -d "$KEEL_HA_STATE_DIR" ]; }; then
+    die "HA state directory is symlinked or not a directory: $KEEL_HA_STATE_DIR"
+  fi
+  mkdir -p "$KEEL_HA_STATE_DIR"
+  chmod 0700 "$KEEL_HA_STATE_DIR" 2>/dev/null || true
+  HA_STATE_FILE="$KEEL_HA_STATE_DIR/agent.state"
+  LOCK_DIR="$KEEL_HA_STATE_DIR/state.lock"
+
+  if [ -z "${KEEL_HA_MANIFEST:-}" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ] || [ -f /usr/local/etc/keelscale/tailnet.hujson ]; then
+      KEEL_HA_MANIFEST="/usr/local/etc/keelscale/tailnet.hujson"
+    else
+      KEEL_HA_MANIFEST="/etc/keelscale/tailnet.hujson"
+    fi
+  fi
+  if [ -z "${KEEL_HA_NOISE_KEY:-}" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ] || [ -f /usr/local/etc/keelscale/tailnet.hujson ]; then
+      KEEL_HA_NOISE_KEY="/var/db/keelscale/control-noise.key"
+    else
+      KEEL_HA_NOISE_KEY="/var/lib/keelscale/control-noise.key"
+    fi
+  fi
+  validate_clean_abs_path "$KEEL_HA_MANIFEST"
+  validate_clean_abs_path "$KEEL_HA_NOISE_KEY"
+  if [ -z "${KEEL_HA_CONTROL_STATE_FILE:-}" ] && [ -n "${KEEL_HA_STATE_FILE:-}" ]; then
+    KEEL_HA_CONTROL_STATE_FILE="$KEEL_HA_STATE_FILE"
+  fi
+  if [ -z "${KEEL_HA_CONTROL_STATE_FILE:-}" ]; then
+    _nk_name=$(basename "$KEEL_HA_NOISE_KEY")
+    _nk_dir=$(dirname "$KEEL_HA_NOISE_KEY")
+    case "$_nk_name" in
+      *-noise.key)
+        _prefix="${_nk_name%-noise.key}"
+        [ -n "$_prefix" ] && KEEL_HA_CONTROL_STATE_FILE="$_nk_dir/$_prefix-state.json"
+        ;;
+      *.key)
+        _prefix="${_nk_name%.key}"
+        [ -n "$_prefix" ] && KEEL_HA_CONTROL_STATE_FILE="$_nk_dir/$_prefix.state.json"
+        ;;
+    esac
+    if [ -z "${KEEL_HA_CONTROL_STATE_FILE:-}" ]; then
+      KEEL_HA_CONTROL_STATE_FILE="$_nk_dir/$_nk_name.state.json"
+    fi
+    if [ "$KEEL_HA_CONTROL_STATE_FILE" = "$KEEL_HA_NOISE_KEY" ]; then
+      KEEL_HA_CONTROL_STATE_FILE="$KEEL_HA_NOISE_KEY.state.json"
+    fi
+  fi
+  validate_clean_abs_path "$KEEL_HA_CONTROL_STATE_FILE"
+
+  SERVICE_NAME="${KEEL_HA_SERVICE_NAME:-}"
+  if [ -z "$SERVICE_NAME" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ]; then
+      SERVICE_NAME="keel_control"
+    else
+      SERVICE_NAME="keel-control"
+    fi
+  fi
+  case "$SERVICE_NAME" in
+    ""|*[!A-Za-z0-9._-]*) die "Invalid service name: $SERVICE_NAME" ;;
+  esac
+  CONTROL_PORT="${KEEL_HA_CONTROL_PORT:-8443}"
+  case "$CONTROL_PORT" in
+    ""|*[!0-9]*) die "Invalid KEEL_HA_CONTROL_PORT: $CONTROL_PORT" ;;
+  esac
+  TICK_SECS="${KEEL_HA_TICK_SECS:-2}"
+  LEASE_SECS="${KEEL_HA_LEASE_SECS:-12}"
+  QUORUM_GRACE_SECS="${KEEL_HA_QUORUM_GRACE_SECS:-6}"
+  ELECTION_TIMEOUT_SECS="${KEEL_HA_ELECTION_TIMEOUT_SECS:-15}"
+  PROMOTION_DELAY_SECS="${KEEL_HA_PROMOTION_DELAY_SECS:-3}"
+  SYNC_SECS="${KEEL_HA_SYNC_SECS:-10}"
+  HEALTH_GRACE_SECS="${KEEL_HA_HEALTH_GRACE_SECS:-20}"
+  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS"; do
+    case "$_num" in
+      ""|*[!0-9]*) die "HA timing values must be non-negative integers: '$_num'" ;;
+    esac
+  done
+  [ "$LEASE_SECS" -gt 0 ] || die "KEEL_HA_LEASE_SECS must be >= 1"
+  REMOTE_SCRIPT="${KEEL_HA_REMOTE_SCRIPT:-/usr/local/bin/keel-control-ha.sh}"
+  validate_clean_abs_path "$REMOTE_SCRIPT"
+}
+
+now_epoch() {
+  if [ -n "${KEEL_HA_FAKE_NOW_FILE:-}" ] && [ -f "$KEEL_HA_FAKE_NOW_FILE" ]; then
+    _n=$(cat "$KEEL_HA_FAKE_NOW_FILE" 2>/dev/null || true)
+    case "$_n" in
+      ""|*[!0-9]*) printf '0\n' ;;
+      *) printf '%s\n' "$_n" ;;
+    esac
+    return 0
+  fi
+  date +%s 2>/dev/null || printf '0\n'
+}
+
+local_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+file_sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    shasum -a 256 | awk '{print $1}'
+  fi
+}
+
+lock_state() {
+  _attempts=0
+  while [ "$_attempts" -lt 100 ]; do
+    if mkdir -m 0700 "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+      return 0
+    fi
+    _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    case "$_pid" in
+      ""|*[!0-9]*) ;;
+      *)
+        if ! kill -0 "$_pid" 2>/dev/null; then
+          rm -rf "$LOCK_DIR" 2>/dev/null || true
+          continue
+        fi
+        ;;
+    esac
+    sleep 0.1 2>/dev/null || sleep 1
+    _attempts=$((_attempts + 1))
+  done
+  return 1
+}
+
+unlock_state() {
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
+load_state() {
+  HA_TERM=0
+  HA_VOTED_TERM=0
+  HA_VOTED_FOR=""
+  HA_LEADER=""
+  HA_LEASE_UNTIL=0
+  HA_LAST_HEARTBEAT=0
+  HA_ROLE="follower"
+  HA_QUORUM_LOST_SINCE=0
+  HA_UNHEALTHY_SINCE=0
+  HA_LAST_SYNC=0
+  if [ -f "$HA_STATE_FILE" ] && [ ! -L "$HA_STATE_FILE" ]; then
+    while IFS='=' read -r _k _v; do
+      case "$_k" in
+        HA_TERM) HA_TERM="$_v" ;;
+        HA_VOTED_TERM) HA_VOTED_TERM="$_v" ;;
+        HA_VOTED_FOR) HA_VOTED_FOR="$_v" ;;
+        HA_LEADER) HA_LEADER="$_v" ;;
+        HA_LEASE_UNTIL) HA_LEASE_UNTIL="$_v" ;;
+        HA_LAST_HEARTBEAT) HA_LAST_HEARTBEAT="$_v" ;;
+        HA_ROLE) HA_ROLE="$_v" ;;
+        HA_QUORUM_LOST_SINCE) HA_QUORUM_LOST_SINCE="$_v" ;;
+        HA_UNHEALTHY_SINCE) HA_UNHEALTHY_SINCE="$_v" ;;
+        HA_LAST_SYNC) HA_LAST_SYNC="$_v" ;;
+      esac
+    done < "$HA_STATE_FILE" 2>/dev/null || true
+  fi
+  for _vn in "$HA_TERM" "$HA_VOTED_TERM" "$HA_LEASE_UNTIL" "$HA_LAST_HEARTBEAT" "$HA_QUORUM_LOST_SINCE" "$HA_UNHEALTHY_SINCE" "$HA_LAST_SYNC"; do
+    case "$_vn" in
+      ""|*[!0-9]*) printf '0\n' >&2; ;;
+    esac
+  done
+  case "$HA_TERM" in ""|*[!0-9]*) HA_TERM=0 ;; esac
+  case "$HA_VOTED_TERM" in ""|*[!0-9]*) HA_VOTED_TERM=0 ;; esac
+  case "$HA_LEASE_UNTIL" in ""|*[!0-9]*) HA_LEASE_UNTIL=0 ;; esac
+  case "$HA_LAST_HEARTBEAT" in ""|*[!0-9]*) HA_LAST_HEARTBEAT=0 ;; esac
+  case "$HA_QUORUM_LOST_SINCE" in ""|*[!0-9]*) HA_QUORUM_LOST_SINCE=0 ;; esac
+  case "$HA_UNHEALTHY_SINCE" in ""|*[!0-9]*) HA_UNHEALTHY_SINCE=0 ;; esac
+  case "$HA_LAST_SYNC" in ""|*[!0-9]*) HA_LAST_SYNC=0 ;; esac
+  case "$HA_ROLE" in leader|follower|candidate) ;; *) HA_ROLE="follower" ;; esac
+}
+
+save_state() {
+  _tmp="$HA_STATE_FILE.tmp.$$"
+  {
+    printf 'HA_TERM=%s\n' "$HA_TERM"
+    printf 'HA_VOTED_TERM=%s\n' "$HA_VOTED_TERM"
+    printf 'HA_VOTED_FOR=%s\n' "$HA_VOTED_FOR"
+    printf 'HA_LEADER=%s\n' "$HA_LEADER"
+    printf 'HA_LEASE_UNTIL=%s\n' "$HA_LEASE_UNTIL"
+    printf 'HA_LAST_HEARTBEAT=%s\n' "$HA_LAST_HEARTBEAT"
+    printf 'HA_ROLE=%s\n' "$HA_ROLE"
+    printf 'HA_QUORUM_LOST_SINCE=%s\n' "$HA_QUORUM_LOST_SINCE"
+    printf 'HA_UNHEALTHY_SINCE=%s\n' "$HA_UNHEALTHY_SINCE"
+    printf 'HA_LAST_SYNC=%s\n' "$HA_LAST_SYNC"
+  } > "$_tmp"
+  chmod 0600 "$_tmp" 2>/dev/null || true
+  mv -f "$_tmp" "$HA_STATE_FILE"
+}
+
+service_kind() {
+  case "${KEEL_HA_SERVICE_MANAGER:-auto}" in
+    systemd|openrc|freebsd|fake) printf '%s\n' "${KEEL_HA_SERVICE_MANAGER}" ;;
+    auto)
+      if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ]; then
+        printf 'freebsd\n'
+      elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        printf 'systemd\n'
+      elif command -v rc-service >/dev/null 2>&1; then
+        printf 'openrc\n'
+      else
+        printf 'none\n'
+      fi
+      ;;
+    *) die "Invalid KEEL_HA_SERVICE_MANAGER: ${KEEL_HA_SERVICE_MANAGER}" ;;
+  esac
+}
+
+service_active() {
+  _sk=$(service_kind)
+  case "$_sk" in
+    systemd) systemctl is-active --quiet "$SERVICE_NAME" >/dev/null 2>&1 ;;
+    openrc) rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+    freebsd) service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+    fake) [ -f "$KEEL_HA_STATE_DIR/service.running" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+service_start() {
+  _sk=$(service_kind)
+  case "$_sk" in
+    systemd) systemctl start "$SERVICE_NAME" >/dev/null 2>&1 ;;
+    openrc) rc-service "$SERVICE_NAME" start >/dev/null 2>&1 ;;
+    freebsd) service "$SERVICE_NAME" onestart >/dev/null 2>&1 ;;
+    fake)
+      : > "$KEEL_HA_STATE_DIR/service.running"
+      if [ -n "${KEEL_HA_FAKE_SERVICE_LOG:-}" ]; then printf 'start %s\n' "$NODE" >> "$KEEL_HA_FAKE_SERVICE_LOG"; fi
+      ;;
+    *) warn "No supported service manager found for $SERVICE_NAME"; return 1 ;;
+  esac
+}
+
+service_stop() {
+  _sk=$(service_kind)
+  case "$_sk" in
+    systemd) systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 ;;
+    openrc) rc-service "$SERVICE_NAME" stop >/dev/null 2>&1 ;;
+    freebsd) service "$SERVICE_NAME" onestop >/dev/null 2>&1 ;;
+    fake)
+      rm -f "$KEEL_HA_STATE_DIR/service.running"
+      if [ -n "${KEEL_HA_FAKE_SERVICE_LOG:-}" ]; then printf 'stop %s\n' "$NODE" >> "$KEEL_HA_FAKE_SERVICE_LOG"; fi
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+health_check() {
+  if [ -n "${KEEL_HA_HEALTH_CHECK_CMD:-}" ]; then
+    "$KEEL_HA_HEALTH_CHECK_CMD" >/dev/null 2>&1
+    return $?
+  fi
+  _hu="${KEEL_HA_HEALTH_URL:-}"
+  if [ -z "$_hu" ]; then
+    _hu="https://${DOMAIN}:${CONTROL_PORT}/health"
+  fi
+  if [ -n "${KEEL_HA_HEALTH_URL:-}" ]; then
+    curl -fsS --max-time 3 "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"'
+  else
+    curl -fsS --max-time 3 --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" "$_hu" 2>/dev/null \
+      | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"'
+  fi
+}
+
+ensure_service_stopped() {
+  if service_active; then
+    service_stop || warn "failed to stop $SERVICE_NAME"
+    if service_active; then
+      warn "$SERVICE_NAME is still active after stop"
+      return 1
+    fi
+    log "stopped $SERVICE_NAME on $NODE"
+  fi
+  return 0
+}
+
+ensure_service_started_healthy() {
+  if ! service_active; then
+    log "starting $SERVICE_NAME on $NODE"
+    service_start || { warn "failed to start $SERVICE_NAME on $NODE"; return 1; }
+  fi
+  _i=0
+  while [ "$_i" -lt 5 ]; do
+    if health_check; then return 0; fi
+    _i=$((_i + 1))
+    [ "$_i" -lt 5 ] && sleep 1
+  done
+  warn "$SERVICE_NAME health check failed on $NODE"
+  return 1
+}
+
+ssh_run_n() {
+  _sr_node="$1"
+  shift
+  _sr_target=$(ssh_target_for "$_sr_node")
+  validate_ssh_target "$_sr_target"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $_sr_target "$@"
+  set +f
+  ssh -n "$@"
+}
+
+ssh_run_io() {
+  _sr_node="$1"
+  shift
+  _sr_target=$(ssh_target_for "$_sr_node")
+  validate_ssh_target "$_sr_target"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $_sr_target "$@"
+  set +f
+  ssh "$@"
+}
+
+run_root() {
+  _rr_host="$1"
+  _rr_cmd="$2"
+  case "$_rr_cmd" in
+    *"'"*) die "Internal error: remote command contains literal single quote" ;;
+  esac
+  if is_sudo_host "$_rr_host"; then
+    ssh_run_n "$_rr_host" "sudo -n sh -eu -c '$_rr_cmd'"
+  else
+    ssh_run_n "$_rr_host" "sh -eu -c '$_rr_cmd'"
+  fi
+}
+
+_cf_api_script() {
+  cat <<'PY_HA_CF'
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+op, zone_name, domain, new_ip = sys.argv[1:5]
+tok = ""
+with open("/root/.secrets/cf.ini", "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("dns_cloudflare_api_token"):
+            _, v = line.split("=", 1)
+            tok = v.strip().strip('"').strip("'")
+            break
+if not tok:
+    sys.stderr.write("Missing dns_cloudflare_api_token in /root/.secrets/cf.ini\n")
+    sys.exit(2)
+
+def api(method, path, payload=None):
+    url = "https://api.cloudflare.com/client/v4" + path
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"Cloudflare HTTP {e.code} on {method} {path}\n")
+        sys.exit(3)
+    if not body.get("success"):
+        sys.stderr.write(f"Cloudflare API success=false on {method} {path}\n")
+        sys.exit(4)
+    return body["result"]
+
+zones = api("GET", "/zones?" + urllib.parse.urlencode({"name": zone_name}))
+z = next((item for item in zones if item.get("name") == zone_name), None)
+if not z:
+    sys.stderr.write(f"Cloudflare zone not found: {zone_name}\n")
+    sys.exit(5)
+
+recs = api("GET", f"/zones/{z['id']}/dns_records?" + urllib.parse.urlencode({"type": "A", "name": domain}))
+matches = [item for item in recs if item.get("name") == domain and item.get("type") == "A"]
+if not matches:
+    sys.stderr.write(f"Cloudflare A record not found: {domain}\n")
+    sys.exit(6)
+if len(matches) != 1:
+    sys.stderr.write(f"Expected exactly one Cloudflare A record for {domain}, found {len(matches)}\n")
+    sys.exit(8)
+r = matches[0]
+if bool(r.get("proxied")):
+    sys.stderr.write(
+        f"Refusing Cloudflare A record for {domain}: proxied (orange-cloud) records "
+        "cannot be managed by keel-control-ha; set proxied=false first\n"
+    )
+    sys.exit(9)
+
+if op == "read":
+    print(f"content={r['content']}")
+    print(f"ttl={r['ttl']}")
+    print(f"proxied={str(bool(r['proxied'])).lower()}")
+elif op == "update":
+    if not new_ip:
+        sys.stderr.write("new_ip required for update\n")
+        sys.exit(2)
+    upd = api(
+        "PUT",
+        f"/zones/{z['id']}/dns_records/{r['id']}",
+        {"type": "A", "name": domain, "content": new_ip, "ttl": 300, "proxied": False},
+    )
+    if upd.get("content") != new_ip:
+        sys.stderr.write("Cloudflare update returned mismatched content\n")
+        sys.exit(7)
+    print(f"content={upd['content']}")
+    print(f"ttl={upd['ttl']}")
+    print(f"proxied={str(bool(upd['proxied'])).lower()}")
+else:
+    sys.stderr.write(f"Unknown op: {op}\n")
+    sys.exit(2)
+PY_HA_CF
+}
+
+cf_api_op() {
+  _cfh="$1"
+  _cfop="$2"
+  _cfnew="${3:-}"
+  case "$_cfop$ZONE_NAME$DOMAIN$_cfnew" in
+    *"'"*) die "Cloudflare API argument contains forbidden single quote" ;;
+  esac
+  if [ "$_cfh" = "$NODE" ]; then
+    _cf_api_script | python3 - "$_cfop" "$ZONE_NAME" "$DOMAIN" "$_cfnew"
+    return $?
+  fi
+  _py="python3 - '$_cfop' '$ZONE_NAME' '$DOMAIN' '$_cfnew'"
+  if is_sudo_host "$_cfh"; then
+    _py="sudo -n $_py"
+  fi
+  _cf_api_script | ssh_run_io "$_cfh" "$_py"
+}
+cf_api_with_fallback() {
+  _cw_pref="$1"
+  _cw_op="$2"
+  _cw_ip="${3:-}"
+  _cw_err=""
+  for _cw_h in "$_cw_pref" "$PRIMARY_HOST" "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
+    if [ "$_cw_h" != "$NODE" ] && ! ssh_run_n "$_cw_h" 'true' 2>/dev/null; then
+      _cw_err="${_cw_err}${_cw_h}:ssh_unreachable; "
+      continue
+    fi
+    if _cw_out=$(cf_api_op "$_cw_h" "$_cw_op" "$_cw_ip" 2>&1); then
+      printf '%s\n' "$_cw_out"
+      return 0
+    fi
+    _cw_err="${_cw_err}${_cw_h}:$(printf '%s' "$_cw_out" | tr '\n' ' '); "
+  done
+  [ -n "$_cw_err" ] && printf '%s\n' "$_cw_err" >&2
+  return 1
+}
+
+dns_read_ip() {
+  if [ -n "${KEEL_HA_DNS_READ_CMD:-}" ]; then
+    "$KEEL_HA_DNS_READ_CMD" 2>/dev/null | head -n 1
+    return 0
+  fi
+  _dr_out=$(cf_api_with_fallback "$NODE" read "" 2>/dev/null) || return 1
+  printf '%s\n' "$_dr_out" | awk -F= '$1 == "content" { print $2; exit }'
+}
+
+dns_update_ip() {
+  _du_ip="$1"
+  if [ "${KEEL_HA_DNS_DISABLE:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ -n "${KEEL_HA_DNS_UPDATE_CMD:-}" ]; then
+    "$KEEL_HA_DNS_UPDATE_CMD" "$_du_ip" >/dev/null 2>&1
+    return $?
+  fi
+  cf_api_with_fallback "$NODE" update "$_du_ip" >/dev/null 2>&1
+}
+
+ensure_dns_points_to_self() {
+  if [ "${KEEL_HA_DNS_DISABLE:-0}" = "1" ]; then
+    return 0
+  fi
+  _cur=$(dns_read_ip 2>/dev/null || true)
+  if [ "$_cur" = "$SELF_IP" ]; then
+    return 0
+  fi
+  log "updating DNS $DOMAIN -> $SELF_IP (currently ${_cur:-unknown})"
+  if ! dns_update_ip "$SELF_IP"; then
+    warn "DNS update failed on $NODE; will retry"
+    return 1
+  fi
+  return 0
+}
+
+validate_transfer_arg() {
+  _ta="$1"
+  case "$_ta" in
+    ""|*[!A-Za-z0-9._=:/+-]*) die "Unsafe transfer argument: '$_ta'" ;;
+  esac
+}
+
+ha_ssh_command() {
+  _hc_node="$1"
+  _hc_remote="$2"
+  if [ -n "${KEEL_HA_SSH_HOOK:-}" ]; then
+    KEEL_HA_HOOK_SOURCE="$NODE" "$KEEL_HA_SSH_HOOK" "$_hc_node" "$_hc_remote"
+    return $?
+  fi
+  _hc_target=$(ssh_target_for "$_hc_node")
+  validate_ssh_target "$_hc_target"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $_hc_target "$_hc_remote"
+  set +f
+  ssh -n "$@"
+}
+
+ha_ssh_command_io() {
+  _hc_node="$1"
+  _hc_remote="$2"
+  if [ -n "${KEEL_HA_SSH_HOOK:-}" ]; then
+    KEEL_HA_HOOK_SOURCE="$NODE" "$KEEL_HA_SSH_HOOK" "$_hc_node" "$_hc_remote"
+    return $?
+  fi
+  _hc_target=$(ssh_target_for "$_hc_node")
+  validate_ssh_target "$_hc_target"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_OPTS $_hc_target "$_hc_remote"
+  set +f
+  ssh "$@"
+}
+
+peer_call() {
+  _pc_node="$1"
+  shift
+  _pc_args=""
+  for _pc_a in "$@"; do
+    validate_transfer_arg "$_pc_a"
+    _pc_args="$_pc_args $_pc_a"
+  done
+  _pc_base="env KEEL_HA_NODE=$_pc_node $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
+  if is_sudo_host "$_pc_node"; then
+    _pc_base="sudo -n $_pc_base"
+  fi
+  ha_ssh_command "$_pc_node" "$_pc_base"
+}
+
+peer_call_io() {
+  _pc_node="$1"
+  shift
+  _pc_args=""
+  for _pc_a in "$@"; do
+    validate_transfer_arg "$_pc_a"
+    _pc_args="$_pc_args $_pc_a"
+  done
+  _pc_base="env KEEL_HA_NODE=$_pc_node $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
+  if is_sudo_host "$_pc_node"; then
+    _pc_base="sudo -n $_pc_base"
+  fi
+  ha_ssh_command_io "$_pc_node" "$_pc_base"
+}
+
+peer_probe() {
+  load_state
+  printf 'role=%s term=%s leader=%s lease_until=%s now=%s\n' \
+    "$HA_ROLE" "$HA_TERM" "${HA_LEADER:--}" "$HA_LEASE_UNTIL" "$(now_epoch)"
+}
+
+peer_heartbeat() {
+  [ "$#" -eq 3 ] || die "peer heartbeat requires term leader lease_until"
+  _ph_term="$1" _ph_leader="$2" _ph_lease="$3"
+  case "$_ph_term" in ""|*[!0-9]*) die "invalid heartbeat term" ;; esac
+  case "$_ph_lease" in ""|*[!0-9]*) die "invalid heartbeat lease" ;; esac
+  in_word_list "$_ph_leader" "$CLUSTER_HOSTS" || die "unknown heartbeat leader: $_ph_leader"
+  _ph_now=$(now_epoch)
+  lock_state || { printf 'REJECT busy\n'; return 1; }
+  load_state
+  if [ "$_ph_term" -lt "$HA_TERM" ]; then
+    _ph_local_term="$HA_TERM"
+    unlock_state
+    printf 'REJECT term=%s\n' "$_ph_local_term"
+    return 1
+  fi
+  _ph_fence=0
+  if [ "$_ph_term" -gt "$HA_TERM" ]; then
+    if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" != "$_ph_leader" ]; then
+      _ph_fence=1
+    fi
+    HA_TERM="$_ph_term"
+    HA_VOTED_TERM="$_ph_term"
+    HA_VOTED_FOR="$_ph_leader"
+  else
+    if [ "$HA_ROLE" = "leader" ] && [ "$_ph_leader" != "$NODE" ]; then
+      unlock_state
+      printf 'REJECT leader_conflict\n'
+      return 1
+    fi
+    if [ "$HA_VOTED_TERM" -eq "$_ph_term" ] && [ -n "$HA_VOTED_FOR" ] && [ "$HA_VOTED_FOR" != "$_ph_leader" ]; then
+      unlock_state
+      printf 'REJECT voted=%s\n' "${HA_VOTED_FOR:--}"
+      return 1
+    fi
+    if [ "$HA_LEADER" != "" ] && [ "$HA_LEADER" != "$_ph_leader" ] && [ "$_ph_now" -lt "$HA_LEASE_UNTIL" ] && [ "$_ph_term" -eq "$HA_TERM" ]; then
+      unlock_state
+      printf 'REJECT active_leader=%s\n' "$HA_LEADER"
+      return 1
+    fi
+    HA_VOTED_TERM="$_ph_term"
+    HA_VOTED_FOR="$_ph_leader"
+  fi
+  HA_LEADER="$_ph_leader"
+  HA_LEASE_UNTIL="$_ph_lease"
+  HA_LAST_HEARTBEAT="$_ph_now"
+  HA_QUORUM_LOST_SINCE=0
+  if [ "$_ph_fence" = "1" ] || { [ "$HA_ROLE" = "leader" ] && [ "$_ph_leader" != "$NODE" ]; }; then
+    HA_ROLE="follower"
+    _ph_fence=1
+  fi
+  save_state
+  unlock_state
+  if [ "$_ph_fence" = "1" ]; then
+    ensure_service_stopped >/dev/null 2>&1 || true
+    warn "stepped down to follower after heartbeat from $_ph_leader"
+  fi
+  printf 'OK term=%s leader=%s lease_until=%s\n' "$HA_TERM" "$HA_LEADER" "$HA_LEASE_UNTIL"
+}
+
+peer_vote() {
+  [ "$#" -eq 2 ] || die "peer vote requires term candidate"
+  _pv_term="$1" _pv_cand="$2"
+  case "$_pv_term" in ""|*[!0-9]*) die "invalid vote term" ;; esac
+  in_word_list "$_pv_cand" "$CLUSTER_HOSTS" || die "unknown candidate: $_pv_cand"
+  _pv_now=$(now_epoch)
+  lock_state || { printf 'DENY busy\n'; return 1; }
+  load_state
+  if [ "$_pv_term" -lt "$HA_TERM" ]; then
+    _pv_local="$HA_TERM"
+    unlock_state
+    printf 'DENY term=%s\n' "$_pv_local"
+    return 1
+  fi
+  if [ "$_pv_term" -eq "$HA_TERM" ]; then
+    if [ "$HA_VOTED_TERM" -eq "$_pv_term" ] && [ "$HA_VOTED_FOR" = "$_pv_cand" ]; then
+      _pv_out="GRANT term=$_pv_term candidate=$_pv_cand"
+      unlock_state
+      printf '%s\n' "$_pv_out"
+      return 0
+    fi
+    if [ "$HA_VOTED_TERM" -eq "$_pv_term" ] && [ -n "$HA_VOTED_FOR" ] && [ "$HA_VOTED_FOR" != "$_pv_cand" ]; then
+      unlock_state
+      printf 'DENY voted=%s\n' "$HA_VOTED_FOR"
+      return 1
+    fi
+    if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ]; then
+      unlock_state
+      printf 'DENY leader=%s\n' "$NODE"
+      return 1
+    fi
+    if [ -n "$HA_LEADER" ] && [ "$_pv_now" -lt "$HA_LEASE_UNTIL" ] && [ "$HA_LEADER" != "$_pv_cand" ]; then
+      unlock_state
+      printf 'DENY leader=%s\n' "$HA_LEADER"
+      return 1
+    fi
+    HA_VOTED_TERM="$_pv_term"
+    HA_VOTED_FOR="$_pv_cand"
+    save_state
+    unlock_state
+    printf 'GRANT term=%s candidate=%s\n' "$_pv_term" "$_pv_cand"
+    return 0
+  fi
+  # term > local term
+  if [ "$HA_ROLE" != "leader" ] && [ -n "$HA_LEADER" ] && [ "$_pv_now" -lt "$HA_LEASE_UNTIL" ] && [ "$HA_LEADER" != "$_pv_cand" ]; then
+    unlock_state
+    printf 'DENY leader=%s\n' "$HA_LEADER"
+    return 1
+  fi
+  _pv_fence=0
+  [ "$HA_ROLE" = "leader" ] && _pv_fence=1
+  HA_TERM="$_pv_term"
+  HA_VOTED_TERM="$_pv_term"
+  HA_VOTED_FOR="$_pv_cand"
+  HA_LEADER=""
+  HA_LEASE_UNTIL=0
+  HA_ROLE="follower"
+  HA_QUORUM_LOST_SINCE=0
+  save_state
+  unlock_state
+  if [ "$_pv_fence" = "1" ]; then
+    ensure_service_stopped >/dev/null 2>&1 || true
+    warn "stepped down while granting vote to $_pv_cand"
+  fi
+  printf 'GRANT term=%s candidate=%s\n' "$_pv_term" "$_pv_cand"
+}
+
+peer_release() {
+  [ "$#" -eq 2 ] || die "peer release requires term leader"
+  _pr_term="$1" _pr_leader="$2"
+  case "$_pr_term" in ""|*[!0-9]*) die "invalid release term" ;; esac
+  in_word_list "$_pr_leader" "$CLUSTER_HOSTS" || die "unknown release leader: $_pr_leader"
+  lock_state || { printf 'REJECT busy\n'; return 1; }
+  load_state
+  if [ "$HA_LEADER" = "$_pr_leader" ] && [ "$_pr_term" -ge "$HA_TERM" ]; then
+    HA_LEADER=""
+    HA_LEASE_UNTIL=0
+    HA_LAST_HEARTBEAT=0
+    if [ "$HA_ROLE" = "leader" ] && [ "$_pr_leader" = "$NODE" ]; then
+      HA_ROLE="follower"
+    fi
+    save_state
+    unlock_state
+    printf 'OK term=%s\n' "$HA_TERM"
+    return 0
+  fi
+  unlock_state
+  printf 'IGNORED term=%s leader=%s\n' "$HA_TERM" "${HA_LEADER:--}"
+}
+
+peer_sync_receive() {
+  [ "$#" -eq 1 ] || die "peer sync-receive requires expected_hash"
+  _ps_expected="$1"
+  case "$_ps_expected" in
+    *[!0-9a-f]*|"") die "invalid sync hash" ;;
+  esac
+  [ "${#_ps_expected}" -eq 64 ] || die "invalid sync hash length"
+  mkdir -p "$KEEL_HA_STATE_DIR"
+  _ps_stage=$(mktemp -d "$KEEL_HA_STATE_DIR/sync.XXXXXX")
+  _ps_cleanup() { rm -rf "$_ps_stage" 2>/dev/null || true; }
+  trap _ps_cleanup EXIT HUP INT TERM
+  if ! tar -xf - -C "$_ps_stage"; then
+    warn "failed to extract sync archive"
+    return 1
+  fi
+  _ps_actual=""
+  for _ps_name in manifest noise-key state; do
+    _ps_file="$_ps_stage/$_ps_name"
+    if [ -e "$_ps_file" ] || [ -L "$_ps_file" ]; then
+      if [ -L "$_ps_file" ] || [ ! -f "$_ps_file" ]; then
+        warn "refusing non-regular synced file: $_ps_name"
+        return 1
+      fi
+      _ps_actual="$_ps_actual
+$_ps_name:$(local_sha256 "$_ps_file")"
+    fi
+  done
+  _ps_actual_hash=$(printf '%s\n' "$_ps_actual" | file_sha256_stdin)
+  if [ "$_ps_actual_hash" != "$_ps_expected" ]; then
+    warn "sync checksum mismatch (expected $_ps_expected, got $_ps_actual_hash)"
+    return 1
+  fi
+  _ps_install() {
+    _ps_src="$1" _ps_dst="$2"
+    if [ ! -f "$_ps_src" ]; then return 0; fi
+    _ps_dir=$(dirname "$_ps_dst")
+    if [ -L "$_ps_dir" ]; then die "refusing symlinked sync directory: $_ps_dir"; fi
+    mkdir -p "$_ps_dir"
+    if [ -L "$_ps_dst" ] || { [ -e "$_ps_dst" ] && [ ! -f "$_ps_dst" ]; }; then
+      die "refusing symlinked or non-regular sync target: $_ps_dst"
+    fi
+    _ps_tmp="$_ps_dst.ha-sync.$$"
+    cp "$_ps_src" "$_ps_tmp"
+    chmod 0600 "$_ps_tmp" 2>/dev/null || true
+    mv -f "$_ps_tmp" "$_ps_dst"
+  }
+  _ps_install "$_ps_stage/manifest" "$KEEL_HA_MANIFEST"
+  _ps_install "$_ps_stage/noise-key" "$KEEL_HA_NOISE_KEY"
+  _ps_install "$_ps_stage/state" "$KEEL_HA_CONTROL_STATE_FILE"
+  printf 'SYNCED %s\n' "$_ps_actual_hash"
+}
+
+sync_state() {
+  _ss_stage=$(mktemp -d "$KEEL_HA_STATE_DIR/sync-out.XXXXXX")
+  _ss_cleanup() { rm -rf "$_ss_stage" 2>/dev/null || true; }
+  _ss_have=0
+  for _ss_pair in "manifest:$KEEL_HA_MANIFEST" "noise-key:$KEEL_HA_NOISE_KEY" "state:$KEEL_HA_CONTROL_STATE_FILE"; do
+    _ss_name="${_ss_pair%%:*}"
+    _ss_path="${_ss_pair#*:}"
+    if [ -L "$_ss_path" ] || { [ -e "$_ss_path" ] && [ ! -f "$_ss_path" ]; }; then
+      warn "refusing symlinked/non-regular sync source: $_ss_path"
+      _ss_cleanup
+      return 1
+    fi
+    if [ -f "$_ss_path" ]; then
+      cp "$_ss_path" "$_ss_stage/$_ss_name"
+      chmod 0600 "$_ss_stage/$_ss_name" 2>/dev/null || true
+      _ss_have=1
+    fi
+  done
+  if [ "$_ss_have" = "0" ]; then
+    _ss_cleanup
+    return 0
+  fi
+  _ss_actual=""
+  for _ss_name in manifest noise-key state; do
+    if [ -f "$_ss_stage/$_ss_name" ]; then
+      _ss_actual="$_ss_actual
+$_ss_name:$(local_sha256 "$_ss_stage/$_ss_name")"
+    fi
+  done
+  _ss_hash=$(printf '%s\n' "$_ss_actual" | file_sha256_stdin)
+  _ss_tar="$_ss_stage/snapshot.tar"
+  set -f
+  # shellcheck disable=SC2086
+  if ! tar -cf "$_ss_tar" -C "$_ss_stage" $(
+    for _ss_name in manifest noise-key state; do
+      [ -f "$_ss_stage/$_ss_name" ] && printf '%s ' "$_ss_name"
+    done
+  ); then
+    set +f
+    warn "failed to create sync archive"
+    _ss_cleanup
+    return 1
+  fi
+  set +f
+  _ss_ok=0
+  for _ss_peer in $CLUSTER_HOSTS; do
+    [ "$_ss_peer" = "$NODE" ] && continue
+    if peer_call_io "$_ss_peer" sync-receive "$_ss_hash" < "$_ss_tar" >/dev/null 2>&1; then
+      _ss_ok=$((_ss_ok + 1))
+      log "synced state to $_ss_peer"
+    else
+      warn "state sync to $_ss_peer failed"
+    fi
+  done
+  _ss_cleanup
+  [ "$_ss_ok" -gt 0 ]
+}
+
+stop_service_and_fence() {
+  ensure_service_stopped || warn "fence: could not confirm $SERVICE_NAME stopped"
+  if service_active; then
+    warn "fence failed: $SERVICE_NAME still active on $NODE"
+    return 1
+  fi
+  return 0
+}
+
+fence_self() {
+  _fs_reason="${1:-fence}"
+  log "self-fencing on $NODE ($_fs_reason)"
+  stop_service_and_fence || true
+  if lock_state; then
+    load_state
+    HA_ROLE="follower"
+    HA_LEADER=""
+    HA_LEASE_UNTIL=0
+    HA_QUORUM_LOST_SINCE=0
+    HA_UNHEALTHY_SINCE=0
+    save_state
+    unlock_state
+  fi
+}
+
+release_peers() {
+  _rp_term="$1"
+  _rp_leader="$2"
+  for _rp_peer in $CLUSTER_HOSTS; do
+    [ "$_rp_peer" = "$NODE" ] && continue
+    peer_call "$_rp_peer" release "$_rp_term" "$_rp_leader" >/dev/null 2>&1 || true
+  done
+}
+
+dns_and_service_after_win() {
+  if ! ensure_service_started_healthy; then
+    ensure_service_stopped >/dev/null 2>&1 || true
+    return 1
+  fi
+  ensure_dns_points_to_self || warn "initial DNS update failed; will retry"
+  return 0
+}
+
+attempt_election() {
+  _ae_now=$(now_epoch)
+  if ! lock_state; then
+    warn "cannot lock state for election"
+    return 1
+  fi
+  load_state
+  if [ -n "$HA_LEADER" ] && [ "$_ae_now" -lt "$HA_LEASE_UNTIL" ]; then
+    unlock_state
+    return 0
+  fi
+  _ae_term=$((HA_TERM + 1))
+  HA_TERM="$_ae_term"
+  HA_VOTED_TERM="$_ae_term"
+  HA_VOTED_FOR="$NODE"
+  HA_ROLE="candidate"
+  HA_LEADER=""
+  HA_LEASE_UNTIL=0
+  HA_LAST_HEARTBEAT="$_ae_now"
+  HA_QUORUM_LOST_SINCE=0
+  save_state
+  unlock_state
+
+  _ae_votes=1
+  for _ae_peer in $CLUSTER_HOSTS; do
+    [ "$_ae_peer" = "$NODE" ] && continue
+    _ae_out=""
+    if _ae_out=$(peer_call "$_ae_peer" vote "$_ae_term" "$NODE" 2>/dev/null); then
+      case "$_ae_out" in
+        GRANT*) _ae_votes=$((_ae_votes + 1)) ;;
+        *) warn "vote denied by $_ae_peer: $_ae_out" ;;
+      esac
+    else
+      warn "vote request to $_ae_peer failed"
+    fi
+  done
+  if [ "$_ae_votes" -lt "$MAJORITY" ]; then
+    log "election term $_ae_term failed (votes=$_ae_votes)"
+    if lock_state; then
+      load_state
+      [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ] && { HA_ROLE="follower"; save_state; }
+      unlock_state
+    fi
+    return 1
+  fi
+  log "won vote for term $_ae_term (votes=$_ae_votes)"
+
+  # Tell peers about the new term before the promotion delay, fencing a
+  # reachable old leader immediately.
+  _ae_lease=$((_ae_now + LEASE_SECS))
+  for _ae_peer in $CLUSTER_HOSTS; do
+    [ "$_ae_peer" = "$NODE" ] && continue
+    peer_call "$_ae_peer" heartbeat "$_ae_term" "$NODE" "$_ae_lease" >/dev/null 2>&1 || true
+  done
+  if [ "$PROMOTION_DELAY_SECS" -gt 0 ]; then
+    sleep "$PROMOTION_DELAY_SECS"
+  fi
+
+  _ae_now2=$(now_epoch)
+  _ae_lease2=$((_ae_now2 + LEASE_SECS))
+  _ae_accepted=1
+  _ae_higher=""
+  for _ae_peer in $CLUSTER_HOSTS; do
+    [ "$_ae_peer" = "$NODE" ] && continue
+    _ae_out=""
+    if _ae_out=$(peer_call "$_ae_peer" heartbeat "$_ae_term" "$NODE" "$_ae_lease2" 2>/dev/null); then
+      case "$_ae_out" in
+        OK*) _ae_accepted=$((_ae_accepted + 1)) ;;
+        *)
+          case "$_ae_out" in
+            *"term="*)
+              _ae_rt="${_ae_out##*term=}"
+              _ae_rt="${_ae_rt%% *}"
+              case "$_ae_rt" in
+                ""|*[!0-9]*) ;;
+                *) [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt" ;;
+              esac
+              ;;
+          esac
+          ;;
+      esac
+    fi
+  done
+  if [ -n "$_ae_higher" ] || [ "$_ae_accepted" -lt "$MAJORITY" ]; then
+    warn "leadership term $_ae_term not confirmed (accepted=$_ae_accepted${_ae_higher:+, higher=$_ae_higher})"
+    if lock_state; then
+      load_state
+      if [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ]; then
+        HA_ROLE="follower"
+        HA_LEADER=""
+        HA_LEASE_UNTIL=0
+        if [ -n "$_ae_higher" ]; then HA_TERM="$_ae_higher"; fi
+        save_state
+      fi
+      unlock_state
+    fi
+    return 1
+  fi
+
+  if ! dns_and_service_after_win; then
+    warn "promotion of $NODE failed health check; fencing"
+    fence_self "promotion health check failed"
+    release_peers "$_ae_term" "$NODE"
+    return 1
+  fi
+
+  if lock_state; then
+    load_state
+    if [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ]; then
+      HA_ROLE="leader"
+      HA_LEADER="$NODE"
+      HA_LEASE_UNTIL="$_ae_lease2"
+      HA_LAST_HEARTBEAT="$_ae_now2"
+      HA_QUORUM_LOST_SINCE=0
+      HA_UNHEALTHY_SINCE=0
+      save_state
+      unlock_state
+    else
+      unlock_state
+      warn "state changed during promotion; fencing"
+      fence_self "state changed during promotion"
+      return 1
+    fi
+  fi
+  log "became leader for term $_ae_term"
+  sync_state || warn "initial state sync failed"
+  if lock_state; then
+    load_state
+    [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && { HA_LAST_SYNC=$(now_epoch); save_state; }
+    unlock_state
+  fi
+  return 0
+}
+
+tick_leader() {
+  _tl_now=$(now_epoch)
+  _tl_term="$HA_TERM"
+  if ! lock_state; then
+    warn "could not acquire state lock"
+    return 1
+  fi
+  load_state
+  if [ "$HA_ROLE" != "leader" ] || [ "$HA_LEADER" != "$NODE" ] || [ "$HA_TERM" != "$_tl_term" ]; then
+    unlock_state
+    return 0
+  fi
+  unlock_state
+
+  _tl_lease=$((_tl_now + LEASE_SECS))
+  _tl_accepted=1
+  _tl_higher=""
+  for _tl_peer in $CLUSTER_HOSTS; do
+    [ "$_tl_peer" = "$NODE" ] && continue
+    _tl_out=""
+    if _tl_out=$(peer_call "$_tl_peer" heartbeat "$_tl_term" "$NODE" "$_tl_lease" 2>/dev/null); then
+      case "$_tl_out" in
+        OK*) _tl_accepted=$((_tl_accepted + 1)) ;;
+      esac
+    fi
+    case "$_tl_out" in
+      *"term="*)
+        _tl_rt="${_tl_out##*term=}"
+        _tl_rt="${_tl_rt%% *}"
+        case "$_tl_rt" in
+          ""|*[!0-9]*) ;;
+          *) [ "$_tl_rt" -gt "$_tl_term" ] && _tl_higher="$_tl_rt" ;;
+        esac
+        ;;
+    esac
+  done
+
+  if [ -n "$_tl_higher" ]; then
+    warn "higher term $_tl_higher observed; stepping down"
+    fence_self "higher term $_tl_higher"
+    if lock_state; then
+      load_state
+      [ "$HA_TERM" -lt "$_tl_higher" ] && HA_TERM="$_tl_higher"
+      save_state
+      unlock_state
+    fi
+    return 0
+  fi
+
+  if [ "$_tl_accepted" -ge "$MAJORITY" ]; then
+    # Re-check leadership after peer calls; a concurrent vote/heartbeat may have demoted us.
+    _tl_still_leader=0
+    if lock_state; then
+      load_state
+      if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_tl_term" ]; then
+        _tl_still_leader=1
+      fi
+      unlock_state
+    fi
+    if [ "$_tl_still_leader" != "1" ]; then
+      ensure_service_stopped >/dev/null 2>&1 || true
+      return 0
+    fi
+
+    _tl_healthy=1
+    if ! ensure_service_started_healthy; then
+      _tl_healthy=0
+    fi
+    _tl_still_leader=0
+    if lock_state; then
+      load_state
+      if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_tl_term" ]; then
+        _tl_still_leader=1
+      fi
+      unlock_state
+    fi
+    if [ "$_tl_still_leader" != "1" ]; then
+      ensure_service_stopped >/dev/null 2>&1 || true
+      return 0
+    fi
+    if [ "$_tl_healthy" = "1" ]; then
+      ensure_dns_points_to_self || true
+    fi
+    _tl_not_leader=0
+    if lock_state; then
+      load_state
+      if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_tl_term" ]; then
+        HA_LEASE_UNTIL="$_tl_lease"
+        HA_LAST_HEARTBEAT="$_tl_now"
+        HA_QUORUM_LOST_SINCE=0
+        if [ "$_tl_healthy" = "1" ]; then
+          HA_UNHEALTHY_SINCE=0
+        else
+          [ "$HA_UNHEALTHY_SINCE" -eq 0 ] && HA_UNHEALTHY_SINCE="$_tl_now"
+        fi
+        save_state
+      else
+        _tl_not_leader=1
+      fi
+      unlock_state
+    fi
+    if [ "$_tl_not_leader" = "1" ]; then
+      ensure_service_stopped >/dev/null 2>&1 || true
+      return 0
+    fi
+    if [ "$_tl_healthy" != "1" ]; then
+      _tl_unhealthy_since="$HA_UNHEALTHY_SINCE"
+      if [ "$_tl_unhealthy_since" -eq 0 ] || [ $((_tl_now - _tl_unhealthy_since)) -ge "$HEALTH_GRACE_SECS" ]; then
+        warn "$SERVICE_NAME unhealthy for ${HEALTH_GRACE_SECS}s; resigning"
+        release_peers "$_tl_term" "$NODE"
+        fence_self "health check failed"
+        return 0
+      fi
+      return 0
+    fi
+    if [ $((_tl_now - ${HA_LAST_SYNC:-0})) -ge "$SYNC_SECS" ] || [ "${HA_LAST_SYNC:-0}" -eq 0 ]; then
+      if sync_state; then
+        if lock_state; then
+          load_state
+          [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && { HA_LAST_SYNC=$(now_epoch); save_state; }
+          unlock_state
+        fi
+      fi
+    fi
+    return 0
+  fi
+
+  # No quorum: retain service only for the short grace window, then fence.
+  _tl_lost_start="$_tl_now"
+  _tl_still_leader=0
+  if lock_state; then
+    load_state
+    if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_tl_term" ]; then
+      _tl_still_leader=1
+      if [ "$HA_QUORUM_LOST_SINCE" -eq 0 ]; then
+        HA_QUORUM_LOST_SINCE="$_tl_now"
+        _tl_lost_start="$_tl_now"
+        save_state
+      else
+        _tl_lost_start="$HA_QUORUM_LOST_SINCE"
+      fi
+    fi
+    unlock_state
+  fi
+  if [ "$_tl_still_leader" != "1" ]; then
+    ensure_service_stopped >/dev/null 2>&1 || true
+    return 0
+  fi
+  if [ $((_tl_now - _tl_lost_start)) -ge "$QUORUM_GRACE_SECS" ]; then
+    log "lost quorum for ${QUORUM_GRACE_SECS}s; self-fencing"
+    fence_self "lost quorum"
+  else
+    warn "lost quorum (${_tl_accepted}/${MAJORITY}); retaining leadership for grace period"
+  fi
+}
+tick() {
+  _tk_now=$(now_epoch)
+  if ! lock_state; then
+    warn "could not acquire state lock"
+    return 1
+  fi
+  if [ ! -f "$HA_STATE_FILE" ]; then
+    HA_LAST_HEARTBEAT="$_tk_now"
+    HA_ROLE="follower"
+    HA_TERM=0
+    HA_VOTED_TERM=0
+    HA_VOTED_FOR=""
+    HA_LEADER=""
+    HA_LEASE_UNTIL=0
+    HA_QUORUM_LOST_SINCE=0
+    HA_UNHEALTHY_SINCE=0
+    HA_LAST_SYNC=0
+    save_state
+  fi
+  load_state
+  unlock_state
+
+  if [ "$HA_ROLE" = "leader" ]; then
+    tick_leader
+    return 0
+  fi
+
+  if [ -n "$HA_LEADER" ] && [ "$_tk_now" -lt "$HA_LEASE_UNTIL" ]; then
+    ensure_service_stopped >/dev/null 2>&1 || warn "standby could not stop $SERVICE_NAME"
+    if [ "$HA_ROLE" != "follower" ]; then
+      if lock_state; then
+        load_state
+        if [ "$HA_ROLE" != "leader" ]; then HA_ROLE="follower"; save_state; fi
+        unlock_state
+      fi
+    fi
+    return 0
+  fi
+
+  # No live leader lease: a standby must never keep keel-control running.
+  ensure_service_stopped >/dev/null 2>&1 || warn "standby could not stop $SERVICE_NAME"
+  if [ "$HA_LAST_HEARTBEAT" -eq 0 ]; then
+    if lock_state; then
+      load_state
+      [ "$HA_LAST_HEARTBEAT" -eq 0 ] && { HA_LAST_HEARTBEAT="$_tk_now"; save_state; }
+      unlock_state
+    fi
+    return 0
+  fi
+  if [ "$HA_ROLE" = "candidate" ]; then
+    if [ $((_tk_now - HA_LAST_HEARTBEAT)) -lt "$ELECTION_TIMEOUT_SECS" ]; then
+      return 0
+    fi
+  fi
+  if [ $((_tk_now - HA_LAST_HEARTBEAT)) -ge "$ELECTION_TIMEOUT_SECS" ]; then
+    attempt_election || true
+  fi
+  return 0
+}
+
+daemon_cleanup() {
+  fence_self "daemon stopping"
+  exit 0
+}
+
+cmd_status() {
+  load_state
+  _now=$(now_epoch)
+  _active="inactive"
+  if service_active; then _active="active"; fi
+  printf 'node=%s role=%s term=%s leader=%s lease_until=%s now=%s quorum_lost_since=%s unhealthy_since=%s service=%s\n' \
+    "$NODE" "$HA_ROLE" "$HA_TERM" "${HA_LEADER:--}" "$HA_LEASE_UNTIL" "$_now" "$HA_QUORUM_LOST_SINCE" "$HA_UNHEALTHY_SINCE" "$_active"
+}
+
+cmd_daemon() {
+  # On agent startup always clear any stale leadership claim and stop the
+  # local control service; only a fresh quorum election may start it again.
+  fence_self "daemon startup"
+  trap 'daemon_cleanup' HUP INT TERM
+  log "starting HA daemon on $NODE (cluster: $CLUSTER_HOSTS)"
+  while :; do
+    tick || warn "tick failed"
+    sleep "$TICK_SECS"
+  done
+}
+
+main() {
+  require_cluster_env
+  setup_runtime_paths
+  case "$COMMAND" in
+    status) cmd_status ;;
+    tick) tick ;;
+    daemon) cmd_daemon ;;
+    fence-local) fence_self "fence-local" ;;
+    peer)
+      [ "$#" -ge 1 ] || die "missing peer operation"
+      _pop="$1"
+      shift
+      case "$_pop" in
+        probe) [ "$#" -eq 0 ] || die "probe takes no arguments"; peer_probe ;;
+        heartbeat) peer_heartbeat "$@" ;;
+        vote) peer_vote "$@" ;;
+        release) peer_release "$@" ;;
+        sync-receive) peer_sync_receive "$@" ;;
+        *) die "unknown peer operation: $_pop" ;;
+      esac
+      ;;
+    -h|--help) usage 0 ;;
+    *) usage 2 ;;
+  esac
+}
+
+main "$@"

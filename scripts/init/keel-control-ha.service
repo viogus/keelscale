@@ -1,0 +1,26 @@
+[Unit]
+Description=Keelscale automatic quorum HA supervisor for keel-control
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/keelscale/ha.env
+
+[Service]
+Type=simple
+Environment=KEEL_HA_ENV_FILE=/etc/keelscale/ha.env
+ExecStart=/usr/local/bin/keel-control-ha.sh daemon
+ExecStopPost=/usr/local/bin/keel-control-ha.sh fence-local
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+StateDirectory=keelscale
+StateDirectoryMode=0700
+ConfigurationDirectory=keelscale
+ConfigurationDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+RestrictSUIDSGID=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
