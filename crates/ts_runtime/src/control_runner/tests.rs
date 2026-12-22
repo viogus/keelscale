@@ -2402,8 +2402,9 @@ mod post_644bda6_control_runner_regression_tests {
     use ts_control::{PeerChange, PeerUpdate, StateUpdate};
 
     use super::super::{
-        AuthUrlAction, ExpiryAction, MAX_REAUTH_ATTEMPTS, ReauthState, apply_reauth_step_to_state,
-        auth_url_action, can_auto_reauth_state, filter_pre_epoch_peer_expiry, reauth_circuit_step,
+        AuthUrlAction, ExpiryAction, MAX_REAUTH_ATTEMPTS, ReauthState, aborted_reauth_bridges_url,
+        apply_reauth_step_to_state, auth_url_action, can_auto_reauth_state,
+        filter_pre_epoch_peer_expiry, reauth_circuit_step, reauth_cooldown_retry_step,
         untrusted_latch_recovery_state_allowed,
     };
     use super::self_node_key_expired_tests::make_self_node;
@@ -2456,6 +2457,39 @@ mod post_644bda6_control_runner_regression_tests {
         assert_eq!(step.next, ReauthState::Reauthenticating);
         assert_eq!(step.attempts, 1);
         assert!(step.fire_reauth);
+    }
+
+    #[test]
+    fn post_644bda6_transient_abort_cooldown_retries_bounded_reauth_without_running_flip() {
+        // A transient abort only bridges the URL when the node cannot auto-reauth; otherwise the
+        // cooldown wakeup owns the episode (`Dual 3A H-2`, `RT3 #6`).
+        assert!(aborted_reauth_bridges_url(true, true));
+        assert!(aborted_reauth_bridges_url(true, false));
+        assert!(aborted_reauth_bridges_url(false, false));
+        assert!(!aborted_reauth_bridges_url(false, true));
+
+        // Out-of-band revocation: the wire self-node has no local key expiry, so the retry must
+        // fire the bounded circuit from `Expired` — never consult local expiry.
+        let step = reauth_cooldown_retry_step(&DeviceState::Expired, 0).unwrap();
+        assert_eq!(step.next, ReauthState::Reauthenticating);
+        assert_eq!(step.attempts, 1);
+        assert!(step.fire_reauth);
+
+        // Breaker already tripped: stay terminal, do not re-fire.
+        let step = reauth_cooldown_retry_step(&DeviceState::Expired, MAX_REAUTH_ATTEMPTS).unwrap();
+        assert_eq!(step.next, ReauthState::Expired);
+        assert!(!step.fire_reauth);
+
+        // Recovered or interactively-owned states must not trigger a spurious rotation.
+        assert!(reauth_cooldown_retry_step(&DeviceState::Running, 0).is_none());
+        assert!(
+            reauth_cooldown_retry_step(
+                &DeviceState::NeedsLogin(url::Url::parse("https://login.example/auth").unwrap()),
+                0
+            )
+            .is_none()
+        );
+        assert!(reauth_cooldown_retry_step(&DeviceState::Reauthenticating, 0).is_none());
     }
 
     #[test]
@@ -2530,5 +2564,63 @@ mod post_644bda6_control_runner_regression_tests {
             _ => panic!("expected full peer update"),
         }
         assert!(full.peer_patches.is_empty());
+    }
+
+    #[test]
+    fn post_644bda6_pre_ntp_replay_drops_peer_update_matching_expiring_patch_ids() {
+        let exp = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+
+        // Matching ids: the delta peer whose patch carries a finite expiry must be dropped too,
+        // otherwise stripping only the patch would strip the expiry (`Dual 3A H-4`, `RT3 #7`).
+        let mut delta_peer = make_self_node(0x77, None, false);
+        delta_peer.id = 10;
+        let mut delta = StateUpdate {
+            peer_update: Some(PeerUpdate::Delta {
+                upsert: vec![delta_peer],
+                remove: vec![10],
+            }),
+            peer_patches: vec![patch(10, Some(exp))],
+            ..Default::default()
+        };
+        filter_pre_epoch_peer_expiry(&mut delta);
+        match delta.peer_update {
+            Some(PeerUpdate::Delta { upsert, remove }) => {
+                assert!(upsert.is_empty(), "matching-id delta peer must be dropped");
+                assert_eq!(remove, vec![10], "remove intent is preserved");
+            }
+            _ => panic!("expected delta peer update"),
+        }
+        assert!(delta.peer_patches.is_empty());
+
+        // Full update with a matching id.
+        let mut full_peer = make_self_node(0x78, None, false);
+        full_peer.id = 11;
+        let mut full = StateUpdate {
+            peer_update: Some(PeerUpdate::Full(vec![full_peer])),
+            peer_patches: vec![patch(11, Some(exp))],
+            ..Default::default()
+        };
+        filter_pre_epoch_peer_expiry(&mut full);
+        match full.peer_update {
+            Some(PeerUpdate::Full(peers)) => {
+                assert!(peers.is_empty(), "matching-id full peer must be dropped")
+            }
+            _ => panic!("expected full peer update"),
+        }
+
+        // Non-matching patch ids leave the peer alone.
+        let mut keep = make_self_node(0x79, None, false);
+        keep.id = 7;
+        let mut other = StateUpdate {
+            peer_update: Some(PeerUpdate::Full(vec![keep])),
+            peer_patches: vec![patch(12, Some(exp))],
+            ..Default::default()
+        };
+        filter_pre_epoch_peer_expiry(&mut other);
+        match other.peer_update {
+            Some(PeerUpdate::Full(peers)) => assert_eq!(peers.len(), 1),
+            _ => panic!("expected full peer update"),
+        }
+        assert!(other.peer_patches.is_empty());
     }
 }

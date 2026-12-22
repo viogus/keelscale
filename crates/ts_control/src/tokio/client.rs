@@ -1475,6 +1475,9 @@ async fn attempt_reauth_rotation(
     let rolled_back = node_keys.rollback_node_key();
     *reauth_in_progress = false;
     *probe_k_new_before_auth = false;
+    // The URL minted for the discarded `K_new` is dead: clear it so a later rollback abort cannot
+    // surface it as an interactive login for `K_old` (`Dual 3A H-2`, `RT3 #6`).
+    clear_reauth_url(auth_url_tx);
     if let Some(sinks) = key_sinks {
         sinks.notify_reauth_rollback(node_keys, rolled_back, false);
     }

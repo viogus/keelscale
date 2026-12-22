@@ -139,6 +139,12 @@ pub struct ControlRunner {
     /// Delayed self-wakeup timer scheduled when a transient persistence abort enters cooldown;
     /// aborted automatically when replaced, on recovery, or when `ControlRunner` drops.
     reauth_cooldown_timer: AbortOnDrop,
+    /// Set when a transient re-auth abort enters cooldown. The cooldown wakeup
+    /// ([`RetryExpiredReauthAfterCooldown`]) must then fire the bounded re-auth circuit directly
+    /// instead of re-deriving expiry from `wire_self_node`: an out-of-band revocation has no local
+    /// key expiry to detect, and re-derivation would resurrect `Expired` back to `Running`
+    /// (`Dual 3A H-2`, `RT3 #6`).
+    pending_auth_url_reauth: bool,
     /// Background task that watches `auth_url_rx` and `reauth_aborted_rx` from `AsyncControlClient`
     /// and forwards [`ReauthBridgeSignal`] messages to this actor so `ControlRunner` is the sole
     /// post-startup writer of [`Self::params`]'s `state_tx`. Aborted on [`Drop`].
@@ -1038,6 +1044,7 @@ impl Actor for ControlRunner {
             has_reauth_key,
             reauth_exhausted: false,
             reauth_cooldown_until: None,
+            pending_auth_url_reauth: false,
             control_clock: {
                 let mut cc = ControlClock::default();
                 if let Some(floor) = initial_ct_floor {
@@ -1240,6 +1247,39 @@ impl ControlRunner {
                 },
             }
         }
+    }
+}
+
+/// Whether an aborted re-auth rotation should surface its pending URL as an interactive
+/// [`DeviceState::NeedsLogin`](crate::DeviceState::NeedsLogin) prompt. Only permanent failures or
+/// nodes that cannot auto-reauth may latch the URL; a transient abort on an auto-reauth-capable
+/// node enters cooldown and the cooldown wakeup re-fires the bounded re-auth instead
+/// (`Dual 3A H-2`, `RT3 #6`).
+pub(crate) fn aborted_reauth_bridges_url(
+    permanent_auth_failure: bool,
+    can_auto_reauth: bool,
+) -> bool {
+    permanent_auth_failure || !can_auto_reauth
+}
+
+/// The bounded re-auth step the cooldown wakeup fires after a transient re-auth abort, if any.
+///
+/// `None` means the device-state cell is no longer `Expired` (the node recovered to `Running`, or
+/// an interactive [`DeviceState::NeedsLogin`](crate::DeviceState::NeedsLogin) owns the episode) —
+/// the caller must not fire. When `Some`, the caller stores `step.attempts` back, applies
+/// `step.next`, and fires `Command::Reauth` when `step.fire_reauth` — never touching the wire
+/// self-node's local expiry (`Dual 3A H-2`, `RT3 #6`).
+pub(crate) fn reauth_cooldown_retry_step(
+    state: &crate::DeviceState,
+    attempts: u32,
+) -> Option<ReauthStep> {
+    match state {
+        crate::DeviceState::Expired => Some(reauth_circuit_step(
+            ExpiryAction::Reauthenticate,
+            false,
+            attempts,
+        )),
+        _ => None,
     }
 }
 
@@ -1598,9 +1638,19 @@ async fn revoke_cached_netmap(
 
 /// Drop cached peers and patches carrying finite `node_key_expiry` on a pre-epoch clock.
 pub(crate) fn filter_pre_epoch_peer_expiry(update: &mut StateUpdate) {
-    fn drop_expiry(peers: &mut Vec<Node>, label: &str) {
+    // Collect ids whose cached patch carries a finite key expiry FIRST: the same peer carried by
+    // `peer_update` must be dropped too, otherwise removing only the patch silently strips the
+    // finite expiry and the peer survives forever (`Dual 3A H-4`, `RT3 #7`). `remove` entries are
+    // kept — they already drop the peer.
+    let expiring_patch_ids: Vec<ts_control::NodeId> = update
+        .peer_patches
+        .iter()
+        .filter(|p| p.node_key_expiry.is_some())
+        .map(|p| p.id)
+        .collect();
+    fn drop_expiry(peers: &mut Vec<Node>, expiring: &[ts_control::NodeId], label: &str) {
         let before = peers.len();
-        peers.retain(|p| p.node_key_expiry.is_none());
+        peers.retain(|p| p.node_key_expiry.is_none() && !expiring.contains(&p.id));
         if peers.len() < before {
             tracing::warn!(
                 dropped = before - peers.len(),
@@ -1609,8 +1659,12 @@ pub(crate) fn filter_pre_epoch_peer_expiry(update: &mut StateUpdate) {
         }
     }
     match update.peer_update.as_mut() {
-        Some(ts_control::PeerUpdate::Full(peers)) => drop_expiry(peers, "full"),
-        Some(ts_control::PeerUpdate::Delta { upsert, .. }) => drop_expiry(upsert, "delta"),
+        Some(ts_control::PeerUpdate::Full(peers)) => {
+            drop_expiry(peers, &expiring_patch_ids, "full")
+        }
+        Some(ts_control::PeerUpdate::Delta { upsert, .. }) => {
+            drop_expiry(upsert, &expiring_patch_ids, "delta")
+        }
         None => {}
     }
     update.peer_patches.retain(|p| p.node_key_expiry.is_none());
@@ -2032,9 +2086,15 @@ impl Message<ReauthBridgeSignal> for ControlRunner {
                     self.reauth_cooldown_timer.replace(None);
                     self.reauth_cooldown_until = None;
                     self.reauth_exhausted = true;
+                    self.pending_auth_url_reauth = false;
                 } else if self.reauth_attempts < MAX_REAUTH_ATTEMPTS {
                     let delay = Duration::from_millis(REAUTH_PERSIST_ERROR_COOLDOWN_MS);
                     self.reauth_cooldown_until = Some(Instant::now() + delay);
+                    // The cooldown wakeup must re-fire the bounded re-auth directly: the aborted
+                    // rotation says nothing about the wire self-node's key expiry, and re-deriving
+                    // expiry locally would resurrect `Expired` back to `Running` after an
+                    // out-of-band revocation (`Dual 3A H-2`, `RT3 #6`).
+                    self.pending_auth_url_reauth = true;
                     let retry_slf = ctx.actor_ref().downgrade();
                     self.reauth_cooldown_timer
                         .replace(Some(tokio::spawn(async move {
@@ -2047,9 +2107,12 @@ impl Message<ReauthBridgeSignal> for ControlRunner {
                 } else {
                     self.reauth_cooldown_timer.replace(None);
                     self.reauth_cooldown_until = None;
+                    self.pending_auth_url_reauth = false;
                 }
                 apply_reauth_abort_to_state(&self.params.state_tx);
-                bridge_reauth_url_to_state(&self.params.state_tx, pending_url.as_ref());
+                if aborted_reauth_bridges_url(permanent_auth_failure, self.can_auto_reauth()) {
+                    bridge_reauth_url_to_state(&self.params.state_tx, pending_url.as_ref());
+                }
             }
             ReauthBridgeSignal::AuthUrl(url) => {
                 let already_reauthing = matches!(
@@ -2107,6 +2170,12 @@ impl Message<SelfExpiryTimerFired> for ControlRunner {
     async fn handle(&mut self, _msg: SelfExpiryTimerFired, ctx: &mut Context<Self, Self::Reply>) {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
+        // A transient re-auth abort in cooldown owns the episode: the cooldown wakeup fires the
+        // bounded re-auth directly. Local expiry evaluation here could resurrect `Expired` back to
+        // `Running` after an out-of-band revocation (no local key expiry to detect).
+        if self.pending_auth_url_reauth {
+            return;
+        }
         let node = self.wire_self_node.clone();
         let in_reauth_or_expired = matches!(
             *self.params.state_tx.borrow(),
@@ -2161,6 +2230,31 @@ impl Message<RetryExpiredReauthAfterCooldown> for ControlRunner {
     ) {
         let mono_now = Instant::now();
         let local_now = local_now_utc();
+        self.reauth_cooldown_until = None;
+        self.reauth_cooldown_timer.replace(None);
+        if std::mem::take(&mut self.pending_auth_url_reauth) {
+            // Direct bounded re-auth retry (`Dual 3A H-2`, `RT3 #6`): do NOT re-derive expiry
+            // from the wire self-node — an out-of-band revocation has no local key expiry to
+            // detect, and re-derivation would resurrect `Expired` back to `Running` (or stall
+            // when no wire self-node is known).
+            let state = self.params.state_tx.borrow().clone();
+            if let Some(step) = reauth_cooldown_retry_step(&state, self.reauth_attempts) {
+                self.reauth_attempts = step.attempts;
+                let next = match step.next {
+                    ReauthState::Running => crate::DeviceState::Running,
+                    ReauthState::Reauthenticating => crate::DeviceState::Reauthenticating,
+                    ReauthState::Expired => crate::DeviceState::Expired,
+                };
+                let changed = apply_reauth_step_to_state(&self.params.state_tx, &next);
+                if changed && step.fire_reauth {
+                    tracing::info!(
+                        "reauth persist-error cooldown elapsed; retrying bounded automatic re-auth"
+                    );
+                    self.client.reauth().await;
+                }
+            }
+            return;
+        }
         let node = self.wire_self_node.clone();
         let in_reauth = matches!(
             *self.params.state_tx.borrow(),
