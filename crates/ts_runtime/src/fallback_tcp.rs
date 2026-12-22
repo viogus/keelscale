@@ -107,18 +107,26 @@ fn port_unvalidated(accepted_flows: &std::sync::atomic::AtomicU64) -> bool {
     accepted_flows.load(Ordering::Acquire) == 0
 }
 
-/// Choose the oldest unvalidated port from the source bucket holding the most unvalidated ports.
+/// Choose the oldest unvalidated port from the bucket that holds the most unvalidated ports.
+/// Ties prefer the bucket whose entries have been unvalidated longest, then (last resort) the
+/// lowest bucket, so the lowest IP is never systematically starved (`RT3-5`).
 fn select_unvalidated_victim(
     entries: impl IntoIterator<Item = (u16, Ipv4Addr, Instant)>,
 ) -> Option<u16> {
     let entries: Vec<(u16, Ipv4Addr, Instant)> = entries.into_iter().collect();
-    let mut counts: HashMap<Ipv4Addr, usize> = HashMap::new();
-    for (_, owner, _) in &entries {
-        *counts.entry(*owner).or_insert(0) += 1;
+    let mut agg: HashMap<Ipv4Addr, (usize, Instant)> = HashMap::new();
+    for (_, owner, last) in &entries {
+        let slot = agg.entry(*owner).or_insert((0, *last));
+        slot.0 += 1;
+        slot.1 = slot.1.min(*last);
     }
-    let (&victim_bucket, _) = counts
-        .iter()
-        .max_by_key(|(bucket, count)| (**count, core::cmp::Reverse(**bucket)))?;
+    let (&victim_bucket, _) = agg.iter().max_by_key(|(bucket, (count, oldest))| {
+        (
+            *count,
+            core::cmp::Reverse(*oldest),
+            core::cmp::Reverse(**bucket),
+        )
+    })?;
     entries
         .into_iter()
         .filter(|(_, owner, _)| *owner == victim_bucket)
@@ -315,13 +323,21 @@ async fn run_observer(
                     // Do NOT refresh idle timer on bare SYNs so one peer cannot pin ports (`[M-10]`).
                     continue;
                 }
-                if ports.len() >= MAX_PORTS {
-                    tracing::warn!(%port, "fallback-tcp: at max active ports ({MAX_PORTS}); dropping new port");
-                    continue;
-                }
                 if src_counts.get(&src_bucket).copied().unwrap_or(0) >= MAX_PORTS_PER_SRC {
                     tracing::warn!(%port, %src_ip, "fallback-tcp: per-source port cap reached ({MAX_PORTS_PER_SRC})");
                     continue;
+                }
+                // Cold path BEFORE any eviction: skip ports an explicit listener already owns so a
+                // fallback listener never competes with a real one — and a SYN aimed at an
+                // already-bound port must not trigger a free eviction of an unvalidated fallback
+                // port (`RT3-5`). Read-only registry query.
+                match channel.bound_tcp_ports().await {
+                    Ok(bound) if bound.contains(&port) => continue,
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(%port, error = %e, "fallback-tcp: bound-ports query failed; skipping port");
+                        continue;
+                    }
                 }
                 let unval_entries: Vec<(u16, Ipv4Addr, Instant)> = ports
                     .iter()
@@ -337,8 +353,14 @@ async fn run_observer(
                     tracing::warn!(%port, %src_ip, unval_total, unval_src, "fallback-tcp: per-source unvalidated port cap reached");
                     continue;
                 }
-                if unval_total >= MAX_UNVALIDATED_PORTS {
+                // At the global port cap we still make room by evicting an unvalidated port;
+                // only when no unvalidated victim exists do we drop the new port.
+                let at_max = ports.len() >= MAX_PORTS;
+                if at_max || unval_total >= MAX_UNVALIDATED_PORTS {
                     let Some(victim) = select_unvalidated_victim(unval_entries) else {
+                        if at_max {
+                            tracing::warn!(%port, "fallback-tcp: at max active ports ({MAX_PORTS}) with no unvalidated port to evict; dropping new port");
+                        }
                         continue;
                     };
                     if let Some(removed) = ports.remove(&victim) {
@@ -349,16 +371,6 @@ async fn run_observer(
                             }
                         }
                         tracing::debug!(%victim, "fallback-tcp: evicted oldest unvalidated port");
-                    }
-                }
-                // Cold path only: skip ports an explicit listener already owns so a fallback
-                // listener never competes with a real one. Read-only registry query.
-                match channel.bound_tcp_ports().await {
-                    Ok(bound) if bound.contains(&port) => continue,
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(%port, error = %e, "fallback-tcp: bound-ports query failed; skipping port");
-                        continue;
                     }
                 }
                 let (unval_total2, unval_src2) = ports.values().fold((0usize, 0usize), |(tot, src), e| {
@@ -791,6 +803,34 @@ mod tests {
         assert!(port_unvalidated(&accepted));
         accepted.store(1, Ordering::Release);
         assert!(!port_unvalidated(&accepted));
+    }
+
+    #[test]
+    fn post_644bda6_fallback_tcp_victim_tiebreak_prefers_oldest_bucket() {
+        // Equal per-bucket counts: the bucket whose entries were unvalidated longest loses one,
+        // NOT the lowest-IP bucket (`RT3-5`).
+        let now = Instant::now();
+        let a: Ipv4Addr = "198.51.100.0".parse().unwrap();
+        let b: Ipv4Addr = "203.0.113.0".parse().unwrap();
+        let victim = select_unvalidated_victim([
+            (1000, a, now - Duration::from_secs(100)),
+            (2000, b, now - Duration::from_secs(30)),
+        ]);
+        assert_eq!(victim, Some(1000));
+    }
+
+    #[test]
+    fn post_644bda6_fallback_tcp_victim_tiebreak_bucket_only_as_last_resort() {
+        // Equal count AND equal oldest: the lowest-IP bucket is evicted only as the final
+        // tie-break — a deterministic outcome, not systematic starvation of the lowest IP.
+        let now = Instant::now();
+        let a: Ipv4Addr = "198.51.100.0".parse().unwrap();
+        let b: Ipv4Addr = "203.0.113.0".parse().unwrap();
+        let victim = select_unvalidated_victim([
+            (1000, a, now - Duration::from_secs(10)),
+            (2000, b, now - Duration::from_secs(10)),
+        ]);
+        assert_eq!(victim, Some(1000));
     }
 
     #[test]
