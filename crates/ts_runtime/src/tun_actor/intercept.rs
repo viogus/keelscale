@@ -555,6 +555,7 @@ pub(super) async fn up_pump(
     dns_channel: LazyForwarderChannel,
     mtu: u16,
     self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
+    outbound_track: std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
 ) {
     // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
     // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
@@ -579,6 +580,15 @@ pub(super) async fn up_pump(
     let flush_outbound = |outbound: &mut Vec<ts_packet::PacketMut>| -> bool {
         if outbound.is_empty() {
             return true;
+        }
+        // Record locally-originated ephemeral flows so the PeerAPI datapath can reject spoofed
+        // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
+        // TUN uplink: packets still forward.
+        if let Ok(mut track) = outbound_track.lock() {
+            let now = std::time::Instant::now();
+            for pkt in outbound.iter() {
+                track.record(pkt.as_ref(), now);
+            }
         }
         up.send(core::mem::take(outbound)).is_ok()
     };
@@ -881,6 +891,7 @@ pub(super) async fn spawn_dns_tcp_netstack(
     (up_tx, down_rx)
 }
 
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 struct ParsedIpv4PeerApi {
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -891,6 +902,7 @@ struct ParsedIpv4PeerApi {
     tcp: Option<(u16, u16, u8)>,
 }
 
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 fn parse_ipv4_peerapi(pkt: &[u8]) -> Option<ParsedIpv4PeerApi> {
     if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
         return None;
@@ -950,57 +962,96 @@ pub(super) fn is_ipv4_tun_peerapi_tcp(pkt: &[u8], allowed_dst_v4: &[Ipv4Addr], p
     parsed.tcp.is_some_and(|(_, dst_port, _)| dst_port == port)
 }
 
-/// Parse the IPv6 destination and TCP destination port, skipping common extension headers so an
-/// unauthenticated peer cannot bypass PeerAPI absorption with a hop-by-hop or destination-options
-/// header.
-fn parse_ipv6_tcp_dst(pkt: &[u8]) -> Option<(std::net::Ipv6Addr, u16)> {
+/// What an inbound IPv6 packet is, relative to the in-datapath PeerAPI absorb. Produced by the
+/// pure [`parse_ipv6_tcp_peerapi`].
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ipv6PeerApiParse {
+    /// Not TCP (or the extension-header chain hits an unrecognized next-header): no PeerAPI
+    /// decision to make, the packet may pass to the host.
+    NotTcp,
+    /// A TCP header was reached: destination port and flags.
+    Tcp { dst_port: u16, flags: u8 },
+    /// A fragment header is present (first or later fragment): the packet can never be
+    /// re-assembled inside our datapath, so it is fail-closed.
+    Fragment,
+    /// The declared IPv6 payload (or the packet itself) ended inside a header we needed.
+    Truncated,
+}
+
+/// Parse the IPv6 destination and TCP destination port, walking common extension headers by
+/// length (hop-by-hop, routing, destination options, fragment, AH) so an unauthenticated peer
+/// cannot bypass PeerAPI absorption with a long header chain or an unrecognized AH header
+/// ([3A-5], [3B-6]). The payload length is clamped to the packet, so a spoofed short/long
+/// `payload_len` cannot hide or fabricate a TCP header ([3B-6]).
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+fn parse_ipv6_tcp_peerapi(pkt: &[u8]) -> Option<(std::net::Ipv6Addr, Ipv6PeerApiParse)> {
     if pkt.len() < 40 || (pkt[0] >> 4) != 6 {
         return None;
     }
     let mut dst_octets = [0u8; 16];
     dst_octets.copy_from_slice(&pkt[24..40]);
     let dst = std::net::Ipv6Addr::from(dst_octets);
+    let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+    let end = 40usize.saturating_add(payload_len).min(pkt.len());
     let mut next = pkt[6];
     let mut off = 40usize;
-    for _ in 0..8 {
+    loop {
         match next {
             6 => {
-                if pkt.len() < off + 20 {
-                    return None;
+                if end.saturating_sub(off) < 20 {
+                    return Some((dst, Ipv6PeerApiParse::Truncated));
                 }
                 let dst_port = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-                return Some((dst, dst_port));
+                let flags = pkt[off + 13];
+                return Some((dst, Ipv6PeerApiParse::Tcp { dst_port, flags }));
             }
             0 | 43 | 60 => {
-                if pkt.len() < off + 8 {
-                    return None;
+                if end.saturating_sub(off) < 8 {
+                    return Some((dst, Ipv6PeerApiParse::Truncated));
                 }
                 let ext_len = (usize::from(pkt[off + 1]) + 1) * 8;
                 next = pkt[off];
-                off = off.checked_add(ext_len)?;
+                off = off.saturating_add(ext_len);
+            }
+            51 => {
+                // AH: (payload-len field + 2) * 4 bytes ([3A-5], [3B-6]).
+                if end.saturating_sub(off) < 12 {
+                    return Some((dst, Ipv6PeerApiParse::Truncated));
+                }
+                let ah_len = (usize::from(pkt[off + 1]) + 2) * 4;
+                next = pkt[off];
+                off = off.saturating_add(ah_len);
             }
             44 => {
-                if pkt.len() < off + 8 {
-                    return None;
+                if end.saturating_sub(off) < 8 {
+                    return Some((dst, Ipv6PeerApiParse::Truncated));
                 }
-                let frag = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-                // A non-first fragment carries no TCP header to inspect.
-                if (frag & 0xfff8) != 0 {
-                    return None;
-                }
-                next = pkt[off];
-                off += 8;
+                return Some((dst, Ipv6PeerApiParse::Fragment));
             }
-            _ => return None,
+            _ => return Some((dst, Ipv6PeerApiParse::NotTcp)),
         }
     }
-    None
 }
 
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 const PEERAPI_FLOW_TABLE_MAX: usize = 2048;
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 const PEERAPI_FLOW_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+pub(super) const PEERAPI_FLOWS_PER_SOURCE: usize = 64;
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 const PEERAPI_FRAGMENT_TABLE_MAX: usize = 256;
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+const PEERAPI_FRAGMENTS_PER_SOURCE: usize = 16;
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 const PEERAPI_FRAGMENT_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+const PEERAPI_OUTBOUND_FLOW_MAX: usize = 1024;
+/// FreeBSD's default ephemeral-port range starts here; inbound TCP to a local port at or above
+/// it is protected by the outbound five-tuple table ([3B-3], [RT3-4]).
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+const PEERAPI_EPHEMERAL_PORT_MIN: u16 = 10000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PeerApiFlowKey {
@@ -1010,11 +1061,15 @@ struct PeerApiFlowKey {
     dst_port: u16,
 }
 
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PeerApiFragmentKey {
     src: Ipv4Addr,
     dst: Ipv4Addr,
     id: u16,
+    /// Layer-4 protocol, so a TCP fragment's tracking can never absorb a UDP/ICMP fragment
+    /// sharing the same (src, dst, ip_id) ([3B-6]).
+    proto: u8,
 }
 
 /// What the TUN down pump must do with an inbound packet when PeerAPI runs in the datapath.
@@ -1026,22 +1081,124 @@ pub(super) enum PeerApiDatapathAction {
     Drop,
 }
 
+/// Lifecycle of an inbound PeerAPI flow tracked by [`PeerApiDatapathTable`].
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerApiFlowState {
+    /// Created by a pure SYN; no further segment has validated the five-tuple yet. Unvalidated
+    /// entries are evicted first under pressure ([3A-6], [RT3-4]).
+    SynSeen,
+    /// At least one non-SYN segment has flowed on the five-tuple.
+    Established,
+}
+
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+struct PeerApiFlowEntry {
+    state: PeerApiFlowState,
+    last: std::time::Instant,
+    /// A FIN has been seen: the flow is closing but kept for half-close retransmits; it still
+    /// expires via the idle sweep. RST removes immediately ([3B-3], [RT3-4]).
+    closing: bool,
+}
+
+/// Outbound five-tuple table shared with `up_pump`: every outbound TCP flow whose local port is
+/// in the ephemeral range is recorded so a spoofed stale SYN (or any segment from the wrong
+/// source) targeting that local port is dropped instead of reaching the host kernel ([3B-3],
+/// [RT3-4]).
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+pub(super) struct PeerApiOutboundTable {
+    flows: std::collections::HashMap<PeerApiFlowKey, std::time::Instant>,
+    last_sweep: std::time::Instant,
+}
+
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+impl PeerApiOutboundTable {
+    pub(super) fn new() -> Self {
+        Self {
+            flows: std::collections::HashMap::new(),
+            last_sweep: std::time::Instant::now(),
+        }
+    }
+
+    /// Record/refresh an outbound TCP five-tuple on its way to the dataplane. Only flows whose
+    /// local source port is in the ephemeral range are tracked, and only a SYN creates an entry
+    /// (subsequent segments refresh it).
+    pub(super) fn record(&mut self, pkt: &[u8], now: std::time::Instant) {
+        if pkt.len() < 20 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+            return;
+        }
+        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+        if ihl < 20 || pkt.len() < ihl + 20 {
+            return;
+        }
+        let frag_field = u16::from_be_bytes([pkt[6], pkt[7]]);
+        if (frag_field & 0x1fff) != 0 {
+            // Non-first fragment: no TCP header to inspect.
+            return;
+        }
+        let tcp = &pkt[ihl..];
+        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        if src_port < PEERAPI_EPHEMERAL_PORT_MIN {
+            return;
+        }
+        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        let key = PeerApiFlowKey {
+            src: Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]),
+            src_port,
+            dst: Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]),
+            dst_port,
+        };
+        self.sweep(now);
+        if let Some(ts) = self.flows.get_mut(&key) {
+            *ts = now;
+            return;
+        }
+        if (tcp[13] & 0x02) != 0 {
+            if self.flows.len() >= PEERAPI_OUTBOUND_FLOW_MAX
+                && let Some(oldest) = self
+                    .flows
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(key, _)| *key)
+            {
+                self.flows.remove(&oldest);
+            }
+            self.flows.insert(key, now);
+        }
+    }
+
+    fn sweep(&mut self, now: std::time::Instant) {
+        if now.saturating_duration_since(self.last_sweep) < std::time::Duration::from_secs(1) {
+            return;
+        }
+        self.last_sweep = now;
+        self.flows
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= PEERAPI_FLOW_IDLE);
+    }
+}
+
 /// Bounded PeerAPI datapath state: only an inbound pure SYN to a self address/peerapi port opens a
 /// flow; later segments on that five-tuple may enter the netstack. IPv6 PeerAPI traffic and IPv4
 /// fragments targeting PeerAPI are absorbed so they never reach the host TUN kernel.
 #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub(super) struct PeerApiDatapathTable {
-    flows: std::collections::HashMap<PeerApiFlowKey, std::time::Instant>,
+    flows: std::collections::HashMap<PeerApiFlowKey, PeerApiFlowEntry>,
+    /// Number of flow entries per source address, so the per-source cap is O(1) per SYN
+    /// ([3A-6]).
+    src_flow_counts: std::collections::HashMap<Ipv4Addr, u32>,
     fragments: std::collections::HashMap<PeerApiFragmentKey, std::time::Instant>,
+    outbound: std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
     last_sweep: std::time::Instant,
 }
 
 #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 impl PeerApiDatapathTable {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(outbound: std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>) -> Self {
         Self {
             flows: std::collections::HashMap::new(),
+            src_flow_counts: std::collections::HashMap::new(),
             fragments: std::collections::HashMap::new(),
+            outbound,
             last_sweep: std::time::Instant::now(),
         }
     }
@@ -1064,14 +1221,43 @@ impl PeerApiDatapathTable {
                 let Some(self_v6) = self_v6 else {
                     return PeerApiDatapathAction::Pass;
                 };
-                match parse_ipv6_tcp_dst(pkt) {
-                    Some((dst, dst_port)) if dst == self_v6 && dst_port == port => {
-                        PeerApiDatapathAction::Drop
-                    }
-                    _ => PeerApiDatapathAction::Pass,
-                }
+                self.classify_v6(pkt, self_v6, port)
             }
             _ => PeerApiDatapathAction::Pass,
+        }
+    }
+
+    /// IPv6 PeerAPI classification: unlike IPv4 there is no in-datapath IPv6 netstack, so the
+    /// only absorbable traffic is a pure SYN to `self_v6:peerapi_port` — dropped so no flow can
+    /// be set up in the first place. Non-SYN segments on that five-tuple pass: they can be a
+    /// reply to a host-originated outbound flow whose ephemeral source port collides with the
+    /// PeerAPI port ([3A-5]). Fragments and truncated chains to the self v6 address are dropped
+    /// fail-closed ([RT3-3], [3B-6]).
+    fn classify_v6(
+        &mut self,
+        pkt: &[u8],
+        self_v6: std::net::Ipv6Addr,
+        port: u16,
+    ) -> PeerApiDatapathAction {
+        let Some((dst, parsed)) = parse_ipv6_tcp_peerapi(pkt) else {
+            return PeerApiDatapathAction::Pass;
+        };
+        if dst != self_v6 {
+            return PeerApiDatapathAction::Pass;
+        }
+        match parsed {
+            Ipv6PeerApiParse::NotTcp => PeerApiDatapathAction::Pass,
+            Ipv6PeerApiParse::Fragment | Ipv6PeerApiParse::Truncated => PeerApiDatapathAction::Drop,
+            Ipv6PeerApiParse::Tcp { dst_port, flags } => {
+                if dst_port != port {
+                    return PeerApiDatapathAction::Pass;
+                }
+                if (flags & 0x17) == 0x02 {
+                    PeerApiDatapathAction::Drop
+                } else {
+                    PeerApiDatapathAction::Pass
+                }
+            }
         }
     }
 
@@ -1082,27 +1268,33 @@ impl PeerApiDatapathTable {
         port: u16,
         now: std::time::Instant,
     ) -> PeerApiDatapathAction {
+        // A sub-header-sized IPv4 packet is malformed (total_len < ihl is illegal), and a tiny
+        // first fragment arrives truncated on the wire: neither the protocol nor the destination
+        // address can be read from it, and passing it lets the host kernel re-assemble around
+        // the datapath ([RT3-3]). Fail closed.
+        if pkt.len() < 20 {
+            return PeerApiDatapathAction::Drop;
+        }
         let Some(parsed) = parse_ipv4_peerapi(pkt) else {
             return PeerApiDatapathAction::Pass;
         };
+        // ANY IPv4 TCP fragment addressed to a self v4 address is dropped fail-closed: a short
+        // first fragment carries no TCP header (so the PeerAPI port cannot be checked), an
+        // out-of-order later fragment cannot be referenced against tracking, and passing either
+        // lets the host kernel re-assemble around the datapath ([RT3-3]). First fragments are
+        // recorded (with their protocol) so the fragment table stays bounded per source
+        // ([3B-6]).
         if parsed.more_frags || parsed.frag_offset != 0 {
-            let key = PeerApiFragmentKey {
-                src: parsed.src,
-                dst: parsed.dst,
-                id: parsed.ip_id,
-            };
-            if parsed.frag_offset != 0 {
-                return if self.fragments.contains_key(&key) {
-                    PeerApiDatapathAction::Drop
-                } else {
-                    PeerApiDatapathAction::Pass
-                };
-            }
-            if parsed.proto == 6
-                && allowed_self_v4.contains(&parsed.dst)
-                && parsed.tcp.is_some_and(|(_, dst_port, _)| dst_port == port)
-            {
-                self.record_fragment(key, now);
+            if parsed.proto == 6 && allowed_self_v4.contains(&parsed.dst) {
+                if parsed.frag_offset == 0 {
+                    let key = PeerApiFragmentKey {
+                        src: parsed.src,
+                        dst: parsed.dst,
+                        id: parsed.ip_id,
+                        proto: parsed.proto,
+                    };
+                    self.record_fragment(key, now);
+                }
                 return PeerApiDatapathAction::Drop;
             }
             return PeerApiDatapathAction::Pass;
@@ -1114,7 +1306,8 @@ impl PeerApiDatapathTable {
             return PeerApiDatapathAction::Pass;
         };
         if dst_port != port {
-            return PeerApiDatapathAction::Pass;
+            return self
+                .classify_local_port(parsed.src, src_port, parsed.dst, dst_port, flags, now);
         }
         let key = PeerApiFlowKey {
             src: parsed.src,
@@ -1122,42 +1315,176 @@ impl PeerApiDatapathTable {
             dst: parsed.dst,
             dst_port,
         };
-        let pure_syn = (flags & 0x02) != 0 && (flags & 0x10) == 0;
-        if pure_syn {
-            self.insert_flow(key, now);
-            return PeerApiDatapathAction::Divert;
+        if (flags & 0x17) == 0x02 {
+            // Strict pure SYN: FIN/RST/ACK set anywhere means this is not a fresh connection
+            // attempt ([3A-6], [RT3-4]).
+            return self.insert_flow(key, now);
         }
-        if let Some(last) = self.flows.get_mut(&key) {
-            *last = now;
+        if let Some(entry) = self.flows.get_mut(&key) {
+            entry.last = now;
+            if (flags & 0x04) != 0 {
+                // RST tears the flow down immediately ([3B-3], [RT3-4]).
+                self.remove_flow(key);
+                return PeerApiDatapathAction::Divert;
+            }
+            if (flags & 0x01) != 0 {
+                // FIN marks the flow closing; it is kept so half-close retransmits still reach
+                // the netstack, and the idle sweep reclaims it ([3B-3], [RT3-4]).
+                entry.closing = true;
+            }
+            entry.state = PeerApiFlowState::Established;
             return PeerApiDatapathAction::Divert;
         }
         PeerApiDatapathAction::Pass
     }
 
-    fn insert_flow(&mut self, key: PeerApiFlowKey, now: std::time::Instant) {
-        if !self.flows.contains_key(&key) && self.flows.len() >= PEERAPI_FLOW_TABLE_MAX {
-            self.evict_oldest_flow();
+    /// Inbound TCP to a local port other than the PeerAPI port. Local ports in the ephemeral
+    /// range are protected by the outbound five-tuple table: a segment matching a tracked
+    /// outbound flow passes; a pure SYN that misses the table (spoofed, stale, or a scan) is
+    /// dropped fail-closed, as is any segment from the wrong source targeting a local port a
+    /// tracked outbound flow currently uses ([3B-3], [RT3-4]).
+    fn classify_local_port(
+        &self,
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        flags: u8,
+        now: std::time::Instant,
+    ) -> PeerApiDatapathAction {
+        if dst_port < PEERAPI_EPHEMERAL_PORT_MIN {
+            return PeerApiDatapathAction::Pass;
         }
-        self.flows.insert(key, now);
+        let Ok(mut outbound) = self.outbound.lock() else {
+            // Poisoned by a panicking pump task: fail closed.
+            return PeerApiDatapathAction::Drop;
+        };
+        outbound.sweep(now);
+        // An inbound segment corresponds to the outbound flow with the five-tuple reversed: a
+        // reply to (dst:port <- src:port) matches the recorded outbound (dst:port -> src:port).
+        let reply_key = PeerApiFlowKey {
+            src: dst,
+            src_port: dst_port,
+            dst: src,
+            dst_port: src_port,
+        };
+        if let Some(ts) = outbound.flows.get_mut(&reply_key) {
+            *ts = now;
+            return PeerApiDatapathAction::Pass;
+        }
+        if outbound
+            .flows
+            .keys()
+            .any(|k| k.src == dst && k.src_port == dst_port)
+        {
+            // A tracked outbound flow owns this local port but the peer doesn't match:
+            // spoofed segment targeting it ([3B-3]).
+            return PeerApiDatapathAction::Drop;
+        }
+        if (flags & 0x17) == 0x02 {
+            // Untracked pure SYN to an ephemeral local port: fail-closed miss drop ([3B-3]).
+            return PeerApiDatapathAction::Drop;
+        }
+        PeerApiDatapathAction::Pass
     }
 
-    fn evict_oldest_flow(&mut self) {
+    /// Try to open a flow for a strict pure SYN. Returns `Drop` when the per-source or global
+    /// cap is hit and no expendable (unvalidated SYN, then closing) entry is left to evict —
+    /// established flows are never evicted by a SYN flood ([3A-6], [RT3-4]).
+    fn insert_flow(
+        &mut self,
+        key: PeerApiFlowKey,
+        now: std::time::Instant,
+    ) -> PeerApiDatapathAction {
+        if self.flows.contains_key(&key) {
+            if let Some(entry) = self.flows.get_mut(&key) {
+                entry.last = now;
+                entry.closing = false;
+            }
+            return PeerApiDatapathAction::Divert;
+        }
+        if self.src_flow_counts.get(&key.src).copied().unwrap_or(0)
+            >= PEERAPI_FLOWS_PER_SOURCE as u32
+            && !self.evict_expendable(Some(key.src))
+        {
+            return PeerApiDatapathAction::Drop;
+        }
+        if self.flows.len() >= PEERAPI_FLOW_TABLE_MAX && !self.evict_expendable(None) {
+            return PeerApiDatapathAction::Drop;
+        }
+        self.flows.insert(
+            key,
+            PeerApiFlowEntry {
+                state: PeerApiFlowState::SynSeen,
+                last: now,
+                closing: false,
+            },
+        );
+        *self.src_flow_counts.entry(key.src).or_insert(0) += 1;
+        PeerApiDatapathAction::Divert
+    }
+
+    /// Evict the oldest expendable flow — unvalidated SYN first, then a closing flow —
+    /// optionally restricted to one source. Returns `false` when no such entry exists.
+    fn evict_expendable(&mut self, source: Option<Ipv4Addr>) -> bool {
+        let pick = |(key, entry): (&PeerApiFlowKey, &PeerApiFlowEntry)| -> Option<(u8, std::time::Instant, PeerApiFlowKey)> {
+            if source.map_or(true, |src| key.src == src) {
+                let priority = match entry.state {
+                    PeerApiFlowState::SynSeen => 0,
+                    PeerApiFlowState::Established if entry.closing => 1,
+                    PeerApiFlowState::Established => return None,
+                };
+                Some((priority, entry.last, *key))
+            } else {
+                None
+            }
+        };
         let oldest = self
             .flows
             .iter()
-            .min_by_key(|(_, ts)| **ts)
-            .map(|(key, _)| *key);
+            .filter_map(pick)
+            .min_by_key(|(priority, ts, _)| (*priority, *ts))
+            .map(|(_, _, key)| key);
         if let Some(key) = oldest {
-            self.flows.remove(&key);
+            self.remove_flow(key);
+            return true;
+        }
+        false
+    }
+
+    fn remove_flow(&mut self, key: PeerApiFlowKey) {
+        if self.flows.remove(&key).is_some()
+            && let Some(count) = self.src_flow_counts.get_mut(&key.src)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.src_flow_counts.remove(&key.src);
+            }
         }
     }
 
     fn record_fragment(&mut self, key: PeerApiFragmentKey, now: std::time::Instant) {
-        if !self.fragments.contains_key(&key) && self.fragments.len() >= PEERAPI_FRAGMENT_TABLE_MAX
-        {
+        if self.fragments.contains_key(&key) {
+            self.fragments.insert(key, now);
+            return;
+        }
+        if self.fragments.len() >= PEERAPI_FRAGMENT_TABLE_MAX {
             let oldest = self
                 .fragments
                 .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                self.fragments.remove(&oldest);
+            }
+        }
+        // Per-source cap ([3B-6]): shed this source's oldest fragment first.
+        let source_count = self.fragments.keys().filter(|k| k.src == key.src).count();
+        if source_count >= PEERAPI_FRAGMENTS_PER_SOURCE {
+            let oldest = self
+                .fragments
+                .iter()
+                .filter(|(k, _)| k.src == key.src)
                 .min_by_key(|(_, ts)| **ts)
                 .map(|(key, _)| *key);
             if let Some(oldest) = oldest {
@@ -1172,8 +1499,15 @@ impl PeerApiDatapathTable {
             return;
         }
         self.last_sweep = now;
-        self.flows
-            .retain(|_, ts| now.saturating_duration_since(*ts) <= PEERAPI_FLOW_IDLE);
+        let expired: Vec<PeerApiFlowKey> = self
+            .flows
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last) > PEERAPI_FLOW_IDLE)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.remove_flow(key);
+        }
         self.fragments
             .retain(|_, ts| now.saturating_duration_since(*ts) <= PEERAPI_FRAGMENT_IDLE);
     }

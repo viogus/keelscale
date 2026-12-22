@@ -22,7 +22,7 @@
 
 use core::num::NonZeroU16;
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
 };
 
@@ -159,6 +159,10 @@ pub struct TunActor {
     /// source validation tracks live Linux `self_v4` rotations (including dual-address windows
     /// when `addr_del_v4` is pending retry) without dropping host DNS queries.
     applied_self_v4: Option<watch::Sender<Vec<Ipv4Addr>>>,
+    /// Currently active self v6 for the PeerAPI datapath, kept in sync on every node-carrying
+    /// StateUpdate and device build so the filter tracks live self-v6 rotations instead of a
+    /// one-shot snapshot ([3A-5], [3B-6]).
+    applied_self_v6: watch::Sender<Option<Ipv6Addr>>,
     /// Serializes `peerapi::serve_host` socket binds so an aborted predecessor task always drops
     /// its `TcpListener` before a rapid `A -> B -> A` rebind calls `TcpListener::bind`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -995,6 +999,10 @@ impl Actor for TunActor {
             None
         };
 
+        // Self-v6 watch shared with the PeerAPI datapath: StateUpdate and the device build path
+        // keep it in sync so the filter tracks live rotations ([3A-5], [3B-6]).
+        let applied_self_v6 = watch::channel(None).0;
+
         Ok(Self {
             _joinset: JoinSet::new(),
             env,
@@ -1015,6 +1023,7 @@ impl Actor for TunActor {
             channel,
             live_filter_rx,
             applied_self_v4: None,
+            applied_self_v6,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             peerapi_task: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1077,6 +1086,17 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // on a node-less delta.
         if self.overlay_to_dataplane.is_some() && msg.node.is_none() {
             return;
+        }
+
+        // Keep the PeerAPI datapath's self v6 in sync on every node-carrying update ([3A-5],
+        // [3B-6]). Only ever SET here: node-less deltas returned above, so a cleared node never
+        // clears a running datapath mid-flight.
+        if msg.node.is_some() {
+            let v6 = msg.node.as_ref().and_then(|node| {
+                let v6 = node.tailnet_address.ipv6.addr();
+                (!v6.is_unspecified()).then_some(v6)
+            });
+            let _ = self.applied_self_v6.send(v6);
         }
 
         // First StateUpdate with a self-node builds `keel0`; subsequent updates re-apply routes & DNS.
@@ -1344,16 +1364,20 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Lazy handle to the forwarder overlay `Channel` used by MagicDNS forwarding (and by
         // the lazily-started DNS-over-TCP service netstack on first quad-100 TCP/53 packet).
         let dns_channel = self.channel.clone();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let peerapi_self_v6 = self.self_node.as_ref().and_then(|node| {
+        // Keep the PeerAPI datapath's self v6 fresh: seed the shared watch from the node used
+        // for this build. The datapath reads it per batch (via the receiver captured in
+        // `peerapi_in_datapath`), so rotations reflected by StateUpdate land immediately
+        // ([3A-5], [3B-6]).
+        let v6 = self.self_node.as_ref().and_then(|node| {
             let v6 = node.tailnet_address.ipv6.addr();
             (!v6.is_unspecified()).then_some(v6)
         });
+        let _ = self.applied_self_v6.send(v6);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let peerapi_in_datapath = self.env.peerapi_port.map(|port| {
             (
                 port,
-                peerapi_self_v6,
+                self.applied_self_v6.subscribe(),
                 up.clone(),
                 self_v4_rx.clone(),
                 self.dns_view.subscribe(),
@@ -1365,6 +1389,11 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 self.env.exit_proxy.clone(),
             )
         });
+        // Outbound five-tuple tracking shared between `up_pump` (records locally-originated
+        // ephemeral flows) and the PeerAPI datapath (rejects spoofed stale SYNs targeting them)
+        // ([3B-3], [RT3-4]).
+        let peerapi_outbound =
+            std::sync::Arc::new(std::sync::Mutex::new(PeerApiOutboundTable::new()));
         self._joinset.spawn(up_pump(
             dev_up,
             up,
@@ -1372,6 +1401,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             dns_channel,
             device_config.mtu.get(),
             self_v4_rx,
+            peerapi_outbound.clone(),
         ));
 
         // DOWN: dataplane -> device (diverting PeerAPI TCP into an in-datapath netstack on
@@ -1384,7 +1414,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let mut peerapi_tx: Option<netstack::WakingPipeSender> = None;
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let mut peerapi_datapath = PeerApiDatapathTable::new();
+            let mut peerapi_datapath = PeerApiDatapathTable::new(peerapi_outbound);
             const MAX_DOWN_COALESCED_PKTS: usize = 128;
             const IDLE_TRIM_AFTER: std::time::Duration = ts_packet::pool::POOL_IDLE_TRIM;
             let mut idle_wait: Option<std::time::Duration> = None;
@@ -1428,7 +1458,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 if let Some((
                     port,
-                    self_v6,
+                    ref self_v6_rx,
                     ref up_for_peerapi,
                     ref self_v4_rx,
                     ref view_rx,
@@ -1441,6 +1471,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 )) = peerapi_in_datapath
                 {
                     let allowed = self_v4_rx.borrow().clone();
+                    let self_v6 = self_v6_rx.borrow().copied();
                     let now = std::time::Instant::now();
                     let mut to_tun = Vec::with_capacity(bufs.len());
                     for pkt in bufs {

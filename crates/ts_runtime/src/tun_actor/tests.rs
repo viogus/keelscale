@@ -3173,7 +3173,9 @@ fn post_644bda6_tun_peerapi_syn_only_flow_table_and_absorb() {
         pkt[33] = flags;
         pkt
     };
-    let mut table = PeerApiDatapathTable::new();
+    let mut table = PeerApiDatapathTable::new(std::sync::Arc::new(std::sync::Mutex::new(
+        super::PeerApiOutboundTable::new(),
+    )));
     let now = std::time::Instant::now();
     let allowed = [self_v4];
 
@@ -3209,16 +3211,18 @@ fn post_644bda6_tun_peerapi_syn_only_flow_table_and_absorb() {
         table.classify(&syn_ack_other, &allowed, Some(self_v6), 50000, now),
         PeerApiDatapathAction::Pass
     );
-    // Wrong port or destination never registers.
-    let syn_wrong_port = mk_tcp(peer_v4, 40001, self_v4, 50001, 0x02, 6, 0);
-    assert_eq!(
-        table.classify(&syn_wrong_port, &allowed, Some(self_v6), 50000, now),
-        PeerApiDatapathAction::Pass
-    );
+    // Wrong destination never registers.
     let syn_wrong_dst = mk_tcp(peer_v4, 40002, peer_v4, 50000, 0x02, 7, 0);
     assert_eq!(
         table.classify(&syn_wrong_dst, &allowed, Some(self_v6), 50000, now),
         PeerApiDatapathAction::Pass
+    );
+    // Wrong port pure SYN to a self address: an ephemeral-range port with no tracked outbound
+    // flow drops fail-closed ([3B-3]).
+    let syn_wrong_port = mk_tcp(peer_v4, 40001, self_v4, 50001, 0x02, 6, 0);
+    assert_eq!(
+        table.classify(&syn_wrong_port, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
     );
     // Idle flow eviction: after the idle window the same non-SYN segment passes.
     let later = now + std::time::Duration::from_secs(121);
@@ -3243,17 +3247,17 @@ fn post_644bda6_tun_peerapi_syn_only_flow_table_and_absorb() {
     let unrelated_cont = mk_tcp(peer_v4, 40003, self_v4, 50000, 0x02, 78, 3);
     assert_eq!(
         table.classify(&unrelated_cont, &allowed, Some(self_v6), 50000, now),
-        PeerApiDatapathAction::Pass
+        PeerApiDatapathAction::Drop
     );
     let other_port_frag = mk_tcp(peer_v4, 40003, self_v4, 50001, 0x02, 79, 0x2000);
     assert_eq!(
         table.classify(&other_port_frag, &allowed, Some(self_v6), 50000, now),
-        PeerApiDatapathAction::Pass
+        PeerApiDatapathAction::Drop
     );
     let other_port_cont = mk_tcp(peer_v4, 40003, self_v4, 50001, 0x02, 79, 3);
     assert_eq!(
         table.classify(&other_port_cont, &allowed, Some(self_v6), 50000, now),
-        PeerApiDatapathAction::Pass
+        PeerApiDatapathAction::Drop
     );
 
     // IPv6 TCP packets to self_v6:peerapi_port are absorbed; other ports/destinations pass.
@@ -3284,6 +3288,420 @@ fn post_644bda6_tun_peerapi_syn_only_flow_table_and_absorb() {
     let v6_other_dst = mk_v6_tcp(other_v6, other_v6, 50000);
     assert_eq!(
         table.classify(&v6_other_dst, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+}
+
+#[test]
+fn post_644bda6_short_first_fragment_fails_closed() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable};
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_v4: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let mut table = PeerApiDatapathTable::new(std::sync::Arc::new(std::sync::Mutex::new(
+        super::PeerApiOutboundTable::new(),
+    )));
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+
+    let mk_frag =
+        |src: Ipv4Addr, dst: Ipv4Addr, proto: u8, total: u16, id: u16, frag: u16| -> Vec<u8> {
+            let mut pkt = vec![0u8; 20];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total.to_be_bytes());
+            pkt[4..6].copy_from_slice(&id.to_be_bytes());
+            pkt[6..8].copy_from_slice(&frag.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = proto;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            // A sender emits exactly `total_len` bytes on the wire: an undersized first fragment
+            // arrives truncated, with no destination address bytes to read.
+            pkt.resize(total as usize, 0);
+            pkt
+        };
+
+    // A short TCP first fragment (no TCP header) to a self v4 address must fail closed: the
+    // PeerAPI port cannot be checked, so it must not leak to the host kernel for re-assembly
+    // around the datapath ([RT3-3]).
+    let short_first = mk_frag(peer_v4, self_v4, 6, 8, 90, 0x2000);
+    assert_eq!(
+        table.classify(&short_first, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // A sub-header-sized first fragment has no readable destination address at all: it must
+    // also fail closed rather than pass through to the kernel ([RT3-3]).
+    let header_only = mk_frag(peer_v4, self_v4, 6, 20, 93, 0x2000);
+    assert_eq!(
+        table.classify(&header_only, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // Non-TCP fragments to self addresses pass (tracking is TCP-specific) ...
+    let udp_frag = mk_frag(peer_v4, self_v4, 17, 28, 91, 0x2000);
+    assert_eq!(
+        table.classify(&udp_frag, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    // ... as do fragments not addressed to a self address.
+    let other_v4: Ipv4Addr = "100.64.0.7".parse().unwrap();
+    let other_dst = mk_frag(peer_v4, other_v4, 6, 20, 92, 0x2000);
+    assert_eq!(
+        table.classify(&other_dst, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+}
+
+#[test]
+fn post_644bda6_strict_pure_syn_and_per_source_cap() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable};
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_v4: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let other_v4: Ipv4Addr = "100.64.0.7".parse().unwrap();
+    let mut table = PeerApiDatapathTable::new(std::sync::Arc::new(std::sync::Mutex::new(
+        super::PeerApiOutboundTable::new(),
+    )));
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+
+    let mk_tcp =
+        |src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, flags: u8, id: u16| -> Vec<u8> {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+            pkt[4..6].copy_from_slice(&id.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 6;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+            pkt[32] = 0x50;
+            pkt[33] = flags;
+            pkt
+        };
+
+    // SYN|FIN, SYN|RST, and SYN|ACK are not pure SYNs: they never open a flow ([3A-6]).
+    for (flags, id) in [(0x03u8, 100u16), (0x06, 101), (0x12, 102)] {
+        let pkt = mk_tcp(peer_v4, 40000, self_v4, 50000, flags, id);
+        assert_eq!(
+            table.classify(&pkt, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Pass
+        );
+    }
+
+    // While a source's entries are still unvalidated SYNs, further pure SYNs from it evict its
+    // own oldest unvalidated entry and keep diverting: the flood is capped at
+    // PEERAPI_FLOWS_PER_SOURCE concurrent unvalidated SYNs per source ([3A-6]).
+    let cap = super::PEERAPI_FLOWS_PER_SOURCE;
+    let flooder: Ipv4Addr = "100.64.0.9".parse().unwrap();
+    for i in 0..cap {
+        let pkt = mk_tcp(
+            flooder,
+            30000 + i as u16,
+            self_v4,
+            50000,
+            0x02,
+            200 + i as u16,
+        );
+        assert_eq!(
+            table.classify(&pkt, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert,
+            "SYN {i}"
+        );
+    }
+    for i in 0..4 {
+        let flood = mk_tcp(
+            flooder,
+            39000 + i as u16,
+            self_v4,
+            50000,
+            0x02,
+            500 + i as u16,
+        );
+        assert_eq!(
+            table.classify(&flood, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert,
+            "flood SYN {i}"
+        );
+    }
+
+    // Once every entry from a source is established (non-closing), nothing expendable remains:
+    // a further pure SYN from that source is dropped fail-closed instead of evicting a live
+    // flow ([3A-6]).
+    for i in 0..cap {
+        let pkt = mk_tcp(
+            peer_v4,
+            40000 + i as u16,
+            self_v4,
+            50000,
+            0x02,
+            600 + i as u16,
+        );
+        assert_eq!(
+            table.classify(&pkt, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert
+        );
+    }
+    for i in 0..cap {
+        let pkt = mk_tcp(
+            peer_v4,
+            40000 + i as u16,
+            self_v4,
+            50000,
+            0x10,
+            800 + i as u16,
+        );
+        assert_eq!(
+            table.classify(&pkt, &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert
+        );
+    }
+    let hard = mk_tcp(peer_v4, 45000, self_v4, 50000, 0x02, 900);
+    assert_eq!(
+        table.classify(&hard, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // The cap is per-source: another peer is unaffected.
+    let other_syn = mk_tcp(other_v4, 40000, self_v4, 50000, 0x02, 901);
+    assert_eq!(
+        table.classify(&other_syn, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    // A closing flow is expendable: FIN one of the established flows, then a SYN from the
+    // capped source succeeds by evicting it ([3B-3], [RT3-4]).
+    let fin = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x11, 902);
+    assert_eq!(
+        table.classify(&fin, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    let syn_again = mk_tcp(peer_v4, 45001, self_v4, 50000, 0x02, 903);
+    assert_eq!(
+        table.classify(&syn_again, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+}
+
+#[test]
+fn post_644bda6_outbound_ephemeral_port_protection() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable, PeerApiOutboundTable};
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_v4: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let attacker_v4: Ipv4Addr = "100.64.0.8".parse().unwrap();
+    let outbound = std::sync::Arc::new(std::sync::Mutex::new(PeerApiOutboundTable::new()));
+    let mut table = PeerApiDatapathTable::new(outbound.clone());
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+
+    let mk_tcp =
+        |src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, flags: u8, id: u16| -> Vec<u8> {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+            pkt[4..6].copy_from_slice(&id.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 6;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+            pkt[32] = 0x50;
+            pkt[33] = flags;
+            pkt
+        };
+
+    // Host app opens an outbound connection from an ephemeral local port to a peer.
+    let out_syn = mk_tcp(self_v4, 20000, peer_v4, 443, 0x02, 1);
+    outbound.lock().unwrap().record(&out_syn, now);
+
+    // The reply on the exact five-tuple passes and refreshes the entry.
+    let reply = mk_tcp(peer_v4, 443, self_v4, 20000, 0x12, 2);
+    assert_eq!(
+        table.classify(&reply, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    // A spoofed stale SYN from a different source targeting the tracked local port is dropped:
+    // it must not hijack the outbound flow ([3B-3]).
+    let spoof = mk_tcp(attacker_v4, 443, self_v4, 20000, 0x02, 3);
+    assert_eq!(
+        table.classify(&spoof, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // A pure SYN to an untracked ephemeral local port misses the outbound table and drops
+    // fail-closed ([3B-3]); a non-SYN segment to an untracked port passes (late replies after
+    // table expiry must not wedge host traffic).
+    let stale_syn = mk_tcp(peer_v4, 40000, self_v4, 25000, 0x02, 4);
+    assert_eq!(
+        table.classify(&stale_syn, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    let late_reply = mk_tcp(peer_v4, 40000, self_v4, 25000, 0x10, 5);
+    assert_eq!(
+        table.classify(&late_reply, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    // Ports below the ephemeral floor are untouched by outbound tracking.
+    let low_port_syn = mk_tcp(peer_v4, 40000, self_v4, 9999, 0x02, 6);
+    assert_eq!(
+        table.classify(&low_port_syn, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+}
+
+#[test]
+fn post_644bda6_fin_rst_flow_cleanup() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable};
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_v4: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let mut table = PeerApiDatapathTable::new(std::sync::Arc::new(std::sync::Mutex::new(
+        super::PeerApiOutboundTable::new(),
+    )));
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+
+    let mk_tcp =
+        |src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, flags: u8, id: u16| -> Vec<u8> {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+            pkt[4..6].copy_from_slice(&id.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 6;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+            pkt[32] = 0x50;
+            pkt[33] = flags;
+            pkt
+        };
+
+    let syn = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x02, 1);
+    assert_eq!(
+        table.classify(&syn, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    // FIN keeps the flow (half-close retransmits still reach the netstack) ...
+    let fin = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x11, 2);
+    assert_eq!(
+        table.classify(&fin, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    // ... but RST tears it down immediately: the next segment on that tuple passes ([3B-3]).
+    let rst = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x14, 3);
+    assert_eq!(
+        table.classify(&rst, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    let after = mk_tcp(peer_v4, 40000, self_v4, 50000, 0x10, 4);
+    assert_eq!(
+        table.classify(&after, &allowed, None, 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+}
+
+#[test]
+fn post_644bda6_ipv6_peerapi_extension_headers_fail_closed() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable};
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let self_v6: core::net::Ipv6Addr = "fd7a:115c:a1e0::5".parse().unwrap();
+    let peer_v6: core::net::Ipv6Addr = "fd7a:115c:a1e0::6".parse().unwrap();
+    let mut table = PeerApiDatapathTable::new(std::sync::Arc::new(std::sync::Mutex::new(
+        super::PeerApiOutboundTable::new(),
+    )));
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+
+    // Build an IPv6 packet with `exts` extension headers before a TCP segment with the given
+    // flags. Header lengths follow their real wire encodings (hop-by-hop (len+1)*8, AH
+    // (len+2)*4, fragment 8).
+    let mk = |exts: &[(u8, u8)], dport: u16, flags: u8, payload_len: u16, id: u8| -> Vec<u8> {
+        let ext_bytes: usize = exts
+            .iter()
+            .map(|(next, len)| match next {
+                51 => (usize::from(*len) + 2) * 4,
+                44 => 8,
+                _ => (usize::from(*len) + 1) * 8,
+            })
+            .sum();
+        let mut pkt = vec![0u8; 40 + ext_bytes + 20];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        pkt[6] = if exts.is_empty() { 6 } else { exts[0].0 };
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&peer_v6.octets());
+        pkt[24..40].copy_from_slice(&self_v6.octets());
+        let mut off = 40;
+        for (i, (next, len)) in exts.iter().enumerate() {
+            pkt[off] = if i + 1 < exts.len() { exts[i + 1].0 } else { 6 };
+            pkt[off + 1] = *len;
+            pkt[off + 2] = id;
+            off += match next {
+                51 => (usize::from(*len) + 2) * 4,
+                44 => 8,
+                _ => (usize::from(*len) + 1) * 8,
+            };
+        }
+        pkt[off..off + 2].copy_from_slice(&40000u16.to_be_bytes());
+        pkt[off + 2..off + 4].copy_from_slice(&dport.to_be_bytes());
+        pkt[off + 12] = 0x50;
+        pkt[off + 13] = flags;
+        pkt
+    };
+
+    // AH (51) is parsed and the pure SYN behind it still drops ([3B-6]).
+    let ah = mk(&[(51, 0)], 50000, 0x02, 28, 1);
+    assert_eq!(
+        table.classify(&ah, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // A chain deeper than 8 extension headers is truncated fail-closed ([3B-6]).
+    let deep = mk(&[(0, 0); 9], 50000, 0x02, 92, 2);
+    assert_eq!(
+        table.classify(&deep, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // Fragment headers fail closed too.
+    let frag = mk(&[(44, 0)], 50000, 0x02, 28, 3);
+    assert_eq!(
+        table.classify(&frag, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // An inflated payload_len is clamped and still parsed (pure SYN drops).
+    let inflated = mk(&[], 50000, 0x02, 200, 4);
+    assert_eq!(
+        table.classify(&inflated, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // A truncated TCP header fails closed.
+    let truncated = mk(&[], 50000, 0x02, 10, 5);
+    assert_eq!(
+        table.classify(&truncated, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Drop
+    );
+    // Non-SYN TCP on the PeerAPI port passes: it can be a reply to a host outbound flow whose
+    // ephemeral port collides with the PeerAPI port ([3A-5]).
+    let non_syn = mk(&[], 50000, 0x10, 20, 6);
+    assert_eq!(
+        table.classify(&non_syn, &allowed, Some(self_v6), 50000, now),
+        PeerApiDatapathAction::Pass
+    );
+    // Non-TCP protocols pass.
+    let udp: Vec<u8> = {
+        let mut pkt = vec![0u8; 48];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&8u16.to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&peer_v6.octets());
+        pkt[24..40].copy_from_slice(&self_v6.octets());
+        pkt
+    };
+    assert_eq!(
+        table.classify(&udp, &allowed, Some(self_v6), 50000, now),
         PeerApiDatapathAction::Pass
     );
 }
