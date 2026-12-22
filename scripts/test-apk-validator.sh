@@ -36,8 +36,8 @@ check_cmd() {
 
 check_cmd python3
 
-PYTEST="$REPO_ROOT/scripts/test-apk-validator.py.tmp"
-trap 'rm -f "$PYTEST"' EXIT
+PYTEST=$(mktemp "${TMPDIR:-/tmp}/keel-test-apk-validator.XXXXXX")
+trap 'rm -f "$PYTEST"' EXIT HUP INT TERM
 
 # shellcheck disable=SC2016
 cat > "$PYTEST" <<'PYEOF'

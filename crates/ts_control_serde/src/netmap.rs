@@ -1219,4 +1219,53 @@ mod test {
             );
         }
     }
+
+    #[test]
+    fn dns_config_routes_inner_resolvers_map_budget() {
+        let mut routes = String::from("{");
+        for i in 0..512 {
+            if i != 0 {
+                routes.push(',');
+            }
+            routes.push_str(&format!(r#""r{i}":["#));
+            for j in 0..64 {
+                if j != 0 {
+                    routes.push(',');
+                }
+                routes.push_str(r#"{"Addr":"1.1.1.1:53"}"#);
+            }
+            routes.push(']');
+        }
+        routes.push('}');
+        let map = format!(r#"{{"Seq":1,"DNSConfig":{{"Routes":{routes}}}}}"#);
+        let err = serde_json::from_str::<MapResponse>(&map).unwrap_err();
+        assert!(
+            err.to_string().contains("map response budget exceeded"),
+            "expected DNS Routes budget failure, got: {err}"
+        );
+    }
+
+    #[test]
+    fn net_info_derp_latency_map_budget() {
+        let mut entries = String::from("{");
+        for i in 0..512 {
+            if i != 0 {
+                entries.push(',');
+            }
+            entries.push_str(&format!(r#""r{i}":1.0"#));
+        }
+        entries.push('}');
+        let json = format!(r#"{{"DERPLatency":{entries}}}"#);
+        let _scope = crate::util::begin_map_response_budget_scope();
+        for _ in 0..128 {
+            serde_json::from_str::<crate::net_info::NetInfo>(&json)
+                .expect("within node collection budget");
+        }
+        let err = serde_json::from_str::<crate::net_info::NetInfo>(&json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("map response budget exceeded for node_collections"),
+            "expected DERPLatency budget failure, got: {err}"
+        );
+    }
 }

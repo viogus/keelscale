@@ -256,6 +256,9 @@ pub fn ambient_map_response_budget_overflow() -> bool {
 /// without racing another parse that resets the ambient flag.
 pub fn is_map_response_budget_overflow_error(msg: &str) -> bool {
     msg.contains("map response budget exceeded")
+        || msg.contains("sequence exceeds maximum permitted element count")
+        || msg.contains("map exceeds maximum permitted entry count")
+        || msg.contains("CapMap exceeds maximum permitted entry count")
 }
 
 /// Deserialize from a string field containing base64 by first decoding the base64, then
@@ -1049,9 +1052,14 @@ where
     }
 
     let raw = bounded_btreemap_null_to_default::<D, K, BoundedResolvers<V>, MAX_DNS_ITEMS>(d)?;
+    let inner_entries = raw
+        .values()
+        .map(|BoundedResolvers(v)| v.as_ref().map_or(0, Vec::len))
+        .fold(0usize, |acc, n| acc.saturating_add(n));
+    let total_entries = raw.len().saturating_add(inner_entries);
     if let Some(budget) = ambient_map_response_budget() {
         budget
-            .charge_bucket(MapBudgetBucket::Dns, raw.len())
+            .charge_bucket(MapBudgetBucket::Dns, total_entries)
             .map_err(serde::de::Error::custom)?;
     }
     Ok(raw
@@ -1090,7 +1098,13 @@ where
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
-    bounded_opt_btreemap::<D, K, V, MAX_DERP_LATENCY_ENTRIES>(d)
+    let out = bounded_opt_btreemap::<D, K, V, MAX_DERP_LATENCY_ENTRIES>(d)?;
+    if let (Some(budget), Some(latency)) = (ambient_map_response_budget(), &out) {
+        budget
+            .charge_bucket(MapBudgetBucket::NodeCollections, latency.len())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Bounded `BTreeMap` (`null` -> empty) for `ServiceIpMappings` (capping both service count and

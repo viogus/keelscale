@@ -1227,6 +1227,7 @@ download_release_asset() {
   fi
   _dr_got=$(sha256_local "$_dr_dl/$_dr_name")
   [ "$_dr_got" = "$_dr_sha" ] || die "SHA-256 mismatch for $_dr_name: got $_dr_got, expected $_dr_sha"
+  EXPECTED_SHA="$_dr_sha"
   mv -f "$_dr_dl/SHA256SUMS" "$_dr_dir/SHA256SUMS"
   mv -f "$_dr_dl/$_dr_name" "$_dr_dir/$_dr_name"
   rm -rf "$TMPD"
@@ -1255,6 +1256,7 @@ if [ "$R_INIT" = "procd+apk" ]; then
               _c_got=$(sha256_local "$REL_DIR/$_c_name")
               if [ "$_c_got" = "$_c_sha" ]; then
                 ARTIFACT_PATH="$REL_DIR/$_c_name"
+                EXPECTED_SHA="$_c_sha"
               fi
             fi
             ;;
@@ -1277,6 +1279,7 @@ else
         _b_got=$(sha256_local "$REL_DIR/$bin_name")
         if [ "$_b_got" = "$want" ]; then
           ARTIFACT_PATH="$REL_DIR/$bin_name"
+          EXPECTED_SHA="$want"
         fi
       fi
     fi
@@ -1292,6 +1295,7 @@ if [ -n "$BIN_OVERRIDE" ] || [ -n "$APK_OVERRIDE" ]; then
   [ -f "$ARTIFACT_PATH" ] && [ ! -L "$ARTIFACT_PATH" ] || die "Override artifact must be a regular non-symlink file: $ARTIFACT_PATH"
 fi
 if [ -n "$ARTIFACT_PATH" ]; then
+  is_hex64 "$EXPECTED_SHA" || die "Refusing artifact without a pinned SHA-256 (use release SHA256SUMS or --sha256)"
   # Snapshot the artifact into a private 0700 directory and verify/hash/stream only
   # that snapshot, closing the verify/stream TOCTOU window.
   SNAP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/.keelscale-onboard-src.XXXXXX")
@@ -1307,9 +1311,7 @@ if [ -n "$ARTIFACT_PATH" ]; then
   fi
   WANT_SHA=$(sha256_local "$ARTIFACT_PATH")
   is_hex64 "$WANT_SHA" || die "Unexpected local SHA-256 '$WANT_SHA'"
-  if [ -n "$EXPECTED_SHA" ]; then
-    [ "$WANT_SHA" = "$EXPECTED_SHA" ] || die "Artifact SHA-256 mismatch: expected $EXPECTED_SHA, got $WANT_SHA"
-  fi
+  [ "$WANT_SHA" = "$EXPECTED_SHA" ] || die "Artifact SHA-256 mismatch: expected $EXPECTED_SHA, got $WANT_SHA"
 fi
 
 # Probe control host status (read-only) before any changes.
@@ -1664,7 +1666,11 @@ else
           fi
         fi
         if [ \"\$TS_WAS_RUNNING\" = \"1\" ]; then
-          /usr/local/etc/rc.d/tailscaled restart 2>/dev/null || /usr/local/etc/rc.d/tailscaled start 2>/dev/null || true
+          if [ \"\$TS_WAS_ENABLED\" = \"1\" ]; then
+            /usr/local/etc/rc.d/tailscaled restart 2>/dev/null || true
+          else
+            /usr/local/etc/rc.d/tailscaled onestart 2>/dev/null || true
+          fi
         fi
       else
         rc-service keelscaled stop 2>/dev/null || true

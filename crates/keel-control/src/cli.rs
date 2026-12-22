@@ -127,6 +127,16 @@ Usage:
   keel-control [serve] --manifest <PATH> [--cert-path <PATH> --key-path <PATH> | --allow-insecure-http] [OPTIONS]
   keel-control check --manifest <PATH|-> [--json]
   keel-control export-headscale --nodes-json <PATH|-> [--policy <PATH>] [--derp-file <PATH>] [--domain <DOMAIN>] [--out <PATH|->]
+  keel-control users list [--manifest <PATH>] [--json]
+  keel-control users create <NAME> [--manifest <PATH>] [--display-name <TEXT>] [--id <ID>] [--json]
+  keel-control preauthkeys create --user <USER> [--manifest <PATH>] [--reusable] [--ephemeral] [--tags tag:a,tag:b] [--expiration 24h] [--json]
+  keel-control preauthkeys list [--manifest <PATH>] [--json]
+  keel-control nodes list [--manifest <PATH>] [--state-file <PATH>] [--noise-key-path <PATH>] [--json]
+  keel-control nodes delete <ID...> [--manifest <PATH>]
+  keel-control nodes approve-routes --identifier <ID> <ROUTE...> [--manifest <PATH>]
+  keel-control policy set -f <POLICY_HUJSON> [--manifest <PATH>]
+  keel-control status [--manifest <PATH>] [--state-file <PATH>] [--noise-key-path <PATH>] [--json]
+  keel-control health [--manifest <PATH>] [--state-file <PATH>] [--noise-key-path <PATH>]
 
 Subcommands:
   serve             Run the TS2021 Noise_IK + HTTP/2 control server (default when flags are given)
@@ -191,6 +201,60 @@ pub enum ControlCommand {
         domain: String,
         out: Option<PathBuf>,
     },
+    UsersList {
+        manifest: PathBuf,
+        json: bool,
+    },
+    UsersCreate {
+        manifest: PathBuf,
+        name: String,
+        display_name: Option<String>,
+        id: Option<i64>,
+        json: bool,
+    },
+    PreauthkeysCreate {
+        manifest: PathBuf,
+        user: String,
+        reusable: bool,
+        ephemeral: bool,
+        tags: Vec<String>,
+        expiration_secs: Option<i64>,
+        json: bool,
+    },
+    PreauthkeysList {
+        manifest: PathBuf,
+        json: bool,
+    },
+    NodesList {
+        manifest: PathBuf,
+        state_file: Option<PathBuf>,
+        noise_key: PathBuf,
+        json: bool,
+    },
+    NodesDelete {
+        manifest: PathBuf,
+        ids: Vec<i64>,
+    },
+    NodesApproveRoutes {
+        manifest: PathBuf,
+        id: i64,
+        routes: Vec<String>,
+    },
+    PolicySet {
+        manifest: PathBuf,
+        policy: PathBuf,
+    },
+    Status {
+        manifest: PathBuf,
+        state_file: Option<PathBuf>,
+        noise_key: PathBuf,
+        json: bool,
+    },
+    Health {
+        manifest: PathBuf,
+        state_file: Option<PathBuf>,
+        noise_key: PathBuf,
+    },
 }
 
 impl ControlCommand {
@@ -215,6 +279,12 @@ impl ControlCommand {
             ))),
             "check" => parse_check_args(&args[2..]),
             "export-headscale" => parse_export_args(&args[2..]),
+            "users" => parse_users_args(&args[2..]),
+            "preauthkeys" => parse_preauthkeys_args(&args[2..]),
+            "nodes" => parse_nodes_args(&args[2..]),
+            "policy" => parse_policy_args(&args[2..]),
+            "status" => parse_status_args(&args[2..], false),
+            "health" => parse_status_args(&args[2..], true),
             "serve" => parse_serve_args(&args[2..]),
             other if other.starts_with('-') => parse_serve_args(&args[1..]),
             other => Err(CliParseError::invalid(format!(
@@ -502,6 +572,363 @@ fn parse_export_args(slice: &[String]) -> Result<ControlCommand, CliParseError> 
         domain,
         out,
     })
+}
+
+fn default_admin_manifest() -> PathBuf {
+    std::env::var_os("KEEL_CONTROL_MANIFEST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(crate::admin::DEFAULT_ADMIN_MANIFEST))
+}
+
+fn admin_duration_secs(raw: &str) -> Result<i64, CliParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliParseError::invalid("error: empty duration\n"));
+    }
+    let (digits, mult) = match trimmed.as_bytes().last().copied() {
+        Some(b's') => (&trimmed[..trimmed.len() - 1], 1i64),
+        Some(b'm') => (&trimmed[..trimmed.len() - 1], 60),
+        Some(b'h') => (&trimmed[..trimmed.len() - 1], 3600),
+        Some(b'd') => (&trimmed[..trimmed.len() - 1], 86_400),
+        _ => (trimmed, 1),
+    };
+    let n = digits.parse::<i64>().map_err(|_| {
+        CliParseError::invalid(format!(
+            "error: invalid duration '{raw}': expected e.g. 30m, 12h, or 7d\n"
+        ))
+    })?;
+    n.checked_mul(mult)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| CliParseError::invalid(format!("error: duration '{raw}' out of range\n")))
+}
+
+fn parse_users_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let Some(sub) = slice.first().map(String::as_str) else {
+        return Err(CliParseError::invalid(
+            "error: 'users' requires 'list' or 'create'\n",
+        ));
+    };
+    let mut manifest = default_admin_manifest();
+    let mut json = false;
+    let mut name: Option<String> = None;
+    let mut display_name: Option<String> = None;
+    let mut id: Option<i64> = None;
+    let mut idx = 1usize;
+    while idx < slice.len() {
+        let tok = &slice[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_HELP));
+        }
+        let (flag, inline) = split_opt(tok);
+        match flag {
+            "--manifest" | "-m" => {
+                manifest = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--json" => json = parse_bool_flag("--json", inline)?,
+            "--display-name" => {
+                display_name = Some(take_value(slice, &mut idx, "--display-name", inline)?);
+            }
+            "--id" => {
+                let raw = take_value(slice, &mut idx, "--id", inline)?;
+                id = Some(raw.parse::<i64>().map_err(|_| {
+                    CliParseError::invalid(format!("error: invalid user id '{raw}'\n"))
+                })?);
+            }
+            other if !other.starts_with('-') && sub == "create" && name.is_none() => {
+                name = Some(other.to_string());
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    match sub {
+        "list" => Ok(ControlCommand::UsersList { manifest, json }),
+        "create" => {
+            let Some(name) = name else {
+                return Err(CliParseError::invalid(
+                    "error: 'users create' requires <NAME>\n",
+                ));
+            };
+            Ok(ControlCommand::UsersCreate {
+                manifest,
+                name,
+                display_name,
+                id,
+                json,
+            })
+        }
+        other => Err(CliParseError::invalid(format!(
+            "error: unknown users subcommand '{other}'\n"
+        ))),
+    }
+}
+
+fn parse_preauthkeys_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let Some(sub) = slice.first().map(String::as_str) else {
+        return Err(CliParseError::invalid(
+            "error: 'preauthkeys' requires 'list' or 'create'\n",
+        ));
+    };
+    let mut manifest = default_admin_manifest();
+    let mut json = false;
+    let mut user: Option<String> = None;
+    let mut reusable = false;
+    let mut ephemeral = false;
+    let mut tags = Vec::new();
+    let mut expiration: Option<i64> = None;
+    let mut idx = 1usize;
+    while idx < slice.len() {
+        let tok = &slice[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_HELP));
+        }
+        let (flag, inline) = split_opt(tok);
+        match flag {
+            "--manifest" | "-m" => {
+                manifest = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--json" => json = parse_bool_flag("--json", inline)?,
+            "--user" | "-u" => {
+                user = Some(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--reusable" => reusable = parse_bool_flag("--reusable", inline)?,
+            "--ephemeral" => ephemeral = parse_bool_flag("--ephemeral", inline)?,
+            "--tags" | "-t" => {
+                let raw = take_value(slice, &mut idx, flag, inline)?;
+                for t in raw.split(',') {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        tags.push(t.to_string());
+                    }
+                }
+            }
+            "--expiration" | "-e" => {
+                let raw = take_value(slice, &mut idx, flag, inline)?;
+                expiration = Some(admin_duration_secs(&raw)?);
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    match sub {
+        "list" => Ok(ControlCommand::PreauthkeysList { manifest, json }),
+        "create" => {
+            let Some(user) = user else {
+                return Err(CliParseError::invalid(
+                    "error: 'preauthkeys create' requires --user <USER>\n",
+                ));
+            };
+            Ok(ControlCommand::PreauthkeysCreate {
+                manifest,
+                user,
+                reusable,
+                ephemeral,
+                tags,
+                expiration_secs: expiration.or(Some(3600)),
+                json,
+            })
+        }
+        other => Err(CliParseError::invalid(format!(
+            "error: unknown preauthkeys subcommand '{other}'\n"
+        ))),
+    }
+}
+
+fn parse_nodes_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let Some(sub) = slice.first().map(String::as_str) else {
+        return Err(CliParseError::invalid(
+            "error: 'nodes' requires 'list', 'delete', or 'approve-routes'\n",
+        ));
+    };
+    let mut manifest = default_admin_manifest();
+    let mut state_file: Option<PathBuf> = None;
+    let mut noise_key = PathBuf::from(DEFAULT_NOISE_KEY_PATH);
+    let mut json = false;
+    let mut ids: Vec<i64> = Vec::new();
+    let mut routes: Vec<String> = Vec::new();
+    let mut identifier: Option<i64> = None;
+    let mut idx = 1usize;
+    while idx < slice.len() {
+        let tok = &slice[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_HELP));
+        }
+        let (flag, inline) = split_opt(tok);
+        match flag {
+            "--manifest" | "-m" => {
+                manifest = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--state-file" => {
+                state_file = Some(PathBuf::from(take_value(slice, &mut idx, flag, inline)?));
+            }
+            "--noise-key-path" => {
+                noise_key = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--json" => json = parse_bool_flag("--json", inline)?,
+            "--identifier" | "-i" => {
+                let raw = take_value(slice, &mut idx, flag, inline)?;
+                identifier = Some(raw.parse::<i64>().map_err(|_| {
+                    CliParseError::invalid(format!("error: invalid node id '{raw}'\n"))
+                })?);
+            }
+            "--routes" | "-r" => {
+                let raw = take_value(slice, &mut idx, flag, inline)?;
+                for r in raw.split(',') {
+                    let r = r.trim();
+                    if !r.is_empty() {
+                        routes.push(r.to_string());
+                    }
+                }
+            }
+            other if !other.starts_with('-') => {
+                if sub == "delete" {
+                    ids.push(other.parse::<i64>().map_err(|_| {
+                        CliParseError::invalid(format!("error: invalid node id '{other}'\n"))
+                    })?);
+                } else if sub == "approve-routes" {
+                    routes.push(other.to_string());
+                } else {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unexpected argument '{tok}' found\n"
+                    )));
+                }
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    match sub {
+        "list" => Ok(ControlCommand::NodesList {
+            manifest,
+            state_file,
+            noise_key,
+            json,
+        }),
+        "delete" => {
+            if ids.is_empty() {
+                ids.extend(identifier);
+            }
+            Ok(ControlCommand::NodesDelete { manifest, ids })
+        }
+        "approve-routes" => {
+            let Some(id) = identifier else {
+                return Err(CliParseError::invalid(
+                    "error: 'nodes approve-routes' requires --identifier <ID>\n",
+                ));
+            };
+            Ok(ControlCommand::NodesApproveRoutes {
+                manifest,
+                id,
+                routes,
+            })
+        }
+        other => Err(CliParseError::invalid(format!(
+            "error: unknown nodes subcommand '{other}'\n"
+        ))),
+    }
+}
+
+fn parse_policy_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
+    let Some(sub) = slice.first().map(String::as_str) else {
+        return Err(CliParseError::invalid("error: 'policy' requires 'set'\n"));
+    };
+    if sub != "set" {
+        return Err(CliParseError::invalid(format!(
+            "error: unknown policy subcommand '{sub}'\n"
+        )));
+    }
+    let mut manifest = default_admin_manifest();
+    let mut policy: Option<PathBuf> = None;
+    let mut idx = 1usize;
+    while idx < slice.len() {
+        let tok = &slice[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_HELP));
+        }
+        let (flag, inline) = split_opt(tok);
+        match flag {
+            "--manifest" | "-m" => {
+                manifest = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--file" | "-f" => {
+                policy = Some(PathBuf::from(take_value(slice, &mut idx, flag, inline)?));
+            }
+            other if !other.starts_with('-') && policy.is_none() => {
+                policy = Some(PathBuf::from(other));
+            }
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    let Some(policy) = policy else {
+        return Err(CliParseError::invalid(
+            "error: 'policy set' requires -f <POLICY_HUJSON>\n",
+        ));
+    };
+    Ok(ControlCommand::PolicySet { manifest, policy })
+}
+
+fn parse_status_args(slice: &[String], health: bool) -> Result<ControlCommand, CliParseError> {
+    let mut manifest = default_admin_manifest();
+    let mut state_file: Option<PathBuf> = None;
+    let mut noise_key = PathBuf::from(DEFAULT_NOISE_KEY_PATH);
+    let mut json = false;
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        let tok = &slice[idx];
+        if tok == "-h" || tok == "--help" {
+            return Err(CliParseError::help(CONTROL_HELP));
+        }
+        let (flag, inline) = split_opt(tok);
+        match flag {
+            "--manifest" | "-m" => {
+                manifest = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--state-file" => {
+                state_file = Some(PathBuf::from(take_value(slice, &mut idx, flag, inline)?));
+            }
+            "--noise-key-path" => {
+                noise_key = PathBuf::from(take_value(slice, &mut idx, flag, inline)?);
+            }
+            "--json" => json = parse_bool_flag("--json", inline)?,
+            _ => {
+                return Err(CliParseError::invalid(format!(
+                    "error: unexpected argument '{tok}' found\n"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    if health {
+        Ok(ControlCommand::Health {
+            manifest,
+            state_file,
+            noise_key,
+        })
+    } else {
+        Ok(ControlCommand::Status {
+            manifest,
+            state_file,
+            noise_key,
+            json,
+        })
+    }
 }
 
 fn read_input_text_bounded(

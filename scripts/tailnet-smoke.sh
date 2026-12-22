@@ -603,7 +603,7 @@ else
     now=\$(date +%s)
     case \"\$ts_epoch\" in
       ''|0*|*[!0-9]*) echo 'INVALID' ;;
-      *) echo \"STATUS \$((now - ts_epoch)) \${s1:-?} \${s2:-?} \${dk:-ok} \${rc:-?}\" ;;
+      *) echo \"STATUS \$((now - ts_epoch)) \${s1:-?} \${s2:-?} \${dk:-?} \${rc:-?}\" ;;
     esac
   else
     echo 'MISSING'
@@ -621,9 +621,9 @@ case "$sync_state" in
     set -f
     set -- $sync_state
     set +f
-    age="${2:-999999}"; s_intl="${3:-?}"; s_cn="${4:-?}"; s_dk="${5:-ok}"; s_rc="${6:-?}"
-    if [ "$age" -ge -5 ] && [ "$age" -le 720 ] && [ "$s_intl" = "ok" ] && [ "$s_cn" = "ok" ] && [ "$s_dk" = "ok" ]; then
-      ok "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk}"
+    age="${2:-999999}"; s_intl="${3:-?}"; s_cn="${4:-?}"; s_dk="${5:-?}"; s_rc="${6:-?}"
+    if [ "$age" -ge -5 ] && [ "$age" -le 720 ] && [ "$s_intl" = "ok" ] && [ "$s_cn" = "ok" ] && [ "$s_dk" = "ok" ] && [ "$s_rc" = "ok" ]; then
+      ok "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk} rc=${s_rc}"
     else
       bad "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk} rc=${s_rc}"
     fi
@@ -1069,7 +1069,7 @@ for t in ${SMOKE_TCP_TARGETS:-}; do
     continue
   fi
   rc=1
-  for i in 1 2 3; do
+  for _i in 1 2 3; do
     rc=$(ssh_n "$SMOKE_PING_FROM" "timeout 5 nc '${_t_ip}' '${_t_port}' </dev/null >/dev/null 2>&1; echo \$?" 2>/dev/null || echo 1)
     [ "$rc" = 0 ] && break
     sleep 1
@@ -1359,7 +1359,6 @@ EOF
         rss="${2:-0}"
         fds="${3:-0}"
         ver="${4:-unknown}"
-        uptime="${5:--}"
         drops="${6:-0}"
         apk_pkg="${7:--}"
         sshd_auth="${8:-missing}"

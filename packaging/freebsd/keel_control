@@ -71,6 +71,16 @@ keel_control_valid_extra_flags()
     case "$1" in
         *[!A-Za-z0-9\ ._/:=,+@-]*) return 1 ;;
     esac
+    set -f
+    for _keel_flag in $1; do
+        case "${_keel_flag}" in
+            --|--manifest|--manifest=*|--listen|--listen=*|--cert-path|--cert-path=*|--key-path|--key-path=*|--noise-key-path|--noise-key-path=*)
+                set +f
+                return 1
+                ;;
+        esac
+    done
+    set +f
     return 0
 }
 

@@ -1449,10 +1449,17 @@ impl PeerApiDatapathTable {
         key: PeerApiFlowKey,
         now: std::time::Instant,
     ) -> PeerApiDatapathAction {
-        if self.flows.contains_key(&key) {
-            if let Some(entry) = self.flows.get_mut(&key) {
-                entry.last = now;
-                entry.closing = false;
+        if let Some(entry) = self.flows.get_mut(&key) {
+            // A fresh SYN on an existing five-tuple (including a previously Established flow
+            // after FIN/RST) restarts handshake tracking: clear the validation marker and
+            // return to unvalidated SynSeen so a forged FIN->SYN cannot pin an unevictable
+            // Established slot (H3/3A P1).
+            entry.state = PeerApiFlowState::SynSeen;
+            entry.created = now;
+            entry.last = now;
+            entry.closing = false;
+            if let Ok(mut validated) = self.validated_flows.lock() {
+                validated.remove(&key);
             }
             return PeerApiDatapathAction::Divert;
         }

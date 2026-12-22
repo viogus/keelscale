@@ -2,10 +2,11 @@
 //! zero-reauth exporter (`keel-control export-headscale`).
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+use chrono::{DateTime, Utc};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use ts_keys::{MachinePublicKey, NodePublicKey};
@@ -340,11 +341,26 @@ pub struct ManifestBootstrapKey {
     pub auto_approve_routes: Vec<IpNet>,
     #[serde(default)]
     pub ephemeral: bool,
+    /// Headscale-compatible single-use vs reusable preauth key semantics. Defaults to `true` so
+    /// legacy manifests that predate the field keep their original multi-enrollment behavior;
+    /// `keel-control preauthkeys create` writes `false` unless `--reusable` is passed.
+    #[serde(default = "default_bootstrap_reusable")]
+    pub reusable: bool,
+    /// Absolute expiry timestamp for this bootstrap auth key (RFC 3339). Expired keys remain in
+    /// the manifest for documentation/audit but are rejected by `/machine/register`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// Optional explicit `NodePublicKey` allowlist scoping this bootstrap key to specific nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_node_keys: Vec<NodePublicKey>,
+}
+
+fn default_bootstrap_reusable() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -504,6 +520,11 @@ pub struct TailnetManifest {
     pub bootstrap_keys: Vec<ManifestBootstrapKey>,
     #[serde(default)]
     pub derp_map: ManifestDerpMap,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_approvals: BTreeMap<i64, Vec<IpNet>>,
+    /// Node IDs explicitly removed through the admin CLI; skipped on startup and manifest reload.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_node_ids: BTreeSet<i64>,
     #[serde(default)]
     pub dns: ManifestDnsConfig,
     #[serde(default, alias = "Hosts", skip_serializing_if = "BTreeMap::is_empty")]
@@ -563,6 +584,8 @@ pub struct ResolvedBootstrapKey {
     pub tags: Vec<String>,
     pub auto_approve_routes: Vec<IpNet>,
     pub ephemeral: bool,
+    pub reusable: bool,
+    pub expiration: Option<DateTime<Utc>>,
     pub user_id: i64,
     pub allowed_node_keys: Vec<NodePublicKey>,
 }
@@ -969,6 +992,38 @@ impl TailnetManifest {
         }
         resolved_nodes.sort_by_key(|n| n.id);
 
+        let static_ids: HashSet<i64> = resolved_nodes.iter().map(|n| n.id).collect();
+        for &id in &manifest.revoked_node_ids {
+            if !(1..=MAX_SAFE_ENTITY_ID).contains(&id) {
+                return Err(format!(
+                    "revoked_node_ids contains invalid node id {id} (expected 1..={MAX_SAFE_ENTITY_ID})"
+                ));
+            }
+            if static_ids.contains(&id) {
+                return Err(format!(
+                    "node id {id} is both declared in nodes and listed in revoked_node_ids"
+                ));
+            }
+        }
+        for (&id, routes) in &manifest.route_approvals {
+            if !(1..=MAX_SAFE_ENTITY_ID).contains(&id) {
+                return Err(format!(
+                    "route_approvals contains invalid node id {id} (expected 1..={MAX_SAFE_ENTITY_ID})"
+                ));
+            }
+            if routes.len() > 4096 {
+                return Err(format!(
+                    "route_approvals for node id {id} exceeds 4096 routes"
+                ));
+            }
+            for r in routes {
+                if r.prefix_len() > 0 {
+                    validate_non_exit_route(*r, manifest.ipv4_pool, manifest.ipv6_pool)
+                        .map_err(|e| format!("route_approvals[{id}]: {e}"))?;
+                }
+            }
+        }
+
         let mut bootstrap_keys = Vec::with_capacity(manifest.bootstrap_keys.len());
         let mut seen_digests = HashSet::new();
         for bk in &manifest.bootstrap_keys {
@@ -997,6 +1052,8 @@ impl TailnetManifest {
                 tags: bk.tags.clone(),
                 auto_approve_routes: bk_routes,
                 ephemeral: bk.ephemeral,
+                reusable: bk.reusable,
+                expiration: bk.expiration,
                 user_id,
                 allowed_node_keys: bk.allowed_node_keys.clone(),
             });
@@ -1599,6 +1656,8 @@ pub fn export_from_headscale(
         nodes,
         bootstrap_keys: Vec::new(),
         derp_map,
+        route_approvals: BTreeMap::new(),
+        revoked_node_ids: BTreeSet::new(),
         dns: ManifestDnsConfig::default(),
         hosts: policy.hosts,
         groups: policy.groups,

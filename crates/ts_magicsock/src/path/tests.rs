@@ -1444,3 +1444,17 @@ fn post_8878c1c_note_ping_sent_tracked_does_not_create_candidate() {
         Some(now + Duration::from_millis(5))
     );
 }
+
+#[test]
+fn post_641447d_note_pong_does_not_create_candidate() {
+    let mut p: PeerPaths = PeerPaths::default();
+    let absent: SocketAddr = "203.0.113.79:41641".parse().unwrap();
+    let now = Instant::now();
+    p.note_ping_sent(tx(1), absent, now);
+    assert!(
+        p.note_pong(tx(1), absent, now + Duration::from_millis(5))
+            .is_some()
+    );
+    assert!(!p.has_candidate(absent));
+    assert_eq!(p.candidates.len(), 0);
+}

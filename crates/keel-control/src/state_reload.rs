@@ -120,7 +120,9 @@ impl ControlState {
                 is_static: true,
                 allow_tofu: sn.allow_tofu,
                 ephemeral: false,
-                bootstrap_key_digest: None,
+                bootstrap_key_digest: prev
+                    .filter(|_| machine_key_preserved)
+                    .and_then(|p| p.bootstrap_key_digest),
                 name: sn.name.clone(),
                 user_id: sn.user_id,
                 node_key: sn.node_key,
@@ -180,6 +182,9 @@ impl ControlState {
             if kept_dynamic >= MAX_DYNAMIC_NODES {
                 break;
             }
+            if next_arc.raw.revoked_node_ids.contains(&dyn_rec.id) {
+                continue;
+            }
             let Some(digest) = dyn_rec.bootstrap_key_digest else {
                 continue;
             };
@@ -230,7 +235,7 @@ impl ControlState {
                     next_id = next_id.saturating_add(1);
                     next_id - 1
                 } else {
-                    allocate_next_node_id(&new_nodes, None)
+                    allocate_next_node_id(&new_nodes, None, &next_arc.raw.revoked_node_ids)
                         .ok_or_else(|| "exhausted dynamic node id space on reload".to_string())?
                 };
                 dyn_rec.id = assigned;

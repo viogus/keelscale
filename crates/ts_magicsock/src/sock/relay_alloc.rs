@@ -976,6 +976,7 @@ impl MagicSock {
         let now = Instant::now();
         let mut paths = lock(&self.paths);
         let pp = paths.entry_or_insert_with(peer, PeerPaths::default);
+        drop(pp.add_learned_candidates_at(std::iter::once(addr), now));
         let tx = disco::random_tx_id();
         pp.note_ping_sent(tx, addr, now);
         pp.note_pong_from(tx, addr, now + rtt, peer);

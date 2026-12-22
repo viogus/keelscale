@@ -1300,20 +1300,20 @@ impl PeerPaths {
         let InFlight { to, sent, .. } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
 
-        let cand = self.candidates.entry(to).or_default();
-        if (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port()) {
-            cand.source_verified = true;
-            if matches!(
-                cand.source,
-                CandidateSource::CallMeMaybe | CandidateSource::InboundPing
-            ) {
-                cand.source = CandidateSource::Learned;
+        if let Some(cand) = self.candidates.get_mut(&to) {
+            if (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port()) {
+                cand.source_verified = true;
+                if matches!(
+                    cand.source,
+                    CandidateSource::CallMeMaybe | CandidateSource::InboundPing
+                ) {
+                    cand.source = CandidateSource::Learned;
+                }
             }
+            cand.latency = Some(latency);
+            cand.quality.record_pong(latency);
+            self.recompute_best(now, to);
         }
-        cand.latency = Some(latency);
-        cand.quality.record_pong(latency);
-
-        self.recompute_best(now, to);
         Some(latency)
     }
 

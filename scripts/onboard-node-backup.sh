@@ -43,6 +43,13 @@ if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscal
 else
   : > "$BK/switch.absent"
 fi
+if [ "$init_kind" = "freebsd-rc" ]; then
+  if [ -f /usr/local/etc/rc.syshook.d/start/90-keelscale ] && [ ! -L /usr/local/etc/rc.syshook.d/start/90-keelscale ]; then
+    cp -fp /usr/local/etc/rc.syshook.d/start/90-keelscale "$BK/syshook"
+  else
+    : > "$BK/syshook.absent"
+  fi
+fi
 
 OLD_KEEL_ENABLED=0
 OLD_KEEL_RUNNING=0

@@ -410,6 +410,9 @@ enum Pending {
     WhoIs(Whois, ReplySender<Option<crate::status::WhoIs>>),
 }
 
+/// Bound the pre-netmap pending request queue so a local caller cannot grow it without limit.
+const MAX_PENDING_REQUESTS: usize = 1024;
+
 // For messages with arguments, a struct is generated with the args as fields. They aren't
 // documented, and we can't apply attributes directly to the fields. Hence, wrap in a module where
 // docs are turned off everywhere.
@@ -486,8 +489,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = name, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::PeerByName(PeerByName { name }, sender));
+                self.queue_pending(Pending::PeerByName(PeerByName { name }, sender));
 
                 return deleg;
             }
@@ -522,8 +524,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
+                self.queue_pending(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
 
                 return deleg;
             }
@@ -551,8 +552,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
+                self.queue_pending(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
 
                 return deleg;
             }
@@ -578,7 +578,7 @@ mod msg_impl {
 
             if !self.seen_state_update {
                 tracing::debug!("no peer state seen yet, queueing status request");
-                self.pending_requests.push(Pending::Status(sender));
+                self.queue_pending(Pending::Status(sender));
                 return deleg;
             }
 
@@ -657,8 +657,7 @@ mod msg_impl {
 
             if !self.seen_state_update {
                 tracing::debug!(query = %addr, "no peer state seen yet, queueing whois request");
-                self.pending_requests
-                    .push(Pending::WhoIs(Whois { addr }, sender));
+                self.queue_pending(Pending::WhoIs(Whois { addr }, sender));
                 return deleg;
             }
 
@@ -2181,6 +2180,25 @@ impl PeerTracker {
             expiry_timer: None,
             env,
         }
+    }
+
+    fn queue_pending(&mut self, pending: Pending) {
+        if self.pending_requests.len() >= MAX_PENDING_REQUESTS {
+            tracing::warn!(
+                limit = MAX_PENDING_REQUESTS,
+                "pending request queue full; rejecting request"
+            );
+            match pending {
+                Pending::PeerByName(_, reply) | Pending::TailnetIp(_, reply) => {
+                    reply.send(None);
+                }
+                Pending::AcceptedRoute(_, reply) => reply.send(Vec::new()),
+                Pending::Status(reply) => reply.send(Vec::new()),
+                Pending::WhoIs(_, reply) => reply.send(None),
+            }
+            return;
+        }
+        self.pending_requests.push(pending);
     }
 
     fn service_pending_requests(&mut self) {

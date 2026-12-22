@@ -513,6 +513,11 @@ case "$ACTION" in
           start_go_service || true
           exit 1
         fi
+        if ! cleanup_keel_net "$IFACE" 1; then
+          echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
+          start_go_service || true
+          exit 1
+        fi
         if ! systemctl enable --now keelscaled.service || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           if ! stop_keel_service; then
@@ -532,6 +537,11 @@ case "$ACTION" in
         rc-update del tailscaled default 2>/dev/null || true
         if ! wait_proc_gone tailscaled "$IFACE"; then
           echo "tailscaled did not stop; restarting it and aborting switch" >&2
+          start_go_service || true
+          exit 1
+        fi
+        if ! cleanup_keel_net "$IFACE" 1; then
+          echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
           start_go_service || true
           exit 1
         fi
@@ -557,7 +567,11 @@ case "$ACTION" in
           start_go_service || true
           exit 1
         fi
-        cleanup_keel_net "$IFACE" || true
+        if ! cleanup_keel_net "$IFACE" 1; then
+          echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
+          start_go_service || true
+          exit 1
+        fi
         if ! /etc/init.d/keelscaled enable || ! /etc/init.d/keelscaled start || ! wait_keel_running; then
           echo "to-keel failed; automatically rolling back to $GO_SERVICE" >&2
           if ! stop_keel_service; then

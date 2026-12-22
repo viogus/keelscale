@@ -48,11 +48,16 @@ incomplete=0
 # Always stop/remove any newly activated keelscaled service before restoring.
 case "$INIT_KIND" in
     systemd)
-        systemctl stop keelscaled.service 2>/dev/null || true
-        systemctl disable keelscaled.service 2>/dev/null || true
+        if [ -f /etc/systemd/system/keelscaled.service ]; then
+            systemctl stop keelscaled.service 2>/dev/null || rc=1
+            systemctl disable keelscaled.service 2>/dev/null || rc=1
+        fi
         ;;
     freebsd-rc)
-        service keelscaled onestop 2>/dev/null || true
+        if { [ -x /usr/local/etc/rc.d/keelscaled ] || [ -x /etc/rc.d/keelscaled ]; } && \
+           pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+            service keelscaled onestop 2>/dev/null || rc=1
+        fi
         if command -v sysrc >/dev/null 2>&1; then
             if [ -f /conf/config.xml ] && [ -d /usr/local/etc/rc.syshook.d/start ]; then
                 if [ -f /usr/local/etc/rc.conf.d/keelscaled ] && [ ! -L /usr/local/etc/rc.conf.d/keelscaled ]; then
@@ -64,17 +69,23 @@ case "$INIT_KIND" in
             fi
         fi
         ;;
+    openrc)
+        if [ -x /etc/init.d/keelscaled ] && pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+            rc-service keelscaled stop 2>/dev/null || rc=1
+        fi
+        rc-update del keelscaled default 2>/dev/null || true
+        ;;
     *)
+        if [ -x /etc/init.d/keelscaled ] && pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
+            /etc/init.d/keelscaled stop 2>/dev/null || rc=1
+        fi
         if [ -x /etc/init.d/keelscaled ]; then
-            /etc/init.d/keelscaled stop 2>/dev/null || true
             /etc/init.d/keelscaled disable 2>/dev/null || true
         fi
         if [ -x /etc/init.d/keelscale ]; then
             /etc/init.d/keelscale stop 2>/dev/null || true
             /etc/init.d/keelscale disable 2>/dev/null || true
         fi
-        rc-service keelscaled stop 2>/dev/null || true
-        rc-update del keelscaled default 2>/dev/null || true
         ;;
 esac
 
@@ -137,6 +148,9 @@ esac
 restore_one keelscaled /usr/local/bin/keelscaled 0755
 restore_one init "$init_dst" "$init_mode"
 restore_one switch /usr/local/sbin/keelscale-switch.sh 0755
+if { [ -f "$BK/syshook" ] && [ ! -L "$BK/syshook" ]; } || { [ -f "$BK/syshook.absent" ] && [ ! -L "$BK/syshook.absent" ]; }; then
+    restore_one syshook /usr/local/etc/rc.syshook.d/start/90-keelscale 0755
+fi
 
 if [ -f "$BK/keelscaled" ] && [ ! -L "$BK/keelscaled" ]; then
     ln -sf keelscaled /usr/local/bin/keel 2>/dev/null || rc=1
@@ -151,7 +165,7 @@ fi
 SVC_EN=$(cat "$BK/svc.enabled" 2>/dev/null || echo 0)
 SVC_RUN=$(cat "$BK/svc.running" 2>/dev/null || echo 0)
 
-if [ "$incomplete" = "0" ] && [ "$rc" = "0" ]; then
+if [ "$rc" = "0" ]; then
     case "$INIT_KIND" in
         systemd)
             systemctl daemon-reload >/dev/null 2>&1 || rc=1
@@ -165,7 +179,7 @@ if [ "$incomplete" = "0" ] && [ "$rc" = "0" ]; then
             fi
             ;;
         freebsd-rc)
-            if [ "$SVC_EN" = "1" ] && [ -x /etc/rc.d/keelscaled ] || [ "$SVC_EN" = "1" ] && [ -x /usr/local/etc/rc.d/keelscaled ]; then
+            if [ "$SVC_EN" = "1" ] && { [ -x /usr/local/etc/rc.d/keelscaled ] || [ -x /etc/rc.d/keelscaled ]; }; then
                 if command -v sysrc >/dev/null 2>&1; then
                     if [ -f /conf/config.xml ] && [ -d /usr/local/etc/rc.syshook.d/start ]; then
                         sysrc -f /usr/local/etc/rc.conf.d/keelscaled keelscaled_enable="YES" >/dev/null 2>&1 || rc=1
@@ -174,12 +188,24 @@ if [ "$incomplete" = "0" ] && [ "$rc" = "0" ]; then
                     fi
                 fi
             fi
-            if [ "$SVC_RUN" = "1" ]; then
+            if [ "$SVC_RUN" = "1" ] && { [ -x /usr/local/etc/rc.d/keelscaled ] || [ -x /etc/rc.d/keelscaled ]; }; then
                 if [ -x /usr/local/etc/rc.d/keelscaled ]; then
-                    /usr/local/etc/rc.d/keelscaled start >/dev/null 2>&1 || rc=1
-                elif [ -x /etc/rc.d/keelscaled ]; then
-                    /etc/rc.d/keelscaled start >/dev/null 2>&1 || rc=1
+                    if [ "$SVC_EN" = "1" ]; then /usr/local/etc/rc.d/keelscaled restart >/dev/null 2>&1 || rc=1; else /usr/local/etc/rc.d/keelscaled onestart >/dev/null 2>&1 || rc=1; fi
+                elif [ "$SVC_EN" = "1" ]; then
+                    /etc/rc.d/keelscaled restart >/dev/null 2>&1 || rc=1
+                else
+                    /etc/rc.d/keelscaled onestart >/dev/null 2>&1 || rc=1
                 fi
+            fi
+            ;;
+        openrc)
+            if [ "$SVC_EN" = "1" ] && [ -x /etc/init.d/keelscaled ]; then
+                rc-update add keelscaled default >/dev/null 2>&1 || rc=1
+            elif [ -x /etc/init.d/keelscaled ]; then
+                rc-update del keelscaled default >/dev/null 2>&1 || true
+            fi
+            if [ "$SVC_RUN" = "1" ] && [ -x /etc/init.d/keelscaled ]; then
+                rc-service keelscaled start >/dev/null 2>&1 || rc=1
             fi
             ;;
         *)
@@ -193,17 +219,17 @@ if [ "$incomplete" = "0" ] && [ "$rc" = "0" ]; then
             fi
             ;;
     esac
-    if [ "$SVC_RUN" = "0" ] && [ -n "$(pidof keelscaled 2>/dev/null || true)" ]; then
+    if [ "$SVC_RUN" = "0" ] && pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
         echo "ONBOARD_KEELSCALED_STILL_RUNNING" >&2
         rc=1
     fi
-    if [ "$SVC_RUN" = "1" ] && [ -z "$(pidof keelscaled 2>/dev/null || true)" ]; then
+    if [ "$SVC_RUN" = "1" ] && ! pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
         echo "ONBOARD_KEELSCALED_NOT_RESTARTED" >&2
         rc=1
     fi
 fi
 
-if [ -f "$RB" ] && [ ! -L "$RB" ]; then
+if [ "$rc" = "0" ] && [ -f "$RB" ] && [ ! -L "$RB" ]; then
     case "$BRANCH" in
         apk)
             if [ -x /etc/init.d/tailscale ]; then
@@ -228,7 +254,11 @@ if [ -f "$RB" ] && [ ! -L "$RB" ]; then
                         fi
                     fi
                     if [ "$TS_WAS_RUNNING" = "1" ]; then
-                        /usr/local/etc/rc.d/tailscaled restart 2>/dev/null || /usr/local/etc/rc.d/tailscaled start 2>/dev/null || rc=1
+                        if [ "$TS_WAS_ENABLED" = "1" ]; then
+                            /usr/local/etc/rc.d/tailscaled restart 2>/dev/null || rc=1
+                        else
+                            /usr/local/etc/rc.d/tailscaled onerestart 2>/dev/null || /usr/local/etc/rc.d/tailscaled onestart 2>/dev/null || rc=1
+                        fi
                     fi
                     ;;
                 *)

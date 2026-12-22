@@ -232,6 +232,18 @@ sudo keel-control \
 
 # 4. Hot-reload TLS certs and tailnet.hujson live without dropping active HTTP/2 map streams
 sudo kill -HUP "$(pidof keel-control)"
+
+# 5. Manage users, preauth keys, nodes, routes, and policy in the manifest (Headscale-compatible workflows)
+keel-control users list --manifest /etc/keelscale/tailnet.hujson
+keel-control users create alice --manifest /etc/keelscale/tailnet.hujson
+keel-control preauthkeys create --user alice --reusable --expiration 24h --manifest /etc/keelscale/tailnet.hujson
+keel-control preauthkeys list --manifest /etc/keelscale/tailnet.hujson
+keel-control nodes list --manifest /etc/keelscale/tailnet.hujson
+keel-control nodes approve-routes --identifier 1 192.168.50.0/24 0.0.0.0/0 --manifest /etc/keelscale/tailnet.hujson
+keel-control nodes delete 1 --manifest /etc/keelscale/tailnet.hujson
+keel-control policy set -f /etc/keelscale/policy.hujson --manifest /etc/keelscale/tailnet.hujson
+keel-control status --manifest /etc/keelscale/tailnet.hujson
+keel-control health --manifest /etc/keelscale/tailnet.hujson
 ```
 
 - Reference GitOps manifest and hardened service definitions (with pre-start and pre-reload `keel-control check` gates) are provided at [packaging/keel-control/tailnet.example.hujson](packaging/keel-control/tailnet.example.hujson), [scripts/init/keel-control.service](scripts/init/keel-control.service), [scripts/init/keel-control.openrc](scripts/init/keel-control.openrc), and [packaging/freebsd/keel_control](packaging/freebsd/keel_control).

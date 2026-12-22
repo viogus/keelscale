@@ -1147,13 +1147,16 @@ impl ControlRunner {
             &mut self.local_expired_self,
             expiry_cleared_by_control,
         );
+        let cooldown_active = self
+            .reauth_cooldown_until
+            .is_some_and(|u| Instant::now() < u);
+        if !reauth_gate::wire_self_reeval_allowed(self.pending_auth_url_reauth, cooldown_active) {
+            return key_expired;
+        }
         let already_reauthing = matches!(
             &*self.params.state_tx.borrow(),
             crate::DeviceState::Reauthenticating
         );
-        let cooldown_active = self
-            .reauth_cooldown_until
-            .is_some_and(|until| Instant::now() < until);
         let interactive_login_active = matches!(
             &*self.params.state_tx.borrow(),
             crate::DeviceState::NeedsLogin(_)

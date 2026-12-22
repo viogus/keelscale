@@ -2401,7 +2401,7 @@ mod post_644bda6_control_runner_regression_tests {
     use tokio::sync::watch;
     use ts_control::{PeerChange, PeerUpdate, StateUpdate};
 
-    use super::super::reauth_gate::cached_self_reeval_allowed;
+    use super::super::reauth_gate::{cached_self_reeval_allowed, wire_self_reeval_allowed};
     use super::super::{
         AuthUrlAction, ExpiryAction, MAX_REAUTH_ATTEMPTS, ReauthState, aborted_reauth_bridges_url,
         apply_reauth_step_to_state, auth_url_action, can_auto_reauth_state,
@@ -2501,6 +2501,14 @@ mod post_644bda6_control_runner_regression_tests {
         assert!(!cached_self_reeval_allowed(true, false, false, false));
         assert!(cached_self_reeval_allowed(true, false, true, false));
         assert!(cached_self_reeval_allowed(false, false, false, false));
+    }
+
+    #[test]
+    fn post_641447d_wire_self_node_cannot_bypass_pending_or_cooldown_reauth_gate() {
+        assert!(!wire_self_reeval_allowed(true, false));
+        assert!(!wire_self_reeval_allowed(false, true));
+        assert!(!wire_self_reeval_allowed(true, true));
+        assert!(wire_self_reeval_allowed(false, false));
     }
 
     #[test]

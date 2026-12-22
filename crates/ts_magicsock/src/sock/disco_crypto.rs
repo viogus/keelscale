@@ -265,10 +265,16 @@ impl MagicSock {
     }
 
     pub(super) fn try_take_udp_pre_verifier_token(&self, from_ip: IpAddr) -> bool {
+        const GLOBAL_BURST_MT: u64 = 1_024_000;
+        const GLOBAL_REFILL_PER_SEC: u64 = 512;
         let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
         let mut buckets = lock(&self.udp_pre_verifier_src_buckets);
-        Self::refill_and_take_mt(&mut buckets[slot], now, 128_000, 64)
+        if !Self::refill_and_take_mt(&mut buckets[slot], now, 128_000, 64) {
+            return false;
+        }
+        let mut global = lock(&self.udp_pre_verifier_global_bucket);
+        Self::refill_and_take_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC)
     }
 
     pub(super) fn clear_udp_state_for_only_tcp_443(&self) {

@@ -11,10 +11,12 @@
 #                   [--force] [--dry-run] [--skip-smoke]
 set -eu
 umask 077
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 141' PIPE
-trap 'exit 143' TERM
+INTERRUPTED=0
+on_signal() { INTERRUPTED="$1"; }
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 141' PIPE
+trap 'on_signal 143' TERM
 
 REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BIN_X86="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/keelscaled"
@@ -55,6 +57,12 @@ SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPa
 log()  { printf '[deploy-fleet] %s\n' "$*"; }
 warn() { printf '[deploy-fleet] WARN: %s\n' "$*" >&2; }
 die()  { printf '[deploy-fleet] ERROR: %s\n' "$*" >&2; exit 1; }
+interrupted_exit() {
+  if [ "${INTERRUPTED:-0}" != "0" ]; then
+    printf '[deploy-fleet] ERROR: interrupted by signal %s; aborting\n' "$INTERRUPTED" >&2
+    exit "$INTERRUPTED"
+  fi
+}
 
 usage() {
   cat <<EOF
@@ -1213,12 +1221,20 @@ deploy_one() {
   if [ "$use_apk" = "1" ]; then
     printf '  [%-7s] %-7s: UPDATING via apk (%s -> %s, %s -> %s, init=%s, sw=%s)...\n' "$stage" "$node" "$r_short" "$want_short" "$r_apk_ver" "$ROUTER_APK_PKG" "$init_sync" "$sw_sync"
     stream_apk_to_node_stage "$node" "$use_sudo" "$ROUTER_APK_PATH" || die "[$stage] $node: apk stage stream failed"
+    interrupted_exit
 
     local up_rc=0
     run_node_root_cmd "$node" "$use_sudo" "
       cleanup_deploy() { rm -rf /var/run/keelscale-deploy; }
       trap cleanup_deploy EXIT
+      trap \"exit 129\" HUP
+      trap \"exit 130\" INT
+      trap \"exit 143\" TERM
       RB=/var/run/keelscale-rollback
+      if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
+        exit 1
+      fi
       rm -rf \"\$RB\"
       [ -d /var/run/keelscale-deploy ] && [ ! -L /var/run/keelscale-deploy ]
       [ -f /var/run/keelscale-deploy/keelscale.apk ] && [ ! -L /var/run/keelscale-deploy/keelscale.apk ]
@@ -1235,6 +1251,12 @@ deploy_one() {
       if [ -x /etc/init.d/keelscaled ] && /etc/init.d/keelscaled running 2>/dev/null; then OLD_KEEL_RUNNING=1; fi
       printf '%s\\n' \"\$OLD_KEEL_ENABLED\" > \"\$RB/svc.enabled\" || exit 1
       printf '%s\\n' \"\$OLD_KEEL_RUNNING\" > \"\$RB/svc.running\" || exit 1
+      TS_WAS_ENABLED=0
+      TS_WAS_RUNNING=0
+      for _tsl in /etc/rc.d/S*tailscale; do [ -e \"\$_tsl\" ] && TS_WAS_ENABLED=1; done
+      if [ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale running 2>/dev/null; then TS_WAS_RUNNING=1; fi
+      printf '%s\\n' \"\$TS_WAS_ENABLED\" > \"\$RB/ts.enabled\" || exit 1
+      printf '%s\\n' \"\$TS_WAS_RUNNING\" > \"\$RB/ts.running\" || exit 1
       : > /var/run/keelscale-deploy/no-restart
       if [ -f /etc/init.d/keelscaled.apk-new ] && [ ! -L /etc/init.d/keelscaled.apk-new ]; then rm -f /etc/init.d/keelscaled.apk-new; fi
       : > \"\$RB/applied\"
@@ -1423,12 +1445,20 @@ deploy_one() {
           fi
           SVC_EN=\$(cat \"\$RB/svc.enabled\" 2>/dev/null || echo 0)
           SVC_RUN=\$(cat \"\$RB/svc.running\" 2>/dev/null || echo 0)
-          if [ \"\$RESTORE_OK\" = \"1\" ] && [ \"\$RB_DB_INCOMPLETE\" = \"0\" ]; then
+          TS_EN=\$(cat \"\$RB/ts.enabled\" 2>/dev/null || echo 0)
+          TS_RUN=\$(cat \"\$RB/ts.running\" 2>/dev/null || echo 0)
+          if [ \"\$RESTORE_OK\" = \"1\" ]; then
             if [ \"\$SVC_EN\" = \"1\" ] && [ -x /etc/init.d/keelscaled ]; then /etc/init.d/keelscaled enable || exit 1; else /etc/init.d/keelscaled disable 2>/dev/null || true; fi
             if [ \"\$SVC_RUN\" = \"1\" ]; then
               $restart_cmd || { echo \"APK_ROLLBACK_RESTART_FAILED\" >&2; exit 1; }
             else
               if [ -n \"\$(pidof keelscaled 2>/dev/null || true)\" ]; then echo \"APK_ROLLBACK_STOP_FAILED\" >&2; exit 1; fi
+            fi
+            if [ \"\$TS_EN\" = \"1\" ] && [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale enable >/dev/null 2>&1 || true; fi
+            if [ \"\$TS_RUN\" = \"1\" ] && [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale start >/dev/null 2>&1 || true; fi
+            if [ \"\$RB_DB_INCOMPLETE\" = \"1\" ]; then
+              echo \"APK_ROLLBACK_DB_INCOMPLETE\" >&2
+              exit 2
             fi
             rm -rf \"\$RB\" || exit 1
           else
@@ -1452,6 +1482,7 @@ deploy_one() {
 
   printf '  [%-7s] %-7s: UPDATING (%s -> %s, %s, init=%s, sw=%s)...\n' "$stage" "$node" "$r_short" "$want_short" "$init_sys" "$init_sync" "$sw_sync"
   stream_to_node_stage "$node" "$use_sudo" "$local_bin" "$init_src" "$SWITCH_SCRIPT" || die "[$stage] $node: stage stream failed"
+  interrupted_exit
 
   local procd_extra=""
   if [ "$init_sys" = "procd" ]; then
@@ -1477,6 +1508,37 @@ deploy_one() {
     prev_cleanup="rm -f /usr/local/bin/keelscaled.prev"
   fi
 
+  local enable_cmd disable_cmd ts_enable_cmd ts_disable_cmd ts_start_cmd ts_stop_cmd
+  case "$init_sys" in
+    systemd)
+      enable_cmd="systemctl enable keelscaled"
+      disable_cmd="systemctl disable keelscaled"
+      ts_enable_cmd="systemctl enable tailscaled.service"
+      ts_disable_cmd="systemctl disable tailscaled.service"
+      ts_start_cmd="systemctl start tailscaled.service"
+      ts_stop_cmd="systemctl stop tailscaled.service"
+      ;;
+    openrc)
+      enable_cmd="rc-update add keelscaled default"
+      disable_cmd="rc-update del keelscaled default"
+      ts_enable_cmd="rc-update add tailscale default"
+      ts_disable_cmd="rc-update del tailscale default"
+      ts_start_cmd="rc-service tailscale start"
+      ts_stop_cmd="rc-service tailscale stop"
+      ;;
+    procd)
+      enable_cmd="/etc/init.d/keelscaled enable"
+      disable_cmd="/etc/init.d/keelscaled disable"
+      ts_enable_cmd="/etc/init.d/tailscale enable"
+      ts_disable_cmd="/etc/init.d/tailscale disable"
+      ts_start_cmd="/etc/init.d/tailscale start"
+      ts_stop_cmd="/etc/init.d/tailscale stop"
+      ;;
+    *)
+      die "Unknown init type: $init_sys"
+      ;;
+  esac
+
   local up_rc=0
   run_node_root_cmd "$node" "$use_sudo" "
     TMP_BIN=\"\"
@@ -1484,6 +1546,9 @@ deploy_one() {
     TMP_SW=\"\"
     cleanup_deploy() { rm -rf /var/run/keelscale-deploy; [ -z \"\$TMP_BIN\" ] || rm -f \"\$TMP_BIN\"; [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
     trap cleanup_deploy EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
     [ -d /var/run/keelscale-deploy ] && [ ! -L /var/run/keelscale-deploy ]
     for sf in /var/run/keelscale-deploy/keelscaled.new /var/run/keelscale-deploy/init.new /var/run/keelscale-deploy/switch.new; do
       [ -f \"\$sf\" ] && [ ! -L \"\$sf\" ]
@@ -1496,6 +1561,10 @@ deploy_one() {
     [ \"\$1\" = \"$want_sw_sha\" ]
     mkdir -p /usr/local/bin
     RB=/var/run/keelscale-rollback
+    if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+      echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
+      exit 1
+    fi
     rm -rf \"\$RB\"
     mkdir -m 0700 \"\$RB\"
     if [ -f \"$init_dst\" ] && [ ! -L \"$init_dst\" ]; then cp -fp \"$init_dst\" \"\$RB/init\"; else : > \"\$RB/init.absent\"; fi
@@ -1504,6 +1573,49 @@ deploy_one() {
       ln -f /usr/local/bin/keelscaled /usr/local/bin/keelscaled.prev 2>/dev/null || cp -fp /usr/local/bin/keelscaled /usr/local/bin/keelscaled.prev
     else
       : > \"\$RB/bin.absent\"
+    fi
+    OLD_SVC_EN=0
+    OLD_SVC_RUN=0
+    case \"$init_sys\" in
+      systemd)
+        systemctl is-enabled --quiet keelscaled.service 2>/dev/null && OLD_SVC_EN=1
+        systemctl is-active --quiet keelscaled.service 2>/dev/null && OLD_SVC_RUN=1
+        ;;
+      openrc)
+        rc-update show default 2>/dev/null | grep -Eq '(^|[[:space:]])keelscaled([[:space:]]|$)' && OLD_SVC_EN=1
+        rc-service keelscaled status >/dev/null 2>&1 && OLD_SVC_RUN=1
+        ;;
+      procd)
+        for _kl in /etc/rc.d/S*keelscaled; do [ -e \"\$_kl\" ] && OLD_SVC_EN=1; done
+        /etc/init.d/keelscaled running 2>/dev/null && OLD_SVC_RUN=1
+        ;;
+    esac
+    printf '%s\\n' \"\$OLD_SVC_EN\" > \"\$RB/svc.enabled\" || exit 1
+    printf '%s\\n' \"\$OLD_SVC_RUN\" > \"\$RB/svc.running\" || exit 1
+    TS_EN=0
+    TS_RUN=0
+    case \"$init_sys\" in
+      systemd)
+        systemctl is-enabled --quiet tailscaled.service 2>/dev/null && TS_EN=1
+        systemctl is-active --quiet tailscaled.service 2>/dev/null && TS_RUN=1
+        ;;
+      openrc)
+        for _ts in tailscale tailscaled; do
+          [ -x \"/etc/init.d/\$_ts\" ] && rc-service \"\$_ts\" status >/dev/null 2>&1 && TS_RUN=1
+          rc-update show default 2>/dev/null | grep -Eq \"(^|[[:space:]])\$_ts([[:space:]]|\$)\" && TS_EN=1
+        done
+        ;;
+      procd)
+        for _tsl in /etc/rc.d/S*tailscale; do [ -e \"\$_tsl\" ] && TS_EN=1; done
+        [ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale running 2>/dev/null && TS_RUN=1
+        ;;
+    esac
+    printf '%s\\n' \"\$TS_EN\" > \"\$RB/ts.enabled\" || exit 1
+    printf '%s\\n' \"\$TS_RUN\" > \"\$RB/ts.running\" || exit 1
+    if [ -f /etc/sysupgrade.conf ] && [ ! -L /etc/sysupgrade.conf ]; then
+      cp -fp /etc/sysupgrade.conf \"\$RB/sysupgrade.conf\" || exit 1
+    else
+      : > \"\$RB/sysupgrade.conf.absent\" || exit 1
     fi
     TMP_BIN=\$(mktemp /usr/local/bin/.keelscaled.tmp.XXXXXX)
     cp -f /var/run/keelscale-deploy/keelscaled.new \"\$TMP_BIN\"
@@ -1635,11 +1747,23 @@ deploy_one() {
         else
           RESTORE_OK=0
         fi
+        if [ -f \"\$RB/sysupgrade.conf\" ] && [ ! -L \"\$RB/sysupgrade.conf\" ] && [ ! -L /etc/sysupgrade.conf ]; then
+          cp -fp \"\$RB/sysupgrade.conf\" /etc/sysupgrade.conf || RESTORE_OK=0
+        elif [ -f \"\$RB/sysupgrade.conf.absent\" ] && [ ! -L \"\$RB/sysupgrade.conf.absent\" ]; then
+          rm -f /etc/sysupgrade.conf || RESTORE_OK=0
+        fi
         if [ \"\$RESTORE_OK\" = \"1\" ]; then
           $rb_reload || RESTORE_OK=0
         fi
         if [ \"\$RESTORE_OK\" = \"1\" ]; then
-          if [ \"\$HAVE_BIN\" = \"1\" ]; then
+          SVC_EN=\$(cat \"\$RB/svc.enabled\" 2>/dev/null || echo 0)
+          SVC_RUN=\$(cat \"\$RB/svc.running\" 2>/dev/null || echo 0)
+          TS_EN=\$(cat \"\$RB/ts.enabled\" 2>/dev/null || echo 0)
+          TS_RUN=\$(cat \"\$RB/ts.running\" 2>/dev/null || echo 0)
+          if [ \"\$SVC_EN\" = \"1\" ]; then $enable_cmd >/dev/null 2>&1 || RESTORE_OK=0; else $disable_cmd >/dev/null 2>&1 || true; fi
+          if [ \"\$TS_EN\" = \"1\" ]; then $ts_enable_cmd >/dev/null 2>&1 || true; else $ts_disable_cmd >/dev/null 2>&1 || true; fi
+          if [ \"\$TS_RUN\" = \"1\" ]; then $ts_start_cmd >/dev/null 2>&1 || true; else $ts_stop_cmd >/dev/null 2>&1 || true; fi
+          if [ \"\$HAVE_BIN\" = \"1\" ] && [ \"\$SVC_RUN\" = \"1\" ]; then
             $restart_cmd || RESTORE_OK=0
             if [ \"\$RESTORE_OK\" = \"1\" ]; then
               i=0
@@ -1686,7 +1810,9 @@ run_stage() {
       log "=== Stage: $stage_name ==="
       any=1
     fi
+    interrupted_exit
     deploy_one "$stage_name" "$n"
+    interrupted_exit
     set -f
   done
   set +f
@@ -1858,6 +1984,7 @@ deploy_derp_one() {
 
   printf '  [%-7s] %-7s: UPDATING keel-derper (%s -> %s, %s/%s)...\n' "derp" "$host" "$r_short" "$want_short" "$init_sys" "$service"
   stream_derp_to_node_stage "$host" "$use_sudo" "$local_bin" || die "[derp] $host: stage stream failed"
+  interrupted_exit
 
   local up_rc=0
   run_node_root_cmd "$host" "$use_sudo" "
@@ -1865,6 +1992,9 @@ deploy_derp_one() {
     RB=/var/run/keel-derper-rollback
     cleanup_derp_deploy() { rm -rf /var/run/keel-derper-deploy; [ -z \"\$TMP_BIN\" ] || rm -f \"\$TMP_BIN\"; }
     trap cleanup_derp_deploy EXIT
+    trap \"exit 129\" HUP
+    trap \"exit 130\" INT
+    trap \"exit 143\" TERM
     listener_owned_by() {
       _lp_pid=\"\$1\"
       _lp_port_hex=\$(printf \"%04X\" \"\$2\")
@@ -1895,6 +2025,11 @@ deploy_derp_one() {
       done
       return 1
     }
+    RB=/var/run/keel-derper-rollback
+    if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+      echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted keel-derper deployment; restore or remove it manually before retrying\" >&2
+      exit 1
+    fi
     rm -rf \"\$RB\"
     [ -d /var/run/keel-derper-deploy ] && [ ! -L /var/run/keel-derper-deploy ]
     [ -f /var/run/keel-derper-deploy/keel-derper.new ] && [ ! -L /var/run/keel-derper-deploy/keel-derper.new ]
@@ -2044,7 +2179,9 @@ run_derp_stage() {
       log "=== Stage: derp ==="
       any=1
     fi
+    interrupted_exit
     deploy_derp_one "$entry"
+    interrupted_exit
     set -f
   done
   set +f
@@ -2055,6 +2192,7 @@ run_stage vps     "${FLEET_VPS_NODES:-}"
 run_stage routers "${FLEET_ROUTER_NODES:-}"
 run_derp_stage
 
+interrupted_exit
 if [ "$DRY_RUN" = "0" ] && [ "$SKIP_SMOKE" = "0" ]; then
   log "Running post-deploy tailnet-smoke.sh..."
   if [ -n "$EXCLUDE_CSV" ]; then

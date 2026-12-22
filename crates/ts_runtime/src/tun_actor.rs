@@ -1096,7 +1096,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 let v6 = node.tailnet_address.ipv6.addr();
                 (!v6.is_unspecified()).then_some(v6)
             });
-            let _ = self.applied_self_v6.send(v6);
+            self.applied_self_v6.send_replace(v6);
         }
 
         // First StateUpdate with a self-node builds `keel0`; subsequent updates re-apply routes & DNS.
@@ -1372,7 +1372,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             let v6 = node.tailnet_address.ipv6.addr();
             (!v6.is_unspecified()).then_some(v6)
         });
-        let _ = self.applied_self_v6.send(v6);
+        self.applied_self_v6.send_replace(v6);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let peerapi_in_datapath = self.env.peerapi_port.map(|port| {
             (

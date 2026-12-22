@@ -65,6 +65,7 @@ jobs:
             sh -n "$f"
           done
           sh scripts/pre-commit-privacy.sh --all
+          sh scripts/test-apk-validator.sh
           python3 -c '
           import glob, json, pathlib, re
           comment_re = re.compile(r"(\"(?:\\.|[^\"\\])*\")|//[^\n]*|/\*[\s\S]*?\*/")

@@ -16,6 +16,18 @@ pub(crate) fn cached_self_reeval_allowed(
         && (!in_reauth_or_expired || retry_ready || untrusted_latch_recoverable)
 }
 
+/// Whether a wire (non-cached) self-node may drive the local expiry/reauth state machine.
+///
+/// While a transient re-auth abort owns the episode (`pending_auth_url_reauth`) or its cooldown is
+/// still active, an incoming wire self-node (which still reports the old, non-expired key) must not
+/// resurrect `Running` or clear the pending guard before the cooldown retry fires.
+pub(crate) fn wire_self_reeval_allowed(
+    pending_auth_url_reauth: bool,
+    cooldown_active: bool,
+) -> bool {
+    !pending_auth_url_reauth && !cooldown_active
+}
+
 /// Clear the transient-reauth episode guard when the self-node has genuinely recovered
 /// (`ReauthState::Running`). Leaving `pending_auth_url_reauth` set would make the next transient
 /// abort or cooldown wakeup believe an episode is still in flight and skip the bounded retry.

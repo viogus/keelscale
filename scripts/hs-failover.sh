@@ -36,6 +36,7 @@ STANDBY_INTL_IP=""
 FAILBACK_TMPD=""
 FAILBACK_STOPPED_SRC=""
 FAILBACK_STARTED_PRIMARY=""
+FAILBACK_PAUSED_PRIMARY=""
 FAILOVER_PAUSED_PRIMARY=""
 FAILOVER_PROMOTED_TARGET=""
 FAILOVER_OTHER_STANDBY=""
@@ -248,7 +249,7 @@ require_fleet_env() {
 }
 
 cleanup_failover() {
-  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
+  local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" fb_paused="$FAILBACK_PAUSED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
   local fo_paused="$FAILOVER_PAUSED_PRIMARY" fo_target="$FAILOVER_PROMOTED_TARGET" fo_other="$FAILOVER_OTHER_STANDBY" fo_restart="$FAILOVER_RESTART_PRIMARY"
   FAILBACK_TMPD=""
   FAILBACK_STOPPED_SRC=""
@@ -319,6 +320,11 @@ cleanup_failover() {
       run_root "$fo_restart" 'rc-service headscale start' 2>/dev/null \
         || warn "failed to restart headscale on $fo_restart"
     fi
+  fi
+  if [ -n "$fb_paused" ]; then
+    warn "failback aborted before DNS cutover; removing SYNC_PAUSED on $fb_paused..."
+    run_root "$fb_paused" 'rm -f /etc/headscale/SYNC_PAUSED' 2>/dev/null \
+      || warn "failed to remove SYNC_PAUSED on $fb_paused"
   fi
 }
 trap cleanup_failover EXIT
@@ -671,9 +677,9 @@ EOF
 
   log "Pausing $PRIMARY_HOST standby sync (fail-closed: require SYNC_PAUSED to be created)..."
   if ssh_run_n "$PRIMARY_HOST" 'true' 2>/dev/null; then
+    FAILOVER_PAUSED_PRIMARY="$PRIMARY_HOST"
     run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED && if [ -f /etc/crontabs/root ]; then sed -i "/^[[:space:]]*[^#].*headscale-sync-standby/s/^/# PAUSED_BY_FAILOVER # /" /etc/crontabs/root; fi' \
       || die "Failed to create /etc/headscale/SYNC_PAUSED on $PRIMARY_HOST; refusing failover"
-    FAILOVER_PAUSED_PRIMARY="$PRIMARY_HOST"
     log "  $PRIMARY_HOST SYNC_PAUSED + cron guard enabled"
   else
     die "$PRIMARY_HOST unreachable; cannot confirm SYNC_PAUSED. Pause standby sync manually and retry failover."
@@ -682,10 +688,10 @@ EOF
   local other_standby="$STANDBY_INTL_HOST"
   [ "$target" = "$STANDBY_INTL_HOST" ] && other_standby="$STANDBY_CN_HOST"
   log "Marking only $target as promoted primary (/etc/headscale/PROMOTED_PRIMARY)..."
-  run_root "$target" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY' \
-    || die "Failed to mark $target as promoted primary; refusing failover"
   FAILOVER_PROMOTED_TARGET="$target"
   FAILOVER_OTHER_STANDBY="$other_standby"
+  run_root "$target" 'touch /etc/headscale/PROMOTED_PRIMARY && chmod 644 /etc/headscale/PROMOTED_PRIMARY' \
+    || die "Failed to mark $target as promoted primary; refusing failover"
   run_root "$other_standby" 'rm -f /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null || true
 
   if [ -n "${FLEET_DERP_RELAYS:-}" ]; then
@@ -802,7 +808,7 @@ cmd_failback() {
   done
 
   run_root "$src" 'command -v sqlite3 >/dev/null' || die "sqlite3 missing on $src"
-  run_root "$PRIMARY_HOST" "command -v sqlite3 >/dev/null && test -x /usr/bin/headscale && test -r \"${tls_cert}\" && test -r \"${tls_key}\" && test -r /var/lib/headscale/noise_private.key" || die "headscale binary/certs/noise_private.key check failed on $PRIMARY_HOST"
+  run_root "$PRIMARY_HOST" "command -v sqlite3 >/dev/null && test -x /usr/bin/headscale && test -r \"${tls_cert}\" && test -r \"${tls_key}\"" || die "headscale binary/certs check failed on $PRIMARY_HOST"
 
   local db_ok nodes_cnt cf_now
   db_ok=$(run_root "$src" 'sqlite3 /var/lib/headscale/db.sqlite "PRAGMA quick_check;"' 2>/dev/null || echo "err")
@@ -840,6 +846,7 @@ EOF
   chmod 0700 "$FAILBACK_TMPD"
 
   log "Ensuring $PRIMARY_HOST standby sync stays paused..."
+  FAILBACK_PAUSED_PRIMARY="$PRIMARY_HOST"
   run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED'
 
   log "Quiescing headscale on $src before authoritative SQLite snapshot..."
@@ -897,13 +904,16 @@ EOF
     mkdir -p /var/run/hs-failback-stage && chmod 0700 /var/run/hs-failback-stage
     sqlite3 /var/lib/headscale/db.sqlite ".backup /var/run/hs-failback-stage/hs-failback.sqlite"
     set --
-    for f in acl.hujson derp.yaml policies; do
+    for f in config.yaml acl.hujson derp.yaml policies; do
       if [ -e "/etc/headscale/$f" ] && [ ! -L "/etc/headscale/$f" ]; then
         set -- "$@" "$f"
       fi
     done
-    [ "$#" -gt 0 ]
-    tar -C /etc/headscale -czf /var/run/hs-failback-stage/hs-failback-cfg.tgz "$@"
+    if [ "$#" -gt 0 ]; then
+      tar -C /etc/headscale -czf /var/run/hs-failback-stage/hs-failback-cfg.tgz "$@"
+    else
+      tar -C /etc/headscale -czf /var/run/hs-failback-stage/hs-failback-cfg.tgz -T /dev/null
+    fi
     chmod 600 /var/run/hs-failback-stage/hs-failback.sqlite /var/run/hs-failback-stage/hs-failback-cfg.tgz
     set -- $(sha256sum /var/run/hs-failback-stage/hs-failback.sqlite)
     db_sha=$1
@@ -988,7 +998,7 @@ EOF
     [ -d /etc/headscale ] && [ ! -L /etc/headscale ]
     tar -tzf /var/run/hs-failback-stage/hs-failback-cfg.tgz > /var/run/hs-failback-stage/cfg.list
     tar -tvzf /var/run/hs-failback-stage/hs-failback-cfg.tgz > /var/run/hs-failback-stage/cfg.vlist
-    [ -s /var/run/hs-failback-stage/cfg.list ] && [ -s /var/run/hs-failback-stage/cfg.vlist ]
+    [ -f /var/run/hs-failback-stage/cfg.list ] && [ -f /var/run/hs-failback-stage/cfg.vlist ]
     _rc=0; grep -Eqv \"^(config\\\\.yaml|acl\\\\.hujson|derp\\\\.yaml|policies(/([A-Za-z0-9._-]+)?)?)\\\$\" /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
     _rc=0; grep -Eq \"(^/|(^|/)\\\\.\\\\.(/|\\\$))\" /var/run/hs-failback-stage/cfg.list || _rc=\$?; [ \"\$_rc\" -eq 1 ]
     _rc=0; grep -Eqv \"^[-d]\" /var/run/hs-failback-stage/cfg.vlist || _rc=\$?; [ \"\$_rc\" -eq 1 ]
@@ -1008,7 +1018,7 @@ EOF
             rm -rf \"\$existing\"
           fi
         done
-      else
+      elif grep -q '^policies/\?$' /var/run/hs-failback-stage/cfg.list 2>/dev/null; then
         rm -rf /etc/headscale/policies
       fi
     fi
@@ -1162,12 +1172,12 @@ EOF
   fi
   FAILBACK_STOPPED_SRC=""
   FAILBACK_STARTED_PRIMARY=""
+  FAILBACK_PAUSED_PRIMARY=""
   log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
 
   flush_router_dnsmasq
-  local failback_dns_ok=1
   if ! poll_dns_1111 "$PRIMARY_IP"; then
-    failback_dns_ok=0
+    die "Failback DNS change to $PRIMARY_HOST ($PRIMARY_IP) not confirmed via @1.1.1.1; primary left running, $src stopped, SYNC_PAUSED retained to avoid split-brain"
   fi
 
   log "Clearing PROMOTED_PRIMARY flags on standbys, restarting $src headscale, and re-enabling $PRIMARY_HOST standby sync..."
@@ -1186,9 +1196,6 @@ EOF
     # External standby/DERP sync helper on the control host (optional if sync-derp-keys is invoked directly).
     HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || echo "WARN: immediate standby sync failed; cron will retry" >&2
   '
-  if [ "$failback_dns_ok" != "1" ]; then
-    die "Failback DNS change to $PRIMARY_HOST ($PRIMARY_IP) not confirmed via @1.1.1.1; state cleanup completed, investigate propagation/status"
-  fi
   log "Failback to $PRIMARY_HOST ($PRIMARY_IP) complete."
 }
 

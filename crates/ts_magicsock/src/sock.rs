@@ -391,6 +391,9 @@ pub struct MagicSock {
     udp_pre_aead_soft_agg_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_soft_sender_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    /// Global aggregate cap for pre-verifier UDP disco frames (M3): bounds total AEAD work
+    /// even when the attacker rotates spoofed source IPs across the per-source stripes.
+    udp_pre_verifier_global_bucket: Mutex<(u64, Instant)>,
     udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
     /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
     udp_disco_bucket: Mutex<(u64, Instant)>,
@@ -562,6 +565,7 @@ impl MagicSock {
                 [(disco_crypto::SOFT_SENDER_BURST_MT, now_init); 1024],
             )),
             udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
+            udp_pre_verifier_global_bucket: Mutex::new((1_024_000, now_init)),
             udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
             udp_disco_bucket: Mutex::new((2_048_000, now_init)),
             udp_disco_sender_buckets: Mutex::default(),

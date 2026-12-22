@@ -61,6 +61,9 @@ pub(crate) fn restore_persisted_dynamic_nodes(
         if restored_dynamic >= max_dynamic_nodes {
             break;
         }
+        if manifest_arc.raw.revoked_node_ids.contains(&pd.id) {
+            continue;
+        }
         if !ts_keys::is_contributory_x25519_public(&pd.node_key.to_bytes())
             || !ts_keys::is_contributory_x25519_public(&pd.machine_key.to_bytes())
         {
@@ -110,7 +113,9 @@ pub(crate) fn restore_persisted_dynamic_nodes(
                 next_id = next_id.saturating_add(1);
                 assigned
             } else {
-                let Some(assigned) = allocate_next_node_id(nodes, None) else {
+                let Some(assigned) =
+                    allocate_next_node_id(nodes, None, &manifest_arc.raw.revoked_node_ids)
+                else {
                     continue;
                 };
                 assigned

@@ -1424,9 +1424,6 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
         if !removed_ids.is_empty() {
             for id in &removed_ids {
                 self.regions.remove(id);
-                if self.current_home_derp == Some(*id) {
-                    self.current_home_derp = None;
-                }
                 if let Some(entry) = self.derps.remove(id) {
                     entry.abort.abort();
                     drop(

@@ -547,14 +547,45 @@ pub(crate) fn validate_static_tofu_bootstrap(
 pub(crate) fn allocate_next_node_id(
     nodes: &BTreeMap<i64, NodeRecord>,
     evict_id: Option<i64>,
+    revoked: &BTreeSet<i64>,
 ) -> Option<i64> {
     if let Some(tail) = nodes.keys().next_back().copied()
         && let Some(cand) = tail.checked_add(1)
         && (1..=MAX_SAFE_ENTITY_ID).contains(&cand)
+        && !revoked.contains(&cand)
     {
         return Some(cand);
     }
-    (1..=MAX_SAFE_ENTITY_ID).find(|&cand| Some(cand) == evict_id || !nodes.contains_key(&cand))
+    (1..=MAX_SAFE_ENTITY_ID).find(|&cand| {
+        !revoked.contains(&cand) && (Some(cand) == evict_id || !nodes.contains_key(&cand))
+    })
+}
+
+/// Enforce Headscale-compatible bootstrap key lifecycle: absolute expiry and single-use keys.
+/// `allow_existing_id` permits a node that already consumed the key to present it again for
+/// renewal/rotation, while rejecting a second distinct node enrolling with the same single-use key.
+pub(crate) fn validate_bootstrap_key_usable(
+    nodes: &BTreeMap<i64, NodeRecord>,
+    bk: &ResolvedBootstrapKey,
+    now: DateTime<Utc>,
+    allow_existing_id: Option<i64>,
+) -> Result<(), &'static str> {
+    if let Some(exp) = bk.expiration
+        && exp <= now
+    {
+        return Err("bootstrap auth key expired");
+    }
+    if !bk.reusable {
+        let already_used = nodes.values().any(|n| {
+            Some(n.id) != allow_existing_id
+                && n.bootstrap_key_digest == Some(bk.digest)
+                && !n.expired
+        });
+        if already_used {
+            return Err("bootstrap auth key is single-use and already consumed");
+        }
+    }
+    Ok(())
 }
 
 /// Signal soft eviction on a `/machine/map` stream (`MAX_MAP_STREAMS_PER_NODE`) by closing its

@@ -39,7 +39,8 @@ use super::{
         resolve_wire_user, restore_persisted_dynamic_nodes, select_expired_dyn_eviction,
         sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
         try_open_map_session_fast, try_register_existing_fast, unique_node_name,
-        update_record_from_map_req, validate_static_tofu_bootstrap, verify_machine_key,
+        update_record_from_map_req, validate_bootstrap_key_usable, validate_static_tofu_bootstrap,
+        verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -494,6 +495,14 @@ impl ControlState {
             .as_ref()
             .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
             .cloned();
+        if let Some(ref bk) = matched_bk {
+            let existing_id = guard.key_to_id.get(&node_key).copied().or_else(|| {
+                req.old_node_key
+                    .and_then(|k| guard.key_to_id.get(&k).copied())
+            });
+            validate_bootstrap_key_usable(&guard.nodes, bk, now, existing_id)
+                .map_err(WireRegisterResponse::rejected)?;
+        }
 
         if let Some(old_key) = req.old_node_key
             && old_key != node_key
@@ -825,6 +834,15 @@ impl ControlState {
             .as_ref()
             .and_then(|d| match_bootstrap_key_digest(&guard.manifest, d))
             .cloned();
+        if let Some(ref bk) = matched_bk {
+            let existing_id = guard.key_to_id.get(&node_key).copied().or_else(|| {
+                req.old_node_key
+                    .and_then(|k| guard.key_to_id.get(&k).copied())
+            });
+            if let Err(msg) = validate_bootstrap_key_usable(&guard.nodes, bk, now, existing_id) {
+                return (WireRegisterResponse::rejected(msg), false);
+            }
+        }
 
         // Reject `OldNodeKey` -> `NodeKey` collisions up-front whenever `old_key` is still active
         // and `node_key` already belongs to another node (`P0-1`), preventing silent takeover or
@@ -909,6 +927,9 @@ impl ControlState {
             let orig_bk_digest = orig_rec.bootstrap_key_digest;
             let mut cand = orig_rec.clone();
             cand.bound_machine_key = next_bound_mk;
+            if bound_new_static_mk {
+                cand.bootstrap_key_digest = matched_bk.as_ref().map(|bk| bk.digest);
+            }
 
             if is_past_expiry {
                 let was_expired = cand.expired;
@@ -1551,7 +1572,9 @@ impl ControlState {
             );
         }
         let ipv6 = allocate_dynamic_ipv6(&guard, evict_id);
-        let Some(new_id) = allocate_next_node_id(&guard.nodes, evict_id) else {
+        let Some(new_id) =
+            allocate_next_node_id(&guard.nodes, evict_id, &guard.manifest.raw.revoked_node_ids)
+        else {
             return (
                 WireRegisterResponse::rejected("dynamic node id space exhausted"),
                 false,

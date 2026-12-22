@@ -6,6 +6,11 @@
 use std::io::Write as _;
 
 use keel_control::{
+    admin::{
+        execute_health, execute_nodes_approve_routes, execute_nodes_delete, execute_nodes_list,
+        execute_policy_set, execute_preauthkeys_create, execute_preauthkeys_list, execute_status,
+        execute_users_create, execute_users_list,
+    },
     cli::{CliErrorKind, ControlCommand, execute_check, execute_export_headscale},
     run_control, sys,
 };
@@ -224,6 +229,91 @@ fn main() {
             ) {
                 drop(std::io::stderr().write_all(format!("error: {err}\n").as_bytes()));
                 std::process::exit(1);
+            }
+        }
+        cmd @ (ControlCommand::UsersList { .. }
+        | ControlCommand::UsersCreate { .. }
+        | ControlCommand::PreauthkeysCreate { .. }
+        | ControlCommand::PreauthkeysList { .. }
+        | ControlCommand::NodesList { .. }
+        | ControlCommand::NodesDelete { .. }
+        | ControlCommand::NodesApproveRoutes { .. }
+        | ControlCommand::PolicySet { .. }
+        | ControlCommand::Status { .. }
+        | ControlCommand::Health { .. }) => {
+            #[cfg(unix)]
+            sys::restore_default_sigpipe();
+            let result = match cmd {
+                ControlCommand::UsersList { manifest, json } => execute_users_list(&manifest, json),
+                ControlCommand::UsersCreate {
+                    manifest,
+                    name,
+                    display_name,
+                    id,
+                    json,
+                } => execute_users_create(&manifest, &name, display_name.as_deref(), id, json),
+                ControlCommand::PreauthkeysCreate {
+                    manifest,
+                    user,
+                    reusable,
+                    ephemeral,
+                    tags,
+                    expiration_secs,
+                    json,
+                } => execute_preauthkeys_create(
+                    &manifest,
+                    &user,
+                    reusable,
+                    ephemeral,
+                    &tags,
+                    expiration_secs,
+                    json,
+                ),
+                ControlCommand::PreauthkeysList { manifest, json } => {
+                    execute_preauthkeys_list(&manifest, json)
+                }
+                ControlCommand::NodesList {
+                    manifest,
+                    state_file,
+                    noise_key,
+                    json,
+                } => execute_nodes_list(&manifest, state_file.as_deref(), &noise_key, json),
+                ControlCommand::NodesDelete { manifest, ids } => {
+                    execute_nodes_delete(&manifest, &ids)
+                }
+                ControlCommand::NodesApproveRoutes {
+                    manifest,
+                    id,
+                    routes,
+                } => execute_nodes_approve_routes(&manifest, id, &routes),
+                ControlCommand::PolicySet { manifest, policy } => {
+                    execute_policy_set(&manifest, &policy)
+                }
+                ControlCommand::Status {
+                    manifest,
+                    state_file,
+                    noise_key,
+                    json,
+                } => execute_status(&manifest, state_file.as_deref(), &noise_key, json),
+                ControlCommand::Health {
+                    manifest,
+                    state_file,
+                    noise_key,
+                } => execute_health(&manifest, state_file.as_deref(), &noise_key),
+                _ => unreachable!(),
+            };
+            match result {
+                Ok(out) => {
+                    if let Err(io_err) = std::io::stdout().write_all(out.as_bytes())
+                        && io_err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        std::process::exit(1);
+                    }
+                }
+                Err(err) => {
+                    drop(std::io::stderr().write_all(format!("error: {err}\n").as_bytes()));
+                    std::process::exit(1);
+                }
             }
         }
     }

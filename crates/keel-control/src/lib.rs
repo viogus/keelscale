@@ -25,6 +25,8 @@ use crate::{
 };
 
 #[forbid(unsafe_code)]
+pub mod admin;
+#[forbid(unsafe_code)]
 mod admission;
 #[forbid(unsafe_code)]
 pub mod cli;

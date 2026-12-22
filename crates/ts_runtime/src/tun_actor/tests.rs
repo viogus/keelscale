@@ -3753,3 +3753,63 @@ fn post_644bda6_ipv6_peerapi_extension_headers_fail_closed() {
         PeerApiDatapathAction::Pass
     );
 }
+
+#[test]
+fn post_641447d_replayed_syn_after_fin_clears_validated_slot() {
+    use super::{PeerApiDatapathAction, PeerApiDatapathTable, PeerApiOutboundTable};
+    use std::net::IpAddr;
+
+    let self_v4: Ipv4Addr = "100.64.0.5".parse().unwrap();
+    let peer_v4: Ipv4Addr = "100.64.0.6".parse().unwrap();
+    let mut table = PeerApiDatapathTable::new(std::sync::Arc::new(std::sync::Mutex::new(
+        PeerApiOutboundTable::new(),
+    )));
+    let now = std::time::Instant::now();
+    let allowed = [self_v4];
+    let marker = table.established_marker();
+    let mk_tcp = |sport: u16, flags: u8, id: u16| -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[4..6].copy_from_slice(&id.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&peer_v4.octets());
+        pkt[16..20].copy_from_slice(&self_v4.octets());
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = flags;
+        pkt
+    };
+
+    // Fill the per-source cap (64) with Established flows so only an expendable slot can make
+    // room for another SYN.
+    for i in 0..64u16 {
+        let sport = 41000 + i;
+        assert_eq!(
+            table.classify(&mk_tcp(sport, 0x02, i), &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert
+        );
+        marker(IpAddr::V4(peer_v4), sport, IpAddr::V4(self_v4), 50000);
+        assert_eq!(
+            table.classify(&mk_tcp(sport, 0x10, 100 + i), &allowed, None, 50000, now),
+            PeerApiDatapathAction::Divert
+        );
+    }
+
+    // Close then replay SYN on one tuple: it must return to unvalidated SynSeen so a new SYN
+    // from the same source can evict it instead of getting dropped at the cap.
+    assert_eq!(
+        table.classify(&mk_tcp(41000, 0x11, 200), &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    assert_eq!(
+        table.classify(&mk_tcp(41000, 0x02, 201), &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+    assert_eq!(
+        table.classify(&mk_tcp(41064, 0x02, 202), &allowed, None, 50000, now),
+        PeerApiDatapathAction::Divert
+    );
+}
