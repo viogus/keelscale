@@ -1214,6 +1214,7 @@ download_release_asset() {
   fi
   [ -n "$_dr_line" ] || die "Asset matching '$_dr_pat' not found in $REL_TAG SHA256SUMS"
   _dr_sha="${_dr_line%% *}"
+  _dr_sha=$(printf '%s' "$_dr_sha" | tr 'A-F' 'a-f')
   _dr_name="${_dr_line#* }"
   is_hex64 "$_dr_sha" || die "Malformed SHA-256 digest in $REL_TAG SHA256SUMS: '$_dr_sha'"
   case "$_dr_name" in
@@ -1228,7 +1229,7 @@ download_release_asset() {
   else
     curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 --max-filesize 26214400 "$_dr_base/$_dr_name" -o "$_dr_dl/$_dr_name"
   fi
-  _dr_got=$(sha256_local "$_dr_dl/$_dr_name")
+  _dr_got=$(sha256_local "$_dr_dl/$_dr_name" | tr 'A-F' 'a-f')
   [ "$_dr_got" = "$_dr_sha" ] || die "SHA-256 mismatch for $_dr_name: got $_dr_got, expected $_dr_sha"
   EXPECTED_SHA="$_dr_sha"
   mv -f "$_dr_dl/SHA256SUMS" "$_dr_dir/SHA256SUMS"
@@ -1251,12 +1252,13 @@ if [ "$R_INIT" = "procd+apk" ]; then
       cand=$(awk -v p="$apk_pat" '$2 ~ p {print $1 " " $2; exit}' "$REL_DIR/SHA256SUMS")
       if [ -n "$cand" ]; then
         _c_sha="${cand%% *}"
+        _c_sha=$(printf '%s' "$_c_sha" | tr 'A-F' 'a-f')
         _c_name="${cand#* }"
         case "$_c_name" in
           ""|-*|*/*|*..*|*[!A-Za-z0-9._-]*) ;;
           *)
             if is_hex64 "$_c_sha" && [ -r "$REL_DIR/$_c_name" ]; then
-              _c_got=$(sha256_local "$REL_DIR/$_c_name")
+              _c_got=$(sha256_local "$REL_DIR/$_c_name" | tr 'A-F' 'a-f')
               if [ "$_c_got" = "$_c_sha" ]; then
                 ARTIFACT_PATH="$REL_DIR/$_c_name"
                 EXPECTED_SHA="$_c_sha"
@@ -1278,8 +1280,9 @@ else
     bin_name="keelscaled-${MUSL_TRIPLE}"
     if [ "$REL_TAG" != "latest" ] && [ -r "$REL_DIR/$bin_name" ] && [ -r "$REL_DIR/SHA256SUMS" ]; then
       want=$(awk -v f="$bin_name" '$2 == f {print $1; exit}' "$REL_DIR/SHA256SUMS")
+      want=$(printf '%s' "$want" | tr 'A-F' 'a-f')
       if is_hex64 "$want"; then
-        _b_got=$(sha256_local "$REL_DIR/$bin_name")
+        _b_got=$(sha256_local "$REL_DIR/$bin_name" | tr 'A-F' 'a-f')
         if [ "$_b_got" = "$want" ]; then
           ARTIFACT_PATH="$REL_DIR/$bin_name"
           EXPECTED_SHA="$want"
@@ -1459,7 +1462,7 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
-    if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
+    if /usr/local/bin/keel status --json 2>/dev/null | grep -q '\"backend_state\"[[:space:]]*:[[:space:]]*\"Running\"'; then
       SKIP_ROLLBACK=1
       echo \"keelscaled already Running; refusing APK activation\" >&2
       exit 42
@@ -1698,7 +1701,7 @@ else
       echo \"missing onboard rollback marker\" >&2
       exit 1
     fi
-    if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
+    if /usr/local/bin/keel status --json 2>/dev/null | grep -q '\"backend_state\"[[:space:]]*:[[:space:]]*\"Running\"'; then
       SKIP_ROLLBACK=1
       echo \"keelscaled already Running; refusing activation/restart\" >&2
       exit 42

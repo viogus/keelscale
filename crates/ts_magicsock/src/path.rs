@@ -1385,7 +1385,9 @@ impl PeerPaths {
             self.trust_until = None;
         }
         let rtt = self.note_pong(tx_id, from, now)?;
-        self.confirmed_by = Some(sender);
+        if will_confirm {
+            self.confirmed_by = Some(sender);
+        }
         Some(rtt)
     }
 

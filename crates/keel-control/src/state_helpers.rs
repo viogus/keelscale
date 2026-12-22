@@ -212,7 +212,7 @@ impl NodeRecord {
         let mut routes = self.static_approved_routes.clone();
         if let Some(extra) = manifest.raw.route_approvals.get(&self.id) {
             for r in extra {
-                if !routes.contains(r) {
+                if r.prefix_len() > 0 && !routes.contains(r) {
                     routes.push(*r);
                 }
             }
@@ -597,7 +597,14 @@ pub(crate) fn validate_bootstrap_key_usable(
                 && n.bootstrap_key_digest == Some(bk.digest)
                 && !n.expired
         });
-        let durably_used = allow_existing_id.is_none() && consumed.contains(&digest);
+        // A single-use key may only be presented again by the still-active node that originally
+        // consumed it (renewal/rotation).  Requiring both the digest match and an unexpired node
+        // closes the bypass where any existing/static node, or a resurrected expired node, could
+        // reuse a consumed key.
+        let allowed_consumer = allow_existing_id
+            .and_then(|id| nodes.get(&id))
+            .is_some_and(|n| n.bootstrap_key_digest == Some(bk.digest) && !n.expired);
+        let durably_used = consumed.contains(&digest) && !allowed_consumer;
         if already_used || durably_used {
             return Err("bootstrap auth key is single-use and already consumed");
         }

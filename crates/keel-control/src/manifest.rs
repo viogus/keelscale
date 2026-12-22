@@ -1019,10 +1019,13 @@ impl TailnetManifest {
                 ));
             }
             for r in routes {
-                if r.prefix_len() > 0 {
-                    validate_non_exit_route(*r, manifest.ipv4_pool, manifest.ipv6_pool)
-                        .map_err(|e| format!("route_approvals[{id}]: {e}"))?;
+                if r.prefix_len() == 0 {
+                    return Err(format!(
+                        "route_approvals[{id}]: exit-node (/0) approval is not permitted; use a node's approved_routes or auto_approve_routes"
+                    ));
                 }
+                validate_non_exit_route(*r, manifest.ipv4_pool, manifest.ipv6_pool)
+                    .map_err(|e| format!("route_approvals[{id}]: {e}"))?;
             }
         }
 

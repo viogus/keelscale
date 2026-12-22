@@ -1703,6 +1703,27 @@ mod tests {
         assert!(!update.from_cache);
     }
 
+    /// Generic per-field caps (here DNS `Resolvers` > 4096) are NOT cumulative map-response
+    /// budget overflows: the frame is rejected and the stream reconnects, preserving the last
+    /// known-good packet filter instead of latching a permanent fail-closed lockdown.
+    #[test]
+    fn state_update_from_frame_single_field_cap_reconnects_without_filter_lockdown() {
+        let mut resolvers = String::from('[');
+        for i in 0..4097 {
+            if i != 0 {
+                resolvers.push(',');
+            }
+            resolvers.push_str(r#"{"Addr":"1.1.1.1:53"}"#);
+        }
+        resolvers.push(']');
+        let map = format!(r#"{{"Seq":1,"DNSConfig":{{"Resolvers":{resolvers}}}}}"#);
+
+        assert!(
+            state_update_from_frame(map.as_bytes()).is_none(),
+            "an oversized single field must fail only this decode, not latch a filter lockdown"
+        );
+    }
+
     #[test]
     fn state_update_from_frame_fails_closed_on_empty_packet_filter_ruleset_budget() {
         let mut sets = String::from('{');

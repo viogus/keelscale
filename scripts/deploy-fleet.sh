@@ -1370,6 +1370,7 @@ deploy_one() {
         TMP_SW=\"\"
         cleanup_rb() { [ -z \"\$TMP_RB\" ] || rm -f \"\$TMP_RB\"; [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
         trap cleanup_rb EXIT
+        trap \"\" HUP INT TERM
         if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
           RESTORE_OK=1
           RB_DB_INCOMPLETE=0
@@ -1729,6 +1730,7 @@ deploy_one() {
       TMP_SW=\"\"
       cleanup_rb() { [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
       trap cleanup_rb EXIT
+      trap \"\" HUP INT TERM
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         RESTORE_OK=1
         HAVE_BIN=1
@@ -2011,10 +2013,10 @@ deploy_derp_one() {
     return 0
   fi
 
-  local derp_restart_cmd
+  local derp_restart_cmd derp_stop_cmd
   case "$init_sys" in
-    systemd) derp_restart_cmd="systemctl restart $service" ;;
-    openrc)  derp_restart_cmd="rc-service $service restart" ;;
+    systemd) derp_restart_cmd="systemctl restart $service" ; derp_stop_cmd="systemctl stop $service" ;;
+    openrc)  derp_restart_cmd="rc-service $service restart" ; derp_stop_cmd="rc-service $service stop" ;;
   esac
 
   printf '  [%-7s] %-7s: UPDATING keel-derper (%s -> %s, %s/%s)...\n' "derp" "$host" "$r_short" "$want_short" "$init_sys" "$service"
@@ -2074,6 +2076,9 @@ deploy_derp_one() {
     mkdir -m 0700 \"\$RB\"
     if [ -f /usr/local/bin/keel-derper ] && [ ! -L /usr/local/bin/keel-derper ]; then
       ln -f /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev 2>/dev/null || cp -fp /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev
+      [ -f /usr/local/bin/keel-derper.prev ] || { echo "DERP_BACKUP_FAILED" >&2; exit 1; }
+    else
+      : > "\$RB/bin.absent"
     fi
     TMP_BIN=\$(mktemp /usr/local/bin/.keel-derper.tmp.XXXXXX)
     cp -f /var/run/keel-derper-deploy/keel-derper.new \"\$TMP_BIN\"
@@ -2162,18 +2167,26 @@ deploy_derp_one() {
     local derp_rb_rc=0
     run_node_root_cmd "$host" "$use_sudo" "
       RB=/var/run/keel-derper-rollback
+      trap \"\" HUP INT TERM
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         rc=0
-        if [ -f /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper ] && [ ! -d /usr/local/bin/keel-derper ]; then
+        NO_PREV_BIN=0
+        if [ -f \"\$RB/bin.absent\" ] && [ ! -L \"\$RB/bin.absent\" ]; then
+          NO_PREV_BIN=1
+          $derp_stop_cmd 2>/dev/null || true
+          rm -f /usr/local/bin/keel-derper || { echo \"DERP_ROLLBACK_REMOVE_FAILED\" >&2; rc=1; }
+        elif [ -f /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper ] && [ ! -d /usr/local/bin/keel-derper ]; then
           mv -f /usr/local/bin/keel-derper.prev /usr/local/bin/keel-derper || { echo \"DERP_ROLLBACK_RESTORE_FAILED\" >&2; rc=1; }
         else
           echo \"DERP_ROLLBACK_MISSING_PREV\" >&2
           rc=1
         fi
-        if [ \"\$rc\" = \"0\" ]; then
+        if [ \"\$rc\" = \"0\" ] && [ \"\$NO_PREV_BIN\" = \"0\" ]; then
           $derp_restart_cmd || { echo \"DERP_ROLLBACK_RESTART_FAILED\" >&2; rc=1; }
         fi
-        if [ \"\$rc\" = \"0\" ]; then
+        if [ \"\$rc\" = \"0\" ] && [ \"\$NO_PREV_BIN\" = \"1\" ]; then
+          :
+        elif [ \"\$rc\" = \"0\" ]; then
           rb_ok=0
           rb_i=0
           while [ \"\$rb_i\" -lt 20 ]; do

@@ -53,13 +53,22 @@ fn lock_manifest(path: &Path) -> Result<ManifestLock, String> {
         .to_os_string();
     name.push(".lock");
     let lock_path = abs.with_file_name(name);
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
         .open(&lock_path)
         .map_err(|e| format!("open manifest lock {}: {e}", lock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod manifest lock {}: {e}", lock_path.display()))?;
+    }
     file.lock()
         .map_err(|e| format!("lock manifest {}: {e}", lock_path.display()))?;
     Ok(ManifestLock { _file: file })
@@ -86,6 +95,21 @@ fn load_manifest_raw_stamped(path: &Path) -> Result<(TailnetManifest, FileStamp)
 
 fn load_manifest_raw(path: &Path) -> Result<TailnetManifest, String> {
     load_manifest_raw_stamped(path).map(|(manifest, _)| manifest)
+}
+
+fn load_manifest_validated_stamped(path: &Path) -> Result<(ValidatedManifest, FileStamp), String> {
+    let stamp = read_stamp(path, "tailnet manifest").map_err(|e| e.to_string())?;
+    let bytes = read_regular_limited(path, stamp, MAX_MANIFEST_BYTES, "tailnet manifest")
+        .map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        format!(
+            "tailnet manifest {} is not valid UTF-8: {e}",
+            path.display()
+        )
+    })?;
+    let mut validated = TailnetManifest::parse_and_validate(text)?;
+    validated.raw.users = std::mem::take(&mut validated.users);
+    Ok((validated, stamp))
 }
 
 fn save_manifest(path: &Path, manifest: &TailnetManifest) -> Result<(), String> {
@@ -583,44 +607,54 @@ pub fn execute_nodes_list(
     Ok(out)
 }
 
-pub fn execute_nodes_delete(manifest_path: &Path, ids: &[i64]) -> Result<String, String> {
+pub fn execute_nodes_delete(
+    manifest_path: &Path,
+    ids: &[i64],
+    state_file: Option<&Path>,
+    noise_key: &Path,
+) -> Result<String, String> {
     if ids.is_empty() {
         return Err("at least one node id is required".to_string());
     }
+    if ids.iter().any(|id| !(1..=MAX_SAFE_ENTITY_ID).contains(id)) {
+        return Err("node id out of range".to_string());
+    }
     let _lock = lock_manifest(manifest_path)?;
-    let (mut manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
-    let mut removed_static = Vec::new();
-    let mut kept = Vec::new();
-    for node in manifest.nodes.drain(..) {
-        let resolved_id = node.id;
-        if let Some(id) = resolved_id
-            && ids.contains(&id)
-        {
-            removed_static.push(id);
+    let (validated, stamp) = load_manifest_validated_stamped(manifest_path)?;
+    let state = load_optional_state(state_file, noise_key)?;
+    let mut manifest = validated.raw.clone();
+    let static_ids: std::collections::HashMap<i64, ts_keys::NodePublicKey> =
+        validated.nodes.iter().map(|n| (n.id, n.node_key)).collect();
+    let dynamic_ids: std::collections::HashSet<i64> = state
+        .as_ref()
+        .map(|st| st.dynamic_nodes.iter().map(|n| n.id).collect())
+        .unwrap_or_default();
+    let mut removed_keys = std::collections::HashSet::new();
+    for &id in ids {
+        if manifest.revoked_node_ids.contains(&id) {
             continue;
         }
-        kept.push(node);
+        if let Some(node_key) = static_ids.get(&id) {
+            removed_keys.insert(*node_key);
+        } else if dynamic_ids.contains(&id) {
+            // Persisted dynamic node id; revoking it also removes it on next load/reload.
+        } else {
+            return Err(format!("unknown node id {id}"));
+        }
     }
-    // Resolve validation ids for static nodes without explicit `id` so deleting them is possible
-    // only by their resolved id; load validated after tentative removal.
-    manifest.nodes = kept;
+    manifest
+        .nodes
+        .retain(|node| !removed_keys.contains(&node.node_key));
     manifest.revoked_node_ids.extend(ids.iter().copied());
-    // Remove approvals for deleted ids.
     for id in ids {
         manifest.route_approvals.remove(id);
     }
-    // If an id belonged to a static node without explicit id, restore nodes lists? Validation below
-    // catches both-declared/revoked; tell operator to use explicit ids for unnamed nodes.
-    let validated = TailnetManifest::parse_and_validate(
-        &serde_json::to_string(&manifest).map_err(|e| format!("serialize manifest: {e}"))?,
-    )?;
-    // Ensure every requested id was actually known (static explicit or dynamic state-independent
-    // revoked ids are allowed only if they map to a static manifest node or persisted dynamic id;
-    // static detection here covers explicit ids and validation above rejects overlap).
-    if removed_static.is_empty() {
-        // Allowed for dynamic nodes persisted in state; revoke anyway.
-    }
-    save_manifest_checked(manifest_path, &validated.raw, stamp)?;
+    let rendered = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("serialize manifest: {e}"))?
+        + "\n";
+    TailnetManifest::parse_and_validate(&rendered)
+        .map_err(|e| format!("refusing to write invalid manifest: {e}"))?;
+    save_manifest_checked(manifest_path, &manifest, stamp)?;
     Ok(format!(
         "revoked node id(s): {}\n",
         ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
@@ -631,24 +665,54 @@ pub fn execute_nodes_approve_routes(
     manifest_path: &Path,
     node_id: i64,
     routes: &[String],
+    state_file: Option<&Path>,
+    noise_key: &Path,
 ) -> Result<String, String> {
     if !(1..=MAX_SAFE_ENTITY_ID).contains(&node_id) {
         return Err(format!("invalid node id {node_id}"));
+    }
+    if routes.is_empty() {
+        return Err("at least one route is required".to_string());
     }
     if routes.len() > 4096 {
         return Err("too many routes".to_string());
     }
     let _lock = lock_manifest(manifest_path)?;
-    let (mut manifest, stamp) = load_manifest_raw_stamped(manifest_path)?;
-    let mut parsed = Vec::new();
+    let (validated, stamp) = load_manifest_validated_stamped(manifest_path)?;
+    let state = load_optional_state(state_file, noise_key)?;
+    if validated.raw.revoked_node_ids.contains(&node_id) {
+        return Err(format!("node id {node_id} is revoked"));
+    }
+    let static_exists = validated.nodes.iter().any(|n| n.id == node_id);
+    let dynamic_exists = state
+        .as_ref()
+        .is_some_and(|st| st.dynamic_nodes.iter().any(|n| n.id == node_id));
+    if !static_exists && !dynamic_exists {
+        return Err(format!("unknown node id {node_id}"));
+    }
+    let mut parsed = validated
+        .raw
+        .route_approvals
+        .get(&node_id)
+        .cloned()
+        .unwrap_or_default();
     for raw in routes {
         let net: IpNet = raw
             .parse()
             .map_err(|e| format!("invalid route '{raw}': {e}"))?;
+        if net.prefix_len() == 0 {
+            return Err(format!(
+                "invalid route '{raw}': exit-node (/0) approval is not permitted"
+            ));
+        }
         if !parsed.contains(&net) {
             parsed.push(net);
         }
     }
+    if parsed.len() > 4096 {
+        return Err("too many routes".to_string());
+    }
+    let mut manifest = validated.raw;
     manifest.route_approvals.insert(node_id, parsed.clone());
     save_manifest_checked(manifest_path, &manifest, stamp)?;
     Ok(format!(
@@ -1028,13 +1092,110 @@ mod tests {
     #[test]
     fn approve_routes_and_revoke_track_in_manifest() {
         let (dir, path) = temp_manifest("routes");
-        execute_nodes_approve_routes(&path, 7, &["10.20.0.0/16".to_string()]).unwrap();
+        let noise_key = dir.join("control-noise.key");
+        let mut manifest = load_manifest_raw(&path).unwrap();
+        manifest.nodes.push(crate::manifest::ManifestNode {
+            id: Some(7),
+            name: "node7".to_string(),
+            node_key: ts_keys::NodePublicKey::from([0x11u8; 32]),
+            machine_key: None,
+            allow_tofu: None,
+            ipv4: "100.64.0.7".parse().unwrap(),
+            ipv6: None,
+            tags: Vec::new(),
+            approved_routes: Vec::new(),
+            user: None,
+        });
+        save_manifest(&path, &manifest).unwrap();
+        execute_nodes_approve_routes(&path, 7, &["10.20.0.0/16".to_string()], None, &noise_key)
+            .unwrap();
         let manifest = load_manifest_raw(&path).unwrap();
         assert_eq!(manifest.route_approvals.get(&7).unwrap().len(), 1);
-        execute_nodes_delete(&path, &[7]).unwrap();
+        execute_nodes_delete(&path, &[7], None, &noise_key).unwrap();
         let manifest = load_manifest_raw(&path).unwrap();
         assert!(manifest.revoked_node_ids.contains(&7));
         assert!(!manifest.route_approvals.contains_key(&7));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn approve_routes_rejects_exit_routes_unknown_ids_and_merges() {
+        let (dir, path) = temp_manifest("routes_validate");
+        let noise_key = dir.join("control-noise.key");
+        let mut manifest = load_manifest_raw(&path).unwrap();
+        manifest.nodes.push(crate::manifest::ManifestNode {
+            id: Some(7),
+            name: "node7".to_string(),
+            node_key: ts_keys::NodePublicKey::from([0x11u8; 32]),
+            machine_key: None,
+            allow_tofu: None,
+            ipv4: "100.64.0.7".parse().unwrap(),
+            ipv6: None,
+            tags: Vec::new(),
+            approved_routes: Vec::new(),
+            user: None,
+        });
+        save_manifest(&path, &manifest).unwrap();
+
+        let err =
+            execute_nodes_approve_routes(&path, 7, &["0.0.0.0/0".to_string()], None, &noise_key)
+                .unwrap_err();
+        assert!(err.contains("exit-node"), "unexpected error: {err}");
+        let err = execute_nodes_approve_routes(&path, 7, &["::/0".to_string()], None, &noise_key)
+            .unwrap_err();
+        assert!(err.contains("exit-node"), "unexpected error: {err}");
+        let err = execute_nodes_approve_routes(
+            &path,
+            99,
+            &["10.20.0.0/16".to_string()],
+            None,
+            &noise_key,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown node id"), "unexpected error: {err}");
+
+        execute_nodes_approve_routes(&path, 7, &["10.20.0.0/16".to_string()], None, &noise_key)
+            .unwrap();
+        execute_nodes_approve_routes(&path, 7, &["10.30.0.0/16".to_string()], None, &noise_key)
+            .unwrap();
+        let manifest = load_manifest_raw(&path).unwrap();
+        let routes = manifest.route_approvals.get(&7).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert!(routes.contains(&"10.20.0.0/16".parse().unwrap()));
+        assert!(routes.contains(&"10.30.0.0/16".parse().unwrap()));
+
+        let err = execute_nodes_delete(&path, &[99], None, &noise_key).unwrap_err();
+        assert!(err.contains("unknown node id"), "unexpected error: {err}");
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn delete_implicit_static_node_does_not_renumber_it() {
+        let (dir, path) = temp_manifest("delete_implicit");
+        let noise_key = dir.join("control-noise.key");
+        let mut manifest = load_manifest_raw(&path).unwrap();
+        manifest.nodes.push(crate::manifest::ManifestNode {
+            id: None,
+            name: "unnamed".to_string(),
+            node_key: ts_keys::NodePublicKey::from([0x12u8; 32]),
+            machine_key: None,
+            allow_tofu: None,
+            ipv4: "100.64.0.8".parse().unwrap(),
+            ipv6: None,
+            tags: Vec::new(),
+            approved_routes: Vec::new(),
+            user: None,
+        });
+        save_manifest(&path, &manifest).unwrap();
+        let validated =
+            TailnetManifest::parse_and_validate(&fs::read_to_string(&path).unwrap()).unwrap();
+        let implicit_id = validated.nodes[0].id;
+        assert_eq!(implicit_id, 1);
+        execute_nodes_delete(&path, &[implicit_id], None, &noise_key).unwrap();
+        let after =
+            TailnetManifest::parse_and_validate(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after.nodes.is_empty());
+        assert!(after.raw.revoked_node_ids.contains(&implicit_id));
         drop(fs::remove_dir_all(&dir));
     }
 }

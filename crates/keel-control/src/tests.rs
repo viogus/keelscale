@@ -2700,3 +2700,208 @@ fn post_b9dc61e_isolated_ephemeral_churn_and_self_expiry_bk_quota() {
             .contains_key(&bk_digest)
     );
 }
+
+#[test]
+fn single_use_preauth_key_rejects_distinct_node_via_memory_and_persisted_state() {
+    let tmp = TempControlDir::new("single-use-preauth");
+    let state_path = tmp.path().join("control-state.json");
+    let secret = "kctl-single-use-preauth-secret";
+    let manifest_json = format!(
+        r#"{{
+  "domain": "single.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:edge": ["ops@example.com"]}},
+  "bootstrap_keys": [{{
+    "key_sha256": "{}",
+    "tags": ["tag:edge"],
+    "ephemeral": false,
+    "reusable": false
+  }}],
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        sha256_hex(secret)
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_json).unwrap();
+    let state = super::state::ControlState::new_with_state_file(
+        manifest.clone(),
+        None,
+        Some(state_path.clone()),
+    )
+    .unwrap();
+    let node_a = NodeState::generate();
+    let req = |node: &NodeState| super::wire::WireRegisterRequest {
+        node_key: Some(node.node_keys.public),
+        auth: Some(super::wire::WireRegisterAuth {
+            auth_key: secret.to_string(),
+        }),
+        ..Default::default()
+    };
+    let (resp_a, created_a) = state.handle_register(node_a.machine_keys.public, req(&node_a));
+    assert!(created_a && resp_a.machine_authorized, "{resp_a:?}");
+
+    // A distinct node must be rejected by the in-memory consumed digest set.
+    let node_b = NodeState::generate();
+    let (resp_b, created_b) = state.handle_register(node_b.machine_keys.public, req(&node_b));
+    assert!(!resp_b.machine_authorized, "{resp_b:?}");
+    assert!(!created_b);
+
+    // The consumed digest is also durable: after restart the key stays single-use.
+    let restarted =
+        super::state::ControlState::new_with_state_file(manifest, None, Some(state_path)).unwrap();
+    let (resp_after_restart, created_after_restart) =
+        restarted.handle_register(node_b.machine_keys.public, req(&node_b));
+    assert!(
+        !resp_after_restart.machine_authorized,
+        "{resp_after_restart:?}"
+    );
+    assert!(!created_after_restart);
+
+    // Expiring the original consumer must not resurrect the single-use key for another node.
+    drop(restarted.handle_register(
+        node_a.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(node_a.node_keys.public),
+            expiry: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+            ..Default::default()
+        },
+    ));
+    let (resp_expired_other, _) =
+        restarted.handle_register(node_b.machine_keys.public, req(&node_b));
+    assert!(
+        !resp_expired_other.machine_authorized,
+        "{resp_expired_other:?}"
+    );
+    let (resp_expired_self, _) =
+        restarted.handle_register(node_a.machine_keys.public, req(&node_a));
+    assert!(
+        !resp_expired_self.machine_authorized,
+        "{resp_expired_self:?}"
+    );
+
+    // Without a state file, the in-memory consumed digest must still enforce single-use.
+    let manifest_none = TailnetManifest::parse_and_validate(&manifest_json).unwrap();
+    let state_none =
+        super::state::ControlState::new_with_state_file(manifest_none, None, None).unwrap();
+    let node_c = NodeState::generate();
+    let (resp_c, created_c) = state_none.handle_register(node_c.machine_keys.public, req(&node_c));
+    assert!(created_c && resp_c.machine_authorized, "{resp_c:?}");
+    let node_d = NodeState::generate();
+    let (resp_d, created_d) = state_none.handle_register(node_d.machine_keys.public, req(&node_d));
+    assert!(!resp_d.machine_authorized, "{resp_d:?}");
+    assert!(!created_d);
+}
+
+#[test]
+fn route_approvals_are_remapped_when_reload_reallocates_dynamic_node_id() {
+    let tmp = TempControlDir::new("route-approval-remap");
+    let state_path = tmp.path().join("state.json");
+    let secret = "kctl-route-approval-remap-secret";
+    let sha = sha256_hex(secret);
+    let static_a = NodeState::generate();
+    let static_c = NodeState::generate();
+    let dynamic_b = NodeState::generate();
+    let key_str = |node: &NodeState| node.node_keys.public.to_string();
+    let mk_str = |node: &NodeState| node.machine_keys.public.to_string();
+    let manifest_one = format!(
+        r#"{{
+  "domain": "remap.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:edge": ["ops@example.com"]}},
+  "nodes": [
+    {{"id": 1, "name": "static-a", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:edge"]}}
+  ],
+  "bootstrap_keys": [{{"key_sha256": "{}", "tags": ["tag:edge"], "ephemeral": false, "reusable": true}}],
+  "route_approvals": {{"2": ["10.20.0.0/16"]}},
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        key_str(&static_a),
+        mk_str(&static_a),
+        sha
+    );
+    let validated_one = TailnetManifest::parse_and_validate(&manifest_one).unwrap();
+    let state =
+        super::state::ControlState::new_with_state_file(validated_one, None, Some(state_path))
+            .unwrap();
+    let (reg, _) = state.handle_register(
+        dynamic_b.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(dynamic_b.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(reg.machine_authorized, "{reg:?}");
+    {
+        let mut inner = state.lock_inner();
+        let manifest = inner.manifest.clone();
+        let (id, rec) = inner
+            .nodes
+            .iter_mut()
+            .find(|(_, rec)| !rec.is_static && rec.node_key == dynamic_b.node_keys.public)
+            .expect("dynamic node");
+        assert_eq!(*id, 2);
+        rec.advertised_routes = vec!["10.20.0.0/16".parse().unwrap()];
+        assert!(
+            rec.candidate_approved_routes(&manifest)
+                .contains(&"10.20.0.0/16".parse().unwrap()),
+            "initial route approval must apply to dynamic node 2"
+        );
+    }
+
+    // Add a static node taking ID 2; the dynamic node is reallocated to ID 3 and its approval
+    // must follow the node rather than staying bound to the numeric ID.
+    let manifest_two = format!(
+        r#"{{
+  "domain": "remap.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:edge": ["ops@example.com"]}},
+  "nodes": [
+    {{"id": 1, "name": "static-a", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:edge"]}},
+    {{"id": 2, "name": "static-c", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.9", "tags": ["tag:edge"]}}
+  ],
+  "bootstrap_keys": [{{"key_sha256": "{}", "tags": ["tag:edge"], "ephemeral": false, "reusable": true}}],
+  "route_approvals": {{"2": ["10.20.0.0/16"]}},
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        key_str(&static_a),
+        mk_str(&static_a),
+        key_str(&static_c),
+        mk_str(&static_c),
+        sha
+    );
+    let validated_two = TailnetManifest::parse_and_validate(&manifest_two).unwrap();
+    state
+        .reload_manifest(validated_two)
+        .expect("reload manifest");
+    let mut inner = state.lock_inner();
+    let manifest = inner.manifest.clone();
+    assert!(!manifest.raw.route_approvals.contains_key(&2));
+    assert_eq!(
+        manifest
+            .raw
+            .route_approvals
+            .get(&3)
+            .unwrap_or_else(|| panic!(
+                "approvals={:?} nodes={:?}",
+                manifest.raw.route_approvals,
+                inner.nodes.keys().collect::<Vec<_>>()
+            )),
+        &vec!["10.20.0.0/16".parse().unwrap()]
+    );
+    let (id, rec) = inner
+        .nodes
+        .iter_mut()
+        .find(|(_, rec)| !rec.is_static && rec.node_key == dynamic_b.node_keys.public)
+        .expect("dynamic node after reload");
+    assert_eq!(*id, 3);
+    assert!(
+        rec.candidate_approved_routes(&manifest)
+            .contains(&"10.20.0.0/16".parse().unwrap()),
+        "remapped route approval must apply to reallocated dynamic node 3"
+    );
+}

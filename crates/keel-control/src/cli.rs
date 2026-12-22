@@ -239,11 +239,15 @@ pub enum ControlCommand {
     NodesDelete {
         manifest: PathBuf,
         ids: Vec<i64>,
+        state_file: Option<PathBuf>,
+        noise_key: PathBuf,
     },
     NodesApproveRoutes {
         manifest: PathBuf,
         id: i64,
         routes: Vec<String>,
+        state_file: Option<PathBuf>,
+        noise_key: PathBuf,
     },
     PolicySet {
         manifest: PathBuf,
@@ -838,7 +842,12 @@ fn parse_nodes_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
             if ids.is_empty() {
                 ids.extend(identifier);
             }
-            Ok(ControlCommand::NodesDelete { manifest, ids })
+            Ok(ControlCommand::NodesDelete {
+                manifest,
+                ids,
+                state_file,
+                noise_key,
+            })
         }
         "approve-routes" => {
             let Some(id) = identifier else {
@@ -850,6 +859,8 @@ fn parse_nodes_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                 manifest,
                 id,
                 routes,
+                state_file,
+                noise_key,
             })
         }
         other => Err(CliParseError::invalid(format!(

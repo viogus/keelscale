@@ -281,14 +281,25 @@ fn main() {
                     noise_key,
                     json,
                 } => execute_nodes_list(&manifest, state_file.as_deref(), &noise_key, json),
-                ControlCommand::NodesDelete { manifest, ids } => {
-                    execute_nodes_delete(&manifest, &ids)
-                }
+                ControlCommand::NodesDelete {
+                    manifest,
+                    ids,
+                    state_file,
+                    noise_key,
+                } => execute_nodes_delete(&manifest, &ids, state_file.as_deref(), &noise_key),
                 ControlCommand::NodesApproveRoutes {
                     manifest,
                     id,
                     routes,
-                } => execute_nodes_approve_routes(&manifest, id, &routes),
+                    state_file,
+                    noise_key,
+                } => execute_nodes_approve_routes(
+                    &manifest,
+                    id,
+                    &routes,
+                    state_file.as_deref(),
+                    &noise_key,
+                ),
                 ControlCommand::PolicySet { manifest, policy } => {
                     execute_policy_set(&manifest, &policy)
                 }

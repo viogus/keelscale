@@ -165,7 +165,7 @@ impl ControlState {
         loaded_state: Option<PersistedControlState>,
     ) -> Result<Arc<Self>, String> {
         let now = Utc::now();
-        let manifest_arc = Arc::new(manifest);
+        let mut manifest_arc = Arc::new(manifest);
         let mut nodes = BTreeMap::new();
         let mut key_to_id = HashMap::new();
         let mut used_v4 = HashSet::new();
@@ -228,7 +228,7 @@ impl ControlState {
         }
 
         if let Some(ref ps) = loaded_state {
-            restore_persisted_dynamic_nodes(
+            let approval_remap = restore_persisted_dynamic_nodes(
                 ps,
                 &manifest_arc,
                 &mut nodes,
@@ -239,6 +239,33 @@ impl ControlState {
                 MAX_DYNAMIC_NODES,
                 DEFAULT_NODE_CAP,
             );
+            let old_approvals = manifest_arc.raw.route_approvals.clone();
+            if !old_approvals.is_empty() {
+                let mut remapped = BTreeMap::new();
+                for (&old_id, routes) in &old_approvals {
+                    let target = approval_remap
+                        .get(&old_id)
+                        .copied()
+                        .or_else(|| nodes.contains_key(&old_id).then_some(old_id));
+                    let Some(target) = target else {
+                        continue;
+                    };
+                    if !nodes.contains_key(&target) {
+                        continue;
+                    }
+                    let entry: &mut Vec<ipnet::IpNet> = remapped.entry(target).or_default();
+                    for r in routes {
+                        if !entry.contains(r) {
+                            entry.push(*r);
+                        }
+                    }
+                }
+                if remapped != old_approvals {
+                    let mut updated = (*manifest_arc).clone();
+                    updated.raw.route_approvals = remapped;
+                    manifest_arc = Arc::new(updated);
+                }
+            }
         }
 
         let mut inner = InnerState {
@@ -352,6 +379,16 @@ impl ControlState {
         delete_id: Option<i64>,
         consumed_digest: Option<&str>,
     ) -> Result<MutexGuard<'a, InnerState>, String> {
+        // Record the consumed digest before releasing the lock so concurrent/re-entrant
+        // registration paths cannot observe the pre-consumption state during the fsync window.
+        // Roll back this insertion if persistence fails.
+        let mut newly_inserted_digest = None;
+        if let Some(digest) = consumed_digest {
+            let digest = digest.to_string();
+            if guard.consumed_bootstrap_digests.insert(digest.clone()) {
+                newly_inserted_digest = Some(digest);
+            }
+        }
         let mut snap = build_persisted_state_with_override(&guard, cand, delete_id);
         if let Some(digest) = consumed_digest {
             snap.consumed_bootstrap_digests.insert(digest.to_string());
@@ -375,6 +412,9 @@ impl ControlState {
             let mut notify_auth_keys = false;
             if let Some(id) = existing_id {
                 let mut rb = self.lock_inner();
+                if let Some(digest) = newly_inserted_digest.as_deref() {
+                    rb.consumed_bootstrap_digests.remove(digest);
+                }
                 let mut purge_key = None;
                 if let Some(r) = rb.nodes.get_mut(&id) {
                     r.persist_in_flight = false;
@@ -390,16 +430,18 @@ impl ControlState {
                     bump_revision(&mut rb, &self.rev_tx);
                     notify_auth_keys = true;
                 }
+            } else {
+                let mut rb = self.lock_inner();
+                if let Some(digest) = newly_inserted_digest.as_deref() {
+                    rb.consumed_bootstrap_digests.remove(digest);
+                }
             }
             if notify_auth_keys {
                 self.auth_keys_notify.notify_one();
             }
             return Err(err);
         }
-        let mut guard = self.lock_inner();
-        if let Some(digest) = consumed_digest {
-            guard.consumed_bootstrap_digests.insert(digest.to_string());
-        }
+        let guard = self.lock_inner();
         Ok(guard)
     }
     fn best_effort_restore_persisted_state(&self, guard: MutexGuard<'_, InnerState>) {
@@ -1014,6 +1056,9 @@ impl ControlState {
                     had_approved_routes,
                     None,
                 );
+                if let Some(digest) = consumed_digest.as_deref() {
+                    guard.consumed_bootstrap_digests.insert(digest.to_string());
+                }
                 drop(guard);
                 if !was_expired {
                     self.auth_keys_notify.notify_one();
@@ -1529,6 +1574,9 @@ impl ControlState {
                 had_approved_routes,
                 extra_evict_info,
             );
+            if let Some(digest) = consumed_digest.as_deref() {
+                guard.consumed_bootstrap_digests.insert(digest.to_string());
+            }
             drop(guard);
             self.auth_keys_notify.notify_one();
             return (
@@ -1757,6 +1805,9 @@ impl ControlState {
         guard.key_to_id.insert(node_key, new_id);
         guard.nodes.insert(new_id, rec);
         recompute_and_bump_isolated(&mut guard, &self.rev_tx, new_id, false, extra_evict_info);
+        if let Some(digest) = consumed_digest.as_deref() {
+            guard.consumed_bootstrap_digests.insert(digest.to_string());
+        }
         drop(guard);
         self.auth_keys_notify.notify_one();
         (

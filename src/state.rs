@@ -1318,7 +1318,15 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
             ));
         }
         // Tighten permissions via the opened fd (`fchmod`) to avoid path-based TOCTOU races.
-        drop(file.set_permissions(fs::Permissions::from_mode(0o600)));
+        // Group/world read bits are tolerated at open above only because this tightening is
+        // mandatory; a failure must reject the state file rather than continue with lax modes.
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "failed to tighten state file {} to 0600: {e}",
+                    path.display()
+                )
+            })?;
         file
     };
     #[cfg(not(unix))]

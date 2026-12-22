@@ -37,7 +37,7 @@ impl ControlState {
         }
         let _tx = self.lock_write();
         let now = Utc::now();
-        let next_arc = Arc::new(next);
+        let mut next_arc = Arc::new(next);
         let mut guard = self.lock_inner();
         self.reload_in_flight.store(true, Ordering::Release);
         let _reload_guard = ReloadFlagGuard(&self.reload_in_flight);
@@ -71,9 +71,11 @@ impl ControlState {
                 .map(|bk| (bk.digest, bk))
                 .collect();
 
+        let old_approvals = guard.manifest.raw.route_approvals.clone();
         let mut new_nodes = BTreeMap::new();
         let mut new_key_to_id = HashMap::new();
         let mut id_remap: HashMap<i64, i64> = HashMap::new();
+        let mut approval_remap: HashMap<i64, i64> = HashMap::new();
         let mut used_v4 = HashSet::new();
         let mut used_v6 = HashSet::new();
         let mut used_names = HashSet::new();
@@ -102,11 +104,13 @@ impl ControlState {
                 .or_else(|| prev.and_then(|p| p.bound_machine_key));
             let machine_key_preserved =
                 prev.is_some_and(|p| p.effective_machine_key() == next_bound_mk);
-            if let Some(p) = prev
-                && machine_key_preserved
-                && p.id == sn.id
-            {
-                id_remap.insert(p.id, sn.id);
+            if let Some(p) = prev {
+                if p.id == sn.id {
+                    approval_remap.insert(p.id, sn.id);
+                }
+                if machine_key_preserved && p.id == sn.id {
+                    id_remap.insert(p.id, sn.id);
+                }
             }
             let kept_disco = prev
                 .filter(|_| machine_key_preserved)
@@ -251,9 +255,11 @@ impl ControlState {
                     // so it re-onboards cleanly on reconnect without leaking its IP.
                     continue;
                 }
+                approval_remap.insert(prev_id, dyn_rec.id);
             } else {
                 next_id = next_id.max(dyn_rec.id.saturating_add(1));
                 id_remap.insert(prev_id, dyn_rec.id);
+                approval_remap.insert(prev_id, dyn_rec.id);
             }
             // Reserve node/disco cofactors only after confirming this dynamic node is retained
             // (so a displaced ephemeral node that hits `continue` above never blocks a successor).
@@ -298,6 +304,38 @@ impl ControlState {
             new_key_to_id.insert(dyn_rec.node_key, dyn_rec.id);
             new_nodes.insert(dyn_rec.id, dyn_rec);
             kept_dynamic += 1;
+        }
+
+        // Route approvals are keyed by numeric node ID.  Re-key them across any ID reassignment
+        // and drop approvals for removed/unmapped nodes so a stale approval can never bind to a
+        // different node that happened to reuse an old ID.
+        let mut remapped_approvals = BTreeMap::new();
+        for (&id, routes) in &next_arc.raw.route_approvals {
+            let target = if old_approvals.contains_key(&id) {
+                let Some(&target) = approval_remap.get(&id) else {
+                    continue;
+                };
+                target
+            } else {
+                id
+            };
+            if !new_nodes.contains_key(&target) {
+                continue;
+            }
+            let entry: &mut Vec<ipnet::IpNet> = remapped_approvals.entry(target).or_default();
+            for r in routes {
+                if !entry.contains(r) {
+                    entry.push(*r);
+                }
+            }
+        }
+        let active_bk_digests: HashSet<[u8; 32]> =
+            next_arc.bootstrap_keys.iter().map(|bk| bk.digest).collect();
+        drop(active_bk_by_digest);
+        if remapped_approvals != next_arc.raw.route_approvals {
+            let mut updated = (*next_arc).clone();
+            updated.raw.route_approvals = remapped_approvals;
+            next_arc = Arc::new(updated);
         }
 
         let mut candidate_policy = {
@@ -407,10 +445,10 @@ impl ControlState {
             .retain(|nid, _| id_remap.get(nid).copied() == Some(*nid));
         guard
             .register_bk_buckets
-            .retain(|d, _| active_bk_by_digest.contains_key(d));
+            .retain(|d, _| active_bk_digests.contains(d));
         guard
             .durable_bk_buckets
-            .retain(|d, _| active_bk_by_digest.contains_key(d));
+            .retain(|d, _| active_bk_digests.contains(d));
 
         guard.manifest = next_arc;
         guard.nodes = new_nodes;

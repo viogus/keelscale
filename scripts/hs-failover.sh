@@ -247,6 +247,49 @@ require_fleet_env() {
   done
 }
 
+FAILOVER_LOCK_DIR="${HS_FAILOVER_LOCK_DIR:-/tmp/keelscale-hs-failover.lock}"
+FAILOVER_LOCK_HELD=0
+
+acquire_failover_lock() {
+  local pid attempts=0
+  while [ "$attempts" -lt 2 ]; do
+    if mkdir -m 0700 "$FAILOVER_LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$FAILOVER_LOCK_DIR/pid"
+      FAILOVER_LOCK_HELD=1
+      return 0
+    fi
+    if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
+      pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
+      case "$pid" in
+        ''|*[!0-9]*) ;;
+        *)
+          if kill -0 "$pid" 2>/dev/null; then
+            die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
+          fi
+          ;;
+      esac
+    elif [ -d "$FAILOVER_LOCK_DIR" ] && [ ! -L "$FAILOVER_LOCK_DIR" ]; then
+      # The winner just created the directory and is writing its pid; give it a moment
+      # before treating a pid-less lock directory as stale.
+      sleep 0.5
+      if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
+        pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
+        case "$pid" in
+          ''|*[!0-9]*) ;;
+          *)
+            if kill -0 "$pid" 2>/dev/null; then
+              die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
+            fi
+            ;;
+        esac
+      fi
+    fi
+    rm -rf "$FAILOVER_LOCK_DIR" 2>/dev/null || true
+    attempts=$((attempts + 1))
+  done
+  die "Another hs-failover operation holds the lock: $FAILOVER_LOCK_DIR"
+}
+
 cleanup_failover() {
   local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
   local fo_paused="$FAILOVER_PAUSED_PRIMARY" fo_target="$FAILOVER_PROMOTED_TARGET" fo_other="$FAILOVER_OTHER_STANDBY" fo_restart="$FAILOVER_RESTART_PRIMARY"
@@ -319,6 +362,10 @@ cleanup_failover() {
       run_root "$fo_restart" 'rc-service headscale start' 2>/dev/null \
         || warn "failed to restart headscale on $fo_restart"
     fi
+  fi
+  if [ "$FAILOVER_LOCK_HELD" = "1" ]; then
+    rm -rf "$FAILOVER_LOCK_DIR" 2>/dev/null || true
+    FAILOVER_LOCK_HELD=0
   fi
 }
 trap cleanup_failover EXIT
@@ -449,6 +496,12 @@ if len(matches) != 1:
     sys.stderr.write(f"Expected exactly one Cloudflare A record for {domain}, found {len(matches)}\n")
     sys.exit(8)
 r = matches[0]
+if bool(r.get("proxied")):
+    sys.stderr.write(
+        f"Refusing Cloudflare A record for {domain}: proxied (orange-cloud) records "
+        "cannot be managed by this failover script; set proxied=false first\n"
+    )
+    sys.exit(9)
 
 if op == "read":
     print(f"content={r['content']}")
@@ -606,6 +659,7 @@ cmd_failover() {
   if [ "$dry_run" = "0" ] && [ "$yes" != "1" ]; then
     die "Live failover mutates Cloudflare DNS; pass --yes or use --dry-run"
   fi
+  [ "$dry_run" = "1" ] || acquire_failover_lock
 
   local target_ip
   target_ip=$(host_ip "$target")
@@ -780,6 +834,7 @@ cmd_failback() {
   if [ "$dry_run" = "0" ] && [ "$yes" != "1" ]; then
     die "Live failback replaces $PRIMARY_HOST DB and mutates Cloudflare DNS; pass --yes or use --dry-run"
   fi
+  [ "$dry_run" = "1" ] || acquire_failover_lock
 
   log "Pre-flight checks for failback: $src -> $PRIMARY_HOST ($PRIMARY_IP)..."
   ssh_run_n "$src" 'true' 2>/dev/null || die "Source standby $src is unreachable"

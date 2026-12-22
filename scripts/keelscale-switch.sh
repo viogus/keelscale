@@ -266,7 +266,7 @@ cleanup_keel_net() {
     fi
     if command -v python3 >/dev/null 2>&1; then
       local py_rc=0
-      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=d.get("prefs") if isinstance(d, dict) else None; sys.exit(2 if not isinstance(p, dict) else (3 if p.get("want_running") is True and isinstance(p.get("exit_node"), str) and bool(p.get("exit_node")) else 0))' "$state_dir/state.json" >/dev/null 2>&1 || py_rc=$?
+      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=d.get("prefs") if isinstance(d, dict) else None; sys.exit(2 if not isinstance(p, dict) else (3 if p.get("want_running") is True and not p.get("advertise_exit_node") and isinstance(p.get("exit_node"), str) and bool(p.get("exit_node")) else 0))' "$state_dir/state.json" >/dev/null 2>&1 || py_rc=$?
       if [ "$py_rc" -eq 3 ]; then
         if [ "$allow_exit_node" != "1" ]; then
           echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
@@ -284,6 +284,7 @@ cleanup_keel_net() {
         [ "$strict" = "1" ] && return 1 || return 0
       fi
       if [ "$allow_exit_node" != "1" ] && grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
+        && ! grep -Eq '(^|[{,])[[:space:]]*"advertise_exit_node"[[:space:]]*:[[:space:]]*true' "$state_dir/state.json" 2>/dev/null \
         && grep -Eq '(^|[{,])[[:space:]]*"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_dir/state.json" 2>/dev/null; then
         echo "Refusing cleanup with standby exit-node state active in $state_dir/state.json" >&2
         [ "$strict" = "1" ] && return 1 || return 0
@@ -417,7 +418,7 @@ wait_proc_gone() {
 wait_keel_running() {
   local i=0
   while [ "$i" -lt "$TIMEOUT" ]; do
-    if "$KEEL_BIN" --socket "$KEEL_SOCKET" status --json 2>/dev/null | grep -q '"backend_state": "Running"'; then
+    if "$KEEL_BIN" --socket "$KEEL_SOCKET" status --json 2>/dev/null | grep -Eq '"backend_state"[[:space:]]*:[[:space:]]*"Running"'; then
       echo "keelscaled Running after ${i}s"
       return 0
     fi
@@ -428,10 +429,55 @@ wait_keel_running() {
   return 1
 }
 
+standby_exit_guard_active() {
+  local state_file="$1/state.json"
+  [ -f "$state_file" ] && [ -r "$state_file" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=d.get("prefs") if isinstance(d,dict) else None; sys.exit(0 if isinstance(p,dict) and p.get("want_running") is True and not p.get("advertise_exit_node") and isinstance(p.get("exit_node"),str) and bool(p.get("exit_node").strip()) else 1)' "$state_file" >/dev/null 2>&1
+    return $?
+  fi
+  grep -Eq '(^|[{,])[[:space:]]*"want_running"[[:space:]]*:[[:space:]]*true' "$state_file" 2>/dev/null \
+    && grep -Eq '(^|[{,])[[:space:]]*"exit_node"[[:space:]]*:[[:space:]]*"[A-Za-z0-9:._-]' "$state_file" 2>/dev/null \
+    && ! grep -Eq '(^|[{,])[[:space:]]*"advertise_exit_node"[[:space:]]*:[[:space:]]*true' "$state_file" 2>/dev/null
+}
+
+wait_killswitch_armed() {
+  command -v ip >/dev/null 2>&1 || return 1
+  local i=0 rules4 routes4
+  while [ "$i" -lt "$TIMEOUT" ]; do
+    rules4=$(ip -4 rule show 2>/dev/null) || rules4=""
+    routes4=$(ip -4 route show table 5280 2>/dev/null) || routes4=""
+    if printf '%s\n' "$rules4" | grep -Eq '^5267:' \
+      || printf '%s\n' "$routes4" | grep -Eq '^(0\.0\.0\.0/1|128\.0\.0\.0/1)[[:space:]]'; then
+      echo "exit-node kill-switch armed after ${i}s"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  echo "Timed out waiting for exit-node kill-switch re-arm after ${TIMEOUT}s" >&2
+  return 1
+}
+
+wait_keel_ready() {
+  wait_keel_running || return 1
+  if standby_exit_guard_active "$KEEL_STATE_DIR"; then
+    wait_killswitch_armed || return 1
+  fi
+}
+
+start_go_ready() {
+  start_go_service || return 1
+  wait_go_running || return 1
+  if standby_exit_guard_active "$KEEL_STATE_DIR"; then
+    wait_killswitch_armed || return 1
+  fi
+}
+
 wait_go_running() {
   local i=0
   while [ "$i" -lt "$TIMEOUT" ]; do
-    if tailscale status --json 2>/dev/null | grep -q '"BackendState": "Running"'; then
+    if tailscale status --json 2>/dev/null | grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
       echo "tailscaled Running after ${i}s"
       return 0
     fi
@@ -517,22 +563,22 @@ case "$ACTION" in
         systemctl disable --now tailscaled.service 2>/dev/null || true
         if ! wait_proc_gone tailscaled "$IFACE"; then
           echo "tailscaled did not stop; restarting it and aborting switch" >&2
-          start_go_service || true
+          start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           exit 1
         fi
         if ! cleanup_keel_net "$IFACE" 1 1; then
           echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
-          start_go_service || true
+          start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           exit 1
         fi
-        if ! systemctl enable --now keelscaled.service || ! wait_keel_running; then
+        if ! systemctl enable --now keelscaled.service || ! wait_keel_ready; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           if ! stop_keel_service; then
             echo "Refusing auto-rollback start of $GO_SERVICE because keelscaled did not stop" >&2
             exit 1
           fi
-          if cleanup_keel_net "$IFACE" 1; then
-            start_go_service || true
+          if cleanup_keel_net "$IFACE" 1 1; then
+            start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           else
             echo "Refusing auto-rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
           fi
@@ -544,22 +590,22 @@ case "$ACTION" in
         rc-update del tailscaled default 2>/dev/null || true
         if ! wait_proc_gone tailscaled "$IFACE"; then
           echo "tailscaled did not stop; restarting it and aborting switch" >&2
-          start_go_service || true
+          start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           exit 1
         fi
         if ! cleanup_keel_net "$IFACE" 1 1; then
           echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
-          start_go_service || true
+          start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           exit 1
         fi
-        if ! rc-update add keelscaled default || ! rc-service keelscaled start || ! wait_keel_running; then
+        if ! rc-update add keelscaled default || ! rc-service keelscaled start || ! wait_keel_ready; then
           echo "to-keel failed; automatically rolling back to tailscaled" >&2
           if ! stop_keel_service; then
             echo "Refusing auto-rollback start of $GO_SERVICE because keelscaled did not stop" >&2
             exit 1
           fi
-          if cleanup_keel_net "$IFACE" 1; then
-            start_go_service || true
+          if cleanup_keel_net "$IFACE" 1 1; then
+            start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           else
             echo "Refusing auto-rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
           fi
@@ -571,22 +617,22 @@ case "$ACTION" in
         /etc/init.d/"$GO_SERVICE" disable 2>/dev/null || true
         if ! wait_proc_gone tailscaled "$IFACE"; then
           echo "tailscaled did not stop; restarting it and aborting switch" >&2
-          start_go_service || true
+          start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           exit 1
         fi
         if ! cleanup_keel_net "$IFACE" 1 1; then
           echo "Refusing to start keelscaled because cleanup-net failed closed" >&2
-          start_go_service || true
+          start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           exit 1
         fi
-        if ! /etc/init.d/keelscaled enable || ! /etc/init.d/keelscaled start || ! wait_keel_running; then
+        if ! /etc/init.d/keelscaled enable || ! /etc/init.d/keelscaled start || ! wait_keel_ready; then
           echo "to-keel failed; automatically rolling back to $GO_SERVICE" >&2
           if ! stop_keel_service; then
             echo "Refusing auto-rollback start of $GO_SERVICE because keelscaled did not stop" >&2
             exit 1
           fi
-          if cleanup_keel_net "$IFACE" 1; then
-            start_go_service || true
+          if cleanup_keel_net "$IFACE" 1 1; then
+            start_go_ready || { echo "Failed to restore tailscaled and exit-node kill-switch" >&2; exit 1; }
           else
             echo "Refusing auto-rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
           fi
@@ -605,7 +651,7 @@ case "$ACTION" in
       echo "Refusing rollback start of $GO_SERVICE because cleanup-net failed closed" >&2
       exit 1
     fi
-    if ! start_go_service || ! wait_go_running; then
+    if ! start_go_ready; then
       echo "Rollback failed to start $GO_SERVICE" >&2
       exit 1
     fi
