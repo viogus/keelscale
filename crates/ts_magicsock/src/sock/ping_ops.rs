@@ -108,7 +108,7 @@ impl MagicSock {
                 return Ok(0);
             }
             let addrs = pp.candidates_to_ping(now);
-            Self::queue_candidate_pings(*peer, pp, addrs, now, &mut to_ping);
+            Self::queue_candidate_pings(*peer, None, pp, addrs, now, &mut to_ping);
         }
 
         self.emit_disco_pings(to_ping).await
@@ -149,7 +149,8 @@ impl MagicSock {
                 return Ok(0);
             };
             let addrs = pp.force_ping_sweep(now);
-            Self::queue_candidate_pings(*seal_to, pp, addrs, now, &mut to_ping);
+            let extra_seal = (*seal_to != *path_owner).then_some(*seal_to);
+            Self::queue_candidate_pings(*path_owner, extra_seal, pp, addrs, now, &mut to_ping);
         }
 
         self.emit_disco_pings(to_ping).await
@@ -332,7 +333,6 @@ impl MagicSock {
             ConfirmedOnly(Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>),
             ConfirmedWithFallback {
                 primary: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
-                cands: Vec<SocketAddr>,
             },
         }
 
@@ -362,7 +362,7 @@ impl MagicSock {
                         let tx_id = disco::random_tx_id();
                         pp.note_ping_sent(tx_id, addr, now);
                         planned.push((*peer, addr, local_ip, tx_id));
-                        if let Some(alt) = inactive {
+                        if let Some(alt) = inactive.filter(|&alt| alt != *peer) {
                             let alt_tx = disco::random_tx_id();
                             pp.note_ping_sent_tracked(alt_tx, addr, now, false);
                             planned.push((alt, addr, local_ip, alt_tx));
@@ -376,7 +376,7 @@ impl MagicSock {
                     pp.note_ping_sent(tx_id, best_addr, now);
                     let primary = vec![(*peer, best_addr, local_ip, tx_id)];
                     match inactive {
-                        Some(_alt) => PingPlan::ConfirmedWithFallback { primary, cands },
+                        Some(_alt) => PingPlan::ConfirmedWithFallback { primary },
                         None => PingPlan::ConfirmedOnly(primary),
                     }
                 }
@@ -387,7 +387,7 @@ impl MagicSock {
             PingPlan::Unconfirmed(planned) | PingPlan::ConfirmedOnly(planned) => {
                 self.ping_now_planned(planned, timeout).await
             }
-            PingPlan::ConfirmedWithFallback { primary, cands } => {
+            PingPlan::ConfirmedWithFallback { primary } => {
                 let primary_wait = (timeout / 2).max(Duration::from_millis(250)).min(timeout);
                 let t0 = Instant::now();
                 if let Some(ans) = self.ping_now_planned(primary, primary_wait).await? {
@@ -396,9 +396,6 @@ impl MagicSock {
                 let Some(rem) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else {
                     return Ok(None);
                 };
-                if cands.is_empty() {
-                    return Ok(None);
-                }
                 let now_fb = Instant::now();
                 let fallback: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> = {
                     let mut paths = lock(&self.paths);

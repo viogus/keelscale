@@ -90,7 +90,7 @@ impl MagicSock {
                 let connected = {
                     let mut c = lock(&self.connected);
                     if c.batched_io() {
-                        c.socket_for_batch(addr)
+                        c.socket_for_batch(addr, local_ip)
                     } else {
                         None
                     }
@@ -966,7 +966,8 @@ impl MagicSock {
                 {
                     return RelayedDisco::Consumed;
                 }
-                self.start_relay_handshake(sender, endpoint).await;
+                self.start_relay_handshake(path_owner, sender, endpoint)
+                    .await;
                 RelayedDisco::Consumed
             }
             Ok((
@@ -1068,7 +1069,10 @@ impl MagicSock {
         {
             return RelayedDisco::Consumed;
         }
-        if !self.allow_derp_peer_signal(sender, 4) {
+        let path_owner = lock(&self.paths)
+            .inactive_owner_key(&sender)
+            .unwrap_or(sender);
+        if !self.allow_derp_peer_signal(path_owner, 4) {
             return RelayedDisco::Consumed;
         }
         if self.is_replayed_ping(sender, tx_id) {

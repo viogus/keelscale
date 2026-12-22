@@ -1493,11 +1493,11 @@ impl PeerPaths {
         self.in_flight.len()
     }
 
-    /// The best address as *stored*, ignoring the trust window. Test-only: `best_addr` cannot tell
-    /// "no best" apart from "best kept but untrusted", which is exactly the distinction
-    /// [`invalidate_disco_path`](Self::invalidate_disco_path) turns on.
-    #[cfg(test)]
-    fn stored_best(&self) -> Option<SocketAddr> {
+    /// The best address as *stored*, ignoring the trust window. `best_addr` cannot tell
+    /// "no best" apart from "best kept but untrusted", which is the distinction
+    /// [`invalidate_disco_path`](Self::invalidate_disco_path) turns on and which authenticated UDP
+    /// receive attribution relies on to recognize a previously verified path.
+    pub(crate) fn stored_best(&self) -> Option<SocketAddr> {
         self.best
     }
 

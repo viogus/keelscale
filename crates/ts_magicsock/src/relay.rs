@@ -191,6 +191,9 @@ struct ConfirmedRelay {
 pub(crate) struct RelayPath {
     /// The endpoint the peer advertised.
     pub(crate) endpoint: RelayServerEndpoint,
+    /// The peer disco key that originated this handshake. This can be the peer's `inactive_disco`
+    /// key while the slot itself is stored under the active key (`by_peer` owner).
+    pub(crate) peer_disco: DiscoPublicKey,
     /// The handshake generation we put in our bind message. Non-zero, per upstream ("clients must
     /// set a new, nonzero value at the start of every handshake").
     pub(crate) generation: u32,
@@ -228,9 +231,22 @@ impl RelayPath {
     }
 
     /// Start tracking a freshly-advertised endpoint as of `now`, in the `BindSent` state.
+    #[cfg(test)]
     pub(crate) fn new_at(endpoint: RelayServerEndpoint, generation: u32, now: Instant) -> Self {
+        let peer_disco = endpoint.server_disco;
+        Self::new_at_for(endpoint, generation, now, peer_disco)
+    }
+
+    /// Start tracking an endpoint whose handshake belongs to `peer_disco`, as of `now`.
+    pub(crate) fn new_at_for(
+        endpoint: RelayServerEndpoint,
+        generation: u32,
+        now: Instant,
+        peer_disco: DiscoPublicKey,
+    ) -> Self {
         Self {
             endpoint,
+            peer_disco,
             generation,
             state: HandshakeState::BindSent,
             in_flight: HashMap::new(),
@@ -471,9 +487,22 @@ impl RelayPaths {
         self.insert_at(peer, endpoint, generation, Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_at(
         &mut self,
         peer: DiscoPublicKey,
+        endpoint: RelayServerEndpoint,
+        generation: u32,
+        now: Instant,
+    ) -> bool {
+        self.insert_at_for(peer, peer, endpoint, generation, now)
+    }
+
+    /// Install or replace a slot owned by `path_owner` whose handshake belongs to `peer_disco`.
+    pub(crate) fn insert_at_for(
+        &mut self,
+        peer: DiscoPublicKey,
+        peer_disco: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
         generation: u32,
         now: Instant,
@@ -527,7 +556,7 @@ impl RelayPaths {
                 self.incumbent_slot.remove(&peer);
             }
             if let Some(slots) = self.by_peer.get_mut(&peer) {
-                slots[existing_idx] = RelayPath::new_at(endpoint, generation, now);
+                slots[existing_idx] = RelayPath::new_at_for(endpoint, generation, now, peer_disco);
             }
             return true;
         }
@@ -537,7 +566,7 @@ impl RelayPaths {
             self.by_peer
                 .entry(peer)
                 .or_default()
-                .push(RelayPath::new_at(endpoint, generation, now));
+                .push(RelayPath::new_at_for(endpoint, generation, now, peer_disco));
             return true;
         }
 
@@ -569,7 +598,7 @@ impl RelayPaths {
             self.incumbent_slot.remove(&peer);
         }
         if let Some(slots) = self.by_peer.get_mut(&peer) {
-            slots[victim_idx] = RelayPath::new_at(endpoint, generation, now);
+            slots[victim_idx] = RelayPath::new_at_for(endpoint, generation, now, peer_disco);
         }
         true
     }
@@ -601,6 +630,7 @@ impl RelayPaths {
         &self,
         vni: u32,
         control: bool,
+        path_owner: &DiscoPublicKey,
         sender: &DiscoPublicKey,
         from: SocketAddr,
         now: Instant,
@@ -656,9 +686,9 @@ impl RelayPaths {
                     }
                 }
             }
-        } else if let Some(slots) = self.by_peer.get(sender) {
+        } else if let Some(slots) = self.by_peer.get(path_owner) {
             for p in slots {
-                if p.endpoint.vni == vni && !slot_expired(p) {
+                if p.endpoint.vni == vni && p.peer_disco == *sender && !slot_expired(p) {
                     expects = true;
                     if slot_confirmed_exact(p) {
                         return (true, PreAeadAddrTier::ConfirmedAddr);
@@ -713,36 +743,40 @@ impl RelayPaths {
     /// falling back to VNI.
     pub(crate) fn get_for_inbound_ping(
         &self,
-        peer: &DiscoPublicKey,
+        path_owner: &DiscoPublicKey,
+        peer_disco: &DiscoPublicKey,
         from: SocketAddr,
         vni: u32,
     ) -> Option<(&RelayPath, DiscoPublicKey)> {
-        let slots = self.by_peer.get(peer)?;
+        let slots = self.by_peer.get(path_owner)?;
+        let match_slot = |p: &RelayPath| p.endpoint.vni == vni && p.peer_disco == *peer_disco;
         let by_bound = slots.iter().find(|p| {
-            p.endpoint.vni == vni
+            match_slot(p)
                 && (p.confirmed.is_some_and(|c| c.addr == from) || p.answered_addr == Some(from))
         });
         let found = by_bound
             .or_else(|| {
                 slots
                     .iter()
-                    .find(|p| p.endpoint.vni == vni && p.endpoint.addr_ports.contains(&from))
+                    .find(|p| match_slot(p) && p.endpoint.addr_ports.contains(&from))
             })
-            .or_else(|| slots.iter().find(|p| p.endpoint.vni == vni))?;
+            .or_else(|| slots.iter().find(|p| match_slot(p)))?;
         Some((found, found.endpoint.server_disco))
     }
 
     /// Whether an inbound relayed `Pong` matches a pending in-flight `tx_id` on `vni` (`[H-08]`).
     pub(crate) fn has_solicited_pong(
         &self,
-        peer: &DiscoPublicKey,
+        path_owner: &DiscoPublicKey,
+        peer_disco: &DiscoPublicKey,
         tx_id: &TxId,
         from: SocketAddr,
         vni: u32,
     ) -> bool {
-        self.by_peer.get(peer).is_some_and(|slots| {
+        self.by_peer.get(path_owner).is_some_and(|slots| {
             slots.iter().any(|p| {
                 p.endpoint.vni == vni
+                    && p.peer_disco == *peer_disco
                     && p.in_flight.contains_key(tx_id)
                     && p.accepts_pong_from(from)
             })
@@ -754,28 +788,40 @@ impl RelayPaths {
     /// two distinct relay servers can never steal or discard each other's pongs.
     pub(crate) fn get_for_inbound_pong_mut(
         &mut self,
-        peer: &DiscoPublicKey,
+        path_owner: &DiscoPublicKey,
+        peer_disco: &DiscoPublicKey,
         tx_id: &TxId,
         from: SocketAddr,
         vni: u32,
     ) -> Option<&mut RelayPath> {
-        let slots = self.by_peer.get_mut(peer)?;
+        let slots = self.by_peer.get_mut(path_owner)?;
         let idx = slots
             .iter()
-            .position(|p| p.endpoint.vni == vni && p.in_flight.contains_key(tx_id))
+            .position(|p| {
+                p.endpoint.vni == vni
+                    && p.peer_disco == *peer_disco
+                    && p.in_flight.contains_key(tx_id)
+            })
             .or_else(|| {
                 slots.iter().position(|p| {
                     p.endpoint.vni == vni
+                        && p.peer_disco == *peer_disco
                         && (p.confirmed.is_some_and(|c| c.addr == from)
                             || p.answered_addr == Some(from))
                 })
             })
             .or_else(|| {
+                slots.iter().position(|p| {
+                    p.endpoint.vni == vni
+                        && p.peer_disco == *peer_disco
+                        && p.endpoint.addr_ports.contains(&from)
+                })
+            })
+            .or_else(|| {
                 slots
                     .iter()
-                    .position(|p| p.endpoint.vni == vni && p.endpoint.addr_ports.contains(&from))
-            })
-            .or_else(|| slots.iter().position(|p| p.endpoint.vni == vni))?;
+                    .position(|p| p.endpoint.vni == vni && p.peer_disco == *peer_disco)
+            })?;
         Some(&mut slots[idx])
     }
 
@@ -942,7 +988,8 @@ impl RelayPaths {
                 .any(|s| {
                     s.endpoint.server_disco == *server
                         && s.endpoint.vni == vni
-                        && s.endpoint.client_disco.contains(remote_key)
+                        && (s.peer_disco == *remote_key
+                            || s.endpoint.client_disco.contains(remote_key))
                 })
                 .then_some(owner)
         })
@@ -958,13 +1005,16 @@ impl RelayPaths {
         let mut dropped_keys: Vec<RelaySlotKey> = Vec::new();
         if let Some(prev_slots) = self.by_peer.remove(previous) {
             let entry = self.by_peer.entry(*current).or_default();
-            for slot in prev_slots {
+            for mut slot in prev_slots {
                 let key = slot.slot_key();
                 if entry.len() < MAX_RELAY_SLOTS_PER_PEER
                     && !entry
                         .iter()
                         .any(|s| s.endpoint.server_disco == slot.endpoint.server_disco)
                 {
+                    if slot.peer_disco == *previous {
+                        slot.peer_disco = *current;
+                    }
                     moved_keys.push(key);
                     entry.push(slot);
                 } else {

@@ -110,6 +110,8 @@ enum Entry {
         sock: Arc<UdpSocket>,
         pump: tokio::task::AbortHandle,
         last_used: Instant,
+        /// Canonical local IP this socket is actually bound to, if known.
+        bound_local_ip: Option<IpAddr>,
         /// Consecutive failed sends on `sock`.
         failures: u32,
         /// Whether at least one single-datagram `send` has completed on `sock`. On macOS with a
@@ -161,33 +163,65 @@ impl ConnectedSockets {
 
     /// The connected socket to send to `addr` on, or `None` for the shared socket. Report the
     /// outcome of a send on it to [`note_send_result`](Self::note_send_result).
-    pub(crate) fn socket_for(&mut self, addr: SocketAddr) -> Option<Arc<UdpSocket>> {
-        match self.entries.get_mut(&addr)? {
+    pub(crate) fn socket_for(
+        &mut self,
+        addr: SocketAddr,
+        expected_local_ip: Option<IpAddr>,
+    ) -> Option<Arc<UdpSocket>> {
+        let stale = match self.entries.get_mut(&addr)? {
             Entry::Ready {
-                sock, last_used, ..
+                sock,
+                last_used,
+                bound_local_ip,
+                ..
             } => {
-                *last_used = Instant::now();
-                Some(sock.clone())
+                if expected_local_ip
+                    .is_some_and(|want| *bound_local_ip != Some(want.to_canonical()))
+                {
+                    true
+                } else {
+                    *last_used = Instant::now();
+                    return Some(sock.clone());
+                }
             }
-            _ => None,
+            _ => return None,
+        };
+        if stale {
+            self.revert(addr, "local_ip changed");
         }
+        None
     }
 
     /// Connected socket for batched `sendmsg_x` transmission plus `needs_prime` (`true` until at
     /// least one send on `sock` has completed via [`Self::note_send_result`]).
-    pub(crate) fn socket_for_batch(&mut self, addr: SocketAddr) -> Option<(Arc<UdpSocket>, bool)> {
-        match self.entries.get_mut(&addr)? {
+    pub(crate) fn socket_for_batch(
+        &mut self,
+        addr: SocketAddr,
+        expected_local_ip: Option<IpAddr>,
+    ) -> Option<(Arc<UdpSocket>, bool)> {
+        let stale = match self.entries.get_mut(&addr)? {
             Entry::Ready {
                 sock,
                 last_used,
                 warmed,
+                bound_local_ip,
                 ..
             } => {
-                *last_used = Instant::now();
-                Some((sock.clone(), !*warmed))
+                if expected_local_ip
+                    .is_some_and(|want| *bound_local_ip != Some(want.to_canonical()))
+                {
+                    true
+                } else {
+                    *last_used = Instant::now();
+                    return Some((sock.clone(), !*warmed));
+                }
             }
-            _ => None,
+            _ => return None,
+        };
+        if stale {
+            self.revert(addr, "local_ip changed");
         }
+        None
     }
 
     /// The kernel accepted `len` bytes for `addr` on the `shared` socket. Counts them, and opens a
@@ -225,6 +259,7 @@ impl ConnectedSockets {
         });
         match opened {
             Ok((sock, local)) => {
+                let bound_local_ip = sock.local_addr().ok().map(|a| a.ip().to_canonical());
                 let sock = Arc::new(sock);
                 let received = Arc::new(AtomicBool::new(false));
                 let pump = spawn_pump(sock.clone(), addr, self.to_demux.clone(), received.clone());
@@ -235,6 +270,7 @@ impl ConnectedSockets {
                         sock,
                         pump,
                         last_used: now,
+                        bound_local_ip,
                         failures: 0,
                         warmed: false,
                         received,
@@ -587,7 +623,7 @@ mod tests {
         let chunk = 1200;
         let mut sends = 0;
         let sock = loop {
-            if let Some(s) = c.socket_for(remote_addr) {
+            if let Some(s) = c.socket_for(remote_addr, None) {
                 break s;
             }
             sends += 1;
@@ -617,7 +653,7 @@ mod tests {
         );
 
         // Subsequent sends reuse it; clearing drops it.
-        assert!(c.socket_for(remote_addr).is_some());
+        assert!(c.socket_for(remote_addr, None).is_some());
         c.clear();
         assert_eq!(c.ready_count(), 0);
     }
@@ -631,7 +667,7 @@ mod tests {
         for port in 1..=(3 * MAX_TRACKED as u16) {
             let remote = SocketAddr::from(([127, 0, 0, 1], port));
             c.note_sent(remote, 1, &shared);
-            assert!(c.socket_for(remote).is_none());
+            assert!(c.socket_for(remote, None).is_none());
             assert!(c.entries.len() <= MAX_TRACKED);
         }
     }
@@ -643,7 +679,7 @@ mod tests {
         let remote = "127.0.0.1:2".parse().unwrap();
         for _ in 0..2000 {
             c.note_sent(remote, 1500, &shared);
-            assert!(c.socket_for(remote).is_none());
+            assert!(c.socket_for(remote, None).is_none());
         }
     }
 
@@ -656,9 +692,52 @@ mod tests {
         let (mut c, _rx) = ConnectedSockets::new(on());
         for _ in 0..1000 {
             c.note_sent(remote, 1500, &plain);
-            assert!(c.socket_for(remote).is_none());
+            assert!(c.socket_for(remote, None).is_none());
         }
         assert_eq!(c.ready_count(), 0);
         assert!(matches!(c.entries.get(&remote), Some(Entry::Failed)));
+    }
+
+    #[tokio::test]
+    async fn post_644bda6_connected_socket_reverts_on_local_ip_change() {
+        let (mut c, _rx) = ConnectedSockets::new(on());
+        let first = "127.0.0.1:2".parse().unwrap();
+        let second = "127.0.0.1:3".parse().unwrap();
+        let bound = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = bound.local_addr().unwrap().ip().to_canonical();
+        let other_local = if local.is_ipv4() {
+            IpAddr::V6(core::net::Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(core::net::Ipv4Addr::LOCALHOST)
+        };
+        let now = Instant::now();
+        for addr in [first, second] {
+            let pump = tokio::spawn(std::future::pending::<()>()).abort_handle();
+            c.entries.insert(
+                addr,
+                Entry::Ready {
+                    sock: bound.clone(),
+                    pump,
+                    last_used: now,
+                    bound_local_ip: Some(local),
+                    failures: 0,
+                    warmed: false,
+                    received: Arc::new(AtomicBool::new(false)),
+                    quiet_since: now,
+                },
+            );
+            c.ready += 1;
+        }
+
+        assert!(c.socket_for(first, Some(local)).is_some());
+        assert_eq!(c.ready_count(), 2);
+
+        assert!(c.socket_for(first, Some(other_local)).is_none());
+        assert_eq!(c.ready_count(), 1);
+        assert!(!c.entries.contains_key(&first));
+
+        assert!(c.socket_for_batch(second, Some(other_local)).is_none());
+        assert_eq!(c.ready_count(), 0);
+        assert!(!c.entries.contains_key(&second));
     }
 }

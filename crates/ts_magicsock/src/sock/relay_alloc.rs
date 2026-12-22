@@ -731,8 +731,11 @@ impl MagicSock {
         {
             return RelayedDisco::Consumed;
         }
+        let path_owner = lock(&self.paths)
+            .inactive_owner_key(&sender)
+            .unwrap_or(sender);
         if self.has_seen_derp_disco_nonce(sender, rx_nonce)
-            || !self.allow_derp_peer_signal(sender, 3)
+            || !self.allow_derp_peer_signal(path_owner, 3)
             || self.record_derp_disco_nonce(sender, rx_nonce)
         {
             return RelayedDisco::Consumed;
@@ -795,8 +798,22 @@ impl MagicSock {
         {
             return;
         }
-        if self.has_seen_derp_disco_nonce(sender, rx_nonce)
-            || !self.allow_derp_peer_signal(sender, 2)
+        if self.has_seen_derp_disco_nonce(sender, rx_nonce) {
+            return;
+        }
+        let pending_target = {
+            let st = lock(&self.relay_alloc);
+            st.pending_by_gen
+                .get(&generation)
+                .map(|p| p.target_peer_disco)
+        };
+        let path_owner = match pending_target {
+            Some(target) => lock(&self.paths)
+                .inactive_owner_key(&target)
+                .unwrap_or(target),
+            None => sender,
+        };
+        if !self.allow_derp_peer_signal(path_owner, 2)
             || self.record_derp_disco_nonce(sender, rx_nonce)
         {
             return;
@@ -845,7 +862,7 @@ impl MagicSock {
         // if local slot admission / tie-break rejected this endpoint, do not announce a phantom
         // `CallMeMaybeVia` to the remote peer (`[M-14]`).
         if !self
-            .start_relay_handshake(pending.target_peer_disco, endpoint.clone())
+            .start_relay_handshake(path_owner, pending.target_peer_disco, endpoint.clone())
             .await
         {
             return;

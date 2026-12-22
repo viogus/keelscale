@@ -349,6 +349,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
         if !transferred.is_empty() {
             sock.detach_transferred_inactive_disco(&transferred);
             let mut keep = HashSet::new();
+            let mut keep_inactive = HashSet::new();
             for (oid, n) in prev.peers() {
                 if n.expired || n.unsigned_peer_api_only || !prev.is_tunnel_peer_owner(*oid) {
                     continue;
@@ -358,8 +359,13 @@ pub(super) async fn reconcile_peer_db_to_sock(
                 {
                     keep.insert(dk);
                 }
+                if let Some(inact) = prev.inactive_disco_key(*oid)
+                    && !transferred.contains(&inact)
+                {
+                    keep_inactive.insert(inact);
+                }
             }
-            sock.retain_peers(&keep);
+            sock.retain_peers_with_inactive(&keep, &keep_inactive);
         }
     }
 
@@ -381,6 +387,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
     }
 
     let mut live = HashSet::new();
+    let mut live_inactive = HashSet::new();
     for (peer_id, node) in current.peers() {
         if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {
             continue;
@@ -388,10 +395,14 @@ pub(super) async fn reconcile_peer_db_to_sock(
         if let Some(disco) = node.disco_key {
             live.insert(disco);
         }
+        if let Some(inact) = current.inactive_disco_key(*peer_id) {
+            live_inactive.insert(inact);
+        }
     }
     // Prune departed peers before applying `set_netmap_endpoints` so removed owners never block
-    // immediate endpoint reassignment in the same delta.
-    sock.retain_peers(&live);
+    // immediate endpoint reassignment in the same delta. Keep currently valid inactive disco keys
+    // (including the old key during a rotation) so their replay sets survive the prune.
+    sock.retain_peers_with_inactive(&live, &live_inactive);
 
     for (peer_id, node) in current.peers() {
         if node.expired || node.unsigned_peer_api_only || !current.is_tunnel_peer_owner(*peer_id) {

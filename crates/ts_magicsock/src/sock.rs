@@ -689,7 +689,7 @@ impl MagicSock {
         let connected = {
             let mut c = lock(&self.connected);
             if c.enabled() {
-                c.socket_for(addr)
+                c.socket_for(addr, local_ip)
             } else {
                 None
             }
@@ -1582,18 +1582,23 @@ impl MagicSock {
             if existing != Some(*peer) {
                 let repair = {
                     let paths = lock(&self.paths);
-                    let peer_claims = paths.get(peer).is_some_and(|pp| {
-                        pp.has_verified_or_netmap_candidate(confirmed_src)
-                            || pp.has_authenticated_disco_candidate(confirmed_src)
-                    });
-                    peer_claims
-                        && match existing {
-                            None => true,
-                            Some(other) => !paths.get(&other).is_some_and(|other_pp| {
-                                other_pp.has_verified_best_addr(confirmed_src, now)
+                    match existing {
+                        None => paths.get(peer).is_some_and(|pp| {
+                            pp.has_verified_or_netmap_candidate(confirmed_src)
+                                || pp.has_return_verified_candidate(confirmed_src)
+                        }),
+                        Some(other) => {
+                            let peer_has_return_proof = paths.get(peer).is_some_and(|pp| {
+                                pp.has_return_verified_candidate(confirmed_src)
+                                    || pp.stored_best() == Some(confirmed_src)
+                            });
+                            let other_protected = paths.get(&other).is_some_and(|other_pp| {
+                                other_pp.best_addr(now) == Some(confirmed_src)
                                     || other_pp.has_return_verified_candidate(confirmed_src)
-                            }),
+                            });
+                            peer_has_return_proof && !other_protected
                         }
+                    }
                 };
                 if repair {
                     lock(&self.addr_to_disco).insert(confirmed_src, *peer);
@@ -1659,7 +1664,17 @@ impl MagicSock {
             return;
         }
 
+        let now = Instant::now();
         let _owners = lock(&self.endpoint_owners);
+        self.add_peer_endpoints_locked(peer, eps, now);
+    }
+
+    /// Attribution/learning half of [`MagicSock::add_peer_endpoints`]. The caller must hold
+    /// `endpoint_owners` and supply already-canonical, learnable `eps`.
+    fn add_peer_endpoints_locked(&self, peer: DiscoPublicKey, eps: Vec<SocketAddr>, now: Instant) {
+        if eps.is_empty() {
+            return;
+        }
         // Add to the path set FIRST: `add_learned_candidates_at` enforces the per-peer learned cap
         // ([`MAX_LEARNED_CANDIDATES_PER_PEER`]) by evicting the stalest learned candidate, and
         // reports what it accepted and evicted. We attribute ONLY the accepted addresses in
@@ -1668,7 +1683,6 @@ impl MagicSock {
         // over-cap addresses that the path set dropped yet the reverse map retained forever — an
         // unbounded per-peer attribution-map leak. Keeping the two in lockstep bounds both.
         let (crate::path::LearnedCandidates { accepted, evicted }, verified_other_claims) = {
-            let now = Instant::now();
             let mut paths = lock(&self.paths);
             let learned = self
                 .peer_paths_entry(&mut paths, peer)
@@ -1705,7 +1719,6 @@ impl MagicSock {
                 std::collections::HashSet::new(),
             )
         } else {
-            let now = Instant::now();
             let paths = lock(&self.paths);
             let mut other_claims = std::collections::HashSet::new();
             let mut holders = std::collections::HashSet::new();
@@ -1836,6 +1849,7 @@ impl MagicSock {
             };
             let mut confirmed_owner = None;
             let mut verified_owner = None;
+            let mut unverified_owner: Option<(DiscoPublicKey, [u8; 32])> = None;
             for &other_peer in owners {
                 if exclude == Some(&other_peer) {
                     continue;
@@ -1849,9 +1863,22 @@ impl MagicSock {
                 }
                 if verified_owner.is_none() && pp.has_return_verified_candidate(addr) {
                     verified_owner = Some(other_peer);
+                } else if pp.has_netmap_candidate(addr)
+                    || pp.has_authenticated_disco_candidate(addr)
+                {
+                    let key = other_peer.to_bytes();
+                    if unverified_owner
+                        .as_ref()
+                        .is_none_or(|(_, best)| key < *best)
+                    {
+                        unverified_owner = Some((other_peer, key));
+                    }
                 }
             }
-            if let Some(owner) = confirmed_owner.or(verified_owner) {
+            if let Some(owner) = confirmed_owner
+                .or(verified_owner)
+                .or_else(|| unverified_owner.map(|(owner, _)| owner))
+            {
                 out.insert(addr, owner);
             }
         }
@@ -1997,6 +2024,33 @@ impl MagicSock {
             (other_claims, holders)
         };
         live_other_claims.extend(verified_other_claims);
+        let historical_other_claims: std::collections::HashSet<SocketAddr> = {
+            let paths = lock(&self.paths);
+            let now = Instant::now();
+            eps.iter()
+                .copied()
+                .filter(|&ep| {
+                    paths.candidate_owners_for(&ep).is_some_and(|owners| {
+                        let mut has_historical_proof = false;
+                        let mut has_active_verified_best = false;
+                        for &other in owners {
+                            if other == peer {
+                                continue;
+                            }
+                            if let Some(pp) = paths.get(&other) {
+                                if pp.has_verified_best_addr(ep, now) {
+                                    has_active_verified_best = true;
+                                }
+                                if pp.has_return_verified_candidate(ep) {
+                                    has_historical_proof = true;
+                                }
+                            }
+                        }
+                        has_historical_proof && !has_active_verified_best
+                    })
+                })
+                .collect()
+        };
         if inserted_path {
             self.record_path_cofactor(peer);
         }
@@ -2009,6 +2063,9 @@ impl MagicSock {
             for ep in &eps {
                 match a2d.get(ep) {
                     Some(existing) if *existing != peer && live_other_claims.contains(ep) => {
+                        if historical_other_claims.contains(ep) {
+                            contested_unverified = true;
+                        }
                         tracing::debug!(
                             %ep,
                             %peer,
@@ -2028,6 +2085,9 @@ impl MagicSock {
                         );
                     }
                     None if live_other_claims.contains(ep) => {
+                        if historical_other_claims.contains(ep) {
+                            contested_unverified = true;
+                        }
                         tracing::debug!(
                             %ep,
                             %peer,
@@ -2254,24 +2314,39 @@ impl MagicSock {
             return needs_probe;
         }
 
-        let evicted_fallbacks = if evicted_from_target.is_empty() {
+        let orphan_addrs: Vec<SocketAddr> = {
+            let paths = lock(&self.paths);
+            let current_pp = paths.get(current);
+            lock(&self.addr_to_disco)
+                .iter()
+                .filter_map(|(&addr, owner)| {
+                    ((*owner == *previous || *owner == *current)
+                        && (evicted_set.contains(&addr)
+                            || !current_pp.is_some_and(|pp| pp.has_candidate(addr))))
+                    .then_some(addr)
+                })
+                .collect()
+        };
+        let orphan_fallbacks = if orphan_addrs.is_empty() {
             HashMap::new()
         } else {
-            self.find_fallback_owners(&evicted_from_target, Some(current))
+            self.find_fallback_owners(&orphan_addrs, Some(current))
         };
+        let orphan_set: std::collections::HashSet<SocketAddr> =
+            orphan_addrs.iter().copied().collect();
         let mut released = Vec::new();
         {
             let mut a2d = lock(&self.addr_to_disco);
-            let mut evicted_keys = Vec::new();
+            let mut orphan_keys = Vec::new();
             for (&addr, peer) in a2d.iter_mut() {
-                if (peer == previous || peer == current) && evicted_set.contains(&addr) {
-                    evicted_keys.push(addr);
+                if (peer == previous || peer == current) && orphan_set.contains(&addr) {
+                    orphan_keys.push(addr);
                 } else if peer == previous {
                     *peer = *current;
                 }
             }
-            for addr in evicted_keys {
-                if let Some(&fb) = evicted_fallbacks.get(&addr) {
+            for addr in orphan_keys {
+                if let Some(&fb) = orphan_fallbacks.get(&addr) {
                     a2d.insert(addr, fb);
                 } else {
                     a2d.remove(&addr);
@@ -2313,6 +2388,7 @@ impl MagicSock {
     /// traffic again, or it sends us a `CallMeMaybe`.
     fn queue_candidate_pings(
         peer: DiscoPublicKey,
+        extra_seal: Option<DiscoPublicKey>,
         pp: &mut PeerPaths,
         addrs: Vec<SocketAddr>,
         now: Instant,
@@ -2322,7 +2398,8 @@ impl MagicSock {
         let unconfirmed_alt = trusted_best
             .is_none()
             .then(|| pp.inactive_disco())
-            .flatten();
+            .flatten()
+            .filter(|&alt| alt != peer && Some(alt) != extra_seal);
         for addr in addrs {
             let local_ip = (trusted_best == Some(addr))
                 .then(|| pp.candidate_local_ip(addr))
@@ -2330,6 +2407,11 @@ impl MagicSock {
             let tx_id = disco::random_tx_id();
             pp.note_ping_sent(tx_id, addr, now);
             to_ping.push((peer, addr, local_ip, tx_id));
+            if let Some(seal_to) = extra_seal {
+                let seal_tx = disco::random_tx_id();
+                pp.note_ping_sent_tracked(seal_tx, addr, now, false);
+                to_ping.push((seal_to, addr, local_ip, seal_tx));
+            }
             if let Some(alt) = unconfirmed_alt {
                 let alt_tx = disco::random_tx_id();
                 pp.note_ping_sent_tracked(alt_tx, addr, now, false);
@@ -2360,7 +2442,7 @@ impl MagicSock {
                     // tick. The confirmed best of an active peer is always included so its trust still
                     // refreshes on the `REFRESH_BEFORE_EXPIRY` schedule.
                     let addrs = pp.pings_due(now);
-                    Self::queue_candidate_pings(peer, pp, addrs, now, &mut to_ping);
+                    Self::queue_candidate_pings(peer, None, pp, addrs, now, &mut to_ping);
                 }
                 if expired_pending {
                     let live_pending = paths.values().filter(|p| p.has_pending_udp_rx()).count();

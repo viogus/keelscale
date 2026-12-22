@@ -3771,7 +3771,7 @@ async fn network_move_with_stale_connected_socket_recovers_on_and_off() {
                 crate::connected::CONNECT_AFTER_BYTES as usize,
                 &shared,
             );
-            c.socket_for(old_addr)
+            c.socket_for(old_addr, None)
         };
         assert_eq!(connected.is_some(), enabled);
         assert!(node.best_addr(&peer).is_none());
@@ -3817,7 +3817,7 @@ async fn network_move_with_stale_connected_socket_recovers_on_and_off() {
                 crate::connected::CONNECT_AFTER_BYTES as usize,
                 &shared,
             );
-            c.socket_for(source)
+            c.socket_for(source, None)
         };
         assert_eq!(current.is_some(), enabled);
         node.send_wireguard_batch(&peer, &[b"one", b"two"])
@@ -9579,4 +9579,329 @@ async fn post_d4ccb32_contested_netmap_repair_invalidate_learned_and_rotation_ev
             "evicted candidate {a} must not stay orphaned in addr_to_disco"
         );
     }
+}
+
+/// S2-1: a rotation moves the active path onto the new key, while `reconcile_peer_db_to_sock`
+/// keeps the old key as `inactive_disco`. Its UDP and DERP replay filters must survive that
+/// retain; dropping the inactive key from the keep set must prune them again.
+#[tokio::test]
+async fn post_644bda6_peer_sync_retains_rotated_inactive_disco_replay_sets() {
+    let sock = plain_sock().await;
+    let old = DiscoPrivateKey::random().public_key();
+    let new = DiscoPrivateKey::random().public_key();
+    let ep: SocketAddr = "198.51.100.210:41641".parse().unwrap();
+    sock.set_netmap_endpoints(old, [ep]);
+
+    let udp_nonce = [0x61; 24];
+    let derp_nonce = [0x62; 24];
+    assert!(!sock.record_disco_nonce(old, udp_nonce));
+    assert!(!sock.record_derp_disco_nonce(old, derp_nonce));
+    sock.changed_active_disco(&old, &new);
+
+    let live = std::collections::HashSet::from([new]);
+    let retained_inactive = std::collections::HashSet::from([old]);
+    sock.retain_peers_with_inactive(&live, &retained_inactive);
+    assert!(
+        sock.has_seen_disco_nonce(old, udp_nonce),
+        "rotated inactive key must keep its UDP replay set"
+    );
+    assert!(
+        sock.has_seen_derp_disco_nonce(old, derp_nonce),
+        "rotated inactive key must keep its DERP replay set"
+    );
+
+    sock.retain_peers_with_inactive(&live, &std::collections::HashSet::new());
+    assert!(!sock.has_seen_disco_nonce(old, udp_nonce));
+    assert!(!sock.has_seen_derp_disco_nonce(old, derp_nonce));
+}
+
+/// S2-2: authenticated UDP receive repair must not steal `addr_to_disco` from an owner with an
+/// active verified best or a return-verified candidate, and must not promote an unverified
+/// `InboundPing`/`CallMeMaybe` candidate on an unclaimed address.
+#[tokio::test]
+async fn post_644bda6_confirm_authenticated_udp_rx_rejects_spoof() {
+    let sock = plain_sock().await;
+
+    // 1) Existing owner has an active verified best: victim's return proof must not displace it.
+    let victim = DiscoPrivateKey::random().public_key();
+    let other = DiscoPrivateKey::random().public_key();
+    let ep: SocketAddr = "198.51.100.201:41641".parse().unwrap();
+    sock.set_netmap_endpoints(other, [ep]);
+    sock.set_netmap_endpoints(victim, [ep]);
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&other));
+    {
+        let mut paths = lock(&sock.paths);
+        let now = Instant::now();
+        let pp = paths.get_mut(&victim).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep, now);
+        assert!(pp.note_pong(tx, ep, now).is_some());
+        assert!(pp.has_return_verified_candidate(ep));
+        let pp = paths.get_mut(&other).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep, now);
+        assert!(pp.note_pong(tx, ep, now).is_some());
+    }
+    sock.confirm_authenticated_udp_rx(&victim, ep, None);
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&ep),
+        Some(&other),
+        "active verified owner must not be displaced"
+    );
+
+    // 2) Existing owner keeps a return-verified candidate on the address even though its best
+    //    moved elsewhere: that still protects the address.
+    let victim_b = DiscoPrivateKey::random().public_key();
+    let other_b = DiscoPrivateKey::random().public_key();
+    let ep_b: SocketAddr = "198.51.100.202:41641".parse().unwrap();
+    let ep_alt: SocketAddr = "198.51.100.203:41641".parse().unwrap();
+    sock.set_netmap_endpoints(other_b, [ep_b, ep_alt]);
+    sock.set_netmap_endpoints(victim_b, [ep_b]);
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep_b), Some(&other_b));
+    {
+        let mut paths = lock(&sock.paths);
+        let now = Instant::now();
+        let pp = paths.get_mut(&victim_b).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep_b, now);
+        assert!(pp.note_pong(tx, ep_b, now).is_some());
+        let pp = paths.get_mut(&other_b).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep_b, now);
+        assert!(
+            pp.note_pong(tx, ep_b, now + Duration::from_millis(50))
+                .is_some()
+        );
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep_alt, now);
+        assert!(pp.note_pong(tx, ep_alt, now).is_some());
+        assert!(pp.has_return_verified_candidate(ep_b));
+        assert!(!pp.has_verified_best_addr(ep_b, now));
+        assert!(pp.has_verified_best_addr(ep_alt, now));
+    }
+    sock.confirm_authenticated_udp_rx(&victim_b, ep_b, None);
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&ep_b),
+        Some(&other_b),
+        "return-verified owner must not be displaced even if its best moved"
+    );
+
+    // 3) Existing owner has no best and no return-verified candidate: the victim repairs it.
+    let victim_c = DiscoPrivateKey::random().public_key();
+    let other_c = DiscoPrivateKey::random().public_key();
+    let ep_c: SocketAddr = "198.51.100.204:41641".parse().unwrap();
+    sock.set_netmap_endpoints(other_c, [ep_c]);
+    sock.set_netmap_endpoints(victim_c, [ep_c]);
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep_c), Some(&other_c));
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.get_mut(&victim_c).unwrap();
+        let tx = disco::random_tx_id();
+        let now = Instant::now();
+        pp.note_ping_sent(tx, ep_c, now);
+        assert!(pp.note_pong(tx, ep_c, now).is_some());
+    }
+    sock.confirm_authenticated_udp_rx(&victim_c, ep_c, None);
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&ep_c),
+        Some(&victim_c),
+        "victim with return proof repairs an owner without active/return proof"
+    );
+
+    // 4) No existing owner: unverified `InboundPing` and `CallMeMaybe` candidates must not repair.
+    let victim_d = DiscoPrivateKey::random().public_key();
+    let ep_d: SocketAddr = "198.51.100.205:41641".parse().unwrap();
+    let ep_d_cmm: SocketAddr = "198.51.100.206:41641".parse().unwrap();
+    {
+        let mut paths = lock(&sock.paths);
+        let pp = paths.entry_or_insert_with(victim_d, PeerPaths::default);
+        drop(pp.add_inbound_ping_candidates_at([ep_d], Instant::now()));
+        assert!(pp.has_candidate(ep_d));
+        assert!(!pp.has_verified_or_netmap_candidate(ep_d));
+        assert!(!pp.has_return_verified_candidate(ep_d));
+    }
+    sock.add_call_me_maybe_endpoints(victim_d, [ep_d_cmm]);
+    {
+        let paths = lock(&sock.paths);
+        let pp = paths.get(&victim_d).unwrap();
+        assert!(pp.has_candidate(ep_d_cmm));
+        assert!(!pp.has_verified_or_netmap_candidate(ep_d_cmm));
+        assert!(!pp.has_return_verified_candidate(ep_d_cmm));
+    }
+    sock.confirm_authenticated_udp_rx(&victim_d, ep_d, None);
+    assert!(!lock(&sock.addr_to_disco).contains_key(&ep_d));
+    sock.confirm_authenticated_udp_rx(&victim_d, ep_d_cmm, None);
+    assert!(!lock(&sock.addr_to_disco).contains_key(&ep_d_cmm));
+
+    // 5) No existing owner with a netmap candidate: repair inserts the attribution.
+    let victim_e = DiscoPrivateKey::random().public_key();
+    let ep_e: SocketAddr = "198.51.100.207:41641".parse().unwrap();
+    sock.set_netmap_endpoints(victim_e, [ep_e]);
+    lock(&sock.addr_to_disco).remove(&ep_e);
+    assert!(!lock(&sock.addr_to_disco).contains_key(&ep_e));
+    sock.confirm_authenticated_udp_rx(&victim_e, ep_e, None);
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep_e), Some(&victim_e));
+}
+
+/// S2-6: when the active key has rotated away from the sender of a relayed `CallMeMaybe` or
+/// `CallMeMaybeVia`, candidates, handshake slots and the confirmed relay path all belong to
+/// the active `path_owner` while the peer's packets remain sealed by the inactive sender key.
+#[tokio::test]
+async fn post_644bda6_relayed_call_me_maybe_uses_inactive_disco_path_owner() {
+    // Single CallMeMaybe from the inactive sender key.
+    let cmm_sock = plain_sock().await.with_binding_verifier(allow_all());
+    let old = DiscoPrivateKey::random();
+    let old_pub = old.public_key();
+    let owner = DiscoPrivateKey::random().public_key();
+    cmm_sock.set_peer_inactive_disco(owner, Some(old_pub));
+    let lan: SocketAddr = "10.20.30.40:41392".parse().unwrap();
+    let mut cmm =
+        disco::seal_call_me_maybe(&old, &cmm_sock.our_disco.public_key(), &[lan]).unwrap();
+    assert_eq!(
+        cmm_sock
+            .handle_relayed_disco(
+                &mut cmm,
+                derp_src_of(ts_keys::NodePrivateKey::random().public_key()),
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+    assert!(cmm_sock.candidate_addrs(&owner).contains(&lan));
+    assert!(cmm_sock.candidate_addrs(&old_pub).is_empty());
+    assert!(lock(&cmm_sock.paths).get(&old_pub).is_none());
+
+    // CallMeMaybeVia from the inactive sender key: the relay handshake is stored under the
+    // active owner, seals the peer relay ping/pong with the inactive sender key, and confirms
+    // the relay path only under the owner.
+    let us_disco = DiscoPrivateKey::random();
+    let fixture = RelayFixture {
+        server: DiscoPrivateKey::random(),
+        peer: old,
+        peer_node: ts_keys::NodePrivateKey::random().public_key(),
+        addr: "127.0.0.1:41641".parse().unwrap(),
+        vni: 0x0A_BC_D1,
+    };
+    let server_pub = fixture.server.public_key();
+    let (sock, mut sends) = relay_client(&us_disco).await;
+    let owner = DiscoPrivateKey::random().public_key();
+    sock.set_peer_inactive_disco(owner, Some(old_pub));
+
+    let mut frame = fixture.call_me_maybe_via(us_disco.public_key());
+    assert_eq!(
+        sock.handle_relayed_disco(&mut frame, derp_src_of(fixture.peer_node))
+            .await,
+        RelayedDisco::Consumed
+    );
+    let (to, wire) = sends.try_recv().expect("a bind message must be sent");
+    assert_eq!(to, fixture.addr);
+    let mut bind = expect_relay_frame(&wire, fixture.vni, true);
+    let generation = match disco::open(&fixture.server, &mut bind).unwrap() {
+        Inbound::BindUdpRelayEndpoint { common, .. } => {
+            assert_eq!(common.remote_key, old_pub);
+            common.generation
+        }
+        other => panic!("expected a bind message, got {other:?}"),
+    };
+    {
+        let relay = lock(&sock.relay_paths);
+        let slot = relay
+            .get_slot(&owner, &server_pub, fixture.vni)
+            .expect("handshake slot must be stored under the active path owner");
+        assert_eq!(slot.peer_disco, old_pub);
+        assert!(relay.get_slot(&old_pub, &server_pub, fixture.vni).is_none());
+    }
+
+    let mut challenge = fixture.challenge(us_disco.public_key(), fixture.vni, generation, 0x33);
+    sock.handle_relay_disco(&mut challenge, fixture.addr, fixture.vni, true)
+        .await;
+    drop(sends.try_recv().expect("an answer must be sent"));
+    let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
+    let mut ping = expect_relay_frame(&wire, fixture.vni, false);
+    let tx_id = match disco::open(&fixture.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected a relayed ping, got {other:?}"),
+    };
+    let mut pong =
+        disco::seal_pong(&fixture.peer, &us_disco.public_key(), tx_id, fixture.addr).unwrap();
+    sock.handle_relay_disco(&mut pong, fixture.addr, fixture.vni, false)
+        .await;
+    assert_eq!(
+        sock.relay_path(&owner),
+        Some((fixture.addr, fixture.vni)),
+        "relay path must confirm under the active owner"
+    );
+    assert!(sock.relay_path(&old_pub).is_none());
+}
+
+/// S2-7: fallback attribution prefers a live Netmap candidate and breaks ties between live
+/// candidates deterministically by disco public-key bytes.
+#[tokio::test]
+async fn post_644bda6_find_fallback_owners_prefers_live_netmap_deterministically() {
+    let sock = plain_sock().await;
+    let ep: SocketAddr = "198.51.100.250:41641".parse().unwrap();
+    let mut keys: Vec<DiscoPublicKey> = (0..3)
+        .map(|_| DiscoPrivateKey::random().public_key())
+        .collect();
+    keys.sort_by_key(|key| key.to_bytes());
+    let [low, mid, owner] = [keys[0], keys[1], keys[2]];
+
+    sock.set_netmap_endpoints(owner, [ep]);
+    sock.set_netmap_endpoints(low, [ep]);
+    sock.set_netmap_endpoints(mid, [ep]);
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&owner));
+
+    sock.set_netmap_endpoints(owner, std::iter::empty::<SocketAddr>());
+    assert_eq!(
+        lock(&sock.addr_to_disco).get(&ep),
+        Some(&low),
+        "fallback must pick the lexicographically lowest live netmap candidate"
+    );
+    sock.set_netmap_endpoints(low, std::iter::empty::<SocketAddr>());
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&mid));
+    sock.set_netmap_endpoints(mid, std::iter::empty::<SocketAddr>());
+    assert!(!lock(&sock.addr_to_disco).contains_key(&ep));
+}
+
+/// S2-7: a rejected unverified netmap claim is reported as contested when another peer still
+/// has a historical return-verified candidate there but no active verified best.
+#[tokio::test]
+async fn post_644bda6_set_netmap_reports_historical_contested_claims() {
+    let sock = plain_sock().await;
+    let other = DiscoPrivateKey::random().public_key();
+    let ep: SocketAddr = "198.51.100.251:41641".parse().unwrap();
+    let ep_alt: SocketAddr = "198.51.100.252:41641".parse().unwrap();
+    sock.set_netmap_endpoints(other, [ep, ep_alt]);
+    {
+        let mut paths = lock(&sock.paths);
+        let now = Instant::now();
+        let pp = paths.get_mut(&other).unwrap();
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep, now);
+        assert!(
+            pp.note_pong(tx, ep, now + Duration::from_millis(50))
+                .is_some()
+        );
+        let tx = disco::random_tx_id();
+        pp.note_ping_sent(tx, ep_alt, now);
+        assert!(pp.note_pong(tx, ep_alt, now).is_some());
+        assert!(pp.has_return_verified_candidate(ep));
+        assert!(!pp.has_verified_best_addr(ep, now));
+        assert!(pp.has_verified_best_addr(ep_alt, now));
+    }
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&other));
+
+    let claimant = DiscoPrivateKey::random().public_key();
+    assert!(
+        sock.set_netmap_endpoints(claimant, [ep]),
+        "Arm1 rejection with historical proof must report contested_unverified"
+    );
+    assert_eq!(lock(&sock.addr_to_disco).get(&ep), Some(&other));
+
+    lock(&sock.addr_to_disco).remove(&ep);
+    let claimant_unclaimed = DiscoPrivateKey::random().public_key();
+    assert!(
+        sock.set_netmap_endpoints(claimant_unclaimed, [ep]),
+        "Arm3 rejection with historical proof must report contested_unverified"
+    );
+    assert!(!lock(&sock.addr_to_disco).contains_key(&ep));
 }

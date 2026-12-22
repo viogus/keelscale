@@ -1802,3 +1802,83 @@ fn cached_peer_lookups_invalidate_immediately_on_revocation_and_rotation() {
     assert_eq!(d2p.resolve(disco_new), None);
     assert_eq!(p2d.resolve(peer_id), None);
 }
+
+/// S2-1: a peer-sync reconcile that rotates a peer's active disco key keeps the old key as
+/// `inactive_disco`. A UDP disco Ping already answered under the old key must stay replayed after
+/// the rotation; otherwise the rotation silently wipes the old key's nonce/txid replay filters.
+#[tokio::test]
+async fn post_644bda6_peer_sync_retains_rotated_inactive_disco_replay_sets() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_disco_pub = our_disco.public_key();
+    let our_node = NodePrivateKey::random().public_key();
+    let allow_all: BindingVerifier = Arc::new(|_, _| true);
+    let sock = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco, our_node)
+            .await
+            .expect("the test underlay socket must bind")
+            .with_binding_verifier(allow_all),
+    );
+    let sock_addr = sock.local_addr().expect("bound socket address");
+    let pump_sock = sock.clone();
+    let pump = tokio::spawn(async move { while pump_sock.recv_data().await.is_ok() {} });
+
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let old_priv = DiscoPrivateKey::random();
+    let old = old_priv.public_key();
+    let new = DiscoPrivateKey::random().public_key();
+    let node_key = NodePrivateKey::random().public_key();
+
+    // The first ping under the old key is answered and recorded in both replay filters.
+    let replayed = ts_magicsock::seal_ping(
+        &old_priv,
+        node_key,
+        &our_disco_pub,
+        ts_magicsock::random_tx_id(),
+    )
+    .unwrap();
+    sender.send_to(&replayed, sock_addr).await.unwrap();
+    let mut buf = [0u8; 2048];
+    tokio::time::timeout(Duration::from_secs(2), sender.recv_from(&mut buf))
+        .await
+        .expect("the first ping must be answered")
+        .unwrap();
+
+    // Control rotates the peer: new active key, old key retained as inactive.
+    let mut previous = PeerDb::default();
+    previous.upsert(&node_with_keys(old, node_key, "n1"));
+    let mut current = PeerDb::default();
+    let peer_id = current.upsert(&node_with_keys(new, node_key, "n1"));
+    current.set_inactive_disco_key(peer_id, Some(old));
+    reconcile_peer_db_to_sock(&sock, false, Some(&previous), &current).await;
+
+    // Exact replay of the old-key ping must stay filtered after the rotation.
+    sender.send_to(&replayed, sock_addr).await.unwrap();
+    let mut replay_buf = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            sender.recv_from(&mut replay_buf)
+        )
+        .await
+        .is_err(),
+        "a replayed old-key ping must not be answered after the key rotation"
+    );
+
+    // Sanity check: the inactive key itself still works for a fresh ping, so the silence above
+    // is the replay filter and not a dropped inactive key.
+    let fresh = ts_magicsock::seal_ping(
+        &old_priv,
+        node_key,
+        &our_disco_pub,
+        ts_magicsock::random_tx_id(),
+    )
+    .unwrap();
+    sender.send_to(&fresh, sock_addr).await.unwrap();
+    let mut fresh_buf = [0u8; 2048];
+    tokio::time::timeout(Duration::from_secs(2), sender.recv_from(&mut fresh_buf))
+        .await
+        .expect("a fresh ping from the inactive key must still be answered")
+        .unwrap();
+
+    pump.abort();
+}

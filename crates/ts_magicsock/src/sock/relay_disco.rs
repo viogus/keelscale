@@ -37,7 +37,8 @@ impl MagicSock {
     /// A failure at any gate is silent to the peer and costs only a relay path we would have had.
     pub(super) async fn start_relay_handshake(
         &self,
-        peer: DiscoPublicKey,
+        path_owner: DiscoPublicKey,
+        sender: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
     ) -> bool {
         if self.only_tcp_443() {
@@ -46,19 +47,20 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         if endpoint.vni == 0
             || endpoint.vni > 0x00FF_FFFF
-            || !self.is_valid_peer_disco_key(&peer)
+            || !self.is_valid_peer_disco_key(&sender)
             || !self.is_valid_peer_disco_key(&endpoint.server_disco)
-            || !endpoint.is_for_pair(&self.our_disco_pub, &peer)
+            || !endpoint.is_for_pair(&self.our_disco_pub, &sender)
         {
             tracing::debug!(
-                %peer,
+                %sender,
                 "dropping call-me-maybe-via: relay endpoint was not allocated for this pair"
             );
             m.disco_call_me_maybe_via_recv_rejected.inc();
             return false;
         }
 
-        self.record_path_cofactor(peer);
+        self.record_path_cofactor(path_owner);
+        self.record_path_cofactor(sender);
         self.record_path_cofactor(endpoint.server_disco);
         let mut refused: Vec<SocketAddr> = Vec::new();
         let mut addrs: Vec<SocketAddr> = Vec::new();
@@ -80,7 +82,7 @@ impl MagicSock {
         if addrs.is_empty() {
             if !refused.is_empty() {
                 m.peer_relay_endpoint_all_addrs_refused.inc();
-                self.warn_relay_addrs_all_refused_once(&peer, &refused);
+                self.warn_relay_addrs_all_refused_once(&sender, &refused);
             }
             m.disco_call_me_maybe_via_recv_rejected.inc();
             return false;
@@ -98,8 +100,8 @@ impl MagicSock {
             if self.only_tcp_443() {
                 return false;
             }
-            if !relay.insert_at(peer, endpoint, generation, Instant::now()) {
-                tracing::trace!(%peer, "ignoring superseded relay endpoint allocation");
+            if !relay.insert_at_for(path_owner, sender, endpoint, generation, Instant::now()) {
+                tracing::trace!(%sender, "ignoring superseded relay endpoint allocation");
                 m.disco_call_me_maybe_via_recv_rejected.inc();
                 return false;
             }
@@ -109,7 +111,7 @@ impl MagicSock {
         let common = RelayHandshakeCommon {
             vni,
             generation,
-            remote_key: peer,
+            remote_key: sender,
             challenge: [0u8; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
         };
         let server_box = self.get_or_cache_disco_box(server, false, None);
@@ -172,9 +174,17 @@ impl MagicSock {
         rx_nonce.copy_from_slice(&frame[38..62]);
         // Pre-DH check (`[M-10]`): reject Geneve disco frames targeting a VNI/sender with no
         // matching active relay slot before running X25519 scalar multiplication.
+        let path_owner = if control {
+            claimed_sender
+        } else {
+            lock(&self.paths)
+                .inactive_owner_key(&claimed_sender)
+                .unwrap_or(claimed_sender)
+        };
         let (expects, tier) = lock(&self.relay_paths).expects_disco_sender_from(
             vni,
             control,
+            &path_owner,
             &claimed_sender,
             from,
             Instant::now(),
@@ -216,11 +226,19 @@ impl MagicSock {
                 if !self.relay_reply_target_allowed(&from) {
                     return;
                 }
-                self.handle_relay_ping(sender, claimed_node_key, tx_id, from, vni, rx_nonce)
-                    .await
+                self.handle_relay_ping(
+                    path_owner,
+                    sender,
+                    claimed_node_key,
+                    tx_id,
+                    from,
+                    vni,
+                    rx_nonce,
+                )
+                .await
             }
             Inbound::Pong { sender, tx_id, .. } if !control => {
-                self.handle_relay_pong(sender, tx_id, from, vni, rx_nonce);
+                self.handle_relay_pong(path_owner, sender, tx_id, from, vni, rx_nonce);
                 Ok(())
             }
             other => {
@@ -363,6 +381,7 @@ impl MagicSock {
     /// for the rule and [`handle_relay_pong`](Self::handle_relay_pong) for its other half.
     pub(super) async fn handle_relay_ping(
         &self,
+        path_owner: DiscoPublicKey,
         sender: DiscoPublicKey,
         claimed_node_key: Option<NodePublicKey>,
         tx_id: disco::TxId,
@@ -374,7 +393,7 @@ impl MagicSock {
         let binding = {
             let relay = lock(&self.relay_paths);
             relay
-                .get_for_inbound_ping(&sender, from, vni)
+                .get_for_inbound_ping(&path_owner, &sender, from, vni)
                 .map(|(path, srv)| (path.binding(), srv))
         };
         let Some((binding, server_disco)) = binding else {
@@ -441,7 +460,7 @@ impl MagicSock {
         // challenged us would put an in-flight ping on it, and the pong answering that ping would
         // then confirm a path there.
         if binding == RelayBinding::Handshake(from) {
-            self.send_relay_ping_for_slot(sender, server_disco, from, vni)
+            self.send_relay_ping_for_slot(path_owner, server_disco, from, vni)
                 .await?;
         } else {
             tracing::trace!(
@@ -479,6 +498,7 @@ impl MagicSock {
     /// attributed at all.
     pub(super) fn handle_relay_pong(
         &self,
+        path_owner: DiscoPublicKey,
         sender: DiscoPublicKey,
         tx_id: disco::TxId,
         from: SocketAddr,
@@ -490,7 +510,7 @@ impl MagicSock {
         }
         let m = crate::metrics::metrics();
         m.disco_pong_recv.inc();
-        if !lock(&self.relay_paths).has_solicited_pong(&sender, &tx_id, from, vni) {
+        if !lock(&self.relay_paths).has_solicited_pong(&path_owner, &sender, &tx_id, from, vni) {
             return;
         }
         if !self.try_take_udp_disco_token_for(sender) {
@@ -507,7 +527,8 @@ impl MagicSock {
         if self.only_tcp_443() {
             return;
         }
-        let Some(path) = relay.get_for_inbound_pong_mut(&sender, &tx_id, from, vni) else {
+        let Some(path) = relay.get_for_inbound_pong_mut(&path_owner, &sender, &tx_id, from, vni)
+        else {
             return;
         };
         let server_disco = path.endpoint.server_disco;
@@ -574,7 +595,7 @@ impl MagicSock {
         // WireGuard data is attributed by observed source. Set, not add — this runs on every
         // refresh pong for as long as the path lives, so accumulating would let one peer's relay
         // grow the attribution map without bound by varying its source port.
-        relay.set_confirmed_addrs(sender, server_disco, [addr, from], vni);
+        relay.set_confirmed_addrs(path_owner, server_disco, [addr, from], vni);
         drop(relay);
         m.peer_relay_bound.inc();
         if !had_usable {
@@ -594,7 +615,7 @@ impl MagicSock {
     /// outstanding — the anti-amplification bound, since an inbound relayed ping makes us send one.
     pub(super) async fn send_relay_ping_for_slot(
         &self,
-        peer: DiscoPublicKey,
+        path_owner: DiscoPublicKey,
         server_disco: DiscoPublicKey,
         addr: SocketAddr,
         vni: u32,
@@ -603,19 +624,22 @@ impl MagicSock {
             return Ok(false);
         }
         let tx_id = disco::random_tx_id();
-        let recorded = {
+        let (recorded, peer_disco) = {
             let mut relay = lock(&self.relay_paths);
-            match relay.get_slot_mut(&peer, &server_disco, vni) {
-                Some(path) => path.note_ping_sent(tx_id, addr, Instant::now()),
-                None => false,
+            match relay.get_slot_mut(&path_owner, &server_disco, vni) {
+                Some(path) => {
+                    let peer_disco = path.peer_disco;
+                    (path.note_ping_sent(tx_id, addr, Instant::now()), peer_disco)
+                }
+                None => (false, path_owner),
             }
         };
         if !recorded {
             return Ok(false);
         }
-        let ping = match self.get_or_cache_disco_box(peer, false, None) {
+        let ping = match self.get_or_cache_disco_box(peer_disco, false, None) {
             Some(bx) => disco::seal_ping_with_box(self.our_disco_pub, self.node_key(), &bx, tx_id)?,
-            None => disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?,
+            None => disco::seal_ping(&self.our_disco, self.node_key(), &peer_disco, tx_id)?,
         };
         let wire = disco::geneve_encap_disco(vni, false, &ping);
         if !self.send_relay_datagram(&wire, addr).await? {
@@ -637,7 +661,7 @@ impl MagicSock {
         let srv = {
             let relay = lock(&self.relay_paths);
             relay
-                .get_for_inbound_ping(&peer, addr, vni)
+                .get_for_inbound_ping(&peer, &peer, addr, vni)
                 .map(|(_, srv)| srv)
         };
         let Some(server_disco) = srv else {
@@ -1576,59 +1600,11 @@ impl MagicSock {
                 }
                 // Learn this source under the peer's active path owner (when `sender` is registered
                 // as an `inactive_disco` slot) so Inbound::Ping never spawns a duplicate `by_active`
-                // entry (`RT2 M-2`). If another peer already owns `canon_from`, record the
-                // candidate without overwriting `addr_to_disco` until return-routability is proven.
-                let path_owner = lock(&self.paths)
-                    .inactive_owner_key(&sender)
-                    .unwrap_or(sender);
-                let canon_from = canonical_socket_addr(from);
-                let pre_contested = matches!(
-                    lock(&self.addr_to_disco).get(&canon_from).copied(),
-                    Some(other) if other != path_owner
-                );
-                if pre_contested {
-                    if self.is_learnable_candidate(&canon_from) {
-                        let _owners = lock(&self.endpoint_owners);
-                        let mut paths = lock(&self.paths);
-                        let evicted = self
-                            .peer_paths_entry(&mut paths, path_owner)
-                            .add_inbound_ping_candidates_at([canon_from], Instant::now())
-                            .evicted;
-                        paths.sync_peer_candidates(path_owner);
-                        drop(paths);
-                        self.record_path_cofactor(path_owner);
-                        if !evicted.is_empty() {
-                            let fallback_owners =
-                                self.find_fallback_owners(&evicted, Some(&path_owner));
-                            let mut a2d = lock(&self.addr_to_disco);
-                            let mut released = Vec::with_capacity(evicted.len());
-                            for ep in &evicted {
-                                if a2d.get(ep) == Some(&path_owner) {
-                                    if let Some(&fb) = fallback_owners.get(ep) {
-                                        a2d.insert(*ep, fb);
-                                    } else {
-                                        a2d.remove(ep);
-                                        released.push(*ep);
-                                    }
-                                }
-                            }
-                            drop(a2d);
-                            if !released.is_empty() {
-                                let mut connected = lock(&self.connected);
-                                for ep in released {
-                                    connected.remove(ep);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    self.add_peer_endpoints(path_owner, [from]);
-                }
-                let contested = pre_contested
-                    || matches!(
-                        lock(&self.addr_to_disco).get(&canon_from).copied(),
-                        Some(other) if other != path_owner
-                    );
+                // entry (`RT2 M-2`). Contention test, candidate learning, and attribution all
+                // happen under one `endpoint_owners` critical section so a concurrent netmap
+                // update cannot be overwritten by an unverified InboundPing.
+                let (path_owner, canon_from, contested) =
+                    self.learn_inbound_ping_source(sender, from);
                 if let Some(ip) = local_ip {
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&path_owner) {
@@ -1643,7 +1619,7 @@ impl MagicSock {
                         }
                     }
                 }
-                if contested && self.allow_derp_peer_signal(sender, 5) {
+                if contested && self.allow_derp_peer_signal(path_owner, 5) {
                     let probe_tx: disco::TxId = rand::random();
                     let probe_now = Instant::now();
                     let armed = {
@@ -1916,6 +1892,72 @@ impl MagicSock {
         Ok(())
     }
 
+    /// Learn an authenticated inbound ping's source for `sender` under a single
+    /// `endpoint_owners` critical section. Returns the resolved active path owner, the
+    /// canonical source address, and whether another peer currently owns that address.
+    fn learn_inbound_ping_source(
+        &self,
+        sender: DiscoPublicKey,
+        from: SocketAddr,
+    ) -> (DiscoPublicKey, SocketAddr, bool) {
+        let canon_from = canonical_socket_addr(from);
+        let now = Instant::now();
+        let _owners = lock(&self.endpoint_owners);
+        let path_owner = lock(&self.paths)
+            .inactive_owner_key(&sender)
+            .unwrap_or(sender);
+        let pre_contested = matches!(
+            lock(&self.addr_to_disco).get(&canon_from).copied(),
+            Some(other) if other != path_owner
+        );
+        if !self.is_valid_peer_disco_key(&path_owner) {
+            return (path_owner, canon_from, pre_contested);
+        }
+        if pre_contested {
+            if self.is_learnable_candidate(&canon_from) {
+                let evicted = {
+                    let mut paths = lock(&self.paths);
+                    let evicted = self
+                        .peer_paths_entry(&mut paths, path_owner)
+                        .add_inbound_ping_candidates_at([canon_from], now)
+                        .evicted;
+                    paths.sync_peer_candidates(path_owner);
+                    evicted
+                };
+                self.record_path_cofactor(path_owner);
+                if !evicted.is_empty() {
+                    let fallback_owners = self.find_fallback_owners(&evicted, Some(&path_owner));
+                    let mut a2d = lock(&self.addr_to_disco);
+                    let mut released = Vec::with_capacity(evicted.len());
+                    for ep in &evicted {
+                        if a2d.get(ep) == Some(&path_owner) {
+                            if let Some(&fb) = fallback_owners.get(ep) {
+                                a2d.insert(*ep, fb);
+                            } else {
+                                a2d.remove(ep);
+                                released.push(*ep);
+                            }
+                        }
+                    }
+                    drop(a2d);
+                    if !released.is_empty() {
+                        let mut connected = lock(&self.connected);
+                        for ep in released {
+                            connected.remove(ep);
+                        }
+                    }
+                }
+            }
+        } else if self.is_learnable_candidate(&canon_from) {
+            self.add_peer_endpoints_locked(path_owner, vec![canon_from], now);
+        }
+        let contested = matches!(
+            lock(&self.addr_to_disco).get(&canon_from).copied(),
+            Some(other) if other != path_owner
+        );
+        (path_owner, canon_from, contested)
+    }
+
     pub(super) fn record_pending_udp_rx_with_local_ip(
         &self,
         peer: &DiscoPublicKey,
@@ -1931,7 +1973,6 @@ impl MagicSock {
         let mut any_stored = false;
         let extra_owners: Vec<DiscoPublicKey> = paths
             .candidate_owners_for(&canonical_from)
-            .filter(|owners| owners.len() > 1)
             .map(|owners| owners.iter().copied().filter(|o| o != peer).collect())
             .unwrap_or_default();
         if let Some(pp) = paths.get_mut(peer) {
@@ -2050,12 +2091,23 @@ impl MagicSock {
     }
 
     pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
+        static EMPTY: std::sync::LazyLock<std::collections::HashSet<DiscoPublicKey>> =
+            std::sync::LazyLock::new(std::collections::HashSet::new);
+        self.retain_peers_with_inactive(live, &EMPTY);
+    }
+
+    pub fn retain_peers_with_inactive(
+        &self,
+        live: &std::collections::HashSet<DiscoPublicKey>,
+        retained_inactive: &std::collections::HashSet<DiscoPublicKey>,
+    ) {
         let _owners = lock(&self.endpoint_owners);
         let mut paths = lock(&self.paths);
         paths.retain_active(|peer, _| live.contains(peer));
         let live_inactive: std::collections::HashSet<DiscoPublicKey> = paths
             .values()
             .filter_map(|pp| pp.inactive_disco())
+            .chain(retained_inactive.iter().copied())
             .collect();
         if !paths.has_any_pending_udp_rx() {
             self.has_pending_udp_rx.store(false, Ordering::Release);
