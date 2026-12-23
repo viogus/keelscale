@@ -7,6 +7,9 @@ umask 077
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 HA_SCRIPT="$ROOT/scripts/keel-control-ha.sh"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S warning "$HA_SCRIPT" "$0" || { echo "shellcheck failed" >&2; exit 1; }
+fi
 _TMPBASE="${TMPDIR:-/tmp}"; _TMPBASE="${_TMPBASE%/}"
 TMP=$(mktemp -d "$_TMPBASE/keel-ha-test.XXXXXX")
 cleanup() { rm -rf "$TMP"; }
@@ -37,7 +40,7 @@ chmod 0600 "$TMP/fleet.env"
 : > "$TMP/ha.env"
 chmod 0600 "$TMP/ha.env"
 printf '1000\n' > "$TMP/now"
-printf '192.0.2.10\n' > "$TMP/dns.ip"
+printf '192.0.2.250\n' > "$TMP/dns.ip"
 : > "$TMP/fail_pairs"
 : > "$TMP/service.log"
 : > "$TMP/dns.log"
@@ -160,23 +163,52 @@ out=$(run_node standby-intl peer vote 2 standby-cn 2>/dev/null || true)
 case "$out" in DENY*) ;; *) fail "intl did not deny vote while leader lease active: $out" ;; esac
 ok "follower rejects vote while leader lease is active"
 
-# Renew the lease and keep followers passive.
+# Renew the lease and keep followers passive. DNS must not be refreshed on
+# every tick; the default check interval is much longer than the tick.
 advance 1
+_dns_lines_before=$(wc -l < "$TMP/dns.log" | tr -d ' ')
+printf '192.0.2.99\n' > "$TMP/dns.ip"
 run_node primary tick
+if [ "$(cat "$TMP/dns.ip")" != "192.0.2.99" ]; then
+  fail "leader refreshed DNS before DNS_CHECK_SECS elapsed"
+fi
+_dns_lines_after=$(wc -l < "$TMP/dns.log" | tr -d ' ')
+[ "$_dns_lines_before" = "$_dns_lines_after" ] || fail "leader issued DNS update on every tick"
+printf '192.0.2.10\n' > "$TMP/dns.ip"
 run_node standby-cn tick
 run_node standby-intl tick
 expect_active primary
 expect_inactive standby-cn
 expect_inactive standby-intl
-ok "leader lease renewal keeps followers inactive"
+ok "leader lease renewal keeps followers inactive and DNS checks are throttled"
+
+# A higher-term heartbeat fences an active leader before it mutates state.
+_now=$(cat "$TMP/now")
+_lease=$((_now + 2))
+out=$(run_node primary peer heartbeat 2 standby-cn "$_lease" 2>/dev/null || true)
+case "$out" in *OK*) ;; *) fail "active leader rejected higher-term heartbeat: $out" ;; esac
+expect_inactive primary
+case "$(run_node primary status)" in
+  *"role=follower"*"leader=standby-cn"*) ;;
+  *) fail "fenced active leader has wrong state: $(run_node primary status)" ;;
+esac
+ok "active leader steps down and fences on higher-term heartbeat"
+# The fake leader never sent another heartbeat; wait for its lease to expire,
+# then let primary win a fresh term and resume serving.
+advance 10
+run_node primary tick
+expect_active primary
+ok "fenced leader can win a fresh term after lease expiry"
 
 # Partition primary from both peers. It keeps serving during grace, then self-fences.
+# Force the normal stop path to fail so the force-stop fallback is exercised.
 cat > "$TMP/fail_pairs" <<'PAIR'
 primary>standby-cn
 primary>standby-intl
 standby-cn>primary
 standby-intl>primary
 PAIR
+: > "$TMP/nodes/primary/state/service.stop_fail"
 advance 1
 run_node primary tick
 expect_active primary
@@ -184,7 +216,11 @@ advance 2
 run_node primary tick
 expect_inactive primary
 case "$(run_node primary status)" in *"role=follower"*) ;; *) fail "partitioned primary did not fence" ;; esac
-ok "partitioned leader self-fences after quorum grace"
+if ! grep -q 'force-stop primary' "$TMP/service.log"; then
+  fail "failed stop did not fall back to force-stop"
+fi
+rm -f "$TMP/nodes/primary/state/service.stop_fail"
+ok "partitioned leader force-fences after quorum grace"
 
 # A connected standby wins the next term, updates DNS, and starts serving.
 advance 1
@@ -211,6 +247,38 @@ if ! grep -q '"leader":"standby-cn"' "$TMP/nodes/standby-intl/var/control-state.
   fail "standby-intl did not receive updated control state"
 fi
 ok "leader periodically replicates manifest and control state"
+
+# Sync transport rejects unexpected archive members before installing anything.
+_evil_stage="$TMP/evil-stage"
+mkdir -p "$_evil_stage"
+printf 'evil\n' > "$_evil_stage/evil"
+tar -cf "$TMP/evil.tar" -C "$_evil_stage" evil
+if (cd "$TMP" && run_node standby-intl peer sync-receive "$(printf '%064d' 0)") < "$TMP/evil.tar" >/dev/null 2>&1; then
+  fail "sync-receive accepted unexpected archive member"
+fi
+[ ! -e "$TMP/nodes/standby-intl/etc/evil" ] || fail "sync-receive extracted unexpected member"
+ok "sync transport rejects unexpected archive members"
+
+# A candidate advertising a stale state epoch must not receive votes from a
+# follower that has already installed newer state.
+out=$(run_node standby-intl peer vote 99 standby-cn 0 2>/dev/null || true)
+case "$out" in DENY*"stale_state"*) ;; *) fail "follower granted vote to stale-state candidate: $out" ;; esac
+ok "follower rejects candidate with stale state epoch"
+
+# SSH host-key checks are fail-closed unless known_hosts or an explicit TOFU
+# opt-in is configured (the fake SSH hook is not a production transport).
+if (
+  set -a
+  # shellcheck disable=SC1090,SC1091
+  . "$TMP/nodes/primary/env"
+  set +a
+  KEEL_HA_SSH_HOOK=""
+  unset FLEET_SSH_KNOWN_HOSTS KEEL_HA_ALLOW_SSH_TOFU
+  sh "$HA_SCRIPT" --node primary status
+) >/dev/null 2>&1; then
+  fail "HA script allowed SSH without known_hosts or explicit TOFU opt-in"
+fi
+ok "SSH host-key verification fails closed"
 
 # Last: service stop is idempotent and status remains readable.
 run_node standby-cn status >/dev/null

@@ -36,7 +36,7 @@ keel_control_ha_prestart()
         err 1 "missing regular HA config ${keel_control_ha_env}"
     fi
     case "$(stat -f '%Lp' "${keel_control_ha_env}" 2>/dev/null || true)" in
-        600|400|640) ;;
+        600|400) ;;
         *) err 1 "HA config ${keel_control_ha_env} must not be group/world readable (chmod 0600)" ;;
     esac
     [ -d /var/db/keelscale/ha ] || install -d -m 0700 -o root -g wheel /var/db/keelscale/ha

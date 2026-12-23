@@ -1,7 +1,8 @@
 [Unit]
 Description=Keelscale zero-database declarative TS2021 control plane
-After=network-online.target
+After=network-online.target keel-control-ha.service
 Wants=network-online.target
+PartOf=keel-control-ha.service
 
 [Service]
 Type=simple

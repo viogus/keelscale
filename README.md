@@ -252,10 +252,14 @@ keel-control health --manifest /etc/keelscale/tailnet.hujson
 
 #### Automatic 3-node `keel-control` HA
 
-`scripts/keel-control-ha.sh` adds a small quorum supervisor around three `keel-control` nodes (default tick `2s`). Every node runs the supervisor; a node starts `keel-control` only after winning a majority (2/3) vote in a new term, renews its lease with a majority, self-fences `keel-control` after `6s` without quorum, and points the Cloudflare A record (unproxied) at the active leader. The leader replicates `tailnet.hujson`, the Noise key, and the control state file to the standbys every `10s` (atomic `0600` installs with SHA-256 verification). Failover is automatic: standby nodes elect a new leader after the `12s` lease expires and `15s` election timeout; systemd/OpenRC/FreeBSD stop hooks also fence locally. No database or extra daemon is required.
+`scripts/keel-control-ha.sh` adds a small quorum supervisor around three `keel-control` nodes (default tick `2s`). Every node runs the supervisor; a node starts `keel-control` only after winning a majority (2/3) vote in a new term, renews its lease with a majority, self-fences `keel-control` after `6s` without quorum, and points the Cloudflare A record (unproxied) at the active leader. The leader replicates `tailnet.hujson`, the Noise key, and the control state file (`control-state.json`) to the standbys every `10s` (atomic `0600` installs with SHA-256 verification). Failover is automatic: standby nodes elect a new leader after the `12s` lease expires and `15s` election timeout; systemd/OpenRC/FreeBSD stop hooks also fence locally. No database or extra daemon is required. TLS certificate/key files are not replicated: provision the same certificate paths on all three nodes (or use a shared read-only mount).
+
+Inventory (`HS_DOMAIN`, `HS_*_HOST/IP`, SSH settings) is read from [fleet.env](scripts/fleet.env.example); `ha.env` only holds host-local `KEEL_HA_*` overrides. All three nodes must run NTP/chrony so election timers stay accurate.
 
 ```sh
-# Install on each of the three control-plane nodes (same config format; set KEEL_HA_NODE per host or use matching hostnames)
+# Install on each of the three control-plane nodes (set KEEL_HA_NODE per host or use matching hostnames).
+# Disable the standalone unit first: the HA supervisor owns start/stop of keel-control.
+systemctl disable --now keel-control 2>/dev/null || true
 cp scripts/keel-control-ha.env.example /etc/keelscale/ha.env && chmod 0600 /etc/keelscale/ha.env
 install -m 0755 scripts/keel-control-ha.sh /usr/local/bin/keel-control-ha.sh
 install -m 0644 scripts/init/keel-control-ha.service /etc/systemd/system/keel-control-ha.service
@@ -263,7 +267,9 @@ systemctl daemon-reload && systemctl enable --now keel-control-ha
 keel-control-ha status            # role/term/leader/lease on the local node
 ```
 
-FreeBSD: install `packaging/freebsd/keel_control_ha` as `/usr/local/etc/rc.d/keel_control_ha` and `sysrc keel_control_ha_enable=YES`; OpenRC: `scripts/init/keel-control-ha.openrc`. Keep `/etc/keelscale/ha.env` mode `0600` and the Cloudflare token readable only by root (`/root/.secrets/cf.ini`), or provide `KEEL_HA_DNS_READ_CMD` / `KEEL_HA_DNS_UPDATE_CMD`. The HA supervisor does not manage DERP nodes; existing `tailnet-smoke.sh` / `hs-failover.sh` checks remain useful. Offline simulation tests: `sh scripts/test-keel-control-ha.sh`.
+SSH host-key verification is fail-closed: set `FLEET_SSH_KNOWN_HOSTS` in `fleet.env` to a trusted `known_hosts` file (`KEEL_HA_ALLOW_SSH_TOFU=1` explicitly opts in to insecure `accept-new` TOFU). The daemon refreshes DNS asynchronously so a slow Cloudflare call cannot block lease renewal; the default local health probe cannot detect an external firewall/ingress outage, so set `KEEL_HA_PUBLIC_HEALTH_CHECK_CMD` (exit 0 means publicly reachable) for end-to-end verification. State sync carries a monotonic state epoch; followers reject stale state archives and candidates with stale state are denied votes.
+
+If `keel-control` uses a private CA, set `KEEL_HA_CA_CERT` to that CA bundle (or override the probe with `KEEL_HA_HEALTH_CHECK_CMD`). Keep `/etc/keelscale/ha.env` mode `0600`; the Cloudflare token `/root/.secrets/cf.ini` must be a regular root-only `0600` file (not a symlink), or provide `KEEL_HA_DNS_READ_CMD` / `KEEL_HA_DNS_UPDATE_CMD`. FreeBSD: install `packaging/freebsd/keel_control_ha` as `/usr/local/etc/rc.d/keel_control_ha`, put config at `/usr/local/etc/keelscale/ha.env` (mode `0600`), then `sysrc keel_control_ha_enable=YES`; OpenRC: `scripts/init/keel-control-ha.openrc`. Use `keel-control-ha fence-local` to force-stop the local service, then disable/remove the HA unit and `ha.env` to roll back to a standalone control node; the HA supervisor does not manage DERP nodes. Offline simulation tests: `sh scripts/test-keel-control-ha.sh`.
 
 ## Fleet Operations & Disaster Recovery
 
