@@ -555,25 +555,51 @@ probe_host() {
     return 1
   fi
   if is_systemd_host "$h"; then
-    svc_cmd="systemctl is-active headscale 2>/dev/null || echo inactive"
+    svc_cmd="systemctl is-active keel-control 2>/dev/null || echo inactive"
   else
-    svc_cmd="rc-service headscale status 2>/dev/null | head -n1 || echo unknown"
+    svc_cmd="rc-service keel-control status 2>/dev/null | head -n1 || echo unknown"
   fi
-  local svc health db_ok nodes_cnt cn_health
+  local svc health health_ok nodes_cnt cn_health ha_status ha_role ha_leader
   svc=$(run_root "$h" "$svc_cmd" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "err")
   health=$(run_root "$h" "curl -fsS -m 6 --resolve $DOMAIN:443:$ip https://$DOMAIN/health 2>/dev/null || echo fail" 2>/dev/null || echo "fail")
-  db_ok=$(run_root "$h" "sqlite3 /var/lib/headscale/db.sqlite \"PRAGMA quick_check;\" 2>/dev/null || echo err" 2>/dev/null || echo "err")
-  nodes_cnt=$(run_root "$h" "sqlite3 /var/lib/headscale/db.sqlite \"SELECT COUNT(*) FROM nodes;\" 2>/dev/null || echo 0" 2>/dev/null || echo "0")
-  if [ "$h" = "$STANDBY_INTL_HOST" ]; then
+  ha_status=$(run_root "$h" "keel-control-ha.sh status" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "ha_status_unavailable")
+  ha_role=$(printf '%s\n' "$ha_status" | tr ' ' '\n' | sed -n 's/^role=//p' | head -n1)
+  ha_leader=$(printf '%s\n' "$ha_status" | tr ' ' '\n' | sed -n 's/^leader=//p' | head -n1)
+  health_ok=$(run_root "$h" "keel-control health" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("err"); sys.exit(0)
+print("ok" if d.get("status") == "ok" and d.get("manifestValid") is True else "fail")
+' 2>/dev/null || echo "err")
+  nodes_cnt=$(run_root "$h" "keel-control nodes list --json" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(0); sys.exit(0)
+print(len(d) if isinstance(d, list) else 0)
+' 2>/dev/null || echo 0)
+  if [ "$h" = "$STANDBY_INTL_HOST" ] && [ "$ha_role" != "leader" ]; then
     cn_health="blocked_expected"
+  elif [ "$ha_role" != "leader" ]; then
+    cn_health="standby"
   elif [ -n "${SMOKE_CN_PROBE_HOST:-}" ]; then
     cn_health=$(ssh_run_n "$SMOKE_CN_PROBE_HOST" "curl -fsS -m 6 --resolve $DOMAIN:443:$ip https://$DOMAIN/health 2>/dev/null || echo fail" 2>/dev/null || echo "${SMOKE_CN_PROBE_HOST}_ssh_err")
   else
     cn_health="skipped"
   fi
-  printf '  %-7s (%-15s) svc=[%s] health=[%s] cn=[%s] db=%s nodes=%s\n' \
-    "$h" "$ip" "$svc" "$health" "$cn_health" "$db_ok" "$nodes_cnt"
-  [ "$health" = '{"status":"pass"}' ] && [ "$db_ok" = "ok" ]
+  printf '  %-7s (%-15s) svc=[%s] role=%s leader=%s health=[%s] cn=[%s] manifest=%s nodes=%s\n' \
+    "$h" "$ip" "$svc" "${ha_role:-unknown}" "${ha_leader:-unknown}" "$health" "$cn_health" "$health_ok" "$nodes_cnt"
+  if [ "$health_ok" != "ok" ] || [ -z "$ha_role" ]; then
+    return 1
+  fi
+  if [ "$ha_role" = "leader" ]; then
+    [ "$health" = '{"status":"pass"}' ]
+  else
+    [ "$ha_role" = "follower" ] && [ "$health" != '{"status":"pass"}' ]
+  fi
 }
 
 flush_router_dnsmasq() {
@@ -629,15 +655,16 @@ cmd_status() {
   probe_host "$STANDBY_CN_HOST" || true
   probe_host "$STANDBY_INTL_HOST" || true
 
-  log "Primary Sync State ($PRIMARY_HOST):"
-  if ssh_run_n "$PRIMARY_HOST" 'true' 2>/dev/null; then
-    local paused status_txt
-    paused=$(run_root "$PRIMARY_HOST" '[ -f /etc/headscale/SYNC_PAUSED ] && echo "PRESENT" || echo "absent"' 2>/dev/null || echo "unknown")
-    status_txt=$(run_root "$PRIMARY_HOST" 'cat /var/run/hs-sync.status 2>/dev/null || echo "missing"' 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')
-    printf '  SYNC_PAUSED=%s | status: %s\n' "$paused" "$status_txt"
-  else
-    printf '  %s ssh=DOWN\n' "$PRIMARY_HOST"
-  fi
+  log "Control HA State:"
+  local _ha_h _ha_line
+  for _ha_h in "$PRIMARY_HOST" "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
+    if ssh_run_n "$_ha_h" 'true' 2>/dev/null; then
+      _ha_line=$(run_root "$_ha_h" 'keel-control-ha.sh status' 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "ha_status_unavailable")
+      printf '  %-7s %s\n' "$_ha_h" "${_ha_line:-ha_status_unavailable}"
+    else
+      printf '  %-7s ssh=DOWN\n' "$_ha_h"
+    fi
+  done
 }
 
 cmd_failover() {

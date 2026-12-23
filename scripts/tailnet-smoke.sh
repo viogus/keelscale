@@ -1,6 +1,6 @@
 #!/bin/sh
-# tailnet smoke test: primary + standby control planes, sync freshness,
-# offsite backup freshness, control/DERP disk headroom, self-hosted DERPs,
+# tailnet smoke test: keel-control HA quorum/manifest, off-host backup freshness,
+# control/DERP disk headroom, self-hosted DERPs,
 # TLS certs, nodes online, router links, fleet keelscaled & VPS sshd auth audit,
 # and OpenWrt router apk + split-DNS status.
 # Requires a populated private/fleet.env or scripts/fleet.env (copy from scripts/fleet.env.example) or KEEL_FLEET_ENV.
@@ -141,19 +141,9 @@ done
 
 HS_STANDBY_CN_REGION="${HS_STANDBY_CN_REGION:-standby-1}"
 HS_STANDBY_INTL_REGION="${HS_STANDBY_INTL_REGION:-standby-2}"
-HS_SYNC_CN_KEY="${HS_SYNC_CN_KEY:-$(printf '%s' "$HS_STANDBY_CN_HOST" | tr '-' '_')}"
-HS_SYNC_INTL_KEY="${HS_SYNC_INTL_KEY:-$(printf '%s' "$HS_STANDBY_INTL_HOST" | tr '-' '_')}"
 DERP_HK_LABEL="${DERP_HK_LABEL:-$DERP_HK_NAME}"
 DERP_JP_LABEL="${DERP_JP_LABEL:-$DERP_JP_NAME}"
 DERP_SG_LABEL="${DERP_SG_LABEL:-$DERP_SG_NAME}"
-for _sync_k in "$HS_SYNC_CN_KEY" "$HS_SYNC_INTL_KEY"; do
-  case "$_sync_k" in
-    ""|*[!a-zA-Z0-9_]*)
-      echo "ERROR: Invalid sync status key identifier '$_sync_k'" >&2
-      exit 2
-      ;;
-  esac
-done
 
 SSH_BASE="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
 if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
@@ -514,6 +504,18 @@ ssh_stdin_exec() {
   set +f
   exec ssh "$@"
 }
+control_root_prefix() {
+  if in_word_list "$1" "${HS_SUDO_HOSTS:-}" || in_word_list "$1" "${FLEET_SMOKE_SUDO_NODES:-}"; then
+    printf 'sudo -n '
+  fi
+}
+control_host_ip() {
+  case "$1" in
+    "$HS_PRIMARY_HOST") printf '%s' "${HS_PRIMARY_IP:-}" ;;
+    "$HS_STANDBY_CN_HOST") printf '%s' "$HS_STANDBY_CN_IP" ;;
+    "$HS_STANDBY_INTL_HOST") printf '%s' "$HS_STANDBY_INTL_IP" ;;
+  esac
+}
 TMPD=""
 BG_PIDS=""
 cleanup() {
@@ -564,74 +566,121 @@ cert_exp_local() { # host:port servername
   fi
 }
 
-check_code "headscale /health"       "https://${HS_DOMAIN}/health" 200
-check_code "headscale /apple"        "https://${HS_DOMAIN}/apple" 200
-check_code "headscale /windows"      "https://${HS_DOMAIN}/windows" 200
+check_code "keel-control /health"   "https://${HS_DOMAIN}/health" 200
+check_code "keel-control /key"      "https://${HS_DOMAIN}/key" 200
 
-if in_word_list "$SMOKE_CN_PROBE_HOST" "$EXCLUDE_NODES" || in_word_list "$HS_STANDBY_CN_HOST" "$EXCLUDE_NODES"; then
-  skip "standby ${HS_STANDBY_CN_HOST} (${HS_STANDBY_CN_REGION})" "excluded"
-else
-  c_cn=$(ssh_n "$SMOKE_CN_PROBE_HOST" "curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve ${HS_DOMAIN}:443:${HS_STANDBY_CN_IP} https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
-  [ "$c_cn" = "200" ] && ok "standby ${HS_STANDBY_CN_HOST} (${HS_STANDBY_CN_REGION})" "$c_cn" || bad "standby ${HS_STANDBY_CN_HOST} (${HS_STANDBY_CN_REGION})" "${c_cn:-000}"
-fi
-
-if in_word_list "$HS_STANDBY_CN_HOST" "$EXCLUDE_NODES" || in_word_list "$HS_STANDBY_INTL_HOST" "$EXCLUDE_NODES"; then
-  skip "standby ${HS_STANDBY_INTL_HOST} (${HS_STANDBY_INTL_REGION})" "excluded"
-else
-  c_intl=$(ssh_n "$HS_STANDBY_CN_HOST" "curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve ${HS_DOMAIN}:443:${HS_STANDBY_INTL_IP} https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
-  [ "$c_intl" = "200" ] && ok "standby ${HS_STANDBY_INTL_HOST} (${HS_STANDBY_INTL_REGION})" "$c_intl" || bad "standby ${HS_STANDBY_INTL_HOST} (${HS_STANDBY_INTL_REGION})" "${c_intl:-000}"
-fi
-
-if in_word_list "$HS_PRIMARY_HOST" "$EXCLUDE_NODES"; then
-  sync_state="EXCLUDED"
-else
-  sync_state=$(ssh_n "$HS_PRIMARY_HOST" "
-  if [ -f /etc/headscale/SYNC_PAUSED ]; then
-    echo 'PAUSED'
-  elif [ -r /var/run/hs-sync.status ]; then
-    ts_epoch=''; s1=''; s2=''; dk=''; rc=''
-    while IFS='=' read -r k v || [ -n \"\$k\" ]; do
-      v=\$(printf '%s' \"\$v\" | sed -e 's/[[:space:]]*#.*//' -e 's/^[[:space:]\"'\'']*//' -e 's/[[:space:]\"'\'']*\$//')
-      case \"\$k\" in
-        ts_epoch) ts_epoch=\"\$v\" ;;
-        ${HS_SYNC_INTL_KEY}) s1=\"\$v\" ;;
-        ${HS_SYNC_CN_KEY}) s2=\"\$v\" ;;
-        derp_keys) dk=\"\$v\" ;;
-        rc) rc=\"\$v\" ;;
-      esac
-    done < /var/run/hs-sync.status
-    now=\$(date +%s)
-    case \"\$ts_epoch\" in
-      ''|0*|*[!0-9]*) echo 'INVALID' ;;
-      *) echo \"STATUS \$((now - ts_epoch)) \${s1:-?} \${s2:-?} \${dk:-?} \${rc:-?}\" ;;
-    esac
-  else
-    echo 'MISSING'
-  fi
-" 2>/dev/null || echo "SSH_FAIL")
-fi
-case "$sync_state" in
-  EXCLUDED)
-    skip "hs-sync freshness" "${HS_PRIMARY_HOST} excluded"
-    ;;
-  PAUSED)
-    ok "hs-sync freshness" "paused (failover)"
-    ;;
-  STATUS\ *)
-    set -f
-    set -- $sync_state
-    set +f
-    age="${2:-999999}"; s_intl="${3:-?}"; s_cn="${4:-?}"; s_dk="${5:-?}"; s_rc="${6:-?}"
-    if [ "$age" -ge -5 ] && [ "$age" -le 720 ] && [ "$s_intl" = "ok" ] && [ "$s_cn" = "ok" ] && [ "$s_dk" = "ok" ] && { [ "$s_rc" = "0" ] || [ "$s_rc" = "ok" ]; }; then
-      ok "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk} rc=${s_rc}"
-    else
-      bad "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk} rc=${s_rc}"
-    fi
+ha_raw=""
+for _ha_h in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
+  [ -n "$_ha_h" ] || continue
+  in_word_list "$_ha_h" "$EXCLUDE_NODES" && continue
+  _ha_pfx=$(control_root_prefix "$_ha_h")
+  _ha_line=$(ssh_n "$_ha_h" "${_ha_pfx}keel-control-ha.sh status 2>/dev/null" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+  ha_raw="${ha_raw}${_ha_h}|${_ha_line}
+"
+done
+ha_verdict=$(printf '%s' "$ha_raw" | python3 -c '
+import sys
+lines = [line.rstrip("\n") for line in sys.stdin if line.strip()]
+want = set(sys.argv[1].split())
+nodes = {}
+for line in lines:
+    host, _, rest = line.partition("|")
+    kv = {}
+    for tok in rest.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+    nodes[host] = kv
+errs = []
+if set(nodes) != want:
+    errs.append("ssh_fail:" + ",".join(sorted(want - set(nodes))))
+leaders = [h for h, kv in nodes.items() if kv.get("role") == "leader"]
+if len(leaders) != 1:
+    errs.append("leaders=" + (",".join(leaders) if leaders else "none"))
+leader = leaders[0] if len(leaders) == 1 else ""
+terms = set()
+min_lease = None
+for h, kv in nodes.items():
+    if kv.get("role") not in ("leader", "follower"):
+        errs.append(h + ":role=" + kv.get("role", "?"))
+    if leader and kv.get("leader") != leader:
+        errs.append(h + ":leader=" + kv.get("leader", "?"))
+    term = kv.get("term", "")
+    if not term:
+        errs.append(h + ":term=?")
+    terms.add(term)
+    if kv.get("quorum_lost_since") != "0":
+        errs.append(h + ":quorum_lost=" + kv.get("quorum_lost_since", "?"))
+    if kv.get("unhealthy_since") != "0":
+        errs.append(h + ":unhealthy=" + kv.get("unhealthy_since", "?"))
+    svc = kv.get("service", "?")
+    if h == leader:
+        if svc != "active":
+            errs.append(h + ":leader_service=" + svc)
+    elif svc != "inactive":
+        errs.append(h + ":follower_service=" + svc)
+    try:
+        until = int(kv.get("lease_until", "0"))
+        now = int(kv.get("now", "0"))
+        if until < now:
+            errs.append(h + ":lease_expired")
+        rem = until - now
+        min_lease = rem if min_lease is None else min(min_lease, rem)
+    except Exception:
+        errs.append(h + ":lease=parse")
+if len(terms) > 1:
+    errs.append("term_mismatch=" + ",".join(sorted(terms)))
+if errs:
+    print("FAIL " + "; ".join(errs))
+else:
+    term = next(iter(terms))
+    print("OK leader=%s term=%s lease=%ss" % (leader, term, min_lease))
+' "$(printf '%s' "$ha_raw" | awk -F'|' 'NF && $1 != "" {printf "%s%s", sep, $1; sep=" "}')" 2>/dev/null || echo "FAIL parse")
+kc_leader=""
+case "$ha_verdict" in
+  OK\ *)
+    kc_leader=$(printf '%s' "$ha_verdict" | sed -n 's/.*leader=\([^ ]*\).*/\1/p')
+    ok "control HA quorum" "${ha_verdict#OK }"
     ;;
   *)
-    bad "hs-sync freshness" "$sync_state"
+    bad "control HA quorum" "${ha_verdict#FAIL }"
     ;;
 esac
+
+if [ -n "$kc_leader" ]; then
+  _kc_pfx=$(control_root_prefix "$kc_leader")
+  _kc_health=$(ssh_n "$kc_leader" "${_kc_pfx}keel-control health 2>/dev/null" 2>/dev/null || true)
+  kc_health_state=$(printf '%s' "$_kc_health" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("FAIL no_json")
+    sys.exit(0)
+ok = d.get("status") == "ok" and d.get("manifestValid") is True
+print(("OK" if ok else "FAIL") + " status=%s manifestValid=%s dynamic=%s" % (d.get("status"), str(d.get("manifestValid")).lower(), d.get("dynamicNodes")))
+' 2>/dev/null || echo "FAIL parse")
+  case "$kc_health_state" in
+    OK\ *) ok "keel-control manifest" "${kc_health_state#OK }" ;;
+    *)      bad "keel-control manifest" "${kc_health_state#FAIL }" ;;
+  esac
+else
+  skip "keel-control manifest" "no HA leader"
+fi
+
+if [ -z "$kc_leader" ]; then
+  skip "control CN probe" "no HA leader"
+elif in_word_list "$SMOKE_CN_PROBE_HOST" "$EXCLUDE_NODES"; then
+  skip "control CN probe" "${SMOKE_CN_PROBE_HOST} excluded"
+else
+  _kc_ip=$(control_host_ip "$kc_leader")
+  if [ -z "$_kc_ip" ]; then
+    skip "control CN probe" "no ip for ${kc_leader}"
+  else
+    c_cn=$(ssh_n "$SMOKE_CN_PROBE_HOST" "curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve ${HS_DOMAIN}:443:${_kc_ip} https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
+    [ "$c_cn" = "200" ] && ok "control CN probe (${kc_leader})" "$c_cn" || bad "control CN probe (${kc_leader})" "${c_cn:-000}"
+  fi
+fi
 
 MAX_BK_AGE="${SMOKE_MAX_BACKUP_AGE_SEC:-129600}"
 case "$MAX_BK_AGE" in
@@ -749,12 +798,8 @@ for _dk_h in $DISK_HOSTS; do
     esac
   done
   if [ -z "$_dk_mb" ]; then
-    if [ "$_dk_h" = "$HS_PRIMARY_HOST" ] && [ "$sync_state" = "PAUSED" ]; then
-      disk_detail="${disk_detail:+$disk_detail }${_dk_h}=paused"
-    else
-      disk_bad=1
-      disk_detail="${disk_detail:+$disk_detail }${_dk_h}=fail"
-    fi
+    disk_bad=1
+    disk_detail="${disk_detail:+$disk_detail }${_dk_h}=fail"
   else
     if [ -z "$min_disk_mb" ] || [ "$_dk_mb" -lt "$min_disk_mb" ]; then
       min_disk_mb="$_dk_mb"
@@ -924,30 +969,38 @@ else
   bad "derp stun (${stun_cnt})" "$stun_detail"
 fi
 
-headscale_nodes_json() {
-  if in_word_list "$1" "${HS_SUDO_HOSTS:-}"; then
-    ssh_n "$1" 'sudo -n headscale nodes list -o json 2>/dev/null' 2>/dev/null || true
-  else
-    ssh_n "$1" 'headscale nodes list -o json 2>/dev/null' 2>/dev/null || true
-  fi
+keel_control_nodes_json() {
+  _kcn_pfx=$(control_root_prefix "$1")
+  ssh_n "$1" "${_kcn_pfx}keel-control nodes list --json 2>/dev/null" 2>/dev/null || true
 }
 
 nodes_json=""
-for _hs_q in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
+for _hs_q in "${kc_leader:-$HS_PRIMARY_HOST}" "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
+  [ -n "$_hs_q" ] || continue
   in_word_list "$_hs_q" "$EXCLUDE_NODES" && continue
-  nodes_json=$(headscale_nodes_json "$_hs_q")
+  nodes_json=$(keel_control_nodes_json "$_hs_q")
   [ -n "$nodes_json" ] && break
 done
+total=0
 if [ -n "$nodes_json" ]; then
-  counts=$(printf '%s' "$nodes_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(sum(1 for n in d if n.get("online")), len(d))' 2>/dev/null || echo "0 0")
-else
-  counts="0 0"
+  total=$(printf '%s' "$nodes_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d) if isinstance(d, list) else 0)' 2>/dev/null || echo 0)
 fi
-set -f
-set -- $counts
-set +f
-online="${1:-0}"
-total="${2:-0}"
+nodes_probe="$SMOKE_PING_FROM"
+if in_word_list "$nodes_probe" "$EXCLUDE_NODES"; then
+  nodes_probe="$SMOKE_CN_PROBE_HOST"
+fi
+online=0
+if in_word_list "$nodes_probe" "$EXCLUDE_NODES"; then
+  online=0
+else
+  online=$(ssh_n "$nodes_probe" 'keel status --json 2>/dev/null' 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+peers = d.get("peers") or []
+self_ok = 1 if d.get("backend_state") == "Running" else 0
+print(sum(1 for p in peers if p.get("online") is True) + self_ok)
+' 2>/dev/null || echo 0)
+fi
 EFFECTIVE_MIN_ONLINE=$((FLEET_MIN_NODES_ONLINE - EXCLUDE_COUNT))
 [ "$EFFECTIVE_MIN_ONLINE" -ge 1 ] || EFFECTIVE_MIN_ONLINE=1
 [ "$online" -ge "$EFFECTIVE_MIN_ONLINE" ] && ok "nodes online" "${online}/${total}" || bad "nodes online" "${online}/${total}"
@@ -1011,9 +1064,10 @@ except Exception:
     nodes = []
 out = []
 for n in nodes:
-    name = ((n.get("given_name") or n.get("name") or "").split(".")[0]).strip()
+    name = ((n.get("name") or n.get("given_name") or "").split(".")[0]).strip()
     if name in ex or (name not in known and any(name.startswith(e + "-") for e in ex)):
-        for ip in (n.get("ip_addresses") or []):
+        ips = n.get("addresses") or n.get("ipAddresses") or n.get("ip_addresses") or []
+        for ip in ips:
             out.append(str(ip).split("/")[0])
 print(" ".join(out))
 ' "$EXCLUDE_NODES" "$ALL_KNOWN" 2>/dev/null || true)
@@ -1501,8 +1555,6 @@ EOF
     '" 2>/dev/null || echo "ssh_fail")
     if [ "$hs_sshd_auth" = "pubkey_only" ]; then
       sshd_ok=$((sshd_ok + 1))
-    elif [ "$sync_state" = "PAUSED" ] && [ "$hs_sshd_auth" = "ssh_fail" ]; then
-      sshd_expected=$((sshd_expected - 1))
     else
       sshd_bad="${sshd_bad:+$sshd_bad, }${HS_PRIMARY_HOST}(${hs_sshd_auth:-fail})"
     fi
