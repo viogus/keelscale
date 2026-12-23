@@ -1252,14 +1252,14 @@ deploy_one() {
       OLD_KEEL_RUNNING=0
       for _kl in /etc/rc.d/S*keelscaled; do [ -e \"\$_kl\" ] && OLD_KEEL_ENABLED=1; done
       if [ -x /etc/init.d/keelscaled ] && /etc/init.d/keelscaled running 2>/dev/null; then OLD_KEEL_RUNNING=1; fi
-      printf '%s\\n' \"\$OLD_KEEL_ENABLED\" > \"\$RB/svc.enabled\" || exit 1
-      printf '%s\\n' \"\$OLD_KEEL_RUNNING\" > \"\$RB/svc.running\" || exit 1
+      printf \"%s\\n\" \"\$OLD_KEEL_ENABLED\" > \"\$RB/svc.enabled\" || exit 1
+      printf \"%s\\n\" \"\$OLD_KEEL_RUNNING\" > \"\$RB/svc.running\" || exit 1
       TS_WAS_ENABLED=0
       TS_WAS_RUNNING=0
       for _tsl in /etc/rc.d/S*tailscale; do [ -e \"\$_tsl\" ] && TS_WAS_ENABLED=1; done
       if [ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale running 2>/dev/null; then TS_WAS_RUNNING=1; fi
-      printf '%s\\n' \"\$TS_WAS_ENABLED\" > \"\$RB/ts.enabled\" || exit 1
-      printf '%s\\n' \"\$TS_WAS_RUNNING\" > \"\$RB/ts.running\" || exit 1
+      printf \"%s\\n\" \"\$TS_WAS_ENABLED\" > \"\$RB/ts.enabled\" || exit 1
+      printf \"%s\\n\" \"\$TS_WAS_RUNNING\" > \"\$RB/ts.running\" || exit 1
       : > /var/run/keelscale-deploy/no-restart
       if [ -f /etc/init.d/keelscaled.apk-new ] && [ ! -L /etc/init.d/keelscaled.apk-new ]; then rm -f /etc/init.d/keelscaled.apk-new; fi
       : > \"\$RB/applied\"
@@ -1606,7 +1606,7 @@ deploy_one() {
         systemctl is-active --quiet keelscaled.service 2>/dev/null && OLD_SVC_RUN=1
         ;;
       openrc)
-        rc-update show default 2>/dev/null | grep -Eq '(^|[[:space:]])keelscaled([[:space:]]|$)' && OLD_SVC_EN=1
+        rc-update show default 2>/dev/null | grep -Eq \"(^|[[:space:]])keelscaled([[:space:]]|\$)\" && OLD_SVC_EN=1
         rc-service keelscaled status >/dev/null 2>&1 && OLD_SVC_RUN=1
         ;;
       procd)
@@ -1614,8 +1614,8 @@ deploy_one() {
         /etc/init.d/keelscaled running 2>/dev/null && OLD_SVC_RUN=1
         ;;
     esac
-    printf '%s\\n' \"\$OLD_SVC_EN\" > \"\$RB/svc.enabled\" || exit 1
-    printf '%s\\n' \"\$OLD_SVC_RUN\" > \"\$RB/svc.running\" || exit 1
+    printf \"%s\\n\" \"\$OLD_SVC_EN\" > \"\$RB/svc.enabled\" || exit 1
+    printf \"%s\\n\" \"\$OLD_SVC_RUN\" > \"\$RB/svc.running\" || exit 1
     TS_EN=0
     TS_RUN=0
     case \"$init_sys\" in
@@ -1634,8 +1634,8 @@ deploy_one() {
         [ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale running 2>/dev/null && TS_RUN=1
         ;;
     esac
-    printf '%s\\n' \"\$TS_EN\" > \"\$RB/ts.enabled\" || exit 1
-    printf '%s\\n' \"\$TS_RUN\" > \"\$RB/ts.running\" || exit 1
+    printf \"%s\\n\" \"\$TS_EN\" > \"\$RB/ts.enabled\" || exit 1
+    printf \"%s\\n\" \"\$TS_RUN\" > \"\$RB/ts.running\" || exit 1
     if [ -f /etc/sysupgrade.conf ] && [ ! -L /etc/sysupgrade.conf ]; then
       cp -fp /etc/sysupgrade.conf \"\$RB/sysupgrade.conf\" || exit 1
     else

@@ -622,7 +622,7 @@ case "$sync_state" in
     set -- $sync_state
     set +f
     age="${2:-999999}"; s_intl="${3:-?}"; s_cn="${4:-?}"; s_dk="${5:-?}"; s_rc="${6:-?}"
-    if [ "$age" -ge -5 ] && [ "$age" -le 720 ] && [ "$s_intl" = "ok" ] && [ "$s_cn" = "ok" ] && [ "$s_dk" = "ok" ] && [ "$s_rc" = "ok" ]; then
+    if [ "$age" -ge -5 ] && [ "$age" -le 720 ] && [ "$s_intl" = "ok" ] && [ "$s_cn" = "ok" ] && [ "$s_dk" = "ok" ] && { [ "$s_rc" = "0" ] || [ "$s_rc" = "ok" ]; }; then
       ok "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk} rc=${s_rc}"
     else
       bad "hs-sync freshness" "${age}s ${HS_SYNC_INTL_KEY}=${s_intl} ${HS_SYNC_CN_KEY}=${s_cn} derp_keys=${s_dk} rc=${s_rc}"
