@@ -18,6 +18,7 @@ ConfigurationDirectory=keelscale
 ConfigurationDirectoryMode=0750
 NoNewPrivileges=true
 ProtectSystem=full
+ReadWritePaths=/etc/keelscale /var/lib/keelscale
 PrivateTmp=true
 RestrictSUIDSGID=true
 LimitNOFILE=4096

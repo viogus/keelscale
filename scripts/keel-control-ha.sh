@@ -418,9 +418,9 @@ setup_runtime_paths() {
     ""|*[!0-9]*) die "Invalid KEEL_HA_CONTROL_PORT: $CONTROL_PORT" ;;
   esac
   TICK_SECS="${KEEL_HA_TICK_SECS:-2}"
-  LEASE_SECS="${KEEL_HA_LEASE_SECS:-12}"
-  QUORUM_GRACE_SECS="${KEEL_HA_QUORUM_GRACE_SECS:-6}"
-  ELECTION_TIMEOUT_SECS="${KEEL_HA_ELECTION_TIMEOUT_SECS:-15}"
+  LEASE_SECS="${KEEL_HA_LEASE_SECS:-30}"
+  QUORUM_GRACE_SECS="${KEEL_HA_QUORUM_GRACE_SECS:-10}"
+  ELECTION_TIMEOUT_SECS="${KEEL_HA_ELECTION_TIMEOUT_SECS:-35}"
   PROMOTION_DELAY_SECS="${KEEL_HA_PROMOTION_DELAY_SECS:-3}"
   SYNC_SECS="${KEEL_HA_SYNC_SECS:-10}"
   HEALTH_GRACE_SECS="${KEEL_HA_HEALTH_GRACE_SECS:-20}"
@@ -484,10 +484,15 @@ lock_state() {
   if command -v flock >/dev/null 2>&1; then
     exec 9>"$KEEL_HA_STATE_DIR/state.lockfile" || return 1
     chmod 0600 "$KEEL_HA_STATE_DIR/state.lockfile" 2>/dev/null || true
-    if flock -w 10 9; then
-      LOCK_KIND=flock
-      return 0
-    fi
+    _lk_attempts=0
+    while [ "$_lk_attempts" -lt 100 ]; do
+      if flock -n 9 2>/dev/null; then
+        LOCK_KIND=flock
+        return 0
+      fi
+      sleep 0.1 2>/dev/null || sleep 1
+      _lk_attempts=$((_lk_attempts + 1))
+    done
     exec 9>&- 2>/dev/null || true
     return 1
   fi
@@ -634,7 +639,10 @@ service_active() {
   _sk=$(service_kind)
   case "$_sk" in
     systemd) systemctl is-active --quiet "$SERVICE_NAME" >/dev/null 2>&1 ;;
-    openrc) rc-service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
+    openrc)
+      rc-service "$SERVICE_NAME" status >/dev/null 2>&1 \
+        && pgrep -x "${KEEL_HA_PROCESS_NAME:-keel-control}" >/dev/null 2>&1
+      ;;
     freebsd) service "$SERVICE_NAME" status >/dev/null 2>&1 ;;
     fake) [ -f "$KEEL_HA_STATE_DIR/service.running" ] ;;
     *) return 1 ;;
@@ -645,7 +653,13 @@ service_start() {
   _sk=$(service_kind)
   case "$_sk" in
     systemd) systemctl start "$SERVICE_NAME" >/dev/null 2>&1 ;;
-    openrc) rc-service "$SERVICE_NAME" start >/dev/null 2>&1 ;;
+    openrc)
+      if rc-service "$SERVICE_NAME" status >/dev/null 2>&1 \
+        && ! pgrep -x "${KEEL_HA_PROCESS_NAME:-keel-control}" >/dev/null 2>&1; then
+        rc-service "$SERVICE_NAME" zap >/dev/null 2>&1 || true
+      fi
+      rc-service "$SERVICE_NAME" start >/dev/null 2>&1
+      ;;
     freebsd) service "$SERVICE_NAME" onestart >/dev/null 2>&1 ;;
     fake)
       : > "$KEEL_HA_STATE_DIR/service.running"
@@ -882,7 +896,7 @@ elif op == "update":
     upd = api(
         "PUT",
         f"/zones/{z['id']}/dns_records/{r['id']}",
-        {"type": "A", "name": domain, "content": new_ip, "ttl": 300, "proxied": False},
+        {"type": "A", "name": domain, "content": new_ip, "ttl": 60, "proxied": False},
     )
     if upd.get("content") != new_ip:
         sys.stderr.write("Cloudflare update returned mismatched content\n")
@@ -1457,6 +1471,30 @@ version:$(local_sha256 "$_ss_stage/version")"
   [ "$_ss_ok" -gt 0 ]
 }
 
+schedule_sync_refresh() {
+  _sy_lock="$KEEL_HA_STATE_DIR/sync.lock"
+  if ! mkdir -m 0700 "$_sy_lock" 2>/dev/null; then
+    _sy_pid=$(cat "$_sy_lock/pid" 2>/dev/null || true)
+    case "$_sy_pid" in
+      ""|*[!0-9]*) _sy_pid="" ;;
+    esac
+    if [ -n "$_sy_pid" ] && kill -0 "$_sy_pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -rf "$_sy_lock" 2>/dev/null || true
+    mkdir -m 0700 "$_sy_lock" 2>/dev/null || return 1
+  fi
+  (
+    _sy_rc=0
+    sync_state || _sy_rc=$?
+    rm -rf "$_sy_lock" 2>/dev/null || true
+    exit "$_sy_rc"
+  ) &
+  _sy_child=$!
+  printf '%s\n' "$_sy_child" > "$_sy_lock/pid" 2>/dev/null || true
+  return 0
+}
+
 fence_self() {
   _fs_reason="${1:-fence}"
   log "self-fencing on $NODE ($_fs_reason)"
@@ -1625,8 +1663,13 @@ attempt_election() {
     fi
   fi
   log "became leader for term $_ae_term"
-  sync_state || warn "initial state sync failed"
-  if lock_state; then
+  _ae_sync_ok=0
+  if [ "${HA_ASYNC_SYNC:-0}" = "1" ]; then
+    schedule_sync_refresh && _ae_sync_ok=1 || warn "initial state sync could not be scheduled"
+  else
+    sync_state && _ae_sync_ok=1 || warn "initial state sync failed"
+  fi
+  if [ "$_ae_sync_ok" = "1" ] && lock_state; then
     load_state
     [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && { HA_LAST_SYNC=$(now_epoch); save_state; }
     unlock_state
@@ -1762,12 +1805,20 @@ tick_leader() {
       fi
     fi
     if [ $((_tl_now - ${HA_LAST_SYNC:-0})) -ge "$SYNC_SECS" ] || [ "${HA_LAST_SYNC:-0}" -eq 0 ]; then
-      if sync_state; then
+      _tl_sync_ok=0
+      if [ "${HA_ASYNC_SYNC:-0}" = "1" ]; then
+        schedule_sync_refresh && _tl_sync_ok=1
+      else
+        sync_state && _tl_sync_ok=1
+      fi
+      if [ "$_tl_sync_ok" = "1" ]; then
         if lock_state; then
           load_state
           [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && { HA_LAST_SYNC=$(now_epoch); save_state; }
           unlock_state
         fi
+      elif [ "${HA_ASYNC_SYNC:-0}" != "1" ]; then
+        warn "state sync failed"
       fi
     fi
     return 0
@@ -1884,6 +1935,9 @@ cmd_daemon() {
   fence_self "daemon startup" || die "cannot fence local service at startup"
   if [ "${KEEL_HA_SYNC_DNS:-0}" != "1" ]; then
     HA_ASYNC_DNS=1
+  fi
+  if [ "${KEEL_HA_SYNC_STATE:-0}" != "1" ]; then
+    HA_ASYNC_SYNC=1
   fi
   trap '' HUP
   trap 'daemon_cleanup' INT TERM
