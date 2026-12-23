@@ -770,15 +770,10 @@ async fn drive_relay_alloc_round(
         if eligible_servers.is_empty() {
             continue;
         }
-        // If Auto is still pinned to a degraded Direct leg despite a healthy relay slot,
-        // only race relay servers with a better first-hop score than the best active relay.
-        // This prevents periodic upgrade probes from replacing a good active relay with a
-        // worse one when no better candidate exists.
-        let upgrading_from_degraded_direct = !healthy_or_inflight.is_empty()
-            && sock
-                .peer_udp_path_summary(&target_disco)
-                .is_some_and(|s| s.leg == ts_magicsock::ActiveUdpLeg::Direct);
-        if upgrading_from_degraded_direct {
+        // When one or more healthy/in-flight relay slots already exist, only race relay servers
+        // whose first-hop score beats the best active relay. This lets periodic upgrade races
+        // find a faster transit node without churning an already good active relay.
+        if !healthy_or_inflight.is_empty() {
             retain_better_relay_upgrade_candidates(
                 &mut eligible_servers,
                 &relay_servers,

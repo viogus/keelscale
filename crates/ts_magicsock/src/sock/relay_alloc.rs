@@ -592,23 +592,26 @@ impl MagicSock {
                     }
                 }
             } else {
-                // A non-degraded relay exists, but Auto may still have Direct selected: the
-                // Direct path is degraded yet the current relay does not clear the anti-flap
-                // threshold (e.g. direct 369 ms vs relay 291 ms). Periodically let the allocator
-                // race a better-ranked relay candidate instead of pinning this peer to the
-                // existing relay forever; `relay_driver` only offers candidates whose first-hop
-                // score improves on the active relay.
-                let saw_direct_selected = matches!(
-                    lock(&self.active_udp_legs).get(peer),
-                    Some(ActiveUdpLeg::Direct)
-                );
-                let direct_degraded = policy == PathPolicy::Auto
-                    && saw_direct_selected
-                    && lock(&self.paths)
-                        .get(peer)
-                        .and_then(|pp| pp.best_quality(now))
-                        .is_some_and(|dq| dq.is_degraded());
-                if !direct_degraded {
+                // A non-degraded relay exists, but it may not be the best available transit
+                // candidate (e.g. Auto is pinned to Direct because this relay does not clear the
+                // anti-flap threshold, or a healthy-but-slower relay slot was allocated before
+                // a better-ranked candidate appeared). Periodically let the allocator race a
+                // better-ranked candidate instead of pinning the peer to the existing relay
+                // forever; `relay_driver` only offers candidates whose first-hop score improves
+                // on the best active relay, so this does not churn good slots.
+                let allow_upgrade_race = match policy {
+                    PathPolicy::DirectFirst => false,
+                    PathPolicy::RelayPreferred | PathPolicy::RelayOnly => true,
+                    PathPolicy::Auto => match lock(&self.active_udp_legs).get(peer).copied() {
+                        Some(ActiveUdpLeg::PeerRelay) => true,
+                        Some(ActiveUdpLeg::Direct) => lock(&self.paths)
+                            .get(peer)
+                            .and_then(|pp| pp.best_quality(now))
+                            .is_some_and(|dq| dq.is_degraded()),
+                        None => true,
+                    },
+                };
+                if !allow_upgrade_race {
                     return false;
                 }
             }

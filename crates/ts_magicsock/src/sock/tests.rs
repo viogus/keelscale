@@ -8073,6 +8073,14 @@ async fn smart_path_upgrade_race_when_direct_degraded_and_existing_relay_healthy
         a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
         "past cooldown, a still-degraded Direct leg may race a better relay candidate"
     );
+
+    // Even when Auto already selected a non-degraded relay, a slower relay slot must not block a
+    // periodic race for a better-ranked transit candidate.
+    lock(&a.active_udp_legs).insert(peer, crate::quality::ActiveUdpLeg::PeerRelay);
+    assert!(
+        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        "selected non-degraded relay must still permit periodic better-candidate upgrades"
+    );
 }
 
 #[tokio::test]
