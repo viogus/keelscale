@@ -272,7 +272,7 @@ if (
   # shellcheck disable=SC1090,SC1091
   . "$TMP/nodes/primary/env"
   set +a
-  KEEL_HA_SSH_HOOK=""
+  export KEEL_HA_SSH_HOOK=""
   unset FLEET_SSH_KNOWN_HOSTS KEEL_HA_ALLOW_SSH_TOFU
   sh "$HA_SCRIPT" --node primary status
 ) >/dev/null 2>&1; then
