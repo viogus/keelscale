@@ -8021,6 +8021,61 @@ async fn smart_path_cold_start_grace_remembered_score_idle_stop_and_degraded_rel
 }
 
 #[tokio::test]
+async fn smart_path_upgrade_race_when_direct_degraded_and_existing_relay_healthy() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(91_001);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    let direct_ep: SocketAddr = "198.51.100.47:41641".parse().unwrap();
+
+    a.set_netmap_endpoints(peer, [direct_ep]);
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+
+    // Direct is degraded (340 ms) but the confirmed 300 ms relay is non-degraded and still does
+    // not clear the Auto anti-flap threshold (340 * 80% = 272 ms < 260 * 1.15 + 5 + 15 ≈ 319 ms).
+    // `select_udp_leg` therefore pins the peer to Direct; the allocator must still be allowed to
+    // periodically race a better-ranked relay candidate instead of permanently suppressing all
+    // allocations because a healthy relay slot exists.
+    let t0 = Instant::now();
+    a.inject_direct_sample_for_test(peer, direct_ep, Duration::from_millis(340), 0);
+    {
+        let mut relay = lock(&a.relay_paths);
+        let rp = relay.get_mut(&peer).expect("confirmed relay path");
+        for seq in 0..8u8 {
+            let tx = [130 + seq; 12];
+            assert!(rp.note_ping_sent(tx, fx.addr, t0));
+            assert!(rp.note_pong(tx, t0 + Duration::from_millis(300)).is_some());
+        }
+    }
+    a.note_peer_activity(&peer, t0);
+    assert!(matches!(
+        a.select_udp_leg(&peer, t0),
+        Some(crate::SelectedUdpLeg::Direct { .. })
+    ));
+    assert!(
+        a.wants_relay_standby(&peer, t0 + Duration::from_millis(100)),
+        "healthy relay that does not beat a degraded Direct leg must still permit an upgrade race"
+    );
+
+    let srv_disco = DiscoPrivateKey::random().public_key();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    assert!(
+        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(6)),
+        "upgrade races must respect RELAY_RESELECT_COOLDOWN"
+    );
+    assert!(
+        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        "past cooldown, a still-degraded Direct leg may race a better relay candidate"
+    );
+}
+
+#[tokio::test]
 async fn h02_netmap_endpoints_reject_ssrf_and_prevent_cross_peer_attribution_hijack() {
     let sock = MagicSock::bind(
         "0.0.0.0:0".parse().unwrap(),

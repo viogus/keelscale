@@ -668,6 +668,25 @@ pub(super) fn pick_relay_race_pair<'a>(
     picks
 }
 
+/// Restrict an upgrade race to candidates that actually improve on the best active healthy relay
+/// first-hop score. Used when Auto is still pinned to a degraded Direct leg and a healthy relay
+/// slot exists, so periodic upgrade probes do not displace a good relay with a worse candidate.
+fn retain_better_relay_upgrade_candidates(
+    eligible: &mut Vec<&RelayServerCandidate>,
+    relay_servers: &[RelayServerCandidate],
+    healthy_or_inflight: &[DiscoPublicKey],
+) {
+    let Some(best_active_score) = relay_servers
+        .iter()
+        .filter(|srv| healthy_or_inflight.contains(&srv.disco))
+        .map(|srv| srv.score_ms)
+        .min()
+    else {
+        return;
+    };
+    eligible.retain(|srv| srv.score_ms < best_active_score);
+}
+
 async fn drive_relay_alloc_round(
     sock: &MagicSock,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
@@ -750,6 +769,24 @@ async fn drive_relay_alloc_round(
             .collect();
         if eligible_servers.is_empty() {
             continue;
+        }
+        // If Auto is still pinned to a degraded Direct leg despite a healthy relay slot,
+        // only race relay servers with a better first-hop score than the best active relay.
+        // This prevents periodic upgrade probes from replacing a good active relay with a
+        // worse one when no better candidate exists.
+        let upgrading_from_degraded_direct = !healthy_or_inflight.is_empty()
+            && sock
+                .peer_udp_path_summary(&target_disco)
+                .is_some_and(|s| s.leg == ts_magicsock::ActiveUdpLeg::Direct);
+        if upgrading_from_degraded_direct {
+            retain_better_relay_upgrade_candidates(
+                &mut eligible_servers,
+                &relay_servers,
+                &healthy_or_inflight,
+            );
+            if eligible_servers.is_empty() {
+                continue;
+            }
         }
         eligible_servers.sort_by_key(|s| {
             (
@@ -1098,6 +1135,39 @@ mod tests {
         assert_eq!(*relay.attempts.lock().unwrap(), 2);
         assert_eq!(relay.sent.lock().unwrap().as_slice(), &[target_node]);
         assert!(sock.drain_via_announcements().is_empty());
+    }
+
+    #[test]
+    fn relay_upgrade_filter_only_allows_better_first_hop_candidates() {
+        let mk = |score_ms: u64, disco: DiscoPublicKey| RelayServerCandidate {
+            id: "n".to_owned(),
+            hostname: "h".to_owned(),
+            node_key: NodePrivateKey::random().public_key(),
+            disco,
+            derp_region: None,
+            score_ms,
+            score_source: "live-direct",
+        };
+        let active_disco = DiscoPrivateKey::random().public_key();
+        let better_disco = DiscoPrivateKey::random().public_key();
+        let worse_disco = DiscoPrivateKey::random().public_key();
+        let active = mk(154, active_disco);
+        let better = mk(129, better_disco);
+        let worse = mk(360, worse_disco);
+        let servers = vec![
+            mk(154, active_disco),
+            mk(129, better_disco),
+            mk(360, worse_disco),
+        ];
+        let healthy = vec![active.disco];
+        let mut eligible = vec![&better, &worse];
+        retain_better_relay_upgrade_candidates(&mut eligible, &servers, &healthy);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].score_ms, 129);
+
+        let mut only_worse = vec![&worse];
+        retain_better_relay_upgrade_candidates(&mut only_worse, &servers, &healthy);
+        assert!(only_worse.is_empty());
     }
 
     #[tokio::test]

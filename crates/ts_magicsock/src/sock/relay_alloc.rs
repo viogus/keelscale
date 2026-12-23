@@ -579,17 +579,36 @@ impl MagicSock {
             .best_usable(peer, now)
             .and_then(|rp| rp.usable_quality(now));
         if let Some(rq) = relay_usable_q {
-            if !rq.is_relay_degraded() {
-                return false;
-            }
-            // If a healthy non-degraded direct path already exists under Auto/DirectFirst,
-            // `select_udp_leg` will already prefer Direct without needing a new relay allocation.
-            if !policy.always_wants_relay_standby() {
-                let has_healthy_direct = lock(&self.paths)
-                    .get(peer)
-                    .and_then(|pp| pp.best_quality(now))
-                    .is_some_and(|dq| policy == PathPolicy::DirectFirst || !dq.is_degraded());
-                if has_healthy_direct {
+            if rq.is_relay_degraded() {
+                // If a healthy non-degraded direct path already exists under Auto/DirectFirst,
+                // `select_udp_leg` will already prefer Direct without needing a new relay allocation.
+                if !policy.always_wants_relay_standby() {
+                    let has_healthy_direct = lock(&self.paths)
+                        .get(peer)
+                        .and_then(|pp| pp.best_quality(now))
+                        .is_some_and(|dq| policy == PathPolicy::DirectFirst || !dq.is_degraded());
+                    if has_healthy_direct {
+                        return false;
+                    }
+                }
+            } else {
+                // A non-degraded relay exists, but Auto may still have Direct selected: the
+                // Direct path is degraded yet the current relay does not clear the anti-flap
+                // threshold (e.g. direct 369 ms vs relay 291 ms). Periodically let the allocator
+                // race a better-ranked relay candidate instead of pinning this peer to the
+                // existing relay forever; `relay_driver` only offers candidates whose first-hop
+                // score improves on the active relay.
+                let saw_direct_selected = matches!(
+                    lock(&self.active_udp_legs).get(peer),
+                    Some(ActiveUdpLeg::Direct)
+                );
+                let direct_degraded = policy == PathPolicy::Auto
+                    && saw_direct_selected
+                    && lock(&self.paths)
+                        .get(peer)
+                        .and_then(|pp| pp.best_quality(now))
+                        .is_some_and(|dq| dq.is_degraded());
+                if !direct_degraded {
                     return false;
                 }
             }
