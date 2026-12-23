@@ -439,6 +439,7 @@ fn warm_auto_exit_candidates(sock: &MagicSock, peer_db: &RwLock<Option<Arc<PeerD
 }
 
 async fn flush_via_announcements(sock: &MagicSock, relay: &impl DiscoRelay) {
+    let mut failed = Vec::new();
     for via in sock.drain_via_announcements() {
         let region = match via
             .target_region
@@ -448,10 +449,19 @@ async fn flush_via_announcements(sock: &MagicSock, relay: &impl DiscoRelay) {
             Some(r) => Some(r),
             None => relay.region_for_node(via.target_node).await,
         };
-        if let Some(region) = region {
-            relay.send_disco(via.target_node, region, via.frame).await;
+        let queued = match region {
+            Some(region) => {
+                relay
+                    .send_disco(via.target_node, region, via.frame.clone())
+                    .await
+            }
+            None => false,
+        };
+        if !queued {
+            failed.push(via);
         }
     }
+    sock.requeue_via_announcements(failed);
 }
 
 #[derive(Clone, Debug)]
@@ -774,8 +784,14 @@ async fn drive_relay_alloc_round(
                 Some(r) => Some(r),
                 None => relay.region_for_node(chosen.node_key).await,
             };
-            if let Some(region) = srv_region {
-                relay.send_disco(chosen.node_key, region, frame).await;
+            if let Some(region) = srv_region
+                && !relay.send_disco(chosen.node_key, region, frame).await
+            {
+                tracing::trace!(
+                    server = %chosen.hostname,
+                    target = %target_node,
+                    "relay allocation request not queued; will retry"
+                );
             }
         }
         if sent_any > 0 {
@@ -900,8 +916,14 @@ mod tests {
     }
 
     impl DiscoRelay for CapturingDiscoRelay {
-        async fn send_disco(&self, dst: NodePublicKey, region: ts_derp::RegionId, _frame: Vec<u8>) {
+        async fn send_disco(
+            &self,
+            dst: NodePublicKey,
+            region: ts_derp::RegionId,
+            _frame: Vec<u8>,
+        ) -> bool {
             self.sent.lock().unwrap().push((dst, region));
+            true
         }
 
         async fn region_for_node(&self, _peer: NodePublicKey) -> Option<ts_derp::RegionId> {
@@ -1004,6 +1026,78 @@ mod tests {
             assert_eq!(sent[1], (srv_sg.node_key, reg_sg));
         }
         assert_eq!(attempts.get(&target_disco).copied(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn via_announcement_retries_after_transient_disco_send_failure() {
+        use core::num::NonZeroU32;
+        use std::sync::Mutex;
+        use ts_magicsock::ViaAnnouncement;
+
+        #[derive(Default)]
+        struct FlakyRelay {
+            attempts: Mutex<usize>,
+            sent: Mutex<Vec<NodePublicKey>>,
+        }
+
+        impl DiscoRelay for FlakyRelay {
+            async fn region_for_node(&self, _node: NodePublicKey) -> Option<ts_derp::RegionId> {
+                NonZeroU32::new(902).map(ts_derp::RegionId)
+            }
+
+            async fn send_disco(
+                &self,
+                peer: NodePublicKey,
+                _region: ts_derp::RegionId,
+                _frame: Vec<u8>,
+            ) -> bool {
+                let mut attempts = self.attempts.lock().unwrap();
+                *attempts += 1;
+                if *attempts == 1 {
+                    return false;
+                }
+                self.sent.lock().unwrap().push(peer);
+                true
+            }
+        }
+
+        let sock = MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let target_node = NodePrivateKey::random().public_key();
+        sock.requeue_via_announcements(vec![ViaAnnouncement {
+            target_peer_disco: DiscoPrivateKey::random().public_key(),
+            target_node,
+            target_region: Some(902),
+            frame: vec![0x07, 1, 2, 3],
+        }]);
+        let relay = FlakyRelay::default();
+
+        flush_via_announcements(&sock, &relay).await;
+        assert_eq!(*relay.attempts.lock().unwrap(), 1);
+        assert!(relay.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            sock.drain_via_announcements().len(),
+            1,
+            "failed frame requeued"
+        );
+
+        // Re-queue the drained frame and verify a successful retry drains it for good.
+        let mut retry = vec![ViaAnnouncement {
+            target_peer_disco: DiscoPrivateKey::random().public_key(),
+            target_node,
+            target_region: Some(902),
+            frame: vec![0x07, 1, 2, 3],
+        }];
+        sock.requeue_via_announcements(core::mem::take(&mut retry));
+        flush_via_announcements(&sock, &relay).await;
+        assert_eq!(*relay.attempts.lock().unwrap(), 2);
+        assert_eq!(relay.sent.lock().unwrap().as_slice(), &[target_node]);
+        assert!(sock.drain_via_announcements().is_empty());
     }
 
     #[tokio::test]

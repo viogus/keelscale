@@ -1305,12 +1305,14 @@ trait DiscoRelay: Send + Sync {
     ) -> impl Future<Output = Option<ts_derp::RegionId>> + Send;
 
     /// Relay the sealed disco `frame` to `peer` through `region`.
+    ///
+    /// Returns `false` when the frame was not queued and should be retried.
     fn send_disco(
         &self,
         peer: NodePublicKey,
         region: ts_derp::RegionId,
         frame: Vec<u8>,
-    ) -> impl Future<Output = ()> + Send;
+    ) -> impl Future<Output = bool> + Send;
 }
 
 impl DiscoRelay for ActorRef<Multiderp> {
@@ -1325,16 +1327,25 @@ impl DiscoRelay for ActorRef<Multiderp> {
         }
     }
 
-    async fn send_disco(&self, peer: NodePublicKey, region: ts_derp::RegionId, frame: Vec<u8>) {
-        if let Err(e) = self
-            .tell(multiderp::SendDisco {
+    async fn send_disco(
+        &self,
+        peer: NodePublicKey,
+        region: ts_derp::RegionId,
+        frame: Vec<u8>,
+    ) -> bool {
+        match self
+            .ask(multiderp::SendDisco {
                 peer,
                 region,
                 frame,
             })
             .await
         {
-            tracing::trace!(error = %e, "relaying call-me-maybe to multiderp");
+            Ok(queued) => queued,
+            Err(e) => {
+                tracing::trace!(error = %e, "relaying call-me-maybe to multiderp");
+                false
+            }
         }
     }
 }

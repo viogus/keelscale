@@ -965,6 +965,25 @@ impl MagicSock {
         st.ready_via.drain(..).collect()
     }
 
+    /// Put `CallMeMaybeVia` announcements back after a transient DERP send failure.
+    ///
+    /// `flush_via_announcements` drains the ready queue before sending; if the peer's DERP
+    /// region is not established yet or its per-region queue is full, dropping the frame
+    /// permanently leaves the peer unaware of our relay endpoint until a fresh allocation
+    /// succeeds. Re-queueing lets the allocator's next tick retry without busy-looping.
+    pub fn requeue_via_announcements(&self, vias: Vec<ViaAnnouncement>) {
+        if self.only_tcp_443() || vias.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.relay_alloc);
+        for via in vias {
+            if st.ready_via.len() >= MAX_READY_VIA_ANNOUNCEMENTS {
+                st.ready_via.pop_front();
+            }
+            st.ready_via.push_back(via);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_direct_sample_for_test(
         &self,

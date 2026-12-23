@@ -1492,8 +1492,14 @@ impl DiscoRelay for RecordingRelay {
         Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()))
     }
 
-    async fn send_disco(&self, peer: NodePublicKey, _region: ts_derp::RegionId, _: Vec<u8>) {
+    async fn send_disco(
+        &self,
+        peer: NodePublicKey,
+        _region: ts_derp::RegionId,
+        _: Vec<u8>,
+    ) -> bool {
         self.0.lock().unwrap().push(peer);
+        true
     }
 }
 

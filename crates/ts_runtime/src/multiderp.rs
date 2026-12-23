@@ -648,9 +648,15 @@ impl Multiderp {
     /// Relay a raw sealed disco frame (e.g. a CallMeMaybe) to `peer` through DERP region `region`.
     ///
     /// Wakes the region's connection if it is not currently established (the queued frame counts
-    /// as activity). If the region is unknown (not in the last derp map) the frame is dropped with
-    /// a warning. A full per-region queue also drops the frame; it is retried on the next cadence.
-    pub async fn send_disco(&mut self, peer: NodePublicKey, region: RegionId, frame: Vec<u8>) {
+    /// as activity). Returns `false` when the frame was not queued (unknown/not-yet-established
+    /// region, full/closed per-region queue, or a peer that is no longer a valid tunnel owner) so
+    /// the caller can retry on its next cadence instead of silently losing the announcement.
+    pub async fn send_disco(
+        &mut self,
+        peer: NodePublicKey,
+        region: RegionId,
+        frame: Vec<u8>,
+    ) -> bool {
         let admitted = {
             let db = poisoned_read(&self.peer_db);
             db.as_ref().is_some_and(|d| {
@@ -660,11 +666,11 @@ impl Multiderp {
         };
         if !admitted {
             tracing::trace!("dropping disco relay to expired or unsigned peer");
-            return;
+            return false;
         }
         let Some(region_info) = self.regions.get(&region).cloned() else {
             tracing::warn!(region_id = %region, "no derp region info, dropping disco frame");
-            return;
+            return false;
         };
 
         self.ensure_region(region, &region_info, self.env.shutdown.clone())
@@ -672,12 +678,14 @@ impl Multiderp {
 
         let Some(entry) = self.derps.get(&region) else {
             tracing::warn!(region_id = %region, "region not established, dropping disco frame");
-            return;
+            return false;
         };
 
         if let Err(e) = entry.disco_tx.try_send((peer, frame)) {
             tracing::trace!(error = %e, region_id = %region, "disco relay queue full or closed, dropping frame");
+            return false;
         }
+        true
     }
 }
 
@@ -750,10 +758,10 @@ impl Message<SetDirectSock> for Multiderp {
 }
 
 impl Message<SendDisco> for Multiderp {
-    type Reply = ();
+    type Reply = bool;
 
-    async fn handle(&mut self, msg: SendDisco, _ctx: &mut Context<Self, Self::Reply>) {
-        self.send_disco(msg.peer, msg.region, msg.frame).await;
+    async fn handle(&mut self, msg: SendDisco, _ctx: &mut Context<Self, Self::Reply>) -> bool {
+        self.send_disco(msg.peer, msg.region, msg.frame).await
     }
 }
 
