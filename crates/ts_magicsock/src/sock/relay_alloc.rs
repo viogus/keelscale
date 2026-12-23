@@ -556,13 +556,13 @@ impl MagicSock {
     /// Last-measured direct UDP quality score (`effective_score_ms`) for `peer`, retained across
     /// `TRUST_DURATION` idle lapses so `DirectManager` can rank idle relay servers by real
     /// historical RTT/loss rather than falling back to `NodePublicKey` sort order.
-    pub fn remembered_direct_score_ms(&self, peer: &DiscoPublicKey) -> Option<u64> {
+    pub fn remembered_direct_score_ms(&self, peer: &DiscoPublicKey, now: Instant) -> Option<u64> {
         if !self.path_policy().allows_direct() {
             return None;
         }
         lock(&self.paths)
             .get(peer)
-            .and_then(|pp| pp.remembered_direct_quality())
+            .and_then(|pp| pp.remembered_direct_quality(now))
             .and_then(|q| q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0))
     }
 
@@ -634,7 +634,7 @@ impl MagicSock {
                     pp.best_quality(now),
                     pp.has_candidates(),
                     pp.active_duration(now),
-                    pp.remembered_direct_quality(),
+                    pp.remembered_direct_quality(now),
                 ),
                 None => (None, false, None, None),
             }

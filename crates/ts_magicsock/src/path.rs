@@ -36,6 +36,13 @@ use crate::{disco::TxId, quality::ProbeQuality};
 /// Matches Go magicsock's `trustUDPAddrDuration` (6.5s).
 pub const TRUST_DURATION: Duration = Duration::from_millis(6500);
 
+/// Maximum age of remembered direct probe quality before it is discarded.
+///
+/// Idle relay-server paths are refreshed periodically; dropping stale samples prevents a single
+/// transient RTT outlier (for example a pong delayed during a restart) from permanently skewing
+/// relay ranking.
+pub const REMEMBERED_QUALITY_MAX_AGE: Duration = Duration::from_secs(60);
+
 /// Re-ping the best path once it is within this much of its `trust_until` expiry — *before* trust
 /// lapses, not after. Go magicsock re-pings the active best path on a `heartbeatInterval` (3s)
 /// cadence so trust is refreshed well inside the 6.5s `trustUDPAddrDuration` and an active direct
@@ -254,6 +261,8 @@ struct Candidate {
     gso_disabled: bool,
     /// Rolling EWMA RTT + 8-probe delivery bitmap for this candidate endpoint.
     quality: ProbeQuality,
+    /// When `quality` was last updated from a pong or attributed loss.
+    quality_at: Option<Instant>,
     /// True once a solicited `Pong` returned from the exact canonical `(ip, port)` of this
     /// candidate (`RT2 H-1`, `Dual 2A M-3`), preserved across netmap reconcile.
     source_verified: bool,
@@ -1293,6 +1302,13 @@ impl PeerPaths {
                 && inflight.track_loss
                 && let Some(cand) = candidates.get_mut(&inflight.to)
             {
+                if cand
+                    .quality_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+                {
+                    cand.quality = ProbeQuality::default();
+                }
+                cand.quality_at = Some(now);
                 cand.quality.record_loss();
             }
             alive
@@ -1340,6 +1356,13 @@ impl PeerPaths {
                 }
             }
             cand.latency = Some(latency);
+            if cand
+                .quality_at
+                .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+            {
+                cand.quality = ProbeQuality::default();
+            }
+            cand.quality_at = Some(now);
             cand.quality.record_pong(latency);
             self.recompute_best(now, to);
         }
@@ -1488,16 +1511,21 @@ impl PeerPaths {
     /// Never used to route datagrams directly without fresh pong confirmation; used only as a
     /// non-binding historical hint for ranking idle relay servers and skipping the cold-start
     /// direct grace window on peers already known to have degraded direct paths.
-    pub fn remembered_direct_quality(&self) -> Option<ProbeQuality> {
+    pub fn remembered_direct_quality(&self, now: Instant) -> Option<ProbeQuality> {
+        let fresh = |c: &Candidate| {
+            c.quality_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE)
+                && c.quality.ewma_rtt().is_some()
+        };
         if let Some(best) = self.best
             && let Some(cand) = self.candidates.get(&best)
-            && cand.quality.ewma_rtt().is_some()
+            && fresh(cand)
         {
             return Some(cand.quality);
         }
         self.candidates
             .values()
-            .filter(|c| c.quality.ewma_rtt().is_some())
+            .filter(|c| fresh(c))
             .min_by_key(|c| {
                 c.quality
                     .effective_score_ms(crate::quality::DEFAULT_DIRECT_COST_PERMILLE, 0)

@@ -87,7 +87,7 @@ impl MagicSock {
                         .active_duration(now)
                         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                     let rem_score = if policy.allows_direct() {
-                        pp.remembered_direct_quality()
+                        pp.remembered_direct_quality(now)
                             .and_then(|q| q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0))
                     } else {
                         None

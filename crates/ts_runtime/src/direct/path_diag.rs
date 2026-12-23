@@ -187,7 +187,8 @@ impl Message<InspectPeerPath> for DirectManager {
 
         let (candidate_relays, diag) = match (&self.sock, target_node.disco_key) {
             (Some(sock), Some(target_disco)) => {
-                let (servers, _) = collect_relay_server_candidates(sock, &db, me.as_ref(), &grants);
+                let (servers, _) =
+                    collect_relay_server_candidates(sock, &db, me.as_ref(), &grants, now);
                 let (healthy_or_inflight, degraded_for_target) =
                     sock.relay_server_health_for_target(&target_disco, now);
 

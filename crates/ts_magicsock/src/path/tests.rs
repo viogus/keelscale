@@ -1471,3 +1471,34 @@ fn note_pong_source_verified_creates_bounded_learned_candidate() {
     );
     assert!(!p.has_candidate(absent2));
 }
+
+#[test]
+fn stale_remembered_direct_quality_expires_and_resets_on_next_pong() {
+    let mut p = PeerPaths::default();
+    let addr: SocketAddr = "203.0.113.90:41641".parse().unwrap();
+    p.add_netmap_candidates([addr]);
+    let start = Instant::now();
+    p.note_ping_sent(tx(1), addr, start);
+    p.note_pong(tx(1), addr, start + Duration::from_millis(2_000));
+    assert_eq!(
+        p.remembered_direct_quality(start + Duration::from_secs(1))
+            .and_then(|q| q.ewma_rtt()),
+        Some(Duration::from_millis(2_000))
+    );
+
+    let stale =
+        start + Duration::from_millis(2_000) + REMEMBERED_QUALITY_MAX_AGE + Duration::from_secs(1);
+    assert!(
+        p.remembered_direct_quality(stale).is_none(),
+        "stale remembered quality must not permanently skew relay ranking"
+    );
+
+    p.note_ping_sent(tx(2), addr, stale);
+    p.note_pong(tx(2), addr, stale + Duration::from_millis(40));
+    assert_eq!(
+        p.remembered_direct_quality(stale + Duration::from_millis(41))
+            .and_then(|q| q.ewma_rtt()),
+        Some(Duration::from_millis(40)),
+        "a fresh pong after staleness starts a new quality window"
+    );
+}

@@ -7934,9 +7934,15 @@ async fn smart_path_cold_start_grace_remembered_score_idle_stop_and_degraded_rel
     // 2. Fast direct sample (`45 ms`) stays remembered across `TRUST_DURATION` expiry so idle
     // relay servers remain ranked by real direct RTT without holding a live trusted route.
     a.inject_direct_sample_for_test(peer, direct_ep, Duration::from_millis(45), 0);
-    assert_eq!(a.remembered_direct_score_ms(&peer), Some(45));
+    assert_eq!(
+        a.remembered_direct_score_ms(&peer, Instant::now()),
+        Some(45)
+    );
     let after_trust = Instant::now() + crate::TRUST_DURATION + Duration::from_secs(1);
-    assert_eq!(a.remembered_direct_score_ms(&peer), Some(45));
+    assert_eq!(
+        a.remembered_direct_score_ms(&peer, Instant::now()),
+        Some(45)
+    );
     let _ = after_trust;
 
     // If a peer's remembered direct path is already known to be degraded (`>= 180 ms`), cold start

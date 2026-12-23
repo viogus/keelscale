@@ -9,6 +9,7 @@ use core::{
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
+    time::Instant,
 };
 
 use tokio::sync::watch;
@@ -510,6 +511,7 @@ pub(crate) fn rank_relay_server_score(
     disco: &DiscoPublicKey,
     srv_region: Option<ts_derp::RegionId>,
     my_region: Option<ts_derp::RegionId>,
+    now: Instant,
 ) -> (u64, bool, &'static str) {
     if let Some(live) = sock
         .peer_udp_path_summary(disco)
@@ -517,7 +519,7 @@ pub(crate) fn rank_relay_server_score(
     {
         return (live.effective_score_ms, true, "live-direct");
     }
-    if let Some(rem) = sock.remembered_direct_score_ms(disco) {
+    if let Some(rem) = sock.remembered_direct_score_ms(disco, now) {
         return (rem, true, "remembered-direct");
     }
     if my_region.is_some() && srv_region == my_region {
@@ -533,6 +535,7 @@ pub(crate) fn collect_relay_server_candidates(
     db: &PeerDb,
     me: Option<&ts_control::Node>,
     grants: &[ts_packetfilter::serde_state::CapGrant],
+    now: Instant,
 ) -> (Vec<RelayServerCandidate>, Vec<DiscoPublicKey>) {
     let my_region = me.and_then(|n| n.derp_region);
     let local_tn = db.local_tailnet();
@@ -589,7 +592,7 @@ pub(crate) fn collect_relay_server_candidates(
                 return None;
             }
             let (score_ms, has_direct_score, score_source) =
-                rank_relay_server_score(sock, &disco, node.derp_region, my_region);
+                rank_relay_server_score(sock, &disco, node.derp_region, my_region, now);
             if !has_direct_score {
                 unscored.push(disco);
             }
@@ -700,14 +703,15 @@ async fn drive_relay_alloc_round(
     let me = poisoned_read(self_node).clone();
     let my_key = me.as_ref().map(|n| n.node_key);
 
-    let (relay_servers, unscored_discos, targets) = {
+    let (relay_servers, _unscored_discos, targets) = {
         let db = poisoned_read(peer_db);
         let Some(db) = db.as_ref() else {
             attempts_by_target.clear();
             return;
         };
 
-        let (servers, unscored) = collect_relay_server_candidates(sock, db, me.as_ref(), &grants);
+        let (servers, unscored) =
+            collect_relay_server_candidates(sock, db, me.as_ref(), &grants, now);
         if servers.is_empty() {
             attempts_by_target.clear();
             return;
@@ -745,12 +749,13 @@ async fn drive_relay_alloc_round(
         return;
     }
 
-    // One-shot direct RTT measurement for unscored relay servers (without calling
-    // `note_peer_activity`, so idle relay servers are not held active for 45s) so subsequent ticks
-    // rank every reachable relay server by its true direct RTT rather than DERP region alone.
+    // Keep direct RTT rankings for relay servers fresh without calling `note_peer_activity`, so
+    // idle relay servers are not held active for 45s. `send_discovery_pings` is a no-op while the
+    // path is still trusted and otherwise respects the per-candidate ping floor, so this
+    // periodically re-probes stale remembered scores instead of freezing a bad sample forever.
     if sock.path_policy().allows_direct() {
-        for srv_disco in unscored_discos {
-            drop(sock.send_discovery_pings(&srv_disco, now).await);
+        for srv in &relay_servers {
+            drop(sock.send_discovery_pings(&srv.disco, now).await);
         }
     }
 
@@ -1203,7 +1208,8 @@ mod tests {
             dst_pfxs: vec!["100.64.0.3/32".parse().unwrap()],
             caps,
         }];
-        let (servers, _) = collect_relay_server_candidates(&sock, &db, Some(&me_node), &grants);
+        let (servers, _) =
+            collect_relay_server_candidates(&sock, &db, Some(&me_node), &grants, Instant::now());
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].node_key, granted.node_key);
     }
