@@ -101,7 +101,7 @@ Usage: $0 --ssh <target> --name <hostname> [options]
   --control-host SSH         Control host to mint key / sync (default: HS_PRIMARY_HOST)
   --login-server URL         Headscale HTTPS URL (default: https://\$HS_DOMAIN)
   --auth-key-env             Use KEEL_AUTHKEY or TS_AUTHKEY from environment
-  --version TAG              Release tag (v0.9.3 | 0.9.3 | latest; default: Cargo.toml)
+  --version TAG              Release tag (v0.9.4 | 0.9.4 | latest; default: Cargo.toml)
   --bin PATH                 Prebuilt local keelscaled binary (systemd/openrc/freebsd-rc; requires --sha256)
   --apk PATH                 Prebuilt local OpenWrt .apk package (procd+apk; requires --sha256)
   --sha256 HEX               Expected SHA-256 for --bin/--apk (required with overrides)

@@ -4,6 +4,16 @@ All notable changes to Keelscale are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] - 2026-12-23
+
+### Added
+- **Automatic 3-node quorum HA supervisor for `keel-control` (`scripts/keel-control-ha.sh`, `scripts/test-keel-control-ha.sh`)**: Added a dependency-free POSIX-sh supervisor that elects a leader with a 2/3 majority, renews a 12s lease, self-fences on quorum/health loss, updates the unproxied Cloudflare A record, and replicates manifest, Noise key, and control state atomically with SHA-256 verification and monotonic state epochs. Ships systemd/OpenRC/FreeBSD service units, a `0600` `ha.env` template, async DNS refresh, fail-closed SSH host-key verification, optional public health-check hook, and offline fake-cluster regression tests.
+- **Headscale-compatible admin workflows (`keel-control`)**: Added `users list|create`, `preauthkeys create|list`, `nodes list|delete|approve-routes`, `policy set`, `status`, and `health`, with HuJSON manifest fields for users, reusable/single-use bootstrap keys, consumed bootstrap digests, route approvals, and revoked node IDs; route approvals are validated and persisted across reloads/restores, and admin writes are serialized and conflict-checked.
+
+### Fixed
+- **Control-plane & admin audit hardening (`crates/keel-control`, `crates/ts_control_serde`, `crates/ts_packetfilter`, `crates/ts_runtime`, `crates/ts_magicsock`)**: Enforced single-use preauth keys across state-file-none, existing-node, static-node, fast-re-register, and concurrent-register paths; reserved consumed digests before releasing state locks and rolled back on persistence failures. Rejected `/0` route approvals, bound them to stable node keys across reload/restore, and fixed `nodes delete` so unnamed static nodes are explicitly revoked instead of silently renumbered. Rejected unsupported policy constraints, closed manifest edit races with lock/stamp checks, restored dynamic-node fields on FreeBSD, hardened state permissions (`fchmod` error propagation), and fixed map-response budget-error classification, path confirmation state, and burst/refill handling.
+- **Failover, deployment & onboarding safety (`scripts/`)**: Added non-preemptive failover/failback locking, Cloudflare proxied-record rejection, fail-closed state checks, signal-safe deploy/rollback paths and atomic rollback staging, complete DERP rollback, normalized SHA-256 comparisons across onboarding/restore/switch flows, fail-closed exit-node guard checks, and crash-safe state transitions.
+
 ## [0.9.3] - 2026-12-22
 
 ### Fixed
