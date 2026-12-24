@@ -480,4 +480,34 @@ ok "lease-expiry fence failure exits hard and demotes persisted state"
   esac
 )
 ok "peer commands reject mismatched SSH source identity"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/standby-intl/env"
+  set +a
+  unset SSH_CONNECTION KEEL_HA_SSH_CONNECTION KEEL_HA_SSH_HOOK KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH
+  KEEL_HA_NODE=standby-intl KEEL_HA_CALLER=primary KEEL_HA_ALLOW_SSH_TOFU=1
+  export KEEL_HA_NODE KEEL_HA_CALLER KEEL_HA_ALLOW_SSH_TOFU
+  out=$(sh "$HA_SCRIPT" --node standby-intl peer release 1 primary 2>/dev/null || true)
+  case "$out" in
+    *"REJECT source"*) ;;
+    *) exit 1 ;;
+  esac
+); then
+  ok "peer commands fail closed when SSH connection identity is missing"
+else
+  fail "missing SSH connection identity was not rejected"
+fi
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  KEEL_HA_ELECTION_BUDGET_SECS=200
+  export KEEL_HA_ELECTION_BUDGET_SECS
+  sh "$HA_SCRIPT" --node primary status >/dev/null 2>&1
+); then
+  fail "oversized election budget was not rejected by watchdog validation"
+fi
+ok "watchdog cross-validation rejects oversized election budget"
 printf 'PASS: keel-control HA tests\n'

@@ -324,6 +324,38 @@ control_ip_for() {
   esac
 }
 
+normalize_ip() {
+  _ni_ip=$(printf '%s' "$1" | tr 'ABCDEF' 'abcdef')
+  _ni_ip="${_ni_ip%%%*}"
+  case "$_ni_ip" in "::ffff:"*) _ni_ip="${_ni_ip#::ffff:}" ;; esac
+  case "$_ni_ip" in
+    *:*) ;;
+    *) printf '%s\n' "$_ni_ip"; return 0 ;;
+  esac
+  printf '%s\n' "$_ni_ip" | awk '{
+    ip=$0
+    n=split(ip, p, "::")
+    if (n==1) {
+      ng=split(ip, g, ":")
+      if (ng!=8) { print ip; exit }
+      for (i=1;i<=8;i++) out[i]=g[i]
+    } else if (n==2) {
+      nl=0; if (p[1]!="") nl=split(p[1], l, ":")
+      nr=0; if (p[2]!="") nr=split(p[2], r, ":")
+      if (nl+nr>7) { print ip; exit }
+      for (i=1;i<=nl;i++) out[i]=l[i]
+      for (i=nl+1;i<=8-nr;i++) out[i]="0"
+      for (i=1;i<=nr;i++) out[8-nr+i]=r[i]
+    } else { print ip; exit }
+    s=""
+    for (i=1;i<=8;i++) {
+      h=out[i]; sub(/^0+/, "", h); if (h=="") h="0"
+      s = s (i>1?":":"") h
+    }
+    print s
+  }'
+}
+
 caller_source_ok() {
   _cso_caller="$1"
   # Offline tests exercise peer commands through the explicit SSH hook.
@@ -335,12 +367,8 @@ caller_source_ok() {
   [ -n "$_cso_conn" ] || return 1
   _cso_expected=$(control_ip_for "$_cso_caller" 2>/dev/null || true)
   [ -n "$_cso_expected" ] || return 1
-  _cso_src=$(printf '%s' "${_cso_conn%% *}" | tr 'ABCDEF' 'abcdef')
-  _cso_expected=$(printf '%s' "$_cso_expected" | tr 'ABCDEF' 'abcdef')
-  _cso_src="${_cso_src%%%*}"
-  _cso_expected="${_cso_expected%%%*}"
-  case "$_cso_src" in "::ffff:"*) _cso_src="${_cso_src#::ffff:}" ;; esac
-  case "$_cso_expected" in "::ffff:"*) _cso_expected="${_cso_expected#::ffff:}" ;; esac
+  _cso_src=$(normalize_ip "${_cso_conn%% *}")
+  _cso_expected=$(normalize_ip "$_cso_expected")
   [ "$_cso_src" = "$_cso_expected" ]
 }
 
@@ -573,6 +601,7 @@ setup_runtime_paths() {
   QUORUM_GRACE_SECS="${KEEL_HA_QUORUM_GRACE_SECS:-10}"
   ELECTION_TIMEOUT_SECS="${KEEL_HA_ELECTION_TIMEOUT_SECS:-35}"
   ELECTION_BUDGET_SECS="${KEEL_HA_ELECTION_BUDGET_SECS:-45}"
+  WATCHDOG_SECS="${KEEL_HA_WATCHDOG_SECS:-120}"
   PROMOTION_DELAY_SECS="${KEEL_HA_PROMOTION_DELAY_SECS:-3}"
   SYNC_SECS="${KEEL_HA_SYNC_SECS:-10}"
   HEALTH_GRACE_SECS="${KEEL_HA_HEALTH_GRACE_SECS:-20}"
@@ -580,7 +609,7 @@ setup_runtime_paths() {
   SSH_TIMEOUT_SECS="${KEEL_HA_SSH_TIMEOUT_SECS:-8}"
   DNS_CHECK_SECS="${KEEL_HA_DNS_CHECK_SECS:-60}"
   CF_API_TIMEOUT_SECS="${KEEL_HA_CF_API_TIMEOUT_SECS:-8}"
-  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$ELECTION_BUDGET_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS" "$ELECTION_JITTER_SECS" "$SSH_TIMEOUT_SECS" "$DNS_CHECK_SECS" "$CF_API_TIMEOUT_SECS"; do
+  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$ELECTION_BUDGET_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS" "$ELECTION_JITTER_SECS" "$SSH_TIMEOUT_SECS" "$DNS_CHECK_SECS" "$CF_API_TIMEOUT_SECS" "$WATCHDOG_SECS"; do
     case "$_num" in
       ""|*[!0-9]*) die "HA timing values must be non-negative integers: '$_num'" ;;
     esac
@@ -601,6 +630,9 @@ setup_runtime_paths() {
   _node_hash=$(printf '%s' "$NODE" | cksum | awk '{print $1}')
   ELECTION_TIMEOUT_EFFECTIVE=$((ELECTION_TIMEOUT_SECS + (_node_hash % (ELECTION_JITTER_SECS + 1))))
   [ "$ELECTION_BUDGET_SECS" -ge "$ELECTION_TIMEOUT_EFFECTIVE" ] || die "KEEL_HA_ELECTION_BUDGET_SECS must be >= effective ELECTION_TIMEOUT (${ELECTION_TIMEOUT_EFFECTIVE}s)"
+  [ "$WATCHDOG_SECS" -gt 0 ] || die "KEEL_HA_WATCHDOG_SECS must be >= 1"
+  _ha_worst=$((ELECTION_BUDGET_SECS + (SSH_TIMEOUT_SECS * 2) + HEALTH_GRACE_SECS + 10))
+  [ "$_ha_worst" -lt "$WATCHDOG_SECS" ] || die "HA worst-case tick (${_ha_worst}s) must be < WATCHDOG_SECS (${WATCHDOG_SECS}s)"
   if [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$LEASE_SECS" ] || [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$ELECTION_TIMEOUT_EFFECTIVE" ]; then
     warn "HA timing risk: TICK(${TICK_SECS}s)+SSH_TIMEOUT(${SSH_TIMEOUT_SECS}s)+health margin >= LEASE(${LEASE_SECS}s) or ELECTION(${ELECTION_TIMEOUT_EFFECTIVE}s), budget=${ELECTION_BUDGET_SECS}s"
   fi
@@ -1436,8 +1468,8 @@ schedule_dns_refresh() {
         _sd_tok=$(cat "$_sd_lock/token" 2>/dev/null || true)
         _sd_ts="${_sd_tok##*.}"
         case "$_sd_ts" in ""|*[!0-9]*) _sd_ts="" ;; esac
-        _sd_stale="${KEEL_HA_DNS_LOCK_STALE_SECS:-120}"
-        case "$_sd_stale" in ""|*[!0-9]*) _sd_stale=120 ;; esac
+        _sd_stale="${KEEL_HA_DNS_LOCK_STALE_SECS:-30}"
+        case "$_sd_stale" in ""|*[!0-9]*) _sd_stale=30 ;; esac
         if [ -z "$_sd_ts" ] || [ $(( $(now_epoch) - _sd_ts )) -lt "$_sd_stale" ]; then
           _sd_live=1
         fi
