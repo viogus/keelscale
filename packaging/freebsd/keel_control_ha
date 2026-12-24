@@ -23,10 +23,11 @@ load_rc_config "$name"
 
 pidfile="/var/run/${name}.pid"
 command="/usr/sbin/daemon"
-# Do not use daemon(8) -R: unlimited 2s restarts would fence the local
-# keel-control service on every crash loop.  rc.d/operator restarts decide policy.
-# -P records the daemon(8) supervisor pid so rc.subr stop() signals it cleanly.
-command_args="-f -P \"${pidfile}\" -o \"${keel_control_ha_logfile}\" -- /usr/bin/env KEEL_HA_ENV_FILE=\"${keel_control_ha_env}\" \"${keel_control_ha_bin}\" daemon"
+# A SIGKILL/OOM-killed supervisor cannot run shell traps, so rate-limited
+# restart is the second line of defence: daemon(8) restarts the script after
+# 10s and its startup fence stops any surviving local keel-control.  -P
+# records the daemon(8) supervisor pid so rc.subr stop() signals it cleanly.
+command_args="-f -R 10 -P \"${pidfile}\" -o \"${keel_control_ha_logfile}\" -- /usr/bin/env KEEL_HA_ENV_FILE=\"${keel_control_ha_env}\" \"${keel_control_ha_bin}\" daemon"
 start_precmd="keel_control_ha_prestart"
 stop_postcmd="keel_control_ha_poststop"
 
@@ -42,6 +43,13 @@ keel_control_ha_prestart()
         600|400) ;;
         *) err 1 "HA config ${keel_control_ha_env} must not be group/world readable (chmod 0600)" ;;
     esac
+    if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ]; then
+        _oldpid=$(cat "${pidfile}" 2>/dev/null || true)
+        case "${_oldpid}" in
+            ""|*[!0-9]*) rm -f "${pidfile}" ;;
+            *) kill -0 "${_oldpid}" 2>/dev/null || rm -f "${pidfile}" ;;
+        esac
+    fi
     [ -d /var/db/keelscale/ha ] || install -d -m 0700 -o root -g wheel /var/db/keelscale/ha
     if [ -f "${keel_control_ha_logfile}" ] && [ ! -L "${keel_control_ha_logfile}" ]; then
         chmod 0600 "${keel_control_ha_logfile}" 2>/dev/null || true

@@ -410,6 +410,21 @@ fi
 grep -qx 'stop' "$TMP/systemd.log" || fail "fence-local did not issue systemctl stop for activating unit"
 ok "fencing treats systemd activating units as active and stops them"
 
+# A malformed HA configuration must not disable fencing: fence-local falls
+# back to a minimal stop path that needs no fleet/timing validation.
+rm -f "$TMP/nodes/primary/state/service.stop_fail" "$TMP/nodes/primary/state/service.force_fail"
+: > "$TMP/nodes/primary/state/service.running"
+(
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  export KEEL_HA_SSH_TIMEOUT_SECS=31
+  sh "$HA_SCRIPT" --node primary fence-local >/dev/null 2>&1 || true
+)
+[ ! -f "$TMP/nodes/primary/state/service.running" ] || fail "fence-local did not stop service when HA configuration validation failed"
+ok "fence-local falls back to minimal service stop on invalid configuration"
+
 # Last: service stop is idempotent and status remains readable.
 run_node standby-cn status >/dev/null
 run_node primary tick
@@ -540,30 +555,58 @@ if (
   fail "synchronous state-sync budget was not included in watchdog validation"
 fi
 ok "watchdog validation accounts for synchronous state sync"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  KEEL_HA_SSH_TIMEOUT_SECS=31
+  export KEEL_HA_SSH_TIMEOUT_SECS
+  sh "$HA_SCRIPT" --node primary status >/dev/null 2>&1
+); then
+  fail "oversized SSH timeout was not rejected"
+fi
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  KEEL_HA_CF_API_TIMEOUT_SECS=61
+  export KEEL_HA_CF_API_TIMEOUT_SECS
+  sh "$HA_SCRIPT" --node primary status >/dev/null 2>&1
+); then
+  fail "oversized Cloudflare API timeout was not rejected"
+fi
+ok "SSH and Cloudflare timeout bounds are validated"
 
 # A hung leader must not leave the cluster with an unreachable active member:
 # supervise the daemon and maintain an internal watchdog heartbeat.
 grep -q 'start_daemon_watchdog' "$HA_SCRIPT" || fail "internal daemon watchdog missing"
-grep -q 'watchdog.heartbeat.$' "$HA_SCRIPT" || fail "watchdog heartbeat is not per-instance"
+grep -Fq 'watchdog.heartbeat.$_dw_tag' "$HA_SCRIPT" || fail "watchdog heartbeat is not per-instance"
 grep -q 'kill -0 "$_dw_parent"' "$HA_SCRIPT" || fail "watchdog orphan liveness guard missing"
 grep -q 'SEGV BUS QUIT' "$HA_SCRIPT" || fail "daemon crash-signal cleanup traps missing"
 grep -q 'process_start_signature' "$HA_SCRIPT" || fail "watchdog PID reuse signature guard missing"
 grep -q 'supervisor="supervise-daemon"' "$ROOT/scripts/init/keel-control-ha.openrc" || fail "OpenRC supervisor missing"
 grep -q '^respawn_max=5$' "$ROOT/scripts/init/keel-control-ha.openrc" || fail "OpenRC respawn cap missing"
-! grep -q 'command_args=.*-R' "$ROOT/packaging/freebsd/keel_control_ha" || fail "FreeBSD unlimited daemon restart still enabled"
+grep -q 'command_args=.*-R 10' "$ROOT/packaging/freebsd/keel_control_ha" || fail "FreeBSD daemon restart must be rate-limited to recover after supervisor SIGKILL"
 grep -q 'command_args=.*-P' "$ROOT/packaging/freebsd/keel_control_ha" || fail "FreeBSD rc stop must signal daemon(8) supervisor"
 grep -q '_sd_reclaim/owner' "$HA_SCRIPT" || fail "stale DNS reclaim mutex guard missing"
-grep -q '_sd_stale=$((DNS_LOCK_STALE_SECS + DNS_SETTLE_SECS + CF_API_TIMEOUT_SECS))' "$HA_SCRIPT" || fail "DNS worker liveness allows full timeout/settle budget"
+grep -q '_sd_stale=$((DNS_LOCK_STALE_SECS + DNS_SETTLE_SECS + (CF_API_TIMEOUT_SECS + 2 \* SSH_TIMEOUT_SECS) \* 5))' "$HA_SCRIPT" || fail "DNS worker liveness allows full fallback/timeout budget"
 # Verify the portable certificate date converter against known epochs.
 _cert_date_fn=$(sed -n '/^cert_date_to_epoch()/,/^}/p' "$ROOT/scripts/control/derp-recv-cert")
 [ -n "$_cert_date_fn" ] || fail "certificate date parser missing"
 eval "$_cert_date_fn"
 [ "$(cert_date_to_epoch 'Jan  1 00:00:00 1970 GMT')" = "0" ] || fail "certificate date parser epoch failure"
 [ "$(cert_date_to_epoch 'Dec 31 23:59:59 2026 GMT')" = "1798761599" ] || fail "certificate date parser 2026 failure"
+[ "$(cert_date_to_epoch 'Feb 29 00:00:00 2024 GMT')" = "1709164800" ] || fail "certificate date parser leap-year failure"
+if cert_date_to_epoch 'Feb 29 00:00:00 2023 GMT' >/dev/null 2>&1; then fail "certificate date parser accepted non-leap Feb 29"; fi
 if cert_date_to_epoch 'Invalid 1 00:00:00 2026 GMT' >/dev/null 2>&1; then fail "certificate date parser accepted invalid month"; fi
 grep -q 'headscale_active_on_host' "$ROOT/scripts/hs-failover.sh" || fail "failback active-host validation missing"
+grep -q 'Refusing failback: headscale is active' "$ROOT/scripts/hs-failover.sh" || fail "failback must refuse an active primary"
+grep -q 'headscale still active on \$PRIMARY_HOST after stop' "$ROOT/scripts/hs-failover.sh" || fail "failover fence must verify no headscale process remains"
 grep -q 'pgrep -x headscale' "$ROOT/scripts/hs-failover.sh" || fail "failback active-headscale probe missing pgrep fallback"
 grep -q 'hs_uid' "$ROOT/scripts/hs-failover.sh" || fail "headscale probe must filter process owner"
+grep -q 'service headscale stop' "$ROOT/scripts/hs-failover.sh" || fail "non-systemd headscale stop must support FreeBSD service(8)"
 grep -q 'Failed to install failback bundle' "$ROOT/scripts/hs-failover.sh" || fail "failback restore failure guard missing"
 grep -q 'notBefore' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore validation missing"
 grep -q 'date +%s) + 300' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore clock-skew grace missing"

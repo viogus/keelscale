@@ -3,6 +3,8 @@ Description=Keelscale automatic quorum HA supervisor for keel-control
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/keelscale/ha.env
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple

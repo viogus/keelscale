@@ -29,6 +29,10 @@ cert_date_to_epoch() {
             if (split($3, _t, ":") != 3) exit 1
             _h = _t[1] + 0; _mi = _t[2] + 0; _s = _t[3] + 0
             if (_day < 1 || _day > 31 || _year < 1970 || _year > 9999 || _h < 0 || _h > 23 || _mi < 0 || _mi > 59 || _s < 0 || _s > 59) exit 1
+            split("31 28 31 30 31 30 31 31 30 31 30 31", _mdays, " ")
+            _md = _mdays[_mon] + 0
+            if (_mon == 2 && ((_year % 4 == 0 && _year % 100 != 0) || _year % 400 == 0)) _md = 29
+            if (_day > _md) exit 1
             _a = int((14 - _mon) / 12); _y = _year + 4800 - _a; _mm = _mon + 12 * _a - 3
             _jdn = _day + int((153 * _mm + 2) / 5) + 365 * _y + int(_y / 4) - int(_y / 100) + int(_y / 400) - 32045
             printf "%.0f\n", (_jdn - 2440588) * 86400 + _h * 3600 + _mi * 60 + _s

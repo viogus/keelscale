@@ -625,11 +625,13 @@ setup_runtime_paths() {
   [ "$SYNC_SECS" -gt 0 ] || die "KEEL_HA_SYNC_SECS must be >= 1"
   [ "$HEALTH_GRACE_SECS" -gt 0 ] || die "KEEL_HA_HEALTH_GRACE_SECS must be >= 1"
   [ "$SSH_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_SSH_TIMEOUT_SECS must be >= 1"
+  [ "$SSH_TIMEOUT_SECS" -le 30 ] || die "KEEL_HA_SSH_TIMEOUT_SECS must be <= 30"
   [ "$DNS_CHECK_SECS" -gt 0 ] || die "KEEL_HA_DNS_CHECK_SECS must be >= 1"
   [ "$DNS_SETTLE_SECS" -ge 0 ] && [ "$DNS_SETTLE_SECS" -le 300 ] || die "KEEL_HA_DNS_SETTLE_SECS must be 0..300"
   [ "$DNS_LOCK_STALE_SECS" -gt 0 ] || die "KEEL_HA_DNS_LOCK_STALE_SECS must be >= 1"
   [ "$DNS_LOCK_STALE_SECS" -le 300 ] || die "KEEL_HA_DNS_LOCK_STALE_SECS must be <= 300"
   [ "$CF_API_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_CF_API_TIMEOUT_SECS must be >= 1"
+  [ "$CF_API_TIMEOUT_SECS" -le 60 ] || die "KEEL_HA_CF_API_TIMEOUT_SECS must be <= 60"
   [ "$QUORUM_GRACE_SECS" -lt "$LEASE_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_LEASE_SECS"
   [ "$QUORUM_GRACE_SECS" -lt "$ELECTION_TIMEOUT_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_ELECTION_TIMEOUT_SECS"
   _node_hash=$(printf '%s' "$NODE" | cksum | awk '{print $1}')
@@ -640,7 +642,12 @@ setup_runtime_paths() {
   # refresh worker, while synchronous state sync blocks the tick when enabled.
   _ha_worst=$((ELECTION_BUDGET_SECS + (SSH_TIMEOUT_SECS * 2) + HEALTH_GRACE_SECS + 10))
   if [ "${KEEL_HA_SYNC_STATE:-0}" = "1" ]; then
-    _ha_worst=$((_ha_worst + (SSH_TIMEOUT_SECS * 2)))
+    # sync_state calls every peer sequentially, so budget the full peer count.
+    _ha_peers=0
+    for _ha_host in $CLUSTER_HOSTS; do
+      [ "$_ha_host" = "$NODE" ] || _ha_peers=$((_ha_peers + 1))
+    done
+    _ha_worst=$((_ha_worst + (_ha_peers * SSH_TIMEOUT_SECS)))
   fi
   [ "$_ha_worst" -lt "$WATCHDOG_SECS" ] || die "HA worst-case tick (${_ha_worst}s) must be < WATCHDOG_SECS (${WATCHDOG_SECS}s)"
   if [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$LEASE_SECS" ] || [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$ELECTION_TIMEOUT_EFFECTIVE" ]; then
@@ -704,22 +711,42 @@ lock_state() {
   fi
   _attempts=0
   while [ "$_attempts" -lt 100 ]; do
-    # Atomic symlink acquisition: the owner PID is published in the same
-    # operation as lock creation, so there is no empty-pid window in which a
-    # second process can mistake a fresh lock for stale and preempt it.
-    if ln -s "$$" "$LOCK_DIR" 2>/dev/null; then
+    # Atomic symlink acquisition: the owner PID and process start signature
+    # are published in the same operation as lock creation, so there is no
+    # empty-pid window and a reused PID cannot pin a stale lock forever.
+    _ls_sig=$(process_start_signature "$$" 2>/dev/null || true)
+    if [ -n "$_ls_sig" ]; then
+      _ls_target="$$|$_ls_sig"
+    else
+      _ls_target="$$"
+    fi
+    if ln -s "$_ls_target" "$LOCK_DIR" 2>/dev/null; then
       LOCK_KIND="symlink"
+      LOCK_SYMLINK_TARGET="$_ls_target"
       return 0
     fi
     if [ -L "$LOCK_DIR" ]; then
-      _pid=$(readlink "$LOCK_DIR" 2>/dev/null || true)
+      _owner=$(readlink "$LOCK_DIR" 2>/dev/null || true)
+      case "$_owner" in
+        *'|'*) _pid="${_owner%%|*}"; _sig="${_owner#*|}" ;;
+        *) _pid="$_owner"; _sig="" ;;
+      esac
       case "$_pid" in
         ""|*[!0-9]*) ;;
         *)
+          _stale=0
           if ! kill -0 "$_pid" 2>/dev/null; then
+            _stale=1
+          elif [ -n "$_sig" ]; then
+            _now_sig=$(process_start_signature "$_pid" 2>/dev/null || true)
+            if [ -n "$_now_sig" ] && [ "$_now_sig" != "$_sig" ]; then
+              _stale=1
+            fi
+          fi
+          if [ "$_stale" = "1" ]; then
             if mkdir -m 0700 "$LOCK_DIR.reclaim" 2>/dev/null; then
-              _pid2=$(readlink "$LOCK_DIR" 2>/dev/null || true)
-              if [ "$_pid2" = "$_pid" ] && [ ! -L "$LOCK_DIR.reclaim" ]; then
+              _owner2=$(readlink "$LOCK_DIR" 2>/dev/null || true)
+              if [ "$_owner2" = "$_owner" ] && [ ! -L "$LOCK_DIR.reclaim" ]; then
                 rm -f "$LOCK_DIR" 2>/dev/null || true
               fi
               rmdir "$LOCK_DIR.reclaim" 2>/dev/null || true
@@ -760,10 +787,11 @@ unlock_state() {
     return 0
   fi
   if [ "$LOCK_KIND" = "symlink" ]; then
-    if [ "$(readlink "$LOCK_DIR" 2>/dev/null || true)" = "$$" ]; then
+    if [ "$(readlink "$LOCK_DIR" 2>/dev/null || true)" = "${LOCK_SYMLINK_TARGET:-$$}" ]; then
       rm -f "$LOCK_DIR" 2>/dev/null || true
     fi
     LOCK_KIND=""
+    LOCK_SYMLINK_TARGET=""
     return 0
   fi
   if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
@@ -1459,7 +1487,36 @@ ensure_dns_points_to_self() {
   return 0
 }
 
+track_background_worker() {
+  case "${1:-}" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  BG_WORKER_PIDS="${BG_WORKER_PIDS:-} $1"
+}
+
+reap_background_workers() {
+  _rb_keep=""
+  for _rb_pid in ${BG_WORKER_PIDS:-}; do
+    _rb_done=0
+    if ! kill -0 "$_rb_pid" 2>/dev/null; then
+      _rb_done=1
+    else
+      _rb_st=$(ps -o stat= -p "$_rb_pid" 2>/dev/null | tr -d ' ' || true)
+      case "$_rb_st" in
+        Z*) _rb_done=1 ;;
+      esac
+    fi
+    if [ "$_rb_done" = "1" ]; then
+      wait "$_rb_pid" 2>/dev/null || true
+    else
+      _rb_keep="$_rb_keep $_rb_pid"
+    fi
+  done
+  BG_WORKER_PIDS="${_rb_keep# }"
+}
+
 schedule_dns_refresh() {
+  reap_background_workers
   _sd_term="${1:-$HA_TERM}"
   _sd_verify="${2:-0}"
   _sd_lock="$KEEL_HA_STATE_DIR/dns.lock"
@@ -1467,7 +1524,7 @@ schedule_dns_refresh() {
   # A live worker may spend CF_API_TIMEOUT on the provider plus DNS_SETTLE on
   # reconciliation after writing its token. All liveness checks must allow that
   # full budget before treating an alive PID/token as stale and reclaiming.
-  _sd_stale=$((DNS_LOCK_STALE_SECS + DNS_SETTLE_SECS + CF_API_TIMEOUT_SECS))
+  _sd_stale=$((DNS_LOCK_STALE_SECS + DNS_SETTLE_SECS + (CF_API_TIMEOUT_SECS + 2 * SSH_TIMEOUT_SECS) * 5))
   _sd_got=0
   if mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
     _sd_got=1
@@ -1660,6 +1717,7 @@ schedule_dns_refresh() {
     fi
     return 1
   fi
+  track_background_worker "$_sd_worker"
   return 0
 }
 
@@ -2372,6 +2430,7 @@ version:$(local_sha256 "$_ss_stage/version")"
 }
 
 schedule_sync_refresh() {
+  reap_background_workers
   _sy_term="${1:-$HA_TERM}"
   _sy_lock="$KEEL_HA_STATE_DIR/sync.lock"
   if ! mkdir -m 0700 "$_sy_lock" 2>/dev/null; then
@@ -2392,6 +2451,10 @@ schedule_sync_refresh() {
     rm -rf "$_sy_lock" 2>/dev/null || true
     mkdir -m 0700 "$_sy_lock" 2>/dev/null || return 1
   fi
+  _sy_token=$(mktemp "$_sy_lock/owner.XXXXXX" 2>/dev/null) || {
+    rm -rf "$_sy_lock" 2>/dev/null || true
+    return 1
+  }
   (
     _sy_wait=0
     while [ ! -s "$_sy_lock/pid" ] && [ "$_sy_wait" -lt 50 ]; do
@@ -2400,24 +2463,33 @@ schedule_sync_refresh() {
     done
     _sy_rc=0
     sync_state "$_sy_term" || _sy_rc=$?
-    if [ "$_sy_rc" -ne 0 ] && lock_state; then
+    if lock_state; then
       load_state
       if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_sy_term" ]; then
-        HA_LAST_SYNC=0
+        if [ "$_sy_rc" -eq 0 ]; then
+          HA_LAST_SYNC=$(now_epoch)
+        else
+          HA_LAST_SYNC=0
+        fi
         save_state
       fi
       unlock_state
     fi
-    rm -rf "$_sy_lock" 2>/dev/null || true
+    if [ -f "$_sy_token" ]; then
+      rm -rf "$_sy_lock" 2>/dev/null || true
+    fi
     exit "$_sy_rc"
   ) &
   _sy_worker=$!
   printf '%s\n' "$_sy_worker" > "$_sy_lock/pid" 2>/dev/null || {
     kill "$_sy_worker" 2>/dev/null || true
     wait "$_sy_worker" 2>/dev/null || true
-    rm -rf "$_sy_lock" 2>/dev/null || true
+    if [ -f "$_sy_token" ]; then
+      rm -rf "$_sy_lock" 2>/dev/null || true
+    fi
     return 1
   }
+  track_background_worker "$_sy_worker"
   return 0
 }
 
@@ -2949,7 +3021,7 @@ tick_leader() {
         HA_DNS_FAIL_SINCE=0
       fi
       if [ "$HA_DNS_FAIL_SINCE" -gt 0 ] && [ $((_tl_now - HA_DNS_FAIL_SINCE)) -ge $((DNS_CHECK_SECS * 3)) ]; then
-        warn "DNS has not been verified for ${DNS_CHECK_SECS}x3 seconds; resigning instead of serving a stale record"
+        warn "DNS verification has been stale beyond the ${DNS_CHECK_SECS}s refresh grace; resigning instead of serving a stale record"
         if fence_on_lease_expiry "stale DNS verification"; then
           release_peers "$_tl_term" "$NODE"
         else
@@ -2966,7 +3038,7 @@ tick_leader() {
       else
         sync_state "$_tl_term" && _tl_sync_ok=1
       fi
-      if [ "$_tl_sync_ok" = "1" ]; then
+      if [ "$_tl_sync_ok" = "1" ] && [ "${HA_ASYNC_SYNC:-0}" != "1" ]; then
         if lock_state; then
           load_state
           if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_tl_term" ]; then
@@ -3219,28 +3291,44 @@ process_start_signature() {
 
 start_daemon_watchdog() {
   _dw_tag="$$.$(now_epoch)"
+  for _dw_old in "$KEEL_HA_STATE_DIR"/watchdog.heartbeat.*; do
+    [ -e "$_dw_old" ] || continue
+    rm -f "$_dw_old" 2>/dev/null || true
+  done
   DAEMON_HEARTBEAT_FILE="$KEEL_HA_STATE_DIR/watchdog.heartbeat.$_dw_tag"
   DAEMON_HEARTBEAT_SEQ=0
   printf '0\n' > "$DAEMON_HEARTBEAT_FILE" 2>/dev/null || die "cannot initialize HA daemon watchdog heartbeat"
   _dw_hb="$DAEMON_HEARTBEAT_FILE"
   _dw_parent=$$
   _dw_parent_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
+  [ -n "$_dw_parent_start" ] || die "cannot determine daemon start signature for watchdog PID-reuse guard"
   (
+    _dw_fence() {
+      if [ -n "${KEEL_HA_ENV_FILE:-}" ]; then
+        "$0" --node "$NODE" --env "$KEEL_HA_ENV_FILE" fence-local >/dev/null 2>&1 || true
+      else
+        "$0" --node "$NODE" fence-local >/dev/null 2>&1 || true
+      fi
+    }
     trap '' HUP
     _dw_cleanup() { rm -f "$_dw_hb" 2>/dev/null || true; }
     trap _dw_cleanup EXIT
     _dw_last=$(cat "$_dw_hb" 2>/dev/null || true)
     _dw_missed=0
     while :; do
-      sleep 1 2>/dev/null || sleep "$TICK_SECS"
+      if ! sleep 1 2>/dev/null; then
+        printf '[%s] ERROR: HA daemon watchdog cannot sleep; forcing exit\n' "$NODE" >&2
+        kill -TERM "$_dw_parent" 2>/dev/null || true
+        exit 1
+      fi
       if ! kill -0 "$_dw_parent" 2>/dev/null; then
+        _dw_fence
         exit 0
       fi
-      if [ -n "$_dw_parent_start" ]; then
-        _dw_now_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
-        if [ -z "$_dw_now_start" ] || [ "$_dw_now_start" != "$_dw_parent_start" ]; then
-          exit 0
-        fi
+      _dw_now_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
+      if [ -n "$_dw_now_start" ] && [ "$_dw_now_start" != "$_dw_parent_start" ]; then
+        _dw_fence
+        exit 0
       fi
       _dw_cur=$(cat "$_dw_hb" 2>/dev/null || true)
       if [ -n "$_dw_cur" ] && [ "$_dw_cur" != "$_dw_last" ]; then
@@ -3250,19 +3338,115 @@ start_daemon_watchdog() {
         _dw_missed=$((_dw_missed + 1))
       fi
       if [ "$_dw_missed" -ge "$WATCHDOG_SECS" ]; then
+        if ! kill -0 "$_dw_parent" 2>/dev/null; then
+          _dw_fence
+          exit 0
+        fi
         _dw_now_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
-        if [ -n "$_dw_parent_start" ] && { [ -z "$_dw_now_start" ] || [ "$_dw_now_start" != "$_dw_parent_start" ]; }; then
+        if [ -n "$_dw_now_start" ] && [ "$_dw_now_start" != "$_dw_parent_start" ]; then
+          _dw_fence
           exit 0
         fi
         printf '[%s] ERROR: HA daemon watchdog expired after %ss without heartbeat; forcing exit\n' "$NODE" "$WATCHDOG_SECS" >&2
         kill -TERM "$_dw_parent" 2>/dev/null || true
         sleep 2 2>/dev/null || true
+        _dw_after_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
+        if [ -n "$_dw_after_start" ] && [ "$_dw_after_start" != "$_dw_parent_start" ]; then
+          exit 0
+        fi
+        if ! kill -0 "$_dw_parent" 2>/dev/null; then
+          exit 0
+        fi
         kill -KILL "$_dw_parent" 2>/dev/null || true
+        _dw_fence
         exit 0
       fi
     done
   ) &
   DAEMON_WATCHDOG_PID=$!
+}
+
+minimal_fence_local() {
+  NODE="${CLI_NODE:-${KEEL_HA_NODE:-$(hostname 2>/dev/null || printf unknown)}}"
+  case "$NODE" in
+    ""|*[!A-Za-z0-9._:-]*) NODE="unknown" ;;
+  esac
+  SERVICE_NAME="${KEEL_HA_SERVICE_NAME:-}"
+  if [ -z "$SERVICE_NAME" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ]; then
+      SERVICE_NAME="keel_control"
+    else
+      SERVICE_NAME="keel-control"
+    fi
+  fi
+  case "$SERVICE_NAME" in
+    ""|*[!A-Za-z0-9._-]*)
+      if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ]; then SERVICE_NAME="keel_control"; else SERVICE_NAME="keel-control"; fi
+      ;;
+  esac
+  _mf_dir="${KEEL_HA_STATE_DIR:-}"
+  if [ -z "$_mf_dir" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "FreeBSD" ]; then
+      _mf_dir="/var/db/keelscale/ha"
+    else
+      _mf_dir="/var/lib/keelscale/ha"
+    fi
+  fi
+  case "$_mf_dir" in
+    /*) KEEL_HA_STATE_DIR="$_mf_dir" ;;
+    *) KEEL_HA_STATE_DIR="/var/lib/keelscale/ha" ;;
+  esac
+  case "${KEEL_HA_SERVICE_MANAGER:-auto}" in
+    systemd|openrc|freebsd|fake|auto) ;;
+    *) KEEL_HA_SERVICE_MANAGER="auto" ;;
+  esac
+  case "${KEEL_HA_PROCESS_NAME:-keel-control}" in
+    ""|*[!A-Za-z0-9._-]*) KEEL_HA_PROCESS_NAME="keel-control" ;;
+  esac
+  log "minimal self-fencing on $NODE (configuration validation failed)"
+  if ! stop_service_and_fence; then
+    warn "minimal self-fence failed: $SERVICE_NAME is still active on $NODE"
+    return 1
+  fi
+  if [ -d "$KEEL_HA_STATE_DIR" ] && [ ! -L "$KEEL_HA_STATE_DIR" ] \
+    && [ "$(file_uid "$KEEL_HA_STATE_DIR")" = "$(id -u)" ]; then
+    HA_STATE_FILE="$KEEL_HA_STATE_DIR/agent.state"
+    LOCK_DIR="$KEEL_HA_STATE_DIR/state.lock"
+    if lock_state; then
+      _mf_term=0; _mf_vterm=0; _mf_vfor=""; _mf_hb=0; _mf_sync=0
+      _mf_dns=0; _mf_epoch=0; _mf_digest=""
+      if [ -f "$HA_STATE_FILE" ] && [ ! -L "$HA_STATE_FILE" ]; then
+        while IFS='=' read -r _mf_k _mf_v; do
+          case "$_mf_k" in
+            HA_TERM) case "$_mf_v" in ""|*[!0-9]*) : ;; *) _mf_term="$_mf_v" ;; esac ;;
+            HA_VOTED_TERM) case "$_mf_v" in ""|*[!0-9]*) : ;; *) _mf_vterm="$_mf_v" ;; esac ;;
+            HA_VOTED_FOR) _mf_vfor="$_mf_v" ;;
+            HA_LAST_HEARTBEAT) case "$_mf_v" in ""|*[!0-9]*) : ;; *) _mf_hb="$_mf_v" ;; esac ;;
+            HA_LAST_SYNC) case "$_mf_v" in ""|*[!0-9]*) : ;; *) _mf_sync="$_mf_v" ;; esac ;;
+            HA_LAST_DNS_CHECK) case "$_mf_v" in ""|*[!0-9]*) : ;; *) _mf_dns="$_mf_v" ;; esac ;;
+            HA_STATE_EPOCH) case "$_mf_v" in ""|*[!0-9]*) : ;; *) _mf_epoch="$_mf_v" ;; esac ;;
+            HA_STATE_DIGEST) case "$_mf_v" in ""|*[!0-9a-f]*) : ;; *) _mf_digest="$_mf_v" ;; esac ;;
+          esac
+        done < "$HA_STATE_FILE" || true
+      fi
+      HA_TERM="$_mf_term"
+      HA_VOTED_TERM="$_mf_vterm"
+      HA_VOTED_FOR="$_mf_vfor"
+      HA_LEADER=""
+      HA_LEASE_UNTIL=0
+      HA_LAST_HEARTBEAT="$_mf_hb"
+      HA_ROLE="follower"
+      HA_QUORUM_LOST_SINCE=0
+      HA_UNHEALTHY_SINCE=0
+      HA_LAST_SYNC="$_mf_sync"
+      HA_LAST_DNS_CHECK="$_mf_dns"
+      HA_STATE_EPOCH="$_mf_epoch"
+      HA_STATE_DIGEST="$_mf_digest"
+      save_state || warn "minimal self-fence could not persist follower state"
+      unlock_state
+    fi
+  fi
+  return 0
 }
 
 cmd_daemon() {
@@ -3283,6 +3467,7 @@ cmd_daemon() {
   start_daemon_watchdog
   notify_watchdog
   while :; do
+    reap_background_workers
     tick || warn "tick failed"
     notify_watchdog
     sleep "$TICK_SECS"
@@ -3290,6 +3475,24 @@ cmd_daemon() {
 }
 
 main() {
+  if [ "$COMMAND" = "fence-local" ]; then
+    if (require_cluster_env && setup_runtime_paths) >/dev/null 2>&1; then
+      require_cluster_env
+      setup_runtime_paths
+      fence_self "fence-local"
+    else
+      warn "HA configuration validation failed; using minimal fence-local"
+      minimal_fence_local
+    fi
+    return $?
+  fi
+  if [ "$COMMAND" = "daemon" ]; then
+    if ! (require_cluster_env && setup_runtime_paths) >/dev/null 2>&1; then
+      warn "HA configuration validation failed; fencing local service before exit"
+      minimal_fence_local || true
+      die "HA configuration validation failed"
+    fi
+  fi
   require_cluster_env
   setup_runtime_paths
   case "$COMMAND" in

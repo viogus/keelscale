@@ -19,10 +19,14 @@ depend() {
 
 start_pre() {
     [ -x "${command}" ] || { eerror "Missing executable ${command}"; return 1; }
-    [ -f /etc/keelscale/ha.env ] && [ ! -L /etc/keelscale/ha.env ] || {
-        eerror "Missing regular /etc/keelscale/ha.env"
+    if [ -f /etc/keelscale/ha.env ] && [ ! -L /etc/keelscale/ha.env ]; then
+        :
+    elif [ -f /usr/local/etc/keelscale/ha.env ] && [ ! -L /usr/local/etc/keelscale/ha.env ]; then
+        :
+    else
+        eerror "Missing regular HA config (ha.env)"
         return 1
-    }
+    fi
     checkpath --directory --mode 0700 /var/lib/keelscale/ha || return 1
 }
 

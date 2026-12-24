@@ -328,24 +328,22 @@ acquire_failover_lock() {
 }
 
 stop_headscale_verified() {
-  local host="$1" i=0 state=""
+  local host="$1" i=0
   if is_systemd_host "$host"; then
     run_root "$host" 'systemctl stop headscale' >/dev/null 2>&1 || true
-    while [ "$i" -lt 15 ]; do
-      state=$(run_root "$host" 'systemctl is-active headscale 2>/dev/null || true' 2>/dev/null || echo err)
-      case "$state" in
-        active|activating|deactivating|reloading) ;;
-        *) return 0 ;;
-      esac
-      sleep 1
-      i=$((i + 1))
-    done
-    return 1
+  else
+    run_root "$host" '
+      if command -v rc-service >/dev/null 2>&1; then
+        rc-service headscale stop >/dev/null 2>&1 || true
+      elif command -v service >/dev/null 2>&1; then
+        service headscale stop >/dev/null 2>&1 || true
+      fi
+    ' >/dev/null 2>&1 || true
   fi
-  run_root "$host" 'rc-service headscale stop >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
   while [ "$i" -lt 15 ]; do
-    state=$(run_root "$host" 'if pgrep -x headscale >/dev/null 2>&1 || pidof headscale >/dev/null 2>&1; then echo running; else echo stopped; fi' 2>/dev/null || echo err)
-    [ "$state" = "stopped" ] && return 0
+    if ! headscale_active_on_host "$host" 2>/dev/null; then
+      return 0
+    fi
     sleep 1
     i=$((i + 1))
   done
@@ -363,6 +361,12 @@ headscale_active_on_host() {
     esac
   fi
   out=$(run_root "$host" '
+    if command -v rc-service >/dev/null 2>&1; then
+      if rc-service headscale status >/dev/null 2>&1; then
+        echo active
+        exit 0
+      fi
+    fi
     hs_uid=$(id -u headscale 2>/dev/null || true)
     hs_active=0
     for p in $(pgrep -x headscale 2>/dev/null || pidof headscale 2>/dev/null || true); do
@@ -387,7 +391,7 @@ headscale_active_on_host() {
         case "$_zst" in Z*) _zombie=1 ;; esac
       fi
       if [ "$_zombie" = "0" ]; then
-        if [ "$_uid" = "0" ] || { [ -n "$hs_uid" ] && [ "$_uid" = "$hs_uid" ]; }; then
+        if [ -z "$_uid" ] || [ "$_uid" = "0" ] || { [ -n "$hs_uid" ] && [ "$_uid" = "$hs_uid" ]; }; then
           hs_active=1
           break
         fi
@@ -994,23 +998,22 @@ EOF
   fi
 
   local primary_was_active=0
-  if is_systemd_host "$PRIMARY_HOST"; then
-    if run_root "$PRIMARY_HOST" 'systemctl is-active --quiet headscale' 2>/dev/null; then primary_was_active=1; fi
-  else
-    if run_root "$PRIMARY_HOST" 'rc-service headscale status >/dev/null 2>&1' 2>/dev/null; then primary_was_active=1; fi
-  fi
+  if headscale_active_on_host "$PRIMARY_HOST"; then primary_was_active=1; fi
   if [ "$primary_was_active" = "1" ]; then FAILOVER_RESTART_PRIMARY="$PRIMARY_HOST"; fi
   log "Stopping headscale on $PRIMARY_HOST before DNS cutover (single-writer fence)..."
   if is_systemd_host "$PRIMARY_HOST"; then
-    run_root "$PRIMARY_HOST" 'systemctl stop headscale' \
-      || die "Failed to stop headscale on $PRIMARY_HOST; refusing failover (DNS unchanged)"
-    run_root "$PRIMARY_HOST" '! systemctl is-active --quiet headscale' \
-      || die "headscale still active on $PRIMARY_HOST after stop; refusing failover (DNS unchanged)"
+    run_root "$PRIMARY_HOST" 'systemctl stop headscale >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
   else
-    run_root "$PRIMARY_HOST" 'rc-service headscale stop >/dev/null 2>&1 || true' \
-      || die "Failed to stop headscale on $PRIMARY_HOST; refusing failover (DNS unchanged)"
-    run_root "$PRIMARY_HOST" '! rc-service headscale status >/dev/null 2>&1' \
-      || die "headscale still active on $PRIMARY_HOST after stop; refusing failover (DNS unchanged)"
+    run_root "$PRIMARY_HOST" '
+      if command -v rc-service >/dev/null 2>&1; then
+        rc-service headscale stop >/dev/null 2>&1 || true
+      elif command -v service >/dev/null 2>&1; then
+        service headscale stop >/dev/null 2>&1 || true
+      fi
+    ' >/dev/null 2>&1 || true
+  fi
+  if headscale_active_on_host "$PRIMARY_HOST"; then
+    die "headscale still active on $PRIMARY_HOST after stop; refusing failover (DNS unchanged)"
   fi
   log "  $PRIMARY_HOST headscale fenced (inactive)"
 
@@ -1102,6 +1105,10 @@ cmd_failback() {
     esac
   done
 
+  if headscale_active_on_host "$PRIMARY_HOST"; then
+    die "Refusing failback: headscale is active on $PRIMARY_HOST; stop it before restoring the database"
+  fi
+
   run_root "$src" 'command -v sqlite3 >/dev/null' || die "sqlite3 missing on $src"
   run_root "$PRIMARY_HOST" "command -v sqlite3 >/dev/null && test -x /usr/bin/headscale && test -r \"${tls_cert}\" && test -r \"${tls_key}\"" || die "headscale binary/certs check failed on $PRIMARY_HOST"
 
@@ -1146,47 +1153,7 @@ EOF
 
   log "Quiescing headscale on $src before authoritative SQLite snapshot..."
   FAILBACK_STOPPED_SRC="$src"
-  if is_systemd_host "$src"; then
-    run_root "$src" 'systemctl stop headscale' || die "failed to stop headscale on $src before snapshot"
-  else
-    run_root "$src" '
-      rc-service headscale stop >/dev/null 2>&1 || true
-      n=0
-      hs_uid=$(id -u headscale 2>/dev/null || true)
-      while :; do
-        hs_alive=0
-        for p in $(pgrep -x headscale 2>/dev/null || pidof headscale 2>/dev/null || true); do
-          _uid=""
-          if [ ! -r "/proc/$p/status" ]; then
-            [ -d "/proc/$p" ] && _uid="0" || true
-            [ -n "$_uid" ] || continue
-          else
-            while read -r _k _v _rest; do
-              if [ "$_k" = "Uid:" ]; then
-                _uid="$_v"
-                break
-              fi
-            done < "/proc/$p/status" 2>/dev/null || true
-            if [ -z "$_uid" ]; then
-              [ -d "/proc/$p" ] && _uid="0" || true
-              [ -n "$_uid" ] || continue
-            fi
-          fi
-          if [ "$_uid" = "0" ] || { [ -n "$hs_uid" ] && [ "$_uid" = "$hs_uid" ]; }; then
-            hs_alive=1
-            break
-          fi
-        done
-        [ "$hs_alive" = "1" ] || break
-        n=$((n + 1))
-        if [ "$n" -gt 15 ]; then
-          echo headscale still running after stop >&2
-          exit 1
-        fi
-        sleep 1
-      done
-    ' || die "failed to quiesce headscale on $src before snapshot"
-  fi
+  stop_headscale_verified "$src" || die "failed to quiesce headscale on $src before snapshot"
 
   log "Creating consistent SQLite .backup and config tarball on $src..."
   local want_sums want_db_sha want_cfg_sha want_noise_sha got_db_sha got_cfg_sha got_noise_sha
@@ -1257,15 +1224,16 @@ EOF
   fi
 
   log "Transferring failback bundle to $PRIMARY_HOST, verifying integrity, and restarting headscale..."
-  local stage_prefix="" primary_stop_cmd primary_start_cmd
+  local stage_prefix="" primary_start_cmd
   is_sudo_host "$PRIMARY_HOST" && stage_prefix="sudo -n "
   if is_systemd_host "$PRIMARY_HOST"; then
-    primary_stop_cmd="systemctl stop headscale >/dev/null 2>&1 || true"
     primary_start_cmd="systemctl start headscale"
-  else
-    primary_stop_cmd="rc-service headscale stop >/dev/null 2>&1 || true"
+  elif ssh_run_n "$PRIMARY_HOST" 'command -v rc-service >/dev/null 2>&1'; then
     primary_start_cmd="rc-service headscale start"
+  else
+    primary_start_cmd="service headscale start"
   fi
+  stop_headscale_verified "$PRIMARY_HOST" || die "failed to quiesce headscale on $PRIMARY_HOST before DB replacement"
   ssh_run_io "$PRIMARY_HOST" "${stage_prefix}sh -eu -c \"umask 077 && rm -rf /var/run/hs-failback-stage && mkdir -p /var/run/hs-failback-stage && chmod 0700 /var/run/hs-failback-stage && cat > /var/run/hs-failback-stage/hs-failback.sqlite\"" < "$FAILBACK_TMPD/hs-failback.sqlite"
   ssh_run_io "$PRIMARY_HOST" "${stage_prefix}sh -eu -c \"umask 077 && cat > /var/run/hs-failback-stage/hs-failback-cfg.tgz\"" < "$FAILBACK_TMPD/hs-failback-cfg.tgz"
   if [ "$want_noise_sha" != "none" ]; then
@@ -1316,41 +1284,10 @@ EOF
       HS_DIR_MODE=\"0750\"
     fi
     [ -d /var/lib/headscale ] && [ ! -L /var/lib/headscale ]
-    $primary_stop_cmd
-    n=0
-    hs_uid=\$(id -u headscale 2>/dev/null || true)
-    while :; do
-      hs_alive=0
-      for p in \$(pgrep -x headscale 2>/dev/null || pidof headscale 2>/dev/null || true); do
-        _uid=\"\"
-        if [ ! -r \"/proc/\$p/status\" ]; then
-          [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-          [ -n \"\$_uid\" ] || continue
-        else
-          while read -r _k _v _rest; do
-            if [ \"\$_k\" = \"Uid:\" ]; then
-              _uid=\"\$_v\"
-              break
-            fi
-          done < \"/proc/\$p/status\" 2>/dev/null || true
-          if [ -z \"\$_uid\" ]; then
-            [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-            [ -n \"\$_uid\" ] || continue
-          fi
-        fi
-        if [ \"\$_uid\" = \"0\" ] || { [ -n \"\$hs_uid\" ] && [ \"\$_uid\" = \"\$hs_uid\" ]; }; then
-          hs_alive=1
-          break
-        fi
-      done
-      [ \"\$hs_alive\" = \"1\" ] || break
-      n=\$((n + 1))
-      if [ \"\$n\" -gt 15 ]; then
-        echo headscale still running after stop, refusing to replace live DB >&2
-        exit 1
-      fi
-      sleep 1
-    done
+    if pgrep -x headscale >/dev/null 2>&1 || pidof headscale >/dev/null 2>&1; then
+      echo headscale running on primary, refusing to replace live DB >&2
+      exit 1
+    fi
     rm -rf /var/lib/headscale/pre-failback-config /var/lib/headscale/db.sqlite.pre-failback /var/lib/headscale/noise_private.key.pre-failback
     mkdir -m 0700 /var/lib/headscale/pre-failback-config
     for item in config.yaml acl.hujson derp.yaml policies; do
