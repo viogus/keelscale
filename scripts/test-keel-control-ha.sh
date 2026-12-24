@@ -100,6 +100,7 @@ KEEL_HA_REMOTE_SCRIPT=$HA_SCRIPT
 KEEL_HA_LEASE_SECS=3
 KEEL_HA_QUORUM_GRACE_SECS=2
 KEEL_HA_ELECTION_TIMEOUT_SECS=4
+KEEL_HA_ELECTION_JITTER_SECS=0
 KEEL_HA_PROMOTION_DELAY_SECS=0
 KEEL_HA_SYNC_SECS=1
 KEEL_HA_TICK_SECS=1
@@ -129,6 +130,15 @@ run_node() {
 
 set_now() { printf '%s\n' "$1" > "$TMP/now"; }
 advance() { set_now $(( $(cat "$TMP/now") + $1 )); }
+wait_dns_ip() {
+  _wanted=$1
+  _waited=0
+  while [ "$(cat "$TMP/dns.ip" 2>/dev/null || true)" != "$_wanted" ] && [ "$_waited" -lt 50 ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+    _waited=$((_waited + 1))
+  done
+  [ "$(cat "$TMP/dns.ip" 2>/dev/null || true)" = "$_wanted" ] || fail "DNS not pointed at $_wanted"
+}
 active() { [ -f "$TMP/nodes/$1/state/service.running" ]; }
 expect_active() {
   if active "$1"; then return 0; fi
@@ -151,7 +161,7 @@ run_node primary tick
 expect_active primary
 expect_inactive standby-cn
 expect_inactive standby-intl
-[ "$(cat "$TMP/dns.ip")" = "192.0.2.10" ] || fail "DNS not pointed at primary"
+wait_dns_ip 192.0.2.10
 case "$(run_node primary status)" in *"role=leader"*) ;; *) fail "primary is not leader" ;; esac
 case "$(run_node standby-cn status)" in *"role=follower"*) ;; *) fail "standby-cn is not follower" ;; esac
 if ! grep -q 'manifest primary' "$TMP/nodes/standby-cn/etc/tailnet.hujson"; then
@@ -223,7 +233,7 @@ run_node standby-cn tick
 expect_active standby-cn
 expect_inactive primary
 expect_inactive standby-intl
-[ "$(cat "$TMP/dns.ip")" = "192.0.2.11" ] || fail "DNS not pointed at standby-cn"
+wait_dns_ip 192.0.2.11
 case "$(run_node standby-cn status)" in *"role=leader"*) ;; *) fail "standby-cn did not become leader" ;; esac
 if ! grep -q 'manifest primary' "$TMP/nodes/standby-intl/etc/tailnet.hujson"; then
   fail "new leader did not sync state to standby-intl"

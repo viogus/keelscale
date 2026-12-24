@@ -592,9 +592,6 @@ cert_exp_local() { # host:port servername
   fi
 }
 
-check_code "keel-control /health"   "https://${HS_DOMAIN}/health" 200
-check_code "keel-control /key"      "https://${HS_DOMAIN}/key" 200
-
 ha_raw=""
 ha_seen=0
 for _ha_h in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
@@ -662,11 +659,17 @@ for h, kv in nodes.items():
             errs.append(h + ":leader_service=" + svc)
     elif svc != "inactive":
         errs.append(h + ":follower_service=" + svc)
+    if kv.get("daemon") != "active":
+        errs.append(h + ":ha_daemon=" + kv.get("daemon", "?"))
     try:
         until = int(kv.get("lease_until", "0"))
         now = int(kv.get("now", "0"))
+        lease_secs = int(kv.get("lease_secs", "0"))
+        last_hb = int(kv.get("last_heartbeat", "0"))
         if until < now:
             errs.append(h + ":lease_expired")
+        if lease_secs <= 0 or last_hb <= 0 or now - last_hb > lease_secs:
+            errs.append(h + ":heartbeat_stale")
         rem = until - now
         min_lease = rem if min_lease is None else min(min_lease, rem)
     except Exception:
@@ -691,7 +694,31 @@ case "$ha_verdict" in
     ;;
 esac
 
+_kc_ip=""
 if [ -n "$kc_leader" ]; then
+  _kc_ip=$(control_host_ip "$kc_leader")
+  if [ -n "$_kc_ip" ]; then
+    _kc_hc=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${HS_DOMAIN}:443:${_kc_ip}" "https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
+    [ "$_kc_hc" = "200" ] && ok "keel-control /health (${kc_leader})" "$_kc_hc" || bad "keel-control /health (${kc_leader})" "${_kc_hc:-000}"
+    _kc_kc=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${HS_DOMAIN}:443:${_kc_ip}" "https://${HS_DOMAIN}/key" 2>/dev/null || echo 000)
+    [ "$_kc_kc" = "200" ] && ok "keel-control /key (${kc_leader})" "$_kc_kc" || bad "keel-control /key (${kc_leader})" "${_kc_kc:-000}"
+    _kc_dns=$(python3 - "$HS_DOMAIN" <<'PY' 2>/dev/null || true
+import json, sys, urllib.request
+name = sys.argv[1]
+url = "https://cloudflare-dns.com/dns-query?name=" + name + "&type=A"
+req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+with urllib.request.urlopen(req, timeout=8) as resp:
+    data = json.load(resp)
+answers = sorted(a.get("data", "") for a in data.get("Answer", []) if a.get("type") == 1)
+if answers:
+    print(answers[0])
+PY
+)
+    [ "$_kc_dns" = "$_kc_ip" ] && ok "control DNS A matches leader" "${_kc_dns}" || bad "control DNS A matches leader" "dns=${_kc_dns:-none} leader=${_kc_ip}"
+  else
+    skip "keel-control /health (${kc_leader})" "no ip for ${kc_leader}"
+    skip "control DNS A matches leader" "no ip for ${kc_leader}"
+  fi
   _kc_pfx=$(control_root_prefix "$kc_leader")
   _kc_health=$(ssh_n "$kc_leader" "${_kc_pfx}keel-control health 2>/dev/null" 2>/dev/null || true)
   kc_health_state=$(printf '%s' "$_kc_health" | python3 -c '
@@ -717,7 +744,6 @@ if [ -z "$kc_leader" ]; then
 elif in_word_list "$SMOKE_CN_PROBE_HOST" "$EXCLUDE_NODES"; then
   skip "control CN probe" "${SMOKE_CN_PROBE_HOST} excluded"
 else
-  _kc_ip=$(control_host_ip "$kc_leader")
   if [ -z "$_kc_ip" ]; then
     skip "control CN probe" "no ip for ${kc_leader}"
   else

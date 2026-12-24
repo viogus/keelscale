@@ -561,6 +561,8 @@ cf_api_op() {
   fi
   ssh_run_io "$h" "$py_cmd" <<'PY'
 import json
+import os
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -568,7 +570,23 @@ import urllib.request
 
 op, zone_name, domain, new_ip = sys.argv[1:5]
 tok = ""
-with open("/root/.secrets/cf.ini", "r", encoding="utf-8") as f:
+cf_ini = "/root/.secrets/cf.ini"
+try:
+    st = os.lstat(cf_ini)
+except OSError as exc:
+    sys.stderr.write(f"Cannot stat {cf_ini}: {exc}\n")
+    sys.exit(2)
+if not stat.S_ISREG(st.st_mode):
+    sys.stderr.write(f"Refusing non-regular or symlink secret file: {cf_ini}\n")
+    sys.exit(2)
+if os.geteuid() == 0 and st.st_uid != 0:
+    sys.stderr.write(f"Secret file must be owned by root: {cf_ini}\n")
+    sys.exit(2)
+if st.st_mode & 0o077:
+    sys.stderr.write(f"Secret file permissions are too open (require 0600): {cf_ini}\n")
+    sys.exit(2)
+fd = os.open(cf_ini, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+with os.fdopen(fd, "r", encoding="utf-8") as f:
     for line in f:
         line = line.strip()
         if not line or line.startswith("#"):
@@ -1211,25 +1229,6 @@ EOF
     [ -z \"\$(find /var/run/hs-failback-stage/unpack -type l)\" ]
     [ -z \"\$(find /var/run/hs-failback-stage/unpack ! -type d -links +1)\" ]
     [ -z \"\$(find /var/run/hs-failback-stage/unpack ! -type f ! -type d)\" ]
-    if [ -d /etc/headscale/policies ] && [ ! -L /etc/headscale/policies ]; then
-      if [ -d /var/run/hs-failback-stage/unpack/policies ]; then
-        for existing in /etc/headscale/policies/* /etc/headscale/policies/.*; do
-          [ -e \"\$existing\" ] || [ -L \"\$existing\" ] || continue
-          base=\${existing##*/}
-          case \"\$base\" in .|..) continue ;; esac
-          if [ ! -e \"/var/run/hs-failback-stage/unpack/policies/\$base\" ]; then
-            rm -rf \"\$existing\"
-          fi
-        done
-      elif grep -Eq \"^policies(/)?\\$\" /var/run/hs-failback-stage/cfg.list 2>/dev/null; then
-        rm -rf /etc/headscale/policies
-      fi
-    fi
-    for item in config.yaml acl.hujson derp.yaml policies; do
-      if [ -e \"/var/run/hs-failback-stage/unpack/\$item\" ]; then
-        cp -Rp \"/var/run/hs-failback-stage/unpack/\$item\" /etc/headscale/
-      fi
-    done
     HS_DB_OWNER=\"root:root\"
     HS_CFG_OWNER=\"root:root\"
     HS_CFG_FMODE=\"0600\"
@@ -1242,19 +1241,6 @@ EOF
       HS_CFG_DMODE=\"0750\"
       HS_DIR_MODE=\"0750\"
     fi
-    chown \"\$HS_CFG_OWNER\" /etc/headscale
-    chmod \"\$HS_DIR_MODE\" /etc/headscale
-    for p in /etc/headscale/config.yaml /etc/headscale/acl.hujson /etc/headscale/derp.yaml /etc/headscale/policies; do
-      if [ -e \"\$p\" ] && [ ! -L \"\$p\" ]; then
-        chown -Rh \"\$HS_CFG_OWNER\" \"\$p\"
-        if [ -d \"\$p\" ]; then
-          find \"\$p\" ! -type l -type d -exec chmod \"\$HS_CFG_DMODE\" {} +
-          find \"\$p\" ! -type l -type f -exec chmod \"\$HS_CFG_FMODE\" {} +
-        else
-          chmod \"\$HS_CFG_FMODE\" \"\$p\"
-        fi
-      fi
-    done
     [ -d /var/lib/headscale ] && [ ! -L /var/lib/headscale ]
     $primary_stop_cmd
     n=0
@@ -1308,6 +1294,38 @@ EOF
       chown -h \"\$HS_DB_OWNER\" /var/lib/headscale/noise_private.key.pre-failback
       chmod 600 /var/lib/headscale/noise_private.key.pre-failback
     fi
+    if [ -d /etc/headscale/policies ] && [ ! -L /etc/headscale/policies ]; then
+      if [ -d /var/run/hs-failback-stage/unpack/policies ]; then
+        for existing in /etc/headscale/policies/* /etc/headscale/policies/.*; do
+          [ -e \"\$existing\" ] || [ -L \"\$existing\" ] || continue
+          base=\${existing##*/}
+          case \"\$base\" in .|..) continue ;; esac
+          if [ ! -e \"/var/run/hs-failback-stage/unpack/policies/\$base\" ]; then
+            rm -rf \"\$existing\"
+          fi
+        done
+      elif grep -Eq \"^policies(/)?\\$\" /var/run/hs-failback-stage/cfg.list 2>/dev/null; then
+        rm -rf /etc/headscale/policies
+      fi
+    fi
+    for item in config.yaml acl.hujson derp.yaml policies; do
+      if [ -e \"/var/run/hs-failback-stage/unpack/\$item\" ]; then
+        cp -Rp \"/var/run/hs-failback-stage/unpack/\$item\" /etc/headscale/
+      fi
+    done
+    chown \"\$HS_CFG_OWNER\" /etc/headscale
+    chmod \"\$HS_DIR_MODE\" /etc/headscale
+    for p in /etc/headscale/config.yaml /etc/headscale/acl.hujson /etc/headscale/derp.yaml /etc/headscale/policies; do
+      if [ -e \"\$p\" ] && [ ! -L \"\$p\" ]; then
+        chown -Rh \"\$HS_CFG_OWNER\" \"\$p\"
+        if [ -d \"\$p\" ]; then
+          find \"\$p\" ! -type l -type d -exec chmod \"\$HS_CFG_DMODE\" {} +
+          find \"\$p\" ! -type l -type f -exec chmod \"\$HS_CFG_FMODE\" {} +
+        else
+          chmod \"\$HS_CFG_FMODE\" \"\$p\"
+        fi
+      fi
+    done
     [ ! -L /var/lib/headscale/db.sqlite ] && [ ! -d /var/lib/headscale/db.sqlite ]
     TMP_DB=\$(mktemp /var/lib/headscale/.db.sqlite.tmp.XXXXXX)
     cp -f /var/run/hs-failback-stage/hs-failback.sqlite \"\$TMP_DB\"
@@ -1363,8 +1381,6 @@ EOF
     warn "Cloudflare DNS failback update call failed; re-reading authoritative A record before deciding rollback..."
     local cf_recheck cf_recheck_ip="" _cf_recheck_line
     if ! cf_recheck=$(cf_api_with_fallback "$PRIMARY_HOST" read ""); then
-      FAILBACK_STOPPED_SRC=""
-      FAILBACK_STARTED_PRIMARY=""
       die "Cloudflare DNS failback update failed and authoritative re-read failed; $PRIMARY_HOST left running, $src stopped; manual intervention required"
     fi
     while IFS= read -r _cf_recheck_line; do
@@ -1381,8 +1397,6 @@ EOF
       warn "Cloudflare re-read confirms $DOMAIN still -> $src_ip; rolling back failback"
       die "Cloudflare DNS failback update failed; failback rolled back to $src"
     else
-      FAILBACK_STOPPED_SRC=""
-      FAILBACK_STARTED_PRIMARY=""
       die "Cloudflare DNS failback update failed and authoritative A record is ambiguous ('${cf_recheck_ip:-unknown}'); $PRIMARY_HOST left running, $src stopped; manual intervention required"
     fi
   fi
@@ -1414,7 +1428,9 @@ EOF
     rm -f /etc/headscale/SYNC_PAUSED || { echo "WARN: failed to clear SYNC_PAUSED" >&2; rc=1; }
     rm -rf /var/lib/headscale/pre-failback-config /var/lib/headscale/db.sqlite.pre-failback /var/lib/headscale/noise_private.key.pre-failback
     # External standby/DERP sync helper on the control host (optional if sync-derp-keys is invoked directly).
-    HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || { echo "WARN: immediate standby sync failed; cron will retry" >&2; rc=1; }
+    if [ -x /usr/local/bin/headscale-sync-standby ]; then
+      HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || { echo "WARN: immediate standby sync failed; cron will retry" >&2; rc=1; }
+    fi
     exit $rc
   ' || post_rc=1
   if [ "$post_rc" -ne 0 ]; then

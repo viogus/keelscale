@@ -188,7 +188,6 @@ in_word_list() {
   return 1
 }
 
-SSH_BASE="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
 if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     /*) ;;
@@ -200,11 +199,33 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     *[!A-Za-z0-9./_-]*) echo "ERROR: Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" >&2; exit 2 ;;
   esac
-  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || {
-    echo "ERROR: Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS" >&2
+  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS must be a readable non-symlink file: $FLEET_SSH_KNOWN_HOSTS" >&2
     exit 2
   }
+  [ "$(stat -c %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || stat -f %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || true)" = "$(id -u)" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS must be owned by uid $(id -u): $FLEET_SSH_KNOWN_HOSTS" >&2
+    exit 2
+  }
+  _kh_dir=$(dirname "$FLEET_SSH_KNOWN_HOSTS")
+  [ -d "$_kh_dir" ] && [ ! -L "$_kh_dir" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must be a real directory: $_kh_dir" >&2
+    exit 2
+  }
+  [ "$(stat -c %u "$_kh_dir" 2>/dev/null || stat -f %u "$_kh_dir" 2>/dev/null || true)" = "$(id -u)" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must be owned by uid $(id -u): $_kh_dir" >&2
+    exit 2
+  }
+  case "$(ls -ld "$_kh_dir" 2>/dev/null | awk '{print $1}' || true)" in
+    ?????w*|????????w*) echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must not be group/world writable: $_kh_dir" >&2; exit 2 ;;
+  esac
   SSH_BASE="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
+  echo "WARN: KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)" >&2
+  SSH_BASE="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+else
+  echo "ERROR: FLEET_SSH_KNOWN_HOSTS is required for fail-closed SSH host-key checking; set it to a trusted known_hosts file (or set KEEL_ALLOW_SSH_TOFU=1 to explicitly opt in to TOFU)" >&2
+  exit 2
 fi
 ssh_spec_for() {
   _ss_node="$1"

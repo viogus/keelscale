@@ -528,6 +528,9 @@ setup_runtime_paths() {
   [ "$QUORUM_GRACE_SECS" -lt "$ELECTION_TIMEOUT_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_ELECTION_TIMEOUT_SECS"
   _node_hash=$(printf '%s' "$NODE" | cksum | awk '{print $1}')
   ELECTION_TIMEOUT_EFFECTIVE=$((ELECTION_TIMEOUT_SECS + (_node_hash % (ELECTION_JITTER_SECS + 1))))
+  if [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$LEASE_SECS" ] || [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$ELECTION_TIMEOUT_EFFECTIVE" ]; then
+    warn "HA timing risk: TICK(${TICK_SECS}s)+SSH_TIMEOUT(${SSH_TIMEOUT_SECS}s)+health margin >= LEASE(${LEASE_SECS}s) or ELECTION(${ELECTION_TIMEOUT_EFFECTIVE}s)"
+  fi
   REMOTE_SCRIPT="${KEEL_HA_REMOTE_SCRIPT:-/usr/local/bin/keel-control-ha.sh}"
   validate_clean_abs_path "$REMOTE_SCRIPT"
 }
@@ -586,44 +589,48 @@ lock_state() {
   fi
   _attempts=0
   while [ "$_attempts" -lt 100 ]; do
-    if mkdir -m 0700 "$LOCK_DIR" 2>/dev/null; then
-      printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
-      LOCK_KIND="mkdir"
+    # Atomic symlink acquisition: the owner PID is published in the same
+    # operation as lock creation, so there is no empty-pid window in which a
+    # second process can mistake a fresh lock for stale and preempt it.
+    if ln -s "$$" "$LOCK_DIR" 2>/dev/null; then
+      LOCK_KIND="symlink"
       return 0
     fi
-    _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-    case "$_pid" in
-      ""|*[!0-9]*)
-        # A process killed between mkdir and pid publication must not wedge HA
-        # forever.  Give a live acquirer a short grace period, then reclaim.
-        sleep 0.2 2>/dev/null || sleep 1
-        _pid2=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-        case "$_pid2" in
-          ""|*[!0-9]*)
+    if [ -L "$LOCK_DIR" ]; then
+      _pid=$(readlink "$LOCK_DIR" 2>/dev/null || true)
+      case "$_pid" in
+        ""|*[!0-9]*) ;;
+        *)
+          if ! kill -0 "$_pid" 2>/dev/null; then
             if mkdir -m 0700 "$LOCK_DIR.reclaim" 2>/dev/null; then
-              _pid3=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-              case "$_pid3" in
-                ""|*[!0-9]*) rm -rf "$LOCK_DIR" 2>/dev/null || true ;;
-              esac
+              _pid2=$(readlink "$LOCK_DIR" 2>/dev/null || true)
+              if [ "$_pid2" = "$_pid" ] && [ ! -L "$LOCK_DIR.reclaim" ]; then
+                rm -f "$LOCK_DIR" 2>/dev/null || true
+              fi
               rmdir "$LOCK_DIR.reclaim" 2>/dev/null || true
             fi
-            continue
-            ;;
-        esac
-        ;;
-      *)
-        if ! kill -0 "$_pid" 2>/dev/null; then
-          if mkdir -m 0700 "$LOCK_DIR.reclaim" 2>/dev/null; then
-            _pid2=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-            if [ "$_pid2" = "$_pid" ] && ! kill -0 "$_pid2" 2>/dev/null; then
-              rm -rf "$LOCK_DIR" 2>/dev/null || true
-            fi
-            rmdir "$LOCK_DIR.reclaim" 2>/dev/null || true
           fi
-          continue
-        fi
-        ;;
-    esac
+          ;;
+      esac
+    elif [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+      # Legacy directory lock created by an older version: reclaim only when
+      # its owner PID is published and definitively dead.
+      _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+      case "$_pid" in
+        ""|*[!0-9]*) ;;
+        *)
+          if ! kill -0 "$_pid" 2>/dev/null; then
+            if mkdir -m 0700 "$LOCK_DIR.reclaim" 2>/dev/null; then
+              _pid2=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+              if [ "$_pid2" = "$_pid" ]; then
+                rm -rf "$LOCK_DIR" 2>/dev/null || true
+              fi
+              rmdir "$LOCK_DIR.reclaim" 2>/dev/null || true
+            fi
+          fi
+          ;;
+      esac
+    fi
     sleep 0.1 2>/dev/null || sleep 1
     _attempts=$((_attempts + 1))
   done
@@ -634,6 +641,13 @@ unlock_state() {
   if [ "$LOCK_KIND" = "flock" ]; then
     flock -u 9 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
+    LOCK_KIND=""
+    return 0
+  fi
+  if [ "$LOCK_KIND" = "symlink" ]; then
+    if [ "$(readlink "$LOCK_DIR" 2>/dev/null || true)" = "$$" ]; then
+      rm -f "$LOCK_DIR" 2>/dev/null || true
+    fi
     LOCK_KIND=""
     return 0
   fi
@@ -1203,10 +1217,14 @@ schedule_dns_refresh() {
     done
     _sd_rc=0
     ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
-    if [ "$_sd_rc" -ne 0 ] && lock_state; then
+    if lock_state; then
       load_state
       if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_sd_term" ]; then
-        HA_LAST_DNS_CHECK=0
+        if [ "$_sd_rc" -eq 0 ]; then
+          HA_LAST_DNS_CHECK=$(now_epoch)
+        else
+          HA_LAST_DNS_CHECK=0
+        fi
         save_state
       fi
       unlock_state
@@ -1996,10 +2014,12 @@ dns_and_service_after_win() {
     stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
     return 1
   fi
-  if [ "${HA_ASYNC_DNS:-0}" = "1" ]; then
-    schedule_dns_refresh "$_dsw_term"
-  else
-    ensure_dns_points_to_self "$_dsw_term" || warn "initial DNS update failed; will retry"
+  # Never hold the promotion/sync path on Cloudflare/SSH DNS I/O: a slow
+  # provider timeout can otherwise outlast the lease and allow a second
+  # leader to start while this node already owns the service. The async
+  # worker records HA_LAST_DNS_CHECK only after a successful update.
+  if ! schedule_dns_refresh "$_dsw_term"; then
+    warn "initial DNS update could not be scheduled; will retry"
   fi
   if ! is_leader_for_term "$_dsw_term"; then
     warn "leadership changed during DNS promotion on $NODE; fencing"
@@ -2166,7 +2186,8 @@ attempt_election() {
     if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_ae_term" ]; then
       HA_LEASE_UNTIL="$_ae_lease3"
       HA_LAST_HEARTBEAT="$_ae_now3"
-      HA_LAST_DNS_CHECK="$_ae_now3"
+      # Cleared so the tick loop retries immediately if async DNS fails.
+      HA_LAST_DNS_CHECK=0
       save_state
       unlock_state
     else
@@ -2204,6 +2225,7 @@ tick_leader() {
   fi
   unlock_state
 
+  _tl_started=$(now_epoch)
   _tl_accepted=1
   _tl_higher=""
   for _tl_peer in $CLUSTER_HOSTS; do
@@ -2293,7 +2315,6 @@ tick_leader() {
         if [ "$_tl_healthy" = "1" ]; then
           HA_UNHEALTHY_SINCE=0
           if [ "$HA_LAST_DNS_CHECK" -eq 0 ] || [ $((_tl_now - HA_LAST_DNS_CHECK)) -ge "$DNS_CHECK_SECS" ]; then
-            HA_LAST_DNS_CHECK="$_tl_now"
             _tl_dns_due=1
           fi
         else
@@ -2326,10 +2347,8 @@ tick_leader() {
       return 0
     fi
     if [ "$_tl_dns_due" = "1" ]; then
-      if [ "${HA_ASYNC_DNS:-0}" = "1" ]; then
-        schedule_dns_refresh "$_tl_term"
-      else
-        ensure_dns_points_to_self "$_tl_term" || true
+      if ! schedule_dns_refresh "$_tl_term"; then
+        warn "DNS refresh could not be scheduled; will retry"
       fi
     fi
     if [ "$_tl_sync_due" = "1" ]; then
@@ -2365,8 +2384,10 @@ tick_leader() {
       _tl_still_leader=1
       _tl_now=$(now_epoch)
       if [ "$HA_QUORUM_LOST_SINCE" -eq 0 ]; then
-        HA_QUORUM_LOST_SINCE="$_tl_now"
-        _tl_lost_start="$_tl_now"
+        # Start the grace clock before the blocking peer calls, not after:
+        # otherwise slow/blackholed SSH can consume the entire fencing margin.
+        HA_QUORUM_LOST_SINCE="$_tl_started"
+        _tl_lost_start="$_tl_started"
         save_state
       else
         _tl_lost_start="$HA_QUORUM_LOST_SINCE"
@@ -2462,22 +2483,32 @@ daemon_cleanup() {
   exit 0
 }
 
+ha_daemon_active() {
+  _hsk=$(service_kind)
+  case "$_hsk" in
+    systemd) systemctl is-active --quiet "${KEEL_HA_DAEMON_SERVICE:-keel-control-ha.service}" >/dev/null 2>&1 ;;
+    openrc) rc-service keel-control-ha status >/dev/null 2>&1 ;;
+    freebsd) service keel_control_ha status >/dev/null 2>&1 ;;
+    fake) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 cmd_status() {
   load_state
   _now=$(now_epoch)
   _active="inactive"
   if service_active; then _active="active"; fi
-  printf 'node=%s role=%s term=%s leader=%s lease_until=%s now=%s quorum_lost_since=%s unhealthy_since=%s service=%s\n' \
-    "$NODE" "$HA_ROLE" "$HA_TERM" "${HA_LEADER:--}" "$HA_LEASE_UNTIL" "$_now" "$HA_QUORUM_LOST_SINCE" "$HA_UNHEALTHY_SINCE" "$_active"
+  _daemon="inactive"
+  if ha_daemon_active; then _daemon="active"; fi
+  printf 'node=%s role=%s term=%s leader=%s lease_until=%s now=%s lease_secs=%s quorum_lost_since=%s unhealthy_since=%s service=%s last_heartbeat=%s daemon=%s\n' \
+    "$NODE" "$HA_ROLE" "$HA_TERM" "${HA_LEADER:--}" "$HA_LEASE_UNTIL" "$_now" "$LEASE_SECS" "$HA_QUORUM_LOST_SINCE" "$HA_UNHEALTHY_SINCE" "$_active" "$HA_LAST_HEARTBEAT" "$_daemon"
 }
 
 cmd_daemon() {
   # On agent startup always clear any stale leadership claim and stop the
   # local control service; only a fresh quorum election may start it again.
   fence_self "daemon startup" || die "cannot fence local service at startup"
-  if [ "${KEEL_HA_SYNC_DNS:-0}" != "1" ]; then
-    HA_ASYNC_DNS=1
-  fi
   if [ "${KEEL_HA_SYNC_STATE:-0}" != "1" ]; then
     HA_ASYNC_SYNC=1
   fi

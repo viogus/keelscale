@@ -37,13 +37,13 @@ if [ -z "$BRANCH" ]; then
     fi
 fi
 if [ -z "$BRANCH" ]; then
-    # No rollback marker and no APK backup markers: the target was never mutated.
-    rm -rf "$BK" "$SELF" 2>/dev/null || true
-    exit 0
+    echo "ONBOARD_ROLLBACK_MARKER_MISSING: preserving $BK for manual recovery" >&2
+    exit 1
 fi
 
 rc=0
 incomplete=0
+stop_failed=0
 
 keelscaled_running() {
     if pgrep -u 0 -x keelscaled >/dev/null 2>&1; then
@@ -67,14 +67,14 @@ keelscaled_running() {
 case "$INIT_KIND" in
     systemd)
         if [ -f /etc/systemd/system/keelscaled.service ]; then
-            systemctl stop keelscaled.service 2>/dev/null || rc=1
+            systemctl stop keelscaled.service 2>/dev/null || stop_failed=1
             systemctl disable keelscaled.service 2>/dev/null || rc=1
         fi
         ;;
     freebsd-rc)
         if { [ -x /usr/local/etc/rc.d/keelscaled ] || [ -x /etc/rc.d/keelscaled ]; } && \
            keelscaled_running; then
-            service keelscaled onestop 2>/dev/null || rc=1
+            service keelscaled onestop 2>/dev/null || stop_failed=1
         fi
         if command -v sysrc >/dev/null 2>&1; then
             if [ -f /conf/config.xml ] && [ -d /usr/local/etc/rc.syshook.d/start ]; then
@@ -89,13 +89,13 @@ case "$INIT_KIND" in
         ;;
     openrc)
         if [ -x /etc/init.d/keelscaled ] && keelscaled_running; then
-            rc-service keelscaled stop 2>/dev/null || rc=1
+            rc-service keelscaled stop 2>/dev/null || stop_failed=1
         fi
         rc-update del keelscaled default 2>/dev/null || true
         ;;
     *)
         if [ -x /etc/init.d/keelscaled ] && keelscaled_running; then
-            /etc/init.d/keelscaled stop 2>/dev/null || rc=1
+            /etc/init.d/keelscaled stop 2>/dev/null || stop_failed=1
         fi
         if [ -x /etc/init.d/keelscaled ]; then
             /etc/init.d/keelscaled disable 2>/dev/null || true
@@ -106,6 +106,11 @@ case "$INIT_KIND" in
         fi
         ;;
 esac
+
+if [ "$stop_failed" = "1" ] || keelscaled_running; then
+    echo "ONBOARD_ROLLBACK_ABORTED: keelscaled could not be stopped; refusing to overwrite files" >&2
+    exit 1
+fi
 
 if [ "$BRANCH" = "apk" ]; then
     if [ -f "$BK/apk.absent" ] && [ ! -L "$BK/apk.absent" ]; then

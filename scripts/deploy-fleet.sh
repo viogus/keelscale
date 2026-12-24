@@ -1172,7 +1172,7 @@ deploy_one() {
   local r_arch="$1" r_sha="$2" r_state="$3" r_init_sha="$4" r_sw_sha="$5" r_has_apk="$6" r_apk_ver="$7" r_go_ts="$8" r_usr_keel="$9"
   [ "$r_arch" = "$arch" ] || die "[$stage] $node: remote arch '$r_arch' != expected '$arch'"
 
-  if [ "$init_sys" = "procd" ] && [ "$r_go_ts" = "1" ]; then
+  if [ "$r_go_ts" = "1" ]; then
     if [ "$DRY_RUN" = "1" ]; then
       printf '  [%-7s] %-7s (%s/%s): BLOCKED (Go tailscaled is currently running; run keelscale-switch.sh to-keel first)\n' "$stage" "$node" "$arch" "$init_sys"
       return 0
@@ -1785,6 +1785,19 @@ deploy_one() {
         fi
       fi
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        # Stop the new service before touching any restored file, even if a later
+        # restore step fails; a partially restored live service is unsafe.
+        $stop_cmd >/dev/null 2>&1 || true
+        i=0
+        while [ "\$i" -lt 10 ]; do
+          if ! pgrep -x keelscaled >/dev/null 2>&1; then break; fi
+          i=\$((i + 1))
+          [ "\$i" -ge 10 ] || sleep 1
+        done
+        if pgrep -x keelscaled >/dev/null 2>&1; then
+          echo "ROLLBACK_STOP_FAILED" >&2
+          exit 1
+        fi
         RESTORE_OK=1
         HAVE_BIN=1
         if [ -f \"\$RB/bin.absent\" ] && [ ! -L \"\$RB/bin.absent\" ]; then
@@ -2235,6 +2248,36 @@ deploy_derp_one() {
           exit 1
         fi
       fi
+      listener_owned_by() {
+        _lp_pid=\"\$1\"
+        _lp_port_hex=\$(printf \"%04X\" \"\$2\")
+        _lp_inodes=\" \"
+        for _lp_fd in /proc/\$_lp_pid/fd/*; do
+          _lp_link=\$(readlink \"\$_lp_fd\" 2>/dev/null || true)
+          case \"\$_lp_link\" in
+            socket:\[*\])
+              _lp_inode=\${_lp_link#socket:[}
+              _lp_inode=\${_lp_inode%]}
+              _lp_inodes=\"\$_lp_inodes\$_lp_inode \"
+              ;;
+          esac
+        done
+        for _lp_file in /proc/net/tcp /proc/net/tcp6; do
+          [ -r \"\$_lp_file\" ] || continue
+          while read -r _lp_sl _lp_local _lp_rem _lp_st _lp_rest; do
+            [ \"\$_lp_st\" = \"0A\" ] || continue
+            case \"\$_lp_local\" in
+              *:\"\$_lp_port_hex\") ;;
+              *) continue ;;
+            esac
+            _lp_inode=\$(printf \"%s\\n\" \"\$_lp_rest\" | awk \"{print \\\$6}\")
+            case \"\$_lp_inodes\" in
+              *\" \$_lp_inode \"*) return 0 ;;
+            esac
+          done < \"\$_lp_file\"
+        done
+        return 1
+      }
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         rc=0
         NO_PREV_BIN=0
@@ -2257,7 +2300,11 @@ deploy_derp_one() {
           rb_ok=0
           rb_i=0
           while [ \"\$rb_i\" -lt 20 ]; do
-            if curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
+            rb_pid=\"\"
+            for p in \$(pidof keel-derper 2>/dev/null || true); do
+              if listener_owned_by \"\$p\" \"$derp_port\"; then rb_pid=\"\$p\"; break; fi
+            done
+            if [ -n \"\$rb_pid\" ] && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
               rb_ok=1
               break
             fi
@@ -2269,6 +2316,7 @@ deploy_derp_one() {
         if [ \"\$rc\" = \"0\" ]; then
           rm -f /usr/local/bin/keel-derper.prev
           rm -rf \"\$RB\"
+          if [ \"\$NO_PREV_BIN\" = \"1\" ]; then exit 76; fi
         else
           echo \"DERP_ROLLBACK_FAILED\" >&2
         fi
@@ -2278,6 +2326,9 @@ deploy_derp_one() {
         rm -rf \"\$RB\"
       fi
     " || derp_rb_rc=$?
+    if [ "$derp_rb_rc" -eq 76 ]; then
+      die "[derp] $host: keel-derper deployment failed; removed broken binary (no previous binary existed)"
+    fi
     if [ "$derp_rb_rc" -ne 0 ]; then
       die "[derp] $host: keel-derper deployment failed AND rollback failed (rc=$derp_rb_rc); manual recovery required"
     fi
