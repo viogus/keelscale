@@ -22,10 +22,11 @@
 //! non-SYN segment) and ICMP needs none either (Go admits responses and errors outright).
 
 use std::{
-    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
+
+use hashbrown::HashMap;
 
 use ts_packetfilter::IpProto;
 
@@ -71,16 +72,28 @@ fn is_tracked(proto: IpProto) -> bool {
 /// goroutines, while this fork's dataplane step is single-threaded and takes `&mut self`.
 #[derive(Debug, Default)]
 struct LruPool {
-    /// The tracked flows, each mapped to `(recency_stamp, last_seen)`.
-    by_tuple: HashMap<Tuple, (u64, Instant)>,
-    /// The same flows indexed by that stamp, so the least-recently-used one is the first entry.
-    by_recency: BTreeMap<u64, Tuple>,
-    /// The next recency stamp to hand out. Monotonic; one increment per insert or hit.
-    next_stamp: u64,
-    /// Per-remote-IP entry counts, maintained only for pools with a per-IP cap. Avoids scanning
-    /// the whole tuple map on every outbound datagram.
+    /// Maps each tracked flow to its node index in the intrusive recency list.
+    by_tuple: HashMap<Tuple, usize>,
+    /// Slab of live and recycled LRU nodes. Reuses freed slots so steady-state forwarding does
+    /// not allocate after the bounded pool has warmed up.
+    nodes: Vec<Option<LruNode>>,
+    /// Indices freed by removals and available for reuse.
+    free: Vec<usize>,
+    /// Most-recently-used node.
+    head: Option<usize>,
+    /// Least-recently-used node.
+    tail: Option<usize>,
+    /// Per-remote-IP entry counts, maintained only for pools with a per-IP cap.
     remote_counts: HashMap<IpAddr, usize>,
     track_remote_counts: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LruNode {
+    tuple: Tuple,
+    last_seen: Instant,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 /// Partitioned reverse-flow cache isolating host-originated outbound flows (`self_pool`) from
@@ -151,8 +164,11 @@ impl FlowCache {
 impl LruPool {
     fn clear(&mut self) {
         self.by_tuple.clear();
-        self.by_recency.clear();
+        self.nodes.clear();
+        self.free.clear();
         self.remote_counts.clear();
+        self.head = None;
+        self.tail = None;
     }
 
     fn remote_inc(&mut self, ip: IpAddr) {
@@ -178,17 +194,73 @@ impl LruPool {
         }
     }
 
-    fn remove_entry(&mut self, tuple: Tuple, stamp: u64) {
-        self.by_tuple.remove(&tuple);
-        self.by_recency.remove(&stamp);
-        self.remote_dec(tuple.src.ip());
+    fn unlink(&mut self, idx: usize) {
+        let Some(node) = self.nodes[idx] else {
+            return;
+        };
+        match node.prev {
+            Some(prev) => {
+                if let Some(prev_node) = self.nodes[prev].as_mut() {
+                    prev_node.next = node.next;
+                }
+            }
+            None => self.head = node.next,
+        }
+        match node.next {
+            Some(next) => {
+                if let Some(next_node) = self.nodes[next].as_mut() {
+                    next_node.prev = node.prev;
+                }
+            }
+            None => self.tail = node.prev,
+        }
     }
 
-    /// The next recency stamp.
-    fn bump(&mut self) -> u64 {
-        let stamp = self.next_stamp;
-        self.next_stamp += 1;
-        stamp
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(old_head) = old_head {
+            if let Some(old_head_node) = self.nodes[old_head].as_mut() {
+                old_head_node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn touch_mru(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn remove_index(&mut self, idx: usize) {
+        let Some(node) = self.nodes[idx] else {
+            return;
+        };
+        self.unlink(idx);
+        self.by_tuple.remove(&node.tuple);
+        self.remote_dec(node.tuple.src.ip());
+        self.nodes[idx] = None;
+        self.free.push(idx);
+    }
+
+    fn find_remote_victim(&self, ip: IpAddr) -> Option<usize> {
+        let mut cursor = self.tail;
+        while let Some(idx) = cursor {
+            let node = self.nodes[idx]?;
+            if node.tuple.src.ip() == ip {
+                return Some(idx);
+            }
+            cursor = node.prev;
+        }
+        None
     }
 
     /// Go `lru.Cache.Add`: insert (or refresh) `tuple`, then evict from the back until the cache is
@@ -198,61 +270,64 @@ impl LruPool {
             self.track_remote_counts = true;
         }
         let now = Instant::now();
-        let stamp = self.bump();
-        if let Some((previous, _)) = self.by_tuple.insert(tuple, (stamp, now)) {
-            self.by_recency.remove(&previous);
-        } else {
-            self.remote_inc(tuple.src.ip());
+        if let Some(&idx) = self.by_tuple.get(&tuple) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.last_seen = now;
+            }
+            self.touch_mru(idx);
+            return;
         }
-        self.by_recency.insert(stamp, tuple);
+
+        let idx = self.free.pop().unwrap_or_else(|| {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        });
+        self.nodes[idx] = Some(LruNode {
+            tuple,
+            last_seen: now,
+            prev: None,
+            next: None,
+        });
+        self.by_tuple.insert(tuple, idx);
+        self.remote_inc(tuple.src.ip());
+        self.push_front(idx);
 
         if let Some(ip_cap) = max_per_remote_ip {
             let remote_ip = tuple.src.ip();
             while self.remote_counts.get(&remote_ip).copied().unwrap_or(0) > ip_cap {
-                let victim = self
-                    .by_recency
-                    .iter()
-                    .find(|(_, t)| t.src.ip() == remote_ip)
-                    .map(|(&s, &t)| (s, t));
-                let Some((victim_stamp, victim_tuple)) = victim else {
+                let Some(victim) = self.find_remote_victim(remote_ip) else {
                     break;
                 };
-                self.remove_entry(victim_tuple, victim_stamp);
+                self.remove_index(victim);
             }
         }
 
         while self.by_tuple.len() > max_entries {
-            let Some((_, evicted)) = self.by_recency.pop_first() else {
+            let Some(victim) = self.tail else {
                 break;
             };
-            self.by_tuple.remove(&evicted);
-            self.remote_dec(evicted.src.ip());
+            self.remove_index(victim);
         }
     }
 
     /// Go `lru.Cache.Get`: report whether `tuple` is present and within [`FLOW_IDLE_TTL`], moving
     /// it to the front if it is.
     fn get(&mut self, tuple: &Tuple) -> bool {
-        let Some(&(previous, last_seen)) = self.by_tuple.get(tuple) else {
+        let Some(&idx) = self.by_tuple.get(tuple) else {
             return false;
         };
         let now = Instant::now();
-        if now.saturating_duration_since(last_seen) > FLOW_IDLE_TTL {
-            self.remove_entry(*tuple, previous);
+        let Some(node) = self.nodes[idx] else {
+            return false;
+        };
+        if now.saturating_duration_since(node.last_seen) > FLOW_IDLE_TTL {
+            self.remove_index(idx);
             return false;
         }
-        // The most-recently-touched flow is already at the front of the recency order; only
-        // refresh its timestamp and avoid two tree operations on the common reply path.
-        if previous.checked_add(1) == Some(self.next_stamp) {
-            if let Some(entry) = self.by_tuple.get_mut(tuple) {
-                entry.1 = now;
-            }
-            return true;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.last_seen = now;
         }
-        let stamp = self.bump();
-        self.by_tuple.insert(*tuple, (stamp, now));
-        self.by_recency.remove(&previous);
-        self.by_recency.insert(stamp, *tuple);
+        self.touch_mru(idx);
         true
     }
 }

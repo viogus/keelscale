@@ -1323,6 +1323,7 @@ name = "keelscale_dataplane"
 version = "0.9.4"
 dependencies = [
  "etherparse",
+ "hashbrown 0.17.1",
  "ipnet",
  "keelscale_bart",
  "keelscale_metrics",
