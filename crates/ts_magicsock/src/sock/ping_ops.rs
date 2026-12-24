@@ -247,7 +247,14 @@ impl MagicSock {
             let Some(pp) = paths.get_mut(path_owner) else {
                 return Ok(0);
             };
-            let addrs = pp.force_ping_sweep(now);
+            // Bound the amplification of an authenticated but frequent CallMeMaybe: every forced
+            // ping consumes a token from the peer's own output bucket, so one small DERP frame
+            // cannot turn into an unbounded burst of direct probes.
+            let addrs: Vec<SocketAddr> = pp
+                .force_ping_sweep(now)
+                .into_iter()
+                .filter(|_| self.allow_derp_peer_signal(*path_owner, 6))
+                .collect();
             let extra_seal = (*seal_to != *path_owner).then_some(*seal_to);
             Self::queue_candidate_pings(*path_owner, extra_seal, pp, addrs, now, &mut to_ping);
         }

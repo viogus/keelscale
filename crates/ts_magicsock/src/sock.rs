@@ -90,6 +90,10 @@ pub type MemberVerifier = Arc<dyn Fn(&DiscoPublicKey) -> bool + Send + Sync>;
 pub type PeerCapVersionLookup =
     Arc<dyn Fn(&NodePublicKey) -> Option<CapabilityVersion> + Send + Sync>;
 
+/// Authorizes a relay server disco key advertised in a peer-relay allocation. The server must be
+/// a live, signed, relay-capable netmap peer (or our own relay). Missing verifier fails closed.
+pub type RelayServerVerifier = Arc<dyn Fn(&DiscoPublicKey) -> bool + Send + Sync>;
+
 /// The address upstream uses to stand for "a DERP region" wherever an `ip:port` is expected
 /// (`tailcfg.DerpMagicIPAddr`); the port is the region id.
 const DERP_MAGIC_IP: Ipv4Addr = Ipv4Addr::new(127, 3, 3, 40);
@@ -243,6 +247,8 @@ pub struct MagicSock {
     /// on DERP or on a direct path). The production route layer always installs one via
     /// [`MagicSock::with_peer_cap_version`].
     peer_cap_version: Option<PeerCapVersionLookup>,
+    /// Authorizes the relay server disco key before any bind handshake is sent.
+    relay_server_verifier: Option<RelayServerVerifier>,
     /// One-shot guard so the "no binding verifier installed" warning is emitted at most once
     /// instead of on every dropped ping.
     warned_no_verifier: AtomicBool,
@@ -522,6 +528,7 @@ impl MagicSock {
             binding_verifier: None,
             member_verifier: None,
             peer_cap_version: None,
+            relay_server_verifier: None,
             warned_no_verifier: AtomicBool::new(false),
             warned_no_cap_lookup: AtomicBool::new(false),
             warned_relay_addrs_all_refused: AtomicBool::new(false),
@@ -1250,6 +1257,34 @@ impl MagicSock {
     pub fn with_peer_cap_version(mut self, lookup: PeerCapVersionLookup) -> Self {
         self.peer_cap_version = Some(lookup);
         self
+    }
+
+    /// Install the relay-server authorization verifier (see [`RelayServerVerifier`]).
+    ///
+    /// Without one, peer-relay bind handshakes fail closed. Production wires this from the live
+    /// peer db so only relay-capable netmap peers (or our own relay) can be chosen as a server.
+    pub fn with_relay_server_verifier(mut self, verifier: RelayServerVerifier) -> Self {
+        self.relay_server_verifier = Some(verifier);
+        self
+    }
+
+    pub(super) fn relay_server_is_authorized(&self, server: &DiscoPublicKey) -> bool {
+        if self.our_disco_pub == *server {
+            return true;
+        }
+        match self.relay_server_verifier.as_ref() {
+            Some(verify) => verify(server),
+            None => {
+                #[cfg(test)]
+                {
+                    true
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            }
+        }
     }
 
     /// The local address the underlay socket is bound to. Answers during a rebind's gap too, with

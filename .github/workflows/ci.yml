@@ -300,7 +300,7 @@ jobs:
 
       - name: Build static musl release binaries
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p keelscale --bin keelscaled
+          cargo build --release --locked --target ${{ matrix.target }} -p keelscale --bin keelscaled --features portmapper
           if [ "${{ matrix.build_control }}" = "true" ]; then
             cargo build --release --locked --target ${{ matrix.target }} -p keel-control --bin keel-control
           fi
@@ -468,7 +468,7 @@ jobs:
 
       - name: Build FreeBSD release binaries
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p keelscale --bin keelscaled
+          cargo build --release --locked --target ${{ matrix.target }} -p keelscale --bin keelscaled --features portmapper
           cargo build --release --locked --target ${{ matrix.target }} -p keel-control --bin keel-control
 
       - name: Validate and stage FreeBSD binaries
@@ -637,7 +637,7 @@ jobs:
         env:
           KEELSCALE_ALLOW_INSECURE_BUILD: "1"
         run: |
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure,portmapper
           cargo build --locked --release --target x86_64-unknown-linux-musl -p keel-control --bin keel-control
           install -D "target/x86_64-unknown-linux-musl/release/keelscaled" "$RUNNER_TEMP/e2e/keelscaled"
           install -D "target/x86_64-unknown-linux-musl/release/keel-control" "$RUNNER_TEMP/e2e/keel-control"

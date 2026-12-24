@@ -36,6 +36,8 @@ STANDBY_INTL_IP=""
 FAILBACK_TMPD=""
 FAILBACK_STOPPED_SRC=""
 FAILBACK_STARTED_PRIMARY=""
+FAILBACK_PAUSED_PRIMARY=""
+FAILBACK_DNS_ATTEMPTED=0
 FAILOVER_PAUSED_PRIMARY=""
 FAILOVER_PROMOTED_TARGET=""
 FAILOVER_OTHER_STANDBY=""
@@ -94,8 +96,13 @@ load_fleet_env() {
     case "$FLEET_SSH_KNOWN_HOSTS" in
       *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
     esac
-    [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+    [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
     SSH_OPTS="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+  elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
+    warn "KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)"
+    SSH_OPTS="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+  else
+    die "FLEET_SSH_KNOWN_HOSTS is required for fail-closed SSH host-key checking (or set KEEL_ALLOW_SSH_TOFU=1 to explicitly opt in to TOFU)"
   fi
 }
 
@@ -247,17 +254,30 @@ require_fleet_env() {
   done
 }
 
-FAILOVER_LOCK_DIR="${HS_FAILOVER_LOCK_DIR:-/tmp/keelscale-hs-failover.lock}"
+if [ -n "${HS_FAILOVER_LOCK_DIR:-}" ]; then
+  FAILOVER_LOCK_DIR="$HS_FAILOVER_LOCK_DIR"
+elif [ "$(id -u)" = "0" ]; then
+  FAILOVER_LOCK_DIR="/var/run/keelscale-hs-failover.lock"
+else
+  _lock_base="${XDG_RUNTIME_DIR:-${HOME:-}/.cache}"
+  [ -n "$_lock_base" ] || { printf '[hs-failover] ERROR: cannot determine a private runtime directory for the failover lock\n' >&2; exit 1; }
+  mkdir -p -m 0700 "$_lock_base" 2>/dev/null || true
+  FAILOVER_LOCK_DIR="$_lock_base/keelscale-hs-failover.lock"
+fi
 FAILOVER_LOCK_HELD=0
 
 acquire_failover_lock() {
-  local pid attempts=0
+  local pid attempts=0 owner=""
   while [ "$attempts" -lt 2 ]; do
     if mkdir -m 0700 "$FAILOVER_LOCK_DIR" 2>/dev/null; then
       printf '%s\n' "$$" > "$FAILOVER_LOCK_DIR/pid"
       FAILOVER_LOCK_HELD=1
       return 0
     fi
+    [ -L "$FAILOVER_LOCK_DIR" ] && die "Refusing symlinked failover lock: $FAILOVER_LOCK_DIR"
+    [ -d "$FAILOVER_LOCK_DIR" ] || die "Failover lock path is not a directory: $FAILOVER_LOCK_DIR"
+    owner=$(ls -nd "$FAILOVER_LOCK_DIR" 2>/dev/null | awk '{print $3}' || true)
+    [ "$owner" = "$(id -u)" ] || die "Refusing failover lock not owned by current user (owner=$owner): $FAILOVER_LOCK_DIR"
     if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
       pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
       case "$pid" in
@@ -268,34 +288,80 @@ acquire_failover_lock() {
           fi
           ;;
       esac
-    elif [ -d "$FAILOVER_LOCK_DIR" ] && [ ! -L "$FAILOVER_LOCK_DIR" ]; then
-      # The winner just created the directory and is writing its pid; give it a moment
-      # before treating a pid-less lock directory as stale.
-      sleep 0.5
-      if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
-        pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
-        case "$pid" in
-          ''|*[!0-9]*) ;;
-          *)
-            if kill -0 "$pid" 2>/dev/null; then
-              die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
-            fi
-            ;;
-        esac
-      fi
+      rm -f "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true
+      rmdir "$FAILOVER_LOCK_DIR" 2>/dev/null || true
+      attempts=$((attempts + 1))
+      continue
     fi
-    rm -rf "$FAILOVER_LOCK_DIR" 2>/dev/null || true
+    # Empty directory may be a winner between mkdir and pid write; give it one short grace period.
+    sleep 0.5
+    if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
+      pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
+      case "$pid" in
+        ''|*[!0-9]*) ;;
+        *)
+          if kill -0 "$pid" 2>/dev/null; then
+            die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
+          fi
+          ;;
+      esac
+    fi
+    rm -f "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true
+    rmdir "$FAILOVER_LOCK_DIR" 2>/dev/null || true
     attempts=$((attempts + 1))
   done
   die "Another hs-failover operation holds the lock: $FAILOVER_LOCK_DIR"
 }
 
+stop_headscale_verified() {
+  local host="$1" i=0 state=""
+  if is_systemd_host "$host"; then
+    run_root "$host" 'systemctl stop headscale' >/dev/null 2>&1 || true
+    while [ "$i" -lt 15 ]; do
+      state=$(run_root "$host" 'systemctl is-active headscale 2>/dev/null || true' 2>/dev/null || echo err)
+      case "$state" in
+        active|activating|deactivating|reloading) ;;
+        *) return 0 ;;
+      esac
+      sleep 1
+      i=$((i + 1))
+    done
+    return 1
+  fi
+  run_root "$host" 'rc-service headscale stop >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
+  while [ "$i" -lt 15 ]; do
+    state=$(run_root "$host" 'if pidof headscale >/dev/null 2>&1; then echo running; else echo stopped; fi' 2>/dev/null || echo err)
+    [ "$state" = "stopped" ] && return 0
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+restore_primary_pre_failback_db() {
+  local host="$1"
+  run_root "$host" '
+    if [ -f /var/lib/headscale/db.sqlite.pre-failback ] && [ ! -L /var/lib/headscale/db.sqlite.pre-failback ]; then
+      rm -f /var/lib/headscale/db.sqlite-wal /var/lib/headscale/db.sqlite-shm
+      mv -f /var/lib/headscale/db.sqlite.pre-failback /var/lib/headscale/db.sqlite
+      chmod 600 /var/lib/headscale/db.sqlite
+      echo restored
+    else
+      echo absent
+    fi
+  ' 2>/dev/null
+}
+
 cleanup_failover() {
   local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
+  local fb_paused="$FAILBACK_PAUSED_PRIMARY" fb_dns_attempted="$FAILBACK_DNS_ATTEMPTED"
   local fo_paused="$FAILOVER_PAUSED_PRIMARY" fo_target="$FAILOVER_PROMOTED_TARGET" fo_other="$FAILOVER_OTHER_STANDBY" fo_restart="$FAILOVER_RESTART_PRIMARY"
+  local abort_unsafe=0 restored=""
   FAILBACK_TMPD=""
   FAILBACK_STOPPED_SRC=""
   FAILBACK_STARTED_PRIMARY=""
+  FAILBACK_PAUSED_PRIMARY=""
+  FAILBACK_DNS_ATTEMPTED=0
   FAILOVER_PAUSED_PRIMARY=""
   FAILOVER_PROMOTED_TARGET=""
   FAILOVER_OTHER_STANDBY=""
@@ -308,33 +374,58 @@ cleanup_failover() {
     rm -rf "$derp_tmpd"
   fi
   if [ -n "$started" ]; then
-    # Failback aborted after replacing/starting the primary DB but before DNS cutover:
-    # stop the promoted primary before restarting the still-active source standby.
-    warn "failback aborted before DNS switch; stopping headscale on $started..."
-    if is_systemd_host "$started"; then
-      if is_sudo_host "$started"; then
-        ssh_run_n "$started" 'sudo -n systemctl stop headscale' 2>/dev/null || true
-      else
-        ssh_run_n "$started" 'systemctl stop headscale' 2>/dev/null || true
+    # Failback aborted after replacing/starting the primary DB. If DNS may already
+    # point at the primary, never restart the source automatically: doing so would
+    # create two active control planes. Only roll back when DNS is confirmed to
+    # still point at the source (or the DNS update was never attempted).
+    local fb_rollback_ok=1 fb_dns_ip="" fb_dns_out="" fb_dns_line=""
+    if [ "$fb_dns_attempted" = "1" ]; then
+      if fb_dns_out=$(cf_api_with_fallback "$PRIMARY_HOST" read "" 2>/dev/null); then
+        while IFS= read -r fb_dns_line; do
+          case "$fb_dns_line" in
+            content=*) fb_dns_ip="${fb_dns_line#content=}" ;;
+          esac
+        done <<EOF
+$fb_dns_out
+EOF
       fi
-    elif is_sudo_host "$started"; then
-      ssh_run_n "$started" 'sudo -n rc-service headscale stop' 2>/dev/null || true
-    else
-      ssh_run_n "$started" 'rc-service headscale stop' 2>/dev/null || true
+      if [ -z "$fb_dns_ip" ] || [ "$fb_dns_ip" != "$(host_ip "$stopped" 2>/dev/null || true)" ]; then
+        warn "CRITICAL: failback interrupted after DNS update attempt (authoritative A='${fb_dns_ip:-unknown}'); leaving primary $started running and source $stopped stopped to avoid split-brain; manual intervention required"
+        fb_rollback_ok=0
+        abort_unsafe=1
+      fi
+    fi
+    if [ "$fb_rollback_ok" = "1" ]; then
+      warn "failback aborted before DNS switch; stopping headscale on $started..."
+      if stop_headscale_verified "$started"; then
+        restored=$(restore_primary_pre_failback_db "$started" || echo error)
+        warn "primary $started stopped; pre-failback DB restore=$restored"
+        if [ "$restored" != "restored" ] && [ "$restored" != "absent" ]; then
+          warn "CRITICAL: failed to restore pre-failback DB on $started"
+          abort_unsafe=1
+        fi
+      else
+        warn "CRITICAL: failed to stop headscale on $started; leaving source $stopped stopped to avoid split-brain"
+        abort_unsafe=1
+      fi
     fi
   fi
   if [ -n "$stopped" ]; then
-    warn "failback interrupted before DNS switch; restarting headscale on $stopped..."
-    if is_systemd_host "$stopped"; then
-      if is_sudo_host "$stopped"; then
-        ssh_run_n "$stopped" 'sudo -n sh -c "rm -rf /var/run/hs-failback-stage; systemctl start headscale"' 2>/dev/null || true
-      else
-        ssh_run_n "$stopped" 'rm -rf /var/run/hs-failback-stage; systemctl start headscale' 2>/dev/null || true
-      fi
-    elif is_sudo_host "$stopped"; then
-      ssh_run_n "$stopped" 'sudo -n sh -c "rm -rf /var/run/hs-failback-stage; rc-service headscale start"' 2>/dev/null || true
+    if [ "$abort_unsafe" = "1" ]; then
+      warn "not restarting headscale on $stopped because primary stop/restore was unsafe; manual intervention required"
     else
-      ssh_run_n "$stopped" 'rm -rf /var/run/hs-failback-stage; rc-service headscale start' 2>/dev/null || true
+      warn "failback interrupted before DNS switch; restarting headscale on $stopped..."
+      if is_systemd_host "$stopped"; then
+        if is_sudo_host "$stopped"; then
+          ssh_run_n "$stopped" 'sudo -n sh -c "rm -rf /var/run/hs-failback-stage; systemctl start headscale"' 2>/dev/null || true
+        else
+          ssh_run_n "$stopped" 'rm -rf /var/run/hs-failback-stage; systemctl start headscale' 2>/dev/null || true
+        fi
+      elif is_sudo_host "$stopped"; then
+        ssh_run_n "$stopped" 'sudo -n sh -c "rm -rf /var/run/hs-failback-stage; rc-service headscale start"' 2>/dev/null || true
+      else
+        ssh_run_n "$stopped" 'rm -rf /var/run/hs-failback-stage; rc-service headscale start' 2>/dev/null || true
+      fi
     fi
   fi
   if [ -n "$fo_target" ] || [ -n "$fo_other" ]; then
@@ -348,11 +439,6 @@ cleanup_failover() {
         || warn "failed to clear stale PROMOTED_PRIMARY on $fo_other"
     fi
   fi
-  if [ -n "$fo_paused" ]; then
-    warn "failover aborted before DNS cutover; restoring standby sync guard on $fo_paused..."
-    run_root "$fo_paused" 'rm -f /etc/headscale/SYNC_PAUSED; if [ -f /etc/crontabs/root ]; then sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root; fi' 2>/dev/null \
-      || warn "failed to restore standby sync guard on $fo_paused"
-  fi
   if [ -n "$fo_restart" ]; then
     warn "failover aborted before DNS cutover; restarting headscale on $fo_restart..."
     if is_systemd_host "$fo_restart"; then
@@ -363,8 +449,19 @@ cleanup_failover() {
         || warn "failed to restart headscale on $fo_restart"
     fi
   fi
+  if [ -n "$fo_paused" ]; then
+    warn "failover aborted before DNS cutover; restoring standby sync guard on $fo_paused..."
+    run_root "$fo_paused" 'rm -f /etc/headscale/SYNC_PAUSED; if [ -f /etc/crontabs/root ]; then sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root; fi' 2>/dev/null \
+      || warn "failed to restore standby sync guard on $fo_paused"
+  fi
+  if [ -n "$fb_paused" ] && [ "$abort_unsafe" = "0" ]; then
+    warn "failback aborted before DNS cutover; restoring standby sync guard on $fb_paused..."
+    run_root "$fb_paused" 'rm -f /etc/headscale/SYNC_PAUSED; if [ -f /etc/crontabs/root ]; then sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root; fi' 2>/dev/null \
+      || warn "failed to restore standby sync guard on $fb_paused"
+  fi
   if [ "$FAILOVER_LOCK_HELD" = "1" ]; then
-    rm -rf "$FAILOVER_LOCK_DIR" 2>/dev/null || true
+    rm -f "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true
+    rmdir "$FAILOVER_LOCK_DIR" 2>/dev/null || true
     FAILOVER_LOCK_HELD=0
   fi
 }
@@ -381,8 +478,6 @@ local_sha256() {
     shasum -a 256 "$1" | awk '{print $1}'
   fi
 }
-
-SSH_OPTS="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
 
 log()  { printf '[hs-failover] %s\n' "$*"; }
 warn() { printf '[hs-failover] WARN: %s\n' "$*" >&2; }
@@ -514,7 +609,7 @@ elif op == "update":
     upd = api(
         "PUT",
         f"/zones/{z['id']}/dns_records/{r['id']}",
-        {"type": "A", "name": domain, "content": new_ip, "ttl": 300, "proxied": False},
+        {"type": "A", "name": domain, "content": new_ip, "ttl": r.get("ttl", 300), "proxied": False},
     )
     if upd.get("content") != new_ip:
         sys.stderr.write("Cloudflare update returned mismatched content\n")
@@ -641,19 +736,20 @@ cmd_status() {
   done
   require_fleet_env
   log "DNS ($DOMAIN):"
-  local cf_out dig_ip
+  local cf_out dig_ip status_rc=0
   if cf_out=$(cf_api_with_fallback "$PRIMARY_HOST" read ""); then
     printf '  cloudflare: %s\n' "$(printf '%s' "$cf_out" | tr '\n' ' ')"
   else
     printf '  cloudflare: ERROR querying Cloudflare API\n'
+    status_rc=1
   fi
   dig_ip=$(dig +short "$DOMAIN" @1.1.1.1 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
   printf '  dig @1.1.1.1: %s\n' "${dig_ip:-timeout/empty}"
 
   log "Control Hosts:"
-  probe_host "$PRIMARY_HOST" || true
-  probe_host "$STANDBY_CN_HOST" || true
-  probe_host "$STANDBY_INTL_HOST" || true
+  probe_host "$PRIMARY_HOST" || status_rc=1
+  probe_host "$STANDBY_CN_HOST" || status_rc=1
+  probe_host "$STANDBY_INTL_HOST" || status_rc=1
 
   log "Control HA State:"
   local _ha_h _ha_line
@@ -663,8 +759,10 @@ cmd_status() {
       printf '  %-7s %s\n' "$_ha_h" "${_ha_line:-ha_status_unavailable}"
     else
       printf '  %-7s ssh=DOWN\n' "$_ha_h"
+      status_rc=1
     fi
   done
+  return "$status_rc"
 }
 
 cmd_failover() {
@@ -923,6 +1021,7 @@ EOF
 
   log "Ensuring $PRIMARY_HOST standby sync stays paused..."
   run_root "$PRIMARY_HOST" 'touch /etc/headscale/SYNC_PAUSED && chmod 644 /etc/headscale/SYNC_PAUSED'
+  FAILBACK_PAUSED_PRIMARY="$PRIMARY_HOST"
 
   log "Quiescing headscale on $src before authoritative SQLite snapshot..."
   FAILBACK_STOPPED_SRC="$src"
@@ -1218,6 +1317,7 @@ EOF
 
   log "Switching Cloudflare A record $DOMAIN -> $PRIMARY_IP..."
   local cf_upd
+  FAILBACK_DNS_ATTEMPTED=1
   if ! cf_upd=$(cf_api_with_fallback "$PRIMARY_HOST" update "$PRIMARY_IP"); then
     warn "Cloudflare DNS failback update call failed; re-reading authoritative A record before deciding rollback..."
     local cf_recheck cf_recheck_ip="" _cf_recheck_line
@@ -1247,6 +1347,8 @@ EOF
   fi
   FAILBACK_STOPPED_SRC=""
   FAILBACK_STARTED_PRIMARY=""
+  FAILBACK_PAUSED_PRIMARY=""
+  FAILBACK_DNS_ATTEMPTED=0
   log "  Cloudflare updated: $(printf '%s' "$cf_upd" | tr '\n' ' ')"
 
   flush_router_dnsmasq
@@ -1255,21 +1357,27 @@ EOF
   fi
 
   log "Clearing PROMOTED_PRIMARY flags on standbys, restarting $src headscale, and re-enabling $PRIMARY_HOST standby sync..."
-  run_root "$STANDBY_CN_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || warn "failed to clear PROMOTED_PRIMARY on $STANDBY_CN_HOST"
-  run_root "$STANDBY_INTL_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || warn "failed to clear PROMOTED_PRIMARY on $STANDBY_INTL_HOST"
+  local post_rc=0
+  run_root "$STANDBY_CN_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || { warn "failed to clear PROMOTED_PRIMARY on $STANDBY_CN_HOST"; post_rc=1; }
+  run_root "$STANDBY_INTL_HOST" 'rm -f /etc/headscale/PROMOTED_PRIMARY' || { warn "failed to clear PROMOTED_PRIMARY on $STANDBY_INTL_HOST"; post_rc=1; }
   if is_systemd_host "$src"; then
-    run_root "$src" 'systemctl start headscale' || warn "failed to restart $src headscale"
+    run_root "$src" 'systemctl start headscale' || { warn "failed to restart $src headscale"; post_rc=1; }
   else
-    run_root "$src" 'rc-service headscale start' || warn "failed to restart $src headscale"
+    run_root "$src" 'rc-service headscale start' || { warn "failed to restart $src headscale"; post_rc=1; }
   fi
   run_root "$PRIMARY_HOST" '
+    rc=0
     if [ -f /etc/crontabs/root ]; then
-      sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root || echo "WARN: failed to unpause sync cron" >&2
+      sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root || { echo "WARN: failed to unpause sync cron" >&2; rc=1; }
     fi
-    rm -f /etc/headscale/SYNC_PAUSED || echo "WARN: failed to clear SYNC_PAUSED" >&2
+    rm -f /etc/headscale/SYNC_PAUSED || { echo "WARN: failed to clear SYNC_PAUSED" >&2; rc=1; }
     # External standby/DERP sync helper on the control host (optional if sync-derp-keys is invoked directly).
-    HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || echo "WARN: immediate standby sync failed; cron will retry" >&2
-  '
+    HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || { echo "WARN: immediate standby sync failed; cron will retry" >&2; rc=1; }
+    exit $rc
+  ' || post_rc=1
+  if [ "$post_rc" -ne 0 ]; then
+    die "Failback cutover to $PRIMARY_HOST succeeded, but post-cutover cleanup failed; inspect standbys/source and SYNC_PAUSED flags"
+  fi
   log "Failback to $PRIMARY_HOST ($PRIMARY_IP) complete."
 }
 
@@ -1402,12 +1510,9 @@ sync_derp_keys_impl() {
   fi
 
   ssh_run_n "$src" 'true' 2>/dev/null || die "Control host $src is unreachable via SSH"
-  if [ "$src" = "$PRIMARY_HOST" ]; then
-    local paused_state
-    paused_state=$(run_root "$PRIMARY_HOST" '[ -f /etc/headscale/SYNC_PAUSED ] && echo paused || echo active') \
-      || die "Failed to check /etc/headscale/SYNC_PAUSED on $PRIMARY_HOST"
-    [ "$paused_state" != "paused" ] || die "$PRIMARY_HOST has /etc/headscale/SYNC_PAUSED (failover active); pass --from <promoted-standby>"
-  fi
+  local src_mode
+  src_mode=$(run_root "$src" 'if command -v keel-control >/dev/null 2>&1 && { [ -f /etc/keelscale/tailnet.hujson ] || [ -f /usr/local/etc/keelscale/tailnet.hujson ]; }; then echo keel; else echo headscale; fi') \
+    || die "Failed to detect control plane mode on $src"
 
   local tmpd raw_keys valid_keys key_count keys_sha short_sha
   tmpd=$(mktemp -d)
@@ -1416,17 +1521,30 @@ sync_derp_keys_impl() {
   raw_keys="$tmpd/raw.keys"
   valid_keys="$tmpd/authorized_keys"
 
-  run_root "$src" '
-    umask 077
-    STAGE=$(mktemp -d /run/hs-derp-export.XXXXXX 2>/dev/null || mktemp -d /tmp/hs-derp-export.XXXXXX)
-    cleanup_exp() { rm -rf "$STAGE"; }
-    trap cleanup_exp EXIT
-    chmod 0700 "$STAGE"
-    command -v sqlite3 >/dev/null
-    sqlite3 /var/lib/headscale/db.sqlite ".backup $STAGE/db.sqlite"
-    test "$(sqlite3 "$STAGE/db.sqlite" "PRAGMA quick_check;")" = "ok"
-    sqlite3 "$STAGE/db.sqlite" "SELECT DISTINCT node_key FROM nodes WHERE node_key IS NOT NULL AND LENGTH(node_key) > 0 ORDER BY node_key;"
-  ' > "$raw_keys" || die "Failed to export node keys from $src"
+  if [ "$src_mode" = "keel" ]; then
+    run_root "$src" '
+      command -v python3 >/dev/null
+      keel-control nodes list --json | python3 -c "import sys,json; d=json.load(sys.stdin); [print(n[\"nodeKey\"]) for n in d if n.get(\"nodeKey\")]"
+    ' > "$raw_keys" || die "Failed to export node keys from keel-control on $src"
+  else
+    if [ "$src" = "$PRIMARY_HOST" ]; then
+      local paused_state
+      paused_state=$(run_root "$PRIMARY_HOST" '[ -f /etc/headscale/SYNC_PAUSED ] && echo paused || echo active') \
+        || die "Failed to check /etc/headscale/SYNC_PAUSED on $PRIMARY_HOST"
+      [ "$paused_state" != "paused" ] || die "$PRIMARY_HOST has /etc/headscale/SYNC_PAUSED (failover active); pass --from <promoted-standby>"
+    fi
+    run_root "$src" '
+      umask 077
+      STAGE=$(mktemp -d /run/hs-derp-export.XXXXXX 2>/dev/null || mktemp -d /tmp/hs-derp-export.XXXXXX)
+      cleanup_exp() { rm -rf "$STAGE"; }
+      trap cleanup_exp EXIT
+      chmod 0700 "$STAGE"
+      command -v sqlite3 >/dev/null
+      sqlite3 /var/lib/headscale/db.sqlite ".backup $STAGE/db.sqlite"
+      test "$(sqlite3 "$STAGE/db.sqlite" "PRAGMA quick_check;")" = "ok"
+      sqlite3 "$STAGE/db.sqlite" "SELECT DISTINCT node_key FROM nodes WHERE node_key IS NOT NULL AND LENGTH(node_key) > 0 ORDER BY node_key;"
+    ' > "$raw_keys" || die "Failed to export node keys from $src"
+  fi
 
   LC_ALL=C awk '
     NR == 1 { sub(/^\357\273\277/, "") }
@@ -1570,6 +1688,7 @@ cmd_sync_derp_keys() {
     esac
   done
   require_fleet_env
+  [ "$dry_run" = "1" ] || acquire_failover_lock
   sync_derp_keys_impl "$src" "$dry_run"
 }
 

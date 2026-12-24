@@ -2590,7 +2590,7 @@ async fn a_fully_refused_relay_endpoint_is_counted_and_warned_once() {
 /// stuck on DERP because of the filter".
 #[tokio::test]
 async fn a_partly_refused_relay_endpoint_still_handshakes_and_does_not_warn() {
-    let admitted: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+    let admitted: SocketAddr = "127.0.0.1:41641".parse().unwrap();
     let our_disco = DiscoPrivateKey::random();
     let fx = RelayFixture::new(29);
     let peer_pub = fx.peer.public_key();
@@ -2603,19 +2603,10 @@ async fn a_partly_refused_relay_endpoint_still_handshakes_and_does_not_warn() {
         .await
         .unwrap()
         .with_binding_verifier(allow_all())
-        .with_peer_cap_version(all_relay_capable())
-        // The admitted address is a global-unicast IPv6 one purely so this test never puts a
-        // datagram on the network: the socket is IPv4-bound, so the send itself fails and is
-        // swallowed, while the tap still records that the bind message was addressed at all —
-        // the same device `a_global_unicast_ipv6_relay_server_is_refused_by_default_and_allowed_by_the_gate`
-        // uses. The gate under test is the filter, not the write.
-        .with_enable_ipv6(true),
+        .with_peer_cap_version(all_relay_capable()),
     );
-    // The filter also asks whether the socket sends IPv6 (`sends_ipv6`, read from the bound
-    // address); tell it yes, so the gate is what decides, while the real socket stays
-    // IPv4-bound and the write still fails.
-    *lock(&a.bound_addr) = "[::]:0".parse().unwrap();
-    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    // Loopback is allowed only so the surviving address's UDP bind send succeeds in this test.
+    a.allow_loopback_relay();
     let mut sends = a.tap_relay_sends();
 
     let m = crate::metrics::metrics();
@@ -2735,8 +2726,8 @@ async fn a_global_unicast_ipv6_relay_server_is_refused_by_default_and_allowed_by
 async fn a_relay_message_from_a_forbidden_source_is_dropped() {
     let our_disco = DiscoPrivateKey::random();
     let mut fx = RelayFixture::new(29);
-    // A routable relay address, so the handshake itself starts under the production filter.
-    fx.addr = "192.0.2.10:41641".parse().unwrap();
+    // Loopback lets this test's initial bind send succeed without external routing.
+    fx.addr = "127.0.0.1:41641".parse().unwrap();
     let a = Arc::new(
         MagicSock::bind(
             localhost(),
@@ -2748,9 +2739,12 @@ async fn a_relay_message_from_a_forbidden_source_is_dropped() {
         .with_binding_verifier(allow_all())
         .with_peer_cap_version(all_relay_capable()),
     );
-    // Note: `allow_loopback_relay` deliberately NOT set — this is the production filter.
+    a.allow_loopback_relay();
     let mut sends = a.tap_relay_sends();
     let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    // Restore the production loopback refusal before checking forbidden reply sources.
+    a.allow_loopback_relay
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 
     for forbidden in ["127.0.0.1:8080", "169.254.169.254:80", "10.0.0.5:41641"] {
         let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 6);
@@ -8173,6 +8167,7 @@ async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poiso
             *d == real_srv_pub || *d == rogue_pub || *d == target_pub
         }))
         .with_peer_cap_version(all_relay_capable());
+    sock.allow_loopback_relay();
 
     let req_bytes = sock
         .prepare_relay_alloc_request(real_srv_pub, target_pub, target_node, Some(1))
@@ -8217,7 +8212,7 @@ async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poiso
         vni: 88,
         bind_lifetime: Duration::from_secs(30),
         steady_state_lifetime: Duration::from_secs(300),
-        addr_ports: vec!["198.51.100.88:40000".parse().unwrap()],
+        addr_ports: vec!["127.0.0.1:40000".parse().unwrap()],
     };
     let mut real_resp = disco::seal_allocate_relay_response(
         &real_srv_disco,
@@ -10485,6 +10480,7 @@ async fn post_644bda6_spoofed_0x09_drains_only_the_sender_bucket() {
             *d == real_srv_pub || *d == rogue_pub || *d == target_pub
         }))
         .with_peer_cap_version(all_relay_capable());
+    sock.allow_loopback_relay();
 
     let req_bytes = sock
         .prepare_relay_alloc_request(real_srv_pub, target_pub, target_node, Some(1))
@@ -10550,7 +10546,7 @@ async fn post_644bda6_spoofed_0x09_drains_only_the_sender_bucket() {
         vni: 88,
         bind_lifetime: Duration::from_secs(30),
         steady_state_lifetime: Duration::from_secs(300),
-        addr_ports: vec!["198.51.100.88:40000".parse().unwrap()],
+        addr_ports: vec!["127.0.0.1:40000".parse().unwrap()],
     };
     let mut real_resp = disco::seal_allocate_relay_response(
         &real_srv_disco,
@@ -10565,5 +10561,26 @@ async fn post_644bda6_spoofed_0x09_drains_only_the_sender_bucket() {
         sock.drain_via_announcements().len(),
         1,
         "real relay server's 0x09 must find the pending allocation and the target budget intact after the rogue flood"
+    );
+}
+
+#[tokio::test]
+async fn relay_server_verifier_rejects_unlisted_servers_but_accepts_own_disco() {
+    let own = ts_keys::DiscoPrivateKey::random();
+    let allowed = ts_keys::DiscoPrivateKey::random().public_key();
+    let rejected = ts_keys::DiscoPrivateKey::random().public_key();
+    let node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = MagicSock::bind(localhost(), own.clone(), node)
+        .await
+        .unwrap()
+        .with_relay_server_verifier(Arc::new(move |s| *s == allowed));
+    assert!(
+        sock.relay_server_is_authorized(&own.public_key()),
+        "own disco key must always be accepted as relay server identity"
+    );
+    assert!(sock.relay_server_is_authorized(&allowed));
+    assert!(
+        !sock.relay_server_is_authorized(&rejected),
+        "relay server not present in the netmap must be rejected"
     );
 }

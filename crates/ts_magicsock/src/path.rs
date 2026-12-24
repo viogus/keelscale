@@ -214,6 +214,12 @@ pub(crate) const MAX_LEARNED_CANDIDATES_PER_PEER: usize = 32;
 /// `PeerPaths` must enforce the same bound locally as well.
 pub(crate) const MAX_NETMAP_CANDIDATES_PER_PEER: usize = 1024;
 
+/// Maximum candidates probed by one `CallMeMaybe`-triggered sweep. The per-peer learned set can
+/// hold hundreds of addresses; fanning out an authenticated but frequent `CallMeMaybe` to all of
+/// them turns one small DERP frame into a large burst of direct probes. Rotate through the set
+/// across events (least-recently-pinged first) so every candidate is still probed over time.
+pub(crate) const MAX_FORCE_PING_SWEEP: usize = 8;
+
 /// Where a candidate endpoint came from, which decides how it is reconciled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CandidateSource {
@@ -350,6 +356,9 @@ pub struct PeerPaths {
     inactive_disco: Option<DiscoPublicKey>,
     /// Which peer disco key sealed the pong that last confirmed [`best`](Self::best).
     confirmed_by: Option<DiscoPublicKey>,
+    /// When the currently held best was last confirmed by a matching pong. Used to reject stale
+    /// inactive-key pongs that would otherwise clear a newer active-key confirmation.
+    best_confirmed_at: Option<Instant>,
     /// Up to 4 recent pre-AEAD UDP WireGuard-shaped datagrams `(src, local_ip, rx_at)` observed
     /// from `best` under silent-disco so multi-homed forged packets cannot clobber the real slot
     /// before WireGuard AEAD verifies (`RT2 M-3`).
@@ -386,9 +395,12 @@ impl PeerPaths {
         // list: evicting one named later would only drop its state and re-add it.
         let endpoints: Vec<SocketAddr> = endpoints.into_iter().collect();
         for &ep in &endpoints {
-            if !self.candidates.contains_key(&ep)
-                && matches!(source, CandidateSource::Netmap)
+            if matches!(source, CandidateSource::Netmap)
                 && self.netmap_candidate_count() >= MAX_NETMAP_CANDIDATES_PER_PEER
+                && self
+                    .candidates
+                    .get(&ep)
+                    .is_none_or(|c| c.source != CandidateSource::Netmap)
             {
                 tracing::debug!(
                     %ep,
@@ -932,6 +944,7 @@ impl PeerPaths {
         self.best_source_verified = false;
         self.trust_until = None;
         self.confirmed_by = None;
+        self.best_confirmed_at = None;
         self.clear_pending_udp_rx();
         self.in_flight.clear();
         for cand in self.candidates.values_mut() {
@@ -994,6 +1007,7 @@ impl PeerPaths {
     pub fn invalidate_disco_path(&mut self) {
         self.trust_until = None;
         self.confirmed_by = None;
+        self.best_confirmed_at = None;
         self.best_source_verified = false;
         self.clear_pending_udp_rx();
         self.in_flight.clear();
@@ -1028,20 +1042,44 @@ impl PeerPaths {
         &mut self,
         endpoints: impl IntoIterator<Item = SocketAddr>,
     ) -> Vec<SocketAddr> {
-        let wanted: HashSet<SocketAddr> = endpoints.into_iter().collect();
+        let mut wanted: Vec<SocketAddr> = endpoints.into_iter().collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let wanted_set: HashSet<SocketAddr> = wanted.iter().copied().collect();
 
         let mut removed = Vec::new();
         self.candidates.retain(|addr, cand| {
-            let keep = cand.source != CandidateSource::Netmap || wanted.contains(addr);
+            let keep = cand.source != CandidateSource::Netmap || wanted_set.contains(addr);
             if !keep {
                 removed.push(*addr);
             }
             keep
         });
 
+        // Existing netmap entries that remain already occupy slots. Promote learned entries and
+        // add new endpoints only while the control-authoritative cap has room; never let a
+        // reconcile grow the netmap set past `MAX_NETMAP_CANDIDATES_PER_PEER`.
+        let mut netmap_count = self.netmap_candidate_count();
         for ep in wanted {
+            if let Some(cand) = self.candidates.get_mut(&ep) {
+                if cand.source != CandidateSource::Netmap
+                    && netmap_count < MAX_NETMAP_CANDIDATES_PER_PEER
+                {
+                    cand.source = CandidateSource::Netmap;
+                    netmap_count += 1;
+                }
+                continue;
+            }
+            if netmap_count >= MAX_NETMAP_CANDIDATES_PER_PEER {
+                tracing::debug!(
+                    %ep,
+                    "dropping netmap candidate during reconcile: peer at MAX_NETMAP_CANDIDATES_PER_PEER"
+                );
+                continue;
+            }
             let cand = self.candidates.entry(ep).or_default();
             cand.source = CandidateSource::Netmap;
+            netmap_count += 1;
         }
 
         if let Some(best) = self.best
@@ -1051,6 +1089,7 @@ impl PeerPaths {
             self.best_source_verified = false;
             self.trust_until = None;
             self.confirmed_by = None;
+            self.best_confirmed_at = None;
             self.clear_pending_udp_rx();
         }
 
@@ -1082,9 +1121,15 @@ impl PeerPaths {
                     CandidateSource::InboundPing => "inbound_ping",
                     CandidateSource::CallMeMaybe => "callmemaybe",
                 };
-                let score = c
-                    .quality
-                    .effective_score_ms(crate::quality::DEFAULT_DIRECT_COST_PERMILLE, 0);
+                let fresh = c.quality_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE
+                });
+                let score = fresh
+                    .then(|| {
+                        c.quality
+                            .effective_score_ms(crate::quality::DEFAULT_DIRECT_COST_PERMILLE, 0)
+                    })
+                    .flatten();
                 DirectCandidateDiag {
                     addr,
                     source,
@@ -1095,7 +1140,7 @@ impl PeerPaths {
                     loss_pct: c.quality.loss_pct(),
                     sample_count: c.quality.sample_count(),
                     effective_score_ms: score,
-                    is_degraded: c.quality.sample_count() > 0 && c.quality.is_degraded(),
+                    is_degraded: fresh && c.quality.sample_count() > 0 && c.quality.is_degraded(),
                     gso_disabled: c.gso_disabled,
                 }
             })
@@ -1251,7 +1296,17 @@ impl PeerPaths {
     /// self-targeted (the soliciting peer's own advertised, sanitized endpoints), never a reflector.
     pub fn force_ping_sweep(&mut self, now: Instant) -> Vec<SocketAddr> {
         self.last_full_ping = Some(now);
-        self.candidates.keys().copied().collect()
+        let mut candidates: Vec<SocketAddr> = self.candidates.keys().copied().collect();
+        candidates.sort_unstable();
+        candidates.sort_by_key(|addr| {
+            (
+                self.best != Some(*addr),
+                self.candidates.get(addr).and_then(|c| c.last_ping),
+                *addr,
+            )
+        });
+        candidates.truncate(MAX_FORCE_PING_SWEEP);
+        candidates
     }
 
     /// Record that we sent a ping with `tx_id` to `to` at time `sent`.
@@ -1396,19 +1451,33 @@ impl PeerPaths {
         now: Instant,
         sender: DiscoPublicKey,
     ) -> Option<Duration> {
-        let will_confirm = self.in_flight.get(&tx_id).is_some_and(|inflight| {
-            self.candidates.contains_key(&inflight.to)
-                || (from.ip().to_canonical(), from.port())
-                    == (inflight.to.ip().to_canonical(), inflight.to.port())
-        });
-        if self.inactive_disco == Some(sender) && self.confirmed_by != Some(sender) && will_confirm
+        let infight = self.in_flight.get(&tx_id).map(|i| (i.to, i.sent))?;
+        let (to, sent) = infight;
+        // A stale-key pong for a probe sent before the current best was confirmed by the active
+        // key must not clear that newer confirmation or become the best path.
+        if self.inactive_disco == Some(sender)
+            && self
+                .best_confirmed_at
+                .is_some_and(|confirmed| sent < confirmed)
+        {
+            return None;
+        }
+        let will_confirm = self.candidates.contains_key(&to)
+            || (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port());
+        if self.inactive_disco == Some(sender)
+            && self.confirmed_by != Some(sender)
+            && will_confirm
+            && self
+                .best_confirmed_at
+                .is_none_or(|confirmed| sent >= confirmed)
         {
             self.best = None;
             self.best_source_verified = false;
             self.trust_until = None;
+            self.best_confirmed_at = None;
         }
         let rtt = self.note_pong(tx_id, from, now)?;
-        if will_confirm {
+        if will_confirm && self.best == Some(to) && self.best_addr(now).is_some() {
             self.confirmed_by = Some(sender);
         }
         Some(rtt)
@@ -1426,7 +1495,9 @@ impl PeerPaths {
     ) -> Option<Duration> {
         let target = self.in_flight.get(&tx_id).map(|i| i.to);
         let rtt = self.note_pong_from(tx_id, from, now, sender)?;
-        if let (Some(to), Some(ip)) = (target, local_ip) {
+        if let (Some(to), Some(ip)) = (target, local_ip)
+            && (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port())
+        {
             self.set_candidate_local_ip(to, Some(ip));
         }
         Some(rtt)
@@ -1503,7 +1574,11 @@ impl PeerPaths {
     /// Rolling quality metrics (`ProbeQuality`) for the currently trusted best direct address, if any.
     pub fn best_quality(&self, now: Instant) -> Option<ProbeQuality> {
         let best = self.best_addr(now)?;
-        self.candidates.get(&best).map(|c| c.quality)
+        let cand = self.candidates.get(&best)?;
+        let fresh = cand
+            .quality_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE);
+        fresh.then_some(cand.quality)
     }
 
     /// Last-measured direct `ProbeQuality` retained across `TRUST_DURATION` idle windows.
@@ -1624,6 +1699,7 @@ impl PeerPaths {
         // matching pong wins even if the dead best had a much faster RTT.
         if self.best == Some(confirmed) {
             self.trust_until = Some(now + TRUST_DURATION);
+            self.best_confirmed_at = Some(now);
         }
         // Per-pong detail at trace, like every other per-message line in this crate; the one event
         // an operator wants at debug is the best path changing (Go logs only that: "node %v now

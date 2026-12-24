@@ -76,7 +76,7 @@ impl MagicSock {
         let selected_leg = if only_tcp {
             None
         } else {
-            self.select_udp_leg(peer, now)
+            self.peek_udp_leg(peer, now)
         };
 
         let (active_duration_ms, remembered_direct_score_ms, direct_best_q, direct_candidates) = {

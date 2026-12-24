@@ -50,7 +50,7 @@ define Build/Compile
 ifneq ($(strip $(KEELSCALE_PREBUILT_BIN)),)
 	$(INSTALL_BIN) "$(KEELSCALE_PREBUILT_BIN)" $(PKG_BUILD_DIR)/keelscaled
 else
-	(cd "$(KEELSCALE_REPO_DIR)" && cargo build --release --locked --target "$(KEELSCALE_RUST_TARGET)")
+	(cd "$(KEELSCALE_REPO_DIR)" && cargo build --release --locked --target "$(KEELSCALE_RUST_TARGET)" -p keelscale --bin keelscaled --features portmapper)
 	$(INSTALL_BIN) "$(KEELSCALE_REPO_DIR)/target/$(KEELSCALE_RUST_TARGET)/release/keelscaled" $(PKG_BUILD_DIR)/keelscaled
 endif
 endef

@@ -102,6 +102,7 @@ req_var_value() {
   case "$1" in
     HS_DOMAIN) printf '%s' "${HS_DOMAIN:-}" ;;
     HS_PRIMARY_HOST) printf '%s' "${HS_PRIMARY_HOST:-}" ;;
+    HS_PRIMARY_IP) printf '%s' "${HS_PRIMARY_IP:-}" ;;
     HS_STANDBY_CN_HOST) printf '%s' "${HS_STANDBY_CN_HOST:-}" ;;
     HS_STANDBY_CN_IP) printf '%s' "${HS_STANDBY_CN_IP:-}" ;;
     HS_STANDBY_INTL_HOST) printf '%s' "${HS_STANDBY_INTL_HOST:-}" ;;
@@ -127,7 +128,7 @@ req_var_value() {
 }
 
 for _req_var in \
-  HS_DOMAIN HS_PRIMARY_HOST HS_STANDBY_CN_HOST HS_STANDBY_CN_IP \
+  HS_DOMAIN HS_PRIMARY_HOST HS_PRIMARY_IP HS_STANDBY_CN_HOST HS_STANDBY_CN_IP \
   HS_STANDBY_INTL_HOST HS_STANDBY_INTL_IP \
   DERP_PORT DERP_HK_NAME DERP_HK_ID DERP_HK_HOST DERP_HK_PROBE_HOST \
   DERP_JP_NAME DERP_JP_ID DERP_JP_HOST DERP_SG_NAME DERP_SG_ID DERP_SG_HOST \
@@ -157,11 +158,16 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     *[!A-Za-z0-9./_-]*) echo "ERROR: Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" >&2; exit 2 ;;
   esac
-  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || {
+  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || {
     echo "ERROR: Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS" >&2
     exit 2
   }
   SSH_BASE="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
+  echo "WARN: KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)" >&2
+else
+  echo "ERROR: FLEET_SSH_KNOWN_HOSTS is required for fail-closed SSH host-key checking (or set KEEL_ALLOW_SSH_TOFU=1 to explicitly opt in to TOFU)" >&2
+  exit 2
 fi
 in_word_list() {
   _iw_want="$1"
@@ -186,7 +192,7 @@ for _dom in "$HS_DOMAIN" "$DERP_HK_HOST" "$DERP_JP_HOST" "$DERP_SG_HOST"; do
       ;;
   esac
 done
-for _ip in "$HS_STANDBY_CN_IP" "$HS_STANDBY_INTL_IP"; do
+for _ip in "$HS_PRIMARY_IP" "$HS_STANDBY_CN_IP" "$HS_STANDBY_INTL_IP"; do
   case "$_ip" in
     *[!0-9A-Fa-f:.]*|"")
       echo "ERROR: Invalid control IP '$_ip' in fleet.env" >&2
@@ -558,11 +564,11 @@ cert_exp_local() { # host:port servername
   target="$1"
   sni="$2"
   if command -v timeout >/dev/null 2>&1; then
-    timeout 8 openssl s_client -servername "$sni" -connect "$target" </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true
+    timeout 8 openssl s_client -servername "$sni" -verify_hostname "$sni" -verify_return_error -connect "$target" </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true
   elif command -v perl >/dev/null 2>&1; then
-    perl -e 'alarm 8; exec @ARGV' openssl s_client -servername "$sni" -connect "$target" </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true
+    perl -e 'alarm 8; exec @ARGV' openssl s_client -servername "$sni" -verify_hostname "$sni" -verify_return_error -connect "$target" </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true
   else
-    echo | openssl s_client -servername "$sni" -connect "$target" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true
+    echo | openssl s_client -servername "$sni" -verify_hostname "$sni" -verify_return_error -connect "$target" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true
   fi
 }
 
@@ -886,7 +892,7 @@ cert_detail=""
 while IFS=: read -r _ep_name _ep_lbl _ep_id _ep_host _ep_probe _ep_stun <&3; do
   [ -n "$_ep_host" ] || continue
   if [ -n "$_ep_probe" ]; then
-    _ep_exp=$(ssh_n "$_ep_probe" "timeout 8 openssl s_client -servername ${_ep_host} -connect ${_ep_host}:${DERP_PORT} </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2" 3<&- 2>/dev/null || true)
+    _ep_exp=$(ssh_n "$_ep_probe" "timeout 8 openssl s_client -servername ${_ep_host} -verify_hostname ${_ep_host} -verify_return_error -connect ${_ep_host}:${DERP_PORT} </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2" 3<&- 2>/dev/null || true)
   else
     _ep_exp=$(cert_exp_local "${_ep_host}:${DERP_PORT}" "$_ep_host" 3<&-)
   fi
@@ -1003,7 +1009,7 @@ print(sum(1 for p in peers if p.get("online") is True) + self_ok)
 fi
 EFFECTIVE_MIN_ONLINE=$((FLEET_MIN_NODES_ONLINE - EXCLUDE_COUNT))
 [ "$EFFECTIVE_MIN_ONLINE" -ge 1 ] || EFFECTIVE_MIN_ONLINE=1
-[ "$online" -ge "$EFFECTIVE_MIN_ONLINE" ] && ok "nodes online" "${online}/${total}" || bad "nodes online" "${online}/${total}"
+[ "$total" -ge 1 ] && [ "$online" -ge "$EFFECTIVE_MIN_ONLINE" ] && ok "nodes online" "${online}/${total}" || bad "nodes online" "${online}/${total}"
 
 _ping_target="$SMOKE_PING_TARGET"
 _ping_label="$SMOKE_PING_LABEL"

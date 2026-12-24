@@ -263,11 +263,7 @@ pub(super) async fn apply_relay_server_config(
         return Ok(());
     }
 
-    // Release any previous socket first so rebinding or switching ports never collides with self.
-    if let Some(prev) = sock.relay_server() {
-        sock.set_relay_server(None);
-        prev.shutdown().await;
-    }
+    let previous = sock.relay_server();
     let weak_sock = Arc::downgrade(sock);
     let weak_sock_self = Arc::downgrade(sock);
     let dyn_ips: DynamicRelayIps = Arc::new(move || {
@@ -296,6 +292,9 @@ pub(super) async fn apply_relay_server_config(
         "built-in UDP peer relay server listening"
     );
     sock.set_relay_server(Some(srv));
+    if let Some(prev) = previous {
+        prev.shutdown().await;
+    }
     Ok(())
 }
 
@@ -381,6 +380,8 @@ pub(super) async fn run_relay_allocator(
             changed = cap_grants_rx.changed() => {
                 if changed.is_ok() {
                     revalidate_relay_server_sessions(&sock, &peer_db, &self_node, &cap_grants_rx);
+                } else {
+                    break;
                 }
             }
             _ = via_notify.notified() => {
@@ -459,7 +460,16 @@ async fn flush_via_announcements(sock: &MagicSock, relay: &impl DiscoRelay) {
             None => false,
         };
         if !queued {
-            failed.push(via);
+            // A missing region/target will never become deliverable by retrying forever; drop it
+            // instead of filling the bounded retry queue with permanently undeliverable frames.
+            if region.is_none() {
+                tracing::debug!(
+                    target = %via.target_node,
+                    "dropping CallMeMaybeVia announcement: target region unresolved"
+                );
+            } else {
+                failed.push(via);
+            }
         }
     }
     sock.requeue_via_announcements(failed);
@@ -763,13 +773,26 @@ async fn drive_relay_alloc_round(
         let (healthy_or_inflight, degraded_for_target) =
             sock.relay_server_health_for_target(&target_disco, now);
         let live_usable = sock.relay_usable_servers_for_target(&target_disco, now);
+        let prior_attempts = attempts_by_target.get(&target_disco).copied().unwrap_or(0);
         let mut eligible_servers: Vec<&RelayServerCandidate> = relay_servers
             .iter()
             .filter(|srv| {
-                srv.node_key != target_node
-                    && srv.disco != target_disco
-                    && !healthy_or_inflight.contains(&srv.disco)
-                    && !live_usable.contains(&srv.disco)
+                if srv.node_key == target_node
+                    || srv.disco == target_disco
+                    || healthy_or_inflight.contains(&srv.disco)
+                    || live_usable.contains(&srv.disco)
+                {
+                    return false;
+                }
+                // A degraded/stalled slot must never keep winning an upgrade race against a
+                // healthy active relay, and once we have tried a degraded-only candidate set we
+                // do not churn-reallocate it every reselect interval while the slot still exists.
+                if degraded_for_target.contains(&srv.disco)
+                    && (!healthy_or_inflight.is_empty() || prior_attempts > 0)
+                {
+                    return false;
+                }
+                true
             })
             .collect();
         if eligible_servers.is_empty() {
@@ -807,6 +830,19 @@ async fn drive_relay_alloc_round(
 
         let mut sent_any = 0usize;
         for chosen in picks {
+            let srv_region = match chosen.derp_region {
+                Some(r) => Some(r),
+                None => relay.region_for_node(chosen.node_key).await,
+            };
+            let Some(region) = srv_region else {
+                tracing::debug!(
+                    server = %chosen.hostname,
+                    server_node = %chosen.node_key,
+                    target = %target_node,
+                    "relay allocation skipped: relay server DERP region unresolved"
+                );
+                continue;
+            };
             let frame = match sock.prepare_relay_alloc_request(
                 chosen.disco,
                 target_disco,
@@ -816,14 +852,9 @@ async fn drive_relay_alloc_round(
                 Ok(Some(f)) => f,
                 Ok(None) | Err(_) => continue,
             };
-            sent_any += 1;
-            let srv_region = match chosen.derp_region {
-                Some(r) => Some(r),
-                None => relay.region_for_node(chosen.node_key).await,
-            };
-            if let Some(region) = srv_region
-                && !relay.send_disco(chosen.node_key, region, frame).await
-            {
+            if relay.send_disco(chosen.node_key, region, frame).await {
+                sent_any += 1;
+            } else {
                 tracing::trace!(
                     server = %chosen.hostname,
                     target = %target_node,
@@ -1111,6 +1142,7 @@ mod tests {
             target_node,
             target_region: Some(902),
             frame: vec![0x07, 1, 2, 3],
+            attempts: 0,
         }]);
         let relay = FlakyRelay::default();
 
@@ -1129,6 +1161,7 @@ mod tests {
             target_node,
             target_region: Some(902),
             frame: vec![0x07, 1, 2, 3],
+            attempts: 0,
         }];
         sock.requeue_via_announcements(core::mem::take(&mut retry));
         flush_via_announcements(&sock, &relay).await;

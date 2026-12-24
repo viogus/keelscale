@@ -64,6 +64,6 @@ pub use relay::RelayServerEndpoint;
 pub use relay_server::{DynamicRelayIps, UdpRelayServer};
 pub use sock::{
     BindingVerifier, DerpSource, DirectTransport, MagicSock, MemberVerifier, PeerCapVersionLookup,
-    PeerPathDiag, PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelaySlotDiag,
-    RelayedDisco, SelectedUdpLeg, ViaAnnouncement,
+    PeerPathDiag, PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelayServerVerifier,
+    RelaySlotDiag, RelayedDisco, SelectedUdpLeg, ViaAnnouncement,
 };

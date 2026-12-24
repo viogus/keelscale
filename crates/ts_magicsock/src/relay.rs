@@ -339,6 +339,12 @@ impl RelayPath {
         true
     }
 
+    /// Drop an in-flight probe record when sealing or sending the ping failed locally, so a
+    /// message that never left does not occupy the bounded in-flight table.
+    pub(crate) fn cancel_ping(&mut self, tx_id: &TxId) {
+        self.in_flight.remove(tx_id);
+    }
+
     /// Consume a relayed pong. Returns the address the matching ping was **sent to** and the
     /// round-trip latency when `tx_id` matched a ping we sent through this endpoint, and marks
     /// that address confirmed and trusted unless a better one is already held.
@@ -1233,6 +1239,17 @@ impl RelayPaths {
             }
         }
         self.drop_slot_keys(&evicted);
+    }
+
+    /// Remove one exact relay slot, clearing its reverse attributions and incumbent state.
+    pub(crate) fn remove_slot(
+        &mut self,
+        peer: &DiscoPublicKey,
+        server_disco: &DiscoPublicKey,
+        vni: u32,
+    ) {
+        self.drop_slot_keys(&[(*server_disco, vni)]);
+        let _ = peer;
     }
 
     /// Shared removal path for slot-level pruning: clear `by_addr_vni` attributions and incumbent

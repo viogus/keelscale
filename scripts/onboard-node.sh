@@ -40,6 +40,7 @@ ADV_TAGS=""
 HS_USER="1"
 EXPIRATION="1h"
 CONTROL_HOST=""
+CONTROL_HOST_EXPLICIT=0
 LOGIN_SERVER=""
 AUTH_KEY_ENV=0
 REQ_VERSION=""
@@ -185,6 +186,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --control-host)
       CONTROL_HOST=$(take_val "$opt" "$#" "$inline" "${2:-}" "$has_inline")
+      CONTROL_HOST_EXPLICIT=1
       shift_opt
       ;;
     --login-server)
@@ -320,14 +322,17 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
   esac
-  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
   SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
+  printf '[onboard] WARN: KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)\n' >&2
+else
+  die "FLEET_SSH_KNOWN_HOSTS is required for fail-closed SSH host-key checking (or set KEEL_ALLOW_SSH_TOFU=1 to explicitly opt in to TOFU)"
 fi
 
 [ -n "$TARGET_SSH_RAW" ] || die "Missing required --ssh <target>"
 [ -n "$NODE_NAME" ] || die "Missing required --name <hostname>"
 [ -z "$BIN_OVERRIDE" ] || [ -z "$APK_OVERRIDE" ] || die "Pass either --bin or --apk, not both"
-[ -n "$CONTROL_HOST" ] || CONTROL_HOST="${HS_PRIMARY_HOST:-}"
 [ -n "$LOGIN_SERVER" ] || { [ -n "${HS_DOMAIN:-}" ] && LOGIN_SERVER="https://${HS_DOMAIN}"; }
 [ -n "$LOGIN_SERVER" ] || die "Missing --login-server and HS_DOMAIN is unset"
 
@@ -533,6 +538,25 @@ ssh_resolved_io() {
   ssh "$@"
 }
 
+# Resolve the current keel-control HA leader instead of blindly using HS_PRIMARY_HOST.
+# Legacy Headscale control hosts do not run keel-control-ha.sh and fall back to primary.
+pick_active_control_host() {
+  for _pch in "${HS_PRIMARY_HOST:-}" "${HS_STANDBY_CN_HOST:-}" "${HS_STANDBY_INTL_HOST:-}"; do
+    [ -n "$_pch" ] || continue
+    _pch_ssh=$(ssh_target_for "$_pch")
+    validate_ssh_target "$_pch_ssh"
+    _pch_leader=$(ssh_resolved_n "$_pch_ssh" 'if command -v keel-control-ha.sh >/dev/null 2>&1; then
+      uid=$(id -u); pfx=""; if [ "$uid" != "0" ]; then sudo -n true 2>/dev/null && pfx="sudo -n " || exit 2; fi
+      ${pfx}keel-control-ha.sh status 2>/dev/null | awk -F= "\$1==\"role\" && \$2==\"leader\" {print \"leader\"}"
+    fi' 2>/dev/null || true)
+    case "$_pch_leader" in
+      *leader*) printf '%s\n' "$_pch"; return 0 ;;
+    esac
+  done
+  if [ -n "${HS_PRIMARY_HOST:-}" ]; then printf '%s\n' "$HS_PRIMARY_HOST"; return 0; fi
+  return 1
+}
+
 sha256_local() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
@@ -569,9 +593,12 @@ if [ "$AUTH_KEY_ENV" = "1" ]; then
     *[[:space:]]*) die "--auth-key-env key contains forbidden whitespace or newline characters" ;;
   esac
 else
-  [ -n "$CONTROL_HOST" ] || die "Missing --control-host (or HS_PRIMARY_HOST in fleet.env)"
+  if [ "$CONTROL_HOST_EXPLICIT" = "0" ] && [ -z "$CONTROL_HOST" ]; then
+    CONTROL_HOST=$(pick_active_control_host || true)
+  fi
+  [ -n "$CONTROL_HOST" ] || die "Missing --control-host (or HA control hosts in fleet.env)"
   if [ "$DRY_RUN" = "0" ]; then
-    command -v python3 >/dev/null 2>&1 || die "python3 is required to parse Headscale preauthkey JSON output"
+    command -v python3 >/dev/null 2>&1 || die "python3 is required to parse control-plane preauthkey JSON output"
   fi
   CONTROL_SSH=$(ssh_target_for "$CONTROL_HOST")
   validate_ssh_target "$CONTROL_SSH"
@@ -1336,24 +1363,45 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
         sudo_ok=0
       fi
     fi
+    paused=0
+    has_sync=0
+    kmanifest=""
     if [ "$sudo_ok" = "1" ]; then
-      paused=0; ${pfx}test -e /etc/headscale/SYNC_PAUSED && paused=1
-      # Optional external standby/DERP sync helper deployed on the control host; falls back to hs-failover.sh when absent.
-      has_sync=0; ${pfx}test -x /usr/local/bin/headscale-sync-standby && has_sync=1
-    else
-      paused=0
+      ${pfx}test -e /etc/headscale/SYNC_PAUSED && paused=1
+      # Optional external standby/DERP sync helper deployed on legacy Headscale hosts.
+      ${pfx}test -x /usr/local/bin/headscale-sync-standby && has_sync=1
+      if ${pfx}test -f /etc/keelscale/tailnet.hujson; then
+        kmanifest=/etc/keelscale/tailnet.hujson
+      elif ${pfx}test -f /usr/local/etc/keelscale/tailnet.hujson; then
+        kmanifest=/usr/local/etc/keelscale/tailnet.hujson
+      fi
+    fi
+    mode=headscale
+    if [ -n "$kmanifest" ] && command -v keel-control >/dev/null 2>&1; then
+      mode=keel
       has_sync=0
     fi
-    echo "$uid $paused $has_sync $sudo_ok"
+    echo "$uid $paused $has_sync $sudo_ok $mode ${kmanifest:-none}"
   ') || die "SSH probe failed for control host '$CONTROL_HOST' ($CONTROL_SSH)"
   set -f
   # shellcheck disable=SC2086
   set -- $CTRL_PROBE
   set +f
-  [ "$#" -eq 4 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
+  [ "$#" -eq 6 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
   [ "$4" = "1" ] || die "Control host user uid=$1 lacks passwordless sudo -n"
   [ "$1" = "0" ] || CTRL_SUDO="sudo -n "
-  [ "$2" = "0" ] || die "Control host '$CONTROL_HOST' has /etc/headscale/SYNC_PAUSED; refusing to mint key there (pass active standby via --control-host)"
+  CTRL_MODE="$5"
+  CTRL_MANIFEST="$6"
+  [ "$CTRL_MANIFEST" = "none" ] && CTRL_MANIFEST=""
+  case "$CTRL_MODE" in
+    keel|headscale) ;;
+    *) die "Unrecognized control plane mode '$CTRL_MODE' on '$CONTROL_HOST'" ;;
+  esac
+  if [ "$CTRL_MODE" = "keel" ]; then
+    [ -n "$CTRL_MANIFEST" ] || die "Keel control host '$CONTROL_HOST' has no tailnet.hujson manifest"
+  else
+    [ "$2" = "0" ] || die "Control host '$CONTROL_HOST' has /etc/headscale/SYNC_PAUSED; refusing to mint key there (pass active standby via --control-host)"
+  fi
   CTRL_HAS_SYNC="$3"
 fi
 
@@ -1370,7 +1418,7 @@ if [ "$DRY_RUN" = "1" ]; then
   if [ "$AUTH_KEY_ENV" = "1" ]; then
     log "  authkey      : from KEEL_AUTHKEY/TS_AUTHKEY env (read-only verified)"
   else
-    log "  control-host : $CONTROL_HOST ($CONTROL_SSH) sync_paused=0 has_sync_standby=$CTRL_HAS_SYNC (no key minted in --dry-run)"
+    log "  control-host : $CONTROL_HOST ($CONTROL_SSH) mode=$CTRL_MODE sync_paused=0 has_sync_standby=$CTRL_HAS_SYNC (no key minted in --dry-run)"
   fi
   RAW_AUTHKEY=""
   exit 0
@@ -1381,13 +1429,23 @@ if [ "$AUTH_KEY_ENV" = "1" ]; then
   RAW_AUTHKEY=""
 else
   if [ -n "$TAGS" ]; then
-    log "Minting single-use pre-auth key on '$CONTROL_HOST' (user=$HS_USER tags=$TAGS exp=$EXPIRATION)..."
-    KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --tags '$TAGS' --expiration '$EXPIRATION' -o json") \
-      || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+    log "Minting single-use pre-auth key on '$CONTROL_HOST' (mode=$CTRL_MODE user=$HS_USER tags=$TAGS exp=$EXPIRATION)..."
+    if [ "$CTRL_MODE" = "keel" ]; then
+      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}keel-control preauthkeys create --user '$HS_USER' --manifest '$CTRL_MANIFEST' --tags '$TAGS' --expiration '$EXPIRATION' --json") \
+        || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+    else
+      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --tags '$TAGS' --expiration '$EXPIRATION' -o json") \
+        || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+    fi
   else
-    log "Minting single-use pre-auth key on '$CONTROL_HOST' (user=$HS_USER tags=none exp=$EXPIRATION)..."
-    KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --expiration '$EXPIRATION' -o json") \
-      || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+    log "Minting single-use pre-auth key on '$CONTROL_HOST' (mode=$CTRL_MODE user=$HS_USER tags=none exp=$EXPIRATION)..."
+    if [ "$CTRL_MODE" = "keel" ]; then
+      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}keel-control preauthkeys create --user '$HS_USER' --manifest '$CTRL_MANIFEST' --expiration '$EXPIRATION' --json") \
+        || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+    else
+      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --expiration '$EXPIRATION' -o json") \
+        || die "Failed to create pre-auth key on '$CONTROL_HOST'"
+    fi
   fi
   KEY=$(printf '%s\n' "$KEY_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["key"] if isinstance(d,dict) else d)')
   KEY_JSON=""
@@ -1889,28 +1947,41 @@ ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c 'rm -f /var/run/keelscale-onboa
 ONBOARD_ROLLBACK_ARMED=0
 KEY=""
 
+ONBOARD_DEGRADED=0
 if [ "$SKIP_DERP_SYNC" = "0" ]; then
   if [ "$CTRL_HAS_SYNC" = "1" ]; then
     log "Syncing standbys & private DERP authorized_keys via '$CONTROL_HOST'..."
-    ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}/usr/local/bin/headscale-sync-standby" \
-      || warn "headscale-sync-standby returned non-zero on '$CONTROL_HOST'; run ./scripts/hs-failover.sh sync-derp-keys"
+    if ! ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}/usr/local/bin/headscale-sync-standby"; then
+      warn "headscale-sync-standby returned non-zero on '$CONTROL_HOST'; run ./scripts/hs-failover.sh sync-derp-keys"
+      ONBOARD_DEGRADED=1
+    fi
   elif [ "${FLEET_CONFIGURED:-0}" = "1" ]; then
     log "Syncing private DERP authorized_keys via hs-failover.sh..."
     if [ -n "$CONTROL_HOST" ]; then
-      KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys --from "$CONTROL_HOST" \
-        || warn "hs-failover.sh sync-derp-keys returned non-zero"
+      if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys --from "$CONTROL_HOST"; then
+        warn "hs-failover.sh sync-derp-keys returned non-zero"
+        ONBOARD_DEGRADED=1
+      fi
     else
-      KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys \
-        || warn "hs-failover.sh sync-derp-keys returned non-zero"
+      if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys; then
+        warn "hs-failover.sh sync-derp-keys returned non-zero"
+        ONBOARD_DEGRADED=1
+      fi
     fi
   else
     warn "No headscale-sync-standby or fleet.env configured; run ./scripts/hs-failover.sh sync-derp-keys to propagate DERP allowlists"
+    ONBOARD_DEGRADED=1
   fi
 fi
 
 log "Verifying target '$TARGET_SSH_RAW'..."
-ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c '/usr/local/bin/keel version && /usr/local/bin/keel netcheck && /usr/local/bin/keel status'" \
-  || warn "Post-onboard verification returned non-zero"
+if ! ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -eu -c '/usr/local/bin/keel version && /usr/local/bin/keel netcheck && /usr/local/bin/keel status'"; then
+  warn "Post-onboard verification returned non-zero"
+  ONBOARD_DEGRADED=1
+fi
+if [ "$ONBOARD_DEGRADED" != "0" ]; then
+  die "Onboarded '$NODE_NAME' ($TARGET_SSH_RAW) but one or more post-onboard sync/verification steps failed"
+fi
 
 log "Onboarded '$NODE_NAME' ($TARGET_SSH_RAW)."
 log "Next: add '$TARGET_SSH_RAW' to FLEET_VPS_NODES (or FLEET_ROUTER_NODES) + its arch list in ${FLEET_ENV}, and increment FLEET_MIN_NODES_ONLINE."

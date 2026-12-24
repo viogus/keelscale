@@ -80,7 +80,7 @@ chmod 0755 "$TMP/health.sh" "$TMP/dns-read.sh" "$TMP/dns-write.sh" "$TMP/ssh-hoo
 
 for node in primary standby-cn standby-intl; do
   printf 'manifest %s\n' "$node" > "$TMP/nodes/$node/etc/tailnet.hujson"
-  printf 'noise-key %s\n' "$node" > "$TMP/nodes/$node/var/control-noise.key"
+  printf 'privkey:%064d\n' 0 > "$TMP/nodes/$node/var/control-noise.key"
   printf '{"version":1,"node":"%s"}\n' "$node" > "$TMP/nodes/$node/var/control-state.json"
   cat > "$TMP/nodes/$node/env" <<ENV
 KEEL_HA_ENV_FILE=$TMP/ha.env
@@ -119,6 +119,10 @@ run_node() {
     set +a
     KEEL_HA_HOOK_SOURCE="$_rn_node"
     export KEEL_HA_HOOK_SOURCE
+    if [ -n "${KEEL_HA_TEST_CALLER:-}" ]; then
+      KEEL_HA_CALLER="$KEEL_HA_TEST_CALLER"
+      export KEEL_HA_CALLER
+    fi
     sh "$HA_SCRIPT" --node "$_rn_node" "$@"
   )
 }
@@ -159,7 +163,7 @@ fi
 ok "primary elected, started, DNS updated, and state synced"
 
 # A current leader's lease must make peers reject a same-time election vote.
-out=$(run_node standby-intl peer vote 2 standby-cn 2>/dev/null || true)
+out=$(KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer vote 2 standby-cn 0 2>/dev/null || true)
 case "$out" in DENY*) ;; *) fail "intl did not deny vote while leader lease active: $out" ;; esac
 ok "follower rejects vote while leader lease is active"
 
@@ -182,23 +186,14 @@ expect_inactive standby-cn
 expect_inactive standby-intl
 ok "leader lease renewal keeps followers inactive and DNS checks are throttled"
 
-# A higher-term heartbeat fences an active leader before it mutates state.
+# A forged higher-term heartbeat without quorum proof must be rejected.
 _now=$(cat "$TMP/now")
 _lease=$((_now + 2))
-out=$(run_node primary peer heartbeat 2 standby-cn "$_lease" 2>/dev/null || true)
-case "$out" in *OK*) ;; *) fail "active leader rejected higher-term heartbeat: $out" ;; esac
-expect_inactive primary
-case "$(run_node primary status)" in
-  *"role=follower"*"leader=standby-cn"*) ;;
-  *) fail "fenced active leader has wrong state: $(run_node primary status)" ;;
-esac
-ok "active leader steps down and fences on higher-term heartbeat"
-# The fake leader never sent another heartbeat; wait for its lease to expire,
-# then let primary win a fresh term and resume serving.
-advance 10
-run_node primary tick
+out=$(KEEL_HA_TEST_CALLER=standby-cn run_node primary peer heartbeat 2 standby-cn "$_lease" 2>/dev/null || true)
+case "$out" in *no_quorum*) ;; *) fail "active leader accepted forged higher-term heartbeat: $out" ;; esac
 expect_active primary
-ok "fenced leader can win a fresh term after lease expiry"
+case "$(run_node primary status)" in *"role=leader"*"term=1"*) ;; *) fail "forged heartbeat changed leader state: $(run_node primary status)" ;; esac
+ok "active leader rejects higher-term heartbeat without quorum proof"
 
 # Partition primary from both peers. It keeps serving during grace, then self-fences.
 # Force the normal stop path to fail so the force-stop fallback is exercised.
@@ -253,15 +248,30 @@ _evil_stage="$TMP/evil-stage"
 mkdir -p "$_evil_stage"
 printf 'evil\n' > "$_evil_stage/evil"
 tar -cf "$TMP/evil.tar" -C "$_evil_stage" evil
-if (cd "$TMP" && run_node standby-intl peer sync-receive "$(printf '%064d' 0)") < "$TMP/evil.tar" >/dev/null 2>&1; then
+if (cd "$TMP" && KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer sync-receive "$(printf '%064d' 0)" 1 2) < "$TMP/evil.tar" >/dev/null 2>&1; then
   fail "sync-receive accepted unexpected archive member"
 fi
 [ ! -e "$TMP/nodes/standby-intl/etc/evil" ] || fail "sync-receive extracted unexpected member"
 ok "sync transport rejects unexpected archive members"
 
+# An archive missing the required control-state member must be rejected before install.
+_inc_stage="$TMP/inc-stage"
+mkdir -p "$_inc_stage"
+printf 'manifest incomplete\n' > "$_inc_stage/manifest"
+printf 'privkey:%064d\n' 0 > "$_inc_stage/noise-key"
+printf '2\n' > "$_inc_stage/version"
+tar -cf "$TMP/inc.tar" -C "$_inc_stage" manifest noise-key version
+if (cd "$TMP" && KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer sync-receive "$(printf '%064d' 0)" 2 2) < "$TMP/inc.tar" >/dev/null 2>&1; then
+  fail "sync-receive accepted archive missing required state"
+fi
+if grep -q 'manifest incomplete' "$TMP/nodes/standby-intl/etc/tailnet.hujson"; then
+  fail "sync-receive partially installed incomplete archive"
+fi
+ok "sync transport rejects archive missing required state"
+
 # A candidate advertising a stale state epoch must not receive votes from a
 # follower that has already installed newer state.
-out=$(run_node standby-intl peer vote 99 standby-cn 0 2>/dev/null || true)
+out=$(KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer vote 99 standby-cn 0 2>/dev/null || true)
 case "$out" in DENY*"stale_state"*) ;; *) fail "follower granted vote to stale-state candidate: $out" ;; esac
 ok "follower rejects candidate with stale state epoch"
 

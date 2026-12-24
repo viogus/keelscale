@@ -1403,3 +1403,45 @@ async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve(
     );
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pair() {
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    let t0 = Instant::now();
+    let mut first_vni = None;
+    for i in 0..MAX_RELAY_SESSIONS {
+        let a = DiscoPrivateKey::random().public_key();
+        let b = DiscoPrivateKey::random().public_key();
+        let ep = srv
+            .allocate_endpoint_at([a, b], t0 + Duration::from_millis(i as u64))
+            .expect("allocation below global cap must succeed");
+        if i == 0 {
+            first_vni = Some(ep.vni);
+        }
+    }
+    let a = DiscoPrivateKey::random().public_key();
+    let b = DiscoPrivateKey::random().public_key();
+    let new_ep = srv
+        .allocate_endpoint_at(
+            [a, b],
+            t0 + Duration::from_millis(MAX_RELAY_SESSIONS as u64),
+        )
+        .expect("full table must evict the oldest session, not lock out a new pair");
+    {
+        let st = lock_state(&srv.inner.state);
+        assert_eq!(st.sessions_by_vni.len(), MAX_RELAY_SESSIONS);
+        assert!(
+            !st.sessions_by_vni.contains_key(&first_vni.unwrap()),
+            "oldest session must be the eviction victim"
+        );
+        assert!(st.sessions_by_vni.contains_key(&new_ep.vni));
+    }
+    srv.shutdown().await;
+}

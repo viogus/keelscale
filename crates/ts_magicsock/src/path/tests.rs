@@ -1502,3 +1502,155 @@ fn stale_remembered_direct_quality_expires_and_resets_on_next_pong() {
         "a fresh pong after staleness starts a new quality window"
     );
 }
+
+#[test]
+fn force_ping_sweep_is_bounded_and_rotates() {
+    let mut p = PeerPaths::default();
+    let addrs: Vec<SocketAddr> = (0..100)
+        .map(|i| format!("203.0.113.{}:41641", i + 1).parse().unwrap())
+        .collect();
+    p.add_netmap_candidates(addrs.clone());
+    let best = addrs[50];
+    let now = Instant::now();
+    p.note_ping_sent(tx(1), best, now);
+    p.note_pong(tx(1), best, now + Duration::from_millis(5));
+
+    let first = p.force_ping_sweep(now + Duration::from_secs(1));
+    assert!(first.len() <= MAX_FORCE_PING_SWEEP);
+    assert!(first.contains(&best), "the confirmed best is always probed");
+    for (i, addr) in first.iter().enumerate() {
+        p.note_ping_sent(tx(i as u8 + 10), *addr, now + Duration::from_secs(1));
+    }
+    let second = p.force_ping_sweep(now + Duration::from_secs(2));
+    assert!(second.len() <= MAX_FORCE_PING_SWEEP);
+    assert!(
+        second.iter().any(|a| !first.contains(a)),
+        "the next sweep must rotate to candidates skipped by the first"
+    );
+}
+
+#[test]
+fn best_quality_expires_while_silent_disco_trust_is_extended() {
+    let addr: SocketAddr = "203.0.113.120:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([addr]);
+    p.set_heartbeat_disabled(true);
+    let start = Instant::now();
+    p.note_ping_sent(tx(1), addr, start);
+    p.note_pong(tx(1), addr, start + Duration::from_millis(5));
+    assert!(p.best_quality(start + Duration::from_millis(6)).is_some());
+
+    let stale = start + REMEMBERED_QUALITY_MAX_AGE + Duration::from_secs(1);
+    p.note_recv_activity(addr, stale);
+    assert_eq!(p.best_addr(stale), Some(addr), "data keeps trust alive");
+    assert!(
+        p.best_quality(stale).is_none(),
+        "stale quality must not drive path selection under silent disco"
+    );
+    let diag = p.direct_candidates_diag(stale);
+    assert!(diag[0].effective_score_ms.is_none());
+    assert!(!diag[0].is_degraded);
+}
+
+#[test]
+fn losing_rival_pong_does_not_claim_confirmed_by() {
+    let fast: SocketAddr = "203.0.113.130:41641".parse().unwrap();
+    let slow: SocketAddr = "203.0.113.131:41641".parse().unwrap();
+    let active = ts_keys::DiscoPrivateKey::random().public_key();
+    let rival = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([fast, slow]);
+    let now = Instant::now();
+    p.note_ping_sent(tx(1), fast, now);
+    p.note_pong_from(tx(1), fast, now + Duration::from_millis(5), active);
+    assert_eq!(p.best_addr(now + Duration::from_millis(6)), Some(fast));
+    assert_eq!(p.confirmed_by(), Some(active));
+
+    p.note_ping_sent(tx(2), slow, now + Duration::from_millis(10));
+    p.note_pong_from(tx(2), slow, now + Duration::from_millis(70), rival);
+    assert_eq!(
+        p.best_addr(now + Duration::from_millis(71)),
+        Some(fast),
+        "the slower rival must not replace the trusted best"
+    );
+    assert_eq!(
+        p.confirmed_by(),
+        Some(active),
+        "confirmed_by must name the key that sealed the best path's pong"
+    );
+}
+
+#[test]
+fn delayed_inactive_key_pong_cannot_clear_fresh_active_confirmation() {
+    let active_addr: SocketAddr = "203.0.113.140:41641".parse().unwrap();
+    let old_addr: SocketAddr = "203.0.113.141:41641".parse().unwrap();
+    let active = ts_keys::DiscoPrivateKey::random().public_key();
+    let old = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([active_addr, old_addr]);
+    p.set_inactive_disco(Some(old));
+    let now = Instant::now();
+
+    // Old-key probe leaves first; its answer is delayed.
+    p.note_ping_sent(tx(1), old_addr, now);
+    // A newer active-key probe confirms the active path while old is still in flight.
+    p.note_ping_sent(tx(2), active_addr, now + Duration::from_millis(10));
+    p.note_pong_from(tx(2), active_addr, now + Duration::from_millis(20), active);
+    let confirmed = p.best_addr(now + Duration::from_millis(21));
+    assert_eq!(confirmed, Some(active_addr));
+
+    // The delayed old-key pong arrives after the active confirmation and must be ignored.
+    assert!(
+        p.note_pong_from(tx(1), old_addr, now + Duration::from_millis(30), old,)
+            .is_none()
+    );
+    assert_eq!(
+        p.best_addr(now + Duration::from_millis(31)),
+        Some(active_addr)
+    );
+    assert_eq!(p.confirmed_by(), Some(active));
+}
+
+#[test]
+fn reconcile_netmap_candidates_respects_netmap_cap() {
+    let mut p = PeerPaths::default();
+    let wanted: Vec<SocketAddr> = (0..(MAX_NETMAP_CANDIDATES_PER_PEER + 50))
+        .map(|i| {
+            let a = (i / 250) as u8 + 1;
+            let b = (i % 250) as u8 + 1;
+            format!("198.51.{a}.{b}")
+                .parse::<std::net::Ipv4Addr>()
+                .unwrap();
+            SocketAddr::from((std::net::Ipv4Addr::new(198, 51, a, b), 41641))
+        })
+        .collect();
+    p.reconcile_netmap_candidates(wanted);
+    assert_eq!(p.netmap_candidate_count(), MAX_NETMAP_CANDIDATES_PER_PEER);
+    assert_eq!(p.candidates.len(), MAX_NETMAP_CANDIDATES_PER_PEER);
+}
+
+#[test]
+fn cross_source_pong_does_not_pin_local_ip() {
+    let to: SocketAddr = "203.0.113.150:41641".parse().unwrap();
+    let from: SocketAddr = "203.0.113.151:41641".parse().unwrap();
+    let sender = ts_keys::DiscoPrivateKey::random().public_key();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([to]);
+    let now = Instant::now();
+    p.note_ping_sent(tx(1), to, now);
+    assert!(
+        p.note_pong_from_with_local_ip(
+            tx(1),
+            from,
+            Some("192.0.2.10".parse().unwrap()),
+            now + Duration::from_millis(5),
+            sender,
+        )
+        .is_some()
+    );
+    assert_eq!(
+        p.candidate_local_ip(to),
+        None,
+        "a pong from a different source must not pin local_ip onto the pinged candidate"
+    );
+}

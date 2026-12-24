@@ -67,6 +67,8 @@ pub struct ViaAnnouncement {
     pub target_node: NodePublicKey,
     pub target_region: Option<u32>,
     pub frame: Vec<u8>,
+    /// Number of failed delivery attempts already made for this announcement.
+    pub attempts: u32,
 }
 
 /// Concrete UDP destination chosen for outbound WireGuard datagrams to a peer.
@@ -482,6 +484,60 @@ impl MagicSock {
         }
     }
 
+    /// Read-only twin of [`select_udp_leg`](Self::select_udp_leg): computes the current leg using
+    /// the recorded hysteresis incumbent but never updates `active_udp_legs` or the relay
+    /// incumbent slot. Diagnostics and status queries must use this instead of mutating
+    /// data-plane selection state.
+    pub fn peek_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
+        let policy = self.path_policy();
+        if self.only_tcp_443() {
+            return None;
+        }
+        let relay_cost_override = self.relay_cost_permille();
+        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality)> =
+            if policy.allows_direct() {
+                let paths = lock(&self.paths);
+                paths.get(peer).and_then(|pp| {
+                    let (addr, local_ip) = pp.best_addr_and_local_ip(now)?;
+                    let allow_gso = !pp.candidate_gso_disabled(addr);
+                    let quality = pp.best_quality(now).unwrap_or_default();
+                    Some((addr, local_ip, allow_gso, quality))
+                })
+            } else {
+                None
+            };
+        let relay_snap: Option<(SocketAddr, u32, ProbeQuality)> = {
+            let relay = lock(&self.relay_paths);
+            relay.best_usable(peer, now).and_then(|rp| {
+                let (addr, vni) = rp.usable(now)?;
+                let quality = rp.usable_quality(now).unwrap_or_default();
+                Some((addr, vni, quality))
+            })
+        };
+        let prev = lock(&self.active_udp_legs).get(peer).copied();
+        let chosen = choose_udp_leg(
+            policy,
+            relay_cost_override,
+            direct_snap.map(|(_, _, _, q)| q),
+            relay_snap.map(|(_, _, q)| q),
+            prev,
+        )?;
+        match chosen {
+            ActiveUdpLeg::Direct => {
+                let (addr, local_ip, allow_gso, _) = direct_snap?;
+                Some(SelectedUdpLeg::Direct {
+                    addr,
+                    local_ip,
+                    allow_gso,
+                })
+            }
+            ActiveUdpLeg::PeerRelay => {
+                let (addr, vni, _) = relay_snap?;
+                Some(SelectedUdpLeg::PeerRelay { addr, vni })
+            }
+        }
+    }
+
     /// Whether `peer` currently has a usable UDP path (`Direct` or `PeerRelay`) under the active
     /// [`PathPolicy`]. Used by `RouteUpdater` / `DirectManager` to route WireGuard via `MagicSock`
     /// instead of DERP.
@@ -489,7 +545,7 @@ impl MagicSock {
         if self.only_tcp_443() {
             return false;
         }
-        self.select_udp_leg(peer, Instant::now()).is_some()
+        self.peek_udp_leg(peer, Instant::now()).is_some()
     }
 
     /// Live summary of `peer`'s active UDP leg (`Direct` or `PeerRelay`), including EWMA RTT,
@@ -504,7 +560,7 @@ impl MagicSock {
             return None;
         }
         let relay_cost_override = self.relay_cost_permille();
-        let leg = self.select_udp_leg(peer, now)?;
+        let leg = self.peek_udp_leg(peer, now)?;
         match leg {
             SelectedUdpLeg::Direct { addr, .. } => {
                 let q = lock(&self.paths)
@@ -701,62 +757,60 @@ impl MagicSock {
             return Ok(None);
         }
         let now = Instant::now();
+        let mut st = lock(&self.relay_alloc);
+        if self.only_tcp_443() {
+            return Ok(None);
+        }
+        st.prune(now);
+        if st.pending_by_gen.len() >= MAX_PENDING_RELAY_ALLOCS {
+            return Ok(None);
+        }
         let generation = {
-            let mut st = lock(&self.relay_alloc);
-            if self.only_tcp_443() {
-                return Ok(None);
-            }
-            st.prune(now);
-            if st.pending_by_gen.len() >= MAX_PENDING_RELAY_ALLOCS {
-                return Ok(None);
-            }
-            match st.attempts_by_target.get_mut(&target_peer_disco) {
-                Some(w) if now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN => {
-                    if w.servers.len() >= MAX_RELAY_SLOTS_PER_PEER
-                        || w.servers.contains(&relay_server_disco)
-                    {
-                        return Ok(None);
-                    }
-                    w.servers.push(relay_server_disco);
-                }
-                _ => {
-                    st.attempts_by_target.insert(
-                        target_peer_disco,
-                        TargetAllocWindow {
-                            window_start: now,
-                            servers: vec![relay_server_disco],
-                        },
-                    );
+            let mut rng = rand::rng();
+            loop {
+                let g = rng.next_u32();
+                if g != 0 && !st.pending_by_gen.contains_key(&g) {
+                    break g;
                 }
             }
-            let generation = {
-                let mut rng = rand::rng();
-                loop {
-                    let g = rng.next_u32();
-                    if g != 0 && !st.pending_by_gen.contains_key(&g) {
-                        break g;
-                    }
-                }
-            };
-            st.pending_by_gen.insert(
-                generation,
-                PendingRelayAlloc {
-                    relay_server_disco,
-                    target_peer_disco,
-                    target_peer_node,
-                    target_peer_region,
-                    sent_at: now,
-                },
-            );
-            generation
         };
-
+        // Seal before mutating pending/attempt bookkeeping: a local seal failure must not consume
+        // a pending slot or the per-target cooldown window.
         let frame = disco::seal_allocate_relay_request(
             &self.our_disco,
             &relay_server_disco,
             [our_pub, target_peer_disco],
             generation,
         )?;
+        match st.attempts_by_target.get_mut(&target_peer_disco) {
+            Some(w) if now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN => {
+                if w.servers.len() >= MAX_RELAY_SLOTS_PER_PEER
+                    || w.servers.contains(&relay_server_disco)
+                {
+                    return Ok(None);
+                }
+                w.servers.push(relay_server_disco);
+            }
+            _ => {
+                st.attempts_by_target.insert(
+                    target_peer_disco,
+                    TargetAllocWindow {
+                        window_start: now,
+                        servers: vec![relay_server_disco],
+                    },
+                );
+            }
+        }
+        st.pending_by_gen.insert(
+            generation,
+            PendingRelayAlloc {
+                relay_server_disco,
+                target_peer_disco,
+                target_peer_node,
+                target_peer_region,
+                sent_at: now,
+            },
+        );
         Ok(Some(frame))
     }
 
@@ -968,6 +1022,7 @@ impl MagicSock {
                 target_node: pending.target_peer_node,
                 target_region: pending.target_peer_region,
                 frame,
+                attempts: 0,
             });
         }
         self.via_ready_notify.notify_one();
@@ -998,11 +1053,20 @@ impl MagicSock {
             return;
         }
         let mut st = lock(&self.relay_alloc);
-        for via in vias {
-            if st.ready_via.len() >= MAX_READY_VIA_ANNOUNCEMENTS {
-                st.ready_via.pop_front();
+        for mut via in vias {
+            via.attempts = via.attempts.saturating_add(1);
+            if via.attempts > 8 {
+                tracing::debug!(
+                    target = %via.target_node,
+                    "dropping CallMeMaybeVia announcement after retry limit"
+                );
+                continue;
             }
-            st.ready_via.push_back(via);
+            // Never evict freshly queued announcements for old failed ones; drop the retry if the
+            // bounded queue is already full.
+            if st.ready_via.len() < MAX_READY_VIA_ANNOUNCEMENTS {
+                st.ready_via.push_back(via);
+            }
         }
     }
 

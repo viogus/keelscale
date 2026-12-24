@@ -49,6 +49,7 @@ impl MagicSock {
             || endpoint.vni > 0x00FF_FFFF
             || !self.is_valid_peer_disco_key(&sender)
             || !self.is_valid_peer_disco_key(&endpoint.server_disco)
+            || !self.relay_server_is_authorized(&endpoint.server_disco)
             || !endpoint.is_for_pair(&self.our_disco_pub, &sender)
         {
             tracing::debug!(
@@ -115,6 +116,7 @@ impl MagicSock {
             challenge: [0u8; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
         };
         let server_box = self.get_or_cache_disco_box(server, false, None);
+        let mut sent_any = false;
         for addr in addrs {
             let Some(bx) = server_box.as_deref() else {
                 tracing::debug!("skipping relay bind with unsealable server key");
@@ -128,9 +130,19 @@ impl MagicSock {
                 }
             };
             let wire = disco::geneve_encap_disco(vni, true, &frame);
-            if let Err(e) = self.send_relay_datagram(&wire, addr).await {
-                tracing::debug!(error = %e, %addr, "sending relay bind message");
+            match self.send_relay_datagram(&wire, addr).await {
+                Ok(true) => sent_any = true,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, %addr, "sending relay bind message");
+                }
             }
+        }
+        if !sent_any {
+            let mut relay = lock(&self.relay_paths);
+            relay.remove_slot(&path_owner, &server, vni);
+            tracing::debug!(%sender, "dropping relay handshake: no bind datagram sent");
+            return false;
         }
         true
     }
@@ -650,15 +662,44 @@ impl MagicSock {
         if !recorded {
             return Ok(false);
         }
+        let cancel_ping = || {
+            let mut relay = lock(&self.relay_paths);
+            if let Some(path) = relay.get_slot_mut(&path_owner, &server_disco, vni) {
+                path.cancel_ping(&tx_id);
+            }
+        };
         let ping = match self.get_or_cache_disco_box(peer_disco, false, None) {
-            Some(bx) => disco::seal_ping_with_box(self.our_disco_pub, self.node_key(), &bx, tx_id)?,
-            None => disco::seal_ping(&self.our_disco, self.node_key(), &peer_disco, tx_id)?,
+            Some(bx) => {
+                match disco::seal_ping_with_box(self.our_disco_pub, self.node_key(), &bx, tx_id) {
+                    Ok(ping) => ping,
+                    Err(e) => {
+                        cancel_ping();
+                        return Err(e.into());
+                    }
+                }
+            }
+            None => match disco::seal_ping(&self.our_disco, self.node_key(), &peer_disco, tx_id) {
+                Ok(ping) => ping,
+                Err(e) => {
+                    cancel_ping();
+                    return Err(e.into());
+                }
+            },
         };
         let wire = disco::geneve_encap_disco(vni, false, &ping);
-        if !self.send_relay_datagram(&wire, addr).await? {
-            // Refused by the TCP-443-only gate: nothing went out, so this is "not sent" — the same
-            // answer the anti-amplification bound above gives — and `disco_ping_sent` must not move.
-            return Ok(false);
+        match self.send_relay_datagram(&wire, addr).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // Refused by the TCP-443-only gate: nothing went out, so this is "not sent" — the
+                // same answer the anti-amplification bound above gives — and `disco_ping_sent`
+                // must not move.
+                cancel_ping();
+                return Ok(false);
+            }
+            Err(e) => {
+                cancel_ping();
+                return Err(e);
+            }
         }
         crate::metrics::metrics().disco_ping_sent.inc();
         Ok(true)

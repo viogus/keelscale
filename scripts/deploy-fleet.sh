@@ -52,7 +52,7 @@ FORCE=0
 DRY_RUN=0
 SKIP_SMOKE=0
 
-SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes"
 
 log()  { printf '[deploy-fleet] %s\n' "$*"; }
 warn() { printf '[deploy-fleet] WARN: %s\n' "$*" >&2; }
@@ -195,7 +195,13 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
     *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
   esac
   [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+  [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] || die "FLEET_SSH_KNOWN_HOSTS must not be a symlink: $FLEET_SSH_KNOWN_HOSTS"
   SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
+  warn "KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)"
+  SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+else
+  die "FLEET_SSH_KNOWN_HOSTS is required for fail-closed SSH host-key checking (or set KEEL_ALLOW_SSH_TOFU=1 to explicitly opt in to TOFU)"
 fi
 
 DERP_RELAY_HOSTS=""
@@ -921,6 +927,10 @@ print(f"{pkgver} {arch} {shas[0]} {shas[1]} {shas[2]} {shas[3]}")
 PY
 }
 
+if [ -n "$APK_FILE" ] && [ "$NEED_ROUTERS" = "0" ]; then
+  die "--apk '$APK_FILE' was supplied but no selected procd router node will use it"
+fi
+
 if [ "$NO_BUILD" = "0" ]; then
   BUILD_TARGETS=""
   [ "$NEED_X86" = "1" ] && BUILD_TARGETS="$BUILD_TARGETS --target x86_64-unknown-linux-musl"
@@ -928,7 +938,7 @@ if [ "$NO_BUILD" = "0" ]; then
   if [ -n "$BUILD_TARGETS" ]; then
     log "Building release static musl binaries ($BUILD_TARGETS)..."
     # shellcheck disable=SC2086
-    (cd "$REPO_ROOT" && cargo build --release --locked $BUILD_TARGETS)
+    (cd "$REPO_ROOT" && cargo build --release --locked $BUILD_TARGETS -p keelscale --bin keelscaled --features portmapper)
   fi
 fi
 
@@ -1077,6 +1087,8 @@ deploy_one() {
   fi
   local want_short
   want_short=$(printf '%s' "$want_sha" | cut -c1-8)
+  local rb_token
+  rb_token="$(date +%s).$$.$RANDOM"
 
   local probe
   probe=$(run_node_root_cmd "$node" "$use_sudo" "
@@ -1231,19 +1243,19 @@ deploy_one() {
       trap \"exit 130\" INT
       trap \"exit 143\" TERM
       RB=/var/run/keelscale-rollback
-      if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
-        echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
-        exit 75
-      fi
-      if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
-        echo \"STALE_ROLLBACK_DIR: \$RB exists without an applied marker; remove it manually before retrying\" >&2
-        exit 75
-      fi
       [ -d /var/run/keelscale-deploy ] && [ ! -L /var/run/keelscale-deploy ]
       [ -f /var/run/keelscale-deploy/keelscale.apk ] && [ ! -L /var/run/keelscale-deploy/keelscale.apk ]
       set -- \$(sha256sum /var/run/keelscale-deploy/keelscale.apk)
       [ \"\$1\" = \"$ROUTER_APK_SHA\" ]
-      mkdir -m 0700 \"\$RB\"
+      if ! mkdir -m 0700 \"\$RB\" 2>/dev/null; then
+        if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+          echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
+        else
+          echo \"STALE_ROLLBACK_DIR: \$RB already exists; remove it manually before retrying\" >&2
+        fi
+        exit 75
+      fi
+      printf '%s\\n' \"$rb_token\" > \"\$RB/owner\" || exit 1
       if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then cp -fp /usr/local/bin/keelscaled \"\$RB/keelscaled\" || exit 1; else : > \"\$RB/keelscaled.absent\" || exit 1; fi
       if [ -f /etc/init.d/keelscaled ] && [ ! -L /etc/init.d/keelscaled ]; then cp -fp /etc/init.d/keelscaled \"\$RB/init\" || exit 1; else : > \"\$RB/init.absent\" || exit 1; fi
       if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\" || exit 1; else : > \"\$RB/switch.absent\" || exit 1; fi
@@ -1348,7 +1360,7 @@ deploy_one() {
         fi
         if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
           rm -f /usr/local/bin/keelscaled.prev
-          rm -rf /var/run/keelscale-rollback
+          if [ \"\$(cat /var/run/keelscale-rollback/owner 2>/dev/null || true)\" = \"$rb_token\" ]; then rm -rf /var/run/keelscale-rollback; fi
           echo \"RUNNING_OK \$i\"
           exit 0
         fi
@@ -1362,7 +1374,10 @@ deploy_one() {
     if [ "$up_rc" -eq 75 ]; then
       die "[$stage] $node: previous rollback pending; restore or remove /var/run/keelscale-rollback manually before retrying"
     fi
-    interrupted_exit
+    if [ "${INTERRUPTED:-0}" != "0" ] && [ "$up_rc" -eq 0 ]; then
+      warn "[$stage] $node: interrupted by signal $INTERRUPTED during apk update; attempting rollback"
+      up_rc="$INTERRUPTED"
+    fi
     if [ "$up_rc" -ne 0 ]; then
       warn "[$stage] $node: apk deployment failed; checking whether rollback is needed..."
       local apk_rb_rc=0
@@ -1374,6 +1389,12 @@ deploy_one() {
         cleanup_rb() { [ -z \"\$TMP_RB\" ] || rm -f \"\$TMP_RB\"; [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
         trap cleanup_rb EXIT
         trap \"\" HUP INT TERM
+        if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+          if [ ! -f \"\$RB/owner\" ] || [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" != \"$rb_token\" ]; then
+            echo \"APK_ROLLBACK_NOT_OWNED: \$RB belongs to another deployment\" >&2
+            exit 1
+          fi
+        fi
         if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
           RESTORE_OK=1
           RB_DB_INCOMPLETE=0
@@ -1390,11 +1411,12 @@ deploy_one() {
             exit 1
           fi
           mkdir -p /usr/local/bin /usr/local/sbin /etc/init.d
+          if [ ! -f \"\$RB/keelscaled\" ] && [ ! -f \"\$RB/keelscaled.absent\" ]; then RESTORE_OK=0; fi
           if [ -f \"\$RB/keelscaled\" ] && [ ! -L \"\$RB/keelscaled\" ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
             TMP_RB=\$(mktemp /usr/local/bin/.keelscaled.rb.XXXXXX 2>/dev/null || true)
             if [ -n \"\$TMP_RB\" ] && cp -fp \"\$RB/keelscaled\" \"\$TMP_RB\" && chmod 0755 \"\$TMP_RB\" && mv -f \"\$TMP_RB\" /usr/local/bin/keelscaled; then
               TMP_RB=\"\"
-              ln -sf keelscaled /usr/local/bin/keel
+              if [ ! -d /usr/local/bin/keel ]; then ln -sf keelscaled /usr/local/bin/keel || RESTORE_OK=0; else RESTORE_OK=0; fi
               if [ -L /usr/bin/keel ]; then
                 rm -f /usr/bin/keel
               fi
@@ -1408,7 +1430,7 @@ deploy_one() {
               TMP_RB=\$(mktemp /usr/local/bin/.keelscaled.rb.XXXXXX 2>/dev/null || true)
               if [ -n \"\$TMP_RB\" ] && cp -fp \"\$RB/keelscaled\" \"\$TMP_RB\" && chmod 0755 \"\$TMP_RB\" && mv -f \"\$TMP_RB\" /usr/local/bin/keelscaled; then
                 TMP_RB=\"\"
-                ln -sf keelscaled /usr/local/bin/keel
+                if [ ! -d /usr/local/bin/keel ]; then ln -sf keelscaled /usr/local/bin/keel || RESTORE_OK=0; else RESTORE_OK=0; fi
                 if [ -L /usr/bin/keel ]; then
                   rm -f /usr/bin/keel
                 fi
@@ -1420,7 +1442,10 @@ deploy_one() {
                 RESTORE_OK=0
               fi
             fi
+          else
+            RESTORE_OK=0
           fi
+          if [ ! -f \"\$RB/init\" ] && [ ! -f \"\$RB/init.absent\" ]; then RESTORE_OK=0; fi
           if [ -f \"\$RB/init\" ] && [ ! -L \"\$RB/init\" ] && [ ! -L /etc/init.d/keelscaled ] && [ ! -d /etc/init.d/keelscaled ]; then
             TMP_INIT=\$(mktemp /etc/init.d/.keelscaled.rb.XXXXXX 2>/dev/null || true)
             if [ -n \"\$TMP_INIT\" ] && cp -fp \"\$RB/init\" \"\$TMP_INIT\" && chmod 0755 \"\$TMP_INIT\" && mv -f \"\$TMP_INIT\" /etc/init.d/keelscaled; then
@@ -1429,7 +1454,10 @@ deploy_one() {
               [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; TMP_INIT=\"\"
               RESTORE_OK=0
             fi
+          else
+            RESTORE_OK=0
           fi
+          if [ ! -f \"\$RB/switch\" ] && [ ! -f \"\$RB/switch.absent\" ]; then RESTORE_OK=0; fi
           if [ -f \"\$RB/switch\" ] && [ ! -L \"\$RB/switch\" ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ] && [ ! -d /usr/local/sbin/keelscale-switch.sh ]; then
             TMP_SW=\$(mktemp /usr/local/sbin/.keelscale-switch.rb.XXXXXX 2>/dev/null || true)
             if [ -n \"\$TMP_SW\" ] && cp -fp \"\$RB/switch\" \"\$TMP_SW\" && chmod 0755 \"\$TMP_SW\" && mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh; then
@@ -1438,6 +1466,8 @@ deploy_one() {
               [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; TMP_SW=\"\"
               RESTORE_OK=0
             fi
+          else
+            RESTORE_OK=0
           fi
           if [ -f \"\$RB/keelscaled.absent\" ] && [ ! -L \"\$RB/keelscaled.absent\" ]; then
             rm -f /usr/local/bin/keelscaled /usr/local/bin/keel /usr/bin/keel || RESTORE_OK=0
@@ -1518,6 +1548,7 @@ deploy_one() {
       [ -L /usr/bin/keel ] && [ -f /usr/bin/keel ] && [ -x /usr/bin/keel ]
       if [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale disable 2>/dev/null || true; fi
       /etc/init.d/keelscaled enable
+      [ ! -L /etc/sysupgrade.conf ] || { echo "refusing symlinked /etc/sysupgrade.conf" >&2; exit 1; }
       for sp in /etc/keelscale /usr/local/bin/keelscaled /usr/local/bin/keel /usr/bin/keel /etc/init.d/keelscaled /usr/local/sbin/keelscale-switch.sh; do
         grep -Fxq "$sp" /etc/sysupgrade.conf 2>/dev/null || printf "%s\n" "$sp" >> /etc/sysupgrade.conf
       done
@@ -1582,15 +1613,15 @@ deploy_one() {
     [ \"\$1\" = \"$want_sw_sha\" ]
     mkdir -p /usr/local/bin
     RB=/var/run/keelscale-rollback
-    if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
-      echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
+    if ! mkdir -m 0700 \"\$RB\" 2>/dev/null; then
+      if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
+      else
+        echo \"STALE_ROLLBACK_DIR: \$RB already exists; remove it manually before retrying\" >&2
+      fi
       exit 75
     fi
-    if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
-      echo \"STALE_ROLLBACK_DIR: \$RB exists without an applied marker; remove it manually before retrying\" >&2
-      exit 75
-    fi
-    mkdir -m 0700 \"\$RB\"
+    printf '%s\\n' \"$rb_token\" > \"\$RB/owner\" || exit 1
     if [ -f \"$init_dst\" ] && [ ! -L \"$init_dst\" ]; then cp -fp \"$init_dst\" \"\$RB/init\"; else : > \"\$RB/init.absent\"; fi
     if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\"; else : > \"\$RB/switch.absent\"; fi
     if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then
@@ -1664,6 +1695,7 @@ deploy_one() {
     TMP_INIT=\"\"
     mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh
     TMP_SW=\"\"
+    [ ! -d /usr/local/bin/keel ] || { echo "refusing directory /usr/local/bin/keel" >&2; exit 1; }
     ln -sf keelscaled /usr/local/bin/keel
     mv -f \"\$TMP_BIN\" /usr/local/bin/keelscaled
     TMP_BIN=\"\"
@@ -1704,7 +1736,7 @@ deploy_one() {
       fi
       if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
         $prev_cleanup
-        rm -rf /var/run/keelscale-rollback
+        if [ \"\$(cat /var/run/keelscale-rollback/owner 2>/dev/null || true)\" = \"$rb_token\" ]; then rm -rf /var/run/keelscale-rollback; fi
         echo \"RUNNING_OK \$i\"
         exit 0
       fi
@@ -1718,7 +1750,10 @@ deploy_one() {
   if [ "$up_rc" -eq 75 ]; then
     die "[$stage] $node: previous rollback pending; restore or remove /var/run/keelscale-rollback manually before retrying"
   fi
-  interrupted_exit
+  if [ "${INTERRUPTED:-0}" != "0" ] && [ "$up_rc" -eq 0 ]; then
+    warn "[$stage] $node: interrupted by signal $INTERRUPTED during deployment; attempting rollback"
+    up_rc="$INTERRUPTED"
+  fi
   local stop_cmd=""
   case "$init_sys" in
     systemd) stop_cmd="systemctl stop keelscaled" ;;
@@ -1737,6 +1772,12 @@ deploy_one() {
       cleanup_rb() { [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"; [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"; }
       trap cleanup_rb EXIT
       trap \"\" HUP INT TERM
+      if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+        if [ ! -f \"\$RB/owner\" ] || [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" != \"$rb_token\" ]; then
+          echo \"ROLLBACK_NOT_OWNED: \$RB belongs to another deployment\" >&2
+          exit 1
+        fi
+      fi
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         RESTORE_OK=1
         HAVE_BIN=1
@@ -1745,7 +1786,7 @@ deploy_one() {
           rm -f /usr/local/bin/keelscaled /usr/local/bin/keel /usr/local/bin/keelscaled.prev || RESTORE_OK=0
         elif [ -f /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled.prev ] && [ ! -L /usr/local/bin/keelscaled ] && [ ! -d /usr/local/bin/keelscaled ]; then
           mv -f /usr/local/bin/keelscaled.prev /usr/local/bin/keelscaled || RESTORE_OK=0
-          ln -sf keelscaled /usr/local/bin/keel || RESTORE_OK=0
+          if [ -d /usr/local/bin/keel ]; then RESTORE_OK=0; else ln -sf keelscaled /usr/local/bin/keel || RESTORE_OK=0; fi
         else
           RESTORE_OK=0
         fi
@@ -1908,6 +1949,8 @@ deploy_derp_one() {
   esac
   local want_short
   want_short=$(printf '%s' "$want_sha" | cut -c1-8)
+  local rb_token
+  rb_token="$(date +%s).$$.$RANDOM"
 
   local probe
   probe=$(run_node_root_cmd "$host" "$use_sudo" "
@@ -2069,20 +2112,20 @@ deploy_derp_one() {
       return 1
     }
     RB=/var/run/keel-derper-rollback
-    if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
-      echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted keel-derper deployment; restore or remove it manually before retrying\" >&2
-      exit 75
-    fi
-    if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
-      echo \"STALE_ROLLBACK_DIR: \$RB exists without an applied marker; remove it manually before retrying\" >&2
-      exit 75
-    fi
     [ -d /var/run/keel-derper-deploy ] && [ ! -L /var/run/keel-derper-deploy ]
     [ -f /var/run/keel-derper-deploy/keel-derper.new ] && [ ! -L /var/run/keel-derper-deploy/keel-derper.new ]
     set -- \$(sha256sum /var/run/keel-derper-deploy/keel-derper.new)
     [ \"\$1\" = \"$want_sha\" ]
     mkdir -p /usr/local/bin
-    mkdir -m 0700 \"\$RB\"
+    if ! mkdir -m 0700 \"\$RB\" 2>/dev/null; then
+      if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted keel-derper deployment; restore or remove it manually before retrying\" >&2
+      else
+        echo \"STALE_ROLLBACK_DIR: \$RB already exists; remove it manually before retrying\" >&2
+      fi
+      exit 75
+    fi
+    printf '%s\\n' \"$rb_token\" > \"\$RB/owner\" || exit 1
     if [ -f /usr/local/bin/keel-derper ] && [ ! -L /usr/local/bin/keel-derper ]; then
       ln -f /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev 2>/dev/null || cp -fp /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev
       [ -f /usr/local/bin/keel-derper.prev ] || { echo "DERP_BACKUP_FAILED" >&2; exit 1; }
@@ -2156,7 +2199,7 @@ deploy_derp_one() {
       done
       if [ -n \"\$NEW_PID\" ] && listener_owned_by \"\$NEW_PID\" \"$derp_port\" && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
         rm -f /usr/local/bin/keel-derper.prev
-        rm -rf \"\$RB\"
+        if [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" = \"$rb_token\" ]; then rm -rf \"\$RB\"; fi
         echo \"ACTIVE_OK \$i\"
         exit 0
       fi
@@ -2170,13 +2213,22 @@ deploy_derp_one() {
   if [ "$up_rc" -eq 75 ]; then
     die "[derp] $host: previous rollback pending; restore or remove /var/run/keel-derper-rollback manually before retrying"
   fi
-  interrupted_exit
+  if [ "${INTERRUPTED:-0}" != "0" ] && [ "$up_rc" -eq 0 ]; then
+    warn "[derp] $host: interrupted by signal $INTERRUPTED during update; attempting rollback"
+    up_rc="$INTERRUPTED"
+  fi
   if [ "$up_rc" -ne 0 ]; then
     warn "[derp] $host: failed health check within 20s; checking whether rollback is needed..."
     local derp_rb_rc=0
     run_node_root_cmd "$host" "$use_sudo" "
       RB=/var/run/keel-derper-rollback
       trap \"\" HUP INT TERM
+      if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+        if [ ! -f \"\$RB/owner\" ] || [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" != \"$rb_token\" ]; then
+          echo \"DERP_ROLLBACK_NOT_OWNED: \$RB belongs to another deployment\" >&2
+          exit 1
+        fi
+      fi
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         rc=0
         NO_PREV_BIN=0

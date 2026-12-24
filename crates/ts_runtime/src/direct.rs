@@ -1714,6 +1714,23 @@ impl Actor for DirectManager {
         let cap_db = peer_db.clone();
         let peer_cap_version: PeerCapVersionLookup =
             Arc::new(move |node_key| peer_cap_version_of(&cap_db, node_key));
+        let relay_db = peer_db.clone();
+        let relay_live = live_self_node_seen.clone();
+        let relay_server_verifier: ts_magicsock::RelayServerVerifier = Arc::new(move |disco| {
+            if !relay_live.load(Ordering::Acquire) {
+                return false;
+            }
+            let db = poisoned_read(&relay_db);
+            db.as_ref().is_some_and(|db| {
+                db.peer_by_known_disco_key(disco)
+                    .is_some_and(|(pid, node, _)| {
+                        !node.expired
+                            && !node.unsigned_peer_api_only
+                            && node.cap.is_relay_capable()
+                            && db.is_tunnel_peer_owner(pid)
+                    })
+            })
+        });
         let relay_alloc_authorizer = relay_driver::build_relay_alloc_authorizer(
             peer_db.clone(),
             self_node.clone(),
@@ -1749,6 +1766,7 @@ impl Actor for DirectManager {
                     .with_binding_verifier(binding_verifier)
                     .with_member_verifier(member_verifier)
                     .with_peer_cap_version(peer_cap_version)
+                    .with_relay_server_verifier(relay_server_verifier)
                     .with_relay_alloc_authorizer(relay_alloc_authorizer),
             ),
             Err(e) => {

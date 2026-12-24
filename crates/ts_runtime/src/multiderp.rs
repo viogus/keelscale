@@ -252,7 +252,8 @@ impl Multiderp {
                             let is_home = *home_derp_rx.borrow();
                             if !is_home {
                                 while up.try_recv().is_ok() {}
-                                while disco_rx.try_recv().is_ok() {}
+                                // Keep queued disco/CallMeMaybeVia frames; they are bounded and
+                                // must be delivered after reconnect rather than silently dropped.
                             }
                             let max_backoff = if is_home {
                                 DERP_BACKOFF_MAX

@@ -736,11 +736,21 @@ impl UdpRelayServerInner {
         }
 
         if st.sessions_by_vni.len() >= MAX_RELAY_SESSIONS {
-            tracing::warn!(
+            // Fairness under table pressure: evict the least valuable session (unbound before
+            // bound, then oldest) instead of permanently locking out every new client once the
+            // table is saturated by other peers.
+            let evict_vni = st
+                .sessions_by_vni
+                .iter()
+                .min_by_key(|(_, s)| (s.both_bound(), s.created_lamport))
+                .map(|(&vni, _)| vni);
+            let ev = evict_vni?;
+            st.sessions_by_vni.remove(&ev);
+            tracing::debug!(
                 max = MAX_RELAY_SESSIONS,
-                "udp relay server: global session table full; refusing allocation"
+                vni = ev,
+                "udp relay server: global session table full; evicted oldest session"
             );
-            return None;
         }
         let count_a = st
             .sessions_by_vni
