@@ -169,7 +169,7 @@ ok "vote rejects term jumps beyond next election term"
 
 # Unit files must keep the hung-daemon fence bounded: HA daemon watchdog
 # notifications are enabled and control service stop is bounded.
-grep -qx 'WatchdogSec=60' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
+grep -qx 'WatchdogSec=120' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
 grep -qx 'NotifyAccess=main' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing NotifyAccess"
 grep -qx 'TimeoutStopSec=10' "$ROOT/scripts/init/keel-control.service" || fail "control unit missing TimeoutStopSec"
 ok "systemd units bound hung daemon fencing and stop time"

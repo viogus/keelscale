@@ -328,6 +328,9 @@ caller_source_ok() {
   _cso_caller="$1"
   # Offline tests exercise peer commands through the explicit SSH hook.
   [ -n "${KEEL_HA_SSH_HOOK:-}" ] && return 0
+  # Explicit opt-out for NAT/bastion/multi-homed control links. Default stays
+  # fail-closed: the SSH TCP source must match the claimed node's control IP.
+  [ "${KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH:-0}" = "1" ] && return 0
   _cso_conn="${SSH_CONNECTION:-${KEEL_HA_SSH_CONNECTION:-}}"
   [ -n "$_cso_conn" ] || return 1
   _cso_expected=$(control_ip_for "$_cso_caller" 2>/dev/null || true)
@@ -567,6 +570,7 @@ setup_runtime_paths() {
   LEASE_SECS="${KEEL_HA_LEASE_SECS:-30}"
   QUORUM_GRACE_SECS="${KEEL_HA_QUORUM_GRACE_SECS:-10}"
   ELECTION_TIMEOUT_SECS="${KEEL_HA_ELECTION_TIMEOUT_SECS:-35}"
+  ELECTION_BUDGET_SECS="${KEEL_HA_ELECTION_BUDGET_SECS:-45}"
   PROMOTION_DELAY_SECS="${KEEL_HA_PROMOTION_DELAY_SECS:-3}"
   SYNC_SECS="${KEEL_HA_SYNC_SECS:-10}"
   HEALTH_GRACE_SECS="${KEEL_HA_HEALTH_GRACE_SECS:-20}"
@@ -574,7 +578,7 @@ setup_runtime_paths() {
   SSH_TIMEOUT_SECS="${KEEL_HA_SSH_TIMEOUT_SECS:-8}"
   DNS_CHECK_SECS="${KEEL_HA_DNS_CHECK_SECS:-60}"
   CF_API_TIMEOUT_SECS="${KEEL_HA_CF_API_TIMEOUT_SECS:-8}"
-  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS" "$ELECTION_JITTER_SECS" "$SSH_TIMEOUT_SECS" "$DNS_CHECK_SECS" "$CF_API_TIMEOUT_SECS"; do
+  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$ELECTION_BUDGET_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS" "$ELECTION_JITTER_SECS" "$SSH_TIMEOUT_SECS" "$DNS_CHECK_SECS" "$CF_API_TIMEOUT_SECS"; do
     case "$_num" in
       ""|*[!0-9]*) die "HA timing values must be non-negative integers: '$_num'" ;;
     esac
@@ -582,6 +586,7 @@ setup_runtime_paths() {
   [ "$TICK_SECS" -gt 0 ] || die "KEEL_HA_TICK_SECS must be >= 1"
   [ "$LEASE_SECS" -gt 0 ] || die "KEEL_HA_LEASE_SECS must be >= 1"
   [ "$ELECTION_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_ELECTION_TIMEOUT_SECS must be >= 1"
+  [ "$ELECTION_BUDGET_SECS" -gt 0 ] || die "KEEL_HA_ELECTION_BUDGET_SECS must be >= 1"
   [ "$QUORUM_GRACE_SECS" -gt 0 ] || die "KEEL_HA_QUORUM_GRACE_SECS must be >= 1"
   [ "$SYNC_SECS" -gt 0 ] || die "KEEL_HA_SYNC_SECS must be >= 1"
   [ "$HEALTH_GRACE_SECS" -gt 0 ] || die "KEEL_HA_HEALTH_GRACE_SECS must be >= 1"
@@ -1546,11 +1551,10 @@ peer_call() {
     validate_transfer_arg "$_pc_a"
     _pc_args="$_pc_args $_pc_a"
   done
-  _pc_conn="${SSH_CONNECTION:-${KEEL_HA_SSH_CONNECTION:-}}"
-  case "$_pc_conn" in *[!0-9A-Fa-f:.\ ]*) _pc_conn="" ;; esac
-  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE KEEL_HA_SSH_CONNECTION='$_pc_conn' $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
+  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
   if is_sudo_host "$_pc_node"; then
-    _pc_base="sudo -n $_pc_base"
+    # Capture sshd's SSH_CONNECTION in the remote shell before sudo env_reset.
+    _pc_base="sudo -n env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE KEEL_HA_SSH_CONNECTION=\"\$SSH_CONNECTION\" $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
   fi
   ha_ssh_command "$_pc_node" "$_pc_base"
 }
@@ -1563,11 +1567,10 @@ peer_call_io() {
     validate_transfer_arg "$_pc_a"
     _pc_args="$_pc_args $_pc_a"
   done
-  _pc_conn="${SSH_CONNECTION:-${KEEL_HA_SSH_CONNECTION:-}}"
-  case "$_pc_conn" in *[!0-9A-Fa-f:.\ ]*) _pc_conn="" ;; esac
-  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE KEEL_HA_SSH_CONNECTION='$_pc_conn' $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
+  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
   if is_sudo_host "$_pc_node"; then
-    _pc_base="sudo -n $_pc_base"
+    # Capture sshd's SSH_CONNECTION in the remote shell before sudo env_reset.
+    _pc_base="sudo -n env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE KEEL_HA_SSH_CONNECTION=\"\$SSH_CONNECTION\" $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
   fi
   ha_ssh_command_io "$_pc_node" "$_pc_base"
 }
@@ -2403,10 +2406,17 @@ attempt_election() {
   save_state
   unlock_state
 
+  _ae_deadline=$((_ae_now + ELECTION_BUDGET_SECS))
+  _ae_timed_out=0
   _ae_votes=1
   _ae_higher=""
+  HA_CALL_DEADLINE_EPOCH="$_ae_deadline"
   for _ae_peer in $CLUSTER_HOSTS; do
     [ "$_ae_peer" = "$NODE" ] && continue
+    if [ "$(now_epoch)" -ge "$_ae_deadline" ]; then
+      _ae_timed_out=1
+      break
+    fi
     _ae_out=""
     _ae_rc=0
     _ae_out=$(peer_call "$_ae_peer" vote "$_ae_term" "$NODE" "$_ae_epoch" 2>/dev/null) || _ae_rc=$?
@@ -2422,6 +2432,16 @@ attempt_election() {
       [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt"
     fi
   done
+  HA_CALL_DEADLINE_EPOCH=0
+  if [ "$_ae_timed_out" = "1" ]; then
+    warn "election term $_ae_term exceeded ${ELECTION_BUDGET_SECS}s budget"
+    if lock_state; then
+      load_state
+      [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ] && { HA_ROLE="follower"; save_state; }
+      unlock_state
+    fi
+    return 1
+  fi
   if [ -n "$_ae_higher" ]; then
     warn "election term $_ae_term aborted by higher term $_ae_higher"
     if lock_state; then
@@ -2451,10 +2471,26 @@ attempt_election() {
   # Tell peers about the new term before the promotion delay, fencing a
   # reachable old leader immediately.
   _ae_lease=$((_ae_now + LEASE_SECS))
+  HA_CALL_DEADLINE_EPOCH="$_ae_deadline"
   for _ae_peer in $CLUSTER_HOSTS; do
     [ "$_ae_peer" = "$NODE" ] && continue
+    if [ "$(now_epoch)" -ge "$_ae_deadline" ]; then
+      _ae_timed_out=1
+      break
+    fi
     peer_call "$_ae_peer" heartbeat "$_ae_term" "$NODE" "$_ae_lease" >/dev/null 2>&1 || true
   done
+  HA_CALL_DEADLINE_EPOCH=0
+  if [ "$_ae_timed_out" = "1" ]; then
+    warn "leadership term $_ae_term announcement exceeded ${ELECTION_BUDGET_SECS}s budget"
+    if lock_state; then
+      load_state
+      [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ] && { HA_ROLE="follower"; save_state; }
+      unlock_state
+    fi
+    release_peers "$_ae_term" "$NODE" || true
+    return 1
+  fi
   if [ "$PROMOTION_DELAY_SECS" -gt 0 ]; then
     sleep "$PROMOTION_DELAY_SECS"
   fi
@@ -2463,8 +2499,14 @@ attempt_election() {
   _ae_lease2=$((_ae_now2 + LEASE_SECS))
   _ae_accepted=1
   _ae_higher=""
+  _ae_timed_out=0
+  HA_CALL_DEADLINE_EPOCH="$_ae_deadline"
   for _ae_peer in $CLUSTER_HOSTS; do
     [ "$_ae_peer" = "$NODE" ] && continue
+    if [ "$(now_epoch)" -ge "$_ae_deadline" ]; then
+      _ae_timed_out=1
+      break
+    fi
     _ae_out=""
     _ae_out=$(peer_call "$_ae_peer" heartbeat "$_ae_term" "$NODE" "$_ae_lease2" 2>/dev/null) || true
     case "$_ae_out" in
@@ -2474,8 +2516,9 @@ attempt_election() {
       [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt"
     fi
   done
-  if [ -n "$_ae_higher" ] || [ "$_ae_accepted" -lt "$MAJORITY" ]; then
-    warn "leadership term $_ae_term not confirmed (accepted=$_ae_accepted${_ae_higher:+, higher=$_ae_higher})"
+  HA_CALL_DEADLINE_EPOCH=0
+  if [ -n "$_ae_higher" ] || [ "$_ae_accepted" -lt "$MAJORITY" ] || [ "$_ae_timed_out" = "1" ]; then
+    warn "leadership term $_ae_term not confirmed (accepted=$_ae_accepted${_ae_higher:+, higher=$_ae_higher}${_ae_timed_out:+, timed_out=1})"
     if lock_state; then
       load_state
       if [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ]; then
@@ -2854,12 +2897,13 @@ tick() {
 }
 
 daemon_cleanup() {
+  _dc_rc=$?
   trap - EXIT INT TERM HUP
   if [ -n "${_HA_WT_TMP:-}" ]; then
     rm -f "$_HA_WT_TMP" 2>/dev/null || true
   fi
   fence_self "daemon stopping" || true
-  exit 0
+  exit "$_dc_rc"
 }
 
 ha_daemon_active() {
